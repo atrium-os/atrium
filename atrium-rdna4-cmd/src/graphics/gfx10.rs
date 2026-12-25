@@ -158,8 +158,17 @@ impl RenderPassBuilder {
             if att.format == ColorFormat::Unused {
                 continue;
             }
-            if att.tiled_64kb || att.dcc {
-                return Err("tiled or DCC colour attachments are not implemented for RDNA2 (gfx1036) yet");
+            if att.dcc {
+                return Err("DCC colour attachments are not implemented for RDNA2 (gfx1036) yet");
+            }
+            if att.tiled_64kb {
+                // The host allocates every gfx1036 tiled colour image as
+                // SW_64KB_R_X (SW_MODE_GFX10_64KB_R_X), so a tiled target
+                // here is that swizzle.
+                if att.pitch_bytes != 0 || att.va & 0xffff != 0 {
+                    return Err("an RDNA2 tiled colour attachment needs pitch 0 and a 64 KiB aligned VA");
+                }
+                continue;
             }
             // GFX10 has no colour pitch register: a linear target's pitch
             // is its width rounded up to 256 bytes.
@@ -192,8 +201,9 @@ impl RenderPassBuilder {
                 r::CB_COLOR0_ATTRIB2 + 4 * i,
                 (att.height - 1) | (att.width - 1) << 14,
             );
-            // COLOR_SW_MODE linear, RESOURCE_TYPE 2D.
-            g.reg(r::CB_COLOR0_ATTRIB3 + 4 * i, 1 << 24);
+            // COLOR_SW_MODE (linear, or SW_64KB_R_X), RESOURCE_TYPE 2D.
+            let sw = if att.tiled_64kb { crate::descriptors::GFX10_SW_MODE_64KB_R_X } else { 0 };
+            g.reg(r::CB_COLOR0_ATTRIB3 + 4 * i, sw << 14 | 1 << 24);
             g.reg(r::CB_COLOR0_DCC_CONTROL + 0x3c * i, 0);
             g.reg(r::CB_COLOR0_INFO + 0x3c * i, cb_color_info10(att.format));
         }
@@ -344,8 +354,13 @@ impl RenderPassBuilder {
         if s.ps_writes_sample_mask {
             return Err("pixel shader sample-mask exports are not implemented for RDNA2 (gfx1036) yet");
         }
-        if s.ps_fp16_export_mask != 0 {
-            return Err("FP16 colour exports are not implemented for RDNA2 (gfx1036) yet");
+        for i in 0..MAX_COLOR_ATTACHMENTS {
+            if s.ps_fp16_export_mask & (1 << i) != 0 {
+                let fmt = self.color_formats.get(i).copied().unwrap_or(ColorFormat::Unused);
+                if i >= self.num_color_attachments || !fmt.prefers_fp16_export() {
+                    return Err("ps_fp16_export_mask set for an unbound or incompatible color attachment");
+                }
+            }
         }
 
         let bias_en = u32::from(s.depth_stencil.depth_bias.is_some());
@@ -461,6 +476,15 @@ impl RenderPassBuilder {
         let mut target_mask = 0u32;
         let mut shader_mask = 0u32;
         let mut spi_col_fmt = 0u32;
+        let (mut sx_downconvert, mut sx_epsilon) = (0u32, 0u32);
+        // SX_MRTn_BLEND_OPT: COLOR_COMB_FCN and ALPHA_COMB_FCN
+        // OPT_COMB_BLEND_DISABLED for a target that does not blend, so RB+
+        // can bypass the blender (radv's value); no optimisation (0) for
+        // one that does.
+        const SX_BLEND_DISABLED: u32 = 6 << 8 | 6 << 24;
+        let mut sx_blend_opt = [SX_BLEND_DISABLED; 8];
+        let mut sx_blend_opt_control = 0u32;
+        let mut dual_source = false;
         for i in 0..self.num_color_attachments {
             let fmt = self.color_formats.get(i).copied().unwrap_or(ColorFormat::Unused);
             let reg = r::CB_BLEND0_CONTROL + 4 * i as u32;
@@ -484,14 +508,56 @@ impl RenderPassBuilder {
                 0
             };
             self.g.reg(reg, val);
-            let spi = match (fmt.spi_shader_col_format(), s.ps_col_export_comps[i]) {
-                (0, _) => 0,
-                (1, 0 | 1) => 1,
-                (2, 0 | 1 | 2) => 2,
-                _ => 9,
+            if val != 0 {
+                sx_blend_opt[i] = 0;
+                // RB+ breaks with dual-source blending (radeonsi's
+                // DISABLE_DUAL_QUAD rule, with logic ops below).
+                dual_source |= [
+                    b.src_color_blend_factor,
+                    b.dst_color_blend_factor,
+                    b.src_alpha_blend_factor,
+                    b.dst_alpha_blend_factor,
+                ]
+                .iter()
+                .any(|f| {
+                    matches!(
+                        f,
+                        BlendFactor::Src1Color | BlendFactor::OneMinusSrc1Color | BlendFactor::Src1Alpha | BlendFactor::OneMinusSrc1Alpha
+                    )
+                });
+            }
+            // SX_BLEND_OPT_CONTROL: the SX may not test a channel group the
+            // write mask leaves out (ac_set_sx_downconvert_state_for_mrt).
+            // One-channel formats count their channel as alpha.
+            let one_channel = matches!(fmt.cb_color_info() & 0x1f, 1 | 2 | 4);
+            let mask = b.color_write_mask & 0xf;
+            let has_alpha = mask & 8 != 0;
+            let has_rgb = !one_channel && mask & 7 != 0;
+            if !has_rgb {
+                sx_blend_opt_control |= 1 << (4 * i);
+            }
+            if !has_alpha {
+                sx_blend_opt_control |= 2 << (4 * i);
+            }
+            let spi = if s.ps_fp16_export_mask & (1 << i) != 0 {
+                // FP16_ABGR (EXP COMPR), and RB+'s down-conversion of it.
+                sx_downconvert |= fmt.sx_ps_downconvert_fp16() << (4 * i);
+                sx_epsilon |= fmt.sx_blend_opt_epsilon_fp16() << (4 * i);
+                4
+            } else {
+                match (fmt.spi_shader_col_format(), s.ps_col_export_comps[i]) {
+                    (0, _) => 0,
+                    (1, 0 | 1) => 1,
+                    (2, 0 | 1 | 2) => 2,
+                    _ => 9,
+                }
             };
             spi_col_fmt |= spi << (4 * i);
         }
+        self.g.regs(r::SX_MRT0_BLEND_OPT, &sx_blend_opt);
+        self.g.reg(r::SX_BLEND_OPT_CONTROL, sx_blend_opt_control);
+        self.g.reg(r::SX_PS_DOWNCONVERT, sx_downconvert);
+        self.g.reg(r::SX_BLEND_OPT_EPSILON, sx_epsilon);
         self.g.reg(r::CB_TARGET_MASK, target_mask);
         self.g.reg(r::CB_SHADER_MASK, shader_mask);
         self.g.reg(r::SPI_SHADER_COL_FORMAT, spi_col_fmt);
@@ -499,7 +565,8 @@ impl RenderPassBuilder {
         let rop3 = if s.logic_op_enable { s.logic_op.rop3() } else { LogicOp::Copy.rop3() };
         self.g.reg(
             r::CB_COLOR_CONTROL,
-            u32::from(s.logic_op_enable) | u32::from(any_active_color) << 4 | rop3 << 16,
+            // DISABLE_DUAL_QUAD for logic ops and dual-source blending.
+            u32::from(s.logic_op_enable || dual_source) | u32::from(any_active_color) << 4 | rop3 << 16,
         );
         self.g.regs(r::CB_BLEND_RED, &s.blend_constants.map(f32::to_bits));
 
@@ -742,6 +809,79 @@ mod tests {
         assert!(!regs.contains_key(&SPI_SHADER_GS_OUT_CONFIG_PS));
     }
 
+    /// An FP16 export to an RGBA8 target: FP16_ABGR and RB+'s 8-bit
+    /// down-conversion, as radv's gfx1036 stream has them; a mask bit for a
+    /// target that has no FP16 path is refused.
+    #[test]
+    fn gfx10_fp16_export_turns_on_rb_plus() {
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.ps_fp16_export_mask = 1;
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::SPI_SHADER_COL_FORMAT], 4);
+        assert_eq!(regs[&r::SX_PS_DOWNCONVERT], 5);
+        assert_eq!(regs[&r::SX_BLEND_OPT_EPSILON], 6);
+        assert_eq!(regs[&r::SX_MRT0_BLEND_OPT], 0x0600_0600);
+
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.ps_fp16_export_mask = 2;
+        assert!(b.set_pipeline(&s).is_err());
+
+        // A blending target gets no SX blend optimisation.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.blend_attachments = vec![BlendAttachmentState { blend_enable: true, ..Default::default() }];
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_ne!(regs[&r::CB_BLEND0_CONTROL], 0);
+        assert_eq!(regs[&r::SX_MRT0_BLEND_OPT], 0);
+        assert_eq!(regs[&(r::SX_MRT0_BLEND_OPT + 4)], 0x0600_0600);
+        assert_eq!(regs[&r::CB_COLOR_CONTROL] & 1, 0, "dual quad stays on");
+
+        // Dual-source blending turns RB+'s dual quad off; an R|A write mask
+        // stops the SX testing neither group (R counts as RGB here).
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.blend_attachments = vec![BlendAttachmentState {
+            blend_enable: true,
+            src_color_blend_factor: BlendFactor::Src1Color,
+            color_write_mask: 0b1001,
+            ..Default::default()
+        }];
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::CB_COLOR_CONTROL] & 1, 1);
+        assert_eq!(regs[&r::SX_BLEND_OPT_CONTROL], 0);
+
+        // A G-only mask: the alpha group is left out.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.blend_attachments = vec![BlendAttachmentState { color_write_mask: 0b0010, ..Default::default() }];
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::SX_BLEND_OPT_CONTROL], 2);
+    }
+
     #[test]
     fn gfx10_refuses_what_it_cannot_draw_yet() {
         let mut b = RenderPassBuilder::new();
@@ -749,7 +889,24 @@ mod tests {
         let mut p = pass(128, 128);
         p.color_attachments[0].pitch_bytes = 0;
         p.color_attachments[0].tiled_64kb = true;
+        p.color_attachments[0].dcc = true;
         assert!(b.begin_render_pass(&p).err().unwrap().contains("RDNA2"));
+        // Tiled without DCC is SW_64KB_R_X; a pitch or an unaligned VA is refused.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        p.color_attachments[0].dcc = false;
+        b.begin_render_pass(&p).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::CB_COLOR0_ATTRIB3], 27 << 14 | 1 << 24);
+        for (pitch, va) in [(512, 0x10_0000), (0, 0x10_0100)] {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            let mut q = p.clone();
+            q.color_attachments[0].pitch_bytes = pitch;
+            q.color_attachments[0].va = va;
+            assert!(b.begin_render_pass(&q).is_err(), "{pitch} {va:#x}");
+        }
 
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true);

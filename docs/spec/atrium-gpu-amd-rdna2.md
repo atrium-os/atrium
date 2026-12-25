@@ -1526,3 +1526,133 @@ eviction) answer `EOPNOTSUPP`. On the iGPU, the gate passed 10/10 and
 Ludus passed both runs on minted fds, with no `client_open` failure in
 the broker log, and an unprivileged user could not open the node
 ([docs/igpu-runs/igpu-20261225T070000Z](../igpu-runs/igpu-20261225T070000Z/)).
+
+### Paired timings against RADV
+
+`rdna4_perf_parity_bench --skip-rt`, 3 counted runs per arm after a
+warm-up, gfx clock at 2200 MHz in both (`clk.txt`). Ours:
+`docs/igpu-runs/igpu-20261225T101038Z` (the iGPU passed to the guest,
+our kernel module and broker). RADV: `docs/igpu-runs/radv-20261225T112200Z`
+(the iGPU on host amdgpu, Mesa 26.2.4, `RADV RAPHAEL_MENDOCINO`). GPU
+medians:
+
+| Workload | Ours | RADV | |
+|---|---|---|---|
+| W1 calibration, 1024 | 1685 µs | 1755 µs | ours 4% faster |
+| W2 compute | 130.4 µs (257 GFLOPS) | 116.8 µs (287) | RADV 11% faster |
+| W5 sustained compute | 2059 µs (261 GFLOPS) | 1826 µs (294) | RADV 12% faster |
+| W3 graphics, 512x512, 1024 tris | 7813 µs | 1979 µs | RADV 3.9x faster |
+
+All workloads pass in both arms. W3 is 1024 overlapping triangles (about
+33 M pixels written, no depth, no blending): RADV writes about 17 Gpix/s,
+we write about 4.2. The likely causes, not yet measured: no DCC or RB+
+on our colour target, and our CB/DB setup per draw. That gap is the next
+performance item; the compute gap is the compiler's (as on the R9700
+before its parity work). Ours ran in a Vaahana guest with the iGPU passed through
+(vfio-pci, KVM), RADV on the host: GPU timestamps exclude the submit
+path, but the wall-clock columns are not comparable across the arms.
+
+RADV's W3 split (`BENCH_W3_SIZE`/`BENCH_W3_TRIS`, 3 runs each,
+`radv-20261225T112200Z/w3-split.txt`): time is linear in pixels written
+and nothing else, about 17 Gpix/s (7.7 per clock at 2200 MHz) from 256²
+to 2048² and from 256 to 16384 triangles; 16384 triangles at 64² take
+559 µs, so per-triangle work is under 35 ns. `RADV_DEBUG=nodcc` changes
+nothing (1980 µs), `nobinning` adds 8% (2136), both 2135-2228
+(`w3-radv-debug.txt`): DCC and binning are not the gap. Where radv's
+gfx1036 stream (the drm-shim capture, `~/tools/radv-tri/dumps/ib.clean`)
+differs from ours for an RGBA8 UNORM target: the pixel shader exports
+`SPI_SHADER_FP16_ABGR` (we export `32_ABGR`, twice the export bits),
+`SX_PS_DOWNCONVERT` MRT0 `8_8_8_8` and `SX_BLEND_OPT_EPSILON` 6 (RB+;
+ours 0 and 0). The capture's own target is linear, as ours is, so linear
+colour is not shown to matter either.
+
+Our split (`igpu-20261225T113155Z/w3-split.txt`, same 8 points): also
+linear in pixels and nothing else, 4.3 Gpix/s (1.95 per clock), 3.95x
+radv's time at every point, 64² with 16384 triangles included (2013 vs
+559 µs). The gap is per pixel. Experiments (`igpu-20261225T113814Z`,
+3 runs each at 512², 1024 triangles; scratch builds were not committed):
+
+| Our state | W3 µs |
+|---|---|
+| as before: 32_ABGR export, linear colour | 7814 |
+| FP16_ABGR export (EXP COMPR) + RB+ down-conversion, linear | 7829 |
+| tiled colour (`COLOR_SW_MODE` 24, 25 or 27), 32_ABGR | 7750 |
+| tiled + FP16 + RB+ | 3871 |
+| tiled + FP16 + RB+ + `SX_MRTn_BLEND_OPT` blend-disabled | 2555 |
+| the same + radv's `PA_SC_MODE_CNTL_1` | 2360-2560 |
+| radv | 1979 (2136 without binning) |
+
+Each half alone gains nothing: RB+ needs both a 16-bit export and a
+tiled target, and with them the SX's blend bypass is worth another 1.5x.
+What remains is about binning (radv's own `nobinning` costs 8%).
+Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
+`V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
+them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and
+`SX_MRTn_BLEND_OPT` (`OPT_COMB_BLEND_DISABLED` for a target that does not
+blend) as radv sets them. They change nothing measurable on linear
+targets (7833 µs; sweep 61 of 64, gate 10/10,
+`sweep-sx-opt.txt`) and wait on tiled colour targets, which need the
+gfx10 swizzle in allocation, sampling and copies (and the D32 guard,
+which assumes a tiled gfx10 image is depth, changed with it).
+
+`V_CVT_PKRTZ_F16_F32` rounds toward zero, so an FP16 export to a 10-bit
+UNORM target can land one LSB below a 32-bit export, as radv's does. RB+
+is held to radeonsi's rules: `CB_COLOR_CONTROL.DISABLE_DUAL_QUAD` for
+logic ops and dual-source blending (an `SRC1` factor), and
+`SX_BLEND_OPT_CONTROL` COLOR/ALPHA_OPT_DISABLE for a write mask that
+leaves out RGB or A (a one-channel format's channel counts as alpha):
+`loader_graphics_write_mask` (R|A with and without blending, G only, every
+pixel) passes, sweep 62 of 65 (`igpu-20261225T114935Z`). Alpha-to-coverage
+had no path on either GPU (`DB_ALPHA_TO_MASK` stays 0) and was silently
+ignored; the ICD now refuses a pipeline that enables it, by name, until
+the MSAA work implements it. No example or Ludus shader uses it.
+
+#### Tiled colour images on gfx1036
+
+A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
+render targets) when it is single-sample 2D, one mip and one layer, above
+64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
+colour attachment or transient, and its client marked it
+`ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
+for an optimal-tiling image that is not a swapchain image and whose memory
+requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
+so a client that does not know the bit, a linear-tiling image and a
+presented image all stay linear. Storage and input-attachment images stay
+linear until they are checked tiled; mipped and layered colour images stay
+linear (the mip, array and cube examples cover them). Depth stays
+`SW_64KB_Z_X`.
+
+The swizzle is chosen once, in `compute_image_footprint`, and kept on the
+image (`ComputedImageFootprint::sw_mode`, `DirectTarget::sw_mode`). Every
+descriptor of the image, including the R32/RG32 views the upload, readback
+and copy kernels use, takes it from there (`SW_MODE_GFX10_64KB_R_X` in the
+gfx10 descriptor builder; the GFX12 builder refuses that value), and the
+colour target writes `CB_COLOR0_ATTRIB3.COLOR_SW_MODE` 27 (the host refuses
+a tiled attachment allocated otherwise). `gfx10_tiled_swizzle_ok` refuses a
+footprint whose swizzle does not fit its kind and generation, replacing the
+old "tiled means depth" refusal. A tiled image cannot be shared
+(`share_surface_token` refuses it by name), and gfx1036 colour images get no
+DCC. `ATRIUM_RDNA2_TILED_COLOR=0` keeps every colour image linear, for A/B.
+
+Checked on the iGPU (`igpu-20261225T140056Z`): `loader_graphics_tiled_colour`
+uploads a distinct value into every texel of 300x200 R32_UINT and
+R32G32_UINT images (6 and 12 64 KiB blocks, partial ones included) and
+renders a distinct value into every pixel of another, then reads each back
+by `texelFetch` and by copy: 60000/60000 and 120000/120000 exact in all
+four ways, with the broker logging swizzle 27 for every such image (and 0
+with the switch off). Sweep 64 of 67 (the same three refused), gate 10/10,
+module `a09c7c6b`.
+
+| 3 runs each, 2200 MHz | linear (`=0`) | tiled |
+|---|---|---|
+| W3, 512x512, 1024 tris, GPU µs | 7829 / 7829 / 7827 | 2300 / 2195 / 2236 |
+| Ludus yard, still, frame µs (median) | 24302 / 24281 / 23838 | 24392 / 24754 / 24843 |
+| Ludus yard, pushed, frame µs (median) | 23473 / 24191 / 23796 | 24495 / 24705 / 24789 |
+
+W3 is 3.5x faster and within 13% of radv's 1979 µs. Ludus's yard at 640x360
+does not move: its frame time is not the GPU's pixel rate. Its colour target
+(R32G32_UINT, format 101) is tiled; its R32G32B32A32 target (16 bpp) and its
+textures stay linear. Ludus frames differ from run to run by 13 to 266 of
+230400 pixels within either arm, and by as many across arms, so tiling adds
+no difference of its own.
+

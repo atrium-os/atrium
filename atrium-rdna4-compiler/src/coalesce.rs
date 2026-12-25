@@ -184,6 +184,7 @@ mod tests {
             tgt: 0,
             src: std::array::from_fn(|c| Some(O::R(1, c as u8))),
             done: true,
+            compr: false,
         });
 
         merge(&mut instructions, &groups);

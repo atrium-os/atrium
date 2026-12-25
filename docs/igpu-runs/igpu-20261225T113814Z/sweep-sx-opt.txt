@@ -1,0 +1,14 @@
+0bcd75ea239f75b64fc5fbefc8e53fb1
+SWEEP: 61 of 64 exit 0, 3 do not
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation er
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pip
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation 
+SWEEP: 61 of 64 exit 0, 3 do not
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+fp16=1 W3_GRAPHICS size=512 tris=1024 gpu_med_us=7833.60
+fp16=1 W3_GRAPHICS size=512 tris=1024 gpu_med_us=7835.86
+fp16=1 W3_GRAPHICS size=512 tris=1024 gpu_med_us=7832.20
+fp16=1 W3_GRAPHICS size=1024 tris=1024 gpu_med_us=31084.18
+fp16=1 W3_GRAPHICS size=1024 tris=1024 gpu_med_us=31010.10
+fp16=1 W3_GRAPHICS size=1024 tris=1024 gpu_med_us=30994.00

@@ -4591,9 +4591,80 @@ Review of 2de36fe (no High). Asked for and built:
     fall through to the message call was tried and undone:
     a method on an empty slot then answered with a
     deadline's error.)
-    Owed: long messages, `Signal` and `Wait`, the faults,
-    `Send` and `Yield` as traps in the lockstep run, then
-    capabilities in messages.
+    **Reviewed 2026-12-25 (of 50a416fb): C-L-12 closed.**
+    Grown the same day (not reviewed): long messages by
+    traps (before each trap the harness writes into the
+    thread's buffer what it accepts: everything, into no
+    slot; the walk with long messages runs by traps; plant:
+    the accept word read from the wrong place, found) and
+    `Wait` by traps (the walk with bound receivers, 285 of
+    them; plant: its timeout ignored, found).
+    **Reviewed 2026-12-25 (of 3ab61e13): closed.** Then
+    `Signal` and `Send` (not reviewed): the joined model has
+    them by the running thread with the capability named by
+    an address (`SignalBy`, `SendBy`: the thread, its root,
+    the lookup, then the call), apart from the signal of an
+    interrupt, which names no capability and looks nothing
+    up; the walks by traps use them (the sends of the
+    long-message walk, the signals of the bound-receivers
+    walk). Plants: a `Send` trap that does not say who sends
+    (a long message is then refused or not copied), and a
+    `Signal` trap that signals nothing: both found.
+    **Reviewed 2026-12-25 (of 880f1a35): closed,** with a
+    count asked for and added: what `Send` traps are refused
+    with is counted by kind; the long-message walk asserts
+    `NotReady`, `EmptySlot`, `WrongKind` and `NotConfigured`
+    (it also meets `NotAccepted`), and `NoRights`, which no
+    walk can meet since every capability there has every
+    right, is in the directed test (a send through a copy
+    that may only receive).
+    Then the faults and `Yield` (**reviewed 2026-12-25, of
+    effa7d0f: closed,** with faults where time is lent asked
+    for next, below). A fault of
+    the walk with faults is reported by the kernel's own
+    code for it (`call::faulted`, a page fault with a fixed
+    address and error code), and the words a handler
+    receives are held against the message that code writes.
+    Nothing is written to a faulting thread's registers, so
+    the outcome is not read back: the model's is taken and
+    the comparison after the step holds the kernel to it;
+    what the code says of a thread nobody heard is held
+    against the model (176 faults in the walk, 51 unheard).
+    `Yield` is a trap wherever the model lets the core
+    yield, likewise with the model's outcome taken. Plants:
+    an unheard fault not told, the report's address and
+    error swapped, a `Yield` that does not yield: all found.
+    Not reached: a fault whose report the model refuses or
+    makes wait for another core would be "unbuilt" in the
+    trap code and stop the machine; the walks never met one
+    (the harness would panic on it).
+    Faults where time is lent (not reviewed): three walks
+    more, the passive-server walk and the walk with
+    reserves with faults among them, directly and with
+    every call a trap and every fault through
+    `call::faulted`. A thread on lent time faults there more
+    often than the rest. Counted and asserted: faults by a
+    thread on lent time (43 in the passive walk), reports
+    that lent the faulter's time to a handler (25), a report
+    met by a handler on its reserve (1, in the walk with
+    reserves: only a receive that takes the report from the
+    queue can be made on a reserve), lenders whose deadline
+    ended their call while a thread on their time waited
+    with a report (4; 13 with reserves). A fault while the
+    lender's deadline is armed on *another* core is counted
+    and asserted to be nought: the deadline follows the lent
+    time to the core its holder runs on (C-L-5), and a
+    thread that faults is running; it was on the faulter's
+    core all 43 times. Kernel and model agree in every walk,
+    and no report came to the "unbuilt" stop: none was
+    refused or left a record. Plants in the core's waits: a
+    report met at once that lends nothing (found), one met
+    from the queue that lends nothing (found only with
+    reserves, as it must be: a receiver that runs without a
+    reserve has time already), an answered report that
+    leaves an answer (found).
+    Owed: capabilities in messages by traps (with narrower
+    accepts and named slots beside the model).
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one

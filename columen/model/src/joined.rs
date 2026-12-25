@@ -401,6 +401,21 @@ pub enum KernelCall {
     Signal {
         via: SlotRef,
     },
+    /// The `Send` trap by the thread the core runs: the capability is
+    /// named by an address and looked up in that thread's root
+    /// CNode, as the trap does it.
+    SendBy {
+        via: SlotAddr,
+        budget: u32,
+        long: bool,
+    },
+    /// The `Signal` trap by the thread the core runs, its capability
+    /// named by an address in that thread's root CNode. Not the
+    /// signal of an interrupt, which names no capability and looks
+    /// nothing up (`signal_object`).
+    SignalBy {
+        at: SlotAddr,
+    },
     /// The `Wait` trap, by the thread the core runs: take the
     /// notification's bits or wait for them.
     Wait {
@@ -1886,6 +1901,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 caps.send_from(from, via, &[], budget)
             }
             KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
+            // The thread's own state, then the capability it names
+            // (kernel spec §6.1.2, the order of errors).
+            KernelCall::SendBy { via, budget, long } => {
+                let sender = by.ok_or(Error::NotConfigured)?;
+                let root = caps.thread_root(sender).ok_or(Error::NotConfigured)?;
+                let via = caps.resolve(root, via, Reach::Use)?;
+                caps.send_from(long.then_some(sender), via, &[], budget)
+            }
+            KernelCall::SignalBy { at } => {
+                let signaller = by.ok_or(Error::NotConfigured)?;
+                let root = caps.thread_root(signaller).ok_or(Error::NotConfigured)?;
+                let via = caps.resolve(root, at, Reach::Use)?;
+                done(caps.signal(via).map(|_| ()))
+            }
             KernelCall::Wait { at } => {
                 let waiter = by.ok_or(Error::NotConfigured)?;
                 done(caps.wait_at(waiter, at).map(|_| ()))

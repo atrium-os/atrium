@@ -653,7 +653,7 @@ impl<'a> E<'a> {
                 let p = self.a.branch(name);
                 self.fixups.push((p, *target));
             }
-            MI::Export { tgt, src, done } => {
+            MI::Export { tgt, src, done, .. } => {
                 let regs: Vec<u16> = src.iter().flatten().flat_map(|x| self.regs(*x, 1)).collect();
                 self.wait_for(&regs);
                 self.flush_alu();
@@ -1074,7 +1074,7 @@ mod tests {
         // Overwriting unrelated v5 first must not insert a spurious wait.
         let words = emit(
             &[
-                MI::Export { tgt: 12, src: [Some(O::R(0, 0)), Some(O::R(1, 0)), Some(O::R(2, 0)), Some(O::R(3, 0))], done: true },
+                MI::Export { tgt: 12, src: [Some(O::R(0, 0)), Some(O::R(1, 0)), Some(O::R(2, 0)), Some(O::R(3, 0))], done: true, compr: false },
                 MI::Valu { name: "V_MOV_B32", dst: O::R(5, 0), sdst: None, src: vec![O::R(4, 0)], neg: 0 },
                 MI::Valu { name: "V_MOV_B32", dst: O::R(0, 0), sdst: None, src: vec![O::R(5, 0)], neg: 0 },
             ],

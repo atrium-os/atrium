@@ -1,0 +1,27 @@
+run 1 started 16:51:21
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+DEVICE name="AMD Ryzen 9 9900X 12-Core Processor (RADV RAPHAEL_MENDOCINO)" vendor=0x1002 device=0x13c0 driverVersion=0x06802004 timestampPeriodNs=10 timestampValidBits=64
+MEMORY heaps=2 types=11
+  heap[0]: size_mib=10776 flags=
+  heap[1]: size_mib=21552 flags=DEVICE_LOCAL
+  type[0]: heap=1 flags=DEVICE_LOCAL
+  type[1]: heap=1 flags=DEVICE_LOCAL
+  type[2]: heap=0 flags=HOST_VISIBLE | HOST_COHERENT
+  type[3]: heap=1 flags=DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+  type[4]: heap=1 flags=DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+  type[5]: heap=0 flags=HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+  type[6]: heap=0 flags=HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+  type[7]: heap=1 flags=DEVICE_LOCAL | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD
+  type[8]: heap=0 flags=HOST_VISIBLE | HOST_COHERENT | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD
+  type[9]: heap=1 flags=DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD
+  type[10]: heap=0 flags=HOST_VISIBLE | HOST_COHERENT | HOST_CACHED | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD
+SELECTED_TYPES device_local=0 host_visible=2 vram_unmappable=true
+HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+RUN_ID 1
+W1_CALIBRATION gpu_256_us=443.92 gpu_1024_us=1754.96 scaling_ratio=3.95x wall_256_us=470.5 wall_1024_us=1788.3 PASS
+W2_COMPUTE cold_compile_us=49.2 warm_compile_us=0.8 gpu_med_us=116.80 gpu_p95_us=117.28 wall_med_us=137.8 wall_p95_us=145.7 gflops=287.28 max_err=0.000002 PASS
+W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=1825.56 gpu_p95_us=1828.08 wall_med_us=1854.1 gflops=294.09 PASS
+W3_GRAPHICS cold_compile_us=67.0 warm_compile_us=3.6 gpu_med_us=1979.26 gpu_p95_us=1980.20 wall_med_us=2007.1 wall_p95_us=2013.5 corner=[16, 24, 32, 255] center=[69, 117, 200, 255] PASS
+W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+BENCH_COMPLETE run_id=1 ALL_PASS
+run 1 ended 16:51:21

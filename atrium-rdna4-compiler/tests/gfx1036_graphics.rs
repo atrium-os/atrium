@@ -97,3 +97,32 @@ fn llvm_mc(code: &[u32]) -> Option<String> {
     let o = c.wait_with_output().ok()?;
     Some(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
+
+/// FP16 colour exports on gfx1036 are `EXP ... COMPR` with two VGPRs of
+/// f16 pairs (EN 0xf), what `SPI_SHADER_FP16_ABGR` and RB+'s 8-bit
+/// down-conversion need. The other target stays a 32-bit export.
+#[test]
+fn fp16_colour_exports_are_compressed_on_gfx1036() {
+    let Some(g) = gir("scene.frag") else { return };
+    let o = Options { target: Target::Gfx1036, ..Default::default() };
+    let b = atrium_rdna4_compiler::compile_with_fp16(&g, &o, 0b01).unwrap();
+    let ops = decode("scene.frag fp16", &b.code);
+    let exps: Vec<&[u32]> = (0..b.code.len())
+        .filter(|&i| RDNA2.decode(&b.code[i..]).is_ok_and(|d| d.inst == "EXP" && d.words == 2))
+        .map(|i| &b.code[i..i + 2])
+        .collect();
+    assert_eq!(ops.iter().filter(|o| **o == "EXP").count(), 2);
+    let compr: Vec<bool> = exps.iter().map(|w| w[0] & 1 << 10 != 0).collect();
+    assert!(compr.contains(&true) && compr.contains(&false), "one compressed export: {compr:?}");
+    for w in &exps {
+        if w[0] & 1 << 10 != 0 {
+            assert_eq!(w[0] & 0xf, 0xf, "EN");
+            assert_eq!((w[0] >> 4) & 0x3f, 0, "MRT0");
+        }
+    }
+    assert_eq!(ops.iter().filter(|o| **o == "V_CVT_PKRTZ_F16_F32").count(), 2, "{ops:?}");
+    if let Some(text) = llvm_mc(&b.code) {
+        assert!(!text.contains("warning") && !text.contains("invalid"), "llvm-mc rejects\n{text}");
+        assert!(text.lines().any(|l| l.contains("exp mrt0") && l.contains("compr")), "{text}");
+    }
+}

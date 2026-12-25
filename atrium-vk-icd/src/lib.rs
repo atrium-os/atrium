@@ -1590,6 +1590,8 @@ struct AtriumImage {
     /// shift (1 / 4 / 8 of the base for 1D / 2D / 3D).
     image_type:   u32, /* VkImageType */
     tiling:       u32, /* VkImageTiling (0=OPTIMAL, 1=LINEAR) */
+    /// A swapchain image: presented to another process, so never tiled.
+    wsi:          bool,
     device_dirty: bool,
     memory:        Option<u64>,
     memory_offset: u64,
@@ -8191,6 +8193,16 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                 rollback(&created);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            // Alpha-to-coverage has no hardware path yet (DB_ALPHA_TO_MASK
+            // stays 0 on both GPUs): refuse it rather than draw without it.
+            // SAFETY: `p_multisample_state` is null or a caller-owned `VkPipelineMultisampleStateCreateInfo`.
+            if !info.p_multisample_state.is_null()
+                && unsafe { (*info.p_multisample_state).alpha_to_coverage_enable } != 0
+            {
+                eprintln!("atrium-vk-icd: vkCreateGraphicsPipelines: alphaToCoverageEnable is not implemented yet");
+                rollback(&created);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             // SAFETY: `info` is a caller-owned `VkGraphicsPipelineCreateInfo` for this call.
             let Some((shaders, state, key_hash)) = (unsafe { build_tier2_pipeline_blob(dev, info) }) else {
                 eprintln!("atrium-vk-icd: vkCreateGraphicsPipelines: build_tier2_pipeline_blob returned None");
@@ -12013,6 +12025,7 @@ pub unsafe extern "C" fn vkCreateImage(
             width, height, depth, mip_levels, array_layers,
             samples: samples as u8,
             format, usage, image_type, tiling,
+            wsi: false,
             device_dirty: false,
             memory: None, memory_offset: 0,
             image_id: None,
@@ -12053,6 +12066,80 @@ pub unsafe extern "C" fn vkDestroyImage(
 ///
 /// `device` must be `VK_NULL_HANDLE` or a live `VkDevice` from `vkCreateDevice`.
 /// `p_requirements` must be null or point to a writable `VkMemoryRequirements`.
+/// `Some(is_8bpp)` when the image is sized as a 64 KiB tiled colour image
+/// (single-sample 2D, one mip and layer, above 64x64, a 4 or 8 bpp colour
+/// format): the host may tile it, and its memory requirement covers that.
+fn tiled_colour_candidate(img: &AtriumImage) -> Option<bool> {
+    let (is_color_4bpp, is_color_8bpp) = colour_tile_format(img.format);
+    (img.image_type == 1
+        && img.depth == 1
+        && img.samples <= 1
+        && img.width >= 64
+        && img.height >= 64
+        && (img.width > 64 || img.height > 64)
+        && img.mip_levels == 1
+        && img.array_layers == 1
+        && (is_color_4bpp || is_color_8bpp))
+        .then_some(is_color_8bpp)
+}
+
+/// `(4 bpp, 8 bpp)`: whether `format` is one of the colour formats sized
+/// for 64 KiB tiling.
+fn colour_tile_format(format: u32) -> (bool, bool) {
+    let raw_fmt = i32::try_from(format).ok().map(ash::vk::Format::from_raw);
+    let is_color_4bpp = matches!(
+        raw_fmt,
+        Some(
+            ash::vk::Format::R8G8B8A8_UNORM
+                | ash::vk::Format::R8G8B8A8_SNORM
+                | ash::vk::Format::R8G8B8A8_UINT
+                | ash::vk::Format::R8G8B8A8_SINT
+                | ash::vk::Format::R8G8B8A8_SRGB
+                | ash::vk::Format::B8G8R8A8_UNORM
+                | ash::vk::Format::B8G8R8A8_SRGB
+                | ash::vk::Format::A2B10G10R10_UNORM_PACK32
+                | ash::vk::Format::R16G16_UNORM
+                | ash::vk::Format::R16G16_SNORM
+                | ash::vk::Format::R16G16_UINT
+                | ash::vk::Format::R16G16_SINT
+                | ash::vk::Format::R16G16_SFLOAT
+                | ash::vk::Format::R32_UINT
+                | ash::vk::Format::R32_SINT
+                | ash::vk::Format::R32_SFLOAT
+                | ash::vk::Format::B10G11R11_UFLOAT_PACK32
+        )
+    );
+    let is_color_8bpp = matches!(
+        raw_fmt,
+        Some(
+            ash::vk::Format::R16G16B16A16_UNORM
+                | ash::vk::Format::R16G16B16A16_SNORM
+                | ash::vk::Format::R16G16B16A16_UINT
+                | ash::vk::Format::R16G16B16A16_SINT
+                | ash::vk::Format::R16G16B16A16_SFLOAT
+                | ash::vk::Format::R32G32_UINT
+                | ash::vk::Format::R32G32_SINT
+                | ash::vk::Format::R32G32_SFLOAT
+        )
+    );
+    (is_color_4bpp, is_color_8bpp)
+}
+
+/// The image-create usage the host sees: the Vulkan usage, the 3D marker,
+/// and `USAGE_DEVICE_PRIVATE_BIT` for an optimal-tiling image that is never
+/// presented and whose memory requirement covers 64 KiB tiling.
+fn wire_image_usage(img: &AtriumImage) -> u32 {
+    use aqueduct_gpu::payloads::ImageCreatePayload as P;
+    let mut u = img.usage & !(P::USAGE_TYPE_3D_BIT | P::USAGE_DEVICE_PRIVATE_BIT);
+    if img.image_type == 2 {
+        u |= P::USAGE_TYPE_3D_BIT;
+    }
+    if img.tiling == 0 && !img.wsi && tiled_colour_candidate(img).is_some() {
+        u |= P::USAGE_DEVICE_PRIVATE_BIT;
+    }
+    u
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vkGetImageMemoryRequirements(
     device:           VkDevice,
@@ -12113,51 +12200,8 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     }
                     let slices = u64::from(img.depth.max(img.array_layers).max(1));
                     let logical = one_layer.saturating_mul(slices);
-                    let raw_fmt = i32::try_from(img.format).ok().map(ash::vk::Format::from_raw);
-                    let is_color_4bpp = matches!(
-                        raw_fmt,
-                        Some(
-                            ash::vk::Format::R8G8B8A8_UNORM
-                                | ash::vk::Format::R8G8B8A8_SNORM
-                                | ash::vk::Format::R8G8B8A8_UINT
-                                | ash::vk::Format::R8G8B8A8_SINT
-                                | ash::vk::Format::R8G8B8A8_SRGB
-                                | ash::vk::Format::B8G8R8A8_UNORM
-                                | ash::vk::Format::B8G8R8A8_SRGB
-                                | ash::vk::Format::A2B10G10R10_UNORM_PACK32
-                                | ash::vk::Format::R16G16_UNORM
-                                | ash::vk::Format::R16G16_SNORM
-                                | ash::vk::Format::R16G16_UINT
-                                | ash::vk::Format::R16G16_SINT
-                                | ash::vk::Format::R16G16_SFLOAT
-                                | ash::vk::Format::R32_UINT
-                                | ash::vk::Format::R32_SINT
-                                | ash::vk::Format::R32_SFLOAT
-                                | ash::vk::Format::B10G11R11_UFLOAT_PACK32
-                        )
-                    );
-                    let is_color_8bpp = matches!(
-                        raw_fmt,
-                        Some(
-                            ash::vk::Format::R16G16B16A16_UNORM
-                                | ash::vk::Format::R16G16B16A16_SNORM
-                                | ash::vk::Format::R16G16B16A16_UINT
-                                | ash::vk::Format::R16G16B16A16_SINT
-                                | ash::vk::Format::R16G16B16A16_SFLOAT
-                                | ash::vk::Format::R32G32_UINT
-                                | ash::vk::Format::R32G32_SINT
-                                | ash::vk::Format::R32G32_SFLOAT
-                        )
-                    );
-                    if img.image_type == 1
-                        && img.depth == 1
-                        && img.width >= 64
-                        && img.height >= 64
-                        && (img.width > 64 || img.height > 64)
-                        && img.mip_levels == 1
-                        && img.array_layers == 1
-                        && (is_color_4bpp || is_color_8bpp)
-                    {
+                    let is_color_4bpp = colour_tile_format(img.format).0;
+                    if let Some(is_color_8bpp) = tiled_colour_candidate(&img) {
                         let bx = (img.width as u64).div_ceil(128);
                         let tile_h = if is_color_8bpp { 64 } else { 128 };
                         let by = (img.height as u64).div_ceil(tile_h);
@@ -12251,11 +12295,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
                         mip_levels:     img.mip_levels,
                         array_layers:   img.array_layers,
                         samples:        u32::from(img.samples),
-                        usage:          if img.image_type == 2 {
-                            img.usage | aqueduct_gpu::payloads::ImageCreatePayload::USAGE_TYPE_3D_BIT
-                        } else {
-                            img.usage
-                        },
+                        usage:          wire_image_usage(&img),
                     }).ok()
                 })
             })
@@ -26366,6 +26406,11 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
             return r;
         }
         images.push(handle);
+        if let Ok(mut i) = dev.images.lock() {
+            if let Some(img) = i.get_mut(&handle) {
+                img.wsi = true;
+            }
+        }
         if bind_swapchain_mem {
             let mut req = ash::vk::MemoryRequirements::default();
             vkGetImageMemoryRequirements(device, handle, &mut req);
@@ -31401,6 +31446,17 @@ devices: Vec::new(),
             .rasterization_state(&rast)
             .depth_stencil_state(&ds)
             .push_next(&mut dyn_rend_ci);
+        // Alpha-to-coverage is refused by name, not drawn without.
+        let ms_a2c = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .alpha_to_coverage_enable(true);
+        let gp_a2c = gp_ci.multisample_state(&ms_a2c);
+        let mut a2c_pipe: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateGraphicsPipelines(dev, 0, 1, (&gp_a2c as *const vk::GraphicsPipelineCreateInfo).cast(), std::ptr::null(), &mut a2c_pipe) },
+            VK_ERROR_INITIALIZATION_FAILED
+        );
+        assert_eq!(a2c_pipe, 0);
         let mut gfx_pipe: u64 = 0;
         assert_eq!(unsafe { vkCreateGraphicsPipelines(dev, 0, 1, (&gp_ci as *const vk::GraphicsPipelineCreateInfo).cast(), std::ptr::null(), &mut gfx_pipe) }, VK_SUCCESS);
 

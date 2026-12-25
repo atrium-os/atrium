@@ -1,0 +1,9 @@
+RADV_DEBUG=nodcc W3_GRAPHICS size=512 tris=1024 gpu_med_us=1980.66
+RADV_DEBUG=nodcc W3_GRAPHICS size=512 tris=1024 gpu_med_us=1980.26
+RADV_DEBUG=nodcc W3_GRAPHICS size=512 tris=1024 gpu_med_us=1979.72
+RADV_DEBUG=nobinning W3_GRAPHICS size=512 tris=1024 gpu_med_us=2136.24
+RADV_DEBUG=nobinning W3_GRAPHICS size=512 tris=1024 gpu_med_us=2135.42
+RADV_DEBUG=nobinning W3_GRAPHICS size=512 tris=1024 gpu_med_us=2136.40
+RADV_DEBUG=nodcc,nobinning W3_GRAPHICS size=512 tris=1024 gpu_med_us=2228.46
+RADV_DEBUG=nodcc,nobinning W3_GRAPHICS size=512 tris=1024 gpu_med_us=2134.80
+RADV_DEBUG=nodcc,nobinning W3_GRAPHICS size=512 tris=1024 gpu_med_us=2134.50
