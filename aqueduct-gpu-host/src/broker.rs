@@ -14,6 +14,12 @@
 //!   with `--transport stdin` and the broker's other arguments, for
 //!   development and tests only.
 //!
+//! With `AQUEDUCT_GPU_WORKER_DEVICE=minted` a jailed worker also gets a
+//! GPU device descriptor of its own at fd 3, minted for the client's uid
+//! from the control node, which only the broker can open. The worker's
+//! jail has no GPU node in its `/dev`. If the mint fails the client is
+//! refused.
+//!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
 
@@ -43,6 +49,8 @@ pub enum WorkerLaunch {
     Portcullisd {
         /// The worker bundle's app id.
         app: String,
+        /// Mint each worker a GPU device descriptor and pass it at fd 3.
+        device: bool,
     },
     /// This binary with these arguments (unconfined; development only).
     Unconfined {
@@ -73,7 +81,16 @@ impl WorkerLaunch {
                     None => log::warn!("broker: portcullisd's socket is missing; \
                                         every client is refused until it is there"),
                 }
-                Ok(WorkerLaunch::Portcullisd { app })
+                let device = match std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok().as_deref() {
+                    Some("minted") => true,
+                    Some("") | None => false,
+                    Some(other) => anyhow::bail!(
+                        "AQUEDUCT_GPU_WORKER_DEVICE={other}: expected minted or unset"),
+                };
+                if device {
+                    log::info!("broker: each worker gets a minted GPU device descriptor at fd 3");
+                }
+                Ok(WorkerLaunch::Portcullisd { app, device })
             }
             Some(other) => anyhow::bail!(
                 "AQUEDUCT_GPU_WORKER_LAUNCHER={other}: expected unconfined or unset"),
@@ -141,9 +158,9 @@ impl Proc {
                 drop(minted_gpu);
                 Ok(Proc::Child(child))
             }
-            WorkerLaunch::Portcullisd { app } => {
-                let _ = uid;
-                jail(app, instance, client.into())
+            WorkerLaunch::Portcullisd { app, device } => {
+                let minted = if *device { Some(mint(uid)?) } else { None };
+                jail(app, instance, client.into(), minted)
             }
         }
     }
@@ -169,9 +186,30 @@ impl Proc {
     }
 }
 
+/// A minted GPU device descriptor, closed here once it is passed on.
+type Minted = Box<dyn AsRawFd>;
+
+/// A GPU device descriptor for one client, from the control node.
+#[cfg(target_os = "freebsd")]
+fn mint(uid: u32) -> io::Result<Minted> {
+    // The driver files a client under this number; the unconfined
+    // launcher passes the client's uid too.
+    let client = i32::try_from(uid).map_err(|_| io::Error::other(format!("uid {uid} is out of range")))?;
+    let gpu = atrium_gpu::amd::GpuCtl::open()
+        .and_then(|ctl| ctl.client_open(client, 0, 100, atrium_gpu::amd::Quota::default()))
+        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}: {e}")))?;
+    Ok(Box::new(gpu))
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn mint(_uid: u32) -> io::Result<Minted> {
+    Err(io::Error::other("minting a GPU device descriptor needs the FreeBSD GPU driver"))
+}
+
 /// Ask portcullisd to run `app` as `instance` with `stdin` (the client
-/// socket) as its stdin. Same protocol as frescod's renderer jails.
-fn jail(app: &str, instance: &str, stdin: OwnedFd) -> io::Result<Proc> {
+/// socket) as its stdin and `device`, when given, at fd 3. Same protocol
+/// as frescod's renderer jails.
+fn jail(app: &str, instance: &str, stdin: OwnedFd, device: Option<Minted>) -> io::Result<Proc> {
     use portcullis_ipc::{read_response, round_trip, send_fds, write_request, Request, Response};
     let path = portcullis_ipc::resolve_socket_path()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "portcullisd's socket is not there"))?;
@@ -205,8 +243,11 @@ fn jail(app: &str, instance: &str, stdin: OwnedFd) -> io::Result<Proc> {
     // stdout and stderr both go to our stderr (the service log): a
     // worker prints nothing on stdout, and the broker's jail has no
     // /dev/null to offer.
-    send_fds(&s, &[stdin.as_raw_fd(), 2, 2])?;
-    drop(stdin);
+    match &device {
+        Some(d) => send_fds(&s, &[stdin.as_raw_fd(), 2, 2, d.as_raw_fd()])?,
+        None => send_fds(&s, &[stdin.as_raw_fd(), 2, 2])?,
+    }
+    drop((stdin, device));
     s.set_read_timeout(None)?;
     let exited = Arc::new(AtomicBool::new(false));
     {
