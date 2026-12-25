@@ -4430,7 +4430,8 @@ Review of 2de36fe (no High). Asked for and built:
     never answers an error after send-aways: `Preempted`
     passes through it.
     **C-L-11 (Medium, the reviewer's, on C-L-10; part one
-    built 2026-12-25, part two owed):** C-L-10 lived in the trap
+    built 2026-12-25 and reviewed: accepted; part two built
+    the same day, not reviewed):** C-L-10 lived in the trap
     layer, which no check among cores runs. Part one, built:
     `run_unsettled` looks for threads that other cores can no
     longer run after a refused call as well, and a refused call
@@ -4440,10 +4441,28 @@ Review of 2de36fe (no High). Asked for and built:
     silently in another trap, and `Pending.late` is a choice
     about the status word. The same directed test plants it: a
     call that answers and then returns an error is `Corrupt`;
-    with the old wrapper it is a plain refusal. Part two, owed
-    as the next change set before more trap work: drive
-    `columen/kernel/src/call.rs` itself among several cores in
-    a lockstep walk, instead of closures that repeat its lines.
+    with the old wrapper it is a plain refusal. Part two, as
+    the reviewer set it out (several machines over one kernel,
+    one for each core): `columen/kernel/tests/boot.rs` has a
+    world of three threads on two cores with a machine each
+    (`two_cores`), the directed case of C-L-10 through
+    `entered` and `waited`
+    (`an_answer_from_another_core_stops_the_server_before_the_call_returns`:
+    core 1 waits, core 0 is interrupted and stops the server,
+    then the status is the receive's error with `REPLIED`),
+    and a walk, `the_traps_among_two_cores_never_stop_the_machine`:
+    120 worlds of 250 steps, about 12,900 traps (Call, Recv,
+    ReplyRecv with deadlines of nought, soon and never, Yield,
+    the server's time unbound and bound, Suspend, Resume) and
+    interrupts (the other core's and the timer's), with time
+    passing; 64 calls waited for the other core, 278 answers
+    had a refused receive. It compares with no model: the
+    kernel's own stops are its checks, and it asserts that it
+    came through those states. With the old `ReplyRecv` planted
+    back it stops in world 5. Weak points: no model beside it,
+    so a wrong answer that breaks no kernel check passes; two
+    cores and three threads; no Signal or notification in it;
+    one endpoint.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one
