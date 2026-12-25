@@ -10022,11 +10022,12 @@ mod hw {
                                         continue;
                                     };
                                     let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = st.ensure_blit_kernel()?;
+                                    log::info!("blit path=gpu src={src_kind:?} dst={dst_kind:?} layers={}", reg.src_layer_count);
                                     for layer_off in 0..reg.src_layer_count {
-                                        let (src_desc, _, _) =
-                                            st.blit_image_desc(src_id, reg.src_mip, reg.src_base_layer + layer_off, src_fmt, false)?;
-                                        let (dst_desc, _, _) =
-                                            st.blit_image_desc(dst_id, reg.dst_mip, reg.dst_base_layer + layer_off, store_fmt, true)?;
+                                        let src_layer = reg.src_base_layer.checked_add(layer_off).ok_or("Blit src layer overflow")?;
+                                        let dst_layer = reg.dst_base_layer.checked_add(layer_off).ok_or("Blit dst layer overflow")?;
+                                        let (src_desc, _, _) = st.blit_image_desc(src_id, reg.src_mip, src_layer, src_fmt, false)?;
+                                        let (dst_desc, _, _) = st.blit_image_desc(dst_id, reg.dst_mip, dst_layer, store_fmt, true)?;
                                         let mut bound = BoundDescriptors::default();
                                         bound.images.insert((0, 0), (1, ImageUsage::Sampled));
                                         bound.images.insert((0, 1), (2, ImageUsage::Storage));
@@ -10086,6 +10087,9 @@ mod hw {
                                             [0; 3],
                                         )?;
                                         last_compute_state = None;
+                                        // The ring may have wrapped above, so the
+                                        // client's cached table slot may be ours now.
+                                        last_compute_desc_table = None;
                                         comp_has_work = true;
                                         comp_flushed = false;
                                         comp_wrote_image = true;
@@ -10095,9 +10099,10 @@ mod hw {
                                     comp_flushed = true;
                                     continue;
                                 }
+                                log::info!("blit path=cpu src={src_kind:?} dst={dst_kind:?} layers={}", reg.src_layer_count);
                                 for layer_off in 0..reg.src_layer_count {
-                                    let src_layer = reg.src_base_layer + layer_off;
-                                    let dst_layer = reg.dst_base_layer + layer_off;
+                                    let src_layer = reg.src_base_layer.checked_add(layer_off).ok_or("Blit src layer overflow")?;
+                                    let dst_layer = reg.dst_base_layer.checked_add(layer_off).ok_or("Blit dst layer overflow")?;
                                     let (_, full_src) = st.read_target_subresource_rect(
                                         src_id, reg.src_mip, src_layer, 0, 0, sw, sh,
                                     )?;
@@ -10392,6 +10397,7 @@ mod hw {
                                     [0; 3],
                                 )?;
                                 last_compute_state = None;
+                                last_compute_desc_table = None;
                                 comp_has_work = true;
                                 comp_flushed = false;
                                 comp_wrote_image = true;
