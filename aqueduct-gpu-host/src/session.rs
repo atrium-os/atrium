@@ -879,6 +879,7 @@ impl Session {
                             self.table.insert_shader(id, ShaderRecord {
                                 bytecode_hash: req.bytecode_hash,
                                 tier2_id: None,
+                                tier2_error: None,
                                 spirv: Vec::new(),
                             });
                             (ShaderResolveStatus::Hit, Some(id))
@@ -1062,19 +1063,19 @@ impl Session {
         // capable shaders with shaders we can't AOT compile yet
         // (vec3 perf paths, uncommon opcodes, etc.) without
         // breaking the upload contract.
-        let tier2_id = if matches!(req.kind, ShaderKind::SpirV) {
+        let (tier2_id, tier2_error) = if matches!(req.kind, ShaderKind::SpirV) {
             match &self.tier2_registry {
                 Some(reg) => match reg.register(&req.bytecode) {
-                    Ok(id) => Some(id),
+                    Ok(id) => (Some(id), None),
                     Err(e) => {
                         log::warn!("Tier-2 compile failed (shader still accepted): {e}");
-                        None
+                        (None, Some(format!("{e}")))
                     }
                 },
-                None => None,
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let local = ((req.bytecode_hash[0] as u32) << 20)
@@ -1098,6 +1099,7 @@ impl Session {
         self.table.insert_shader(shader_id, ShaderRecord {
             bytecode_hash: req.bytecode_hash,
             tier2_id,
+            tier2_error,
             spirv: retained_spirv,
         });
         let resp = ShaderUploadResponse {
@@ -1113,6 +1115,20 @@ impl Session {
         if let Err(why) = ResourceTable::validate_namespace(req.pipeline_id) {
             self.send_validation_err(OP_GPU_PIPELINE_CREATE, Some(req.pipeline_id), why)?;
             return Ok(());
+        }
+
+        if self.backend.executes_tier2_shaders() {
+            let failed = req.shaders.iter().find_map(|sid| {
+                self.table.get_shader(*sid).and_then(|r| r.tier2_error.clone())
+            });
+            if let Some(why) = failed {
+                self.send_validation_err(
+                    OP_GPU_PIPELINE_CREATE,
+                    Some(req.pipeline_id),
+                    &format!("a shader of this pipeline did not compile for the CPU executor: {why}"),
+                )?;
+                return Ok(());
+            }
         }
 
         use aqueduct_gpu::payloads::PipelineKind;

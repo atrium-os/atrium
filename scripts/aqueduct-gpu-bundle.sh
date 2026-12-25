@@ -32,6 +32,10 @@ version = "1"
 entry = "bin/aqueduct-gpu-worker"
 commands = ["bin/atrium-spv-compile"]
 
+# renderer plus starting its bundled compiler (etc/jaild.policy.toml).
+[capabilities]
+syscalls = "gpu-executor"
+
 [resources]
 memory = "1G"
 cpu = 100

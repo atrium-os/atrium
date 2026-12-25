@@ -93,6 +93,12 @@ app SPIR-V unsandboxed and should stay a development option. Not yet run on Free
 
 (Update: in the amd64 VM, `--sandbox-check` exits 0 and the per-app workers compile through the sandboxed compiler.)
 
+(Update 2026-12-25: the system call filter put the executor in the `renderer` class, which
+denies `rfork`, so a jailed executor could not start the compiler, and frames came out flat.
+Shankar kept this section's design: the bundle's manifest names the class `gpu-executor`,
+which is `renderer` plus starting a child (jail-sysfil.md §5.1). A failed compile now also
+fails the pipeline, so the app sees it (tier2-renderer.md D3).)
+
 ## 4. Jail the executor (step 3): done, one jail per app
 
 One `aqueduct-gpu-host` used to serve every app, and frames name resources by raw,

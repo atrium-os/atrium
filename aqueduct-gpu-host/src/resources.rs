@@ -155,6 +155,10 @@ pub struct ShaderRecord {
     /// compile (the upload still succeeds; only Tier-2
     /// execution is unavailable).
     pub tier2_id: Option<crate::tier2_registry::Tier2ShaderId>,
+    /// Why the Tier-2 compile of this shader failed, when it ran and
+    /// failed; a backend that executes Tier-2 code refuses a pipeline
+    /// that uses it, so the client sees the failure.
+    pub tier2_error: Option<String>,
     /// Raw (validated/annotated) SPIR-V bytecode, retained so a
     /// hardware backend (Tier-3 / MoltenVK) can build a `VkPipeline`
     /// from it at pipeline-create. Empty for non-SPIR-V shaders.

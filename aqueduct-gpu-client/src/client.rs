@@ -678,6 +678,19 @@ impl GpuClient {
         let req = WaitFencePayload { fence_id, timeout_ns };
         self.send(OP_GPU_WAIT_FENCE, flag::RESPONSE_EXPECTED, &req)?;
         let resp: WaitFenceResponse = self.recv_response(OP_GPU_WAIT_FENCE)?;
+        // An unchecked session reports a refused pipeline only as an async
+        // event; the work this fence covers ran without it, so the wait fails.
+        if let Some(i) = self.pending_events.iter().position(|e| {
+            matches!(e, GpuEvent::ValidationErr(v) if v.opcode == OP_GPU_PIPELINE_CREATE)
+        }) {
+            if let Some(GpuEvent::ValidationErr(v)) = self.pending_events.remove(i) {
+                return Err(GpuClientError::Validation {
+                    opcode: v.opcode,
+                    resource_id: v.resource_id,
+                    diagnostic: v.diagnostic,
+                });
+            }
+        }
         Ok(resp.signalled)
     }
 

@@ -1664,6 +1664,19 @@ mod tests {
         for need in ["fork", "wait4", "execve", "ptrace", "ktrace", "procctl"] {
             assert!(dev.split(',').any(|s| s == need), "develop lacks {need}");
         }
+        // The GPU executor starts its bundled compiler and nothing more: no
+        // tty control, no network families beyond unix.
+        let gx = p.sysfil.resolve("gpu-executor").unwrap();
+        let gxs = gx.syscalls.unwrap();
+        for need in ["rfork", "wait4", "execve", "cap_enter"] {
+            assert!(gxs.split(',').any(|s| s == need), "gpu-executor lacks {need}");
+        }
+        for never in ["ptrace", "ktrace", "procctl", "setsid"] {
+            assert!(!gxs.split(',').any(|s| s == never), "gpu-executor allows {never}");
+        }
+        assert_eq!(gx.families.as_deref(), Some("unix"));
+        let renderer = p.sysfil.resolve("renderer").unwrap().syscalls.unwrap();
+        assert!(!renderer.split(',').any(|s| s == "rfork"), "renderer may fork");
         let term = p.sysfil.resolve("terminal").unwrap().syscalls.unwrap();
         for need in ["fork", "vfork", "wait4"] {
             assert!(term.split(',').any(|s| s == need), "terminal lacks {need}");
