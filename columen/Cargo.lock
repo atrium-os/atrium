@@ -47,6 +47,7 @@ dependencies = [
  "columen-abi",
  "columen-core",
  "columen-hal",
+ "columen-kernel",
  "columen-model",
 ]
 

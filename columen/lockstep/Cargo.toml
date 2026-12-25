@@ -13,4 +13,5 @@ workspace = true
 columen-abi = { path = "../abi" }
 columen-core = { path = "../core", features = ["free-dispatch", "test-memory"] }
 columen-hal = { path = "../hal" }
+columen-kernel = { path = "../kernel" }
 columen-model = { path = "../model" }

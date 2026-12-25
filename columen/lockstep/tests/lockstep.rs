@@ -972,6 +972,10 @@ impl World {
                 seen: CoreSeen::default(),
                 core: 0,
                 log: Vec::new(),
+                traps: false,
+                trapped: [None; CORES],
+                by_trap: 0,
+                unfound: 0,
             }));
             // Every core of these worlds runs.
             for core in 0..CORES {
@@ -2123,10 +2127,18 @@ impl World {
         let n = self.messages;
         let long = self.longs && sender.is_some() && n.is_multiple_of(2);
         let words = if long { 7 + (n * 37) % 234 } else { n % 7 };
-        let tag = columen_core::Message {
+        let mut tag = columen_core::Message {
             info: (n & 0xffff) | (words << 16),
             words: [say[0], n, !n, say[1], say[2], say[3]],
         };
+        // A trap carries the words its header counts and no more:
+        // what the registers hold beyond is not the receiver's to
+        // see. The thread sets every register all the same.
+        if self.cored.as_deref().is_some_and(|c| c.traps) {
+            for word in tag.words.iter_mut().skip(words as usize) {
+                *word = 0;
+            }
+        }
         let frame = sender.and_then(|t| self.model.thread_buffer(t));
         if let (true, Some(frame)) = (long, frame) {
             let base = self.headers[&frame.0].body(self.kernel.mem()).unwrap();
@@ -3321,8 +3333,20 @@ impl World {
         assert_eq!((names.via, names.by), (via, by), "capabilities: {ctx}");
         assert_eq!(names.items, items, "items: {ctx}");
         assert_eq!(names.into, into, "slots: {ctx}");
+        // By the kinds there are: a trap of a thread with no buffer
+        // accepts "every kind" as the kernel writes it, bits of
+        // kinds that do not exist among them.
+        let mut kinds = columen_core::Kinds::NONE;
+        for kind in ALL_KINDS.map(kind_of) {
+            if names.accept.kinds.contains(kind) {
+                kinds = kinds.with(kind);
+            }
+        }
         assert_eq!(
-            names.accept,
+            columen_core::Accept {
+                kinds,
+                ..names.accept
+            },
             accept.map_or(
                 columen_core::Accept {
                     moved: false,
@@ -3719,6 +3743,39 @@ struct Hw {
     plant_interrupts_kept: bool,
     /// The real hardware layer, told everything the kernel says here.
     under: Option<Under>,
+    /// For an entry by the trap code (`columen_kernel::call`): the
+    /// core that entered and the time it reads.
+    entering: usize,
+    now: u64,
+    /// Interrupts the trap code said were handled.
+    handled: u64,
+}
+
+/// What the trap code asks of a core's hardware. The registers of
+/// the thread that entered are the hardware layer's own machine's,
+/// which is told everything the kernel says here.
+impl columen_kernel::call::Enters for Hw {
+    fn time(&self) -> u64 {
+        self.now
+    }
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+        self.under.as_mut()?.machines[self.entering].registers_mut()
+    }
+    fn handled(&mut self) {
+        self.handled += 1;
+    }
+    fn path_stands(&mut self, group: u16) -> bool {
+        panic!("a trap asked whether the path of group {group} stands")
+    }
+    // Nothing new: what the IOMMU has answered the harness tells
+    // the kernel itself.
+    fn answered(&self) -> u64 {
+        0
+    }
+    // As the calls the harness makes without the trap code.
+    fn steps(&self) -> u32 {
+        4
+    }
 }
 
 /// What an x86-64 processor was told, as the hardware layer's
@@ -3742,6 +3799,9 @@ struct Told {
     /// been made into something else since: what the processor's own
     /// mark in the area would say.
     saved: HashSet<u64>,
+    /// The words the machine stored: a thread's general registers,
+    /// where the thread keeps them.
+    words: HashMap<u64, u64>,
 }
 
 impl columen_hal::x86_64::Cpu for Told {
@@ -3771,10 +3831,14 @@ impl columen_hal::x86_64::Cpu for Told {
         self.did.push(Did::Fill);
     }
     fn load_word(&self, at: u64) -> u64 {
-        u64::from(self.saved.contains(&at.wrapping_sub(520)))
+        match self.words.get(&at) {
+            Some(word) => *word,
+            None => u64::from(self.saved.contains(&at.wrapping_sub(520))),
+        }
     }
     fn store_word(&mut self, at: u64, word: u64) {
         self.did.push(Did::Store(at, word));
+        self.words.insert(at, word);
     }
     fn load_register(&self, unit: u64, offset: u64) -> u64 {
         self.load_word(unit + offset)
@@ -4164,6 +4228,18 @@ impl Hardware for Hw {
             match into {
                 Some(thread) => {
                     let area = Under::area(mem, thread);
+                    // The registers of a thread that entered by a
+                    // trap go where the thread keeps them.
+                    let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+                    let (stores, did): (Vec<Did>, Vec<Did>) =
+                        did.into_iter().partition(|d| matches!(d, Did::Store(..)));
+                    assert!(stores.is_empty() || stores.len() == 20, "core {core}");
+                    for d in stores {
+                        assert!(
+                            matches!(d, Did::Store(at, _) if (kept..kept + 160).contains(&at)),
+                            "core {core}: {d:?} for registers"
+                        );
+                    }
                     assert_eq!(did, [Did::Save(area, UNDER_MASK)], "core {core}");
                     let key = (thread.at().raw(), thread.born(mem).unwrap());
                     under.saved.insert(key, area);
@@ -4212,6 +4288,18 @@ impl Hardware for Hw {
         let has = thread.message(mem).unwrap();
         self.delivered
             .push((thread.at().raw(), answer.is_ok(), has));
+        if let Some(under) = &mut self.under {
+            // Into the registers the machine has for the thread, or
+            // where the thread keeps them: nowhere else.
+            let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+            let did = under.told(core as usize, |m| m.deliver(mem, core, thread, answer));
+            for d in did {
+                assert!(
+                    matches!(d, Did::Store(at, _) if (kept..kept + 160).contains(&at)),
+                    "core {core}: {d:?} for an answer"
+                );
+            }
+        }
     }
 
     fn registers_ok(_: &[u64]) -> bool {
@@ -4331,6 +4419,15 @@ struct Cored {
     /// The core `apply` calls as.
     core: usize,
     log: Vec<String>,
+    /// Whether the message calls of this world are made as traps,
+    /// by the kernel's own trap code.
+    traps: bool,
+    /// The trap of each core that waits: what the trap code keeps
+    /// of it, the thread that made it and where.
+    trapped: [Option<(columen_kernel::call::Pending, Header, u64)>; CORES],
+    by_trap: u64,
+    /// `Call` traps on a capability that was not found.
+    unfound: u64,
 }
 
 impl Cored {
@@ -4998,6 +5095,193 @@ impl World {
 
     /// One call by one core, in both. `None` if the core is waiting in
     /// the kernel (it makes no call) or the world does not do the call.
+    /// A message call made as a trap: the registers as the ABI says
+    /// a thread sets them, the trap from the thread's trap page, and
+    /// the kernel's own trap code (`columen_kernel::call::entered`)
+    /// over this harness's hardware. What it came to is read back
+    /// from the thread's registers, as the thread would read it.
+    fn trapped(&mut self, core: usize, op: &Op, tag: columen_core::Message) -> Result<Ran, Stop> {
+        use columen_abi::x86_64::{CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
+        use columen_abi::Trap;
+        let actor = self.actor.expect("a core that calls runs a thread");
+        let thread = self.headers[&actor.0];
+        assert_eq!(
+            self.kernel.running(core as u32).unwrap().thread,
+            Some(thread.at().raw())
+        );
+        let space = self.kernel.running(core as u32).unwrap().space;
+        let space = self.headers.values().find(|h| Some(h.at().raw()) == space);
+        let space = space.expect("a thread that traps has a space");
+        let page = space.trap_page(self.kernel.mem()).unwrap();
+        let base = page.expect("a thread that traps has a trap page").address;
+        let mut r = columen_hal::registers::Registers {
+            general: [0; 16],
+            instruction: base + 2,
+            flags: 2,
+            fs_base: 0,
+            gs_base: 0,
+        };
+        let mut set = |which: columen_abi::x86_64::Register, word: u64| {
+            r.general[usize::from(which.raw())] = word;
+        };
+        let message = |set: &mut dyn FnMut(columen_abi::x86_64::Register, u64)| {
+            // Every register is set; those past the header's count
+            // hold what is nobody's to see.
+            set(INFO, tag.info);
+            let counted = columen_abi::MessageInfo::from_raw(tag.info)
+                .unwrap()
+                .words();
+            for (i, (which, word)) in WORDS.into_iter().zip(tag.words).enumerate() {
+                let stale = 0x5eed_0000 + i as u64;
+                set(
+                    which,
+                    if i < usize::from(counted) {
+                        word
+                    } else {
+                        stale
+                    },
+                );
+            }
+        };
+        match *op {
+            Op::CallUntil(via, deadline) => {
+                set(TRAP, Trap::Call.raw());
+                set(CAPABILITY, addr(via).raw());
+                set(TIMEOUT, deadline);
+                message(&mut set);
+            }
+            Op::RecvUntil(at, reply, deadline) => {
+                set(TRAP, Trap::Recv.raw());
+                set(CAPABILITY, addr(at).raw());
+                set(SECOND, addr(reply).raw());
+                set(TIMEOUT, deadline);
+            }
+            Op::ReplyRecv(by, at, deadline) => {
+                set(TRAP, Trap::ReplyRecv.raw());
+                set(CAPABILITY, addr(by).raw());
+                set(SECOND, addr(at).raw());
+                set(TIMEOUT, deadline);
+                message(&mut set);
+            }
+            ref other => panic!("{other:?} has no trap here"),
+        }
+        let cored = self.cored.as_deref_mut().unwrap();
+        for other in 0..CORES as u32 {
+            assert!(self.kernel.has_started(other).unwrap(), "core {other}");
+        }
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+        cored.by_trap += 1;
+        trap_seen(0);
+        let went = columen_kernel::call::entered(
+            &mut self.kernel,
+            &mut cored.hw,
+            core as u32,
+            CORES as u32,
+            columen_kernel::trap::Entry::Call,
+            |_, _| false,
+        )
+        .map_err(Stop::Fault)?;
+        self.went(core, went, (thread, base))
+    }
+
+    /// What a trap came to, from where the trap code left the core
+    /// and from the registers of the thread that made it.
+    fn went(
+        &mut self,
+        core: usize,
+        went: columen_kernel::call::Went,
+        (thread, base): (Header, u64),
+    ) -> Result<Ran, Stop> {
+        use columen_kernel::call::Went;
+        let cored = self.cored.as_deref_mut().unwrap();
+        match went {
+            Went::Waiting(pending) => {
+                cored.trapped[core] = Some((pending, thread, base));
+                trap_seen(5);
+                return Ok(Ran::Waiting);
+            }
+            Went::Back | Went::Idle => {}
+            other => panic!("core {core}: the trap went {other:?}"),
+        }
+        // On the core still if the thread goes on; where the thread
+        // keeps them otherwise.
+        cored.hw.entering = core;
+        let under = cored.hw.under.as_mut().unwrap();
+        let r = match under.machines[core].registers_mut() {
+            Some(r) => *r,
+            None => {
+                let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+                let cpu = under.machines[core].cpu_mut();
+                let words: Vec<u64> = (0..20u64)
+                    .map(|i| {
+                        let at = kept.raw() + i * 8;
+                        *cpu.words.get(&at).expect("registers that were saved")
+                    })
+                    .collect();
+                columen_hal::registers::from_words(&words).unwrap()
+            }
+        };
+        // A thread that was stopped before its trap makes it again.
+        if r.instruction == base {
+            trap_seen(4);
+            return Ok(Ran::Stopped);
+        }
+        assert_eq!(r.instruction, base + 2, "core {core}");
+        let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
+        let (status, replied) = (
+            status & !columen_abi::REPLIED,
+            status & columen_abi::REPLIED != 0,
+        );
+        let error = u16::try_from(status)
+            .ok()
+            .and_then(columen_abi::Error::from_raw);
+        match (status, error) {
+            (0, _) => {
+                trap_seen(1);
+                Ok(Ran::Done)
+            }
+            (_, Some(columen_abi::Error::Preempted)) => {
+                trap_seen(3);
+                Ok(Ran::Preempted)
+            }
+            // The answer went and the receive was refused: the call
+            // was made.
+            (_, Some(_)) if replied => {
+                cored.hw.late += 1;
+                trap_seen(7);
+                Ok(Ran::Done)
+            }
+            (_, Some(e)) => {
+                trap_seen(2);
+                Err(Stop::Refused(e))
+            }
+            (_, None) => panic!("core {core}: status {status:#x}"),
+        }
+    }
+
+    /// The core looks again at a trap that waits.
+    fn waited(
+        &mut self,
+        core: usize,
+        (pending, thread, base): (columen_kernel::call::Pending, Header, u64),
+    ) -> Result<Ran, Stop> {
+        let cored = self.cored.as_deref_mut().unwrap();
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        trap_seen(6);
+        let went = columen_kernel::call::waited(
+            &mut self.kernel,
+            &mut cored.hw,
+            core as u32,
+            CORES as u32,
+            pending,
+        )
+        .map_err(Stop::Fault)?;
+        self.went(core, went, (thread, base))
+    }
+
     fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
         // A core that waits makes no call, and neither does one that
         // has set its idle word.
@@ -5047,9 +5331,45 @@ impl World {
             Ok(outcome) => outcome,
             Err(e) => panic!("the joined model: {e:?} on {op:?}"),
         };
-        let k = self
-            .kernel
-            .run_with(core as u32, &mut cored.hw, kernel_side);
+        // A core that runs no thread has nothing that traps: the
+        // call is refused as the harness makes it.
+        // And the `Call` trap on a capability that is no endpoint is
+        // a method of that object, by the label: no message call.
+        // On one that is not found the trap refuses with what the
+        // lookup found wrong, before anything the message call would
+        // refuse for (a deadline of nought, say): there both must
+        // refuse, and which error it is the model does not say.
+        let mut unfound = false;
+        let method = match (op, self.actor) {
+            (Op::CallUntil(via, _), Some(actor)) => {
+                let k = &self.kernel;
+                let cap = k
+                    .thread_root(self.headers[&actor.0])
+                    .ok()
+                    .flatten()
+                    .and_then(|root| k.resolve(root, addr(*via), columen_core::Reach::Use).ok())
+                    .and_then(|name| k.slot(name).ok())
+                    .and_then(|at| k.cap(at).ok().flatten());
+                unfound = cap.is_none_or(|c| c.zombie);
+                cap.is_some_and(|c| !c.zombie && c.kind != ObjectType::Endpoint)
+            }
+            _ => false,
+        };
+        let by_trap = cored.traps
+            && self.actor.is_some()
+            && !method
+            && matches!(
+                op,
+                Op::CallUntil(..) | Op::RecvUntil(..) | Op::ReplyRecv(..)
+            );
+        let k = if by_trap {
+            drop(kernel_side);
+            self.trapped(core, op, tag)
+        } else {
+            self.kernel
+                .run_with(core as u32, &mut cored.hw, kernel_side)
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
         let k_answer: Result<JoinOutcome, &'static str> = match k {
             Ok(Ran::Done) => Ok(JoinOutcome::Done),
             Ok(Ran::Preempted) => Ok(JoinOutcome::Preempted),
@@ -5063,10 +5383,19 @@ impl World {
             JoinOutcome::Refused(e) => Err(model_error_name(e)),
             other => Ok(other),
         };
-        assert_eq!(
-            m_answer, k_answer,
-            "model and kernel answer differently to {op:?} by core {core}"
-        );
+        if by_trap && unfound {
+            assert!(
+                m_answer.is_err() && k_answer.is_err(),
+                "{m_answer:?} and {k_answer:?} to {op:?} by core {core}"
+            );
+            cored.unfound += 1;
+            trap_seen(8);
+        } else {
+            assert_eq!(
+                m_answer, k_answer,
+                "model and kernel answer differently to {op:?} by core {core}"
+            );
+        }
         cored.say(format!("  {m:?}"));
         cored.seen.calls += 1;
         if let Some(t) = on_reserve {
@@ -5997,7 +6326,15 @@ impl World {
             Err(JoinError::NotEnabled) => JoinOutcome::Waiting,
             other => panic!("{other:?} from a resume"),
         };
-        let k = match self.kernel.retire(core as u32, &mut cored.hw).unwrap() {
+        let ran = match cored.trapped[core].take() {
+            Some(waits) => match self.waited(core, waits) {
+                Ok(ran) => ran,
+                Err(e) => panic!("core {core} looks again at its trap: {e:?}"),
+            },
+            None => self.kernel.retire(core as u32, &mut cored.hw).unwrap(),
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        let k = match ran {
             Ran::Done => JoinOutcome::Done,
             Ran::Preempted => JoinOutcome::Preempted,
             Ran::Waiting => JoinOutcome::Waiting,
@@ -11537,8 +11874,15 @@ fn run_world_in(booted: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId, ObjId) 
 /// elsewhere is taken. Returns the first and the fourth CNode.
 fn trap_world(dispatch: Option<bool>) -> (Box<World>, ObjId, ObjId) {
     let (mut w, a, _, _, d) = run_world();
+    trap_page(&mut w, a, d, dispatch);
+    (w, a, d)
+}
+
+/// The page of trap stubs of [`trap_world`], in a world made by
+/// [`run_world`].
+fn trap_page(w: &mut World, a: ObjId, d: ObjId, dispatch: Option<bool>) {
     let (space, stubs, ticket) = (slot(a, 4), slot(d, 4), slot(d, 5));
-    let leaf = object(&w, slot(d, 3));
+    let leaf = object(w, slot(d, 3));
     for op in [
         Op::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
@@ -11556,7 +11900,60 @@ fn trap_world(dispatch: Option<bool>) -> (Box<World>, ObjId, ObjId) {
         let op = Op::SetTrapPage(space, stubs, dispatch);
         assert_eq!(w.apply(&op), Ok(true), "{op:?}");
     }
-    (w, a, d)
+}
+
+/// The message calls made as traps (review finding C-L-12, half a):
+/// the registers set as the ABI says, the kernel's own trap code
+/// entered, and the model beside it as for every other call. A
+/// client calls, the server answers and receives in one trap with
+/// nobody to receive from, and the client has its answer.
+#[test]
+fn message_calls_made_as_traps_come_to_what_the_model_says() {
+    let (mut w, a, _, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    let free: Vec<SlotRef> = (0..8)
+        .map(|i| slot(c, i))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    for (kind, dst) in [(Kind::Endpoint, free[0]), (Kind::Reply, free[1])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (client, server) = (slot(a, 0), slot(a, 1));
+    assert!(w.dispatch(1, server));
+    assert_eq!(
+        by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(0, client));
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(1, server));
+    assert_eq!(
+        by(&mut w, 1, Op::ReplyRecv(reply, ep, 0)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.cored().hw.late, 1);
+    assert!(w.dispatch(0, client));
+    // Nobody receives: the client's next call waits in the queue.
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.cored().by_trap, 4);
 }
 
 /// A trap is a kernel call only when the whole trap instruction lies
@@ -12180,6 +12577,27 @@ fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
 /// the kernel.)
 #[test]
 fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() {
+    answer_from_elsewhere();
+    refusal_after_a_removal();
+}
+
+/// The same with every message call made as a trap: the trap that
+/// answers waits for the core whose thread it stopped, the trap code
+/// looks again when that core has answered, and the status says the
+/// answer went and what the receive was refused for. With the trap's
+/// rule gone (C-L-10) the refusal follows a removal, and the kernel
+/// stops.
+#[test]
+fn an_answer_by_a_trap_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() {
+    BY_TRAPS.set(true);
+    answer_from_elsewhere();
+    let seen = TRAPS_SEEN.get();
+    assert!(seen[5] == 1 && seen[6] > 0 && seen[7] == 1, "{seen:?}");
+}
+
+/// A third thread answers for a server that runs on lent time on
+/// another core, and only looks for the next caller.
+fn answer_from_elsewhere() {
     let (mut w, reply, ep, third, (client_id, server_id), lent) = lent_elsewhere();
     // A third thread answers for it and only looks for the next.
     assert!(w.dispatch(2, third));
@@ -12188,20 +12606,25 @@ fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() 
         by(&mut w, 2, Op::ReplyRecv(reply, ep, 0)),
         JoinOutcome::Waiting
     );
-    assert_eq!(w.cored().hw.late, late + 1);
+    // A trap's status is the thread's to read when the trap is
+    // over: after the core has looked again.
+    assert_eq!(w.cored().hw.late, late + u64::from(!BY_TRAPS.get()));
     assert_eq!(w.kernel.record(2).unwrap().threads, 1);
     assert_eq!(w.model.sched_of(client_id), Some(lent));
     assert_eq!(w.model.sched_of(server_id), None);
     assert!(w.model.lent_of(lent).is_none());
     assert!(w.serve(1) && w.serve(0));
     assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    assert_eq!(w.cored().hw.late, late + 1);
     assert!(w.kernel.running(1).unwrap().thread.is_none());
+}
 
-    // The structure behind it (C-L-11): a call that took from a
-    // thread on another core and is then refused all the same is the
-    // kernel's own fault, and stops the machine instead of leaving
-    // that thread to run on untold.
-    let (mut w, _, _, third, _, _) = lent_elsewhere();
+/// The structure behind it (C-L-11): a call that took from a thread
+/// on another core and is then refused all the same is the kernel's
+/// own fault, and stops the machine instead of leaving that thread
+/// to run on untold.
+fn refusal_after_a_removal() {
+    let (mut w, reply, _, third, _, _) = lent_elsewhere();
     assert!(w.dispatch(2, third));
     let name = w.name(SlotRef {
         cnode: third.cnode,
@@ -12226,7 +12649,11 @@ fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() 
 /// two threads and the lent SchedContext.
 #[allow(clippy::type_complexity)]
 fn lent_elsewhere() -> (Box<World>, A, A, SlotRef, (ObjId, ObjId), ObjId) {
-    let (mut w, a, _, c, _) = run_world();
+    let (mut w, a, _, c, d) = run_world();
+    if BY_TRAPS.get() {
+        trap_page(&mut w, a, d, Some(false));
+        w.cored_mut().traps = true;
+    }
     let free: Vec<SlotRef> = (0..8)
         .map(|i| slot(c, i))
         .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
@@ -14090,6 +14517,113 @@ fn reserves_among_three_cores_go_alike_in_both() {
     deadline_walk(false, false, false, (true, true));
 }
 
+/// What the trap code asks of a core's hardware, as the hardware
+/// layer's own machine gives it (the harness's hardware gives the
+/// registers through that machine, and the rest by itself): the
+/// processor's time, the end of an interrupt told to the interrupt
+/// controller, nothing to read for a machine given no IOMMU and no
+/// watched words, and the kernel's own count of steps.
+#[test]
+fn the_machine_gives_the_trap_code_what_it_asks() {
+    use columen_kernel::call::Enters;
+    let mut under = Under::new();
+    let m = &mut under.machines[1];
+    assert_eq!(Enters::time(m), 0);
+    assert!(Enters::registers_mut(m).is_none());
+    let r = columen_hal::registers::Registers {
+        general: [7; 16],
+        instruction: 0x1000,
+        flags: 2,
+        fs_base: 0,
+        gs_base: 0,
+    };
+    m.arrive(r);
+    assert_eq!(Enters::registers_mut(m).copied(), Some(r));
+    assert_eq!(Enters::answered(m), 0);
+    assert!(!Enters::path_stands(m, 0));
+    assert_eq!(Enters::steps(m), 32);
+    m.cpu_mut().did.clear();
+    Enters::handled(m);
+    assert_eq!(m.cpu_mut().did, [Did::Msr(columen_hal::apic::msr::END, 0)]);
+}
+
+/// The walk with reserves, by traps.
+#[test]
+fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, false, (true, true));
+    let seen = TRAPS_SEEN.get();
+    assert!(
+        [0, 1, 2, 3, 4, 7, 8].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
+}
+
+/// The walk with receivers bound to a notification, by traps: the
+/// receives are traps, the signals and the waits are not yet.
+#[test]
+fn bound_receivers_whose_calls_are_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, true, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 2, 7].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+/// The walk with faults, by traps: the calls, receives and answers
+/// beside the faults are traps, the faults themselves are not yet.
+#[test]
+fn faults_beside_calls_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, true, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 2, 7].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+std::thread_local! {
+    /// Whether the walk of this test makes its message calls as
+    /// traps.
+    static BY_TRAPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the traps of this test's worlds came to: made at all,
+    /// done, refused, preempted, not made because the thread had
+    /// been stopped, waited for another core, looked at again by
+    /// the trap code, done with the receive refused after the
+    /// answer went, and on a capability that was not found.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 9]> = const { std::cell::Cell::new([0; 9]) };
+}
+
+fn trap_seen(which: usize) {
+    TRAPS_SEEN.with(|seen| {
+        let mut all = seen.get();
+        all[which] += 1;
+        seen.set(all);
+    });
+}
+
+/// The walk with deadlines again, its calls, receives and answers
+/// made as traps (review finding C-L-12, half a): the registers set
+/// as the ABI says, the kernel's own trap code entered from the
+/// threads' trap page, and the model beside it step by step.
+#[test]
+fn calls_and_receives_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 2, 3, 7, 8].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+/// The same with servers that run on their callers' time (kernel
+/// spec §6.2b): here an answer takes lent time from a thread that
+/// another core runs, so a trap waits for that core, the trap code
+/// looks again, and a thread stopped meanwhile does not make its
+/// trap.
+#[test]
+fn passive_servers_whose_calls_are_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, false, (true, false));
+    let seen = TRAPS_SEEN.get();
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
+
 fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (bool, bool)) {
     const PER_WORLD: u64 = 300;
     // Four times the worlds for the walks that lend time: what is
@@ -14141,6 +14675,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         // The walk's waits and signals find no notification there,
         // alike in both.
         let (mut w, a, b, c, d) = run_world();
+        if BY_TRAPS.get() {
+            trap_page(&mut w, a, d, Some(false));
+            w.cored_mut().traps = true;
+        }
         let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
             (0..8)
                 .map(|i| slot(cnode, i))
