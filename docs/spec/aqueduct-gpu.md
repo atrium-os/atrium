@@ -827,8 +827,33 @@ aqueduct-gpu-host-daemon (macOS)
   └─ MoltenVK / native-Vulkan backend
 ```
 
-Per-connection MTLDevice or shared: shared. Resource isolation is
-enforced protocol-side via per-connection id namespaces.
+Per-connection backend or shared: per connection. Every client numbers
+its resource ids from 1 and the backends key their objects by those ids,
+so one backend under two connections would let each name the other's
+objects, in direct ops, in frame records and descriptors, and at
+teardown (seen 2026-12-25: a second Ludus instance's teardown destroyed
+the first one's buffer `id(icd-runtime, 0xb)`). The isolation is
+therefore structural rather than an id check:
+
+- `aqueduct-gpu-host`'s socket listener builds a backend for each session
+  (`Listener::bind_per_session`). Content-keyed state (the shader cache,
+  the Tier 2 registry of compiled shaders) is still shared, which is
+  sound only because this listener serves one uid; a listener for several
+  uids would split it per uid, since cache hits show what another uid
+  compiled. At most 16 sessions (`MAX_LIVE_SESSIONS`) are live at once,
+  since each builds a whole backend; the next is refused. An id from
+  another session resolves to nothing, whatever op or record carries it,
+  and a session's cleanup reaches only its own backend.
+- `Listener::bind` (one backend the caller keeps, for tests only, that
+  read its storage) serves one session at a time; a second connection waits up to
+  `SHARED_SESSION_WAIT` (5 s) for the first to end and is then refused.
+- The broker (`--transport broker`) already gives each connection its own
+  worker process, and the stdin and Carillon transports serve one session.
+- In the driver, every `VkDevice` of a `VkInstance` shares the instance's
+  one connection, so they take ids from one allocator on the instance.
+
+Neither change alters the wire, so a driver and host of different ages
+still work together; an old host keeps the old exposure.
 
 ---
 
@@ -1856,8 +1881,8 @@ is not silently assuming protection at the wrong layer.
   memory imports.
 - *Cross-app resource leakage via the GPU*. Apps must not be able to
   read or write each other's textures, buffers, or descriptor sets via
-  the GPU. Defended by per-connection ID namespaces (§3) and per-fd
-  resource tables in the kmod (§12.3).
+  the GPU. Defended by a backend per connection on the host (§6.2) and
+  per-fd resource tables in the kmod (§12.3).
 - *Wire-protocol confusion*. Apps must not be able to issue commands
   on another connection's behalf. Defended by aqueduct's per-connection
   envelope routing and Portcullis's peer-uid-to-manifest cross-check.
