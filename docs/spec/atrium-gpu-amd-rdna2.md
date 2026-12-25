@@ -1782,4 +1782,27 @@ W3 and the Ludus passes within noise).
 5. A client killed during a reset leaves the GPU up for the others, with
    nothing left parked.
 
-Under `inject=0x40`, checks 1 to 4 must fail.
+Under `inject=0x40`, checks 1 to 4 must fail. They do not (see above).
+
+`gl2_selftest` (`rdna2_gl2test.c`, only in a `RDNA2_SELFTEST=yes` build,
+never shipped) moves one page between two VMs inside the kernel, without
+the page allocator. A reads P and is stopped before its fence by a queue
+reset (stale-clean), or fills P and is stopped the same way (dirty); B then
+reads P, with the GL2C request and miss counters around its first read.
+The run is held under `reset_sx` shared with GFX on, one at a time, and
+refused if a GPU reset happened during it. Every fence writes GL2 back and
+invalidates it (`RELEASE_MEM_GCR`, as amdgpu's), so a case that lets A's
+IB finish cannot fail; the first version had that flaw.
+
+On gfx1036 (this firmware), a compute submission that ends at its fence,
+or is stopped by a queue reset, was seen to leave no line of its pages in
+GL2 (gl2_selftest, 3 runs per arm). The kernel's cache upkeep remains
+required, not optional: it is what isolates a page freed while its owner's
+other work still runs, copy-queue work, and host writes between
+submissions, none of which that observation covers.
+([igpu-20261225T162003Z](../igpu-runs/igpu-20261225T162003Z/README.md):
+B read 0/64 and every one of its GL2 requests missed on both arms; the CPU
+saw none of A's dirty fill before the queue reset and all of it after.)
+The next case, the real negative control: A keeps an IB running on a
+second queue that holds lines of P while P is freed and given to B.
+
