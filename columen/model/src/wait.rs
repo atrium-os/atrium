@@ -1103,6 +1103,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         self.give_up(receiver)?;
+        // A thread that waits to receive has no need of its reserve.
+        self.reserve_rests(receiver)?;
         let since = self.stamp()?;
         if let Some((n, _)) = listens {
             self.obj_mut(n.0)?.holds = Some((receiver, born));

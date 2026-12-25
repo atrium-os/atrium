@@ -34,7 +34,7 @@
 //!   made later in the same place is not the one the SchedContext
 //!   named (review finding C-L-2).
 
-use crate::state::{Error, Kind, ObjId, State};
+use crate::state::{Error, Kind, ObjId, SlotRef, State};
 
 /// The most passive servers one SchedContext is lent through at once.
 pub const MAX_LEND_DEPTH: u8 = 8;
@@ -44,12 +44,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// the meeting would lend the caller's SchedContext deeper than
     /// it goes.
     pub(crate) fn lend_fit(&self, caller: ObjId, receiver: ObjId) -> Result<(), Error> {
-        if self.obj(receiver)?.sched.is_some() {
+        let to = self.obj(receiver)?;
+        if to.sched.is_some() && !self.on_reserve(receiver)? {
             return Ok(());
         }
         let Some((sched, _)) = self.obj(caller)?.sched else {
             return Ok(());
         };
+        // A reserve is never lent: a caller that runs on its own
+        // meets no receiver that has no time at all.
+        if self.on_reserve(caller)? {
+            return match to.sched {
+                Some(_) => Ok(()),
+                None => Err(Error::NotConfigured),
+            };
+        }
         if self.obj(sched)?.depth >= MAX_LEND_DEPTH {
             return Err(Error::TooDeep);
         }
@@ -66,12 +75,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         reply: (ObjId, u64),
     ) -> Result<(), Error> {
         let to = *self.obj(receiver)?;
-        if to.sched.is_some() {
+        let rests = self.on_reserve(receiver)?;
+        if to.sched.is_some() && !rests {
             return Ok(());
         }
         let Some((sched, born)) = self.obj(caller)?.sched else {
             return Ok(());
         };
+        if self.on_reserve(caller)? {
+            return Ok(());
+        }
+        // The receiver's reserve comes off first: the caller's time
+        // takes over at once.
+        if rests {
+            self.reserve_rests(receiver)?;
+        }
         let s = *self.obj(sched)?;
         let depth = s
             .depth
@@ -140,6 +158,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         o.sched = None;
         o.lent = at;
         o.depth = depth;
+        // A holder left with work and no time goes on on its
+        // reserve, if it has one.
+        if let Some((holder, _)) = s.sched {
+            self.reserve_fits(holder)?;
+        }
         let Some(caller) = caller else {
             return Ok(());
         };
@@ -149,6 +172,98 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.obj_mut(sched)?.sched = Some((caller, c.born));
         }
         Ok(())
+    }
+
+    /// Whether the thread runs on its reserve.
+    pub(crate) fn on_reserve(&self, thread: ObjId) -> Result<bool, Error> {
+        let t = self.obj(thread)?;
+        Ok(match (t.sched, t.reserve) {
+            (Some((s, _)), Some((r, _))) => s == r,
+            _ => false,
+        })
+    }
+
+    /// A thread that has a reserve, no SchedContext and no wait is
+    /// bound to its reserve: it has something to go on with and
+    /// nobody who will lend it time (kernel spec §6.2b). Called
+    /// wherever a thread loses its time or a wait of its ends.
+    pub(crate) fn reserve_fits(&mut self, thread: ObjId) -> Result<(), Error> {
+        let t = *self.obj(thread)?;
+        if t.kind != Some(Kind::Thread)
+            || t.caps == 0
+            || t.dying
+            || t.sched.is_some()
+            || t.wait.is_some()
+        {
+            return Ok(());
+        }
+        let Some((reserve, born)) = t.reserve else {
+            return Ok(());
+        };
+        let r = self.obj_mut(reserve)?;
+        if r.kind != Some(Kind::SchedContext) || r.born != born || r.sched.is_some() {
+            return Err(Error::Internal);
+        }
+        r.sched = Some((thread, t.born));
+        self.obj_mut(thread)?.sched = Some((reserve, born));
+        self.stamp_woken(thread)
+    }
+
+    /// The thread's reserve comes off, if it runs on it: it comes to
+    /// wait in a receive, or meets a caller whose time it is lent.
+    pub(crate) fn reserve_rests(&mut self, thread: ObjId) -> Result<(), Error> {
+        if !self.on_reserve(thread)? {
+            return Ok(());
+        }
+        let (reserve, _) = self.obj(thread)?.reserve.ok_or(Error::Internal)?;
+        let core = self.obj(reserve)?.core;
+        self.obj_mut(reserve)?.sched = None;
+        let t = self.obj_mut(thread)?;
+        t.sched = None;
+        t.timed = core;
+        Ok(())
+    }
+
+    /// The call that sets or clears a thread's reserve. Needs WRITE
+    /// on both. A SchedContext that is a reserve is bound by no call
+    /// and never lent, and is one thread's only. Clearing it takes
+    /// it from the thread if the thread runs on it.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `AlreadyMapped` if the thread has a reserve, or the
+    /// SchedContext is bound, lent or a reserve; `NotMapped` when
+    /// there is none to clear.
+    pub fn set_reserve(&mut self, thread: SlotRef, sched: Option<SlotRef>) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        let t = *self.obj(tcap.obj)?;
+        let Some(sched) = sched else {
+            let (reserve, _) = t.reserve.ok_or(Error::NotMapped)?;
+            if self.on_reserve(tcap.obj)? {
+                self.give_up(tcap.obj)?;
+                self.reserve_rests(tcap.obj)?;
+            }
+            self.obj_mut(reserve)?.reserve = None;
+            self.obj_mut(tcap.obj)?.reserve = None;
+            return Ok(());
+        };
+        let scap = self.written(sched, Kind::SchedContext)?;
+        let s = *self.obj(scap.obj)?;
+        if t.reserve.is_some() || s.sched.is_some() || s.lent.is_some() || s.reserve.is_some() {
+            return Err(Error::AlreadyMapped);
+        }
+        self.obj_mut(tcap.obj)?.reserve = Some((scap.obj, s.born));
+        self.obj_mut(scap.obj)?.reserve = Some((tcap.obj, t.born));
+        self.reserve_fits(tcap.obj)
+    }
+
+    /// The thread's reserve, for checkers.
+    #[must_use]
+    pub fn reserve_of(&self, thread: ObjId) -> Option<ObjId> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        (t.kind == Some(Kind::Thread))
+            .then_some(t.reserve)?
+            .map(|(r, _)| r)
     }
 
     /// A lent SchedContext is called back: the call of the thread it
