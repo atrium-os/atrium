@@ -1,0 +1,25 @@
+RGBA8 render pass, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 1: 256 texels wrong, e.g. 0xffffffff want 0x20202020; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0xffffffff want 0x30303030; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 dynamic rendering, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 2: 256 texels wrong, e.g. 0x30303030 want 0xffffffff  WRONG
+RGBA8 dynamic rendering, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 1: 256 texels wrong, e.g. 0x20202020 want 0xffffffff  WRONG
+RGBA8 dynamic rendering, view of layers 0..1: ok
+D32 render pass, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3f800000 want 0x3e4ccccd; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0x3f800000 want 0x3e99999a; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 dynamic rendering, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 2: 256 texels wrong, e.g. 0x3e99999a want 0x3f800000  WRONG
+D32 dynamic rendering, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3e4ccccd want 0x3f800000  WRONG
+D32 dynamic rendering, view of layers 0..1: ok
+RGBA8 render pass and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 1: 256 texels wrong, e.g. 0xffffffff want 0x20202020; layer 2: 256 texels wrong, e.g. 0xffffffff want 0xff00ff00; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 1: 256 texels wrong, e.g. 0xffffffff want 0xff00ff00; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass and a draw, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0xffffffff want 0x30303030; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 dynamic rendering and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 2: 256 texels wrong, e.g. 0x30303030 want 0xff00ff00  WRONG
+RGBA8 dynamic rendering and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 1: 256 texels wrong, e.g. 0x20202020 want 0xff00ff00  WRONG
+RGBA8 dynamic rendering and a draw, view of layers 0..1: ok
+D32 render pass and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3f800000 want 0x3e4ccccd; layer 2: 256 texels wrong, e.g. 0x3f800000 want 0x3e800000; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3f800000 want 0x3e800000; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass and a draw, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0x3f800000 want 0x3e99999a; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 dynamic rendering and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 2: 256 texels wrong, e.g. 0x3e99999a want 0x3e800000  WRONG
+D32 dynamic rendering and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3e4ccccd want 0x3e800000  WRONG
+D32 dynamic rendering and a draw, view of layers 0..1: ok
+FAIL: 20 of 24 cases wrong

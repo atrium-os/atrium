@@ -465,11 +465,14 @@ fn main() -> std::process::ExitCode {
                 Some(Ok((all, open))) => {
                     let area = if part_area { "part area" } else { "whole area" };
                     println!("{area}: {all} ring wraps, {open} with compute open");
-                    // A part area isn't fast-cleared, so compute stays open
-                    // beside the pass: that is the case under test, and a run
-                    // that never reaches it says so rather than passing.
-                    if part_area && open == 0 {
-                        println!("{area}: no ring wrap with compute open: the case under test was not reached  WRONG");
+                    // A run that never wraps a ring can't show the case, so
+                    // it says so rather than passing. With the shared flush
+                    // on, compute has joined the pass before a draw takes a
+                    // slot, so no wrap finds it open; the run with
+                    // ATRIUM_RDNA4_RING_SHARED_FLUSH=0 must log some (part
+                    // area) and fail.
+                    if part_area && all == 0 {
+                        println!("{area}: no ring wrap: the case under test was not reached  WRONG");
                         bad += 1;
                     }
                 }
