@@ -2298,6 +2298,54 @@ both, and it needs no message.
 - **Gate C-L-3** is closed for servers with a reserve (reviewed 2026-12-25,
   no High). It stands for servers without one.
 
+#### 6.2c A server asks whether its caller is still there (design note of 2026-12-25, step 3; not reviewed, not built)
+
+Finding C-L-4: with the reserve, a server whose caller has gone finishes the
+dead request at the reserve's rate, because nothing tells it. A client that
+cuts every call short holds the server, and every other client, to about that
+rate.
+
+- **What the kernel already knows.** A Reply object holds its caller from the
+  meeting until the caller is let go, by the answer or by anything else (a
+  deadline, a cancellation, the caller's end). "Is my caller still there" is
+  that one word.
+- **The call.** A method of the Reply object, needing the read right, that
+  answers with one word: 1 if the object holds a caller, 0 if not. It changes
+  nothing and takes a fixed number of steps. A server asks at the points of
+  its work where giving up is cheap (before each expensive step, and whenever
+  it likes), and drops a request whose caller has gone.
+- **Why a question and not a message.** It is authoritative and per request:
+  it names the Reply object of the request, so a server with several requests
+  in hand knows which one died, and nobody can forge it. A timeout message
+  (§6.2) needs an endpoint, a thread to hear it and a way to interrupt the
+  one that works; a bit signalled on the server's bound notification can be
+  forged by whoever may signal it, does not say which request, and is not
+  heard by a thread that works or waits in a call of its own. Either can be
+  added later as a hint that says "ask now"; neither replaces the question.
+- **What it costs, and the bound.** One trap for each question. A dead
+  request then costs the server at most its work up to the next question, at
+  the reserve's rate, and C-L-4's bound becomes: per call cut short, at most
+  the longest stretch of work the server does between two questions. A
+  server that never asks is where it is today.
+- **What it does not do.** A server waiting in a call of its own (to a
+  server further down) cannot ask until that call ends; its own deadline on
+  that call is the remedy, as for any caller. A server whose lent time is
+  merely out of budget is not running and asks nothing; that is the caller's
+  to end, by its deadline.
+- **The count of dead requests.** When the reply half of `ReplyRecv` finds
+  its caller gone and the receive half is made all the same (finding C-L-6),
+  the status carries a flag set by the kernel, `CALLER_GONE` (bit 33, beside
+  `REPLIED` at bit 32), with the receive's result. A server can count the
+  requests that died on it, which is what sizing a reserve needs.
+- **Tests to write.** Model and kernel in lockstep on the new call (held, let
+  go by the answer, by a deadline, by the caller's deletion; a Reply object
+  that waits in a receive holds nobody). Through the traps: a server on its
+  reserve asks, is told the caller has gone, goes straight to `ReplyRecv`,
+  gets the flag, and meets the next caller; a caller still there answers 1
+  and the status of its answer has no flag.
+- **C-L-4** closes for servers that ask when this is built and reviewed. It
+  stays, as a statement of cost, for servers that do not.
+
 ### 6.3 Notifications
 
 A word of event bits. `Signal` never blocks. Interrupts, ring doorbells, timers and
