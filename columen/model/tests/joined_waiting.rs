@@ -274,11 +274,11 @@ fn a_receiver_that_waits_is_woken_by_the_call_and_dispatched_later() {
     sound(&m, &[a, b]).unwrap();
 }
 
-/// A receive that only looks and finds nobody it can meet is refused,
-/// and the caller it could not meet on its way stays sent away: the
-/// refusal takes nothing back.
+/// An error only when nothing has changed: a receive that only looks,
+/// and sent away a caller it could not meet, is preempted and not
+/// refused, and the caller stays sent away.
 #[test]
-fn a_refused_receive_has_all_the_same_sent_away_whom_it_could_not_meet() {
+fn a_receive_that_sent_callers_away_is_preempted_and_not_refused() {
     let mut m = J::<2>::new(world(), JoinRules::SPEC);
     let [a, b] = ids(m.caps());
     step(&mut m, dispatch(0, A));
@@ -296,11 +296,15 @@ fn a_refused_receive_has_all_the_same_sent_away_whom_it_could_not_meet() {
         deadline: 0,
         budget: BIG,
     };
+    assert_eq!(call(&mut m, 1, looks), JoinOutcome::Preempted);
+    assert!(m.caps().wait_of(a).is_none() && m.caps().can_run(a));
+    // Made again, it is refused with nothing changed.
+    let before = m.caps().clone();
     assert_eq!(
         call(&mut m, 1, looks),
         JoinOutcome::Refused(Error::NotReady)
     );
-    assert!(m.caps().wait_of(a).is_none() && m.caps().can_run(a));
+    assert!(*m.caps() == before);
     assert!(matches!(m.caps().answer(a), Some(Err(_))));
     assert_eq!(m.running(1), Some(b));
     m.check().unwrap();

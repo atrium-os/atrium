@@ -1080,6 +1080,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // Each turn takes one caller out of the queue, so the number of
         // objects bounds the loop.
+        let had = budget;
         for _ in 0..OBJS {
             let Some(caller) = self.first_waiter(ep, false)? else {
                 break;
@@ -1146,14 +1147,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if self.hears_bits(receiver, listens)? {
             return Ok(Progress::Done);
         }
-        // A receive that only asks does not wait, nor one whose time
-        // has come.
-        let Some(until) = until else {
-            return Err(Error::NotReady);
+        // An error only when nothing has changed (kernel spec §6.1.2):
+        // a receive that sent callers away and would now be refused
+        // is preempted instead, and made again meets the refusal.
+        let refused = match until {
+            // A receive that only asks does not wait, nor one whose
+            // time has come.
+            None => Some(Error::NotReady),
+            Some(until) if until <= self.time => Some(Error::TimedOut),
+            Some(_) => None,
         };
-        if until <= self.time {
-            return Err(Error::TimedOut);
-        }
+        let until = match (refused, until) {
+            (None, Some(until)) => until,
+            (Some(e), _) if budget == had => return Err(e),
+            _ => return Ok(Progress::Preempted),
+        };
         // The waiter's place at the notification: whoever has it and
         // can no longer be served is sent away now, as a thread that
         // comes to wait there would send it (review finding C-N-1).

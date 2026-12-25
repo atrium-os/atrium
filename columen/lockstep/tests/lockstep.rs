@@ -9478,6 +9478,51 @@ fn a_reserve_is_set_used_and_taken_alike_in_both() {
     assert_eq!(w.apply(&Op::SetReserve(third, Some(spare))), Ok(true));
 }
 
+/// A server on its caller's time calls on, waits in the queue, and is
+/// sent away by another thread's receive because the capability it
+/// called through has gone. It goes on on the lent time, which is
+/// lent still, and its answer gives the time back.
+#[test]
+fn a_server_on_lent_time_sent_away_from_its_own_call_goes_on_alike_in_both() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (first, third) = (at(a, 0), at(c, 3));
+    let (t1, t2, t3) = (object(&w, first), object(&w, at(a, 1)), object(&w, third));
+    let recv = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 3))), Ok(true));
+    let call = Op::Call(t1, here(0), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&call), Ok(true));
+    let lent = object(&w, at(a, 2));
+    assert_eq!(w.model.sched_of(t2), Some(lent));
+    // Its own call, through a copy that then goes.
+    assert_eq!(
+        w.apply(&Op::Copy(at(b, 0), at(b, 5), Rights::ALL)),
+        Ok(true)
+    );
+    let on = Op::Call(t2, here(5), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&on), Ok(true));
+    assert!(matches!(w.model.wait_of(t2), Some(Wait::Calling { .. })));
+    assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+    // The third thread's receive sends it away and waits.
+    let other = Op::Recv(t3, here(0), here(2), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&other), Ok(true));
+    assert!(matches!(w.model.wait_of(t3), Some(Wait::Receiving { .. })));
+    assert_eq!(w.model.wait_of(t2), None);
+    assert_eq!(w.model.answer(t2), Some(Err(Error::EmptySlot)));
+    assert!(w.model.can_run(t2));
+    assert_eq!(w.model.sched_of(t2), Some(lent));
+    assert!(w.model.lent_of(lent).is_some());
+    assert!(matches!(w.model.wait_of(t1), Some(Wait::Answering { .. })));
+    // Its answer gives the time back.
+    assert_eq!(w.apply(&Op::Reply(at(b, 1), vec![])), Ok(true));
+    assert_eq!(
+        (w.model.sched_of(t1), w.model.sched_of(t2)),
+        (Some(lent), None)
+    );
+    assert!(w.model.lent_of(lent).is_none());
+}
+
 /// An endpoint with threads waiting, whose last capability lies in a
 /// CNode made from other memory. Destroying that CNode does not wake
 /// the threads, which would have whoever destroys the CNode pay for
@@ -13920,6 +13965,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     let mut moved = 0u64;
     let mut away = 0u64;
     let mut behind = 0u64;
+    // Receives that only looked, sent callers away and so were
+    // preempted and not refused.
+    let mut looked = 0u64;
     let mut reserve = (0u64, [0u64; 4]);
     let mut forgot_pages = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
@@ -13980,6 +14028,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         }
         let second = if bound { free[1] } else { free[2] };
         let (ep, replies) = (through(free[0]), [free[1], second]);
+        // Where the endpoint's capability is put now and then while
+        // callers wait: they called through a slot that is empty
+        // then, and the receive that comes by the other slot can
+        // meet none of them. The world has no slot to spare, so the
+        // second Reply object makes room and is made again after:
+        // 0 as made, 1 the slot empty, 2 the endpoint there, 3 the
+        // endpoint back.
+        let spare = free[2];
+        let mut hidden = 0u8;
         if longs {
             // Two threads share the frame the world has mapped; the
             // third has one of its own.
@@ -14029,6 +14086,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 .into_iter()
                 .map(|t| (t, w.model.wait_of(t), w.model.can_run(t)))
                 .collect();
+            let queued = waits_before
+                .iter()
+                .any(|(_, was, _)| matches!(was, Some(Wait::Calling { .. })));
             let revoking =
                 |w: &World, t: ObjId| w.model.obj_view(t).is_ok_and(|o| o.revoking.is_some());
             let revokers: Vec<ObjId> = w
@@ -14203,6 +14263,30 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
                 w.call_on(core, &op);
+            } else if !bound
+                && (hidden != 0 || queued)
+                && rng.chance(match hidden {
+                    0 => 3,
+                    2 => 25,
+                    _ => 40,
+                })
+                && !w.cored().joined.is_waiting(core)
+            {
+                let op = match hidden {
+                    0 => Op::Delete(spare, 1000),
+                    1 => Op::Move(free[0], spare),
+                    2 => Op::Move(spare, free[0]),
+                    _ => Op::Retype {
+                        untyped: S::BOOT_UNTYPED_SLOT,
+                        kind: Kind::Reply,
+                        bits: 0,
+                        dsts: vec![spare],
+                    },
+                };
+                w.cored_mut().on = Some(rng.below(CORES) as u8);
+                if w.call_on(core, &op) == Some(JoinOutcome::Done) {
+                    hidden = (hidden + 1) % 4;
+                }
             } else if rng.chance(45) && !w.cored().joined.is_waiting(core) {
                 let now = w.model.now();
                 let soon = |rng: &mut Rng| match rng.below(10) {
@@ -14210,14 +14294,29 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     1 => u64::MAX,
                     _ => now + rng.below(6) as u64,
                 };
+                // Where callers wait, a receive only looks more often
+                // than not: one that cannot be met is sent away by a
+                // receive that then has nobody.
                 let op = match rng.below(10) {
-                    0..=3 => Op::CallUntil(ep, soon(&mut rng)),
-                    4..=7 => Op::RecvUntil(ep, through(replies[rng.below(2)]), soon(&mut rng)),
+                    0..=3 if hidden != 2 => Op::CallUntil(ep, soon(&mut rng)),
+                    0..=7 => {
+                        let reply = through(replies[rng.below(2)]);
+                        let until = soon(&mut rng);
+                        let at = if hidden == 2 { through(spare) } else { ep };
+                        let reply = if hidden == 2 {
+                            through(replies[0])
+                        } else {
+                            reply
+                        };
+                        Op::RecvUntil(at, reply, if queued && until % 2 == 0 { 0 } else { until })
+                    }
                     8 if longs => Op::SendNow(free[0], Vec::new(), 4),
                     _ => Op::Reply(replies[rng.below(2)], Vec::new()),
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                let only_looks = matches!(op, Op::RecvUntil(_, _, until) if until <= now);
                 match w.call_on(core, &op) {
+                    Some(JoinOutcome::Preempted) if only_looks => looked += 1,
                     Some(JoinOutcome::Refused(Error::NotAccepted)) => long.4 += 1,
                     Some(JoinOutcome::Refused(Error::NotConfigured)) => long.5 += 1,
                     _ => {}
@@ -14344,6 +14443,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
+    }
+    // (The walk with a notification has no Reply object to spare.)
+    if only.is_none() && !bound {
+        assert!(looked > 0, "no receive that only looked sent a caller away");
     }
     // (The walk with faults spends its steps on those: the two
     // walks before it are held to these counts.)

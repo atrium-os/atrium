@@ -1453,16 +1453,26 @@ impl<M: Mem> Kernel<M> {
         if self.hears_bits(receiver, listens)? {
             return Ok(Progress::Done);
         }
+        // An error only when nothing has changed (kernel spec §6.1.2):
+        // a receive that sent callers away and would now be refused
+        // is preempted instead, and made again meets the refusal.
         // A receive that only asks does not wait, nor one whose time
         // has come.
-        if deadline == 0 {
-            return Err(Error::NotReady.into());
-        }
-        if deadline <= self.time {
-            return Err(Error::TimedOut.into());
-        }
-        if deadline != FOREVER && self.cores.is_none() {
-            return Err(Error::BadArgument.into());
+        let refused = if deadline == 0 {
+            Some(Error::NotReady)
+        } else if deadline <= self.time {
+            Some(Error::TimedOut)
+        } else if deadline != FOREVER && self.cores.is_none() {
+            Some(Error::BadArgument)
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            return if left == budget {
+                Err(e.into())
+            } else {
+                Ok(Progress::Preempted)
+            };
         }
         // The waiter's place at the notification: whoever has it and
         // can no longer be served is sent away now, as a thread that

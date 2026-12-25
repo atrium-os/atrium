@@ -1898,7 +1898,11 @@ several cores, and without timeouts or priorities).
   that sent receivers away (below) and then fails for a reason of its own,
   nobody left to receive or a capability the receiver does not accept, returns
   `Preempted` instead: that work is done and stays done. Made again, it meets
-  the error with nothing changed.
+  the error with nothing changed. The same holds for a receive (as built
+  2026-12-25, review finding C-L-8): a `Recv` that sent callers away and then
+  has nobody, and only looks or is past its deadline, returns `Preempted`
+  and not `NotReady` or `TimedOut`. So a server that polls cleans its queue
+  once, and the next poll is refused with nothing changed.
 - **Ending a wait from outside is one step.** Suspending a thread, or destroying
   it, takes it out of its queue or off the Reply object that holds it (the wait
   ends with `Cancelled`; a timeout is the same step, made by the thread's own

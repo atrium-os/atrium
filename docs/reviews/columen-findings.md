@@ -4393,20 +4393,39 @@ Review of 2de36fe (no High). Asked for and built:
     it. At the reviewer's ask the two questions are steps of
     the lockstep walks (asked with a caller there, with one
     lost, and refused).
-    **C-L-8 (Medium, mine, in the model only; fixed
-    2026-12-25, not reviewed):** the new steps changed the
-    walks' order and a walk of three cores then failed. A
-    receive or call that is refused in the end (`NotReady`,
-    `TimedOut`) has all the same sent away those it could not
-    meet on its way; the kernel and the plain model keep that,
-    but the joined model of several cores ran every call on a
-    copy and threw the copy away on a refusal, so there the
-    callers waited on. The kernel was right and is unchanged;
-    `joined.rs` now keeps the send-aways of `Call`, `Recv`,
-    their deadline forms and `SendNow`. Test
-    `a_refused_receive_has_all_the_same_sent_away_whom_it_could_not_meet`
-    fails on the old model. Weak point: the walks reached this
-    state once in 90 worlds, by luck of the order.
+    **C-L-8 (Medium, mine; fixed 2026-12-25, the second fix
+    not reviewed):** the new steps changed the walks' order
+    and a walk of three cores then failed. A receive that only
+    looks, or is past its deadline, sent away the callers it
+    could not meet and was then refused (`NotReady`,
+    `TimedOut`): an error from a call that had changed
+    something, against the rule of kernel spec §6.1.2 that
+    `Call` and `Send` already kept by answering `Preempted`.
+    The joined model of several cores drops a refused call's
+    copy, so there the callers waited on, and model and kernel
+    parted. First fix (main cd94854d, reviewed: right): the
+    joined model kept the send-aways. Second fix, in its place:
+    the kernel and the model answer `Preempted` for such a
+    receive, as for a call, so "an error has changed nothing"
+    holds for every call and the reviewer's C-L-9 (reword the
+    rule for five calls) has nothing left to reword. Test
+    `a_receive_that_sent_callers_away_is_preempted_and_not_refused`
+    (the same receive made again is refused with the state
+    equal). At the reviewer's ask the walks of three cores now
+    put the endpoint's capability aside while callers wait and
+    receive by the other slot, mostly only looking: the old
+    code planted back in the kernel, or in the model, fails
+    five walks. The walk with a bound notification has no slot
+    to spare and does not. A server on lent time, queued in a
+    call of its own and sent away by another's receive, is a
+    directed lockstep test
+    (`a_server_on_lent_time_sent_away_from_its_own_call_goes_on_alike_in_both`),
+    not a counted case of the passive walk: that world has
+    three threads and no slot for a third Reply object, which
+    the case needs. It is without cores, so it does not show
+    the lender's deadline following (C-L-5). A fault report
+    never answers an error after send-aways: `Preempted`
+    passes through it.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the
