@@ -230,6 +230,12 @@ enum Op {
     /// receive at the endpoint with the same Reply object and a
     /// deadline.
     ReplyRecv(A, A, u64),
+    /// Among cores, by the thread the core runs: the `Send` trap on
+    /// the capability at the address.
+    SendAt(A),
+    /// Among cores, by the thread the core runs: the `Signal` trap
+    /// on the capability at the address.
+    SignalAt(A),
     /// `SchedControl.Configure` with a budget, a period and a core.
     ConfigureBudget(SlotRef, SlotRef, u64, u64, u8),
 }
@@ -1994,6 +2000,8 @@ impl World {
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
             | Op::ReplyRecv(..)
+            | Op::SendAt(..)
+            | Op::SignalAt(..)
             | Op::SetFaultEndpoint(..)
             | Op::BindNotification(..)
             | Op::Faulted
@@ -2272,10 +2280,14 @@ impl World {
                     if well(self, t)
                         && !matches!(
                             op,
-                            Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..) | Op::Faulted
+                            Op::Call(..)
+                                | Op::CallUntil(..)
+                                | Op::SendNow(..)
+                                | Op::SendAt(..)
+                                | Op::Faulted
                         ) =>
                 {
-                    assert!(matches!(op, Op::Signal(..)), "{op:?}");
+                    assert!(matches!(op, Op::Signal(..) | Op::SignalAt(..)), "{op:?}");
                     next.insert(t.0, columen_core::Message::NOTIFIED);
                     due.push(t);
                     self.seen.heard_signal += 1;
@@ -2286,7 +2298,11 @@ impl World {
                     assert!(
                         matches!(
                             op,
-                            Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..) | Op::Faulted
+                            Op::Call(..)
+                                | Op::CallUntil(..)
+                                | Op::SendNow(..)
+                                | Op::SendAt(..)
+                                | Op::Faulted
                         ),
                         "{op:?}"
                     );
@@ -4802,6 +4818,35 @@ impl World {
                     Note::Nothing,
                 )
             }
+            // As the traps do it: the thread, its root, the capability.
+            Op::SendAt(via) => (
+                KernelCall::SendBy {
+                    via,
+                    budget: 4,
+                    long,
+                },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    let root = k
+                        .thread_root(thread)?
+                        .ok_or(columen_abi::Error::NotConfigured)?;
+                    let v = k.resolve(root, addr(via), columen_core::Reach::Use)?;
+                    k.send_now(v, &[], 4, (Some(tag), Some(thread)))
+                }),
+                Note::Nothing,
+            ),
+            Op::SignalAt(at) => (
+                KernelCall::SignalBy { at },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    let root = k
+                        .thread_root(thread)?
+                        .ok_or(columen_abi::Error::NotConfigured)?;
+                    let v = k.resolve(root, addr(at), columen_core::Reach::Use)?;
+                    k.signal(v).map(|_| CP::Done)
+                }),
+                Note::Nothing,
+            ),
             Op::CallUntil(via, deadline) => (
                 KernelCall::CallUntil {
                     via,
@@ -5163,6 +5208,15 @@ impl World {
                 set(TIMEOUT, deadline);
                 message(&mut set);
             }
+            Op::SendAt(via) => {
+                set(TRAP, Trap::Send.raw());
+                set(CAPABILITY, addr(via).raw());
+                message(&mut set);
+            }
+            Op::SignalAt(at) => {
+                set(TRAP, Trap::Signal.raw());
+                set(CAPABILITY, addr(at).raw());
+            }
             Op::WaitUntil(at, deadline) => {
                 set(TRAP, Trap::Wait.raw());
                 set(CAPABILITY, addr(at).raw());
@@ -5319,7 +5373,11 @@ impl World {
         // Among cores the calls that may be long are those the
         // joined model can be told so of.
         let sender = match op {
-            Op::CallUntil(..) | Op::SendNow(..) | Op::Reply(..) | Op::ReplyRecv(..) => self.actor,
+            Op::CallUntil(..)
+            | Op::SendNow(..)
+            | Op::SendAt(..)
+            | Op::Reply(..)
+            | Op::ReplyRecv(..) => self.actor,
             _ => None,
         };
         let (mut tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
@@ -5377,10 +5435,20 @@ impl World {
             && !method
             && matches!(
                 op,
-                Op::CallUntil(..) | Op::RecvUntil(..) | Op::ReplyRecv(..) | Op::WaitUntil(..)
+                Op::CallUntil(..)
+                    | Op::RecvUntil(..)
+                    | Op::ReplyRecv(..)
+                    | Op::WaitUntil(..)
+                    | Op::SendAt(..)
+                    | Op::SignalAt(..)
             );
-        if by_trap && matches!(op, Op::WaitUntil(..)) {
-            trap_seen(9);
+        if by_trap {
+            match op {
+                Op::WaitUntil(..) => trap_seen(9),
+                Op::SendAt(..) => trap_seen(10),
+                Op::SignalAt(..) => trap_seen(11),
+                _ => {}
+            }
         }
         let k = if by_trap {
             drop(kernel_side);
@@ -6942,6 +7010,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
             | Op::ReplyRecv(..)
+            | Op::SendAt(..)
+            | Op::SignalAt(..)
             | Op::ReplyAsks(..)
             | Op::Faulted
     );
@@ -7020,6 +7090,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::CallUntil(..)
         | Op::RecvUntil(..)
         | Op::ReplyRecv(..)
+        | Op::SendAt(..)
+        | Op::SignalAt(..)
         | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
@@ -14567,13 +14639,14 @@ fn the_machine_gives_the_trap_code_what_it_asks() {
 
 /// The walk with long messages, by traps: the header counts words
 /// beyond the registers, which go from the sender's buffer to the
-/// receiver's, and each thread's buffer says what it accepts.
+/// receiver's, and each thread's buffer says what it accepts. The
+/// sends are traps too.
 #[test]
 fn long_messages_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
-    assert!([0, 1, 2, 7].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    assert!([0, 1, 2, 7, 10].iter().all(|n| seen[*n] > 0), "{seen:?}");
 }
 
 /// The walk with reserves, by traps.
@@ -14589,13 +14662,13 @@ fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
 }
 
 /// The walk with receivers bound to a notification, by traps: the
-/// receives and the waits are traps, the signals are not yet.
+/// receives, the waits and the signals are traps.
 #[test]
 fn bound_receivers_whose_calls_are_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, true, (false, false));
     let seen = TRAPS_SEEN.get();
-    assert!([0, 1, 2, 7, 9].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    assert!([0, 1, 2, 7, 9, 11].iter().all(|n| seen[*n] > 0), "{seen:?}");
 }
 
 /// The walk with faults, by traps: the calls, receives and answers
@@ -14616,9 +14689,9 @@ std::thread_local! {
     /// done, refused, preempted, not made because the thread had
     /// been stopped, waited for another core, looked at again by
     /// the trap code, done with the receive refused after the
-    /// answer went, on a capability that was not found, and `Wait`
-    /// traps among them.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+    /// answer went, on a capability that was not found, and the
+    /// `Wait`, `Send` and `Signal` traps among them.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 12]> = const { std::cell::Cell::new([0; 12]) };
 }
 
 fn trap_seen(which: usize) {
@@ -14960,7 +15033,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 // A signaller that is busy: bits are there before
                 // most receives.
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
-                w.call_on(core, &Op::Signal(bell.0));
+                let signal = if BY_TRAPS.get() {
+                    Op::SignalAt(bell.1)
+                } else {
+                    Op::Signal(bell.0)
+                };
+                w.call_on(core, &signal);
             } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
                 // Bound to the notification, to a capability that is
                 // none, or to nothing; now and then a new root, which
@@ -15030,6 +15108,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                         };
                         Op::RecvUntil(at, reply, if queued && until % 2 == 0 { 0 } else { until })
                     }
+                    8 if longs && BY_TRAPS.get() => Op::SendAt(ep),
                     8 if longs => Op::SendNow(free[0], Vec::new(), 4),
                     // The answer and the next receive in one entry,
                     // as a server makes them.
@@ -15958,7 +16037,10 @@ fn long_messages_go_from_buffer_to_buffer_alike_in_both() {
             } else {
                 any_op(&w, &mut rng)
             };
-            let sends = matches!(op, Op::Call(..) | Op::SendNow(..) | Op::Reply(..));
+            let sends = matches!(
+                op,
+                Op::Call(..) | Op::SendNow(..) | Op::SendAt(..) | Op::Reply(..)
+            );
             if let (true, Err(e)) = (sends, w.apply(&op)) {
                 *refused.entry(e).or_default() += 1;
             }

@@ -4599,11 +4599,20 @@ Review of 2de36fe (no High). Asked for and built:
     the accept word read from the wrong place, found) and
     `Wait` by traps (the walk with bound receivers, 285 of
     them; plant: its timeout ignored, found).
-    Owed: `Signal` and `Send` (the harness names their
-    capability by slot, not by an address from the thread's
-    root, so the model's call must take an address first),
-    the faults and `Yield` as traps in the lockstep run,
-    then capabilities in messages.
+    **Reviewed 2026-12-25 (of 3ab61e13): closed.** Then
+    `Signal` and `Send` (not reviewed): the joined model has
+    them by the running thread with the capability named by
+    an address (`SignalBy`, `SendBy`: the thread, its root,
+    the lookup, then the call), apart from the signal of an
+    interrupt, which names no capability and looks nothing
+    up; the walks by traps use them (the sends of the
+    long-message walk, the signals of the bound-receivers
+    walk). Plants: a `Send` trap that does not say who sends
+    (a long message is then refused or not copied), and a
+    `Signal` trap that signals nothing: both found.
+    Owed: the faults and `Yield` as traps in the lockstep
+    run, then capabilities in messages (with narrower
+    accepts and named slots beside the model).
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one
