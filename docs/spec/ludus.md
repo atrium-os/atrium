@@ -1403,7 +1403,25 @@ What is still not as it will ship:
   against the reference, keeps `Readback::Check`: colour as drawn and
   visibility. The M1 check holds the shown bytes to the host's encoding
   of the drawn colour within one step, on the software driver and on
-  Atrium's driver's CPU backend. Not yet timed on the iGPU.
+  Atrium's driver's CPU backend.
+  Timed on the iGPU (2026-12-25, `f49c8b4`, guest run igpu-19, rdna2 md5
+  `0166eaea…`, 13 host and 52 guest checks) with both readbacks by turns
+  of 30 frames inside each play (`LUDUS_READBACK_COMPARE=1`; three frames
+  after each switch left out), as the time of one frame's drawing with
+  its readback, in ms as p10 / median / p90:
+
+  | Play | Frames (check, shown) | As for a check | As shown |
+  |---|---|---|---|
+  | launch | 81, 74 | 9.6 / 10.0 / 10.5 | 6.1 / 6.3 / 6.5 |
+  | launch again | 81, 73 | 9.6 / 10.0 / 10.4 | 6.1 / 6.3 / 6.5 |
+  | Game Mode | 81, 61 | 9.8 / 10.3 / 10.8 | 6.1 / 6.3 / 6.6 |
+  | reset play (2401 commits) | 1078, 1053 | 5.8 / 6.4 / 10.2 | 2.4 / 2.6 / 6.4 |
+
+  So a shown frame's drawing is about 3.8 ms shorter in every play, well
+  outside the spread. One guest, one run, on a host at load 16 from
+  other work: a difference under equal load, not product numbers.
+  Handing the frame to the compositor stays about 5.5 ms a frame and is
+  now the larger part.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
