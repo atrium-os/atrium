@@ -72,7 +72,16 @@ struct Door {
     listener: UnixListener,
     dir: PathBuf,
     jid: Option<i32>,
+    /// When the door was made: how long a launch has been under way while
+    /// `jid` is `None`.
+    made: std::time::Instant,
 }
+
+/// How long a door may stand unbound before the launch it was made for is
+/// taken to have failed without closing it. Making a jail takes well under
+/// a second; a launcher that is slower than this loses the door to the next
+/// launch of that name and its jail starts without one.
+pub const STARTING: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Subscriber {
     id: u64,
@@ -91,6 +100,8 @@ pub struct Doors {
     root: PathBuf,
     /// The running jail of this name, as the kernel has it.
     running: fn(&str) -> Option<i32>,
+    /// [`STARTING`], or a test's shorter limit.
+    starting: std::time::Duration,
     state: Mutex<State>,
 }
 
@@ -119,7 +130,7 @@ fn refused(what: String) -> io::Error {
 impl Doors {
     /// Doors under `root`, with `running` to ask for a jail's id by name.
     pub fn at(root: &Path, running: fn(&str) -> Option<i32>) -> Doors {
-        Doors { root: root.to_path_buf(), running, state: Mutex::default() }
+        Doors { root: root.to_path_buf(), running, starting: STARTING, state: Mutex::default() }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -151,7 +162,7 @@ impl Doors {
             // A door not yet bound to a jail belongs to a launch of this
             // name that is still under way: closing it would leave that
             // jail without one.
-            if st.doors[at].jid.is_none() {
+            if st.doors[at].jid.is_none() && st.doors[at].made.elapsed() < self.starting {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists,
                     format!("{jail} is being started: no second door to {service}")));
             }
@@ -163,7 +174,7 @@ impl Doors {
             return Err(refused(format!("{MAX_DOORS} doors are open already")));
         }
         let listener = fresh_listener(&self.root, svc, &dir, uid)?;
-        st.doors.push(Door { service: svc, jail: jail.to_string(), uid, listener, dir: dir.clone(), jid: None });
+        st.doors.push(Door { service: svc, jail: jail.to_string(), uid, listener, dir: dir.clone(), jid: None, made: std::time::Instant::now() });
         Ok(dir)
     }
 
@@ -553,6 +564,15 @@ mod tests {
         assert!(doors.open(GPU, "twice", me()).is_err(), "a launch under way lost its door to a second");
         assert!(root.join(GPU).join("twice").join("aqueduct-gpu.sock").exists());
         doors.close("twice");
+        // A launch that failed without closing its door does not hold the
+        // name for ever: past the limit the door counts as left behind.
+        let mut quick = Doors::at(&root, none);
+        quick.starting = std::time::Duration::from_millis(20);
+        quick.open(GPU, "stuck", me()).unwrap();
+        assert!(quick.open(GPU, "stuck", me()).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        quick.open(GPU, "stuck", me()).expect("an unbound door past its limit is replaced");
+        quick.close("stuck");
         assert!(doors.held().is_empty() && !right.exists());
         doors.open_all("plain", me(), &[]).unwrap();
         assert!(doors.held().is_empty());
