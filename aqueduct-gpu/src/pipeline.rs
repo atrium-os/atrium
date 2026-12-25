@@ -863,7 +863,7 @@ impl Default for Tier2ComputeStateBlob {
 /// Other backends are free to encode their own state shape;
 /// the session decodes opportunistically (failure to decode
 /// means the pipeline isn't tier-2-shaped, not an error).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tier2PipelineStateBlob {
     /// Vertex-input layout for the bound vertex shader.
     pub vertex_input: VertexInputState,
@@ -998,9 +998,51 @@ pub struct Tier2PipelineStateBlob {
 fn default_sample_count() -> u32 { 1 }
 fn default_color_write_enable_mask() -> u32 { u32::MAX }
 
+/// The same state as a blob that names no field: one sample, every colour
+/// write enabled. A derived `Default` would give a zero write-enable mask,
+/// which draws nothing.
+impl Default for Tier2PipelineStateBlob {
+    fn default() -> Self {
+        Self {
+            vertex_input: VertexInputState::default(),
+            depth: None,
+            blend: None,
+            blend_extra: Vec::new(),
+            raster: None,
+            topology: Tier2PrimitiveTopology::default(),
+            primitive_restart_enable: false,
+            stencil: None,
+            vs_varying_bytes: 0,
+            fs_uses_implicit_lod: false,
+            sample_count: default_sample_count(),
+            fs_uses_derivatives: false,
+            fs_writes_depth: false,
+            logic_op_enable: false,
+            logic_op: Tier2LogicOp::default(),
+            blend_constants: [0.0; 4],
+            binding_divisors: Vec::new(),
+            depth_attachment_unused: false,
+            stencil_attachment_unused: false,
+            color_write_enable_mask: default_color_write_enable_mask(),
+            dynamic_vertex_input: false,
+            vs_spec_overrides: Vec::new(),
+            fs_spec_overrides: Vec::new(),
+            negative_one_to_one: false,
+            robust_buffer_access: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_blob_matches_an_empty_decoded_blob() {
+        let d = Tier2PipelineStateBlob::default();
+        assert_eq!(d.color_write_enable_mask, u32::MAX);
+        assert_eq!(d.sample_count, 1);
+    }
 
     #[test]
     fn vertex_input_state_validates_referenced_bindings() {

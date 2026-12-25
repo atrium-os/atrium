@@ -5,7 +5,9 @@
 //! API for full offscreen graphics (up to 4096x4096, 4 MRTs, depth/stencil,
 //! blending, rasterizer state, all primitive topologies, indexed/indirect draws,
 //! full 16 user SGPRs per stage, and up to 16 varyings).
+mod gfx10;
 mod regs;
+mod regs10;
 use crate::{op, Blob};
 use regs::*;
 
@@ -1669,6 +1671,7 @@ pub struct RenderPassBuilder {
     last_negative_one_to_one: bool,
     last_z_clamp_viewport: bool,
     last_depth_clamp_zero_one: bool,
+    gfx10: bool,
 }
 
 impl Default for RenderPassBuilder {
@@ -1720,6 +1723,7 @@ impl RenderPassBuilder {
             last_negative_one_to_one: false,
             last_z_clamp_viewport: true,
             last_depth_clamp_zero_one: false,
+            gfx10: false,
         }
     }
 
@@ -1814,7 +1818,9 @@ impl RenderPassBuilder {
         if !valid_va(rings_va, RING_ALIGN, RING_BYTES) {
             return Err("invalid NGG ring GPU address or range");
         }
-        if !self.preamble_emitted {
+        if self.gfx10 {
+            self.gfx10_preamble();
+        } else if !self.preamble_emitted {
             self.g.preamble();
             self.g.rings(rings_va);
             self.preamble_emitted = true;
@@ -1994,6 +2000,9 @@ impl RenderPassBuilder {
             }
         }
 
+        if self.gfx10 {
+            return self.gfx10_begin(desc);
+        }
         if !self.preamble_emitted {
             self.g.preamble();
             self.g.rings(desc.rings_va);
@@ -2487,6 +2496,9 @@ impl RenderPassBuilder {
                 return Err("ps_view_index_sgpr_offset exceeds 15");
             }
         }
+        if self.gfx10 {
+            return self.gfx10_set_pipeline(s);
+        }
         // Flush prior DB depth/stencil writes before changing DB pipeline state.
         // On GFX12 depth-only passes without stencil, DB cache writes stay coherent across
         // consecutive draws on the same Z attachment.
@@ -2867,7 +2879,11 @@ impl RenderPassBuilder {
         if scissor.x > 65535 || scissor.y > 65535 {
             return Err("scissor origin exceeds 16-bit hardware limit");
         }
-        self.emit_viewport_scissor_raw(viewport, scissor);
+        if self.gfx10 {
+            self.gfx10_viewport_scissor(viewport, scissor);
+        } else {
+            self.emit_viewport_scissor_raw(viewport, scissor);
+        }
         Ok(self)
     }
 
@@ -2886,6 +2902,15 @@ impl RenderPassBuilder {
 
     /// Apply any subset of [`DynamicState`] updates inside an active render pass.
     pub fn set_dynamic_state(&mut self, dyn_state: &DynamicState) -> Result<&mut Self, &'static str> {
+        if self.gfx10
+            && (dyn_state.depth_bias.is_some()
+                || dyn_state.stencil_reference.is_some()
+                || dyn_state.stencil_compare_mask.is_some()
+                || dyn_state.stencil_write_mask.is_some()
+                || dyn_state.depth_bounds.is_some())
+        {
+            return Err("depth/stencil dynamic state is not implemented for RDNA2 (gfx1036) yet");
+        }
         if !self.in_render_pass {
             return Err("set_dynamic_state called outside render pass");
         }
@@ -2962,8 +2987,8 @@ impl RenderPassBuilder {
         if (start_idx as usize).saturating_add(values.len()) > MAX_USER_SGPRS {
             return Err("VS user SGPR range exceeds 16");
         }
-        self.g
-            .regs(SPI_SHADER_USER_DATA_GS_0 + start_idx * 4, values);
+        let base = self.user_data_gs_0();
+        self.g.regs(base + start_idx * 4, values);
         let end_idx = start_idx + values.len() as u32;
         if let Some(base) = self.vs_base_vertex_sgpr_offset {
             let b = u32::from(base);
@@ -2995,8 +3020,8 @@ impl RenderPassBuilder {
         if (start_idx as usize).saturating_add(values.len()) > MAX_USER_SGPRS {
             return Err("PS user SGPR range exceeds 16");
         }
-        self.g
-            .regs(SPI_SHADER_USER_DATA_PS_0 + start_idx * 4, values);
+        let base = self.user_data_ps_0();
+        self.g.regs(base + start_idx * 4, values);
         Ok(self)
     }
 
@@ -3146,6 +3171,7 @@ impl RenderPassBuilder {
         first_instance: u32,
         draw_id: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indexed draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed requires an active render pass and bound pipeline");
         }
@@ -3252,6 +3278,7 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect requires an active render pass and bound pipeline");
         }
@@ -3329,6 +3356,7 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
         }
@@ -3516,6 +3544,7 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect_count requires an active render pass and bound pipeline");
         }
@@ -3550,6 +3579,7 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err(
                 "draw_indexed_indirect_count requires an active render pass and bound pipeline",
@@ -3625,6 +3655,7 @@ impl RenderPassBuilder {
         slot_va: u64,
         precise: bool,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("occlusion queries are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass {
             return Err("begin_occlusion_query requires an active render pass");
         }

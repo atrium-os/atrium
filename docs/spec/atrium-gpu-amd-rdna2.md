@@ -1108,7 +1108,27 @@ passes W1-W5 on the iGPU: vector add, cross-submit, LDS reduction, UBO
 matrices, a 10-SSBO table. W3 first summed garbage: `emit10` let a VALU
 read an LDS load's result before `LGKMCNT` reached 0 (it waited only
 before the next LDS op); it now tracks LDS destinations and waits on
-any instruction that touches one. W6 (the triangle) faults its VM
-instead of being refused: next, the GFX10.3 draw builder in
-atrium-rdna4-cmd from `tri10_build` and the radv capture. Logs:
+any instruction that touches one. Logs:
 [docs/igpu-runs/igpu-20261225T044255Z](../igpu-runs/igpu-20261225T044255Z/).
+
+**Vulkan backend draws on the iGPU.** `rdna4-direct-gate` passes 6/6
+on the iGPU, W6 the 8x8 vertex-colour triangle with its clear. The
+render-pass builder (`atrium-rdna4-cmd/src/graphics.rs`) emits GFX10.3
+state when `set_gfx10` is on (`graphics/gfx10.rs`, registers from
+Mesa's `gfx103.json` by `tools/gen_regs10.py`): `CLEAR_STATE` and the
+radv preamble, linear colour targets (no pitch register on GFX10: the
+pitch is the width rounded up to 256 bytes), an NGG passthrough VS
+(`ES_VGPR_COMP_CNT` 3, varyings by `EXP PARAM`, no rings) and a wave32
+PS, the same state `tri10_build` drew pixel-exact with. The backend
+sets it from the target, keeps colour images linear on GFX10.3 and
+skips its prototype fast path (GFX12 only). Refused by name on
+gfx1036: tiled, DCC or 4x targets, depth/stencil, indexed and indirect
+draws, occlusion queries, FP16 colour exports, wave64 PS, scratch, VS
+LDS, `gl_PrimitiveID`. W6 first cleared but drew nothing: its
+pipeline blob came from a derived `Default`, whose colour-write-enable
+mask is 0 (a decoded blob without the field gets all ones), so
+`CB_TARGET_MASK` was 0; on the R9700 the fast path hid it.
+`Tier2PipelineStateBlob::default()` now matches an empty decoded blob.
+For bring-up, `RDNA4_DIRECT_DUMP=1` prints every IB and shader upload
+to the worker's stderr (`DUMP ib|code <tag> <dwords>`). Logs:
+[docs/igpu-runs/igpu-20261225T051000Z](../igpu-runs/igpu-20261225T051000Z/).

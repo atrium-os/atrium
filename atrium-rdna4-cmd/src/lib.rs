@@ -44,6 +44,8 @@ pub mod op {
     pub const DRAW_INDEX_2: u32 = 0x27;
     /// Set context shadowing / loading control.
     pub const CONTEXT_CONTROL: u32 = 0x28;
+    /// Load the CP's clear-state buffer into the context registers (GFX10).
+    pub const CLEAR_STATE: u32 = 0x12;
     /// Set index buffer element size (`VGT_INDEX_16` / `VGT_INDEX_32`).
     pub const INDEX_TYPE: u32 = 0x2a;
     /// Non-indexed multi-draw indirect (supports indirect count and `gl_DrawID`).

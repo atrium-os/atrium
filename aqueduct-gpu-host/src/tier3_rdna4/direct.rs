@@ -1086,7 +1086,24 @@ mod hw {
         })
     }
 
+    /// Bring-up: with `RDNA4_DIRECT_DUMP=1`, print each submitted IB and
+    /// each shader upload to stderr as `DUMP <kind> <tag> <hex dwords>`
+    /// for offline decoding (the worker runs in capability mode, so it
+    /// cannot open files of its own).
+    fn debug_dump(kind: &str, tag: u64, dwords: &[u32]) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("RDNA4_DIRECT_DUMP").is_some()) {
+            return;
+        }
+        let mut line = format!("DUMP {kind} {tag:x}");
+        for w in dwords {
+            line.push_str(&format!(" {w:08x}"));
+        }
+        eprintln!("{line}");
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
+        b.set_gfx10(target::is_gfx10());
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())
@@ -1678,6 +1695,12 @@ mod hw {
         }
 
         fn alloc_exec_code(&mut self, code: &[u32]) -> Result<(Option<Bo<'static>>, u64), String> {
+            let r = self.alloc_exec_code_inner(code)?;
+            debug_dump("code", r.1, code);
+            Ok(r)
+        }
+
+        fn alloc_exec_code_inner(&mut self, code: &[u32]) -> Result<(Option<Bo<'static>>, u64), String> {
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
             if bytes.is_empty() {
                 return Err("compiled shader binary is empty".into());
@@ -1978,8 +2001,9 @@ mod hw {
             if self.fast_clear_pipeline.is_some() {
                 return Ok(());
             }
+            // GFX10.3 has no 16-bit colour exports here yet (EXP COMPR).
             let (vs_func, ps_func) = build_fast_clear_gir();
-            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, 0, true)?;
+            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, 0, !target::is_gfx10())?;
             self.fast_clear_pipeline = Some(entry);
             Ok(())
         }
@@ -4141,6 +4165,7 @@ mod hw {
             if dwords.is_empty() {
                 return Ok(());
             }
+            debug_dump("ib", u64::from(engine), dwords);
             self.write_cmd_bo_dwords(dwords)?;
             let fence_val = self
                 .next_fence
@@ -5644,7 +5669,7 @@ mod hw {
                                 matches!(
                                     t.kind,
                                     DirectImageKind::Color { cb_format, .. }
-                                        if cb_format.prefers_fp16_export()
+                                        if !target::is_gfx10() && cb_format.prefers_fp16_export()
                                 )
                             })
                         });
@@ -5711,7 +5736,7 @@ mod hw {
                             if let Some(t) = st.targets.get(cid) {
                                 if let DirectImageKind::Color { cb_format, .. } = t.kind {
                                     let bit = 1u8 << (i as u8);
-                                    if cb_format.prefers_fp16_export() {
+                                    if !target::is_gfx10() && cb_format.prefers_fp16_export() {
                                         fp16_mask |= bit;
                                     } else if matches!(
                                         cb_format,
@@ -6206,7 +6231,7 @@ mod hw {
                 if let Some(cid) = rp.color_ids[orig] {
                     if let Some(t) = st.targets.get(&cid) {
                         if let DirectImageKind::Color { cb_format, .. } = t.kind {
-                            if cb_format.prefers_fp16_export()
+                            if !target::is_gfx10() && cb_format.prefers_fp16_export()
                                 && (fs_f32_output_mask & (1u8 << (orig as u8))) != 0
                             {
                                 fp16_mask |= 1u8 << (phys as u8);
@@ -6837,7 +6862,6 @@ mod hw {
                         }
                     }
                     FrameOp::BeginRenderPass => {
-                        target::require_gfx12("a render pass")?;
                         if active_rp.is_some() {
                             return Err("nested BeginRenderPass not supported".into());
                         }
@@ -12265,7 +12289,9 @@ mod hw {
             if st.device_lost {
                 return Err("RDNA4 direct device lost after prior GPU timeout".into());
             }
-            let maybe_fast_gfx = commands.len() >= 2
+            // The fast path's prototype draw emits GFX12 state only.
+            let maybe_fast_gfx = !target::is_gfx10()
+                && commands.len() >= 2
                 && u16::from_le_bytes([commands[0], commands[1]]) == FrameOp::BeginRenderPass.as_u16();
             if maybe_fast_gfx {
                 if let Ok(plan) = plan_direct_graphics(

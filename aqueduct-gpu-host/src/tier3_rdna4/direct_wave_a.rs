@@ -762,8 +762,10 @@ pub(crate) fn compute_image_footprint(
         });
     }
 
+    // GFX10.3 colour targets are linear: SW_64KB_2D here is the GFX12 layout.
     if let DirectImageKind::Color { cb_format, bpp, .. } = kind {
         if !is_3d
+            && !crate::tier3_rdna4::target::is_gfx10()
             && is_tiled_64kb_1x_color(
                 req.width,
                 req.height,
