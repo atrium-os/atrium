@@ -4906,10 +4906,23 @@ Review of 2de36fe (no High). Asked for and built:
     core runs nothing, has not set its idle word and has
     registers loaded with no record to answer, which with
     queues is a core that stood down as many threads as one
-    look may; no world reaches that. Owed. Not in the walk:
-    a thread in a fault's wait whose registers are on
-    another core (the host test of the kernel crate covers
-    the fault's wait on one core).
+    look may; no world reaches that. Owed. A thread in a
+    fault's wait whose registers are on another core
+    (built 2026-12-25, test only, not reviewed): the walk
+    with faults reads and writes the registers of threads
+    that wait with a report
+    (`the_registers_of_threads_that_wait_with_a_fault_are_read_and_written_among_cores`).
+    Its cores keep queues, and a core that finds nothing to
+    run holds no thread's registers, so no such call is
+    `Busy` there; that case is the directed test
+    `the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted_on`
+    (free dispatch: `Busy` and the faulting core asked and
+    interrupted, the asking core not waiting, then read and
+    written after it served, the thread waiting still).
+    Plants, 5 of 5: the kernel refuses a thread in a fault's
+    wait (directed; walk), kernel and model refuse it
+    (directed; the walk by its count), the kernel does not
+    bring a started thread's registers home.
     **Deadlines with capabilities (reviewed 2026-12-25 of
     359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and

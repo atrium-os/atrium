@@ -5636,6 +5636,22 @@ impl World {
                 .filter(|k| w.kernel.asked(*k as u32).unwrap())
                 .collect()
         };
+        let with_fault = match op {
+            Op::ReadRegisters(t) | Op::WriteRegisters(t, _) => self
+                .model
+                .slot_view(*t)
+                .ok()
+                .and_then(|v| v.cap)
+                .is_some_and(|c| {
+                    matches!(
+                        self.model.wait_of(c.obj),
+                        Some(
+                            Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. }
+                        )
+                    )
+                }),
+            _ => false,
+        };
         let mut before = (asked(self), self.cored().hw.interrupts);
         let mut answer = self.call_on(core, op);
         if !of_registers {
@@ -5643,6 +5659,9 @@ impl World {
         }
         for _ in 0..=CORES {
             if answer != Some(JoinOutcome::Busy) {
+                if with_fault && answer == Some(JoinOutcome::Done) {
+                    registers_seen(9);
+                }
                 return answer;
             }
             let now = asked(self);
@@ -13355,7 +13374,22 @@ fn the_registers_of_stopped_threads_are_read_and_written_among_cores() {
     }
     let seen = REGISTERS_SEEN.get();
     eprintln!("registers: {seen:?}");
-    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+    assert!(seen.iter().take(9).all(|n| *n > 0), "{seen:?}");
+}
+
+/// The registers of a thread that waits with a fault report are its
+/// owner's to read and write though the thread is started (kernel
+/// spec §4.3b): in the walk with faults. The cores there keep
+/// queues, and a core that finds nothing to run holds no thread's
+/// registers, so no call is `Busy` here: that is in the test
+/// `the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted_on`.
+#[test]
+fn the_registers_of_threads_that_wait_with_a_fault_are_read_and_written_among_cores() {
+    REGISTERS_TOO.set(true);
+    deadline_walk(false, true, false, (false, false));
+    let seen = REGISTERS_SEEN.get();
+    eprintln!("registers: {seen:?}");
+    assert!([0, 1, 9].iter().all(|n| seen[*n] > 0), "{seen:?}");
 }
 
 fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: bool) {
@@ -13957,6 +13991,66 @@ fn a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed
         assert_eq!(w.retire(0), Some(JoinOutcome::Done));
         w.settle();
     }
+}
+
+/// A thread that waits with a fault report is started, and its
+/// registers are still its owner's (kernel spec §4.3b): while the
+/// core it faulted on has them loaded the call is `Busy` and that
+/// core is asked; when it has served, they are read and written.
+#[test]
+fn the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted_on() {
+    let (mut w, a, _, c, _) = run_world();
+    let far = (0..8)
+        .map(|i| slot(c, i))
+        .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .unwrap();
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Endpoint,
+        bits: 0,
+        dsts: vec![far],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let ep = A {
+        via: Some(3),
+        index: far.index,
+    };
+    let faulter = slot(a, 0);
+    assert_eq!(w.apply(&Op::SetFaultEndpoint(faulter, Some(ep))), Ok(true));
+    let id = object(&w, faulter);
+    let at = Some(w.headers[&id.0].at().raw());
+    assert!(w.dispatch(0, faulter));
+    assert_eq!(by(&mut w, 0, Op::Faulted), JoinOutcome::Done);
+    assert!(matches!(
+        w.model.wait_of(id),
+        Some(Wait::Calling { fault: true, .. })
+    ));
+    // It waits and is started; the core it ran on has its registers.
+    assert!(w.model.obj_view(id).unwrap().started);
+    assert_eq!(w.kernel.running(0).unwrap().registers, at);
+    assert!(w.dispatch(1, slot(a, 1)));
+    let interrupts = w.cored().hw.interrupts;
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(faulter)), JoinOutcome::Busy);
+    assert!(w.kernel.asked(0).unwrap());
+    assert!(!w.cored().joined.is_waiting(1));
+    assert_eq!(w.cored().hw.interrupts, interrupts + 1);
+    let saved = w.cored().hw.saved;
+    assert!(w.serve(0));
+    assert_eq!(w.cored().hw.saved, saved + 1);
+    assert_eq!(w.kernel.running(0).unwrap().registers, None);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(faulter)), JoinOutcome::Done);
+    let mut words = [7u64; 20];
+    words[17] = 0b10_0000_0010;
+    assert_eq!(
+        by(&mut w, 1, Op::WriteRegisters(faulter, words)),
+        JoinOutcome::Done
+    );
+    // It waits still: a write is no answer to its report.
+    assert!(matches!(
+        w.model.wait_of(id),
+        Some(Wait::Calling { fault: true, .. })
+    ));
+    w.settle();
 }
 
 /// A fault report that waits in the queue is received by a handler
@@ -16133,8 +16227,12 @@ thread_local! {
     /// (and what was stored compared), refused for the words, `Busy`
     /// with a core asked, made after that core served, the faults
     /// read, written with flags that had to be cut, with flags that
-    /// had not, and an asked core that was in a call of its own.
-    static REGISTERS_SEEN: std::cell::Cell<[u64; 9]> = const { std::cell::Cell::new([0; 9]) };
+    /// had not, and an asked core that was in a call of its own; and
+    /// of a thread that waits with a fault report, a call made.
+    static REGISTERS_SEEN: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+    /// Whether the walk with faults also reads and writes the
+    /// registers of threads that wait with a fault report.
+    static REGISTERS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn registers_seen(which: usize) {
@@ -16422,7 +16520,32 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 (true, false) => 10,
                 _ => 25,
             };
-            if faults && rng.chance(fault_chance) && !w.cored().joined.is_waiting(core) {
+            let reported: Vec<SlotRef> = threads
+                .iter()
+                .copied()
+                .filter(|s| {
+                    let t = w.model.slot_view(*s).ok().and_then(|v| v.cap);
+                    t.is_some_and(|c| fault_waits(&w, c.obj))
+                })
+                .collect();
+            if REGISTERS_TOO.get()
+                && !reported.is_empty()
+                && !w.cored().joined.is_waiting(core)
+                && rng.chance(12)
+            {
+                let t = reported[rng.below(reported.len())];
+                let op = if rng.chance(50) {
+                    Op::ReadRegisters(t)
+                } else {
+                    let mut words = [0u64; 20];
+                    for word in &mut words {
+                        *word = rng.next() >> 17;
+                    }
+                    words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                    Op::WriteRegisters(t, words)
+                };
+                w.call_for_registers(core, &op);
+            } else if faults && rng.chance(fault_chance) && !w.cored().joined.is_waiting(core) {
                 let op = match rng.below(40) {
                     _ if passive && on_lent && rng.chance(80) => Op::Faulted,
                     // A revoke of all the memory, a step at a time:
