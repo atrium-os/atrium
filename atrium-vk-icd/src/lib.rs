@@ -218,6 +218,9 @@ struct AtriumInstance {
     /// sees a `*const AtriumInstance` via back-pointer chain.
     /// `None` if connect/handshake failed at create time.
     client: Option<std::sync::Mutex<aqueduct_gpu_client::GpuClient>>,
+    /// Ids for the objects its devices create on `client`, one sequence for
+    /// all of them (see `AtriumDevice::id_alloc`).
+    device_ids: std::sync::Arc<std::sync::Mutex<aqueduct_gpu_client::IdAllocator>>,
     /// Backend acknowledges compute execution and its device fence synchronously.
     checked_compute: bool,
     checked_graphics: bool,
@@ -657,11 +660,12 @@ struct AtriumDevice {
     backend_profile: aqueduct_gpu::BackendProfile,
     /// Deterministic pipeline cache UUID matching `vkGetPhysicalDeviceProperties`.
     pipeline_cache_uuid: [u8; ash::vk::UUID_SIZE],
-    /// Resource-ID allocator for ICD-side handles
-    /// (VkPipeline, VkPipelineLayout, future VkBuffer/VkImage).
-    /// Namespaced under `IdNamespace::IcdRuntime` so they don't
-    /// collide with Builtin/Bundle IDs.
-    id_alloc: std::sync::Mutex<aqueduct_gpu_client::IdAllocator>,
+    /// Resource-ID allocator for ICD-side handles (VkPipeline,
+    /// VkPipelineLayout, query pools, acceleration structures), under
+    /// `IdNamespace::IcdRuntime`. It is the instance's
+    /// [`AtriumInstance::device_ids`]: every device of an instance talks
+    /// over the instance's one connection, so their ids must not repeat.
+    id_alloc: std::sync::Arc<std::sync::Mutex<aqueduct_gpu_client::IdAllocator>>,
     /// Per-VkPipeline state: maps VkPipeline u64 → daemon ResourceId
     /// with refcounted key deduplication for identical live pipelines.
     pipelines: std::sync::Mutex<residency::LivePipelineRegistry>,
@@ -7746,11 +7750,12 @@ pub unsafe extern "C" fn vkCreateDevice(
             pd.backend_vendor as u32,
             pd.backend_generation as u32,
         ),
-        id_alloc: std::sync::Mutex::new(
-            aqueduct_gpu_client::IdAllocator::with_namespace(
-                aqueduct_gpu::ids::IdNamespace::IcdRuntime,
-            ),
-        ),
+        id_alloc: if inst_ptr.is_null() {
+            std::sync::Arc::default()
+        } else {
+            // SAFETY: `inst_ptr` borrows the live owning AtriumInstance for `pd`'s lifetime.
+            std::sync::Arc::clone(&unsafe { &*inst_ptr }.device_ids)
+        },
         pipelines: std::sync::Mutex::new(residency::LivePipelineRegistry::default()),
         next_pipeline_alias_id: std::sync::atomic::AtomicU64::new(1u64 << 32),
         shader_cache: std::sync::Mutex::new(residency::DeviceShaderCache::default()),
@@ -25723,6 +25728,7 @@ pub unsafe extern "C" fn vkCreateInstance(
     // carries an *mut AtriumInstance back-pointer, so we need the
     // instance's heap address before constructing its devices).
     let mut inst = Box::new(AtriumInstance {
+        device_ids: Default::default(),
         loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
         client:  None,
         checked_compute: false,
@@ -27148,6 +27154,7 @@ mod tests {
 
         // Presenting instance + physical-device handle.
         let mut present_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -27227,6 +27234,7 @@ devices: Vec::new(),
 
         // Non-presenting physical device reports 0 formats and SURFACE_LOST for caps.
         let mut headless_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -27457,6 +27465,7 @@ devices: Vec::new(),
         }
 
         let mut present_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -27938,6 +27947,7 @@ devices: Vec::new(),
         assert_eq!(unsafe { g_wait(std::ptr::null_mut(), std::ptr::null(), u64::MAX) }, VK_ERROR_INITIALIZATION_FAILED);
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -28275,6 +28285,7 @@ devices: Vec::new(),
 
         // Backend without CAPS_SHARE_SURFACE (e.g. RDNA4) advertises zero extensions.
         let mut headless_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -28317,6 +28328,7 @@ devices: Vec::new(),
         // Backend with CAPS_SHARE_SURFACE advertises ONLY VK_KHR_swapchain (rev 70),
         // withholding VK_KHR_push_descriptor while its command entry points are stubs.
         let mut present_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -28371,6 +28383,7 @@ devices: Vec::new(),
     #[test]
     fn create_device_enforces_advertised_extensions() {
         let mut present_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -28405,6 +28418,7 @@ devices: Vec::new(),
         let present_phys = &present_pd as *const _ as *mut _;
 
         let mut headless_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -28522,6 +28536,7 @@ devices: Vec::new(),
     #[test]
     fn surface_support_reconciles_with_negotiated_presentation_capability() {
         let mut present_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -28556,6 +28571,7 @@ devices: Vec::new(),
         let present_phys = &present_pd as *const _ as *mut _;
 
         let mut headless_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -28613,6 +28629,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut amd_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -28767,6 +28784,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -28924,6 +28942,7 @@ devices: Vec::new(),
 
         // Checked RDNA4 graphics with vertex_color.
         let mut rdna4_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -29018,6 +29037,7 @@ devices: Vec::new(),
 
         // Compute-only checked backend supports no graphics formats at all.
         let mut compute_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -29076,6 +29096,7 @@ devices: Vec::new(),
         // When RT (ray_query / ray_tracing_pipeline) + full_graphics is active, both float3/float4
         // advertise ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR in FormatProperties and FormatProperties3.
         let mut rt_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -29167,6 +29188,7 @@ devices: Vec::new(),
         assert_eq!(unsafe { g(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut t1) }, VK_ERROR_INITIALIZATION_FAILED);
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -30041,6 +30063,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut rt_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -30243,6 +30266,7 @@ devices: Vec::new(),
 
         // Offline device setup for encoding + AS/BDA/RT pipeline lifecycle checks.
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -30725,6 +30749,7 @@ devices: Vec::new(),
 
         client.handshake(ClientKind::VulkanIcd).unwrap();
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: false,
@@ -30829,6 +30854,7 @@ devices: Vec::new(),
 
         // 1. HIGH #4: Uncapable device fails closed on BDA, AS, RT, dynamic rendering, push descriptors.
         let mut uncap_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -30941,6 +30967,7 @@ devices: Vec::new(),
 
         // 2. Capable offline device: test HIGH #5, MEDIUM #11/#12/#13, LOW #20/#21.
         let mut cap_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -31569,6 +31596,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -32025,6 +32053,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -32625,6 +32654,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -32958,6 +32988,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: true,
@@ -33443,6 +33474,7 @@ devices: Vec::new(),
 
         // 1. Strict capability gating when Wave 7 caps are disabled.
         let mut base_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -33517,6 +33549,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: true,
@@ -33825,6 +33858,7 @@ devices: Vec::new(),
         use std::thread;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -34043,6 +34077,7 @@ devices: Vec::new(),
 
         // Uncapable instance keeps Wave 8 features and properties disabled.
         let mut uncap_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -34090,6 +34125,7 @@ devices: Vec::new(),
 
         // Capable Wave 8 instance advertises features, dot-product properties, and extensions.
         let mut cap_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -34249,6 +34285,7 @@ devices: Vec::new(),
 
         // 1. Offline capable instance for semaphore + render-pass + blendConstants tests.
         let mut cap_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -34722,6 +34759,7 @@ devices: Vec::new(),
             let mut client = GpuClient::new(Connection::wrap(sock_cli).unwrap());
             let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
             let mut nogate_inst = AtriumInstance {
+                device_ids: Default::default(),
                 loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
                 checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
                 checked_graphics: (caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS) != 0,
@@ -34874,6 +34912,7 @@ devices: Vec::new(),
         // Finding 8: full_graphics preserves UNIFORM_TEXEL_BUFFER | STORAGE_TEXEL_BUFFER
         // on R32_SINT, R32G32_{UINT,SINT,SFLOAT}, R32G32B32A32_{UINT,SINT}.
         let mut mv_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -35169,6 +35208,7 @@ devices: Vec::new(),
 
         // Capability gating: device without CAPS_MULTIVIEW_SUBPASS ignores vkCmd*Event*.
         let mut nomv_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -35252,6 +35292,7 @@ devices: Vec::new(),
     fn vk_get_image_memory_requirements_4bpp_color_min_alloc_matches_host() {
         use ash::vk::Handle;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -35383,6 +35424,7 @@ devices: Vec::new(),
     #[test]
     fn vulkan13_mandatory_features_advertised_and_validated() {
         let make_inst = |full_graphics: bool, descriptor_indexing: bool| AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -35570,6 +35612,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -35675,6 +35718,7 @@ devices: Vec::new(),
     fn dynamic_rendering_resuming_flag_preserves_even_with_clear_load_op() {
         use ash::vk;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -35846,6 +35890,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: false,
@@ -35916,6 +35961,7 @@ devices: Vec::new(),
     fn wait_for_fences_timeout_wait_all_and_cross_thread_signal() {
         use ash::vk;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -36002,6 +36048,7 @@ devices: Vec::new(),
         use std::sync::{Arc, Mutex};
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: true,
@@ -36213,6 +36260,7 @@ devices: Vec::new(),
     fn full_graphics_3d_image_memory_requirements_match_linear_slice_footprint() {
         use aqueduct_gpu::backends::GpuVendor;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -36332,6 +36380,7 @@ devices: Vec::new(),
         let _ = client.handshake(ClientKind::VulkanIcd).unwrap();
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(Mutex::new(client)),
             checked_compute: true,
@@ -36494,6 +36543,7 @@ devices: Vec::new(),
         let _ = client.handshake(ClientKind::VulkanIcd).unwrap();
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(Mutex::new(client)),
             checked_compute: true,
@@ -36609,6 +36659,7 @@ devices: Vec::new(),
         use ash::vk::{self, Handle};
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -36868,6 +36919,7 @@ devices: Vec::new(),
         use std::ffi::CStr;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -36983,6 +37035,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -37337,6 +37390,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -38137,6 +38191,7 @@ devices: Vec::new(),
         use ash::vk::{self, Handle};
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -38333,6 +38388,7 @@ devices: Vec::new(),
         use aqueduct_gpu::GpuVendor;
         use ash::vk::{self, Handle};
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -38632,6 +38688,7 @@ devices: Vec::new(),
         use aqueduct_gpu::GpuVendor;
         use ash::vk::{self, Handle};
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -38826,6 +38883,7 @@ devices: Vec::new(),
         use aqueduct_gpu::GpuVendor;
         use ash::vk;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -38917,6 +38975,7 @@ devices: Vec::new(),
         use aqueduct_gpu::GpuVendor;
         use ash::vk;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -39008,6 +39067,7 @@ devices: Vec::new(),
         use ash::vk::{self, Handle};
         use aqueduct_gpu::backends::GpuVendor;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -39236,6 +39296,7 @@ devices: Vec::new(),
         use std::ffi::CStr;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -39457,6 +39518,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -39608,6 +39670,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(a).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -39697,6 +39760,7 @@ devices: Vec::new(),
     fn wave31_multiview_replay_offsets_query_indices() {
         use ash::vk::{self, Handle};
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -39826,6 +39890,7 @@ devices: Vec::new(),
     fn wave32_mrt_per_attachment_clears_and_execute_commands_push_reset() {
         use ash::vk::{self, Handle};
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -40225,6 +40290,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(cli_sock).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -40531,6 +40597,7 @@ devices: Vec::new(),
         let mut client = GpuClient::new(Connection::wrap(cli_sock).unwrap());
         let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: Some(std::sync::Mutex::new(client)),
             checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
@@ -40639,6 +40706,7 @@ devices: Vec::new(),
         use ash::vk::{self, Handle};
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -40949,6 +41017,7 @@ devices: Vec::new(),
         use ash::vk::{self, Handle};
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -41243,6 +41312,7 @@ devices: Vec::new(),
         use ash::vk::{self, Handle};
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -41643,6 +41713,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -41820,6 +41891,7 @@ devices: Vec::new(),
 
         // Capabilities disabled => rejects BorderColorSwizzleFeaturesEXT & UniformBufferStandardLayoutFeatures.
         let mut weak_inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -41934,6 +42006,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -42463,6 +42536,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -42849,6 +42923,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -43292,6 +43367,7 @@ devices: Vec::new(),
             ir_summary: "; Atrium Intel Xe2 subgroup16 GIR executable".into(),
         };
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -43449,6 +43525,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
@@ -43559,6 +43636,7 @@ devices: Vec::new(),
         use ash::vk;
 
         let mut inst = AtriumInstance {
+            device_ids: Default::default(),
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
             checked_compute: false,
