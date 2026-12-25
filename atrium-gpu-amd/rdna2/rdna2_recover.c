@@ -87,38 +87,35 @@ rdna2_mint_paused(struct rdna2_softc *sc)
 }
 
 /*
- * Ban `who`. A minute holds at most RDNA2_CHARGED_MAX charged resets (every
- * minted queue's submissions wait once the pause starts), so the entries
- * outlast an ordinary minute; were all live the oldest would go.
+ * Ban `who`. When every entry is live (one reset can name 33 jails and
+ * their uids, and a minute holds four), the oldest jail ban goes first:
+ * uid bans are what bound one person, so they are kept longest.
  */
 static void
 recover_ban(struct rdna2_softc *sc, int64_t who)
 {
-	u_int i, old = 0;
+	const u_int n = nitems(sc->banned);
+	u_int i, pass, pick = n;
 
-	for (i = 0; i < nitems(sc->banned); i++) {
-		if (sc->banned[i].who == who || !ban_live(sc, i)) {
-			old = i;
-			break;
-		}
-		if (sc->banned[i].at - sc->banned[old].at < 0)
-			old = i;
-	}
-	sc->banned[old].who = who;
-	sc->banned[old].at = ticks != 0 ? ticks : 1;
+	for (i = 0; i < n && pick == n; i++)
+		if (sc->banned[i].who == who || !ban_live(sc, i))
+			pick = i;
+	/* All live: the oldest jail entry, else the oldest uid entry. */
+	for (pass = 0; pass < 2 && pick == n; pass++)
+		for (i = 0; i < n; i++)
+			if (((sc->banned[i].who >> 32) != 0) == (pass == 1) &&
+			    (pick == n || sc->banned[i].at - sc->banned[pick].at < 0))
+				pick = i;
+	sc->banned[pick].who = who;
+	sc->banned[pick].at = ticks != 0 ? ticks : 1;
 }
 
-/* A charged reset: ban its culprits; too many a minute pause minting. */
+/* One charged event: four a minute (or one during a pause) pause minting. */
 static void
-recover_charge(struct rdna2_softc *sc)
+recover_tick(struct rdna2_softc *sc)
 {
 	u_int i, recent = 0;
 
-	for (i = 0; i < sc->nculprits; i++) {
-		recover_ban(sc, sc->culprit[i].jail);
-		if (sc->culprit[i].uid != RDNA2_NO_UID)
-			recover_ban(sc, uid_tag(sc->culprit[i].uid));
-	}
 	for (i = nitems(sc->charged_ticks) - 1; i > 0; i--)
 		sc->charged_ticks[i] = sc->charged_ticks[i - 1];
 	sc->charged_ticks[0] = ticks != 0 ? ticks : 1;
@@ -126,9 +123,61 @@ recover_charge(struct rdna2_softc *sc)
 		if (sc->charged_ticks[i] != 0 &&
 		    ticks - sc->charged_ticks[i] < RDNA2_BAN_S * hz)
 			recent++;
-	/* Too many, or more culprits than were named: every minted client waits. */
-	if (recent == RDNA2_CHARGED_MAX || sc->culprits_more)
+	/* >=: a charged event during a pause extends it. */
+	if (recent >= RDNA2_CHARGED_MAX || sc->culprits_more)
 		sc->mint_paused_at = ticks != 0 ? ticks : 1;
+}
+
+static void
+recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
+{
+	recover_ban(sc, jail);
+	if (uid != RDNA2_NO_UID)
+		recover_ban(sc, uid_tag(uid));
+}
+
+/* A charged reset: ban its culprits; too many a minute pause minting. */
+static void
+recover_charge(struct rdna2_softc *sc)
+{
+	u_int i;
+
+	for (i = 0; i < sc->nculprits; i++)
+		recover_ban_app(sc, sc->culprit[i].jail, sc->culprit[i].uid);
+	recover_tick(sc);
+}
+
+void
+rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
+    bool wedged)
+{
+	u_int i;
+
+	mtx_lock(&sc->hq_mtx);
+	if (!wedged) {
+		if (jail != 0) {
+			recover_ban_app(sc, jail, uid);
+			recover_tick(sc);
+			device_printf(sc->dev, "recover: a copy-engine reset, "
+			    "charged to jail %d uid %d: no queue or mint for "
+			    "%d s\n", jail, (int)uid, RDNA2_BAN_S);
+		}
+	} else if (jail == 0)
+		sc->sdma_anon = true;
+	else {
+		sc->sdma_charged = true;
+		for (i = 0; i < sc->nculprits; i++)
+			if (sc->culprit[i].jail == jail && sc->culprit[i].uid == uid)
+				break;
+		if (i == nitems(sc->culprit))
+			sc->culprits_more = true;
+		else if (i == sc->nculprits) {
+			sc->culprit[i].jail = jail;
+			sc->culprit[i].uid = uid;
+			sc->nculprits++;
+		}
+	}
+	mtx_unlock(&sc->hq_mtx);
 }
 
 /* Is a reset owed? *why names the cause. */
@@ -207,7 +256,7 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	mtx_lock(&sc->hq_mtx);
 	charged = !sc->recover_anon && (sc->nculprits > 0 || sc->culprits_more) &&
 	    !sc->hub_wedged &&
-	    !sc->sdma_wedged;
+	    (!sc->sdma_wedged || (sc->sdma_charged && !sc->sdma_anon));
 	if (charged)
 		recover_charge(sc);
 	for (i = 0; charged && i < sc->nculprits; i++)
@@ -220,6 +269,7 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		    RDNA2_BAN_S);
 	sc->nculprits = 0;
 	sc->culprits_more = false;
+	sc->sdma_charged = sc->sdma_anon = false;
 	sc->recover_anon = false;
 	mtx_unlock(&sc->hq_mtx);
 	for (i = 0; !charged && i < nitems(sc->reset_ticks); i++)

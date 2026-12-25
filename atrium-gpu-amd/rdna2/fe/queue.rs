@@ -455,7 +455,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
     // SAFETY: plain calls, `vm` held for the queue's life; NULL with err set on failure.
     let hw = NonNull::new(unsafe {
-        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, blame, uid, &mut err) }
+        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), blame, uid, &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, blame, uid, &mut err) }
     })
     .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
     let q = Box::new(

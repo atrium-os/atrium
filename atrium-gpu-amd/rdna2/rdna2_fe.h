@@ -86,7 +86,8 @@ void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
 #define RDNA2_FE_CQ_PAGES	64u		/* CQ_BYTES / 4 KiB */
 struct atrium_gpu_copy_op;
 bool	rdna2_fe_copy_on(struct rdna2_softc *sc);
-void	*rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err);
+void	*rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame,
+	    uint32_t uid, int *err);	/* blame, uid: as rdna2_fe_q_new */
 int	rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
 	    const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
 	    uint32_t *seq);

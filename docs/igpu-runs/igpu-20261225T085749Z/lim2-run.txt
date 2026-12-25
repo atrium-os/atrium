@@ -1,0 +1,38 @@
+== si-quota, minted fd
+PASS: VMs: 4, then EDQUOT
+PASS: queues: 8, then EDQUOT
+PASS: 64 MiB BOs: 16, then EDQUOT
+exit 0
+== si-privreg, client node
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0xa0, went on 0, nested 0; canary 0xc0f0000 -> 0
+PASS: direct WRITE_DATA: the IB ran, the register kept 0
+nested IB with PRIV: submit ok, wait Input/output error; ran 0xa1, went on 0, nested 0; canary 0 -> 0x11110000
+PASS: nested IB with PRIV: the IB ran, the register kept 0x11110000
+exit 0
+== si-privreg, minted fd
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0xa0, went on 0, nested 0; canary 0xc0f0000 -> 0
+PASS: direct WRITE_DATA: the IB ran, the register kept 0
+QUEUE_CREATE: Device busy
+exit 2
+== si-quota without a minted fd
+SKIP: no ATRIUM_GPU_DEVICE_FD
+exit 2
+== dmesg
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 287 ms (reset 3); unlanded work fails with EIO, queues run on
+unloaded
