@@ -353,7 +353,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         # Refused for the right reason: the node was there to ask, the
         # mint tool said why, and nothing was minted.
         check "a driver that does not isolate its clients gives no minted device" "1 2 1 0 0" \
-            "$(grep -c '^/dev/atrium-gpu0ctl$' "$evidence/igpu-old-driver.txt") $(sed -n 's/^mint-rc //p' "$evidence/igpu-old-driver.txt") $(grep -c -E '^gpu_mint_exec: .*(lacks charged resets or per-jail accounts|minting a GPU device descriptor)' "$evidence/igpu-old-driver.txt") $(grep -c '^minted for jail' "$evidence/igpu-old-driver.txt") $(grep -c -E 'STILL-LOADED|ATTACH-FAILED' "$evidence/igpu-old-driver.txt")"
+            "$(grep -c '^/dev/atrium-gpu0ctl$' "$evidence/igpu-old-driver.txt") $(sed -n 's/^mint-rc //p' "$evidence/igpu-old-driver.txt") $(grep -c -E '^gpu_mint_exec: .*(lacks charged resets or per-jail accounts|does not say what it isolates)' "$evidence/igpu-old-driver.txt") $(grep -c '^minted for jail' "$evidence/igpu-old-driver.txt") $(grep -c -E 'STILL-LOADED|ATTACH-FAILED' "$evidence/igpu-old-driver.txt")"
         grep -E '^gpu_mint_exec|mint-rc' "$evidence/igpu-old-driver.txt" || true
         GATE_EXPECT=$((GATE_EXPECT + 1))
     fi

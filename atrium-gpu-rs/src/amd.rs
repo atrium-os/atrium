@@ -711,76 +711,9 @@ impl Gpu {
         self.caps().is_ok_and(|c| c.vendor.contains("gpusim"))
     }
 
-    /// Walk the QUERY_CAPS TLV (two-phase: size probe, then fill).
+    /// What the driver reports of itself (QUERY_CAPS).
     pub fn caps(&self) -> io::Result<Caps> {
-        // A size-probe (caps_size=0) is unusable here: the driver reports the
-        // needed size only via ENOMEM, and FreeBSD skips the IOC_OUT copyout when
-        // the handler errors — so the probe can never learn the size. Pass a
-        // generous fixed buffer up front (driver TLV is <128 bytes), like the C test.
-        let mut buf = vec![0u8; 512];
-        let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
-        // SAFETY: `self.fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
-        unsafe { call(self.fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
-        buf.truncate(q.caps_size as usize);
-        let mut caps = Caps::default();
-        let mut i = 0usize;
-        while i + 8 <= buf.len() {
-            let cap_id = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
-            let cap_size = u32::from_le_bytes(buf[i + 4..i + 8].try_into().unwrap()) as usize;
-            let data = &buf[i + 8..(i + 8 + cap_size).min(buf.len())];
-            match cap_id {
-                1 if data.len() >= 8 => {
-                    caps.abi_major = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                    caps.abi_minor = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                }
-                2 => {
-                    let n = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-                    caps.vendor = String::from_utf8_lossy(&data[..n]).into_owned();
-                }
-                // Ids as include/atrium/gpu_abi_v2.h numbers them (ABI rev 4).
-                0x100 if data.len() >= 4 => {
-                    caps.features = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                }
-                5 if data.len() >= 24 => {
-                    caps.va_base = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                    caps.va_size = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                    caps.va_align = u64::from_le_bytes(data[16..24].try_into().unwrap());
-                }
-                3 => {
-                    // array of heap_info { u32 kind, u32 flags, u64 size }; take
-                    // the DEVICE (VRAM) heap's size.
-                    for h in data.chunks_exact(16) {
-                        let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
-                        if kind == 0 {
-                            caps.vram_bytes = u64::from_le_bytes(h[8..16].try_into().unwrap());
-                        }
-                    }
-                }
-                9 if data.len() >= 8 => {
-                    caps.bind_features = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                }
-                18 if data.len() >= 32 => {
-                    caps.isa_family = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                    caps.isa_revision = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                    let name = &data[8..32];
-                    let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-                    caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
-                }
-                4 => {
-                    for f in data.chunks_exact(16) {
-                        caps.queue_families.push(QueueFamilyInfo {
-                            family_id: u32::from_le_bytes(f[0..4].try_into().unwrap()),
-                            engine: u32::from_le_bytes(f[4..8].try_into().unwrap()),
-                            flags: u32::from_le_bytes(f[8..12].try_into().unwrap()),
-                            priority_levels: u32::from_le_bytes(f[12..16].try_into().unwrap()),
-                        });
-                    }
-                }
-                _ => {}
-            }
-            i += 8 + ((cap_size + 3) & !3); // pad to 4 bytes
-        }
-        Ok(caps)
+        query_caps(self.fd)
     }
 
     /// Create a per-process address space (VMID + page tables).
@@ -854,11 +787,90 @@ impl Drop for Gpu {
 // ioctls with EPERM (GPU isolation, review 2026-11-03 §A2.4).
 // ---------------------------------------------------------------------------
 
+/// Walk the QUERY_CAPS TLV of an open client or control descriptor.
+fn query_caps(fd: RawFd) -> io::Result<Caps> {
+    // A size-probe (caps_size=0) is unusable here: the driver reports the
+    // needed size only via ENOMEM, and FreeBSD skips the IOC_OUT copyout when
+    // the handler errors — so the probe can never learn the size. Pass a
+    // generous fixed buffer up front (driver TLV is <128 bytes), like the C test.
+    let mut buf = vec![0u8; 512];
+    let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
+    // SAFETY: `fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
+    unsafe { call(fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
+    buf.truncate(q.caps_size as usize);
+    let mut caps = Caps::default();
+    let mut i = 0usize;
+    while i + 8 <= buf.len() {
+        let cap_id = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+        let cap_size = u32::from_le_bytes(buf[i + 4..i + 8].try_into().unwrap()) as usize;
+        let data = &buf[i + 8..(i + 8 + cap_size).min(buf.len())];
+        match cap_id {
+            1 if data.len() >= 8 => {
+                caps.abi_major = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                caps.abi_minor = u32::from_le_bytes(data[4..8].try_into().unwrap());
+            }
+            2 => {
+                let n = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                caps.vendor = String::from_utf8_lossy(&data[..n]).into_owned();
+            }
+            // Ids as include/atrium/gpu_abi_v2.h numbers them (ABI rev 4).
+            0x100 if data.len() >= 4 => {
+                caps.features = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            }
+            5 if data.len() >= 24 => {
+                caps.va_base = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                caps.va_size = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                caps.va_align = u64::from_le_bytes(data[16..24].try_into().unwrap());
+            }
+            3 => {
+                // array of heap_info { u32 kind, u32 flags, u64 size }; take
+                // the DEVICE (VRAM) heap's size.
+                for h in data.chunks_exact(16) {
+                    let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
+                    if kind == 0 {
+                        caps.vram_bytes = u64::from_le_bytes(h[8..16].try_into().unwrap());
+                    }
+                }
+            }
+            9 if data.len() >= 8 => {
+                caps.bind_features = u64::from_le_bytes(data[0..8].try_into().unwrap());
+            }
+            18 if data.len() >= 32 => {
+                caps.isa_family = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                caps.isa_revision = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                let name = &data[8..32];
+                let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
+            }
+            4 => {
+                for f in data.chunks_exact(16) {
+                    caps.queue_families.push(QueueFamilyInfo {
+                        family_id: u32::from_le_bytes(f[0..4].try_into().unwrap()),
+                        engine: u32::from_le_bytes(f[4..8].try_into().unwrap()),
+                        flags: u32::from_le_bytes(f[8..12].try_into().unwrap()),
+                        priority_levels: u32::from_le_bytes(f[12..16].try_into().unwrap()),
+                    });
+                }
+            }
+            _ => {}
+        }
+        i += 8 + ((cap_size + 3) & !3); // pad to 4 bytes
+    }
+    Ok(caps)
+}
+
 pub struct GpuCtl { fd: RawFd }
 
 impl GpuCtl {
     pub fn open() -> io::Result<Self> {
         Ok(Self { fd: open_rdwr("/dev/atrium-gpu0ctl")? })
+    }
+
+    /// What the driver reports of itself, asked on the control node, so
+    /// that nothing has to be minted to learn it. A driver whose control
+    /// node does not answer returns the error.
+    pub fn caps(&self) -> io::Result<Caps> {
+        query_caps(self.fd)
     }
 
     // --- firmware scheduler (regSCHED via the 'A' SCHED ioctl) ---
