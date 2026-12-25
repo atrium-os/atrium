@@ -59,15 +59,18 @@ pub const ANSWERED_WITHOUT_CAPS: u64 = 1;
 /// half's. Either way the same trap may be made again.
 pub const REPLIED: u64 = 1 << 32;
 
-/// Set by the kernel alone, beside [`REPLIED`], in the status word of
-/// a `ReplyRecv` whose caller could not take the answer as it was sent
-/// (its capabilities, or words beyond the registers): the caller was
-/// let go with the reason as its answer (review finding C-K4-1), the
-/// Reply object is free, and every capability the answer named is
-/// still in the server's slot, a gift too. The receive half was not
-/// made: the server, which may have thought a capability handed
-/// over, goes on with `Recv` when it has dealt with that (review
-/// finding C-IPC-4). The error bits of such a status are nought.
+/// Set by the kernel alone, always beside [`REPLIED`], in a status
+/// word a server has after a `ReplyRecv` whose caller could not take
+/// the answer as it was sent (its capabilities, or words beyond the
+/// registers): the caller was let go with the reason as its answer
+/// (review finding C-K4-1), the Reply object is free, and every
+/// capability the answer named is still in the server's slot, a gift
+/// too (review finding C-IPC-4). The receive half is made all the
+/// same, and the two bits come with whatever it next answers the
+/// server with, once: the next message, whose status has no error
+/// bits, a deadline that passed, a wait that was ended, or the error
+/// of a receive that ended at once (review finding C-IPC-5). A
+/// server looks at this bit before it handles what it received.
 pub const CAPS_KEPT: u64 = 1 << 33;
 
 /// Set in the header of a message that reports a thread's fault

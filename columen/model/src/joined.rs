@@ -372,6 +372,10 @@ pub enum KernelCall {
         into: SlotAddr,
         /// What it accepts of the capabilities in the answer.
         accept: Accept,
+        /// The deadline of the whole call (kernel spec §8.1): all
+        /// ones for none. A caller it ends in the queue has what it
+        /// offered in its own slots still.
+        deadline: u64,
         budget: u32,
     },
     /// The `Recv` trap, by the thread the core runs: capabilities
@@ -383,6 +387,9 @@ pub enum KernelCall {
         more: [Option<SlotAddr>; 2],
         /// What it accepts of the capabilities in a message.
         accept: Accept,
+        /// The deadline of the wait: nought only looks, all ones is
+        /// none.
+        deadline: u64,
         budget: u32,
     },
     /// The answer through a Reply object, with at most one capability,
@@ -1859,6 +1866,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 more: [second, third],
                 into,
                 accept,
+                deadline,
                 budget,
             } => {
                 // Only a thread calls: a core of which the model does
@@ -1879,7 +1887,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let items = items.get(..count).ok_or(Error::Internal)?;
-                caps.call_at(caller, via, items, &[into], accept, budget)
+                let taking: (&[SlotAddr], Accept) = (&[into], accept);
+                caps.call_with(caller, via, items, taking, budget, (deadline, false))
             }
             KernelCall::Recv {
                 at,
@@ -1887,6 +1896,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 into,
                 more: [second, third],
                 accept,
+                deadline,
                 budget,
             } => {
                 let receiver = by.ok_or(Error::NotConfigured)?;
@@ -1898,7 +1908,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let slots = slots.get(..count).ok_or(Error::Internal)?;
-                caps.recv_at(receiver, at, reply, slots, accept, budget)
+                caps.recv_until(receiver, (at, reply), (slots, accept), budget, deadline)
             }
             KernelCall::Reply { reply, item, long } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
@@ -2992,7 +3002,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let answer = KernelCall::Reply { reply, item, long };
                 // How the answer goes, asked of a copy: whole, or
                 // without what it carries.
-                let from = if long { self.running(core) } else { None };
+                let server = self.running(core);
+                let from = if long { server } else { None };
                 let carried = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
                 let kept = self
                     .caps
@@ -3005,12 +3016,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Ok(first);
                 }
                 // A caller that could not take the answer as sent was
-                // let go with the reason: the server is told, and
-                // its receive is not made (C-IPC-4).
-
-                if went && kept {
-                    self.bind_slots()?;
-                    return Ok(first);
+                // let go with the reason. The receive is made all the
+                // same, and the server is told with how it ends: with
+                // the answer it is handed, or, of a receive that is
+                // refused or preempted here, in the trap's status,
+                // which this model does not carry (C-IPC-4, C-IPC-5).
+                let kept = (went && kept).then_some(server).flatten();
+                if let Some(server) = kept {
+                    let said = self.caps.say_kept(server, true);
+                    said.map_err(|_| JoinError::Internal)?;
                 }
                 let receive = KernelCall::RecvUntil {
                     at,
@@ -3024,7 +3038,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // The receive itself takes nothing from them, so the
                 // record, if there is one, is the answer's, and says
                 // how the whole call ended.
-                match (first, self.call_as_made(core, receive)?) {
+                let second = self.call_as_made(core, receive)?;
+                if let Some(server) = kept {
+                    if !matches!(second, JoinOutcome::Done | JoinOutcome::Waiting) {
+                        let said = self.caps.say_kept(server, false);
+                        said.map_err(|_| JoinError::Internal)?;
+                    }
+                }
+                match (first, second) {
                     (JoinOutcome::Waiting, JoinOutcome::Waiting) => {
                         return Err(JoinError::Internal)
                     }

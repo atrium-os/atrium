@@ -388,6 +388,7 @@ impl<M: Mem> Kernel<M> {
                         // The words of a message come with it, read
                         // from the thread by the hardware layer.
                         hw.deliver(&self.mem, core, t, answer);
+                        t.set_kept(&mut self.mem, false)?;
                         t.set_message(&mut self.mem, None)?;
                     }
                 }

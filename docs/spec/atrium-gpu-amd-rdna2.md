@@ -1890,6 +1890,26 @@ The next case, the real negative control: A keeps an IB running on a
 second queue that holds lines of P while P is freed and given to B.
 
 
+#### Memory types and reading back (2026-12-25)
+
+- **What backs memory.** Every gfx1036 BO is system pages (`rdna2_fe.c`,
+  one contigmalloc page each), whatever its flags say. The CPU maps them
+  write-back, since the pager takes each page's own memattr. The GPU maps
+  them `SYSTEM | SNOOPED`, MTYPE NC. For the CPU to see a GPU write, GL2's
+  NC lines must be written back. The end-of-IB release does that, and
+  `submit_ib` waits on the fence.
+- **Types.** The ICD shows the RDNA4 layout, and on gfx1036 Types 0 and 2
+  are also `HOST_CACHED`. An app's mapping is still the ICD's private copy:
+  `vkInvalidateMappedMemoryRanges` (`pull_mapped_ranges`) reads the range
+  from the host over the socket, copies it into that copy and hashes it.
+  So the flag helps an app pick the type to read back from, but reading
+  still costs a round trip and two copies.
+- **Measuring it.** `ATRIUM_VK_PULL_PROF=1` (off by default) prints one
+  `pull-prof` line per pull. It has the time of the plan, the buffer reads,
+  each step of an image pull, the store into the private copy and the hash.
+  The broker with the same switch prints `host-read-prof` for each read,
+  so the socket's share is the read's time minus the host's.
+
 #### HTILE for depth images (2026-12-25, behind `ATRIUM_RDNA2_HTILE=1`)
 
 A depth image may get a TC-compatible HTILE, the layout radv uses on gfx1036.
@@ -1936,6 +1956,13 @@ full every frame. The switch defaults off until a guest run checks it.
   the rect's edge may hold compressed data a fill can't see. The executor
   (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
   triangle with the test `ALWAYS`, writes on and the scissor on the rect.
+  At a load-op clear the pass's builder may already hold compute merged
+  ahead of the pass, which may read this image. That builder is submitted
+  first, so the clear can't overtake it. A `vkCmdClearAttachments` has
+  submitted its pass already. With nothing unsubmitted holding a fast-clear
+  push slot, the clear starts at slot 0 and leaves the count at 0 after its
+  wait. A frame may make any number of them. The slot writer's refusal at
+  capacity stays only as a backstop.
   `DepthHtile::decompress` (`DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE`, radv's
   expand) is in the builder for a reader that doesn't know HTILE, but no
   eligible image has one.
@@ -1951,11 +1978,14 @@ full every frame. The switch defaults off until a guest run checks it.
   only, and the next clear rights it.
 - **Check.** `loader_graphics_htile_sample` clears a 1000x600 D32 image
   (whose size is not a multiple of the metablock), draws 200 rectangles at
-  distinct depths and samples every pixel as bits. It has six cases: fast
+  distinct depths and samples every pixel as bits. It has eight cases: fast
   clears to 1.0 and 0.0, a clear to 0.5, a whole-image
   `vkCmdClearAttachments`, a `vkCmdClearAttachments` rect after half the
-  rectangles, and a second pass with a part render area. On RADV (the R9700)
-  every case is exact, with hashes `ca2ff2593315b764`, `bc411d71f551daa2`,
-  `96a6f076bfba3013`, `bc411d71f551daa2`, `d7169d33a7ed4755` and
-  `aeabbd2f60431a79`. The iGPU run has to give the same hashes with the
+  rectangles, a second pass with a part render area, and the same with a
+  dispatch recorded just before it that reads the whole image and must see it
+  before the clear. On RADV (the R9700) every case is exact, with hashes
+  `ca2ff2593315b764`, `bc411d71f551daa2`, `96a6f076bfba3013`,
+  `bc411d71f551daa2`, `d7169d33a7ed4755`, `aeabbd2f60431a79`,
+  `aeabbd2f60431a79` and, for 300 small `vkCmdClearAttachments` rects in one
+  pass (more than the 256 push slots), `833eb34bbbb2ffca`. The iGPU run has to give the same hashes with the
   switch off and on, and `loader_graphics_depth_order` has to stay exact.

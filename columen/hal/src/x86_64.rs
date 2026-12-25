@@ -976,6 +976,17 @@ impl<C: Cpu> Hardware for Machine<C> {
             Ok(value) => (0, value),
             Err(error) => (u64::from(error.raw()), 0),
         };
+        // An answer the thread made before this receive went without
+        // what it carried: said here, beside how the receive ended
+        // (kernel spec §6.1.2, review finding C-IPC-5).
+        let status = match thread.kept(mem) {
+            Ok(false) => status,
+            Ok(true) => status | columen_abi::REPLIED | columen_abi::CAPS_KEPT,
+            Err(_) => {
+                self.fail(Broken::BadObject);
+                return;
+            }
+        };
         // And the words of a message or of an answer that came with
         // it, with their header: the thread carries them until now
         // (kernel design §6.1). An error comes alone.
@@ -1773,6 +1784,21 @@ mod tests {
         want.general[7] = 9;
         assert_eq!(now, want);
         assert_eq!(m.broken(), None);
+        // An answer the thread made went without what it carried
+        // and it has yet to be told: said beside the status of
+        // whatever it is handed, an error too, and not once the
+        // flag is clear (review finding C-IPC-5).
+        let kept = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
+        let status = |m: &mut Machine<Recorder>| m.registers_mut().unwrap().general[0];
+        k.say_kept(any, true).unwrap();
+        m.deliver(k.mem(), 0, any, Ok(9));
+        assert_eq!(status(&mut m), kept);
+        m.deliver(k.mem(), 0, any, Err(columen_abi::Error::Cancelled));
+        assert_eq!(status(&mut m), kept | cancelled);
+        k.say_kept(any, false).unwrap();
+        m.deliver(k.mem(), 0, any, Err(columen_abi::Error::Cancelled));
+        assert_eq!(status(&mut m), cancelled);
+        assert_eq!((took(&mut m), m.broken()), (vec![], None));
     }
 
     #[test]

@@ -221,7 +221,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if self.obj(thread)?.kind != Some(Kind::Thread) {
             return Err(Error::WrongKind);
         }
-        Ok(self.obj_mut(thread)?.answer.take())
+        let t = self.obj_mut(thread)?;
+        let answer = t.answer.take();
+        // What it had yet to be told of an answer it made goes with
+        // this one.
+        if answer.is_some() {
+            t.kept = false;
+        }
+        Ok(answer)
     }
 
     /// The thread's place in a queue: the core and its turn there

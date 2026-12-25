@@ -982,6 +982,7 @@ impl World {
                 trapped: [None; CORES],
                 by_trap: 0,
                 kept_said: false,
+                until: u64::MAX,
                 unfound: 0,
             }));
             // Every core of these worlds runs.
@@ -3380,6 +3381,7 @@ impl World {
             answer,
             "answer: {ctx}"
         );
+        assert_eq!(h.kept(mem).unwrap(), self.model.kept_of(id), "kept: {ctx}");
         // The notification it is bound to, and the one it listens to
         // while it receives.
         assert_eq!(
@@ -3743,6 +3745,9 @@ struct Hw {
     /// has worked out what is due, so the two are compared after
     /// the step.
     delivered: Vec<(u64, bool, Option<columen_core::Message>)>,
+    /// The threads handed an answer that says what an answer of
+    /// their own carried was kept, since the last trap.
+    told_kept: Vec<u64>,
     forgets: u64,
     forgets_that_dropped: u64,
     space_forgets: u64,
@@ -4310,6 +4315,10 @@ impl Hardware for Hw {
         assert_eq!(self.registers[core as usize], Some(thread.at().raw()));
         self.answers += 1;
         let has = thread.message(mem).unwrap();
+        if thread.kept(mem).unwrap() {
+            self.told_kept.push(thread.at().raw());
+            trap_seen(28);
+        }
         self.delivered
             .push((thread.at().raw(), answer.is_ok(), has));
         if let Some(under) = &mut self.under {
@@ -4453,6 +4462,9 @@ struct Cored {
     /// Whether the last trap's status said that what the answer
     /// carried was kept.
     kept_said: bool,
+    /// The deadline of the next `Op::Call` or `Op::Recv` by the
+    /// thread a core runs: all ones for none.
+    until: u64,
     /// `Call` traps on a capability that was not found.
     unfound: u64,
 }
@@ -4730,6 +4742,7 @@ impl World {
             // model has: capabilities given away or copied with every
             // right a copy may have, anything accepted.
             Op::Call(_, via, items, into, accept, budget) => {
+                let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
                 let [into] = into[..] else { return None };
                 let plain = |g: &Give| matches!(g, Give::Move | Give::Copy(Rights::ALL));
                 if items.len() > 3 || !items.iter().all(|(_, g)| plain(g)) {
@@ -4744,6 +4757,7 @@ impl World {
                         more: [nth(1), nth(2)],
                         into,
                         accept,
+                        deadline: until,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
@@ -4754,13 +4768,14 @@ impl World {
                             &given,
                             (&[addr(into)], accepts(accept)),
                             budget,
-                            (columen_core::FOREVER, Some(tag)),
+                            (until, Some(tag)),
                         )
                     }),
                     Note::Nothing,
                 )
             }
             Op::Recv(_, at, reply, slots, accept, budget) => {
+                let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
                 let into = slots.first().copied()?;
                 if slots.len() > 3 {
                     return None;
@@ -4773,17 +4788,17 @@ impl World {
                         into,
                         more: [slots.get(1).copied(), slots.get(2).copied()],
                         accept,
+                        deadline: until,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
                         let receiver = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
-                        k.recv(
+                        k.recv_until(
                             receiver,
-                            addr(at),
-                            addr(reply),
-                            &taking,
-                            accepts(accept),
+                            (addr(at), addr(reply)),
+                            (&taking, accepts(accept)),
                             budget,
+                            until,
                         )
                     }),
                     Note::Nothing,
@@ -4902,11 +4917,16 @@ impl World {
                         .map(|a| k.resolve_item(root, addr(a), whole).map(|s| (s, whole)))
                         .transpose()?;
                     let items = item.as_slice();
+                    let mut kept = false;
                     let went = match k.reply(reply, items, Some(tag), Some(thread)) {
                         Ok(columen_core::Answered::Whole) => true,
-                        // The server is told, and receives when it
-                        // has dealt with what it kept (C-IPC-4).
-                        Ok(columen_core::Answered::WithoutCapabilities) => return Ok(CP::Done),
+                        // The server is told with how its receive
+                        // ends (C-IPC-4, C-IPC-5).
+                        Ok(columen_core::Answered::WithoutCapabilities) => {
+                            k.say_kept(thread, true)?;
+                            kept = true;
+                            true
+                        }
                         Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
                         Err(e) => return Err(e),
                     };
@@ -4917,6 +4937,9 @@ impl World {
                         4,
                         deadline,
                     );
+                    if kept && !matches!(received, Ok(CP::Done)) {
+                        k.say_kept(thread, false)?;
+                    }
                     match received {
                         Err(columen_core::Stop::Refused(_)) if went => {
                             hw.late += 1;
@@ -5176,6 +5199,7 @@ impl World {
             Some(thread.at().raw())
         );
         let base = self.trap_base(core);
+        let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
         let mut r = columen_hal::registers::Registers {
             general: [0; 16],
             instruction: base + 2,
@@ -5236,7 +5260,7 @@ impl World {
             Op::Call(_, via, ref items, ref into, accept, budget) => {
                 set(TRAP, Trap::Call.raw());
                 set(CAPABILITY, addr(via).raw());
-                set(TIMEOUT, columen_abi::FOREVER);
+                set(TIMEOUT, until);
                 message(&mut set);
                 named = Some((items.clone(), into.clone(), accept, budget));
             }
@@ -5244,7 +5268,7 @@ impl World {
                 set(TRAP, Trap::Recv.raw());
                 set(CAPABILITY, addr(at).raw());
                 set(SECOND, addr(reply).raw());
-                set(TIMEOUT, columen_abi::FOREVER);
+                set(TIMEOUT, until);
                 named = Some((Vec::new(), into.clone(), accept, budget));
             }
             Op::SendAt(via) => {
@@ -5314,6 +5338,7 @@ impl World {
         cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
         cored.by_trap += 1;
         cored.kept_said = false;
+        cored.hw.told_kept.clear();
         trap_seen(0);
         let went = columen_kernel::call::entered(
             &mut self.kernel,
@@ -5438,11 +5463,16 @@ impl World {
         }
         assert_eq!(r.instruction, base + 2, "core {core}");
         let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
-        // What an answer carried is the server's still: said with
-        // no error and beside `REPLIED` only.
+        // What an answer carried is the server's still: said here
+        // beside `REPLIED` and the error its receive ended with.
+        // With no error it is the status of an answer the thread
+        // was handed in this same entry, which the hardware saw.
         let kept = status & columen_abi::CAPS_KEPT != 0;
         if kept {
-            assert_eq!(status, columen_abi::REPLIED | columen_abi::CAPS_KEPT);
+            assert_ne!(status & columen_abi::REPLIED, 0, "{status:#x}");
+        }
+        let kept = kept && status & 0xffff_ffff != 0;
+        if kept {
             trap_seen(27);
         }
         cored.kept_said = kept;
@@ -5688,11 +5718,22 @@ impl World {
         );
         // A `ReplyRecv` by trap says that what its answer carried
         // was kept exactly when the model let the caller go with an
-        // error (C-IPC-4). (Read where the trap's status is there
-        // already: not after a call that waited for other cores.)
+        // error (C-IPC-4): in the trap's status where the receive
+        // ended there with an error, and else with the answer the
+        // thread is handed, now or after its wait (C-IPC-5). (Read
+        // where the trap's status is there already: not after a call
+        // that waited for other cores.)
         if by_trap && matches!(op, Op::ReplyRecv(..)) && m == JoinOutcome::Done {
-            let kept = answer_kept;
-            assert_eq!(cored.kept_said, kept, "kept, after {op:?} by core {core}");
+            let at = self.actor.and_then(|t| self.headers.get(&t.0)).copied();
+            let waits = at.is_some_and(|h| self.kernel.kept_of(h).unwrap());
+            let told = at.is_some_and(|h| cored.hw.told_kept.contains(&h.at().raw()));
+            let ways = [cored.kept_said, waits, told];
+            let count = ways.iter().filter(|w| **w).count();
+            assert_eq!(
+                count,
+                usize::from(answer_kept),
+                "kept {ways:?}, after {op:?} by core {core}"
+            );
         }
         // Capabilities that a trap moved or copied: the slots that
         // hold one are others after it.
@@ -15113,7 +15154,7 @@ fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
     assert!(
-        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
             .iter()
             .all(|n| seen[*n] > 0),
         "{seen:?}"
@@ -15175,7 +15216,7 @@ std::thread_local! {
     /// calls refused because what they carry is not accepted; traps
     /// after which two more slots hold a capability, and three; and
     /// calls with two capabilities or more that were refused.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 28]> = const { std::cell::Cell::new([0; 28]) };
+    static TRAPS_SEEN: std::cell::Cell<[u64; 33]> = const { std::cell::Cell::new([0; 33]) };
 }
 
 std::thread_local! {
@@ -15743,6 +15784,21 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     }
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                // A deadline on the call or the receive: none as
+                // often as not, soon, and now and then nought, which
+                // no call may have and with which a receive only
+                // looks.
+                let soon = w.model.now() + rng.below(6) as u64;
+                w.cored_mut().until = [
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    soon,
+                    soon,
+                    0,
+                ][rng.below(8)];
                 // Whom an answer with a capability is for, and what
                 // slots hold one.
                 let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
@@ -15751,6 +15807,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     caller.filter(|c| matches!(w.model.wait_of(*c), Some(Wait::Answering { .. })));
                 let had = rooms.map(|s| full(&w, s));
                 let went = w.call_on(core, &op);
+                w.cored_mut().until = u64::MAX;
                 if let (Op::ReplyRecv(.., Some(_)), Some(c), Some(_)) = (&op, caller, went) {
                     if w.model.wait_of(c).is_none() {
                         answered_with[0] += 1;
@@ -15897,6 +15954,33 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     (None, Some(Err(Error::TimedOut))) => heard.5 += 1,
                     // The notification went, with its last capability.
                     (None, _) if rang && !there(&w) => heard.4 += 1,
+                    _ => {}
+                }
+            }
+            // Deadlines that ended a wait with capabilities in it: a
+            // caller in the queue with what it offered, which is in
+            // its slots still (the slots are compared after every
+            // step); a caller a server had met; a receiver that
+            // named slots.
+            for (t, was, _) in waits_before.iter().filter(|_| caps) {
+                let timed = w.model.wait_of(*t).is_none()
+                    && w.model.answer(*t) == Some(Err(Error::TimedOut));
+                match was {
+                    Some(Wait::Calling { items, fault, .. }) if timed && !fault => {
+                        trap_seen(if items.iter().any(Option::is_some) {
+                            29
+                        } else {
+                            32
+                        });
+                    }
+                    Some(Wait::Answering { fault, .. }) if timed && !fault => trap_seen(30),
+                    Some(Wait::Receiving { into, .. }) if timed => {
+                        trap_seen(if into.iter().any(Option::is_some) {
+                            31
+                        } else {
+                            32
+                        });
+                    }
                     _ => {}
                 }
             }

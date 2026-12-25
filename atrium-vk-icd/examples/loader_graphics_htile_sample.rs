@@ -157,6 +157,64 @@ fn sample_fragment_shader(w: u32, h: u32) -> Vec<u32> {
     b.module().assemble()
 }
 
+/// Compute, 8x8: `texelFetch(texture2D binding 0, gid.xy, 0).r` as bits into
+/// `uint[] binding 1` at `gid.y * w + gid.x`.
+fn fetch_cs(w: u32) -> Vec<u32> {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let fn_ty = b.type_function(void, vec![]);
+    let f32_ty = b.type_float(32, None);
+    let u32_ty = b.type_int(32, 0);
+    let i32_ty = b.type_int(32, 1);
+    let v2i = b.type_vector(i32_ty, 2);
+    let v3u = b.type_vector(u32_ty, 3);
+    let v4f = b.type_vector(f32_ty, 4);
+    let tex = b.type_image(f32_ty, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let p_tex = b.type_pointer(None, StorageClass::UniformConstant, tex);
+    let rta = b.type_runtime_array(u32_ty);
+    b.decorate(rta, Decoration::ArrayStride, vec![Operand::LiteralBit32(4)]);
+    let st = b.type_struct(vec![rta]);
+    b.decorate(st, Decoration::Block, vec![]);
+    b.member_decorate(st, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32_ty);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let t = b.variable(p_tex, None, StorageClass::UniformConstant, None);
+    let out = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    for (v, binding) in [(t, 0u32), (out, 1)] {
+        b.decorate(v, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+        b.decorate(v, Decoration::Binding, vec![Operand::LiteralBit32(binding)]);
+    }
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let c0i = b.constant_bit32(i32_ty, 0);
+    let cw = b.constant_bit32(u32_ty, w);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_ty).expect("function");
+    b.begin_block(None).expect("block");
+    let g = b.load(v3u, None, gid, None, vec![]).expect("gid");
+    let gx = b.composite_extract(u32_ty, None, g, vec![0]).expect("x");
+    let gy = b.composite_extract(u32_ty, None, g, vec![1]).expect("y");
+    let xi = b.bitcast(i32_ty, None, gx).expect("xi");
+    let yi = b.bitcast(i32_ty, None, gy).expect("yi");
+    let p = b.composite_construct(v2i, None, vec![xi, yi]).expect("p");
+    let img = b.load(tex, None, t, None, vec![]).expect("img");
+    let texel = b.image_fetch(v4f, None, img, p, Some(ImageOperands::LOD), vec![Operand::IdRef(c0i)]).expect("fetch");
+    let r = b.composite_extract(f32_ty, None, texel, vec![0]).expect("r");
+    let bits = b.bitcast(u32_ty, None, r).expect("bits");
+    let row = b.i_mul(u32_ty, None, gy, cw).expect("row");
+    let idx = b.i_add(u32_ty, None, row, gx).expect("idx");
+    let dst = b.access_chain(p_u, None, out, vec![c0i, idx]).expect("dst");
+    b.store(dst, bits, None, vec![]).expect("store");
+    b.ret().expect("ret");
+    b.end_function().expect("end");
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![gid]);
+    b.execution_mode(main, ExecutionMode::LocalSize, [8, 8, 1]);
+    b.module().assemble()
+}
+
 fn memory_type(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> u32 {
     (0..props.memory_type_count)
         .find(|&i| bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(want))
@@ -175,6 +233,12 @@ struct Case {
     /// A second pass whose render area is `(x, y, w, h)`, cleared to the
     /// depth and drawing nothing.
     clear_area: Option<(u32, u32, u32, u32, f32)>,
+    /// Before that pass, a dispatch reads the whole image: it must see the
+    /// depth before the clear.
+    fetch_before_area: bool,
+    /// This many small `vkCmdClearAttachments` rects (more than the
+    /// executor's 256 fast-clear push slots) before the draw.
+    many_rects: u32,
     op: vk::CompareOp,
 }
 
@@ -186,6 +250,8 @@ impl Default for Case {
             clear_attachments: None,
             clear_rect: None,
             clear_area: None,
+            fetch_before_area: false,
+            many_rects: 0,
             op: vk::CompareOp::LESS,
         }
     }
@@ -233,7 +299,22 @@ fn main() -> std::process::ExitCode {
             clear_area: Some((37, 19, (w * 2 / 3).max(1), (h * 3 / 5).max(1), 0.0)),
             ..Case::default()
         },
+        // The dispatch is recorded just before the pass, so the driver may
+        // run it with the pass's own work; the clear must not overtake it.
+        Case {
+            name: "clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0",
+            clear: 1.0,
+            clear_area: Some((37, 19, (w * 2 / 3).max(1), (h * 3 / 5).max(1), 0.0)),
+            fetch_before_area: w % 8 == 0 && h % 8 == 0,
+            ..Case::default()
+        },
+        Case { name: "clear 1.0, 300 ClearAttachments rects, LESS", many_rects: 300, ..Case::default() },
     ];
+    // Small rects, each starting and ending inside 8x8 tiles.
+    let small_rect = |k: u32| -> (u32, u32, u32, u32, f32) {
+        let (rw, rh) = (13u32.min(w), 9u32.min(h));
+        ((k * 37) % (w - rw + 1), (k * 23) % (h - rh + 1), rw, rh, (k % 7 + 1) as f32 / 10.0)
+    };
 
     let mut rng = Lcg(0x4854_494c);
     let mut order: Vec<u32> = (0..nquads).collect();
@@ -388,7 +469,7 @@ fn main() -> std::process::ExitCode {
         .src_subpass(0)
         .dst_subpass(vk::SUBPASS_EXTERNAL)
         .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
-        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER)
         .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
         .dst_access_mask(vk::AccessFlags::SHADER_READ)];
     let depth_rp = unsafe {
@@ -578,6 +659,83 @@ fn main() -> std::process::ExitCode {
         sample_rp,
     );
 
+    // The dispatch that reads the depth image (sampled image + storage buffer).
+    let (fb_buf, fb_mem) = buffer(out_bytes, vk::BufferUsageFlags::STORAGE_BUFFER);
+    let cbind = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let cdsl = unsafe {
+        dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&cbind), None)
+    }
+    .expect("compute set layout");
+    let csizes = [
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
+    ];
+    let cpool = unsafe {
+        dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&csizes), None)
+    }
+    .expect("compute descriptor pool");
+    let cdsls = [cdsl];
+    let cset = unsafe {
+        dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(cpool).set_layouts(&cdsls))
+    }
+    .expect("compute descriptor set")[0];
+    let cii = [vk::DescriptorImageInfo {
+        sampler: vk::Sampler::null(),
+        image_view: depth.2,
+        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    }];
+    let cbi = [vk::DescriptorBufferInfo { buffer: fb_buf, offset: 0, range: out_bytes }];
+    unsafe {
+        dev.update_descriptor_sets(
+            &[
+                vk::WriteDescriptorSet::default()
+                    .dst_set(cset)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&cii),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(cset)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&cbi),
+            ],
+            &[],
+        )
+    };
+    let cs_code = fetch_cs(w);
+    let cs = module(&cs_code);
+    let clayout = unsafe {
+        dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&cdsls), None)
+    }
+    .expect("compute layout");
+    let cpipe = unsafe {
+        dev.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(cs)
+                        .name(c"main"),
+                )
+                .layout(clayout)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| e)
+    .expect("compute pipeline")[0];
+
     let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qf), None) }
         .expect("pool");
     let cb = unsafe {
@@ -630,7 +788,11 @@ fn main() -> std::process::ExitCode {
             draw(&mut best, &quads[..quads.len() / 2]);
             fill(&mut best, r);
         }
+        for k in 0..case.many_rects {
+            fill(&mut best, small_rect(k));
+        }
         draw(&mut best, &quads);
+        let want_fetch: Vec<u32> = best.iter().map(|d| d.to_bits()).collect();
         if let Some(a) = case.clear_area {
             fill(&mut best, a);
         }
@@ -687,9 +849,46 @@ fn main() -> std::process::ExitCode {
                     }];
                     dev.cmd_clear_attachments(cb, &att, &rect);
                 }
+                for k in 0..case.many_rects {
+                    let (x, y, rw, rh, d) = small_rect(k);
+                    let att = [vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        color_attachment: 0,
+                        clear_value: vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 },
+                        },
+                    }];
+                    let rect = [vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: x as i32, y: y as i32 },
+                            extent: vk::Extent2D { width: rw, height: rh },
+                        },
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }];
+                    dev.cmd_clear_attachments(cb, &att, &rect);
+                }
                 dev.cmd_draw(cb, nquads * 6, 1, 0, 0);
                 dev.cmd_end_render_pass(cb);
                 if let Some((x, y, rw, rh, d)) = case.clear_area {
+                    if case.fetch_before_area {
+                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
+                        dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, clayout, 0, &[cset], &[]);
+                        dev.cmd_dispatch(cb, w / 8, h / 8, 1);
+                        // The dispatch's read before the pass's depth writes.
+                        let mb = [vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_READ)
+                            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)];
+                        dev.cmd_pipeline_barrier(
+                            cb,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                            vk::DependencyFlags::empty(),
+                            &mb,
+                            &[],
+                            &[],
+                        );
+                    }
                     let c = [vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 } }];
                     let part = vk::Rect2D {
                         offset: vk::Offset2D { x: x as i32, y: y as i32 },
@@ -729,6 +928,27 @@ fn main() -> std::process::ExitCode {
                 dev.unmap_memory(omem);
                 v
             };
+            if case.fetch_before_area {
+                let fetched: Vec<u32> = unsafe {
+                    let p = dev.map_memory(fb_mem, 0, out_bytes, vk::MemoryMapFlags::empty()).expect("map fetch");
+                    let v = std::slice::from_raw_parts(p.cast::<u32>(), (w * h) as usize).to_vec();
+                    dev.unmap_memory(fb_mem);
+                    v
+                };
+                let fbad = (0..fetched.len()).filter(|&i| fetched[i] != want_fetch[i]).count();
+                if fbad != 0 {
+                    wrong += 1;
+                    let i = (0..fetched.len()).find(|&i| fetched[i] != want_fetch[i]).unwrap_or(0);
+                    println!(
+                        "{}: run {run}: the dispatch read {fbad} pixels wrong, e.g. ({}, {}) {} want {}",
+                        case.name,
+                        i as u32 % w,
+                        i as u32 / w,
+                        f32::from_bits(fetched[i]),
+                        f32::from_bits(want_fetch[i])
+                    );
+                }
+            }
             let bad: Vec<usize> = (0..got.len()).filter(|&i| got[i] != want[i]).collect();
             if !bad.is_empty() {
                 wrong += 1;
@@ -766,6 +986,13 @@ fn main() -> std::process::ExitCode {
         for m in [vs, efs, sfs] {
             dev.destroy_shader_module(m, None);
         }
+        dev.destroy_pipeline(cpipe, None);
+        dev.destroy_pipeline_layout(clayout, None);
+        dev.destroy_shader_module(cs, None);
+        dev.destroy_descriptor_pool(cpool, None);
+        dev.destroy_descriptor_set_layout(cdsl, None);
+        dev.destroy_buffer(fb_buf, None);
+        dev.free_memory(fb_mem, None);
         dev.destroy_descriptor_pool(dpool, None);
         dev.destroy_descriptor_set_layout(dsl, None);
         dev.destroy_sampler(sampler, None);

@@ -377,6 +377,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .is_some_and(|t| t.kind == Some(Kind::Thread) && t.heard)
     }
 
+    /// Whether the thread has yet to be told that the answer of its
+    /// last `ReplyRecv` went without what it carried. For checkers.
+    #[must_use]
+    pub fn kept_of(&self, thread: ObjId) -> bool {
+        self.objs
+            .get(usize::from(thread.0))
+            .is_some_and(|t| t.kind == Some(Kind::Thread) && t.kept)
+    }
+
+    /// The thread's answer went without what it carried and its
+    /// receive follows: it is told with how that receive ends, when
+    /// that is delivered. `false` takes it back, for a receive
+    /// refused at once.
+    ///
+    /// # Errors
+    /// `WrongKind` if `thread` is not a thread.
+    pub fn say_kept(&mut self, thread: ObjId, kept: bool) -> Result<(), Error> {
+        if self.obj(thread)?.kind != Some(Kind::Thread) {
+            return Err(Error::WrongKind);
+        }
+        self.obj_mut(thread)?.kept = kept;
+        Ok(())
+    }
+
     /// Where the thread's faults are reported, and how many it has
     /// had. For checkers.
     #[must_use]

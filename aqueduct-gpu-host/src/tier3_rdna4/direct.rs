@@ -1218,6 +1218,27 @@ mod hw {
         })
     }
 
+    /// `ATRIUM_VK_PULL_PROF=1`: one `host-read-prof` line per buffer read, the
+    /// time from the request to the bytes being ready to send. With the ICD's
+    /// `pull-prof` it splits a read's round trip into this and the socket.
+    struct HostReadProf(Option<(std::time::Instant, u64)>);
+
+    impl HostReadProf {
+        fn start(bytes: u64) -> Self {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *ON.get_or_init(|| std::env::var("ATRIUM_VK_PULL_PROF").is_ok_and(|v| v == "1"));
+            HostReadProf(on.then(|| (std::time::Instant::now(), bytes)))
+        }
+    }
+
+    impl Drop for HostReadProf {
+        fn drop(&mut self) {
+            if let Some((t, bytes)) = self.0 {
+                eprintln!("host-read-prof: {bytes} B in {} us", t.elapsed().as_micros());
+            }
+        }
+    }
+
     const FAST_CLEAR_PUSH_SLOTS: usize = 256;
     const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 96;
     const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
@@ -2889,6 +2910,7 @@ mod hw {
         }
 
         fn read_buffer_range(&mut self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
+            let _prof = HostReadProf::start(size);
             let len = usize::try_from(size).map_err(|_| "buffer read length overflow")?;
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
             let need_dirty_flush = {
@@ -5573,6 +5595,18 @@ mod hw {
                             if !is_full_rect {
                                 // Edge tiles may hold compressed data a fill
                                 // can't see: the DB clears the rect instead.
+                                // Its IB goes at once, so what this builder
+                                // holds (compute merged ahead of the pass,
+                                // which may read this image) goes first.
+                                if let Some(b) = rp.rp_builder.take() {
+                                    let mut blob = Blob::default();
+                                    blob.dw = b.into_dwords().map_err(|e| format!("pre-clear flush: {e}"))?;
+                                    blob.pad(8);
+                                    st.submit_ib(&blob.dw, ENGINE_GFX, true)?;
+                                    let mut nb = RenderPassBuilder::new();
+                                    configure_rp_builder(&mut nb, gfx_binning_for_pass(active_colors, false));
+                                    rp.rp_builder = Some(nb);
+                                }
                                 Self::htile_db_clear(st, did, (cx, cy, cw, ch), rp.depth_clear)?;
                             } else {
                                 let builder = rp.rp_builder.as_mut().expect("rp_builder initialized");
@@ -6180,9 +6214,11 @@ mod hw {
             let mut vs_push = [0u8; MAX_PUSH_BYTES];
             vs_push[16..20].copy_from_slice(&depth.clamp(0.0, 1.0).to_le_bytes());
             let ps_push = [0u8; MAX_PUSH_BYTES];
-            // The slot this takes is free again once the clear has landed;
-            // earlier ones may belong to work not yet submitted.
-            let slot_before = st.fast_clear_slot;
+            // Both callers have submitted everything before this, so no
+            // unsubmitted work holds a fast-clear slot: start at 0, and the
+            // slots are free again once the clear has landed. However many
+            // clears a frame makes, none runs out of slots.
+            st.fast_clear_slot = 0;
             let push_va = if vs_abi.inline_push_dwords == 0 || ps_abi.inline_push_dwords == 0 {
                 Some(st.write_fast_clear_push_slot_bytes(&ps_push, depth.clamp(0.0, 1.0), false)?)
             } else {
@@ -6228,7 +6264,7 @@ mod hw {
             blob.dw = b.into_dwords().map_err(|e| format!("HTILE clear: {e}"))?;
             blob.pad(8);
             st.submit_ib(&blob.dw, ENGINE_GFX, true)?;
-            st.fast_clear_slot = slot_before;
+            st.fast_clear_slot = 0;
             log::debug!("depth image {}: HTILE clear of {cw}x{ch} at ({x}, {y}) to {depth} through the DB", did.raw());
             Ok(())
         }
