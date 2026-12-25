@@ -365,6 +365,19 @@ install -m 0644 shaders/*.spv "$tree/shaders/"
 # For a measurement only: the worker reads frames back both ways by turns
 # and says how long each took.
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 1 ] || : >"$tree/readback-compare"
+# Or, with 2: frames read back as shown only, and the parts of handing each
+# to the compositor timed (copies, the write, the wait for its answer).
+[ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 2 ] || echo hand-over >"$tree/readback-compare"
+# And with LUDUS_GATE_SHADOW_SIDE=N beside it, a shadow map of N texels a
+# side in place of the usual 4096.
+case ${LUDUS_GATE_SHADOW_SIDE:-} in
+'') ;;
+512 | 1024 | 2048 | 4096)
+    [ "${LUDUS_GATE_READBACK_COMPARE:-0}" = 2 ] || gate_abort "LUDUS_GATE_SHADOW_SIDE goes with LUDUS_GATE_READBACK_COMPARE=2"
+    echo "hand-over $LUDUS_GATE_SHADOW_SIDE" >"$tree/readback-compare"
+    ;;
+*) gate_abort "LUDUS_GATE_SHADOW_SIDE is 512, 1024, 2048 or 4096" ;;
+esac
 if [ "$own" = 1 ]; then
     driver=$kit/lib/libatrium_vk_icd.so
     driver_name=atrium_icd.json
@@ -814,11 +827,14 @@ if [ "$launch" = 1 ]; then
         printf '320 180 40 320\n' >"$tree/window"
         # The game commits a frame only when something moved, and plays as
         # fast as its frames are drawn: the ball is kept rolling to and
-        # fro for all 2400 frames, about half a minute of drawing.
-        awk 'BEGIN { for (f = 60; f + 240 <= 2400; f += 240) {
+        # fro for all its frames. Twelve thousand: half a minute at the
+        # 2.5 ms a frame of a small shadow map, so that the reset, which
+        # comes some seconds in, still finds it playing.
+        reset_frames=12000
+        awk -v frames="$reset_frames" 'BEGIN { for (f = 60; f + 240 <= frames; f += 240) {
                  print f, "press right"; print f + 120, "release right"
                  print f + 120, "press left"; print f + 240, "release left" }
-             print 2400, "end" }' >"$tree/autoplay"
+             print frames, "end" }' >"$tree/autoplay"
         manifest "$tree" "$game_r" "Ludus yard r" yard 256M fresco-socket
         printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
         seal "$tree" "$game_r" yard ludus-yard
@@ -826,6 +842,42 @@ if [ "$launch" = 1 ]; then
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
             /usr/local/bin/portcullis policy grant "$game_r" </dev/null >"$output/install/$game_r-grant.txt" 2>&1 ||
             gate_abort "the person's grant of $game_r failed: $(tail -1 "$output/install/$game_r-grant.txt")"
+    fi
+
+    # For a measurement only (LUDUS_GATE_BIG_PLAY=WIDTHxHEIGHT): the same
+    # game in a window of that size, moving for 600 frames. Not a counted
+    # check, and nothing looks at its picture.
+    big=${LUDUS_GATE_BIG_PLAY:-}
+    if [ -n "$big" ]; then
+        case $big in
+        *[!0-9x]* | x* | *x | *x*x*) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT, not $big" ;;
+        *x*) ;;
+        *) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT, not $big" ;;
+        esac
+        # At most four digits each, so the tests below cannot overflow.
+        case ${big%x*}/${big#*x} in
+        ?????*/* | */?????*) gate_abort "LUDUS_GATE_BIG_PLAY: each side is 64 to 4096, not $big" ;;
+        esac
+        { [ "${big%x*}" -ge 64 ] && [ "${big%x*}" -le 4096 ] && [ "${big#*x}" -ge 64 ] && [ "${big#*x}" -le 4096 ]; } ||
+            gate_abort "LUDUS_GATE_BIG_PLAY: each side is 64 to 4096, not $big"
+        game_b=org.atrium.ludus.yard-big
+        tree=$work/$game_b
+        install -d -m 0755 "$tree/bin"
+        install -m 0755 bin/ludus-yard "$tree/bin/yard"
+        cp -R bundle/assets "$tree/assets"
+        install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+        printf '%s %s 0 0\n' "${big%x*}" "${big#*x}" >"$tree/window"
+        awk 'BEGIN { for (f = 60; f + 240 <= 600; f += 240) {
+                 print f, "press right"; print f + 120, "release right"
+                 print f + 120, "press left"; print f + 240, "release left" }
+             print 600, "end" }' >"$tree/autoplay"
+        manifest "$tree" "$game_b" "Ludus yard big" yard 256M fresco-socket
+        printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+        seal "$tree" "$game_b" yard ludus-yard
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            /usr/local/bin/portcullis policy grant "$game_b" </dev/null >"$output/install/$game_b-grant.txt" 2>&1 ||
+            gate_abort "the person's grant of $game_b failed: $(tail -1 "$output/install/$game_b-grant.txt")"
     fi
 
     # The worker's rule becomes the one a seat has: limend starts it, as a
@@ -1065,7 +1117,7 @@ POLICY
         reset_rc=0
         /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
-            timeout 300 /usr/local/bin/portcullis launch "$game_r" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
+            timeout 480 /usr/local/bin/portcullis launch "$game_r" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
         played=$!
         waited=0
         while [ "$(grep -c 'device minted for jail' "$broker_log" || true)" -le "$minted_before" ] &&
@@ -1222,7 +1274,7 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         check "a reset charged to the game came while it was playing, and the executor was held back" "1 1 1 1" \
             "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'play alive 1' "$output/igpu-reset.txt" || true) $(grep -c "charged to jail ${account%%:*} .*uid ${account##*:}:" "$output/igpu-reset-dmesg-end.txt" || true) $(grep -c 'holding this client back' "$broker_log" | awk '{ print ($1 >= 1) }')"
         check "the executor waited the hold out, drew again, and the play ended with every frame shown" "0 1 1 1" \
-            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk '$1 == "commits" { print ($2 >= 2400) }' "$output/launch-reset.txt")"
+            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk -v frames="$reset_frames" '$1 == "commits" { print ($2 >= frames) }' "$output/launch-reset.txt")"
         [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-reset.txt" "$output/igpu-reset-mints.txt" "$output/igpu-reset-dmesg.txt"; tail -12 "$output/launch-reset.txt"; } 2>/dev/null || true
         # A descriptor minted with the broker's limits is held to them:
         # address spaces, queues and buffers each stop at the limit.
@@ -1260,17 +1312,57 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             awk '$1 == "frame-us" { n++; if ($6 + 0 > m) m = $6 + 0 } END { print n + 0, (m < 1000000) ? "under-1s" : m }')
         check "no frame of the launched game stood still" "2 under-1s" "$longest"
     fi
+    if [ -n "${big:-}" ]; then
+        # After every counted play, so that none of them shares the screen
+        # or the driver with it.
+        # A reset that came after its play had ended leaves the driver
+        # holding the worker's user back for a minute from then.
+        if grep -q 'play alive 0' "$output/igpu-reset.txt" 2>/dev/null; then
+            echo "LUDUS_GATE big-play: waiting 65 s for the driver's hold to end"
+            sleep 65
+        fi
+        # The counted plays' limend has been stopped; this play has its own.
+        rm -f /atrium/sockets/limen/limend.sock
+        daemon -f -u _limen -o "$display/limend-big.log" /usr/bin/env \
+            LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION="$display/activation.sock" \
+            /usr/local/libexec/ludus-gate/limend </dev/null >/dev/null 2>&1 3>&-
+        waited=0
+        while [ ! -S /atrium/sockets/limen/limend.sock ] && [ "$waited" -lt 20 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        big_rc=0
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
+        echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
+        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        # Its worker says its timings as it ends, in limend's log.
+        waited=0
+        while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        pkill -x limend || true
+        cp "$display/limend-big.log" "$output/limend-big.log" 2>/dev/null || true
+        # What the broker and its executor said during this play.
+        cp "$broker_log" "$output/gpu-broker-big.log" 2>/dev/null || true
+        [ "$big_rc" = 0 ] || tail -8 "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play limend said: /'
+        [ "$big_rc" = 0 ] || tail -5 "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play said: /'
+    fi
     stop_broker
     cp "$output/gpu-supervisor.log" "$output/gpu-supervisor-end.log" 2>/dev/null || true
     [ "$GATE_FAILS" = 0 ] || tail -40 "$output/gpu-broker.log"
 fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
 check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard" || $4 == "aqueduct-gpu-worker" || $4 ~ /^aqueduct-gpu-direct/' "$output/processes-after.txt" | wc -l | tr -d ' ')"
-if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" = 1 ]; then
+if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     # Count and median microseconds of a frame's drawing, read back for a
     # check and as shown, one line a worker. Not a counted check.
-    grep -h 'readback-us' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
+    grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
+    [ ! -s "$output/limend-big.log" ] ||
+        grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

@@ -22,6 +22,9 @@ const TEXTURE: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 /// One channel as the fragment shader encodes it for `SHOWN`.
+/// Timed passes kept for a measurement.
+const PARTS_KEPT: usize = 1 << 16;
+
 fn shown_channel(linear: f32) -> f32 {
     let c = if linear.is_finite() { linear.clamp(0.0, 1.0) } else { 0.0 };
     if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
@@ -121,6 +124,10 @@ pub struct Vulkan {
     rendered: bool,
     /// What the last completed scene pass left to read.
     read_as: Option<Readback>,
+    /// For a measurement: microseconds of each shadow pass, each scene pass,
+    /// each scene pass's copies as a submission of their own, and each read
+    /// of the shown bytes. The latest `PARTS_KEPT` of each.
+    parts: Option<[Vec<u64>; 4]>,
 }
 
 impl Vulkan {
@@ -209,6 +216,7 @@ impl Vulkan {
             next_id: 1,
             rendered: false,
             read_as: None,
+            parts: None,
         };
         this.build_target(family)?;
         Ok(this)
@@ -911,6 +919,24 @@ impl Vulkan {
                 depth: 1,
             });
         let (device, commands) = (&self.device, self.commands);
+        // A measurement submits a scene pass's copies by themselves, so
+        // that the pass and the copies are each waited for and timed.
+        let split = self.parts.is_some() && !pipeline.shadow;
+        let mut took: [Option<std::time::Duration>; 4] = [None; 4];
+        let mut began = std::time::Instant::now();
+        let (queue, fence) = (self.queue, self.fence);
+        // SAFETY (of its calls below): the command buffer is recorded and
+        // belongs to this device, and the fence is not in use.
+        let run = || -> Result<()> {
+            unsafe {
+                device.end_command_buffer(commands).map_err(failed("end commands"))?;
+                let buffers = [commands];
+                let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
+                device.reset_fences(&[fence]).map_err(failed("reset fence"))?;
+                device.queue_submit(queue, &submit, fence).map_err(failed("submit"))?;
+                device.wait_for_fences(&[fence], true, PASS_TIMEOUT_NS).map_err(failed("wait for the pass"))
+            }
+        };
         // SAFETY: every handle recorded belongs to this device and stays
         // alive until the fence below signals: the caller checked each draw's
         // buffers, index count and constants against what was created, and
@@ -967,6 +993,17 @@ impl Vulkan {
                 device.cmd_draw_indexed(commands, draw.index_count, 1, 0, 0, 0);
             }
             device.cmd_end_render_pass(commands);
+            if split {
+                run()?;
+                took[1] = Some(began.elapsed());
+                began = std::time::Instant::now();
+                device
+                    .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())
+                    .map_err(failed("reset commands"))?;
+                device
+                    .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())
+                    .map_err(failed("begin commands"))?;
+            }
             if !pipeline.shadow {
                 // A frame for a check is read as drawn, with its
                 // visibility; one only shown, as its 8-bit target alone.
@@ -1002,14 +1039,15 @@ impl Vulkan {
                     &[],
                 );
             }
-            device.end_command_buffer(commands).map_err(failed("end commands"))?;
-            let buffers = [commands];
-            let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
-            device.reset_fences(&[self.fence]).map_err(failed("reset fence"))?;
-            device.queue_submit(self.queue, &submit, self.fence).map_err(failed("submit"))?;
-            device
-                .wait_for_fences(&[self.fence], true, PASS_TIMEOUT_NS)
-                .map_err(failed("wait for the pass"))?;
+            run()?;
+            took[if split { 2 } else { usize::from(!pipeline.shadow) }] = Some(began.elapsed());
+        }
+        if let Some(parts) = self.parts.as_mut() {
+            for (kept, took) in parts.iter_mut().zip(took) {
+                if let (Some(took), true) = (took, kept.len() < PARTS_KEPT) {
+                    kept.push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+                }
+            }
         }
         Ok(())
     }
@@ -1368,9 +1406,27 @@ impl Device for Vulkan {
         self.readback = readback;
     }
 
+    fn time_parts(&mut self) {
+        self.parts = Some(Default::default());
+    }
+
+    fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
+        let parts = self.parts.as_ref()?;
+        Some([0, 1, 2, 3].map(|i| {
+            let mut t = parts[i].clone();
+            t.sort_unstable();
+            (t.len(), [1, 5, 9].map(|tenths| t.get(t.len() * tenths / 10).copied().unwrap_or(0)))
+        }))
+    }
+
     fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if self.read_as == Some(Readback::Shown) {
-            return self.read_bytes(self.shown_out, out);
+            let began = std::time::Instant::now();
+            self.read_bytes(self.shown_out, out)?;
+            if let Some(kept) = self.parts.as_mut().map(|p| &mut p[3]).filter(|k| k.len() < PARTS_KEPT) {
+                kept.push(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+            return Ok(());
         }
         let colour = self.read_colour()?;
         crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))
