@@ -1131,6 +1131,11 @@ mod hw {
         }
     }
 
+    fn ring_shared_flush_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA4_RING_SHARED_FLUSH").map_or(true, |v| v != "0"))
+    }
+
     fn unified_comp_gfx_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -4700,7 +4705,11 @@ mod hw {
         if s.samples == 1 && d.samples == 1 {
             return Ok(None);
         }
-        let same = s.samples == d.samples
+        // Colour only: a depth image's stencil plane is stored apart. No
+        // FMASK or CMASK is ever allocated, so the footprint is the image.
+        let same = matches!(s.kind, DirectImageKind::Color { .. })
+            && matches!(d.kind, DirectImageKind::Color { .. })
+            && s.samples == d.samples
             && s.width == d.width
             && s.height == d.height
             && s.kind.bytes_per_pixel() == d.kind.bytes_per_pixel()
@@ -4709,13 +4718,16 @@ mod hw {
             && !d.dcc
             && s.layout.one_layer_bytes == d.layout.one_layer_bytes
             && s.array_layers == 1
-            && d.array_layers == 1;
+            && d.array_layers == 1
+            && s.mip_levels == 1
+            && d.mip_levels == 1;
         let whole = !cmd.regions.is_empty()
             && cmd.regions.iter().all(|r| {
                 r.src_offset == [0, 0, 0]
                     && r.dst_offset == [0, 0, 0]
-                    && r.extent[0] == s.width
-                    && r.extent[1] == s.height
+                    && r.extent == [s.width, s.height, 1]
+                    && r.src_subresource.layer_count == 1
+                    && r.dst_subresource.layer_count == 1
                     && r.src_subresource.mip_level == 0
                     && r.dst_subresource.mip_level == 0
                     && r.src_subresource.base_array_layer == 0
@@ -6532,6 +6544,26 @@ mod hw {
                 gfx_state.scratch = st.ensure_scratch(max_scratch_dwords)?;
             } else {
                 gfx_state.scratch = None;
+            }
+            // The open compute stream and this render pass share the
+            // descriptor-table, slab and push rings, and a wrap below flushes
+            // only the pass. Move open compute work into the pass (or submit
+            // it) first, so every stream that references ring slots is in the
+            // one a wrap submits, in recorded order (compute before the draw).
+            // Compute work is never recorded while a pass is open (a dispatch
+            // or internal compute op flushes the pass first), so the reverse
+            // cannot arise. (`ATRIUM_RDNA4_RING_SHARED_FLUSH=0` turns this
+            // off, only as the negative control of the check that proves it.)
+            if *comp_has_work && ring_shared_flush_enabled() {
+                let _ = Self::ensure_rp_builder_ready(
+                    st,
+                    rp,
+                    comp_blob,
+                    comp_has_work,
+                    comp_flushed,
+                    comp_wrote_image,
+                    pending_compute,
+                )?;
             }
             let rings_va = st.ensure_rings_bo()?;
 
