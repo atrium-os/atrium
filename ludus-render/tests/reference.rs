@@ -499,6 +499,11 @@ fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
     // The device's rounding of the sRGB curve may differ from the host's
     // by one step, never more; alpha is opaque.
     let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    // What a failure looks like, for the log: how many bytes are off and a few of them.
+    let off: Vec<(usize, u8, u8)> = shown.shown.iter().zip(&expected).enumerate()
+        .filter(|(_, (a, b))| a.abs_diff(**b) > 1).map(|(i, (a, b))| (i, *a, *b)).collect();
+    println!("shown-diff: worst {worst}, {} of {} bytes off by more than one; first (index, shown, expected): {:?}",
+             off.len(), expected.len(), &off[..off.len().min(8)]);
     assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
     assert!(shown.shown.chunks_exact(4).all(|px| px[3] == 255));
 

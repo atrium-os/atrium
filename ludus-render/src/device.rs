@@ -124,7 +124,7 @@ pub trait Device {
     fn set_readback(&mut self, _readback: Readback) {}
     /// The last scene pass as it is shown: four bytes a pixel, rows top to
     /// bottom, sRGB-encoded red, green and blue clamped to 0..=1, then 255.
-    /// A device that cannot convert reads its colour and encodes it here.
+    /// A device with no target of its own for it encodes its colour here.
     fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let colour = self.read_colour()?;
         crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))

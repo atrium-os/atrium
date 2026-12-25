@@ -1391,16 +1391,19 @@ What is still not as it will ship:
   (one run; not a measurement). Evidence on girivs-ubuntu:
   `~/atrium-vm/evidence/ludus-2026-12-25/igpu-17/`; the two runs before
   it (igpu-15, igpu-16) found the door faults fixed here.
-- **What is read back.** A frame that is only shown is read back as it
-  is shown (`Readback::Shown`): the worker blits the 32-bit float colour
-  target to an 8-bit sRGB image on the device and copies that out, a
-  quarter of the bytes, and copies no visibility. A device that cannot
-  blit between the two formats is read as colour and encoded on the
-  host. A worker asked for a dump (`--dump-last`), and every check
+- **What is read back.** The scene pass has a third colour target,
+  8-bit UNORM, which the fragment shader writes with the colour as it is
+  shown: clamped, sRGB-encoded, opaque. The encoding is the shader's so
+  that it does not depend on a driver's store to an sRGB target or on a
+  converting blit (on Atrium's driver the first was not encoded on the
+  CPU backend and the second was refused by the GPU executor when this
+  was tried). A frame that is only shown is read back from that target
+  alone (`Readback::Shown`): a quarter of the colour's bytes and no
+  visibility. A worker asked for a dump (`--dump-last`), and every check
   against the reference, keeps `Readback::Check`: colour as drawn and
   visibility. The M1 check holds the shown bytes to the host's encoding
-  of the drawn colour within one step. Not yet timed on the iGPU, and
-  not yet run through Atrium's own driver.
+  of the drawn colour within one step, on the software driver and on
+  Atrium's driver's CPU backend. Not yet timed on the iGPU.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

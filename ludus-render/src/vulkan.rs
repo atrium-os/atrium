@@ -15,8 +15,17 @@ const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const VISIBILITY: vk::Format = vk::Format::R32G32_UINT;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const TEXTURE: vk::Format = vk::Format::R8G8B8A8_SRGB;
-/// A frame as it is shown: the colour target, clamped and sRGB-encoded.
-const SHOWN: vk::Format = vk::Format::R8G8B8A8_SRGB;
+/// A frame as it is shown: the colour, clamped and sRGB-encoded by the
+/// scene's fragment shader, which writes it to a third target of this
+/// format. The encoding is the shader's so that it does not depend on how
+/// a driver stores to an sRGB target.
+const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// One channel as the fragment shader encodes it for `SHOWN`.
+fn shown_channel(linear: f32) -> f32 {
+    let c = if linear.is_finite() { linear.clamp(0.0, 1.0) } else { 0.0 };
+    if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
 /// The longest side of a texture, matching the scene contract.
 const MAX_TEXTURE_SIDE: u32 = 4096;
 /// How many textures may exist at once.
@@ -99,11 +108,7 @@ pub struct Vulkan {
     visibility_out: Buffer,
     /// What a pass leaves for the host to read.
     readback: Readback,
-    /// Whether the device converts the colour target to `SHOWN` itself.
-    /// Without it a shown frame is read as colour and encoded on the host.
-    converts: bool,
-    /// The colour target as 8-bit sRGB, and its copy for the host. Null
-    /// handles when the device does not convert.
+    /// The scene pass's third target, and its copy for the host.
     shown: Image,
     shown_out: Buffer,
     pool: vk::CommandPool,
@@ -164,20 +169,6 @@ impl Vulkan {
         // SAFETY: `physical` belongs to `instance`.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
 
-        // A blit from the colour target's format to 8-bit sRGB is the
-        // device's own conversion; one that cannot do it is not asked to.
-        // SAFETY: `physical` belongs to `instance`.
-        let converts = unsafe {
-            instance
-                .get_physical_device_format_properties(physical, COLOUR)
-                .optimal_tiling_features
-                .contains(vk::FormatFeatureFlags::BLIT_SRC)
-                && instance
-                    .get_physical_device_format_properties(physical, SHOWN)
-                    .optimal_tiling_features
-                    .contains(vk::FormatFeatureFlags::BLIT_DST)
-        };
-
         // From here every handle lives in `this`, whose drop releases
         // whatever was created before a failure; null handles are skipped.
         let mut this = Self {
@@ -208,7 +199,6 @@ impl Vulkan {
             colour_out: Buffer::default(),
             visibility_out: Buffer::default(),
             readback: Readback::Check,
-            converts,
             shown: Image::default(),
             shown_out: Buffer::default(),
             pool: vk::CommandPool::null(),
@@ -249,6 +239,7 @@ impl Vulkan {
             for (format, feature, what) in [
                 (COLOUR, vk::FormatFeatureFlags::COLOR_ATTACHMENT, "32-bit float colour target"),
                 (VISIBILITY, vk::FormatFeatureFlags::COLOR_ATTACHMENT, "32-bit integer target"),
+                (SHOWN, vk::FormatFeatureFlags::COLOR_ATTACHMENT, "8-bit colour target"),
                 (DEPTH, vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT, "32-bit float depth"),
                 (DEPTH, vk::FormatFeatureFlags::SAMPLED_IMAGE, "sampled 32-bit float depth"),
                 (
@@ -386,6 +377,11 @@ impl Vulkan {
         self.visibility = image;
         made?;
         let mut image = Image::default();
+        let made =
+            self.image(self.extent, SHOWN, attachment, vk::ImageAspectFlags::COLOR, &mut image);
+        self.shown = image;
+        made?;
+        let mut image = Image::default();
         let made = self.image(
             self.extent,
             DEPTH,
@@ -409,6 +405,7 @@ impl Vulkan {
         };
         let attachments = [
             colour(COLOUR),
+            colour(SHOWN),
             colour(VISIBILITY),
             vk::AttachmentDescription::default()
                 .format(DEPTH)
@@ -429,17 +426,21 @@ impl Vulkan {
                 attachment: 1,
                 layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             },
+            vk::AttachmentReference {
+                attachment: 2,
+                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            },
         ];
         let depth = vk::AttachmentReference {
-            attachment: 2,
+            attachment: 3,
             layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         };
         let subpasses = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&colours)
             .depth_stencil_attachment(&depth)];
-        // What the pass wrote to its colour targets is there for the blit
-        // and the copies that follow it in the same command buffer.
+        // What the pass wrote to its colour targets is there for the copies
+        // that follow it in the same command buffer.
         let after = [vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -455,7 +456,7 @@ impl Vulkan {
         self.render_pass = unsafe { self.device.create_render_pass(&info, None) }
             .map_err(failed("create render pass"))?;
 
-        let views = [self.colour.view, self.visibility.view, self.depth.view];
+        let views = [self.colour.view, self.shown.view, self.visibility.view, self.depth.view];
         let info = vk::FramebufferCreateInfo::default()
             .render_pass(self.render_pass)
             .attachments(&views)
@@ -475,22 +476,10 @@ impl Vulkan {
         let made = self.host_buffer(pixels * 8, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
         self.visibility_out = buffer;
         made?;
-        if self.converts {
-            let mut image = Image::default();
-            let made = self.image(
-                self.extent,
-                SHOWN,
-                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
-                vk::ImageAspectFlags::COLOR,
-                &mut image,
-            );
-            self.shown = image;
-            made?;
-            let mut buffer = Buffer::default();
-            let made = self.host_buffer(pixels * 4, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
-            self.shown_out = buffer;
-            made?;
-        }
+        let mut buffer = Buffer::default();
+        let made = self.host_buffer(pixels * 4, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
+        self.shown_out = buffer;
+        made?;
 
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -838,6 +827,17 @@ impl Vulkan {
         };
         let scene_clears = [
             vk::ClearValue { color: vk::ClearColorValue { float32: pass.clear } },
+            // The environment as the shader would have encoded it.
+            vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [
+                        shown_channel(pass.clear[0]),
+                        shown_channel(pass.clear[1]),
+                        shown_channel(pass.clear[2]),
+                        1.0,
+                    ],
+                },
+            },
             vk::ClearValue { color: vk::ClearColorValue { uint32: [0; 4] } },
             vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } },
         ];
@@ -967,96 +967,17 @@ impl Vulkan {
                 device.cmd_draw_indexed(commands, draw.index_count, 1, 0, 0, 0);
             }
             device.cmd_end_render_pass(commands);
-            if !pipeline.shadow && self.readback == Readback::Shown && self.converts {
-                let layers = vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
+            if !pipeline.shadow {
+                // A frame for a check is read as drawn, with its
+                // visibility; one only shown, as its 8-bit target alone.
+                let kept: &[(vk::Image, vk::Buffer)] = match self.readback {
+                    Readback::Check => &[
+                        (self.colour.image, self.colour_out.buffer),
+                        (self.visibility.image, self.visibility_out.buffer),
+                    ],
+                    Readback::Shown => &[(self.shown.image, self.shown_out.buffer)],
                 };
-                let range = vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                // Both extents are checked at construction to be at most
-                // MAX_EXTENT, far inside an i32.
-                let corner = vk::Offset3D {
-                    x: self.extent.width as i32,
-                    y: self.extent.height as i32,
-                    z: 1,
-                };
-                let both = [vk::Offset3D::default(), corner];
-                let blit = vk::ImageBlit::default()
-                    .src_subresource(layers)
-                    .src_offsets(both)
-                    .dst_subresource(layers)
-                    .dst_offsets(both);
-                // Every pixel is written, so what the image held is dropped.
-                // The copy out of this image for the frame before has
-                // finished: each pass is waited for before the next is
-                // recorded. Passes that overlapped would need to wait here.
-                let to_fill = vk::ImageMemoryBarrier::default()
-                    .image(self.shown.image)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .subresource_range(range)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                let to_read = vk::ImageMemoryBarrier::default()
-                    .image(self.shown.image)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .subresource_range(range)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-                device.cmd_pipeline_barrier(
-                    commands,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_fill],
-                );
-                device.cmd_blit_image(
-                    commands,
-                    self.colour.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.shown.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[blit],
-                    vk::Filter::NEAREST,
-                );
-                device.cmd_pipeline_barrier(
-                    commands,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_read],
-                );
-                device.cmd_copy_image_to_buffer(
-                    commands,
-                    self.shown.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.shown_out.buffer,
-                    &[whole],
-                );
-            } else if !pipeline.shadow {
-                // A frame for a check is read whole; one only shown, on a
-                // device that does not convert, as its colour alone.
-                let visibility = (self.readback == Readback::Check)
-                    .then_some((self.visibility.image, self.visibility_out.buffer));
-                for (image, out) in
-                    [Some((self.colour.image, self.colour_out.buffer)), visibility].into_iter().flatten()
-                {
+                for &(image, out) in kept {
                     device.cmd_copy_image_to_buffer(
                         commands,
                         image,
@@ -1290,7 +1211,7 @@ impl Device for Vulkan {
                         });
                     let written = vk::PipelineColorBlendAttachmentState::default()
                         .color_write_mask(vk::ColorComponentFlags::RGBA);
-                    let targets = [written, written];
+                    let targets = [written, written, written];
                     let blend = vk::PipelineColorBlendStateCreateInfo::default()
                         .attachments(if shadow { &targets[..0] } else { &targets[..] });
                     let info = vk::GraphicsPipelineCreateInfo::default()
@@ -1423,7 +1344,7 @@ impl Device for Vulkan {
     fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
         match self.read_as {
             None => return Err(Error::Invalid("the last pass left nothing to read")),
-            Some(Readback::Shown) if self.converts => {
+            Some(Readback::Shown) => {
                 return Err(Error::Invalid("the last pass kept its colour as shown bytes only"));
             }
             Some(_) => {}
@@ -1448,7 +1369,7 @@ impl Device for Vulkan {
     }
 
     fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        if self.read_as == Some(Readback::Shown) && self.converts {
+        if self.read_as == Some(Readback::Shown) {
             return self.read_bytes(self.shown_out, out);
         }
         let colour = self.read_colour()?;
