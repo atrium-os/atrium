@@ -485,6 +485,8 @@ struct rdna2_cq {
 	u_int		next;		/* submissions so far */
 	struct rdna2_cq_track t;	/* on the ring; sdma_mtx */
 	void		*page[RDNA2_FE_CQ_PAGES];
+	int32_t		blame;		/* as rdna2_hq's: its app; 0 none */
+	uint32_t	blame_uid;
 };
 
 bool
@@ -494,7 +496,8 @@ rdna2_fe_copy_on(struct rdna2_softc *sc)
 }
 
 static void *
-fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
+fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame, uint32_t uid,
+    int *err)
 {
 	struct rdna2_cq *q;
 	u_int i, slot;
@@ -508,6 +511,8 @@ fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
 	q = malloc(sizeof(*q), M_RDNA2FE, M_WAITOK | M_ZERO);
 	q->slot = ~0u;
 	q->vm = vm;
+	q->blame = blame;	/* no work runs before it is returned */
+	q->blame_uid = uid;
 	mtx_lock(&sc->sdma_mtx);
 	for (slot = 0; slot < RDNA2_FE_CQ_MAX; slot++)
 		if ((sc->cq_slots & (1u << slot)) == 0)
@@ -674,6 +679,20 @@ cq_idle(struct rdna2_softc *sc, struct rdna2_cq *q)
 }
 
 /*
+ * The engine is stuck on q's work: reset it (halt it if that fails), and
+ * charge q's app for it (rdna2_charge_copy).
+ */
+static void
+cq_reset_charged(struct rdna2_softc *sc, struct rdna2_cq *q)
+{
+	bool wedged = rdna2_sdma_reset(sc) != 0;
+
+	if (wedged)
+		rdna2_sdma_wedge(sc);
+	rdna2_charge_copy(sc, q->blame, q->blame_uid, wedged);
+}
+
+/*
  * The queue's oldest work, `head`, did not land within the hang check.
  * 0: the engine did run it (only its trap went unseen). EBUSY: other
  * work is ahead of it on the shared ring, so the engine is stuck on that,
@@ -692,8 +711,7 @@ fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
 	if ((int32_t)(head - atomic_load_acq_32(&sc->sdma_seen)) > 1 &&
 	    !rdna2_sdma_done(head - 1))
 		return (EBUSY);
-	if (rdna2_sdma_reset(sc) != 0)
-		rdna2_sdma_wedge(sc);
+	cq_reset_charged(sc, q);
 	return (EIO);
 }
 
@@ -713,8 +731,7 @@ fe_cq_stop(struct rdna2_softc *sc, void *p)
 	if (!cq_idle(sc, q)) {
 		device_printf(sc->dev, "fe: copy queue %u: work %#x did not "
 		    "finish at close\n", q->slot, q->t.last);
-		if (rdna2_sdma_reset(sc) != 0)
-			rdna2_sdma_wedge(sc);
+		cq_reset_charged(sc, q);
 	}
 }
 
@@ -914,15 +931,18 @@ rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 }
 
 void *
-rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
+rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame,
+    uint32_t uid, int *err)
 {
 	void *r = NULL;
 
 	FE_GATE(sc);
 	if (sc->gpu_dead)
 		*err = EIO;
+	else if (rdna2_fe_banned(sc, blame, uid, blame != 0))
+		*err = EBUSY;
 	else
-		r = fe_cq_new(sc, vm, err);
+		r = fe_cq_new(sc, vm, blame, uid, err);
 	FE_UNGATE(sc);
 	return (r);
 }
@@ -932,10 +952,14 @@ rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
     const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
     uint32_t *seq)
 {
+	struct rdna2_cq *c = q;
 	int err;
 
 	FE_GATE(sc);
-	err = sc->gpu_dead ? EIO : fe_cq_submit(sc, q, ops, nops, vmid, seq);
+	/* As rdna2_fe_q_submit: a banned app's, or during a pause any minted. */
+	err = sc->gpu_dead ? EIO :
+	    c->blame != 0 && rdna2_fe_banned(sc, c->blame, c->blame_uid, true) ?
+	    EBUSY : fe_cq_submit(sc, q, ops, nops, vmid, seq);
 	FE_UNGATE(sc);
 	return (err);
 }

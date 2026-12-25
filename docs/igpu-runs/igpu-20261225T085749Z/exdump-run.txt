@@ -1,0 +1,15 @@
+loader_graphics_cull | exit 1 | FAIL: back-facing triangle leaked through cull -- pipeline cull state ignored?
+  (GPU reset after loader_graphics_cull)
+loader_graphics_frontface | exit 1 | FAIL: gl_FrontFacing did not split front/back (A R=255 G=0, B R=255 G=0)
+loader_graphics_depth_bias | exit 1 | FAIL: depth bias not applied -- front still wins despite bias
+loader_graphics_depth_cmp | exit 1 | FAIL: dynamic compare op ignored -- LESS leaked, front painted green
+loader_graphics_depth_dynamic | exit 1 | FAIL: pipeline-static depth-test leaked through despite dynamic disable
+loader_graphics_lines | exit 1 | FAIL: line not rasterized/interpolated as expected (row_lit=0 left=(0, 0, 0) right=(0, 0, 0) off=(0, 0, 0))
+loader_graphics_points | exit 1 | FAIL: points not at expected pixels/colours (p0=(0, 0, 0) p1=(0, 0, 0) p2=(0, 0, 0) lit=3)
+loader_graphics_shadow | exit 1 | FAIL: pixel(4,4) not lit red -- Dref comparison not applied
+loader_graphics_stencil_dynamic | exit 1 | FAIL: dynamic stencil state ignored -- pipeline-disabled stencil leaked
+loader_graphics_cull_dynamic | exit 1 | FAIL: dynamic cull state ignored -- pipeline NONE leaked the CW triangle
+loader_graphics_linestrip | exit 1 | FAIL: linestrip not connected as expected (row6_lit=0 col4_vert=false off=false)
+loader_graphics_pcf | exit 1 | FAIL: pixel(4,4) not mid-grey -- PCF not blending taps (point compare?)
+loader_graphics_shadow_cmp | exit 1 | FAIL: pixel(4,4) not lit red -- compareOp=LESS not honoured (LEQUAL leaked?)
+unloaded

@@ -184,8 +184,14 @@ struct rdna2_softc {
 	struct { int32_t jail; uint32_t uid; } culprit[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES + 1];
 	u_int			nculprits;
 	bool			culprits_more;	/* defence: one did not fit; pause */
+	/*
+	 * The copy engine wedged (sdma_wedged) on a minted copy queue's work,
+	 * which is then among the culprits: the GFX reset it needs may be
+	 * charged. sdma_anon: it wedged on the client node's.
+	 */
+	bool			sdma_charged, sdma_anon;
 	bool			recover_anon;
-	struct { int64_t who; int at; } banned[64];	/* hq_mtx */
+	struct { int64_t who; int at; } banned[128];	/* hq_mtx */
 	int			charged_ticks[4];	/* RDNA2_CHARGED_MAX */
 	int			mint_paused_at;		/* 0: not paused */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
@@ -320,6 +326,13 @@ void	rdna2_hq_free(struct rdna2_hq *q);
 /* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
+/*
+ * A copy queue's work hung the copy engine. Reset (wedged false): charged
+ * now to the queue's jail and uid, if minted. Wedged: the GFX reset it
+ * needs is the queue's to owe (charged if every other culprit is minted).
+ */
+void	rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
+	    bool wedged);
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);
 void	rdna2_hq_pages_free(struct rdna2_softc *sc);

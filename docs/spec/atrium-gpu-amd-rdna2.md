@@ -1322,6 +1322,16 @@ doorbells or queue mappings are served), so submission is the gate. A
 reset that involves a kernel or client-node queue, or has no one to blame,
 counts as before.
 
+Copy queues are tagged the same way. A copy-engine hang on a minted copy
+queue's work (the hang check, or work left unfinished at close) is
+charged when the engine resets: the app's jail and uid are banned and it
+counts as one charged event. If the engine will not reset it is halted
+and the GFX reset it needs is charged the same way, unless the client
+node's copy work was the cause. Banned apps' copy queues, and all minted
+ones during a pause, get `EBUSY` on submit. A charged event during a pause
+extends it. With every ban entry live (128 of them), the oldest jail ban is
+dropped before any uid ban.
+
 What is left:
 - Minted clients can cost the others at most four resets a minute, plus
   minted work already in flight when the pause began (at most one reset
@@ -1332,7 +1342,8 @@ What is left:
   an attacker who can cause four resets can cause that pause.
 - Jail ids are not given a generation: that holds while the kernel picks
   every jid ([app-jails-via-jaild.md](app-jails-via-jaild.md) §3.2).
-- Copy-queue resets are not charged (the copy engine is off on this APU).
+- A queue that would not stop only because another queue wedged the CP is
+  named a culprit too, and its app banned with the real one.
 
 Checked on the iGPU (`tests/si_contain.c`, logs in
 `docs/igpu-runs/igpu-20261225T083035Z/`): 18/18 on the new module, which
@@ -1343,6 +1354,12 @@ all charged; after the fourth charged reset, existing queues of culprits
 and of an innocent app get `EBUSY` (no fifth reset) and mints are refused,
 while the client node runs work. The gate (10/10), Ludus (both runs),
 `si_quota` and `si_privreg` on the client node pass on the same module.
+With the copy queues covered (`docs/igpu-runs/igpu-20261225T085749Z/`):
+19/19, case 6 the copy-engine hang charged to its jail and uid and the
+same person's existing copy queue refused; gate, Ludus, `si_quota` and
+`si_privreg` pass again. That run also showed the over-attribution above:
+a queue just made, with no work yet, whose stop timed out during another
+group's teardown was named beside the real culprit.
 
 **The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
 the RT gate, benches and traces) through the Khronos loader on the iGPU, one

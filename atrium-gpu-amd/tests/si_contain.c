@@ -19,6 +19,10 @@
  *     (an innocent person) get EBUSY, so there is no fifth reset, and a new
  *     mint gets EBUSY. The client node still runs work: the GPU was not
  *     given up, which three uncharged resets in a minute would have done.
+ *  6. (First, before 3.) A copy queue that hangs the copy engine: the
+ *     engine reset is charged to its jail and uid, and the same person's
+ *     other existing copy queue gets EBUSY. That is charged event 1 of
+ *     the minute, so in 5 the pause comes after jail 131 (event 4).
  * Exit 0 when all hold; 1 when one does not; 2 when it could not run.
  */
 #include <sys/types.h>
@@ -176,6 +180,66 @@ app(int jail, int uid, int priv, struct job *j)
 	return (r);
 }
 
+/* A copy queue on a fresh VM of `d`, with a 64 KiB BO bound for it to fill. */
+struct cjob { int vm, q, bo, so; uint64_t va, v; };
+
+static int
+cprep(int d, struct cjob *c)
+{
+	struct atrium_gpu_bo_alloc b = { .size = 65536 };
+	struct atrium_gpu_syncobj_create sc = { 0 };
+	struct atrium_gpu_queue_create qc;
+
+	memset(c, 0, sizeof(*c));
+	c->q = c->bo = c->so = -1;
+	if ((c->vm = vm(d)) < 0)
+		return (-c->vm);
+	if (ioctl(d, ATRIUM_GPU_IOC_BO_ALLOC, &b) || ioctl(d, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc))
+		return (errno);
+	c->bo = b.bo_fd;
+	c->so = sc.out_fd;
+	struct atrium_gpu_vm_bind2 x = { .vm_fd = c->vm, .bo_fd = b.bo_fd };
+	if (ioctl(d, ATRIUM_GPU_IOC_VM_BIND2, &x))
+		return (errno);
+	c->va = x.va;
+	memset(&qc, 0, sizeof(qc));
+	qc.struct_size = sizeof(qc);
+	qc.family_id = ATRIUM_GPU_QUEUE_FAMILY_COPY;
+	if (ioctl(c->vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc))
+		return (errno);
+	c->q = qc.out_queue_fd;
+	return (0);
+}
+
+/* A fill of `value` over the BO; `wait`: then wait for it. 0 or the errno. */
+static int
+cfill(int d, struct cjob *c, uint32_t value, int wait)
+{
+	struct atrium_gpu_copy_op o = { .op = ATRIUM_GPU_COPY_OP_FILL, .value = value,
+	    .dst_va = c->va, .size = 4096 };
+	struct atrium_gpu_syncobj_point pt = { .syncobj_fd = c->so, .value = ++c->v };
+	struct atrium_gpu_queue_submit s;
+
+	memset(&s, 0, sizeof(s));
+	s.struct_size = sizeof(s);
+	s.blob_va = (uintptr_t)&o;
+	s.blob_size = sizeof(o);
+	s.out_dep_ptr = (uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s))
+		return (errno);
+	if (!wait)
+		return (0);
+	struct atrium_gpu_syncobj_wait wt = { .value = c->v, .syncobj_fd = c->so, .timeout_ms = 20000 };
+	return (ioctl(d, ATRIUM_GPU_IOC_SYNCOBJ_WAIT, &wt) ? errno : 0);
+}
+
+static void
+cclose(struct cjob *c)
+{
+	close(c->q); close(c->bo); close(c->so); close(c->vm);
+}
+
 static int
 features(int d)
 {
@@ -228,6 +292,36 @@ main(void)
 	check(d3 >= 0 && a >= 0 && b >= 0 && c == -EDQUOT, "2 a later mint asking max_vms 2 lowers the jail to 2");
 	close(a); close(b); close(d1); close(d2); close(d3);
 
+	/*
+	 * Copy queues (kenv hw.atrium_rdna2.copy=1 inject=16): a fill of the
+	 * marker hangs the copy engine; the engine reset is charged to the
+	 * queue's jail and uid like a GFX reset. Jail 91 is the same person's.
+	 */
+	{
+		struct cjob c90, c91;
+		int d90 = mint(90, 5090, 0), d91 = mint(91, 5090, 0);
+
+		if (d90 < 0 || d91 < 0 || cprep(d90, &c90) || cprep(d91, &c91)) {
+			printf("copy queues: setup failed (%s): is kenv copy=1 set?\n", strerror(errno));
+			bad = 1;
+		} else {
+			r = cfill(d91, &c91, 0x11, 1);
+			check(r == 0, "6 a copy queue runs before any hang");
+			r = cfill(d90, &c90, 0x4a4e4721u, 1);	/* RDNA2_INJECT_SDMA_MARK */
+			printf("jail 90 uid 5090, copy-engine hang: %s\n", say(r));
+			check(r == EIO, "6 the hung copy work fails EIO");
+			sleep(1);
+			r = cfill(d91, &c91, 0x22, 1);
+			printf("jail 91 uid 5090, existing copy queue: %s\n", say(r));
+			check(r == EBUSY, "6 the same person's existing copy queue gets EBUSY");
+			check(mint(92, 5090, 0) == -EBUSY, "6 and that person can't mint");
+			cclose(&c90);
+			cclose(&c91);
+		}
+		close(d90);
+		close(d91);
+	}
+
 	/* Every queue exists before the first reset. */
 	/* 15 VMs (the hardware's VMIDs): 6 here and 9 apps that stall together. */
 	struct job a111, a112, a300, many[9], a131, a132, a133, a301, nj;
@@ -269,7 +363,7 @@ main(void)
 	}
 	sleep(1);
 	r = go(&nj);
-	printf("client node after two charged resets: %s\n", say(r));
+	printf("client node after three charged events: %s\n", say(r));
 	check(r == 0, "4 the client node runs work after nine culprits at once");
 
 	if (app(131, 5031, 1, &a131) | app(132, 5032, 1, &a132)) {
