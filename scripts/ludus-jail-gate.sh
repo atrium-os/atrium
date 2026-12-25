@@ -368,6 +368,16 @@ install -m 0644 shaders/*.spv "$tree/shaders/"
 # Or, with 2: frames read back as shown only, and the parts of handing each
 # to the compositor timed (copies, the write, the wait for its answer).
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 2 ] || echo hand-over >"$tree/readback-compare"
+# And with LUDUS_GATE_SHADOW_SIDE=N beside it, a shadow map of N texels a
+# side in place of the usual 4096.
+case ${LUDUS_GATE_SHADOW_SIDE:-} in
+'') ;;
+512 | 1024 | 2048 | 4096)
+    [ "${LUDUS_GATE_READBACK_COMPARE:-0}" = 2 ] || gate_abort "LUDUS_GATE_SHADOW_SIDE goes with LUDUS_GATE_READBACK_COMPARE=2"
+    echo "hand-over $LUDUS_GATE_SHADOW_SIDE" >"$tree/readback-compare"
+    ;;
+*) gate_abort "LUDUS_GATE_SHADOW_SIDE is 512, 1024, 2048 or 4096" ;;
+esac
 if [ "$own" = 1 ]; then
     driver=$kit/lib/libatrium_vk_icd.so
     driver_name=atrium_icd.json
@@ -1338,10 +1348,10 @@ check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker"
 if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     # Count and median microseconds of a frame's drawing, read back for a
     # check and as shown, one line a worker. Not a counted check.
-    grep -h -E 'readback-us|hand-over-us|parts-us' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
+    grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ ! -s "$output/limend-big.log" ] ||
-        grep -h -E 'readback-us|hand-over-us|parts-us' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
+        grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

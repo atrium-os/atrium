@@ -68,6 +68,13 @@ pub struct Renderer<D: Device> {
     shadow_side: u32,
     /// Whether the shadow target holds a completed pass.
     shadow_drawn: bool,
+    /// Everything the pass that filled the shadow target read: each draw's
+    /// buffers, index count and constants, in order. Buffers are never
+    /// rewritten and their ids never reused, so equal draws into the same
+    /// target leave the same map.
+    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>)>,
+    /// Shadow passes drawn, and frames that kept the map they had.
+    shadow_passes: (u64, u64),
     held: HashMap<usize, Held>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
@@ -294,6 +301,8 @@ impl<D: Device> Renderer<D> {
             shadow,
             shadow_side,
             shadow_drawn: false,
+            shadow_holds: Vec::new(),
+            shadow_passes: (0, 0),
             held: HashMap::new(),
             textures: HashMap::new(),
             frame: 0,
@@ -333,6 +342,12 @@ impl<D: Device> Renderer<D> {
     /// See [`Device::time_parts`].
     pub fn time_parts(&mut self) {
         self.device.time_parts();
+    }
+
+    /// How many shadow passes were drawn, and how many frames with a sun
+    /// kept the map they had because the pass would have read the same.
+    pub fn shadow_passes(&self) -> (u64, u64) {
+        self.shadow_passes
     }
 
     /// See [`Device::parts`].
@@ -480,15 +495,23 @@ impl<D: Device> Renderer<D> {
                         .collect(),
                     None => Vec::new(),
                 };
-                self.shadow_drawn = false;
-                self.device.render(&Pass {
-                    pipeline: self.shadow_pipeline,
-                    shadow: self.shadow,
-                    clear: [0.; 4],
-                    frame_constants: &[],
-                    draws: &draws,
-                })?;
-                self.shadow_drawn = true;
+                let reads: Vec<_> =
+                    draws.iter().map(|d| (d.vertices, d.indices, d.index_count, d.constants.clone())).collect();
+                if self.shadow_drawn && reads == self.shadow_holds {
+                    self.shadow_passes.1 += 1;
+                } else {
+                    self.shadow_drawn = false;
+                    self.device.render(&Pass {
+                        pipeline: self.shadow_pipeline,
+                        shadow: self.shadow,
+                        clear: [0.; 4],
+                        frame_constants: &[],
+                        draws: &draws,
+                    })?;
+                    self.shadow_holds = reads;
+                    self.shadow_drawn = true;
+                    self.shadow_passes.0 += 1;
+                }
             }
 
             let mut draws = Vec::with_capacity(placed.len());

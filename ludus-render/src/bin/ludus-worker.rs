@@ -264,9 +264,18 @@ fn main() -> io::Result<()> {
             (w.parse().map_err(|_| err("bad extent"))?, h.parse().map_err(|_| err("bad extent"))?)
         }
     };
-    let shadow_side: u32 = match opts.get("--shadow-side") {
+    // A bundle made for a measurement holds the file `readback-compare`:
+    // empty, both readbacks by turns, timed; holding `hand-over`, the
+    // shown readback alone with the parts of its hand-over timed; with a
+    // number after that, a shadow map of that side instead of the usual.
+    let measure = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
+        .and_then(|mark| std::fs::read(mark).ok());
+    let measured_side = measure.as_deref().and_then(|m| std::str::from_utf8(m).ok())
+        .and_then(|m| m.strip_prefix("hand-over ")).map(str::trim);
+    let shadow_side: u32 = match opts.get("--shadow-side").copied().or(measured_side) {
         None => 4096,
-        Some(side) => side.parse().map_err(|_| err("bad shadow side"))?,
+        Some(side) => side.parse().ok().filter(|n| (64..=8192).contains(n)).ok_or(err("bad shadow side"))?,
     };
     let assets = match assets {
         None => None,
@@ -334,12 +343,6 @@ fn main() -> io::Result<()> {
     if display.is_some() && !keep {
         renderer.set_readback(ludus_render::device::Readback::Shown);
     }
-    // A bundle made for a measurement holds the file `readback-compare`:
-    // empty, both readbacks by turns, timed; holding `hand-over`, the
-    // shown readback alone with the parts of its hand-over timed.
-    let measure = std::env::current_exe().ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
-        .and_then(|mark| std::fs::read(mark).ok());
     let hand_over = measure.as_deref().is_some_and(|m| m.starts_with(b"hand-over"));
     if measure.is_some() && !hand_over && display.is_some() && !keep {
         renderer.compare_readbacks(30);
@@ -361,6 +364,10 @@ fn main() -> io::Result<()> {
         let (frames, [copy, write, wait]) = display.hand_over();
         let [c, w, t] = [copy, write, wait].map(|[low, median, high]| format!("{median} p10 {low} p90 {high}"));
         eprintln!("ludus-worker: hand-over-us frames {frames} copy {c} write {w} wait {t}");
+    }
+    if hand_over {
+        let (drawn, kept) = renderer.shadow_passes();
+        eprintln!("ludus-worker: shadow-map side {shadow_side} drawn {drawn} kept {kept}");
     }
     if let Some([(shadows, shadow), (scenes, scene), (copies, copy), (reads, read)]) = renderer.parts() {
         let [shadow, scene, copy, read] =

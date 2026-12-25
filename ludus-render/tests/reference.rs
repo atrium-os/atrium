@@ -537,3 +537,70 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
     assert!(!check.colour.is_empty() && check.shown.is_empty());
     assert_eq!(check.visibility.len(), check.colour.len());
 }
+
+/// The shadow map is kept while its pass would read the same and drawn
+/// again when anything the pass reads has changed; a frame over a kept map
+/// is the frame a fresh renderer draws.
+#[test]
+fn the_shadow_map_is_kept_only_while_its_pass_would_read_the_same() {
+    let fresh = |snapshot: &Snapshot| renderer().render(snapshot).unwrap().colour;
+    let mut renderer = renderer();
+    let (_, mut snapshot) = scenes().remove(1);
+    snapshot.sun = Some(sun([0.5, 0.7, 0.6]));
+
+    // A new renderer (a new device, a map of another side) holds no map.
+    let first = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes(), (1, 0));
+    let again = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes(), (1, 1));
+    assert_eq!(again.colour, first.colour);
+    assert_eq!(again.visibility, first.visibility);
+
+    // The eye alone moving reads the same map.
+    snapshot.camera.origin[1] += 0.1;
+    let looked = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes(), (1, 2));
+    assert_eq!(looked.colour, fresh(&snapshot));
+
+    let mut drawn = 1;
+    let mut redrawn = |renderer: &mut Renderer<Vulkan>, snapshot: &Snapshot, what: &str| {
+        let frame = renderer.render(snapshot).unwrap();
+        drawn += 1;
+        assert_eq!(renderer.shadow_passes().0, drawn, "{what}: the map was kept");
+        assert_eq!(frame.colour, fresh(snapshot), "{what}");
+        // And kept again once it has been drawn for this.
+        renderer.render(snapshot).unwrap();
+        assert_eq!(renderer.shadow_passes().0, drawn, "{what}: drawn twice");
+    };
+
+    // A caster moved, inside the bounds of the rest.
+    snapshot.geometry[1].world_from_mesh = Some([[0.5, 0., 0., 0.8], [0., 0.5, 0., 0.3], [0., 0., 0.5, 0.6]]);
+    redrawn(&mut renderer, &snapshot, "a caster moved");
+    // The sun moved.
+    snapshot.sun = Some(sun([0.6, 0.6, 0.6]));
+    redrawn(&mut renderer, &snapshot, "the sun moved");
+    // A caster's mesh has other contents within the same bounds.
+    let mut dented: Geometry = (*snapshot.geometry[1].geometry).clone();
+    let before = bounds(&dented.positions);
+    // A hole: every position stays, so the bounds do.
+    dented.triangles.truncate(dented.triangles.len() / 2);
+    assert_eq!(bounds(&dented.positions), before);
+    snapshot.geometry[1].geometry = Arc::new(dented);
+    redrawn(&mut renderer, &snapshot, "a mesh changed");
+    // A caster removed, and one added.
+    let taken = snapshot.geometry.remove(2);
+    redrawn(&mut renderer, &snapshot, "a caster removed");
+    snapshot.geometry.push(taken);
+    redrawn(&mut renderer, &snapshot, "a caster added");
+}
+
+fn bounds(positions: &[[f32; 3]]) -> [[f32; 3]; 2] {
+    let mut b = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    for p in positions {
+        for a in 0..3 {
+            b[0][a] = b[0][a].min(p[a]);
+            b[1][a] = b[1][a].max(p[a]);
+        }
+    }
+    b
+}

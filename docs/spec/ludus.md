@@ -1444,6 +1444,25 @@ What is still not as it will ship:
   as one region update, and one message holds at most 16 MiB: frames up
   to 2560 by 1440 fit, and 3840 by 2160 would have to go in bands or by
   shared memory.
+- **The shadow pass.** Timed in its parts (guest run igpu-22, `3a28dc3`,
+  320 by 180, three GPU plays, medians): the shadow pass 4.9 to 5.0 ms,
+  the scene pass 0.4 ms, the copy 0.15 ms, the read of the shown bytes
+  0.8 ms, of frames of 6.6 to 6.9 ms. The renderer keeps the map while
+  the pass would read the same (each draw's buffers, index count and
+  constants, which carry the sun's view and the placement; buffers are
+  never rewritten and ids never reused), so a frame in which only the
+  eye moved draws no shadow pass; the worker's measurement says how many
+  passes were drawn and how many kept (`shadow-map side N drawn D kept
+  K`). A smaller map is not the default: the share of pixels whose
+  lighting is off depends on the size of a texel on the ground, that is
+  on the level's extent over the map's side, and not on the frame's
+  size. Measured on llvmpipe with the M1 scenes (tolerance 0.5%): side
+  4096, 2048, 1024 give at worst 0.09%, 0.19%, 0.37% at 1280 by 720 and
+  0.10%, -, 0.36% at 320 by 180; with a ground of 10, 40 and 100 metres
+  added under them, side 4096 gives 0.20%, 0.78% and 1.87%. So one map
+  fitted to everything placed is already too coarse for a level of some
+  tens of metres. Owed: fit the map to what the eye can see (and what
+  can cast into it), stepped by whole texels, before any smaller side.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
