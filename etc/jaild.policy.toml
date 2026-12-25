@@ -1228,9 +1228,19 @@ sockopts = ["0xffff:2"]
 include = ["base"]
 sockopts = ["0xffff:2"]
 
-# Fresco renderers, decoders, the Tier-2 executor, Navigator workers.
+# Fresco renderers, decoders, Navigator workers.
 [sysfil.profiles.renderer]
 include = ["base"]
+
+# The per-app GPU executor (org.atrium.aqueduct.gpu, tier2-robust-access.md
+# §3-4): renderer, plus starting a child, which is how it runs
+# atrium-spv-compile (Rust's Command is posix_spawn(3), i.e. rfork(RFSPAWN)).
+# Its jail's root is its own signed bundle, so the only programs there to
+# start are what the bundle ships; the compiler then enters Capsicum. A
+# restricted class (portcullis-toml `restricted()`): system bundles only.
+[sysfil.profiles.gpu-executor]
+include  = ["renderer"]
+syscalls = ["fork", "vfork", "pdfork", "rfork", "wait4", "wait6"]
 
 # Per-device drivers (sigillum.md §4): Sigillum's FIDO driver. base plus the
 # read-only hidraw ioctls it uses; no network families beyond unix (it

@@ -206,7 +206,8 @@ HVF VM (arm64) and KVM on the R9700 box (amd64).
 
 | class | who | syscalls beyond the base | ioctls | families | sockopts |
 |---|---|---|---|---|---|
-| `renderer` | Fresco renderers, decoders, Tier-2 executor, Navigator layout/JS workers (`document worker`) | none | base | `unix` | `SOL_SOCKET` basics |
+| `renderer` | Fresco renderers, decoders, Navigator layout/JS workers (`document worker`) | none | base | `unix` | `SOL_SOCKET` basics |
+| `gpu-executor` | the per-app GPU executor (`org.atrium.aqueduct.gpu`) only; restricted | `fork`, `vfork`, `pdfork`, `rfork`, `wait4`, `wait6` (it starts its bundled `atrium-spv-compile`, tier2-robust-access.md §3) | as renderer | `unix` | as renderer |
 | `app` (default) | ordinary Pergola apps | none | base + `TIOCGETA`/`TIOCGWINSZ` | `unix` | `SOL_SOCKET` basics |
 | `networked` | Nuntius fetchers, apps with the `network` capability | `sendto`/`recvfrom` family, `accept4`, `listen`; read-only module queries | as app + interface flags, lladdr, index (the host's `ifconfig -j` setting up the vnet runs under the filter; setting needs the jail's root) | `unix,inet,inet6,netlink` | basics + TCP/IP options apps use + `NETLINK_EXT_ACK` |
 | `terminal` | the shell and what it runs | `fork`, `vfork`, `rfork` (`posix_spawn`), `wait4`, `copy_file_range`, POSIX timers, `setsid` | as app + tty control | `unix,inet,inet6` | as networked |
@@ -231,7 +232,10 @@ the class; without it, a `network` capability other than `none` means `networked
 anything else is `app` (`portcullis_jail::sysfil_class`). `renderer`, `app` and
 `networked` only narrow what the app can call and ask for no consent; `terminal` widens it,
 so it is a consent item like a new capability (`CapabilityDelta::syscalls_terminal`: "Run
-other programs and control terminals"). System bundles (renderers, Nuntius, Navigator
+other programs and control terminals"). `gpu-executor` widens it too, and only to start the
+programs in the jail's own bundle (the executor's jail root is its signed bundle). It is in
+`Capabilities::restricted()`, so no dev bundle may hold it and only the system's worker
+bundle uses it. System bundles (renderers, Nuntius, Navigator
 workers) name theirs in their own manifests. A class name that is not lowercase letters,
 digits, `-` and `_` is a manifest error; one the policy does not define fails the launch.
 
