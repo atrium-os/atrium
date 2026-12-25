@@ -1931,12 +1931,16 @@ second queue that holds lines of P while P is freed and given to B.
   The broker with the same switch prints `host-read-prof` for each read,
   so the socket's share is the read's time minus the host's.
 
-#### HTILE for depth images (2026-12-25, behind `ATRIUM_RDNA2_HTILE=1`)
+#### HTILE for depth images (2026-12-25, on by default; `ATRIUM_RDNA2_HTILE=0` turns it off)
 
 A depth image may get a TC-compatible HTILE, the layout radv uses on gfx1036.
 That lets a fast clear write 8 KiB per 512x256 pixels instead of every texel,
 and lets the DB keep tiles compressed. Ludus's 4096² shadow map is cleared in
-full every frame. The switch defaults off until a guest run checks it.
+full every frame. It is on by default on gfx1036, after the reviewer's gate:
+the example sweep off and on in one boot, and Ludus's jailed gate, on the
+branch that turns it on. Each executor writes one stderr line per HTILE it
+allocates (`htile: depth image WxH format, N bytes`), up to 16 per client,
+then one line saying the rest go unreported.
 
 - **Which images.** gfx1036 only, and only when the driver reports
   `FEAT_CACHE_ISOLATED`: the host writes HTILE words through its mapping,
@@ -1984,7 +1988,19 @@ full every frame. The switch defaults off until a guest run checks it.
   already applied, and that same call applies the pre-clears at once
   (`pre_clears_applied` is set before any clear is emitted). A part clear
   isn't fast, so open compute is submitted on its own before the builder
-  exists. The submit stays as a guard for a later path that merges first. A `vkCmdClearAttachments` has
+  exists. This rests on one fact a later change could break: a fast RB
+  clear needs a full render area and a depth image the size of the pass
+  (`can_use_fast_rb_clear`), so when compute is merged ahead for one, the
+  clear rect is always the whole image and no part clear follows. The
+  submit stays as a guard for a later path that merges first.
+- **Whole-image fills.** A load-op clear fills the whole image (a DMA fill,
+  or an HTILE fill) only when the rect covers the pass's extent *and* the
+  image is that size with one mip (or the fill is one layer's mip 0). An
+  attachment may be larger than the pass, so otherwise the clear goes to the
+  rect fill, or to `htile_db_clear` with HTILE; colour, depth and stencil
+  alike. Before this a 512² pass's clear on a 1024² image wiped the whole
+  image. The ninth `htile_sample` case (a smaller framebuffer's whole area
+  cleared) checks it. A `vkCmdClearAttachments` has
   submitted its pass already. With nothing unsubmitted holding a fast-clear
   push slot, the clear starts at slot 0 and leaves the count at 0 after its
   wait. A frame may make any number of them. The slot writer's refusal at
@@ -2033,5 +2049,7 @@ full every frame. The switch defaults off until a guest run checks it.
   `alloc_htile` writes the expanded word into every HTILE word before the
   image is first used, so a new image never inherits another image's or
   client's metadata.
-- **The switch.** `ATRIUM_RDNA2_HTILE=0` turns HTILE off and stays once it is
-  on by default, for bisecting a depth fault.
+- **The switch.** `ATRIUM_RDNA2_HTILE=0` turns HTILE off, for bisecting a
+  depth fault. A jailed executor gets no environment from the broker, so
+  the switch doesn't reach it there; if bisecting a shipped system needs
+  that, it can become a broker option.

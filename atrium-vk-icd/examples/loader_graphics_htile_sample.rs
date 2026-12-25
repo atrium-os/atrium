@@ -236,6 +236,9 @@ struct Case {
     /// Before that pass, a dispatch reads the whole image: it must see the
     /// depth before the clear.
     fetch_before_area: bool,
+    /// A second pass on a framebuffer of `(w, h)` (smaller than the image),
+    /// its whole area cleared to the depth: the clear must stay inside it.
+    small_fb: Option<(u32, u32, f32)>,
     /// This many small `vkCmdClearAttachments` rects (more than the
     /// executor's 256 fast-clear push slots) before the draw.
     many_rects: u32,
@@ -251,6 +254,7 @@ impl Default for Case {
             clear_rect: None,
             clear_area: None,
             fetch_before_area: false,
+            small_fb: None,
             many_rects: 0,
             op: vk::CompareOp::LESS,
         }
@@ -309,6 +313,14 @@ fn main() -> std::process::ExitCode {
             ..Case::default()
         },
         Case { name: "clear 1.0, 300 ClearAttachments rects, LESS", many_rects: 300, ..Case::default() },
+        // The pass's extent is the framebuffer's, not the image's: a clear
+        // that fills the whole image would wipe depth outside it.
+        Case {
+            name: "clear 1.0, LESS, then a smaller framebuffer's whole area cleared to 0.0",
+            clear: 1.0,
+            small_fb: Some(((w / 2).max(1), (h / 2).max(1), 0.0)),
+            ..Case::default()
+        },
     ];
     // Small rects, each starting and ending inside 8x8 tiles.
     let small_rect = |k: u32| -> (u32, u32, u32, u32, f32) {
@@ -534,6 +546,19 @@ fn main() -> std::process::ExitCode {
     };
     let depth_fb = fb(depth_rp, depth.2);
     let keep_fb = fb(keep_rp, depth.2);
+    let small_fbs: Vec<Option<vk::Framebuffer>> = cases
+        .iter()
+        .map(|c| {
+            c.small_fb.map(|(sw, sh, _)| unsafe {
+                let v = [depth.2];
+                dev.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default().render_pass(keep_rp).attachments(&v).width(sw).height(sh).layers(1),
+                    None,
+                )
+                .expect("small framebuffer")
+            })
+        })
+        .collect();
     let sample_fb = fb(sample_rp, colour.2);
 
     let sampler = unsafe {
@@ -796,6 +821,9 @@ fn main() -> std::process::ExitCode {
         if let Some(a) = case.clear_area {
             fill(&mut best, a);
         }
+        if let Some((sw, sh, d)) = case.small_fb {
+            fill(&mut best, (0, 0, sw, sh, d));
+        }
         let want: Vec<u32> = best.iter().map(|d| d.to_bits()).collect();
         let mut hashes = Vec::new();
         let mut wrong = 0u32;
@@ -905,6 +933,20 @@ fn main() -> std::process::ExitCode {
                     );
                     dev.cmd_end_render_pass(cb);
                 }
+                if let (Some((sw, sh, d)), Some(sfb)) = (case.small_fb, small_fbs[ci]) {
+                    let c = [vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 } }];
+                    let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: sw, height: sh } };
+                    dev.cmd_begin_render_pass(
+                        cb,
+                        &vk::RenderPassBeginInfo::default()
+                            .render_pass(keep_rp)
+                            .framebuffer(sfb)
+                            .render_area(whole)
+                            .clear_values(&c),
+                        vk::SubpassContents::INLINE,
+                    );
+                    dev.cmd_end_render_pass(cb);
+                }
                 dev.cmd_begin_render_pass(
                     cb,
                     &vk::RenderPassBeginInfo::default().render_pass(sample_rp).framebuffer(sample_fb).render_area(area),
@@ -998,6 +1040,9 @@ fn main() -> std::process::ExitCode {
         dev.destroy_sampler(sampler, None);
         dev.destroy_framebuffer(depth_fb, None);
         dev.destroy_framebuffer(keep_fb, None);
+        for f in small_fbs.into_iter().flatten() {
+            dev.destroy_framebuffer(f, None);
+        }
         dev.destroy_render_pass(keep_rp, None);
         dev.destroy_framebuffer(sample_fb, None);
         dev.destroy_render_pass(depth_rp, None);
