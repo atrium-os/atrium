@@ -27,6 +27,8 @@ pub use direct::Rdna4DirectBackend;
 
 /// Navi48 (gfx1201) through Atrium's native GPU service.
 pub const BACKEND_ID: BackendId = BackendId::new(GpuVendor::Amd, 0x1201);
+/// The Ryzen 7000 iGPU (gfx1036) through the same direct backend.
+pub const BACKEND_ID_GFX1036: BackendId = BackendId::new(GpuVendor::Amd, 0x1036);
 #[cfg(test)]
 mod tests;
 

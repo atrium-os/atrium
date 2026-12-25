@@ -1215,3 +1215,29 @@ loaded into the wrong SGPRs. The record now carries the flag (cache tag
 `w39-v4`), and `gfx10_abi_survives_the_record` fails without the fix.
 Logs: [docs/igpu-runs/igpu-20261225T062000Z](../igpu-runs/igpu-20261225T062000Z/)
 (`phase0-before-fix.txt` is the hung run).
+
+**Phase 1 capability audit on the iGPU.** The loader probe showed the
+iGPU posing as the R9700. It reported backend `amd:0x1201` ("RDNA4
+(GFX1201)") and offered everything the R9700 does: ray queries and
+pipelines, 4x MSAA, BC formats, 16-bit and 8-bit shader arithmetic,
+multiview, and depth/stencil formats. gfx1036 refuses all of these by
+name today. The direct backend now reports `amd:0x1036`, "RDNA2
+(GFX1036)" (the adapter reads `atrium-vk-icd (amd:4150)`), and
+withholds those capabilities (`target::offered_caps`). Its profile
+lists D16 and D32 only. A cached signed-fixture module can no longer
+take the GFX12 retained path on gfx1036, because that path keys on the
+R9700's identity. With these changes, phase 0 passes 3/3 again and Ludus
+passes both runs (`phase1-probe.txt` in
+[docs/igpu-runs/igpu-20261225T064500Z](../igpu-runs/igpu-20261225T064500Z/)).
+
+The ICD still advertises 100 device extensions on gfx1036, and these
+are not yet proven there: `VK_KHR_buffer_device_address`,
+`VK_EXT_descriptor_indexing`, `VK_KHR_draw_indirect_count`,
+`VK_EXT_shader_atomic_float{,2}`, `VK_KHR_push_descriptor` and
+`VK_KHR_swapchain` (no display on the iGPU guest), timeline semaphores and
+GPU queries. Known gaps that are refused by name rather than advertised
+include stencil, mips and array layers, tiled or DCC colour, shader
+scratch, wave64 PS, FP16 colour exports, `gl_PrimitiveID` in the PS,
+image load/store, and indirect dispatch. Next is to run the existing
+`atrium-vk-icd/examples/loader_graphics_*` set on the iGPU and withhold
+whatever fails.
