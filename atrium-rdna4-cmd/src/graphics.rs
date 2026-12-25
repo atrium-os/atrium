@@ -1020,6 +1020,20 @@ pub enum CompareOp {
     Always = 7,
 }
 
+impl GraphicsPipelineState {
+    /// `DB_SHADER_CONTROL.Z_ORDER`: `LATE_Z` (0) when the pixel shader
+    /// exports depth, or writes memory without asking for early tests
+    /// (the test must see the shader's depth, and a fragment that fails
+    /// must still have run); `EARLY_Z_THEN_LATE_Z` (1) otherwise.
+    pub const fn z_order(&self) -> u32 {
+        if self.ps_writes_depth || (self.ps_writes_memory && !self.ps_early_fragment_tests) {
+            0
+        } else {
+            1
+        }
+    }
+}
+
 /// Stencil buffer update operation (`StencilOp` in `gfx12.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
@@ -1438,6 +1452,9 @@ pub struct GraphicsPipelineState {
     pub ps_writes_sample_mask: bool,
     /// True if PS declares `OpExecutionMode EarlyFragmentTests` (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`).
     pub ps_early_fragment_tests: bool,
+    /// True if PS writes memory (storage buffers or images, atomics): its
+    /// depth test runs late unless `ps_early_fragment_tests`.
+    pub ps_writes_memory: bool,
     /// True if PS uses `discard` / `OpKill` / `OpDemoteToHelperInvocation`.
     pub ps_uses_kill: bool,
     /// True if PS reads `BuiltIn::PrimitiveId` via GFX12 per-primitive attribute export
@@ -1515,6 +1532,7 @@ impl Default for GraphicsPipelineState {
             varyings: Vec::new(),
             ps_input_ena: 1 << 1, // PERSP_CENTER
             ps_writes_depth: false,
+            ps_writes_memory: false,
             ps_writes_sample_mask: false,
             ps_early_fragment_tests: false,
             ps_uses_kill: false,
@@ -2822,7 +2840,7 @@ impl RenderPassBuilder {
         self.g.reg(
             DB_SHADER_CONTROL,
             (u32::from(s.ps_writes_depth))
-                | (1 << 4) // EARLY_Z_THEN_LATE_Z
+                | (s.z_order() << 4)
                 | (u32::from(s.ps_uses_kill) << 6)
                 | (u32::from(s.ps_writes_sample_mask) << 8) // MASK_EXPORT_ENABLE
                 | (u32::from(exec_on_noop) << 10)

@@ -1468,6 +1468,19 @@ infinite LOD bounds clamp to [0, 1000] (the GPU path to [0, 17]); a NaN
 bound, or an empty clamped range, is refused at `OP_GPU_SAMPLER_CREATE`
 with a validation error. Refused: fp16 (`half`), MSAA, PrimitiveId.
 
+`igpu-20261225T104112Z` (60 of 63 exit 0): binding a pipeline re-sends
+every state it does not declare dynamic (the ICD's
+`emit_static_pipeline_dyn_state`), so a static reference wins over a
+dynamic one set before it, and a dynamic pipeline keeps the value set
+for it; `loader_graphics_stencil_rebind` checks that order on the GPU
+and the ICD's `wave22` test checks the op stream. `DB_SHADER_CONTROL.Z_ORDER`
+is `LATE_Z` on both generations when the pixel shader exports depth, or
+writes memory (`spirv_writes_memory`) without `EarlyFragmentTests`.
+`loader_graphics_fragdepth` now has the interpolated depth the other way
+round from `gl_FragDepth` on each half, so it fails if either an early
+test or the interpolated depth decides. The DB plane sizes match addrlib's
+GFX10 64 KiB block (256x256 at 1 byte, 128x128 at 4), checked by a test.
+
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root

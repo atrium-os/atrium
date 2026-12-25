@@ -55,6 +55,65 @@ pub(crate) fn spirv_has_early_fragment_tests(spv: &[u8]) -> bool {
     false
 }
 
+/// Whether a shader can write memory other threads see: an image write,
+/// an atomic, or an `OpStore` through a pointer into a storage buffer,
+/// uniform buffer, image or physical-storage-buffer. A fragment shader
+/// that does must run its depth test late unless it asks for early tests.
+pub(crate) fn spirv_writes_memory(spv: &[u8]) -> bool {
+    if spv.len() < 20 || spv.len() % 4 != 0 {
+        return false;
+    }
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return false;
+    }
+    use rspirv::spirv::{Op, StorageClass as Sc};
+    let shared = |sc: u32| {
+        [Sc::StorageBuffer, Sc::Uniform, Sc::Image, Sc::PhysicalStorageBuffer]
+            .iter()
+            .any(|c| *c as u32 == sc)
+    };
+    let mut ptr_type_class: std::collections::HashMap<u32, u32> = Default::default();
+    let mut id_class: std::collections::HashMap<u32, u32> = Default::default();
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let w0 = words[idx];
+        let wc = (w0 >> 16) as usize;
+        let op = w0 & 0xffff;
+        if wc == 0 || idx + wc > words.len() {
+            break;
+        }
+        let w = |i: usize| words.get(idx + i).copied().unwrap_or(0);
+        if op == Op::TypePointer as u32 && wc >= 4 {
+            ptr_type_class.insert(w(1), w(2));
+        } else if op == Op::Variable as u32 && wc >= 4 {
+            id_class.insert(w(2), w(3));
+        } else if [Op::AccessChain, Op::InBoundsAccessChain, Op::PtrAccessChain, Op::CopyObject, Op::FunctionParameter]
+            .iter()
+            .any(|o| *o as u32 == op)
+            && wc >= 3
+        {
+            if let Some(sc) = ptr_type_class.get(&w(1)) {
+                id_class.insert(w(2), *sc);
+            }
+        } else if op == Op::ImageWrite as u32
+            || (Op::AtomicStore as u32..=Op::AtomicXor as u32).contains(&op)
+            || op == Op::AtomicFAddEXT as u32
+            || op == Op::AtomicFMinEXT as u32
+            || op == Op::AtomicFMaxEXT as u32
+        {
+            return true;
+        } else if op == Op::Store as u32 && wc >= 3 && id_class.get(&w(1)).is_some_and(|sc| shared(*sc)) {
+            return true;
+        }
+        idx += wc;
+    }
+    false
+}
+
 fn build_fast_clear_vs_gir(z_push_offset: u32) -> Function {
     let mut vs = Function {
         name: "atrium_fast_clear_vs".into(),
@@ -239,4 +298,46 @@ pub(crate) fn build_fast_clear_mrt_gir(
     ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(cols) }));
     ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
     (vs, ps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragment_memory_writes_are_found() {
+        use rspirv::binary::Assemble;
+        use rspirv::spirv::*;
+        let build = |class: StorageClass, store: bool| {
+            let mut b = rspirv::dr::Builder::new();
+            b.capability(Capability::Shader);
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let void = b.type_void();
+            let fnt = b.type_function(void, vec![]);
+            let f = b.type_float(32, None);
+            let st = b.type_struct(vec![f]);
+            let p_st = b.type_pointer(None, class, st);
+            let p_f = b.type_pointer(None, class, f);
+            let i = b.type_int(32, 0);
+            let c0 = b.constant_bit32(i, 0);
+            let one = b.constant_bit32(f, 1.0f32.to_bits());
+            let var = b.variable(p_st, None, class, None);
+            let m = b.begin_function(void, None, FunctionControl::NONE, fnt).unwrap();
+            b.begin_block(None).unwrap();
+            let ptr = b.access_chain(p_f, None, var, vec![c0]).unwrap();
+            if store {
+                b.store(ptr, one, None, vec![]).unwrap();
+            } else {
+                b.load(f, None, ptr, None, vec![]).unwrap();
+            }
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::Fragment, m, "main", vec![]);
+            let w = b.module().assemble();
+            w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()
+        };
+        assert!(spirv_writes_memory(&build(StorageClass::StorageBuffer, true)));
+        assert!(!spirv_writes_memory(&build(StorageClass::StorageBuffer, false)));
+        assert!(!spirv_writes_memory(&build(StorageClass::Private, true)));
+    }
 }

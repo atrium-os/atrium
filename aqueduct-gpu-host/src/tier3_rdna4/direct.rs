@@ -772,7 +772,7 @@ mod hw {
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
         rt_wave27_multibounce_opt_enabled, rt_wave31_bvh_spill_enabled, serialize_as_bytes,
         serialized_as_byte_size,
-        should_use_query_pool_staging_slab, spirv_has_early_fragment_tests,
+        should_use_query_pool_staging_slab, spirv_has_early_fragment_tests, spirv_writes_memory,
         stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
@@ -1956,6 +1956,7 @@ mod hw {
                 ps_writes_depth: false,
                 ps_writes_sample_mask: false,
                 ps_early_fragment_tests: false,
+                ps_writes_memory: false,
                 ps_uses_kill: false,
                 ps_primitive_id: false,
                 vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
@@ -12134,6 +12135,7 @@ mod hw {
                     (vbo, vs_bin.abi, vs_bin.scratch_dwords, None, lm, bs)
                 };
             base_state.ps_early_fragment_tests = spirv_has_early_fragment_tests(fs);
+            base_state.ps_writes_memory = spirv_writes_memory(fs);
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
                 (0, want_ps_wave64, false, default_mrt_remap),
@@ -17613,6 +17615,7 @@ mod tests {
             ps_writes_depth: false,
             ps_writes_sample_mask: false,
             ps_early_fragment_tests: false,
+            ps_writes_memory: false,
             ps_uses_kill: false,
             ps_primitive_id: false,
             vs_base_vertex_sgpr_offset: Some(0),

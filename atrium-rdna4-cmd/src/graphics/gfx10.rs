@@ -582,8 +582,8 @@ impl RenderPassBuilder {
         self.g.reg(r::SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
         self.g.reg(
             r::DB_SHADER_CONTROL,
-            // Z_EXPORT_ENABLE, EARLY_Z_THEN_LATE_Z, KILL_ENABLE.
-            u32::from(s.ps_writes_depth) | 1 << 4 | u32::from(s.ps_uses_kill) << 6,
+            // Z_EXPORT_ENABLE, Z_ORDER, KILL_ENABLE.
+            u32::from(s.ps_writes_depth) | s.z_order() << 4 | u32::from(s.ps_uses_kill) << 6,
         );
 
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
@@ -919,7 +919,14 @@ mod tests {
         b.end_render_pass().unwrap();
         let (regs, _) = decode(&b.into_dwords().unwrap());
         assert_eq!(regs[&r::SPI_SHADER_Z_FORMAT], 1);
-        assert_eq!(regs[&r::DB_SHADER_CONTROL] & 0x31, 0x11);
+        let mut m = pipeline();
+        assert_eq!(m.z_order(), 1);
+        m.ps_writes_memory = true;
+        assert_eq!(m.z_order(), 0, "a memory write without early tests runs late");
+        m.ps_early_fragment_tests = true;
+        assert_eq!(m.z_order(), 1);
+        // Z_EXPORT_ENABLE and LATE_Z: the test must see the shader's depth.
+        assert_eq!(regs[&r::DB_SHADER_CONTROL] & 0x31, 0x01);
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true);
         b.begin_render_pass(&p).unwrap();
@@ -944,6 +951,19 @@ mod tests {
                 ..DepthStencilAttachment::default()
             });
             assert!(b.begin_render_pass(&p).is_err(), "{format:?}");
+        }
+    }
+
+    /// The DB plane sizes the backend allocates by the GFX12 SW_64KB_2D rule
+    /// are the GFX10.3 SW_64KB_Z_X sizes too: addrlib's 64 KiB block is
+    /// 256x256 texels at 1 byte (the stencil plane) and 128x128 at 4
+    /// (D32), whatever the swizzle inside the block.
+    #[test]
+    fn gfx10_z_x_plane_sizes_match_the_allocation_rule() {
+        let z_x = |w: u32, h: u32, bw: u32, bh: u32| u64::from(w.div_ceil(bw) * h.div_ceil(bh)) * 65536;
+        for (w, h) in [(1, 1), (8, 8), (200, 136), (256, 256), (257, 1), (1920, 1080), (4096, 4096)] {
+            assert_eq!(DepthStencilFormat::sw_64kb_2d_stencil_bytes(w, h), Some(z_x(w, h, 256, 256)), "S8 {w}x{h}");
+            assert_eq!(DepthStencilFormat::D32Sfloat.sw_64kb_2d_z_bytes(w, h), Some(z_x(w, h, 128, 128)), "D32 {w}x{h}");
         }
     }
 

@@ -37942,6 +37942,67 @@ devices: Vec::new(),
         }
         assert_eq!(cull_vals, vec![vk::CullModeFlags::BACK.as_raw(), 0]);
 
+        // 3b. Dynamic, then static, then dynamic again in one command
+        // buffer: binding the pipeline that declares STENCIL_REFERENCE and
+        // DEPTH_BIAS dynamic leaves the values set before it; binding the
+        // static one overwrites them with its own (reference 9, bias
+        // 2.0); the dynamic one bound again keeps the values set after.
+        let st_face = vk::StencilOpState { reference: 9, ..Default::default() };
+        let ds_static = vk::PipelineDepthStencilStateCreateInfo::default()
+            .stencil_test_enable(true)
+            .front(st_face)
+            .back(st_face);
+        let rs_static = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_bias_enable(true)
+            .depth_bias_constant_factor(2.0);
+        let dyn_list = [vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::DEPTH_BIAS];
+        let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_list);
+        let gp_d = vk::GraphicsPipelineCreateInfo::default()
+            .depth_stencil_state(&ds_static)
+            .rasterization_state(&rs_static)
+            .dynamic_state(&dyn_ci);
+        let gp_s = vk::GraphicsPipelineCreateInfo::default()
+            .depth_stencil_state(&ds_static)
+            .rasterization_state(&rs_static);
+        let (sds_d, sds_s) = unsafe { (extract_static_pipeline_dyn_state(&gp_d), extract_static_pipeline_dyn_state(&gp_s)) };
+        dev_ref.static_dyn_states.lock().unwrap().insert(78, sds_d);
+        dev_ref.static_dyn_states.lock().unwrap().insert(79, sds_s);
+        let mut cb2: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb2) },
+            VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { vkBeginCommandBuffer(cb2, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+            VK_SUCCESS
+        );
+        let gfx = vk::PipelineBindPoint::GRAPHICS.as_raw() as u32;
+        unsafe {
+            vkCmdSetStencilReference(cb2, 3, 5);
+            vkCmdSetDepthBias(cb2, 7.0, 0.0, 0.0);
+            vkCmdBindPipeline(cb2, gfx, 78);
+            vkCmdBindPipeline(cb2, gfx, 79);
+            vkCmdSetStencilReference(cb2, 3, 6);
+            vkCmdSetDepthBias(cb2, 8.0, 0.0, 0.0);
+            vkCmdBindPipeline(cb2, gfx, 78);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb2) }, VK_SUCCESS);
+        let cb2_ref = unsafe { &*(cb2 as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb2_ref.frame.as_bytes());
+        let (mut refs, mut biases) = (Vec::new(), Vec::new());
+        while let Some((op, body)) = dec.next().unwrap() {
+            let w = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::SetStencilReference => refs.push((w(0), w(1))),
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBias => biases.push(f32::from_bits(w(0))),
+                _ => {}
+            }
+        }
+        // Set 5; bind dynamic (nothing); bind static (9 per face); set 6;
+        // bind dynamic (nothing): the last value before a draw is 6.
+        assert_eq!(refs, vec![(3, 5), (1, 9), (2, 9), (3, 6)]);
+        assert_eq!(biases, vec![7.0, 2.0, 8.0]);
+
         // 4. Static depthCompareOp (e.g. NEVER) is preserved even when static depth_test_enable=false.
         dev_ref.shaders.lock().unwrap().insert(11, AtriumShaderModule {
             shader_id: Some(aqueduct_gpu::ids::ResourceId(66)),

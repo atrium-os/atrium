@@ -68,7 +68,7 @@ use std::sync::OnceLock;
 
 #[allow(unused_imports)]
 pub(crate) use crate::tier3_common::shader_meta::{
-    gir_uses_kill, gir_uses_kill_in_func, spirv_has_early_fragment_tests,
+    gir_uses_kill, gir_uses_kill_in_func, spirv_has_early_fragment_tests, spirv_writes_memory,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::tier3_common::wire_decode::{
@@ -2666,6 +2666,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         ps_writes_depth,
         ps_writes_sample_mask,
         ps_early_fragment_tests: false,
+        ps_writes_memory: false,
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
         vs_base_vertex_sgpr_offset: None,
