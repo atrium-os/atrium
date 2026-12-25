@@ -2746,6 +2746,14 @@ impl World {
                     if lent.is_none() {
                         assert_eq!(h.lent_depth(mem).unwrap(), 0, "depth: {ctx}");
                     }
+                    // The thread it is the reserve of.
+                    let of = (0..OBJS as u16)
+                        .find(|t| self.model.reserve_of(ObjId(*t)) == Some(ObjId(id)));
+                    assert_eq!(
+                        self.kernel.reserve_of(h).unwrap(),
+                        of.map(|t| self.headers[&t]),
+                        "reserve of: {ctx}"
+                    );
                     self.seen.lent += u64::from(lent.is_some());
                     self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
                     self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
@@ -13995,8 +14003,14 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     }
                     // A reserve given to a thread (any SchedContext
                     // that is free will do), and rarely taken away.
-                    (2..=6, _, Some(t), Some(s)) if reserves && rng.chance(95) => Op::SetReserve(t, Some(s)),
+                    (2..=6, _, Some(t), Some(s)) if reserves && rng.chance(95) => {
+                        Op::SetReserve(t, Some(s))
+                    }
                     (7, _, Some(t), _) if reserves && rng.chance(15) => Op::SetReserve(t, None),
+                    // Lent time is nobody's reserve.
+                    (1, _, Some(t), _) if reserves && !out.is_empty() => {
+                        Op::SetReserve(t, rng.pick(&out))
+                    }
                     // Lent time moved to another core: its lenders'
                     // deadlines go with it.
                     (9, ..) if !out.is_empty() => {

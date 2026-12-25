@@ -6467,13 +6467,15 @@ mod first_cell {
         let mut w = runs();
         let client = w.cell.thread;
         let block = w.cell.from;
-        let slots = w.free(6);
+        let slots = w.free(7);
         let (thread, sched, door, reply, nine, spare) =
             (slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
+        let second = slots[6];
         for (kind, to) in [
             (ObjectType::Thread, thread),
             (ObjectType::SchedContext, sched),
             (ObjectType::SchedContext, spare),
+            (ObjectType::SchedContext, second),
             (ObjectType::Endpoint, door),
             (ObjectType::Reply, reply),
         ] {
@@ -6494,6 +6496,7 @@ mod first_cell {
         for (on, method, words) in [
             (control, Method::SchedControlConfigure, endless(sched)),
             (control, Method::SchedControlConfigure, endless(spare)),
+            (control, Method::SchedControlConfigure, endless(second)),
             (thread, Method::ThreadSetSpace, vec![root(space)]),
             (thread, Method::ThreadSetRoot, vec![root(cnode)]),
             (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
@@ -6632,6 +6635,43 @@ mod first_cell {
         assert_eq!(status(&mut w, client), error(Error::TimedOut));
         assert_eq!((time(&w, server), time(&w, reserve)), (None, None));
         assert_eq!(w.b.kernel.can_run(server), Ok(false));
+
+        // The client is given a reserve too and lets go of its own
+        // time: it goes on on the reserve, which is never lent. Its
+        // call to the server, which waits with no time at all, is
+        // refused.
+        let mine = w.slot(|c| c.kind == ObjectType::Thread && c.object == client);
+        let own = w.slot(|c| c.kind == ObjectType::SchedContext && c.object == lent);
+        let other = cap(&w.b, second).unwrap().object;
+        assert_eq!(w.call(mine, Method::ThreadSetReserve, &[root(second)]), 0);
+        assert_eq!(time(&w, client), Some(lent));
+        assert_eq!(w.call(own, Method::SchedContextUnbind, &[]), 0);
+        assert_eq!((on(&w), time(&w, client)), (Some(client), Some(other)));
+        trap(&mut w, Trap::Call, (nine, 0), u64::MAX);
+        assert_eq!(status(&mut w, client), error(Error::NotConfigured));
+        assert_eq!((time(&w, server), time(&w, client)), (None, Some(other)));
+        // A message that is no call wakes the server, with nobody's
+        // time to run on but its reserve.
+        trap(&mut w, Trap::Send, (nine, 0), u64::MAX);
+        assert_eq!(status(&mut w, client), 0);
+        assert_eq!(time(&w, server), Some(reserve));
+        assert_eq!(w.b.kernel.can_run(server), Ok(true));
+        // The client calls and waits in the queue; the server comes
+        // to it. Neither reserve is lent and neither rests: each
+        // goes on on its own.
+        trap(&mut w, Trap::Call, (nine, 0), u64::MAX);
+        assert_eq!(status(&mut w, server), 0);
+        trap(&mut w, Trap::Recv, (door, reply), u64::MAX);
+        assert_eq!(status(&mut w, server), 0);
+        assert_eq!(
+            (time(&w, server), time(&w, client)),
+            (Some(reserve), Some(other))
+        );
+        assert_eq!(w.b.kernel.lent_of(other), Ok(None));
+        assert_eq!(w.b.kernel.lent_of(reserve), Ok(None));
+        trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
+        assert_eq!(status(&mut w, client), 0);
+        assert_eq!((time(&w, server), time(&w, client)), (None, Some(other)));
         // `SchedContext.Unbind` on the reserve takes it away.
         assert_eq!(w.call(spare, Method::SchedContextUnbind, &[]), 0);
         assert_eq!(w.b.kernel.reserve_of(server), Ok(None));
