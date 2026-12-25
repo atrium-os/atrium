@@ -1595,3 +1595,15 @@ targets (7833 µs; sweep 61 of 64, gate 10/10,
 gfx10 swizzle in allocation, sampling and copies (and the D32 guard,
 which assumes a tiled gfx10 image is depth, changed with it).
 
+`V_CVT_PKRTZ_F16_F32` rounds toward zero, so an FP16 export to a 10-bit
+UNORM target can land one LSB below a 32-bit export, as radv's does. RB+
+is held to radeonsi's rules: `CB_COLOR_CONTROL.DISABLE_DUAL_QUAD` for
+logic ops and dual-source blending (an `SRC1` factor), and
+`SX_BLEND_OPT_CONTROL` COLOR/ALPHA_OPT_DISABLE for a write mask that
+leaves out RGB or A (a one-channel format's channel counts as alpha):
+`loader_graphics_write_mask` (R|A with and without blending, G only, every
+pixel) passes, sweep 62 of 65 (`igpu-20261225T114935Z`). Alpha-to-coverage
+had no path on either GPU (`DB_ALPHA_TO_MASK` stays 0) and was silently
+ignored; the ICD now refuses a pipeline that enables it, by name, until
+the MSAA work implements it. No example or Ludus shader uses it.
+

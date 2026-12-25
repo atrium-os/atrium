@@ -1,0 +1,21 @@
+loader_graphics_write_mask | exit 0 | PASS: R|A and G-only write masks, with and without blending, leave the other channels at the clear colour
+loader_graphics_mrt_blend | exit 0 | PASS: per-attachment write masks honoured (RGBA vs R-only)
+SWEEP: 2 of 2 exit 0, 0 do not
+unloaded
+bootstrap                          -> OK
+pixel(4,4) = (10,201,30,40); 0 pixels wrong
+PASS: R|A and G-only write masks, with and without blending, leave the other channels at the clear colour
+SWEEP: 62 of 65 exit 0, 3 do not
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation er
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pip
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation 
+SWEEP: 62 of 65 exit 0, 3 do not
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+a09c7c6ba2e7d8131f48afab67f41cfd
+SWEEP: 62 of 65 exit 0, 3 do not
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation er
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pip
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation 
+SWEEP: 62 of 65 exit 0, 3 do not
+unloaded

@@ -473,6 +473,8 @@ impl RenderPassBuilder {
         // one that does.
         const SX_BLEND_DISABLED: u32 = 6 << 8 | 6 << 24;
         let mut sx_blend_opt = [SX_BLEND_DISABLED; 8];
+        let mut sx_blend_opt_control = 0u32;
+        let mut dual_source = false;
         for i in 0..self.num_color_attachments {
             let fmt = self.color_formats.get(i).copied().unwrap_or(ColorFormat::Unused);
             let reg = r::CB_BLEND0_CONTROL + 4 * i as u32;
@@ -498,6 +500,34 @@ impl RenderPassBuilder {
             self.g.reg(reg, val);
             if val != 0 {
                 sx_blend_opt[i] = 0;
+                // RB+ breaks with dual-source blending (radeonsi's
+                // DISABLE_DUAL_QUAD rule, with logic ops below).
+                dual_source |= [
+                    b.src_color_blend_factor,
+                    b.dst_color_blend_factor,
+                    b.src_alpha_blend_factor,
+                    b.dst_alpha_blend_factor,
+                ]
+                .iter()
+                .any(|f| {
+                    matches!(
+                        f,
+                        BlendFactor::Src1Color | BlendFactor::OneMinusSrc1Color | BlendFactor::Src1Alpha | BlendFactor::OneMinusSrc1Alpha
+                    )
+                });
+            }
+            // SX_BLEND_OPT_CONTROL: the SX may not test a channel group the
+            // write mask leaves out (ac_set_sx_downconvert_state_for_mrt).
+            // One-channel formats count their channel as alpha.
+            let one_channel = matches!(fmt.cb_color_info() & 0x1f, 1 | 2 | 4);
+            let mask = b.color_write_mask & 0xf;
+            let has_alpha = mask & 8 != 0;
+            let has_rgb = !one_channel && mask & 7 != 0;
+            if !has_rgb {
+                sx_blend_opt_control |= 1 << (4 * i);
+            }
+            if !has_alpha {
+                sx_blend_opt_control |= 2 << (4 * i);
             }
             let spi = if s.ps_fp16_export_mask & (1 << i) != 0 {
                 // FP16_ABGR (EXP COMPR), and RB+'s down-conversion of it.
@@ -515,6 +545,7 @@ impl RenderPassBuilder {
             spi_col_fmt |= spi << (4 * i);
         }
         self.g.regs(r::SX_MRT0_BLEND_OPT, &sx_blend_opt);
+        self.g.reg(r::SX_BLEND_OPT_CONTROL, sx_blend_opt_control);
         self.g.reg(r::SX_PS_DOWNCONVERT, sx_downconvert);
         self.g.reg(r::SX_BLEND_OPT_EPSILON, sx_epsilon);
         self.g.reg(r::CB_TARGET_MASK, target_mask);
@@ -524,7 +555,8 @@ impl RenderPassBuilder {
         let rop3 = if s.logic_op_enable { s.logic_op.rop3() } else { LogicOp::Copy.rop3() };
         self.g.reg(
             r::CB_COLOR_CONTROL,
-            u32::from(s.logic_op_enable) | u32::from(any_active_color) << 4 | rop3 << 16,
+            // DISABLE_DUAL_QUAD for logic ops and dual-source blending.
+            u32::from(s.logic_op_enable || dual_source) | u32::from(any_active_color) << 4 | rop3 << 16,
         );
         self.g.regs(r::CB_BLEND_RED, &s.blend_constants.map(f32::to_bits));
 
@@ -806,6 +838,38 @@ mod tests {
         assert_ne!(regs[&r::CB_BLEND0_CONTROL], 0);
         assert_eq!(regs[&r::SX_MRT0_BLEND_OPT], 0);
         assert_eq!(regs[&(r::SX_MRT0_BLEND_OPT + 4)], 0x0600_0600);
+        assert_eq!(regs[&r::CB_COLOR_CONTROL] & 1, 0, "dual quad stays on");
+
+        // Dual-source blending turns RB+'s dual quad off; an R|A write mask
+        // stops the SX testing neither group (R counts as RGB here).
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.blend_attachments = vec![BlendAttachmentState {
+            blend_enable: true,
+            src_color_blend_factor: BlendFactor::Src1Color,
+            color_write_mask: 0b1001,
+            ..Default::default()
+        }];
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::CB_COLOR_CONTROL] & 1, 1);
+        assert_eq!(regs[&r::SX_BLEND_OPT_CONTROL], 0);
+
+        // A G-only mask: the alpha group is left out.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.blend_attachments = vec![BlendAttachmentState { color_write_mask: 0b0010, ..Default::default() }];
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::SX_BLEND_OPT_CONTROL], 2);
     }
 
     #[test]

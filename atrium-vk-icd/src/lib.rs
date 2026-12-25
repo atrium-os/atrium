@@ -8191,6 +8191,16 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                 rollback(&created);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            // Alpha-to-coverage has no hardware path yet (DB_ALPHA_TO_MASK
+            // stays 0 on both GPUs): refuse it rather than draw without it.
+            // SAFETY: `p_multisample_state` is null or a caller-owned `VkPipelineMultisampleStateCreateInfo`.
+            if !info.p_multisample_state.is_null()
+                && unsafe { (*info.p_multisample_state).alpha_to_coverage_enable } != 0
+            {
+                eprintln!("atrium-vk-icd: vkCreateGraphicsPipelines: alphaToCoverageEnable is not implemented yet");
+                rollback(&created);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             // SAFETY: `info` is a caller-owned `VkGraphicsPipelineCreateInfo` for this call.
             let Some((shaders, state, key_hash)) = (unsafe { build_tier2_pipeline_blob(dev, info) }) else {
                 eprintln!("atrium-vk-icd: vkCreateGraphicsPipelines: build_tier2_pipeline_blob returned None");
@@ -31401,6 +31411,17 @@ devices: Vec::new(),
             .rasterization_state(&rast)
             .depth_stencil_state(&ds)
             .push_next(&mut dyn_rend_ci);
+        // Alpha-to-coverage is refused by name, not drawn without.
+        let ms_a2c = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .alpha_to_coverage_enable(true);
+        let gp_a2c = gp_ci.multisample_state(&ms_a2c);
+        let mut a2c_pipe: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateGraphicsPipelines(dev, 0, 1, (&gp_a2c as *const vk::GraphicsPipelineCreateInfo).cast(), std::ptr::null(), &mut a2c_pipe) },
+            VK_ERROR_INITIALIZATION_FAILED
+        );
+        assert_eq!(a2c_pipe, 0);
         let mut gfx_pipe: u64 = 0;
         assert_eq!(unsafe { vkCreateGraphicsPipelines(dev, 0, 1, (&gp_ci as *const vk::GraphicsPipelineCreateInfo).cast(), std::ptr::null(), &mut gfx_pipe) }, VK_SUCCESS);
 
