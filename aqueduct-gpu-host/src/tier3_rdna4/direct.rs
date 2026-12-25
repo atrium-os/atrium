@@ -7246,6 +7246,8 @@ mod hw {
                         &mut deferred_ts,
                     )?;
                 }
+                // The three ops exempt here take no descriptor, slab or push
+                // ring slot, so an unsubmitted pass never shares the ring.
                 if !matches!(
                     op,
                     FrameOp::HostSplit | FrameOp::PipelineBarrier | FrameOp::WriteTimestamp
