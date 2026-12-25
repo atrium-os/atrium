@@ -2,7 +2,7 @@
 //! input is the owner's private channel, a connected Unix stream socket.
 //!
 //!   ludus-worker --token HEX32 --generation N --scene-limit BYTES
-//!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N]
+//!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N] [--shadow-distance METRES|none]
 //!       [--dump-last FILE]
 //!   ludus-worker --supervised stdout --shaders DIR [--extent WxH] ...
 //!
@@ -212,6 +212,7 @@ fn main() -> io::Result<()> {
                 | "--assets"
                 | "--extent"
                 | "--shadow-side"
+                | "--shadow-distance"
                 | "--dump-last"
                 | "--supervised"
         );
@@ -346,6 +347,13 @@ fn main() -> io::Result<()> {
     let hand_over = measure.as_deref().is_some_and(|m| m.starts_with(b"hand-over"));
     if measure.is_some() && !hand_over && display.is_some() && !keep {
         renderer.compare_readbacks(30);
+    }
+    match opts.get("--shadow-distance").copied() {
+        None => {}
+        Some("none") => renderer.set_shadow_distance(None),
+        Some(metres) => renderer.set_shadow_distance(Some(
+            metres.parse().ok().filter(|m: &f32| (1.0..=10_000.0).contains(m)).ok_or(err("bad shadow distance"))?,
+        )),
     }
     if hand_over {
         renderer.time_parts();

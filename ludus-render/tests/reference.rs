@@ -539,11 +539,18 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
 }
 
 /// The shadow map is kept while its pass would read the same and drawn
-/// again when anything the pass reads has changed; a frame over a kept map
-/// is the frame a fresh renderer draws.
+/// again when anything the pass reads has changed. A frame over a kept map
+/// is the frame over a drawn one, and a frame over a map drawn again has
+/// the reference's shadows, which one over a stale map would not. (One
+/// renderer throughout: the check is of this renderer's own map.)
 #[test]
 fn the_shadow_map_is_kept_only_while_its_pass_would_read_the_same() {
-    let fresh = |snapshot: &Snapshot| renderer().render(snapshot).unwrap().colour;
+    // How many pixels are lit unlike the reference, within the tolerance or not.
+    let unlike = |frame: &Frame, snapshot: &Snapshot| {
+        let (compared, wrong, _) = lighting(frame, snapshot);
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+        wrong
+    };
     let mut renderer = renderer();
     let (_, mut snapshot) = scenes().remove(1);
     snapshot.sun = Some(sun([0.5, 0.7, 0.6]));
@@ -553,29 +560,34 @@ fn the_shadow_map_is_kept_only_while_its_pass_would_read_the_same() {
     assert_eq!(renderer.shadow_passes(), (1, 0));
     let again = renderer.render(&snapshot).unwrap();
     assert_eq!(renderer.shadow_passes(), (1, 1));
-    assert_eq!(again.colour, first.colour);
-    assert_eq!(again.visibility, first.visibility);
+    assert!(again.colour == first.colour);
+    assert!(again.visibility == first.visibility);
 
     // The eye alone moving reads the same map.
     snapshot.camera.origin[1] += 0.1;
     let looked = renderer.render(&snapshot).unwrap();
     assert_eq!(renderer.shadow_passes(), (1, 2));
-    assert_eq!(looked.colour, fresh(&snapshot));
+    unlike(&looked, &snapshot);
 
     let mut drawn = 1;
     let mut redrawn = |renderer: &mut Renderer<Vulkan>, snapshot: &Snapshot, what: &str| {
         let frame = renderer.render(snapshot).unwrap();
         drawn += 1;
         assert_eq!(renderer.shadow_passes().0, drawn, "{what}: the map was kept");
-        assert_eq!(frame.colour, fresh(snapshot), "{what}");
-        // And kept again once it has been drawn for this.
-        renderer.render(snapshot).unwrap();
+        unlike(&frame, snapshot);
+        // And kept again once it has been drawn for this, to the same frame.
+        let kept = renderer.render(snapshot).unwrap();
         assert_eq!(renderer.shadow_passes().0, drawn, "{what}: drawn twice");
+        assert!(kept.colour == frame.colour, "{what}: a kept frame differs");
+        frame
     };
 
-    // A caster moved, inside the bounds of the rest.
+    // A caster moved, inside the bounds of the rest. The frame before it
+    // moved is not within the tolerance of the reference now: a map left
+    // as it was would show.
     snapshot.geometry[1].world_from_mesh = Some([[0.5, 0., 0., 0.8], [0., 0.5, 0., 0.3], [0., 0., 0.5, 0.6]]);
-    redrawn(&mut renderer, &snapshot, "a caster moved");
+    let moved = redrawn(&mut renderer, &snapshot, "a caster moved");
+    assert!(moved.colour != looked.colour, "the frame did not change");
     // The sun moved.
     snapshot.sun = Some(sun([0.6, 0.6, 0.6]));
     redrawn(&mut renderer, &snapshot, "the sun moved");
@@ -603,4 +615,92 @@ fn bounds(positions: &[[f32; 3]]) -> [[f32; 3]; 2] {
         }
     }
     b
+}
+
+/// A level far wider than the eye can see: the map holds what is near the
+/// eye, so its texels stay small, and a thing outside the view and nearer
+/// the sun than the map's window still casts into it.
+#[test]
+fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
+    let mut renderer = renderer();
+    let (_, mut snapshot) = scenes().remove(1);
+    let towards = [0.5, 0.7, 0.6];
+    snapshot.sun = Some(sun(towards));
+    // A wall a hundred metres across behind the spheres.
+    snapshot.geometry.push(placed(&grid(8, |_, _| 0.0), 0.5, Some([[50., 0., 0., 0.], [0., 50., 0., 0.], [0., 0., 1., -3.]])));
+    let without = shaded_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    // A sheet thirty metres towards the sun: out of the eye's sight, and
+    // nearer the sun than the map's window reaches.
+    let d = snapshot.sun.as_ref().unwrap().direction;
+    snapshot.geometry.push(placed(
+        &grid(2, |_, _| 0.0),
+        0.5,
+        Some([[1.5, 0., 0., 30. * d[0]], [0., 1.5, 0., 30. * d[1]], [0., 0., 1., 30. * d[2] - 1.]]),
+    ));
+    let frame = renderer.render(&snapshot).unwrap();
+    // The same with everything in one map, as a level this wide was drawn
+    // before: too coarse, which is what the fitted map is for.
+    renderer.set_shadow_distance(None);
+    let coarse = renderer.render(&snapshot).unwrap();
+    let reference = shaded_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let sheet_shadows = reference.iter().zip(&without).filter(|(a, b)| a != b).count();
+    assert!(sheet_shadows > 2000, "the sheet shadows only {sheet_shadows} pixels the eye sees");
+
+    let sun = snapshot.sun.as_ref().unwrap();
+    let scale = (0..3)
+        .map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI)
+        .fold(0.0, f32::max);
+    let reach = ludus_render::SHADOW_DISTANCE as f32;
+    let (mut compared, mut wrong, mut coarsely_wrong) = (0usize, 0usize, 0usize);
+    for i in 0..reference.len() {
+        let (Some(here), Some(there)) = (frame.visibility[i], seen[i]) else { continue };
+        // Shadows fade out over the last tenth of their reach; the
+        // reference's do not, so only what is nearer is compared.
+        if here.0 != there.0 || here.1 >= 0.9 * reach {
+            continue;
+        }
+        compared += 1;
+        let error = (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max);
+        wrong += usize::from(error > LIGHT_ERROR * scale);
+        let error = (0..3).map(|c| (coarse.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max);
+        coarsely_wrong += usize::from(error > LIGHT_ERROR * scale);
+    }
+    println!(
+        "a wall of 100 m and a sheet out of sight: {compared} px compared, {wrong} differ ({:.3}%), {coarsely_wrong} with everything in one map ({:.3}%), the sheet shadows {sheet_shadows}",
+        100.0 * wrong as f64 / compared as f64,
+        100.0 * coarsely_wrong as f64 / compared as f64
+    );
+    assert!(coarsely_wrong as f64 > LIGHT_TOLERATED * compared as f64);
+    assert!(compared > WIDTH * HEIGHT / 2);
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+
+    // The map stays as it is while the eye moves a hair: of two such
+    // moves at most one can cross a texel's edge.
+    renderer.set_shadow_distance(Some(reach));
+    renderer.render(&snapshot).unwrap();
+    let (_, kept) = renderer.shadow_passes();
+    for _ in 0..2 {
+        snapshot.camera.origin[0] += 1e-5;
+        snapshot.camera.lower_left[0] += 1e-5;
+        renderer.render(&snapshot).unwrap();
+    }
+    assert!(renderer.shadow_passes().1 > kept, "the map was drawn again for each hair's breadth");
+
+    // Shadows reach only so far. With six metres, the wall seven metres
+    // off is past them: lit evenly, as its brightest part was before.
+    renderer.set_shadow_distance(Some(6.0));
+    let short = renderer.render(&snapshot).unwrap();
+    let wall = 5;
+    let on_the_wall = |frame: &Frame| -> Vec<[f32; 4]> {
+        (0..frame.colour.len())
+            .filter(|&i| short.visibility[i].is_some_and(|(id, far)| id == wall && far >= 6.0))
+            .map(|i| frame.colour[i])
+            .collect()
+    };
+    let (far, before) = (on_the_wall(&short), on_the_wall(&frame));
+    assert!(far.len() > WIDTH * HEIGHT / 4);
+    let brightest = before.iter().map(|c| c[0]).fold(0.0, f32::max);
+    assert!(before.iter().any(|c| c[0] < 0.9 * brightest), "nothing on the wall was in shadow to begin with");
+    assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
 }

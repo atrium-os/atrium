@@ -1460,9 +1460,37 @@ What is still not as it will ship:
   4096, 2048, 1024 give at worst 0.09%, 0.19%, 0.37% at 1280 by 720 and
   0.10%, -, 0.36% at 320 by 180; with a ground of 10, 40 and 100 metres
   added under them, side 4096 gives 0.20%, 0.78% and 1.87%. So one map
-  fitted to everything placed is already too coarse for a level of some
-  tens of metres. Owed: fit the map to what the eye can see (and what
-  can cast into it), stepped by whole texels, before any smaller side.
+  fitted to everything placed is too coarse for a level of some tens of
+  metres.
+- **The map follows the eye in a wide level.** Shadows reach a *shadow
+  distance* from the eye (20 m unless the worker is told otherwise with
+  `--shadow-distance METRES|none`). The renderer takes the smallest
+  sphere that holds everything the eye can see within that distance; it
+  depends on the lens and the distance alone, and its radius sits on a
+  ladder of sixteen steps to a doubling, so the map keeps its size as
+  the eye turns. When everything placed is no wider than the sphere the
+  map holds everything, as before. Otherwise the map is a square window
+  around the sphere with eight texels free at each edge, placed on whole
+  texels across and on steps of an eighth of the radius in depth, so
+  shadow edges do not crawl as the eye moves and a move of less than a
+  texel keeps the map (the rule above). Into it go the placements whose
+  boxes overlap the window across and are not wholly beyond its far
+  end; what is nearer the sun than the window is drawn at the window's
+  near end by `shadow.vert` (the sun's projection has no perspective),
+  so a caster out of sight, however far towards the sun, still casts
+  and costs no depth precision. Over the last tenth of the distance a
+  shadow fades out linearly, and beyond it a surface facing the sun is
+  lit; the reference has no such end, so a test compares only what is
+  nearer than nine tenths of the distance. A turning sun turns the
+  map's axes, and nothing holds its edges still then. A level a little
+  wider than the sphere changes between the two kinds of map when its
+  extent crosses the sphere's width; there is no hysteresis there.
+  Measured on llvmpipe at 1280 by 720, the M1 spheres before a wall 100
+  m across with a sheet 30 m towards the sun, out of sight: 0.15% of
+  pixels off at side 4096 (0.69% with everything in one map), 0.30% at
+  2048, 0.58% at 1024 (over the 0.5% tolerance). Not done: several maps
+  by distance, which a long view wants, and a map of what stands still
+  kept apart from what moves.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

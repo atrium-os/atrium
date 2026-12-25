@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 12
+gate_begin ludus-m1 14
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -64,6 +64,12 @@ ran "a frame timed in its parts is the same frame" "
     a_timed_frame_is_the_same_frame_and_each_part_is_counted"
 ran "the shadow map is kept only while its pass would read the same" "
     the_shadow_map_is_kept_only_while_its_pass_would_read_the_same"
+ran "a wide level is shadowed finely near the eye, and shadows end at their reach" "
+    a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye"
+ran "the fitted shadow map keeps its size in a turn, moves by texels, and draws what can cast" "
+    a_slow_full_turn_never_changes_the_maps_size_and_moves_it_by_whole_texels
+    the_map_stays_where_it_is_while_the_eye_moves_less_than_a_texel
+    what_can_cast_into_the_map_is_drawn_and_nothing_else"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "
