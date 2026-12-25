@@ -549,6 +549,18 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_resets_ok", CTLFLAG_RD, &sc->gpu_resets_ok, 0,
+	    "of those, recoveries that succeeded (each with a GL2 flush)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_dead", CTLFLAG_RD, &sc->gpu_dead, 0,
+	    "the device was given up: client work fails until detach");
+	SYSCTL_ADD_ULONG(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gl2_parked_pages", CTLFLAG_RD, &sc->gl2_parked_pages,
+	    "freed client pages waiting for a GL2 flush");
 
 	/*
 	 * Stage 1 (kenv hw.atrium_rdna2.psp=N): 1 KM ring on the platform PSP

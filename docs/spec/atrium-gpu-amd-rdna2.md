@@ -1719,3 +1719,49 @@ lines bypass GL2 under UC, and something in that path reorders them. NC is
 what amdgpu and radv run with, so nothing chases it further.
 `loader_graphics_depth_order` stays in the sweep as the check that repeated
 draws of a still scene match bit for bit.
+
+#### Cache upkeep under NC (unbuilt: branch `claude/rdna2-cache-isolation-unbuilt`)
+
+GL2 is physically tagged and shared by every VMID, so under NC a client's
+lines can outlive its queue, and a page's next owner can read them or have
+them written back over its own data. The kernel keeps clients apart:
+
+- Every client IB is preceded by a kernel `ACQUIRE_MEM` that invalidates and
+  writes back GL2 and the caches above it, so host writes are seen.
+- A BO a GPU VM has mapped goes back to the system only after a GL2
+  write-back and invalidate on the KIQ that started after its last unmap
+  and TLB flush (`fe_gl2_sync`). Concurrent frees share one flush, a VM's
+  deferred pages are freed as one batch, and the wait is asleep with no
+  lock held across it.
+- A free never waits for a GPU reset. When no flush can run (a reset is in
+  progress) or one times out on a live KIQ (which asks for a reset, charged
+  to no one), the BO is parked. Parked BOs are freed after the next good
+  flush, which `fe_task` runs after every recovery and every 100 ms. A
+  successful recovery counts as a flush only after its own KIQ flush once
+  the queues are back (`gpu_resets_ok`). That a GFX reset drops GL2 is not
+  assumed. A recovery that fails turns off bus mastering before the device
+  is marked dead, and only then are parked pages freed. While 65536 pages
+  are parked, new BOs are refused.
+- After a VM's page tables go back to the pool, one more flush runs after
+  `vm_sx` is dropped. This is a precaution: a stale PTE line can only name
+  a page whose BO is still waiting on its own flush. If it fails, it is
+  only logged.
+- Copy queues: the SDMA `GCR_REQ` layout (PAYLOAD2 with `BASE_VA_47_32` in
+  15:0 and `GCR_CONTROL_15_0` in 31:16) is **unverified** against
+  `sdma_v5_2_pkt_open.h`. `FEAT_CACHE_ISOLATED` is withheld while copy
+  queues are offered. It stays unverified until a copy-queue case fails
+  under `inject=0x40` and passes without it.
+- `kenv hw.atrium_rdna2.inject=0x40` (`RDNA2_INJECT_NO_CACHE`, set at boot,
+  root-only) drops all of this and withholds `FEAT_CACHE_ISOLATED`. It is
+  the negative control for `tests/si_cache.c`.
+
+`si_cache` checks five things:
+
+1. Host writes reach the shader.
+2. Freed pages read zero to their next owner.
+3. The feature bit is reported.
+4. A killed queue's dirty lines never reach the next owner.
+5. A client killed during a reset leaves the GPU up for the others, with
+   nothing left parked.
+
+Under `inject=0x40`, checks 1 to 4 must fail.

@@ -131,6 +131,13 @@ rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages)
 
 	if (npages == 0 || npages > RDNA2_FE_BO_MAX_PAGES)
 		return (NULL);
+	/*
+	 * Pages parked for a flush are no one's charge any more; while too
+	 * many wait (a recovery is due or running), new BOs are refused
+	 * rather than the parked set growing without bound.
+	 */
+	if (atomic_load_acq_long(&sc->gl2_parked_pages) >= RDNA2_GL2_PARKED_MAX)
+		return (NULL);
 	bo = malloc(sizeof(*bo) + npages * sizeof(void *), M_RDNA2FE,
 	    M_WAITOK | M_ZERO);
 	bo->sc = sc;
@@ -147,29 +154,35 @@ rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages)
 	return (bo);
 }
 
+static void	fe_bo_release(struct rdna2_fe_bo *bo);
+static size_t	fe_bo_pages(const struct rdna2_fe_bo *bo);
+
 /*
  * Make GL2 forget everything up to now: wait until a GL2 write-back and
  * invalidate that started after this call has finished (one running for
  * someone else that started earlier does not count), starting one if none
- * is running. Concurrent callers share flushes. A GPU reset that finishes
- * meanwhile counts too: it ends every GL2 line.
+ * is running. Concurrent callers share flushes. A recovery that succeeds
+ * meanwhile counts too (it ends with its own flush, gpu_resets_ok), and so
+ * does the device going dead (bus mastering is off by then).
  *
- * 0: done. ETIMEDOUT: a flush timed out on a live KIQ. ENXIO: the device
- * is dead, or stayed in a reset for 10 s. Lock order: callers may hold
- * vm_sx or reset_sx (shared); a reset cannot start under the latter, and
- * this waits for one only when it is not held.
+ * Never waits for a recovery: recoveries need vm_sx and reset_sx, which
+ * callers may hold. EAGAIN when no flush can run now (a reset in
+ * progress) or one timed out on a live KIQ, which asks for a recovery;
+ * the caller parks its pages (fe_gl2_park).
  */
 static int
 fe_gl2_sync(struct rdna2_softc *sc)
 {
-	u_int want, my, r0, waits = 0;
+	u_int want, my, r0;
 	int err;
 
 	mtx_lock(&sc->gl2_mtx);
-	r0 = sc->gpu_resets;
+	r0 = atomic_load_acq_int(&sc->gpu_resets_ok);
 	want = sc->gl2_started + 1;
 	for (;;) {
-		if ((int)(sc->gl2_done - want) >= 0 || sc->gpu_resets != r0) {
+		if ((int)(sc->gl2_done - want) >= 0 ||
+		    atomic_load_acq_int(&sc->gpu_resets_ok) != r0 ||
+		    sc->gpu_dead) {
 			mtx_unlock(&sc->gl2_mtx);
 			return (0);
 		}
@@ -181,43 +194,100 @@ fe_gl2_sync(struct rdna2_softc *sc)
 		sc->gl2_busy = true;
 		my = ++sc->gl2_started;
 		mtx_unlock(&sc->gl2_mtx);
-		err = rdna2_gl2_flush_once(sc);
+		err = rdna2_gl2_flush_once(sc, false);
 		mtx_lock(&sc->gl2_mtx);
 		sc->gl2_busy = false;
 		if (err == 0)
 			sc->gl2_done = my;
 		wakeup(&sc->gl2_done);
-		if (err == 0 || sc->gpu_resets != r0)
+		if (err == 0 || atomic_load_acq_int(&sc->gpu_resets_ok) != r0 ||
+		    sc->gpu_dead)
 			continue;
-		/* A reset in progress: wait for it to end (bounded). */
-		if ((sc->recovering || err == ENXIO) && !sc->gpu_dead &&
-		    waits++ < 100) {
-			msleep(&sc->gl2_done, &sc->gl2_mtx, 0, "rdna2gl2",
-			    hz / 10);
-			continue;
-		}
 		mtx_unlock(&sc->gl2_mtx);
-		return (sc->gpu_dead ? ENXIO : err);
+		if (err == ETIMEDOUT && !sc->recovering) {
+			device_printf(sc->dev, "fe: a GL2 flush timed out; "
+			    "asking for a GPU reset, charged to no one\n");
+			mtx_lock(&sc->hq_mtx);
+			sc->recover_anon = true;
+			mtx_unlock(&sc->hq_mtx);
+			atomic_store_rel_int(&sc->recover_req, 1);
+			rdna2_fe_kick(sc, 0);
+		}
+		return (EAGAIN);
 	}
 }
 
 /*
- * Pages whose flush failed are kept from the system for good: a lost page
- * is better than one another client or the kernel finds written. Past
- * RDNA2_GL2_KEPT_MAX the device is given up, so no client can make the
- * kernel keep pages without bound.
+ * BOs that could not be flushed now wait, still out of the system and
+ * still counted as client objects, for the next good flush: fe_task's
+ * (fe_gl2_drain), a successful recovery's, or the device going dead with
+ * bus mastering off. Nothing gives up the device for them, and they are
+ * bounded by what clients had allocated.
  */
 static void
-fe_gl2_keep(struct rdna2_softc *sc, size_t n, int err)
+fe_gl2_park(struct rdna2_softc *sc, struct rdna2_fe_bo *list)
 {
-	u_long kept;
+	struct rdna2_fe_bo *bo, *last = NULL;
+	size_t n = 0;
 
-	kept = atomic_fetchadd_long(&sc->gl2_kept_pages, n) + n;
-	device_printf(sc->dev, "fe: GL2 flush failed (%d): %zu pages kept "
-	    "from the system (%lu so far)\n", err, n, kept);
-	if (kept > RDNA2_GL2_KEPT_MAX && !sc->gpu_dead)
-		rdna2_recover_give_up(sc, "too many pages kept after GL2 "
-		    "flushes failed");
+	for (bo = list; bo != NULL; bo = bo->batch_next) {
+		n += fe_bo_pages(bo);
+		last = bo;
+	}
+	if (last == NULL)
+		return;
+	mtx_lock(&sc->gl2_mtx);
+	last->batch_next = sc->gl2_parked;
+	sc->gl2_parked = list;
+	atomic_add_long(&sc->gl2_parked_pages, n);
+	mtx_unlock(&sc->gl2_mtx);
+}
+
+/*
+ * Free the parked BOs: `flushed` says a GL2 flush (a recovery's, or the
+ * device's death) came after every one of them was parked.
+ */
+void
+rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed)
+{
+	struct rdna2_fe_bo *list, *bo;
+
+	if (!flushed)
+		return;
+	mtx_lock(&sc->gl2_mtx);
+	list = sc->gl2_parked;
+	sc->gl2_parked = NULL;
+	atomic_store_rel_long(&sc->gl2_parked_pages, 0);
+	mtx_unlock(&sc->gl2_mtx);
+	while ((bo = list) != NULL) {
+		list = bo->batch_next;
+		fe_bo_release(bo);
+	}
+}
+
+/* From fe_task: parked BOs go back after a flush, once one can run. */
+static void
+fe_gl2_drain(struct rdna2_softc *sc)
+{
+	struct rdna2_fe_bo *list;
+
+	mtx_lock(&sc->gl2_mtx);
+	list = sc->gl2_parked;
+	sc->gl2_parked = NULL;
+	atomic_store_rel_long(&sc->gl2_parked_pages, 0);
+	mtx_unlock(&sc->gl2_mtx);
+	if (list == NULL)
+		return;
+	if (fe_gl2_sync(sc) != 0) {
+		fe_gl2_park(sc, list);
+		return;
+	}
+	while (list != NULL) {
+		struct rdna2_fe_bo *bo = list;
+
+		list = bo->batch_next;
+		fe_bo_release(bo);
+	}
 }
 
 static void
@@ -256,7 +326,6 @@ static void
 fe_bo_destroy(struct rdna2_fe_bo *bo)
 {
 	struct rdna2_softc *sc = bo->sc;
-	int err;
 
 	if (!atomic_load_acq_int(&bo->gpu) || fe_bo_pages(bo) == 0 ||
 	    (sc->inject & RDNA2_INJECT_NO_CACHE) != 0) {
@@ -271,9 +340,9 @@ fe_bo_destroy(struct rdna2_fe_bo *bo)
 		return;
 	}
 	mtx_unlock(&sc->gl2_mtx);
-	if ((err = fe_gl2_sync(sc)) != 0) {
-		fe_gl2_keep(sc, fe_bo_pages(bo), err);
-		free(bo, M_RDNA2FE);
+	if (fe_gl2_sync(sc) != 0) {
+		bo->batch_next = NULL;
+		fe_gl2_park(sc, bo);
 		return;
 	}
 	fe_bo_release(bo);
@@ -292,8 +361,6 @@ int
 rdna2_fe_free_batch(struct rdna2_softc *sc, int begin)
 {
 	struct rdna2_fe_bo *list, *bo;
-	size_t n = 0;
-	int err;
 
 	if (begin < 0)
 		return (0);
@@ -314,17 +381,14 @@ rdna2_fe_free_batch(struct rdna2_softc *sc, int begin)
 	mtx_unlock(&sc->gl2_mtx);
 	if (list == NULL)
 		return (0);
-	err = fe_gl2_sync(sc);
+	if (fe_gl2_sync(sc) != 0) {
+		fe_gl2_park(sc, list);
+		return (0);
+	}
 	while ((bo = list) != NULL) {
 		list = bo->batch_next;
-		if (err != 0) {
-			n += fe_bo_pages(bo);
-			free(bo, M_RDNA2FE);
-		} else
-			fe_bo_release(bo);
+		fe_bo_release(bo);
 	}
-	if (n != 0)
-		fe_gl2_keep(sc, n, err);
 	return (0);
 }
 
@@ -461,23 +525,22 @@ fe_vm_new(struct rdna2_softc *sc, int *err)
 }
 
 /*
- * The VM's table pages go back to the pool, and the next VM to take one
- * must not walk a stale PDE or PTE of this one out of GL2: a flush before
- * vm_sx is let go (pool pages are taken only under it). If the flush
- * fails the device is given up: tables cannot be kept out of the pool.
+ * The VM's table pages go back to the pool, then a GL2 flush: a
+ * precaution, not a rule isolation rests on (a stale PTE line can only
+ * name a page whose BO still waits on its own free flush). After vm_sx is
+ * let go, since a recovery needs it; a flush that cannot run is only
+ * logged, never a reason to give the device up.
  */
 static void
 fe_vm_free(struct rdna2_softc *sc, void *vm)
 {
-	int err;
-
 	sx_xlock(&sc->vm_sx);
 	rdna2_vm_destroy(sc, vm);
-	if ((sc->inject & RDNA2_INJECT_NO_CACHE) == 0 && !sc->gpu_dead &&
-	    (err = fe_gl2_sync(sc)) != 0 && !sc->gpu_dead)
-		rdna2_recover_give_up(sc, "GL2 flush after freeing a VM's "
-		    "tables failed");
 	sx_xunlock(&sc->vm_sx);
+	if ((sc->inject & RDNA2_INJECT_NO_CACHE) == 0 && !sc->gpu_dead &&
+	    fe_gl2_sync(sc) != 0)
+		device_printf(sc->dev, "fe: no GL2 flush after freeing a VM's "
+		    "tables (a reset is due or running)\n");
 	free(vm, M_RDNA2FE);
 }
 
@@ -1226,6 +1289,8 @@ fe_task(void *arg, int pending __unused)
 		(void)rdna2_recover(sc, why);
 		rdna2_rs_fe_service(sc, 0);
 	}
+	if (!sc->recovering)
+		fe_gl2_drain(sc);
 }
 
 /* From the IH handler (any context). */
@@ -1338,6 +1403,12 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 	taskqueue_drain(sc->fe_tq, &sc->fe_task);
 	taskqueue_free(sc->fe_tq);
 	sc->fe_tq = NULL;
+	/* Last parked pages: one more flush, or no more bus mastering. */
+	if (sc->gl2_parked != NULL) {
+		if (sc->gpu_dead || fe_gl2_sync(sc) != 0)
+			pci_disable_busmaster(sc->dev);
+		rdna2_fe_gl2_unpark(sc, true);
+	}
 	rdna2_rs_fe_free(sc->fe_state);
 	sc->fe_state = NULL;
 	sx_destroy(&sc->vm_sx);

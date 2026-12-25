@@ -963,10 +963,11 @@ rdna2_pkt_acquire_all(uint32_t *p)
  * ACQUIRE_MEM on the KIQ, then its fence, waited for asleep (at most 1 s)
  * with hq_mtx dropped. ENXIO when the KIQ cannot take it (a GPU reset in
  * progress, or the device dead or stopping); ETIMEDOUT when the fence did
- * not land. The caller is fe_gl2_sync (rdna2_fe.c).
+ * not land. The callers are fe_gl2_sync (rdna2_fe.c) and, with
+ * in_recovery, rdna2_recover once the queues are back.
  */
 int
-rdna2_gl2_flush_once(struct rdna2_softc *sc)
+rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
 {
 	uint32_t p[ACQUIRE_MEM_DW], seq;
 	struct rdna2_hq *k;
@@ -975,7 +976,8 @@ rdna2_gl2_flush_once(struct rdna2_softc *sc)
 	rdna2_pkt_acquire_all(p);
 	mtx_lock(&sc->hq_mtx);
 	k = sc->kiq;
-	if (sc->recovering || sc->gpu_dead || k == NULL || !k->live) {
+	if ((sc->recovering && !in_recovery) || sc->gpu_dead || k == NULL ||
+	    !k->live) {
 		mtx_unlock(&sc->hq_mtx);
 		return (ENXIO);
 	}

@@ -23,6 +23,14 @@
  *     allocates the same size and reads before writing: every word 0.
  *     SI_CACHE_DIRTY rounds (20).
  *
+ *  5. A client killed during a GPU reset does not take the GPU from others
+ *     (root: writes dev.atrium_gpu_amd_rdna2.0.recover): a child hangs a
+ *     queue as in 4, the parent asks for a reset and kills the child at
+ *     once, so its VM and BOs are freed while the reset runs. Then the
+ *     reset must have succeeded (gpu_resets_ok up, gpu_dead 0), a client
+ *     opened before it must still copy correctly, and no freed page may
+ *     stay parked. SI_CACHE_RECOVER rounds (3).
+ *
  * The negative control: with kenv hw.atrium_rdna2.inject=0x40 (no kernel
  * cache upkeep) 1, 2 and 4 must fail, and 3 too (the bit is withheld).
  *
@@ -33,8 +41,11 @@
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <sys/time.h>
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -504,6 +515,148 @@ out:
 	cl_close(&b);
 }
 
+#define SYSCTL_PFX	"dev.atrium_gpu_amd_rdna2.0."
+
+static long
+sysctl_num(const char *leaf)
+{
+	char name[96];
+	uint64_t v = 0;
+	size_t len = sizeof(v);
+
+	snprintf(name, sizeof(name), SYSCTL_PFX "%s", leaf);
+	if (sysctlbyname(name, &v, &len, NULL, 0) != 0)
+		return (-1);
+	if (len == 1)
+		return (*(uint8_t *)&v);
+	if (len == 4)
+		return (*(uint32_t *)&v);
+	return ((long)v);
+}
+
+/* The child of 5: hang a queue over a fresh BO, say so, wait to be killed. */
+static void __attribute__((noreturn))
+hang_child(int wfd)
+{
+	struct cl a;
+	uint64_t va;
+	int bo;
+	char ok = 1;
+
+	if (cl_open(&a) != 0 || (bo = bo_alloc(16 * 4096)) < 0 ||
+	    vm_bind(a.vm, bo, 0, &va) != 0 ||
+	    cl_hang(&a, va, 16, 0xc1d00000u, va + 4092) != 0)
+		ok = 0;
+	(void)write(wfd, &ok, 1);
+	for (;;)
+		pause();
+}
+
+static void
+reset_exit(int rounds)
+{
+	uint32_t in[SIOPS_N], out[SIOPS_N];
+	uint64_t src_va, dst_va;
+	struct cl b;
+	int src = -1, dst = -1, round, pfd[2], one = 1, st, ms;
+	long ok0, ok1, dead, parked = -1;
+	const char *why = NULL;
+	pid_t pid;
+	char ok;
+	u_int i, wrong;
+
+	if (cl_open(&b) != 0 || (src = bo_alloc(4096)) < 0 ||
+	    (dst = bo_alloc(4096)) < 0 ||
+	    vm_bind(b.vm, src, ATRIUM_GPU_BIND_READONLY, &src_va) != 0 ||
+	    vm_bind(b.vm, dst, 0, &dst_va) != 0) {
+		check(0, "5 a client killed in a reset leaves the GPU up",
+		    "setup: %s", strerror(errno));
+		goto out;
+	}
+	for (round = 0; round < rounds && why == NULL; round++) {
+		if ((ok0 = sysctl_num("gpu_resets_ok")) < 0) {
+			why = "no gpu_resets_ok sysctl (old module?)";
+			break;
+		}
+		if (pipe(pfd) != 0 || (pid = fork()) < 0) {
+			why = strerror(errno);
+			break;
+		}
+		if (pid == 0) {
+			close(pfd[0]);
+			hang_child(pfd[1]);
+		}
+		close(pfd[1]);
+		if (read(pfd[0], &ok, 1) != 1 || !ok) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &st, 0);
+			close(pfd[0]);
+			why = "the child could not hang a queue";
+			break;
+		}
+		close(pfd[0]);
+		usleep(20000);
+		if (sysctlbyname(SYSCTL_PFX "recover", NULL, NULL, &one,
+		    sizeof(one)) != 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &st, 0);
+			why = "writing recover failed (not root?)";
+			break;
+		}
+		kill(pid, SIGKILL);		/* its frees race the reset */
+		waitpid(pid, &st, 0);
+		for (ms = 0; ms < 15000; ms += 50) {
+			ok1 = sysctl_num("gpu_resets_ok");
+			dead = sysctl_num("gpu_dead");
+			if (ok1 != ok0 || dead != 0)
+				break;
+			usleep(50000);
+		}
+		if (dead != 0) {
+			why = "the device was given up";
+			break;
+		}
+		if (ok1 == ok0) {
+			why = "no successful reset within 15 s";
+			break;
+		}
+		for (i = 0; i < SIOPS_N; i++)
+			in[i] = 0x50000000u + ((uint32_t)round << 8) + i;
+		if (bo_xfer(src, in, sizeof(in), 0, 1) != 0 ||
+		    cl_run(&b, 0, src_va, dst_va, 0) != 0 ||
+		    bo_xfer(dst, out, sizeof(out), 0, 0) != 0) {
+			why = "the surviving client's copy failed";
+			break;
+		}
+		for (i = 0, wrong = 0; i < SIOPS_N; i++)
+			wrong += out[i] != in[i];
+		if (wrong != 0) {
+			printf("  round %d: %u of 64 words wrong after the "
+			    "reset\n", round, wrong);
+			why = "the surviving client's copy was wrong";
+			break;
+		}
+		for (ms = 0; ms < 2000; ms += 50) {
+			if ((parked = sysctl_num("gl2_parked_pages")) == 0)
+				break;
+			usleep(50000);
+		}
+		if (parked != 0) {
+			why = "freed pages stayed parked";
+			break;
+		}
+	}
+	check(why == NULL, "5 a client killed in a reset leaves the GPU up",
+	    "%d rounds of %d, parked %ld%s%s", round, rounds, parked,
+	    why ? ": " : "", why ? why : "");
+out:
+	if (src >= 0)
+		close(src);
+	if (dst >= 0)
+		close(dst);
+	cl_close(&b);
+}
+
 static void
 features(void)
 {
@@ -550,6 +703,7 @@ main(void)
 	features();
 	dirty_lines(env_int("SI_CACHE_DIRTY", 20), env_int("SI_CACHE_PAGES",
 	    16));
+	reset_exit(env_int("SI_CACHE_RECOVER", 3));
 	printf("si_cache: %s\n", bad ? "FAIL" : "PASS");
 	return (bad);
 }
