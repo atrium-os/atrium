@@ -9343,6 +9343,73 @@ fn through(via: u16, index: u16) -> A {
     }
 }
 
+/// A reserve in the kernel as in the model (kernel spec §6.2b), a
+/// step at a time: a thread whose time is taken goes on on its
+/// reserve; a revoke it began there ends when the reserve is taken
+/// away; and time that is lent, with nobody left who holds it, is
+/// no thread's reserve.
+#[test]
+fn a_reserve_is_set_used_and_taken_alike_in_both() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (first, second, third) = (at(a, 0), at(a, 1), at(c, 3));
+    let (t1, t2) = (object(&w, first), object(&w, second));
+    let spare = at(c, 5);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::SchedContext,
+        bits: 0,
+        dsts: vec![spare],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let control = S::sched_control_slot();
+    assert_eq!(w.apply(&Op::Configure(control, spare, true)), Ok(true));
+    let reserve = object(&w, spare);
+    let time = |w: &World, t: ObjId| w.model.sched_of(t);
+
+    // Set, it is used the moment the thread's own time is taken.
+    assert_eq!(w.apply(&Op::SetReserve(first, Some(spare))), Ok(true));
+    assert_eq!(time(&w, t1), Some(object(&w, at(a, 2))));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 2))), Ok(true));
+    assert_eq!(time(&w, t1), Some(reserve));
+    assert!(w.model.can_run(t1));
+    // A revoke it begins on its reserve ends with the reserve.
+    for to in [5, 6] {
+        assert_eq!(
+            w.apply(&Op::Copy(at(c, 0), at(b, to), Rights::ALL)),
+            Ok(true)
+        );
+    }
+    assert_eq!(w.apply(&Op::RevokeAs(t1, at(c, 0), 1)), Ok(false));
+    assert_eq!(w.model.revoker(at(c, 0)), Some(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(spare)), Ok(true));
+    assert_eq!(w.model.revoker(at(c, 0)), None);
+    assert_eq!((time(&w, t1), w.model.reserve_of(t1)), (None, None));
+    assert!(!w.model.can_run(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(spare)), Err("NotMapped"));
+    assert_eq!(w.apply(&Op::SetReserve(first, None)), Err("NotMapped"));
+
+    // The second thread serves with no time of its own and is
+    // deleted while it holds its caller's: that time is lent still,
+    // and refused as a reserve.
+    assert_eq!(w.apply(&Op::BindSched(first, at(a, 2))), Ok(true));
+    let recv = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 3))), Ok(true));
+    let call = Op::Call(t1, here(0), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&call), Ok(true));
+    let lent = object(&w, at(a, 2));
+    assert_eq!(time(&w, t2), Some(lent));
+    assert_eq!(w.apply(&Op::Delete(second, 99)), Ok(true));
+    assert!(w.model.lent_of(lent).is_some());
+    assert_eq!(time(&w, t1), None);
+    assert_eq!(
+        w.apply(&Op::SetReserve(third, Some(at(a, 2)))),
+        Err("AlreadyMapped")
+    );
+    assert_eq!(w.apply(&Op::SetReserve(third, Some(spare))), Ok(true));
+}
+
 /// An endpoint with threads waiting, whose last capability lies in a
 /// CNode made from other memory. Destroying that CNode does not wake
 /// the threads, which would have whoever destroys the CNode pay for
