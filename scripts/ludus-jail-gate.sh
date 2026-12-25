@@ -72,8 +72,15 @@ sound=0
 # the driver's CPU backend, so this needs no GPU; every other check is the
 # same, which is the point.
 own=0
-[ "${LUDUS_GATE_DRIVER:-}" = atrium ] && [ -f lib/libatrium_vk_icd.so ] && [ -x bin/aqueduct-gpu-host ] &&
-    [ -x bin/atrium-spv-compile ] && own=1
+case ${LUDUS_GATE_DRIVER:-} in atrium | igpu)
+    [ -f lib/libatrium_vk_icd.so ] && [ -x bin/aqueduct-gpu-host ] && [ -x bin/atrium-spv-compile ] && own=1 ;;
+esac
+# With LUDUS_GATE_DRIVER=igpu and a GPU under Atrium's kernel driver in the
+# guest, the launched game's frames are drawn on that GPU. The pair of
+# games of the first stage still draw on the CPU backend, because the iGPU
+# driver gives out one graphics queue at a time.
+igpu=0
+[ "$own" = 1 ] && [ "${LUDUS_GATE_DRIVER:-}" = igpu ] && [ "${LUDUS_GATE_LAUNCH:-0}" = 1 ] && [ -c /dev/atrium-gpu0 ] && igpu=1
 # With the window manager and the Game Mode daemon in the kit too, the
 # launched game is played once more full screen (game-mode.md §2.3).
 mode=0
@@ -86,7 +93,7 @@ mode=0
     install -d -o root -g wheel -m 0755 /etc/atrium/services.d
     install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
 }
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 4 * mode))
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + igpu + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -435,6 +442,33 @@ fi
 
 # The ordinary way. No supervisor: limend, as its own user, starts the
 # worker for a game the person launched, and the game asks it for its scene.
+if [ "$igpu" = 1 ]; then
+    # From here the driver's socket is served for the GPU. TEMPORARY, until
+    # the iGPU kernel driver has a control node: its broker cannot yet mint
+    # a device handle for a jailed executor, so the broker runs as root and
+    # each executor is its child, which opens /dev/atrium-gpu0 and then
+    # enters Capsicum. The game's jail and the worker's jail are as before:
+    # neither has the device, the worker reaches only the socket.
+    [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] || gate_abort "the GPU stage runs a root broker: disposable guests only"
+    kill "$broker_pid" 2>/dev/null || true
+    wait "$broker_pid" 2>/dev/null || true
+    rm -f "$gpu_socket"
+    /usr/bin/env -i PATH="$PATH" AQUEDUCT_GPU_WORKER_LAUNCHER=unconfined ATRIUM_RDNA4_DISABLE_ISA_CACHE=1 RUST_LOG=info \
+        /usr/local/libexec/ludus-gate/aqueduct-gpu-broker --backend rdna4-direct --transport broker \
+        --socket "$gpu_socket" </dev/null >"$output/gpu-broker-igpu.log" 2>&1 3>&- &
+    broker_pid=$!
+    tries=0
+    until [ -S "$gpu_socket" ] && grep -Fq 'broker: listening on ' "$output/gpu-broker-igpu.log"; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 30 ] || ! kill -0 "$broker_pid" 2>/dev/null; then
+            tail -20 "$output/gpu-broker-igpu.log"
+            gate_abort "the GPU broker did not start"
+        fi
+        sleep 1
+    done
+    chmod 0666 "$gpu_socket" 2>/dev/null || true
+    ls -l /dev/atrium-gpu0 "$gpu_socket" >"$output/igpu-nodes.txt" 2>&1 || true
+fi
 if [ "$launch" = 1 ]; then
     game_c=org.atrium.ludus.yard-c
     tree=$work/$game_c
@@ -744,13 +778,20 @@ if [ "$own" = 1 ]; then
     [ "$launch" = 0 ] || said="$said
 $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null)"
     printf '%s\n' "$said" >"$output/adapters-said.txt"
+    cpu_drawn=$((2 + (2 * launch + mode) * (1 - igpu)))
+    if [ "$igpu" = 1 ]; then
+        check "every worker of the launched game drew on the GPU" "$((2 + mode))" \
+            "$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null |
+                grep -c 'atrium-vk-icd (amd:' || true)"
+        [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
+    fi
     check "every worker drew with Atrium's own driver" "$((2 + 2 * launch + mode)) 0" \
         "$(printf '%s\n' "$said" | grep -c 'atrium-vk-icd' || true) $(printf '%s\n' "$said" | grep -v '^ *$' | grep -vc 'atrium-vk-icd' || true)"
     # And each had an executor jail of its own from the broker.
-    check "each worker had an executor jail of its own" "$((2 + 2 * launch + mode))" \
+    check "each worker on the CPU backend had an executor jail of its own" "$cpu_drawn" \
         "$(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker.log" || true)"
     # Each executor read its share from its own manifest and drew within it.
-    check "every executor sized its threads to its share" "$((2 + 2 * launch + mode))" \
+    check "every executor sized its threads to its share" "$cpu_drawn" \
         "$(grep -c "cpu share ${executor_cpu}%: drawing with $((executor_cpu / 100)) thread(s)" "$output/gpu-broker.log" || true)"
     # A process stopped by its limit shows as a frame of a second or more.
     if [ "$launch" = 1 ]; then
