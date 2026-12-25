@@ -124,6 +124,10 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     (cd "$root/ludus-gate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
         >"$evidence/build-ludus-gate.log" 2>&1 || gate_abort "ludus-gate did not cross-build"
     mkdir "$stage/jail" "$stage/jail/bin"
+    # The system call class of the CPU executor, for a guest whose image
+    # is older than the class.
+    awk '/^\[sysfil\.profiles\.gpu-executor\]/ { on = 1 } on && /^$/ { exit } on' "$root/etc/jaild.policy.toml" >"$stage/jail/gpu-executor.profile"
+    test -s "$stage/jail/gpu-executor.profile"
     show=${LUDUS_GUEST_SHOW:-0}
     if [ "$show" = 1 ]; then
         (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin frescod) \

@@ -114,6 +114,14 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     install -d -o root -g wheel -m 0755 /var/db/atrium
     install -d -o atriumdev -g "$(id -gn atriumdev)" -m 0700 /var/db/atrium/atriumdev
     [ -e /etc/atrium/policy.toml ] || install -o root -g wheel -m 0644 /dev/null /etc/atrium/policy.toml
+    # A guest image older than the CPU executor's system call class gets it
+    # from the tree, before jaild reads its policy.
+    if [ -s gpu-executor.profile ] && [ -f /etc/atrium/jaild.policy.toml ] &&
+        ! grep -q '^\[sysfil\.profiles\.gpu-executor\]' /etc/atrium/jaild.policy.toml; then
+        { echo; cat gpu-executor.profile; } >>/etc/atrium/jaild.policy.toml
+        service atrium-jaild status >/dev/null 2>&1 && service atrium-jaild restart >"$kit/restart-atrium-jaild.log" 2>&1
+        sleep 2
+    fi
     # Installed but not started at boot: start the stack in its order.
     for service in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do
         [ -x "/usr/local/etc/rc.d/$service" ] || continue
@@ -305,17 +313,15 @@ if [ "$own" = 1 ]; then
     awk '{ print } /^entry = / { print "commands = [\"bin/atrium-spv-compile\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
         mv "$tree/atrium.toml.new" "$tree/atrium.toml"
     printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
-    # KNOWN GAP, found on Atrium's kernel: the CPU executor starts its
-    # shader compiler as a child, and the system call filter's default
-    # class has no fork, so under the filter nothing compiles and nothing
-    # is drawn. Until the executor has a class of its own (or compiles in
-    # its own process), the gate asks for the one class that can start a
-    # program, on kernels that filter. Not what a shipped executor may say.
+    # The CPU executor starts its shader compiler as a child, which the
+    # system call filter's default class refuses. Its own class,
+    # gpu-executor, allows that and nothing else beyond a renderer's; it is
+    # a restricted class, so the bundle needs the system's grant.
     filtered=0
     sysctl -n security.jail.sysfil_enabled >/dev/null 2>&1 && filtered=1
     kldstat -q -m sysfil 2>/dev/null && filtered=1
     [ "${LUDUS_GATE_DRIVER:-}" != igpu ] || filtered=1
-    [ "$filtered" = 0 ] || printf '\n[capabilities]\nsyscalls = "terminal"\n' >>"$tree/atrium.toml"
+    [ "$filtered" = 0 ] || printf '\n[capabilities]\nsyscalls = "gpu-executor"\n' >>"$tree/atrium.toml"
     seal "$tree" "$gpu" aqueduct-gpu-worker aqueduct-gpu-host
     [ "$filtered" = 0 ] || portcullis policy grant --system "$gpu" </dev/null >"$output/install/$gpu-grant.txt" 2>&1 ||
         gate_abort "the system grant of $gpu failed: $(tail -1 "$output/install/$gpu-grant.txt")"
