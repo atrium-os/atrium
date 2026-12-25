@@ -69,10 +69,11 @@ pub struct Renderer<D: Device> {
     /// Whether the shadow target holds a completed pass.
     shadow_drawn: bool,
     /// Everything the pass that filled the shadow target read: each draw's
-    /// buffers, index count and constants, in order. Buffers are never
-    /// rewritten and their ids never reused, so equal draws into the same
-    /// target leave the same map.
-    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>)>,
+    /// buffers, index count, constants and texture, in order. A device
+    /// never rewrites a buffer or reuses an id (`Device::create_buffer`),
+    /// and the renderer keeps its one device and shadow target for life,
+    /// so equal draws leave the same map.
+    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>, Option<TextureId>)>,
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
     held: HashMap<usize, Held>,
@@ -496,7 +497,7 @@ impl<D: Device> Renderer<D> {
                     None => Vec::new(),
                 };
                 let reads: Vec<_> =
-                    draws.iter().map(|d| (d.vertices, d.indices, d.index_count, d.constants.clone())).collect();
+                    draws.iter().map(|d| (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture)).collect();
                 if self.shadow_drawn && reads == self.shadow_holds {
                     self.shadow_passes.1 += 1;
                 } else {

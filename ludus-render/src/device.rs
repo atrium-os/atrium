@@ -102,6 +102,10 @@ pub trait Device {
     fn name(&self) -> String;
     /// Width and height of the target in pixels.
     fn extent(&self) -> (u32, u32);
+    /// The buffer holds `bytes` until it is destroyed: there is no way to
+    /// rewrite one, and an id is never given out twice. The renderer's kept
+    /// shadow map relies on both; an operation that changed a buffer's
+    /// contents would have to change what `Renderer` compares.
     fn create_buffer(&mut self, usage: BufferUse, bytes: &[u8]) -> Result<BufferId>;
     /// Unknown ids are ignored.
     fn destroy_buffer(&mut self, buffer: BufferId);
