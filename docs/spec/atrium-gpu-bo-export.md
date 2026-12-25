@@ -1,0 +1,199 @@
+# GPU buffer export: the owner's CPU mapping and the shared surface
+
+Status: **proposed, in review (2026-12-25).** No code yet. Kernel work waits on
+the game engine's 1080p readback number for the current Ludus path (one 8-bit
+image a frame, 8.3 MB).
+
+One export mechanism with two uses:
+
+1. **The owner's CPU mapping.** An app's ICD maps its own host-visible memory
+   directly, instead of the shadow copy it pulls over the executor socket
+   (`pull_mapped_ranges`), which costs about 550 MB/s on gfx1036
+   (`docs/igpu-runs/igpu-20261225T191147Z-htile`, pull-prof). On gfx1036 the
+   executor's own memcpy out of the BO runs at about 10 GB/s.
+2. **The shared surface** (`fresco-surfaces.md` §2.3). frescod imports an app's
+   surface image read-only into its own VM and samples it, with no copy.
+
+## 1. What exists
+
+- An rdna2 BO fd mmaps (`rdna2_fe_bo_mmap`): `MAP_SHARED` only, page-aligned
+  ranges inside the BO, `cap_maxprot` honoured. The device pager's ctor takes
+  a BO reference, and its dtor drops it.
+- RDNA4 (`atrium-gpu-amd/rs/bo.rs`) has `BO_EXPORT_SHARE` and
+  `BO_IMPORT_SHARE`. The share fd is installed `FREAD` and is immutable.
+- rdna2 (`rdna2/fe/ioctl.rs`) returns `EOPNOTSUPP` for both.
+- The ICD has no executor-side object for a `VkDeviceMemory`. Each buffer or
+  image bound to it is its own executor resource, and buffers come from the
+  executor's staging slabs (`choose_buffer_slab_tier`: small, large or
+  dedicated).
+
+## 2. Decisions (reviewer, 2026-12-25)
+
+1. **A map-only file object made by the kernel**, not a capability-limited
+   BO fd.
+   - It allows `mmap` and `fstat` only: no ioctl, no export, no `PROT_EXEC`.
+   - Rights the executor would have to set correctly on every path are
+     replaced by an object that can't do more.
+   - It also closes reopening the BO through fdescfs.
+2. **No suballocation for anything exportable.** Every exportable allocation
+   is its own BO, page-rounded, with the tail zeroed. It is never a shared
+   slab, and never a BO that holds executor data.
+3. **Executor-trusted data is never exportable.** That covers IBs, the
+   descriptor, slab and push rings, shader code, query memory and scratch.
+   - It is a type-level rule: an export flag is set at allocation and can't be
+     added later.
+   - The executor's slabs and rings are allocated without it, so no path can
+     export them.
+4. **The audit** (§5) lists every CPU-side read of client memory. Each read is
+   copied once, and only the copy is validated and used.
+5. **After a crash or reset,** a mapping keeps its pages through the pager
+   reference.
+   - The pages stay charged to the allocating account, which must outlive
+     the executor and the jail.
+   - They are freed at the last unmap, after the GL2 flush that precedes
+     reuse of freed pages.
+6. **Coherence** as in §4, with `FEAT_CACHE_ISOLATED` required. Without it,
+   no direct mapping is offered.
+7. **The shared surface** uses the timeline syncobj, which frescod only
+   queries, never waits on. Syncobjs are capped per window.
+
+## 3. Design
+
+### 3.1 Kernel (rdna2, same ABI as RDNA4)
+
+- `BO_CREATE` gains `ATRIUM_GPU_BO_EXPORTABLE`. It is fixed at creation.
+  - Only an exportable BO can be exported or mapped by another process.
+  - Exportable BOs are system pages (every rdna2 BO; GTT on RDNA4). They are
+    zeroed whole at allocation, so the page-rounded tail is zero too.
+- `BO_EXPORT_MAP` on an exportable `bo_fd` gives a **map fd**: a new file type
+  whose only operations are `fo_mmap` (`MAP_SHARED`, `PROT_READ|PROT_WRITE`
+  at most, never `PROT_EXEC`) and `fo_stat`. ioctl, read, write and kqueue
+  are refused.
+- `BO_EXPORT_SHARE` on an exportable `bo_fd` gives a **share fd**, ported from
+  RDNA4. Its only operations are `BO_IMPORT_SHARE` on another `device_fd`,
+  `fo_mmap` with `PROT_READ`, and `fo_stat`.
+- An imported BO is read-only in the importer's VM. `VM_BIND` refuses a
+  writable binding and clears the PTE's writeable bit. A GPU write by the
+  importer faults in the importer's VMID and is charged to it.
+- Lifetime and accounting:
+  - The BO is charged to the account that created it. It is freed only when
+    its last `bo_fd`, map fd, share fd, import and mapping are gone and no
+    submitted work can reach it (the existing deferred free).
+  - Then comes the GL2 flush on the KIQ before the pages are reused.
+  - In the minted profile that account is the app's jail (`FEAT_ACCOUNT_PER_JAIL`),
+    so a mapping an app keeps after its executor exits spends its own quota.
+- The number of map and share fds per BO is bounded (one each per export
+  call, and the object quota counts them).
+
+### 3.2 Executor and ICD (use 1)
+
+- A new wire op, `AllocateMemory`, for host-visible memory types where the
+  BO is system pages and `FEAT_CACHE_ISOLATED` is reported.
+  - The executor creates one exportable BO for the allocation, never from a
+    slab.
+  - The reply carries one map fd by `SCM_RIGHTS` (`atrium-fdpass`), at most
+    one per allocation.
+- `BindBufferMemory` / `BindImageMemory` (linear images) to such memory make
+  the resource a view at an offset in that BO, not a resource of its own.
+  - This also gives Vulkan's aliasing between resources bound to one
+    allocation, which the executor doesn't have today.
+- In the ICD:
+  - `vkMapMemory` returns the mmap of the map fd, made on first map and kept
+    until `vkFreeMemory`, which munmaps and closes it;
+  - `pull_mapped_ranges` and the upload push skip these allocations;
+  - the memory types stay `HOST_COHERENT | HOST_CACHED`, so flush and
+    invalidate are no-ops.
+- A switch, `ATRIUM_VK_DIRECT_MAP=0`, keeps the socket path for comparison.
+  Device-local VRAM on RDNA4 keeps the socket path in any case.
+
+### 3.3 Shared surface (use 2)
+
+- The app's surface image is an exportable BO, and the surface message carries
+  its share fd.
+- The metadata travels beside it:
+  - format, extent, swizzle mode, pitch and layers;
+  - no DCC and no HTILE on a shared image.
+- frescod validates the metadata against the share's size before it builds a
+  descriptor, refusing rather than clamping. Then it imports read-only.
+- Completion uses the timeline syncobj of §2.3. frescod queries it at
+  composite time, never waits, and shows the previous frame if the new one is
+  not signalled. Syncobjs are capped per window.
+- The app writing during a composite can only tear its own surface.
+
+## 4. Coherence on gfx1036
+
+- CPU side: write-back (the pager uses the pages' own memory attribute).
+- GPU side: the PTE is `SYSTEM | SNOOPED`, MTYPE NC.
+- Host writes reach the GPU: the CPU caches are snooped, and the kernel puts
+  an `ACQUIRE_MEM` before every client IB.
+- GPU writes reach the host: GL2 is written back at each fence (the NC cache
+  upkeep).
+- So `HOST_COHERENT` is honest only with that upkeep, which is why
+  `FEAT_CACHE_ISOLATED` is required.
+
+## 5. Audit: CPU reads of client memory in the executor
+
+Scope: `aqueduct-gpu-host/src/tier3_rdna4/direct.rs` and `direct_wave_a.rs`
+(both chips), main at 9c7db2802.
+
+- **What changes.** Today, client memory changes only through the executor's
+  own writes (`write_buffer_range`) and through GPU work. With a direct
+  mapping, the app's CPU can change it at any moment, including during an
+  executor read.
+- **What doesn't.** For data the GPU reads, this adds nothing: a client shader
+  could already write the same memory. The new risks are only:
+  - (a) an executor CPU read that is checked and then read again;
+  - (b) an executor cache of client memory that the app's writes now bypass.
+
+| # | Where (direct.rs unless noted) | What the CPU reads | Read pattern | Under direct mapping |
+|---|---|---|---|---|
+| 1 | `read_buffer_range` (2956) and `read_va_range` (2776) | any client buffer range | copies into a fresh `Vec` (memcpy from the mapping, or `bo.read`) | Safe: one copy. All callers below use only the copy. |
+| 2 | `CopyBufToImg` CPU path (9569) | source texels | one copy per slice, then written to the image | Safe: data only. |
+| 3 | `read_target_subresource_rect` (3293), used by the CPU copy, resolve and blit paths (9715, 9851, 9976, 10012, 10032, 10168) and the CPU blit in `direct_wave_a.rs` | image texels | one copy per rect | Safe: data only. Linear images in exportable memory reach it. Tiled ones are device-private. |
+| 4 | `TraceRaysIndirect` (10893) and `TraceRaysIndirect2` (10924) | 12 or 104 bytes of indirect arguments | one copy, then `decode_trace_rays_indirect*` validates the copy | Safe. |
+| 5 | Ray tracing: raygen record (10960) and SBT regions (`append_region`, 11155) | `raygen_idx` from the raygen record's first 4 bytes; the miss, hit and callable regions are packed for the GPU | each read once. `raygen_idx` selects the variant compiled by `compile_variant_with_local_size` and is client-controlled already. | Safe, if `compile_variant_with_local_size` bounds `raygen_idx` (check in step 3). |
+| 6 | AS builds (10567, 10627, 10671) | geometry, index and instance data through `read_va_range` | one copy each, validated by the CPU builder (`security_regression_as_build_validates_max_vertex_mode_kind_index_type_and_sparse`) | Safe, as long as the builder reads only the copy. |
+| 7 | AS refit, copy and compaction (10616, 10749, 10793) | a previous BVH, length from executor state (`last_size_bytes`) | one copy, header parsed from the copy (`retarget_bvh_header_va`) | Safe: one copy, length not client-controlled. |
+| 8 | Buffer shadows (`BufferShadow`, `update_buffer_shadow_range` 2374, `try_read_shadow_copy_source` 2419, used by `CopyBuffer` 9341 and the fast AS build) | none: the executor keeps its own copy of what it last wrote through `write_buffer_range` | a cache, cleared on GPU work (`mark_gpu_shader_ran`), fills and copies | **Stale under direct mapping:** app CPU writes bypass it, so a copy or AS build could use old bytes. Exportable allocations must never get a shadow, so `update_buffer_shadow_range` refuses them. |
+| 9 | Query pools (13232) | query BOs the executor owns | one copy | Never exportable: executor-trusted (decision 3). `CopyQueryPoolResults` writes into client memory and reads none of it back. |
+| 10 | Indirect draws and dispatches, index buffers | none on the CPU: the range checks (8112, 8371, 8488) compare wire offsets with buffer sizes, and the GPU reads the arguments and indices | — | No change: the GPU already reads memory a client shader could write. |
+| 11 | `buffer_read_bytes` (12124) | client buffer, for the ICD's socket pull | one copy, sent as is | Not used for exportable memory. |
+| 12 | Tile scratch (4572), staging and exec slabs, rings | executor BOs | — | Never exportable (decisions 2 and 3). |
+
+Findings to fix as part of step 3 of §7, before any direct mapping is offered:
+
+- **Row 5:** confirm `compile_variant_with_local_size` refuses a `raygen_idx` past the pipeline's groups.
+- **Row 8:** no shadow for exportable memory.
+- **Row 12 and decision 2:** the executor's slab tiers must not hold
+  exportable allocations. This needs the executor-side memory object of §3.2,
+  because today every client buffer is placed in a slab tier by its own size.
+
+## 6. Checks
+
+- **Kernel** (`tests/`):
+  - a read-only import faults on a GPU write, in the importer's VMID;
+  - a share fd refuses `PROT_WRITE` and every ioctl;
+  - a map fd refuses every ioctl and `PROT_EXEC`;
+  - a non-exportable BO refuses both exports;
+  - a mapping outlives the executor's close and the BO's last fd, and is
+    freed at unmap with the GL2 flush;
+  - quota stays on the allocating account.
+- **ICD example:** a host write, then a dispatch that reads and writes, then a
+  host read, with no flush or invalidate.
+  - The negative control switches off the per-IB `ACQUIRE_MEM` with the
+    inject knob, and the example must fail it.
+- **Ludus at 1080p:** the socket path against the direct mapping, alternating,
+  3 runs each, with medians and spreads.
+
+## 7. Order
+
+Each step goes to review first.
+
+1. This audit (done, §5).
+2. The rdna2 port of share/import, the exportable flag and the map fd, with
+   the kernel tests.
+3. In the executor:
+   - the memory object and `AllocateMemory`;
+   - the row 5 and row 8 fixes;
+   - the owner mapping behind `ATRIUM_VK_DIRECT_MAP`, then the measurement.
+4. The frescod import for the shared surface.
