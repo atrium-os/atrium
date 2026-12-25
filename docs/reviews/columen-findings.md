@@ -4610,8 +4610,33 @@ Review of 2de36fe (no High). Asked for and built:
     walk). Plants: a `Send` trap that does not say who sends
     (a long message is then refused or not copied), and a
     `Signal` trap that signals nothing: both found.
-    Owed: the faults and `Yield` as traps in the lockstep
-    run, then capabilities in messages (with narrower
+    **Reviewed 2026-12-25 (of 880f1a35): closed,** with a
+    count asked for and added: what `Send` traps are refused
+    with is counted by kind; the long-message walk asserts
+    `NotReady`, `EmptySlot`, `WrongKind` and `NotConfigured`
+    (it also meets `NotAccepted`), and `NoRights`, which no
+    walk can meet since every capability there has every
+    right, is in the directed test (a send through a copy
+    that may only receive).
+    Then the faults and `Yield` (not reviewed). A fault of
+    the walk with faults is reported by the kernel's own
+    code for it (`call::faulted`, a page fault with a fixed
+    address and error code), and the words a handler
+    receives are held against the message that code writes.
+    Nothing is written to a faulting thread's registers, so
+    the outcome is not read back: the model's is taken and
+    the comparison after the step holds the kernel to it;
+    what the code says of a thread nobody heard is held
+    against the model (176 faults in the walk, 51 unheard).
+    `Yield` is a trap wherever the model lets the core
+    yield, likewise with the model's outcome taken. Plants:
+    an unheard fault not told, the report's address and
+    error swapped, a `Yield` that does not yield: all found.
+    Not reached: a fault whose report the model refuses or
+    makes wait for another core would be "unbuilt" in the
+    trap code and stop the machine; the walks never met one
+    (the harness would panic on it).
+    Owed: capabilities in messages by traps (with narrower
     accepts and named slots beside the model).
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**

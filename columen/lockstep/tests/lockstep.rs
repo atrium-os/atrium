@@ -5154,11 +5154,7 @@ impl World {
             self.kernel.running(core as u32).unwrap().thread,
             Some(thread.at().raw())
         );
-        let space = self.kernel.running(core as u32).unwrap().space;
-        let space = self.headers.values().find(|h| Some(h.at().raw()) == space);
-        let space = space.expect("a thread that traps has a space");
-        let page = space.trap_page(self.kernel.mem()).unwrap();
-        let base = page.expect("a thread that traps has a trap page").address;
+        let base = self.trap_base(core);
         let mut r = columen_hal::registers::Registers {
             general: [0; 16],
             instruction: base + 2,
@@ -5255,6 +5251,71 @@ impl World {
         )
         .map_err(Stop::Fault)?;
         self.went(core, went, (thread, base))
+    }
+
+    /// The address of the trap page of the thread `core` runs.
+    fn trap_base(&self, core: usize) -> u64 {
+        let space = self.kernel.running(core as u32).unwrap().space;
+        let space = self.headers.values().find(|h| Some(h.at().raw()) == space);
+        let space = space.expect("a thread that traps has a space");
+        let page = space.trap_page(self.kernel.mem()).unwrap();
+        page.expect("a thread that traps has a trap page").address
+    }
+
+    /// A fault of the thread `core` runs, reported by the kernel's
+    /// own code for it (`columen_kernel::call::faulted`): a page
+    /// fault at `FAULT_AT`. Nothing is written to the thread's
+    /// registers, so what the report came to is not the thread's to
+    /// read: the model's outcome is taken, the comparison after the
+    /// step holds the kernel to it, and what the trap code says of a
+    /// thread nobody heard is held against the model here.
+    fn fault_trapped(&mut self, core: usize, m: JoinOutcome) -> Result<Ran, Stop> {
+        let actor = self.actor.expect("a core that faults runs a thread");
+        let base = self.trap_base(core);
+        let r = columen_hal::registers::Registers {
+            general: [0; 16],
+            instruction: base + FAULT_FROM,
+            flags: 2,
+            fs_base: 0,
+            gs_base: 0,
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+        trap_seen(12);
+        let why = columen_kernel::call::Why::Processor {
+            vector: 14,
+            error: FAULT_ERROR,
+            address: FAULT_AT,
+        };
+        let told = columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
+            .map_err(Stop::Fault)?;
+        use columen_kernel::call::Went;
+        assert!(
+            matches!(told.went, Went::Back | Went::Idle),
+            "core {core}: the fault went {:?}",
+            told.went
+        );
+        // Nobody heard it: it was done, and the thread does not wait
+        // with its report.
+        let waits = matches!(
+            cored.joined.caps().wait_of(actor),
+            Some(Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. })
+        );
+        let unheard = m == JoinOutcome::Done && !waits;
+        assert_eq!(
+            told.unheard.map(|t| t.at().raw()),
+            unheard.then(|| self.headers[&actor.0].at().raw()),
+            "core {core}: a fault nobody heard"
+        );
+        trap_seen(if unheard { 13 } else { 14 });
+        match m {
+            JoinOutcome::Done => Ok(Ran::Done),
+            JoinOutcome::Preempted => Ok(Ran::Preempted),
+            JoinOutcome::Fault => Ok(Ran::Stopped),
+            other => panic!("core {core}: the model says {other:?} of a fault"),
+        }
     }
 
     /// What a trap came to, from where the trap code left the core
@@ -5381,12 +5442,26 @@ impl World {
             _ => None,
         };
         let (mut tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
+        let fault_by_trap = matches!(op, Op::Faulted) && self.cored().traps && self.actor.is_some();
         if matches!(op, Op::Faulted) {
             // A fault's message has the kernel's bit in its header
             // and the thread's count of faults as its fifth word.
             let had = self.actor.and_then(|t| self.model.faults_of(t));
             tag.info |= 1 << 32;
             tag.words[4] = u64::from(had.map_or(0, |(_, n)| n)) + 1;
+            // Reported by the kernel's own code for it: the message
+            // is the one that code writes for the fault the harness
+            // gives it.
+            if fault_by_trap {
+                let info = columen_abi::MessageInfo::new(
+                    columen_abi::Fault::Page.raw(),
+                    columen_abi::fault::WORDS,
+                    0,
+                );
+                tag.info = info.unwrap().raw() | columen_abi::FAULT_REPORT;
+                let from = self.trap_base(core) + FAULT_FROM;
+                tag.words = [from, FAULT_AT, FAULT_ERROR, 14, tag.words[4], 0];
+            }
         }
         let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
         let on_reserve = self.actor.filter(|t| {
@@ -5450,7 +5525,10 @@ impl World {
                 _ => {}
             }
         }
-        let k = if by_trap {
+        let k = if fault_by_trap {
+            drop(kernel_side);
+            self.fault_trapped(core, m)
+        } else if by_trap {
             drop(kernel_side);
             self.trapped(core, op, tag)
         } else {
@@ -5478,6 +5556,9 @@ impl World {
             m_answer, k_answer,
             "model and kernel answer differently to {op:?} by core {core}"
         );
+        if let (true, Op::SendAt(..), Err(why)) = (by_trap, op, k_answer) {
+            SENDS_REFUSED.with(|all| *all.borrow_mut().entry(why).or_default() += 1);
+        }
         if by_trap && unfound {
             cored.unfound += 1;
             trap_seen(8);
@@ -6729,7 +6810,46 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a yield"),
         };
-        let k = self.kernel.yield_core(core as u32, &mut cored.hw).unwrap();
+        // As a trap where a thread can make one: what the trap
+        // came to is not the thread's to read (its status is
+        // nought either way), so the comparison after the step
+        // holds the kernel to the model.
+        let runs = self.kernel.running(core as u32).unwrap().thread.is_some();
+        let k = if cored.traps && runs && m {
+            let base = self.trap_base(core);
+            let mut r = columen_hal::registers::Registers {
+                general: [0; 16],
+                instruction: base + 2,
+                flags: 2,
+                fs_base: 0,
+                gs_base: 0,
+            };
+            r.general[usize::from(columen_abi::x86_64::TRAP.raw())] =
+                columen_abi::Trap::Yield.raw();
+            let cored = self.cored.as_deref_mut().unwrap();
+            cored.hw.entering = core;
+            cored.hw.now = self.kernel.now();
+            cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+            trap_seen(15);
+            let went = columen_kernel::call::entered(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                columen_kernel::trap::Entry::Call,
+                |_, _| false,
+            )
+            .unwrap();
+            use columen_kernel::call::Went;
+            assert!(
+                matches!(went, Went::Back | Went::Idle),
+                "core {core}: {went:?}"
+            );
+            m
+        } else {
+            self.kernel.yield_core(core as u32, &mut cored.hw).unwrap()
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
         cored.say(format!("core {core} yields: {m}"));
         assert_eq!(m, k, "core {core} yields");
         cored.seen.yielded += u64::from(m);
@@ -11999,7 +12119,7 @@ fn trap_page(w: &mut World, a: ObjId, d: ObjId, dispatch: Option<bool>) {
 /// nobody to receive from, and the client has its answer.
 #[test]
 fn message_calls_made_as_traps_come_to_what_the_model_says() {
-    let (mut w, a, _, c, d) = run_world();
+    let (mut w, a, b, c, d) = run_world();
     trap_page(&mut w, a, d, Some(false));
     w.cored_mut().traps = true;
     let free: Vec<SlotRef> = (0..8)
@@ -12038,12 +12158,31 @@ fn message_calls_made_as_traps_come_to_what_the_model_says() {
     );
     assert_eq!(w.cored().hw.late, 1);
     assert!(w.dispatch(0, client));
+    // A send through a capability that may only receive is refused
+    // for the right it lacks, by the trap as by the model.
+    let near = (0..8)
+        .map(|i| slot(b, i))
+        .rfind(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .unwrap();
+    assert_eq!(w.apply(&Op::Copy(free[0], near, Rights::READ)), Ok(true));
+    let listening = A {
+        via: None,
+        index: near.index,
+    };
+    assert_eq!(
+        by(&mut w, 0, Op::SendAt(listening)),
+        JoinOutcome::Refused(Error::NoRights)
+    );
+    assert_eq!(
+        SENDS_REFUSED.with(|all| all.borrow().get("NoRights").copied()),
+        Some(1)
+    );
     // Nobody receives: the client's next call waits in the queue.
     assert_eq!(
         by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
         JoinOutcome::Done
     );
-    assert_eq!(w.cored().by_trap, 4);
+    assert_eq!(w.cored().by_trap, 5);
 }
 
 /// A trap is a kernel call only when the whole trap instruction lies
@@ -14647,6 +14786,13 @@ fn long_messages_made_as_traps_go_alike_in_both() {
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
     assert!([0, 1, 2, 7, 10].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    // The refusals of a `Send` trap that the walk reaches (the right
+    // it lacks is in the directed test: every capability here has
+    // every right).
+    let refused = SENDS_REFUSED.with(|all| all.borrow().clone());
+    for why in ["NotReady", "EmptySlot", "WrongKind", "NotConfigured"] {
+        assert!(refused.get(why).is_some_and(|n| *n > 0), "{refused:?}");
+    }
 }
 
 /// The walk with reserves, by traps.
@@ -14672,13 +14818,17 @@ fn bound_receivers_whose_calls_are_made_as_traps_go_alike_in_both() {
 }
 
 /// The walk with faults, by traps: the calls, receives and answers
-/// beside the faults are traps, the faults themselves are not yet.
+/// beside the faults are traps, and each fault is reported by the
+/// kernel's own code for faults, with the message that code writes.
 #[test]
 fn faults_beside_calls_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, true, false, (false, false));
     let seen = TRAPS_SEEN.get();
-    assert!([0, 1, 2, 7].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    assert!(
+        [0, 1, 2, 7, 12, 13, 14].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
 }
 
 std::thread_local! {
@@ -14690,9 +14840,24 @@ std::thread_local! {
     /// been stopped, waited for another core, looked at again by
     /// the trap code, done with the receive refused after the
     /// answer went, on a capability that was not found, and the
-    /// `Wait`, `Send` and `Signal` traps among them.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 12]> = const { std::cell::Cell::new([0; 12]) };
+    /// `Wait`, `Send` and `Signal` traps among them; then faults
+    /// reported by the kernel's code for them, those nobody heard,
+    /// those somebody may, and `Yield` traps.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 16]> = const { std::cell::Cell::new([0; 16]) };
 }
+
+std::thread_local! {
+    /// What `Send` traps were refused with, and how often.
+    static SENDS_REFUSED: std::cell::RefCell<HashMap<&'static str, u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The fault the harness gives the kernel's code for faults: a page
+/// fault, where in the thread's trap page it happened, its address
+/// and the processor's error code.
+const FAULT_FROM: u64 = 0x40;
+const FAULT_AT: u64 = 0x1234_5000;
+const FAULT_ERROR: u64 = 4;
 
 fn trap_seen(which: usize) {
     TRAPS_SEEN.with(|seen| {
@@ -14711,7 +14876,10 @@ fn calls_and_receives_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
-    assert!([0, 1, 2, 3, 7, 8].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    assert!(
+        [0, 1, 2, 3, 7, 8, 9, 15].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
 }
 
 /// The same with servers that run on their callers' time (kernel
