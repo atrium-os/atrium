@@ -4518,6 +4518,9 @@ impl Backend for Tier2Backend {
     fn identity(&self) -> BackendId {
         BackendId::new(GpuVendor::Software, 2)
     }
+    fn executes_tier2_shaders(&self) -> bool {
+        true
+    }
     fn caps(&self) -> u64 {
         aqueduct_gpu::HandshakeResponse::CAPS_WIDE_COLOR_TARGETS
     }

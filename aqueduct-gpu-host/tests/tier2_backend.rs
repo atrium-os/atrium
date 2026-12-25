@@ -2447,3 +2447,59 @@ fn tier2_backend_fragment_uniform_block_beside_the_descriptor_table() {
         assert_eq!(texel_words(&px, 16, 8, x, y), want, "colour at ({x},{y})");
     }
 }
+
+/// A shader whose Tier-2 compile fails (here: no compiler binary, as when a
+/// jail forbids starting it) must fail pipeline creation on the Tier-2
+/// backend, not create a pipeline that draws nothing.
+#[test]
+fn session_refuses_a_pipeline_whose_tier2_compile_failed() {
+    use std::thread;
+
+    use aqueduct::Connection;
+    use aqueduct_gpu::ClientKind;
+    use aqueduct_gpu::backends::{BackendId, GpuVendor};
+    use aqueduct_gpu::payloads::{PipelineKind, ShaderKind};
+    use aqueduct_gpu_client::GpuClient;
+    use aqueduct_gpu_host::{Backend, Listener};
+
+    let cache_dir = TempDir::new().unwrap();
+    let registry = Arc::new(Tier2Registry::new(LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: cache_dir.path().join("no-such-atrium-spv-compile"),
+    }));
+    let backend = Arc::new(Tier2Backend::new(registry.clone()));
+    let backend_dyn: Arc<dyn Backend> = backend.clone();
+    let sock_dir = TempDir::new().unwrap();
+    let sock = sock_dir.path().join("tier2-refuse.sock");
+    let listener = Listener::bind(&sock, backend_dyn)
+        .unwrap()
+        .with_tier2_registry(registry.clone());
+    let _server = thread::spawn(move || { let _ = listener.accept_loop(); });
+
+    let spirv = build_constant_color_spirv([0.2, 0.3, 0.4, 1.0]);
+    let mut hash = [0u8; 32];
+    {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(&spirv);
+        hash.copy_from_slice(&h.finalize());
+    }
+    let conn = Connection::connect(&sock).unwrap();
+    let mut client = GpuClient::new(conn);
+    client.handshake(ClientKind::FrescodRenderer).unwrap();
+    let shader_id = client
+        .upload_shader(hash, ShaderKind::SpirV, BackendId::new(GpuVendor::Software, 2), spirv)
+        .expect("the upload itself is still accepted");
+    // Unchecked: the create itself is fire-and-forget; the next fence wait
+    // carries the refusal (the ICD turns it into VK_ERROR_DEVICE_LOST).
+    client
+        .create_pipeline(PipelineKind::Graphics, vec![shader_id, shader_id], vec![])
+        .unwrap();
+    let fence = aqueduct_gpu::ids::ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, 0xB001);
+    let err = client
+        .wait_fence(fence, 1_000_000)
+        .expect_err("a pipeline with an uncompiled Tier-2 shader must be refused");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("did not compile for the CPU executor"), "{msg}");
+}

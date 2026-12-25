@@ -263,6 +263,17 @@ no rspirv, no Cranelift, no pptk codegen libraries in
 the daemon's link line; the daemon links only against
 the runtime shader-cache + Tier2Backend dispatch.
 
+**A failed compile is an error the app sees.** The upload is
+still accepted, so a backend that does not run Tier-2 code is
+unaffected. But on the Tier-2 backend (`Backend::executes_tier2_shaders`),
+a pipeline that uses a shader whose compile failed is refused
+at create, with the compiler's reason. The session is unchecked,
+so the refusal travels as an async validation event. The client's
+next `wait_fence` returns it as an error, and the ICD reports
+`VK_ERROR_DEVICE_LOST` and prints the reason. Before this, a
+compile the jail had stopped (an executor whose syscall filter
+denies `rfork`) produced flat frames and no error.
+
 ### D4. Cache versioning lives in the path
 
 **Decision.** Cache layout is
