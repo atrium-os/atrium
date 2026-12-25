@@ -4326,6 +4326,35 @@ Review of 2de36fe (no High). Asked for and built:
     signal the server can poll. Until then: passive servers for
     trusted cells, and for app cells only with the reserve sized
     for it.
+    **Reviewed 2026-12-25 (of b68cb0bd): the C-L-5 fix is right.
+    C-L-5 was found by the model's invariant in the walk, under
+    the C-L-3 gate, before any app cell could use a passive
+    server.** Its three checks, built: the take's bound counts
+    the up to eight lenders' deadlines it moves (core spec §4m);
+    the passive walk counts a holder that is only queued on its
+    new core while its lender's deadline is on the old one, and
+    must see it; this wording.
+    **Step 2, the reserve (built 2026-12-25; not reviewed).**
+    Kernel spec §6.2b, core spec §4m, hal spec §10zh. C-L-3 is
+    answered for a server with a reserve: it is never left with
+    no SchedContext and no wait. Departures from the reviewed
+    note, for the reviewer: a link, not a thread slot;
+    `SchedContext.Unbind` takes it away; one rule in place of
+    three cases, which also covers a server woken by a message
+    that is no call; the dead request's answer is `ReplyUsed`,
+    and a `ReplyRecv` refused so has not received (a server
+    makes a `Recv` next). 29 planted faults, all found: four
+    escaped the first tests (the depth limit for a receiver on
+    its reserve, two reserves meeting, lent time nobody holds as
+    a reserve, a revoke not given up) and have tests now; one
+    (a queue joined and left in one entry counted as gained)
+    needed the lending walks four times as long. The reviewer's
+    tests: reserve then a caller on another core (counted in
+    the walk); 20 unservable callers at 2 an entry ahead of a
+    good one (model; not through the traps, where it needs more
+    than 32); sent-away callers stay sent away when the entry
+    that meets the good caller comes mid-way (same test).
+    **C-L-3 stays OPEN until this is reviewed.**
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the

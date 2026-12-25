@@ -2177,58 +2177,73 @@ are not to be used with app cells.
   than one entry sends; the answer is given and the time with it, so the
   server has no time on which to receive again, and never serves again. Any
   client can bring that about by queueing unservable callers, which is why the
-  gate above stands. Step 2 binds the server's emergency SchedContext whenever
-  it is left without time in the middle of something (this, or lent time
-  running out); sending callers away is then charged to that SchedContext,
-  which is out of time after its budget and goes on from the head of the queue
-  in its next period.
+  gate above stands. Both limits are those of a server without a reserve:
+  §6.2b.
 
-#### 6.2b The reserve: a passive server left without time (design note of 2026-12-25, step 2; reviewed, not built)
+#### 6.2b The reserve: a passive server left without time (as built 2026-12-25; step 2, the build not yet reviewed)
 
 Step 1 leaves a passive server dead in two cases, and any client can bring
 about either: (a) the receiving half of its `ReplyRecv` comes back
 `Preempted` after the time went back with the answer (finding C-L-3); (b) the
 caller's call ends while the server works on it (a short deadline is enough),
 the time goes back, and the server stops in the middle of the request and
-never comes to receive again. The second is the simpler attack. Both are the
-same fault: a thread that has work to do and no time, with nobody who will
-lend it any. The answer to both is one mechanism, and it needs no message.
+never comes to receive again. Both are the same fault: a thread that has work
+to do and no time, with nobody who will lend it any. One mechanism answers
+both, and it needs no message.
 
-- **The reserve.** A thread may have a reserve: a SchedContext of its own that
-  the kernel binds to it only when it is left without time in the middle of
-  something. `Thread.SetReserve` puts a child copy of the SchedContext
-  capability in a slot of the thread object (as its address space and root
-  are held), so the cell that runs in the thread cannot change it. A
-  SchedContext that is some thread's reserve is bound by no call and is never
-  lent; it is one thread's reserve only. The supervisor that starts a passive
-  server gives it a small budget and a period.
-- **When it is bound.** Whenever a thread that has a reserve and no
-  SchedContext would otherwise go on: (i) lent time is taken from it while it
-  is not waiting (step 1's return of the time, or the unbinding of lent
-  time); (ii) a wait of its own ends while it has none (the answer to a call
-  it made further down, a deadline, a cancellation); (iii) its receive comes
-  back `Preempted`. Not when it waits to receive: that is the passive state.
-- **When it is unbound.** When the thread comes to wait in a receive; and at a
-  meeting in its receive with a caller that has time, where the reserve is
-  taken off first and the caller's time is lent as in step 1. So a server
-  that finishes a dead request on its reserve and goes back to `ReplyRecv`
-  is passive again with the next caller.
-- **Never lent.** A `Call` by a thread that runs on its reserve, meeting a
-  receiver with no time, is refused at the meeting with the caller's error
-  `NotConfigured` (a queued caller is sent away with it). Calls to servers
-  with their own time go through.
-- **What the server sees.** Nothing new. It goes on where it was, more
-  slowly; its `Reply` for the request that died fails with `PeerGone`, or the
-  reply half of `ReplyRecv` reports it and the receive half goes on. A server
-  whose time is merely out of budget for this period (the caller's budget,
-  lent) waits for the refill like any thread; the caller's remedy is its own
-  deadline, which leads to (i).
-- **Case (a), bounded.** The retried receive runs on the reserve. Sending
-  callers away is kernel work in that thread's entries and is charged to the
-  reserve like all of its running; out of budget, the thread stops until the
-  next period and goes on from the head of the queue, and each caller sent
-  away is committed when it is done. A good caller behind N unservable ones is
-  reached after at most N divided by the per-entry bound entries.
+- **The reserve.** A thread may have a reserve: a SchedContext that the
+  kernel binds to it only when it would otherwise be left with work and no
+  time. `Thread.SetReserve` sets it and needs the write right on both
+  capabilities. The thread names the SchedContext and the SchedContext names
+  the thread (a link like the one between a thread and its bound
+  SchedContext, written at both ends together; no slot of the thread holds a
+  capability for it). A cell that is given neither a writable capability to
+  its own thread nor one to the reserve cannot change it. The supervisor
+  that starts a passive server gives the reserve a small budget and a period
+  with `SchedControl.Configure`, as for any SchedContext.
+- **The one rule.** A live thread that has a reserve is never left with no
+  SchedContext and no wait. Wherever that would happen the reserve is bound:
+  lent time is taken from it while it works (its caller's call ended, by a
+  deadline or otherwise, or the lent time was unbound); a wait of its own
+  ends and it has no time (a message that is no call, or a notification,
+  woke it: nothing was lent; or an answer came to a call it made); its own
+  SchedContext is unbound or deleted; or the reserve is set on a thread that
+  is already in that state. The kernel proper does this in the one place
+  every loss of time and every end of a wait comes to (`requeue`).
+- **When it comes off.** When the thread comes to wait in a receive, which is
+  the passive state; and at a meeting in its receive with a caller that
+  lends, where the reserve comes off first and the caller's time is lent as
+  in step 1. A thread that makes a call of its own while on its reserve keeps
+  it through that wait.
+- **Never lent.** A reserve is not lent and is not counted as time a receiver
+  has when lending is decided. A `Call` by a thread that runs on its reserve,
+  meeting a receiver with no time at all, is refused at the meeting with the
+  caller's error `NotConfigured` (a queued caller is sent away with it). When
+  the receiver has time of its own, or runs on its own reserve, the two meet
+  and nothing is lent: each goes on on what it has. The depth limit of §6.2a
+  holds for a receiver on its reserve as for one with no time.
+- **What is refused.** `Thread.SetReserve` answers `AlreadyMapped` if the
+  thread has a reserve, or the SchedContext is bound, lent (also when nobody
+  holds it) or a reserve already. `Thread.BindSchedContext` refuses a
+  SchedContext that is a reserve (`AlreadyMapped`).
+- **Taking it away.** `SchedContext.Unbind` on the reserve ends the link; if
+  the thread runs on it, the thread has no time from then and gives up a
+  revoke it had begun, as at any unbinding. Deleting the thread or the
+  SchedContext ends the link too.
+- **What the server sees.** Nothing new while it works: it goes on where it
+  was, at the reserve's rate. Its answer to the request that died finds
+  nobody: `Reply` and `ReplyRecv` both answer `ReplyUsed`, and a `ReplyRecv`
+  that is refused so has not received. A server loop therefore makes a plain
+  `Recv` after `ReplyUsed`. A server whose lent time is merely out of budget
+  for this period waits for the refill like any thread; the caller's remedy
+  is its own deadline, which brings the reserve in.
+- **Case (a), bounded.** The answer gives the time back and the server is on
+  its reserve before the receive half begins, so a receive that comes back
+  `Preempted` leaves it able to run and it makes the receive again. Each
+  caller sent away stays sent away. A good caller behind N unservable ones is
+  reached after at most N divided by the per-entry bound (32) entries, all of
+  them charged to the reserve; out of budget, the thread waits for the next
+  period and goes on from the head of the queue.
 - **What a client can still do.** Make the server finish one request on its
   reserve: the next callers wait for that request at the reserve's rate. That
   is the bounded inversion of §6.2 (one request), now at a slower rate chosen
@@ -2239,19 +2254,35 @@ lend it any. The answer to both is one mechanism, and it needs no message.
   of §6.2, or a signal it can poll, would do that and is left for a later
   step, since nothing stays dead without it. Until then a passive server is
   for trusted cells, and for app cells only with a reserve sized for this.
-- **In the ABI.** A request finished on the reserve cannot call a passive
-  server; in cases (i) and (ii) it is dead already.
+- **A request finished on the reserve** cannot call a passive server that has
+  no reserve bound; it is dead already.
 - **A thread without a reserve** behaves as in step 1 and stays under the
   gate.
-- **Tests to write.** Model and kernel in lockstep with reserves in the
-  three-core walk (a count of each of the three bindings, of the unbinding at
-  a meeting, and of the refused onward call). Host test through the traps:
-  the caller's deadline passes mid-request, the server finishes on its
-  reserve, its reply fails, it serves the next caller on that caller's time.
-  The reviewer's test: ten times the per-entry bound of unservable callers
-  ahead of a good caller, which is served within a bounded number of the
-  reserve's periods. Boot case under KVM.
-- **Gate C-L-3 closes** for servers with a reserve when this is built and
+- **Departures from the design note this section replaced.** The note held
+  the reserve as a child copy of the capability in a slot of the thread; the
+  build uses a link, which needs no fourth use of a thread slot and makes
+  `SchedContext.Unbind` the way to take it away. The note listed three cases
+  of binding; the build has the one rule above, of which they are instances,
+  and which also covers a server woken by a message that is no call. The note
+  said the dead request's answer fails with `PeerGone`; it is `ReplyUsed`, as
+  for any Reply object that holds nobody.
+- **Evidence.** Model and kernel in lockstep: a three-core walk with reserves
+  that counts threads on their reserve and, of calls made by such a thread, a
+  receive that came to wait, one that met a lending caller, that caller's
+  time being on another core, and a call refused because a reserve is not
+  lent; a step-by-step test (set, used, a revoke given up when it is taken
+  away, lent time that nobody holds refused as a reserve). In the model, 20
+  unservable callers ahead of a good one at 2 an entry: nine entries are
+  `Preempted` and the tenth meets the good caller. Through the traps on the
+  host: a caller's deadline passes mid-request and the server goes on on its
+  reserve, its answer fails, it serves the next caller on that caller's time;
+  two threads on their reserves meet and nothing is lent; the depth limit
+  with the last server on its reserve. Two boot cases in the test image. 29
+  faults planted in the model and the kernel proper were each found. Not
+  tested through the traps: a receive that is `Preempted` on the reserve
+  (that needs more than 32 unservable callers; the model test above and the
+  lockstep comparison of the receive stand for it).
+- **Gate C-L-3** closes for servers with a reserve when this build is
   reviewed.
 
 ### 6.3 Notifications

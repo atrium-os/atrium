@@ -363,6 +363,7 @@ struct Seen {
     lent_deep: u64,
     lent_unheld: u64,
     lent_away: u64,
+    lent_behind: u64,
     /// Threads seen to run on their reserve; and, of calls made by a
     /// thread on its reserve: a receive that waited (the reserve
     /// off), one that met a caller whose time took over, that on
@@ -2769,6 +2770,16 @@ impl World {
                         let away = (0..CORES)
                             .any(|k| Some(k) != home && c.joined.registers(k) == Some(holder));
                         self.seen.lent_away += u64::from(away);
+                        // The time was moved and its holder is only
+                        // queued on the new core: the lender's
+                        // deadline is still on the old one, and
+                        // follows when the holder is next taken.
+                        let lender = lent.and_then(|(_, reply)| self.model.held_by(reply));
+                        let timed = lender.and_then(|l| self.model.timer_core(l));
+                        let queued = (0..CORES).all(|k| c.joined.registers(k) != Some(holder))
+                            && self.model.can_run(holder);
+                        let behind = queued && timed.is_some() && timed.map(usize::from) != home;
+                        self.seen.lent_behind += u64::from(behind);
                     }
                     // Its budget and period, what is left of the
                     // budget, and until when it is out of time.
@@ -13851,6 +13862,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     let mut forgot = 0u64;
     let mut moved = 0u64;
     let mut away = 0u64;
+    let mut behind = 0u64;
     let mut reserve = (0u64, [0u64; 4]);
     let mut forgot_pages = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
@@ -14225,6 +14237,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         lent.1 += w.seen.lent_deep;
         lent.2 += w.seen.lent_unheld;
         away += w.seen.lent_away;
+        behind += w.seen.lent_behind;
         reserve.0 += w.seen.reserve_on;
         for (sum, one) in reserve.1.iter_mut().zip(w.seen.reserve_did) {
             *sum += one;
@@ -14241,12 +14254,18 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
-    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, translations forgotten {forgot_pages}");
+    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
     println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
     if only.is_none() && passive && !reserves {
         assert!(
-            lent.0 > 0 && lent.1 > 0 && lent.2 > 0 && moved > 0 && away > 0 && forgot_pages > 0,
-            "{lent:?}, moved {moved}, away {away}, forgotten {forgot_pages}"
+            lent.0 > 0
+                && lent.1 > 0
+                && lent.2 > 0
+                && moved > 0
+                && away > 0
+                && behind > 0
+                && forgot_pages > 0,
+            "{lent:?}, moved {moved}, away {away}, behind {behind}, forgotten {forgot_pages}"
         );
     }
     if only.is_none() && reserves {

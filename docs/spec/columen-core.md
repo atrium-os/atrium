@@ -1318,8 +1318,7 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
   `Expire` step does the same, and its invariant `RunsStopped` is what found
   the need.
 - **Longest hold.** Each of the three walks is bounded by `MAX_LEND_DEPTH`.
-- **Not built.** The timeout message and the emergency SchedContext (step 2);
-  `ReplyRecv` as one step of the joined model (the traps do it; the walk
+- **Not built here.** The reserve is §4m; `ReplyRecv` as one step of the joined model (the traps do it; the walk
   replies and receives in two steps).
 - **The walk** (`passive_servers_among_three_cores_go_alike_in_both`) must
   see: time lent, lent two deep, lent and bound to nobody (the holder
@@ -1332,6 +1331,52 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
   whose registers another core has (C-S1-2). With lending that gate decides
   only in the corner its own directed test builds: an idle core has saved,
   and every other way is a record the old core answers first.
+
+## 4m. The reserve (2026-12-25; step 2 of passive servers)
+
+Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
+`ready.rs`, `wait.rs` and `threads.rs`.
+
+- **Words.** `thread::RESERVE` names the thread's reserve and
+  `sched::RESERVE` the thread a SchedContext is the reserve of; both ends are
+  written together (`set_reserve`, `clear_reserve`, and the destruction of
+  either object in `detach_thread`). `Kernel::reserve_of` reads either end
+  for checkers.
+- **The rule in one place.** `requeue` begins with `reserve_fits`: a live
+  thread with a reserve, no SchedContext and no wait is bound to the reserve.
+  Every loss of time and every end of a wait already comes to `requeue`, so
+  no caller knows about reserves. The model does the same from `woke`,
+  `unlend`, `detach_thread` and `set_reserve`, and its invariant says it: a
+  live thread with a reserve has a SchedContext or a wait; a thread that
+  waits to receive does not hold its reserve; a reserve is never lent and is
+  bound to its own thread or to nobody.
+- **Off.** `reserve_rests` after `give_up` where a receive comes to wait, and
+  in `lend` before a caller's time is bound. The thread's deadline stays on
+  the reserve's core (`timer_stays`), as at any unbinding.
+- **Lending decided.** `lend_fit` and `lend` treat a receiver on its reserve
+  as one without time (so the depth limit applies to it), and a caller on its
+  reserve as one with nothing to lend: `NotConfigured` if the receiver has no
+  time at all, a meeting without lending otherwise.
+- **A SchedContext taken from a thread** in `detach_thread` ends with
+  `out_of_time`, not `requeue`: lent time that is called back comes to its
+  lender and can be taken from it in the same entry, and a queue joined and
+  left in one entry must not count as gained, or an idle core is woken for
+  nothing. The walk found this (the two sides disagreed on which core was
+  told), and finds it again when the line is put back, at four times the
+  length the walks had: the walks that lend time are that long now.
+- **Longest hold.** Nothing here walks: each step is a fixed number of word
+  writes. The step that takes a thread to run moves the deadlines of at most
+  `MAX_LEND_DEPTH` (8) lenders to the core, a removal and an insertion in a
+  timer tree each; that is counted in the bound of `take`.
+- **The walks.** `reserves_among_three_cores_go_alike_in_both` must see a
+  thread on its reserve and, of the calls such a thread makes, a receive that
+  came to wait, one that met a lending caller, one where that caller's time
+  was on another core, and a call refused. The passive walk now also counts
+  a holder of moved time that is only queued on its new core while its
+  lender's deadline is still on the old one (the state finding C-L-5 was
+  about). `a_reserve_is_set_used_and_taken_alike_in_both` goes step by step.
+- **Not built.** The timeout message or a signal a server can poll (finding
+  C-L-4); `ReplyRecv` as one step of the joined model.
 
 ## 5. Order of building
 

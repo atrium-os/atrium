@@ -4735,6 +4735,26 @@ Kernel spec §4.3a, core spec §4j.
   `committed-5f654ff4/`): both cases pass in every run and in each of the six
   boots that run the test program.
 
+### 10zh. As built (the reserve, 2026-12-25)
+
+- Kernel spec §6.2b, core spec §4m. One new entry: `Thread.SetReserve`
+  (`kernel/src/call.rs`), which calls the kernel proper. Nothing in the
+  hardware layer changed, and nothing here is the processor's business: the
+  reserve is bound and taken off by the kernel's own bookkeeping.
+- Host tests through the traps: `a_server_left_without_time_finishes_on_its_reserve`
+  (a deadline passes mid-request and the timer's entry leaves the server on
+  its reserve; `ReplyRecv` answers `ReplyUsed`, a `Recv` then meets the next
+  caller and that caller's time takes over; with nobody waiting the server
+  waits and the reserve is off; a caller on its own reserve is refused by a
+  server with no time, and meets one that is on its reserve with nothing
+  lent; `SchedContext.Unbind` takes the reserve away), and the depth limit
+  with the ninth server on its reserve.
+- Test image: `reserve-serves-a-message` and
+  `other-core-reserve-serves-a-message`. A passive server is sent a message
+  that is no call and does not run (the count stays); given a reserve it runs
+  at once, counts the message and finds nobody to answer. 218 checks.
+- Under Vaahana's software machine: 218 of 218.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
