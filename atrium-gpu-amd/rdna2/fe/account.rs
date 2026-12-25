@@ -124,6 +124,11 @@ impl Account {
 pub struct Charge(Option<(Arc<Account>, Cost)>);
 
 impl Charge {
+    /// No charge (the object's cost is carried elsewhere).
+    pub const fn none() -> Charge {
+        Charge(None)
+    }
+
     pub fn take(acct: Option<&Arc<Account>>, c: Cost) -> Result<Charge> {
         match acct {
             None => Ok(Charge(None)),

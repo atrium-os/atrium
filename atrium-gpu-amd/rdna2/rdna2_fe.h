@@ -45,9 +45,17 @@ bool	rdna2_fe_cache_isolated(struct rdna2_softc *sc);
 int	rdna2_fe_gl2_sync(struct rdna2_softc *sc);
 int	rdna2_gl2_selftest(struct rdna2_softc *sc);
 void	*rdna2_fe_bo_kva(void *bo, size_t i);
-/* fo_mmap's arguments (vm_map_t, vm_offset_t *, ..., struct thread *). */
-int	rdna2_fe_bo_mmap(void *bo, void *map, void *addr, size_t size,
-	    int prot, int cap_maxprot, int flags, int64_t foff, void *td);
+/*
+ * fo_mmap's arguments (vm_map_t, vm_offset_t *, ..., struct thread *).
+ * `keep` is one reference on the BO's Rust owner, which the mapping holds
+ * until its last unmap (dropped here on failure); `maxprot` is the most
+ * the fd allows, already narrowed by the caller's capability limit.
+ */
+int	rdna2_fe_bo_mmap(void *bo, void *keep, void *map, void *addr,
+	    size_t size, int prot, int maxprot, int flags, int64_t foff,
+	    void *td);
+/* In fe/vm.rs: drop a mapping's reference on a BO's owner. */
+void	rdna2_rs_keep_drop(void *keep);
 
 void	*rdna2_fe_vm_new(struct rdna2_softc *sc, int *err);
 void	rdna2_fe_vm_free(struct rdna2_softc *sc, void *vm);

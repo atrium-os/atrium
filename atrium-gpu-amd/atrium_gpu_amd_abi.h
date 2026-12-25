@@ -160,6 +160,12 @@ struct atrium_gpu_bo_alloc {
 					 * VRAM BOs to mmap through BAR0). */
 #define ATRIUM_GPU_BO_DCC	0x4u	/* GFX12 inline DCC: VRAM-only, non-CPU
 					 * accessible, 256 KiB aligned, sets PTE.D. */
+#define ATRIUM_GPU_BO_EXPORTABLE 0x8u	/* may be exported (BO_EXPORT_SHARE,
+					 * BO_EXPORT_MAP). Fixed at allocation:
+					 * no BO gains it later, so memory an
+					 * executor trusts (IBs, rings, code)
+					 * is allocated without it and can
+					 * never leave it. System pages only. */
 
 /*
  * 'A',27 (BO_EXPORT_SCANOUT) is retired (GPU ABI v2.1 §7): it turned a BO into a
@@ -563,6 +569,25 @@ struct atrium_gpu_bo_import_share {		/* on device_fd */
 	int32_t		out_bo_fd;
 };
 
+/*
+ * BO_EXPORT_MAP (on an exportable bo_fd): a map fd for the owner's CPU
+ * mapping (docs/spec/atrium-gpu-bo-export.md). It allows mmap (MAP_SHARED,
+ * read and write, never exec) and fstat, nothing else: no ioctl, no export,
+ * no GPU binding. The mapping keeps the pages, and their charge on the
+ * allocating account, until its last unmap.
+ *
+ * On the RDNA2 module a share fd (BO_EXPORT_SHARE, exportable BOs only)
+ * allows BO_IMPORT_SHARE, mmap with PROT_READ and fstat; a BO imported from
+ * it is read-only: VM_BIND needs ATRIUM_GPU_BIND_READONLY, BO_WRITE is
+ * refused, its mmap is read-only, and it can't be exported again.
+ */
+struct atrium_gpu_bo_export_map {		/* on bo_fd */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* must be 0 */
+	int32_t		out_map_fd;
+	uint32_t	_pad;
+};
+
 #define ATRIUM_GPU_IOC_CLIENT_OPEN	_IOWR('A', 65, struct atrium_gpu_client_open)
 #define ATRIUM_GPU_IOC_SET_QUOTA	_IOW('A', 66, struct atrium_gpu_set_quota)
 #define ATRIUM_GPU_IOC_QUERY_USAGE	_IOWR('A', 67, struct atrium_gpu_query_usage)
@@ -571,6 +596,7 @@ struct atrium_gpu_bo_import_share {		/* on device_fd */
 #define ATRIUM_GPU_IOC_BO_SEAL		_IOW('A', 75, struct atrium_gpu_bo_seal)
 #define ATRIUM_GPU_IOC_BO_EXPORT_SHARE	_IOWR('A', 76, struct atrium_gpu_bo_export_share)
 #define ATRIUM_GPU_IOC_BO_IMPORT_SHARE	_IOWR('A', 77, struct atrium_gpu_bo_import_share)
+#define ATRIUM_GPU_IOC_BO_EXPORT_MAP	_IOWR('A', 96, struct atrium_gpu_bo_export_map)
 
 /*
  * Control-plane dynamic scheduler ioctl ('A', 91 — matches

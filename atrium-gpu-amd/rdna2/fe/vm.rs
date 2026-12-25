@@ -94,6 +94,8 @@ impl Drop for Deferred {
 pub struct Backing {
     hw: NonNull<c_void>,
     npages: usize,
+    /// `ATRIUM_GPU_BO_EXPORTABLE`, fixed at allocation.
+    exportable: bool,
     _charge: Charge,
     _count: ObjCount,
 }
@@ -224,7 +226,13 @@ pub struct BoFile {
     dev: Dev,
     pages: Arc<Backing>,
     size: u64,
+    /// Imported from a share fd: GPU bindings read-only, no BO_WRITE, a
+    /// read-only mmap, no export.
+    readonly: bool,
     binds: SxLock<[Option<Binding>; MAX_BIND]>,
+    /// An import's own object charge on the importer (the pages stay on the
+    /// allocator's account); none for the allocating fd, whose pages carry it.
+    _charge: Charge,
 }
 
 // SAFETY: the bindings are behind their lock; the pages are shared plain memory.
@@ -266,7 +274,57 @@ unsafe extern "C" fn bo_ioctl(
             a.out_size = bf.size;
             a.out_heap_index = sys::ATRIUM_GPU_HEAP_SYSTEM as u32;
             a.out_flags = sys::ATRIUM_GPU_BOQ_CPU_ACCESS as u32;
+            if bf.readonly {
+                a.out_flags |= sys::ATRIUM_GPU_BOQ_IMPORTED as u32;
+            }
             0
+        }
+        sys::RDNA2_RS_IOC_BO_EXPORT_SHARE => {
+            // SAFETY: as above.
+            let a = unsafe { &mut *data.cast::<sys::atrium_gpu_bo_export_share>() };
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_export_share>()
+                || a.flags != 0
+                || a._pad != 0
+            {
+                return EINVAL.as_c_type();
+            }
+            let charge = match bf.export_charge() {
+                Ok(c) => c,
+                Err(e) => return e.as_c_type(),
+            };
+            let share = Box::new(
+                ShareFile { dev: bf.dev, pages: bf.pages.clone(), size: bf.size, _charge: charge },
+                M_WAITOK,
+            );
+            match kfile::install(share, bindings::FREAD as c_int) {
+                Ok(fd) => {
+                    a.out_share_fd = fd;
+                    0
+                }
+                Err(e) => e.as_c_type(),
+            }
+        }
+        sys::RDNA2_RS_IOC_BO_EXPORT_MAP => {
+            // SAFETY: as above.
+            let a = unsafe { &mut *data.cast::<sys::atrium_gpu_bo_export_map>() };
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_export_map>()
+                || a.flags != 0
+                || a._pad != 0
+            {
+                return EINVAL.as_c_type();
+            }
+            let charge = match bf.export_charge() {
+                Ok(c) => c,
+                Err(e) => return e.as_c_type(),
+            };
+            let map = Box::new(MapFile { pages: bf.pages.clone(), _charge: charge }, M_WAITOK);
+            match kfile::install(map, (bindings::FREAD | bindings::FWRITE) as c_int) {
+                Ok(fd) => {
+                    a.out_map_fd = fd;
+                    0
+                }
+                Err(e) => e.as_c_type(),
+            }
         }
         _ => ENOTTY.as_c_type(),
     }
@@ -284,22 +342,151 @@ unsafe extern "C" fn bo_mmap(
     foff: bindings::vm_ooffset_t,
     td: *mut bindings::thread,
 ) -> c_int {
-    // SAFETY: the file is a held BoFile; the C object lives while it does, and the
-    // pager object it makes takes its own reference on the pages.
+    // SAFETY: the file is a held BoFile, its f_data the boxed BoFile.
+    let bf = unsafe { &*(*fp).f_data.cast::<BoFile>() };
+    let most = if bf.readonly { PROT_READ } else { PROT_READ | PROT_WRITE };
+    // SAFETY: fo_mmap's own arguments, passed on.
+    unsafe { mmap_pages(&bf.pages, map, addr, size, prot, cap_maxprot & most, flags, foff, td) }
+}
+
+// <vm/vm.h>'s VM_PROT_READ and VM_PROT_WRITE (macros bindgen doesn't carry into kpi).
+const PROT_READ: bindings::vm_prot_t = 0x01;
+const PROT_WRITE: bindings::vm_prot_t = 0x02;
+
+/// Map `pages` for fo_mmap, at most `maxprot` (never exec: rdna2_fe_bo_mmap
+/// masks it to read and write). The mapping holds one reference on the
+/// pages' owner, so they and their charge last until its last unmap.
+///
+/// # Safety
+/// fo_mmap's arguments, as the kernel passed them.
+#[allow(clippy::too_many_arguments)]
+unsafe fn mmap_pages(
+    pages: &Arc<Backing>,
+    map: bindings::vm_map_t,
+    addr: *mut bindings::vm_offset_t,
+    size: bindings::vm_size_t,
+    prot: bindings::vm_prot_t,
+    maxprot: bindings::vm_prot_t,
+    flags: c_int,
+    foff: bindings::vm_ooffset_t,
+    td: *mut bindings::thread,
+) -> c_int {
+    let keep = Arc::into_raw(pages.clone()).cast::<c_void>();
+    // SAFETY: `keep` is a reference on the owner, which rdna2_fe_bo_mmap takes over
+    // (rdna2_rs_keep_drop gives it back); the C object lives as long as that owner.
     unsafe {
-        let bf = &*(*fp).f_data.cast::<BoFile>();
         sys::rdna2_fe_bo_mmap(
-            bf.pages.hw.as_ptr(),
+            pages.hw.as_ptr(),
+            keep,
             map.cast(),
             addr.cast(),
             size as usize,
             prot as c_int,
-            cap_maxprot as c_int,
+            maxprot as c_int,
             flags,
             foff as i64,
             td.cast(),
         )
     }
+}
+
+/// rdna2_fe.c: a CPU mapping's pager goes (or its mmap failed); drop its
+/// reference on the pages' owner.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdna2_rs_keep_drop(keep: *mut c_void) {
+    // SAFETY: `keep` came from Arc::into_raw in mmap_pages, and is dropped once: the
+    // field `t` is the first of the repr(C) InnerArc, so its address is the Arc's.
+    drop(unsafe { Arc::<Backing>::from_raw(keep.cast()) });
+}
+
+/// A share fd (BO_EXPORT_SHARE): BO_IMPORT_SHARE on a device fd, a read-only
+/// mmap, fstat. No ioctl of its own.
+pub struct ShareFile {
+    dev: Dev,
+    pages: Arc<Backing>,
+    size: u64,
+    _charge: Charge,
+}
+
+// SAFETY: as BoFile's pages.
+unsafe impl Send for ShareFile {}
+unsafe impl Sync for ShareFile {}
+
+kpi::file_ops!(ShareFile, |ops| {
+    ops.fo_mmap = Some(share_mmap);
+});
+
+unsafe extern "C" fn share_mmap(
+    fp: *mut bindings::file,
+    map: bindings::vm_map_t,
+    addr: *mut bindings::vm_offset_t,
+    size: bindings::vm_size_t,
+    prot: bindings::vm_prot_t,
+    cap_maxprot: bindings::vm_prot_t,
+    flags: c_int,
+    foff: bindings::vm_ooffset_t,
+    td: *mut bindings::thread,
+) -> c_int {
+    // SAFETY: the file is a held ShareFile, its f_data the boxed ShareFile.
+    let sf = unsafe { &*(*fp).f_data.cast::<ShareFile>() };
+    // SAFETY: fo_mmap's own arguments, passed on.
+    unsafe { mmap_pages(&sf.pages, map, addr, size, prot, cap_maxprot & PROT_READ, flags, foff, td) }
+}
+
+/// A map fd (BO_EXPORT_MAP), for the owner's CPU mapping: mmap read and
+/// write, fstat. No ioctl, no export, no GPU binding.
+pub struct MapFile {
+    pages: Arc<Backing>,
+    _charge: Charge,
+}
+
+// SAFETY: as BoFile's pages.
+unsafe impl Send for MapFile {}
+unsafe impl Sync for MapFile {}
+
+kpi::file_ops!(MapFile, |ops| {
+    ops.fo_mmap = Some(map_mmap);
+});
+
+unsafe extern "C" fn map_mmap(
+    fp: *mut bindings::file,
+    map: bindings::vm_map_t,
+    addr: *mut bindings::vm_offset_t,
+    size: bindings::vm_size_t,
+    prot: bindings::vm_prot_t,
+    cap_maxprot: bindings::vm_prot_t,
+    flags: c_int,
+    foff: bindings::vm_ooffset_t,
+    td: *mut bindings::thread,
+) -> c_int {
+    // SAFETY: the file is a held MapFile, its f_data the boxed MapFile.
+    let mf = unsafe { &*(*fp).f_data.cast::<MapFile>() };
+    // SAFETY: fo_mmap's own arguments, passed on.
+    unsafe { mmap_pages(&mf.pages, map, addr, size, prot, cap_maxprot & (PROT_READ | PROT_WRITE), flags, foff, td) }
+}
+
+/// BO_IMPORT_SHARE: a read-only BO fd for a share fd's pages, charged one
+/// object on the importer (the pages stay on the allocator's account).
+pub fn import_share_fd(dev: Dev, acct: Option<&Arc<Account>>, share_fd: c_int) -> Result<c_int> {
+    let share = FileRef::<ShareFile>::get(share_fd)?;
+    if share.dev.raw() != dev.raw() {
+        return Err(EXDEV);
+    }
+    let charge = Charge::take(acct, Cost::obj())?;
+    let bo = Box::new(
+        BoFile {
+            dev,
+            pages: share.pages.clone(),
+            size: share.size,
+            readonly: true,
+            binds: SxLock::new([const { None }; MAX_BIND]),
+            _charge: charge,
+        },
+        M_WAITOK,
+    );
+    // SAFETY: boxed, never moves again.
+    unsafe { sx_init(Pin::new_unchecked(&bo.binds), c"rdna2bo") };
+    kfile::install(bo, bindings::FREAD as c_int)
 }
 
 impl Drop for BoFile {
@@ -316,6 +503,24 @@ impl Drop for BoFile {
 impl BoFile {
     pub fn dev(&self) -> Dev {
         self.dev
+    }
+
+    /// Whether this fd may export its pages: only an exportable BO's own fd.
+    fn export_check(&self) -> Result<()> {
+        if self.readonly {
+            return Err(EPERM);
+        }
+        if !self.pages.exportable {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    /// One object on the BO's own account for each share or map fd, so the
+    /// fds an exporter makes are bounded by its object quota.
+    fn export_charge(&self) -> Result<Charge> {
+        self.export_check()?;
+        Charge::take(self.pages._charge.account(), Cost::obj())
     }
 
     fn npages(&self) -> usize {
@@ -352,6 +557,11 @@ impl BoFile {
         }
         if vm.dev().raw() != self.dev.raw() {
             return Err(EXDEV);
+        }
+        // An import is read-only on the GPU too: a writable bind is refused,
+        // not quietly narrowed.
+        if self.readonly && flags & READONLY == 0 {
+            return Err(EACCES);
         }
         let mut prot = sys::RDNA2_FE_PROT_R as u64;
         if flags & READONLY == 0 {
@@ -398,6 +608,9 @@ impl BoFile {
 
     /// BO_WRITE / BO_READ: copy between user memory and the pages.
     pub fn xfer(&self, offset: u64, user: u64, len: u64, write: bool) -> Result<()> {
+        if write && self.readonly {
+            return Err(EACCES);
+        }
         let end = offset.checked_add(len).ok_or(EINVAL)?;
         if end > self.size {
             return Err(EINVAL);
@@ -431,7 +644,8 @@ impl BoFile {
 /// kernel's). On this APU device memory is system memory, so `BO_VRAM` and
 /// `BO_CPU_ACCESS` are accepted and give the same pages; `BO_DCC` is not.
 pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32) -> Result<c_int> {
-    const OK: u32 = (sys::ATRIUM_GPU_BO_VRAM | sys::ATRIUM_GPU_BO_CPU_ACCESS) as u32;
+    const OK: u32 =
+        (sys::ATRIUM_GPU_BO_VRAM | sys::ATRIUM_GPU_BO_CPU_ACCESS | sys::ATRIUM_GPU_BO_EXPORTABLE) as u32;
     if flags & !OK != 0 {
         return Err(EINVAL);
     }
@@ -445,13 +659,24 @@ pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32
     let charge = Charge::take(acct, Cost { bytes: npages as u64 * PAGE_SIZE, queues: 0, vms: 0, objs: 1 })?;
     // SAFETY: plain call; NULL on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_bo_new(dev.raw(), npages) }).ok_or(ENOMEM)?;
-    let pages = Arc::new(Backing { hw, npages, _charge: charge, _count: ObjCount::new(dev, sys::RDNA2_FE_BO as u32) }, M_WAITOK);
+    let pages = Arc::new(
+        Backing {
+            hw,
+            npages,
+            exportable: flags & sys::ATRIUM_GPU_BO_EXPORTABLE as u32 != 0,
+            _charge: charge,
+            _count: ObjCount::new(dev, sys::RDNA2_FE_BO as u32),
+        },
+        M_WAITOK,
+    );
     let bo = Box::new(
         BoFile {
             dev,
             pages,
             size: npages as u64 * PAGE_SIZE,
+            readonly: false,
             binds: SxLock::new([const { None }; MAX_BIND]),
+            _charge: Charge::none(),
         },
         M_WAITOK,
     );

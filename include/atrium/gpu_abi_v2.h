@@ -509,5 +509,6 @@ struct atrium_gpu_device_reset {		/* on control_fd */
 #define ATRIUM_GPU_SCHED		_IOW ('A', 91, struct atrium_gpu_sched)
 #define ATRIUM_GPU_POWERGATE		_IOWR('A', 92, struct atrium_gpu_powergate)
 #define ATRIUM_GPU_DEVICE_RESET		_IOWR('A', 93, struct atrium_gpu_device_reset)
+/*                                     'A', 96 taken: BO_EXPORT_MAP (atrium_gpu_amd_abi.h) */
 
 #endif /* _ATRIUM_GPU_ABI_V2_H_ */
