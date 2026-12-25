@@ -4429,7 +4429,23 @@ Review of 2de36fe (no High). Asked for and built:
     the lender's deadline following (C-L-5). A fault report
     never answers an error after send-aways: `Preempted`
     passes through it.
-    **C-L-10 (Medium, mine; fixed 2026-12-25, not reviewed):**
+    **C-L-11 (Medium, the reviewer's, on C-L-10; part one
+    built 2026-12-25, part two owed):** C-L-10 lived in the trap
+    layer, which no check among cores runs. Part one, built:
+    `run_unsettled` looks for threads that other cores can no
+    longer run after a refused call as well, and a refused call
+    that left one is the kernel's own fault and stops the
+    machine ("no refusal follows a removal"), where before the
+    thread ran on untold. So the shape of C-L-10 cannot recur
+    silently in another trap, and `Pending.late` is a choice
+    about the status word. The same directed test plants it: a
+    call that answers and then returns an error is `Corrupt`;
+    with the old wrapper it is a plain refusal. Part two, owed
+    as the next change set before more trap work: drive
+    `columen/kernel/src/call.rs` itself among several cores in
+    a lockstep walk, instead of closures that repeat its lines.
+    **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
+    2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one
     call and into the walks of three cores (it was two calls
     there, so the walks never made the trap's own sequence). A

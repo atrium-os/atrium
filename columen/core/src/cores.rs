@@ -1637,13 +1637,15 @@ impl<M: Mem> Kernel<M> {
         self.step_from = 0;
         let result = call(self, hw);
         // Threads that other cores run and that this call leaves
-        // unable to run there are told to stop.
-        let result = match result {
-            Ok(progress) => self
-                .stop_others(core)
-                .map(|()| progress)
-                .map_err(Stop::from),
-            refused => refused,
+        // unable to run there are told to stop. They are looked for
+        // after a refused call as well: a refused call has changed
+        // nothing, so it finds none, and one that did find some is
+        // the kernel's own fault, caught below ("no refusal follows
+        // a removal") and not left as a thread that runs on untold
+        // (review findings C-L-10, C-L-11).
+        let result = match (result, self.stop_others(core)) {
+            (Err(Stop::Fault(fault)), _) | (_, Err(fault)) => Err(Stop::Fault(fault)),
+            (result, Ok(())) => result,
         };
         self.caller = None;
         if matches!(result, Err(Stop::Fault(_))) {
