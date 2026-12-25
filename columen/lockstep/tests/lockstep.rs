@@ -16586,7 +16586,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     fault_lent[3] += u64::from(timers.iter().any(|k| *k != core));
                     fault_lent[4] += u64::from(timers.contains(&core));
                 }
-                w.call_on(core, &op);
+                let went = w.call_on(core, &op);
+                // A fault's entry waits for no other core: so there
+                // is no time in which the faulting core, with queues,
+                // has the thread's registers and is not in the
+                // kernel under the lock.
+                if matches!(op, Op::Faulted) {
+                    assert_ne!(went, Some(JoinOutcome::Waiting), "a fault waits");
+                    assert!(!w.cored().joined.is_waiting(core), "a fault waits");
+                }
                 forgot += u64::from(had && named(&w).is_none());
             } else if passive && rng.chance(4) {
                 // Anything else a core may do, mappings made and

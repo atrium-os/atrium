@@ -4923,6 +4923,18 @@ Review of 2de36fe (no High). Asked for and built:
     wait (directed; walk), kernel and model refuse it
     (directed; the walk by its count), the kernel does not
     bring a started thread's registers home.
+    Reviewed of 77d57be3: closed. The reviewer's question
+    after it, whether with queues a fault's own entry can
+    wait for other cores with the thread's registers
+    loaded: no. A fault makes its thread wait as a caller
+    and may wake a receiver; it stops no thread that runs
+    on another core and removes no mapping, so it opens no
+    record. Asserted in every walk with faults (the call
+    is never `Waiting` and the core does not wait after
+    it). No plant: there is no line whose change makes a
+    fault open a record; that the measure fires is shown
+    by the directed tests where a Suspend of a thread on
+    another core is `Waiting`.
     **Deadlines with capabilities (reviewed 2026-12-25 of
     359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and
