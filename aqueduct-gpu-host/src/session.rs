@@ -367,6 +367,9 @@ impl Session {
                 let req: ImageCreatePayload = postcard::from_bytes(&m.payload)?;
                 ResourceTable::validate_namespace(req.image_id).map_err(anyhow::Error::msg)?;
                 ensure!(self.table.get_image(req.image_id).is_none(), "image already exists");
+                // An attachment or descriptor id names an image or a view:
+                // the two never share one.
+                ensure!(self.table.get_image_view(req.image_id).is_none(), "id already used by an image view");
                 let mem = self.table.get_memory(req.backing_region).context("image backing memory not in session")?;
                 if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 {
                     ensure!(
@@ -631,6 +634,9 @@ impl Session {
         ResourceTable::validate_namespace(req.view_id).map_err(str::to_string)?;
         if self.table.get_image_view(req.view_id).is_some() {
             return Err("image view already exists".into());
+        }
+        if self.table.get_image(req.view_id).is_some() {
+            return Err("id already used by an image".into());
         }
         let img = self
             .table

@@ -565,6 +565,38 @@ source stage, destination stage, memory barrier count of one, source access,
 and destination access. Acknowledgement follows device completion and copy.
 The client reads the resulting bytes through the bound session buffer.
 
+**Attachments through views of some layers (direct executor).** An
+attachment id in `BeginRenderPass`, `BindColorAttachments` or
+`BindDepthAttachment` is an image's id, or an image view's id (the two never
+share an id: creating either refuses an id the other holds, in the session
+and in the executor). The ICD sends the view's id whenever the view is not
+the whole image (it starts past layer 0 or mip 0, or covers fewer layers), so
+a pass through a whole-image view reads as before. The executor takes the
+image, the view's base layer and its layer count from its own record of the
+view. It draws, clears and stores at the base layer plus the view index
+(multiview), without changing `gl_ViewIndex`. A 48-byte `BeginRenderPass`
+(the 44-byte form plus a u32 layer count in 1..=2048) gives the pass's own
+layer count; the ICD sends it when a framebuffer has fewer layers than its
+attachments have from their base. A load-op clear covers base..base+count,
+the count defaulting to the fewest layers of the attachments' views (the
+image's remaining layers when every attachment is a whole image); a pass
+count or a view index past the views' layers, or a range past the image, is
+refused.
+
+Two cases are legal Vulkan the driver does not do yet: drawing into a mip
+other than 0 (bloom chains, mip generation by rendering), and attachments of
+one pass whose views start at different layers (colour at layer N, depth at
+layer 0, as in cube captures). The ICD refuses both at begin: the command
+buffer fails to record (`vkEndCommandBuffer` returns an error) with a named
+message on stderr, and the device stays up. The executor refuses them too,
+and a view that is not 2D, 2D-array or cube, as a backstop. ClearAttachments rects still name image layers:
+the ICD adds the view's base. An executor without views refuses a view id
+(unknown target) and a 48-byte body (bad length); a new executor reads an old
+ICD's image ids and 8/12/44-byte bodies as before. `loader_layer_clear`
+checks it: clears and draws through a view of layer 2, of layers 1-2, or of
+layers 0-1, of a 4-layer RGBA8 or D32 image, by render pass and by dynamic
+rendering (24 cases).
+
 `CAPS_VERTEX_COLOR` (bit 7) adds a second checked graphics pipeline. The
 application binds one 28-byte interleaved vertex, with float3 position at
 location 0, offset 0 and float4 color at location 1, offset 12. Its vertex

@@ -348,6 +348,10 @@ pub(crate) fn compute_multiview_preclear_span(
     let (sub_off, mip_pitch, _, mip_h) =
         super::direct_wave_a::image_subresource_offset(layout, 0, view_index, array_layers)?;
     let clear_bytes = if is_depth_stencil {
+        // A depth layer's span is mip 0 only when the image has one mip.
+        if layout.mip_offsets.len() > 1 {
+            return Err("a depth layer's span covers more than mip 0".into());
+        }
         layout.one_layer_bytes
     } else {
         u64::from(mip_pitch)
@@ -961,13 +965,17 @@ mod hw {
         })
     }
 
-    /// `ATRIUM_RDNA2_HTILE=1` gives eligible gfx1036 depth images a
-    /// TC-compatible HTILE (`DirectTarget::htile`). Off by default until a
-    /// guest run checks it.
+    /// Eligible gfx1036 depth images get a TC-compatible HTILE
+    /// (`DirectTarget::htile`). `ATRIUM_RDNA2_HTILE=0` turns it off, for
+    /// bisecting; a jailed executor gets no environment, so there it is on.
     fn rdna2_htile_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA2_HTILE").is_ok_and(|v| v == "1"))
+        *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_HTILE").is_ok_and(|v| v == "0"))
     }
+
+    /// HTILE allocations one executor (one client) reports on stderr; past
+    /// this, one line says the rest go unreported.
+    const HTILE_LOG_MAX: u32 = 16;
 
     fn depth_dcc_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1592,6 +1600,8 @@ mod hw {
         buffers: HashMap<ResourceId, DirectBuffer>,
         shared_buffer_backings: HashMap<u64, SharedBufferBacking>,
         next_shared_backing_key: u64,
+        /// HTILE allocations reported so far (`HTILE_LOG_MAX`).
+        htile_logged: u32,
         region_buffers: HashMap<ResourceId, Vec<(ResourceId, u64, u64)>>,
         targets: HashMap<ResourceId, DirectTarget>,
         shared_target_bos: HashMap<(ResourceId, u64), Weak<Mutex<TargetBoStorage>>>,
@@ -1708,6 +1718,37 @@ mod hw {
     }
 
     impl DirectState {
+        /// An attachment id as the client sent it: an image, or a view of
+        /// one. A view gives its image, its base layer and its layer count; a view of a mip
+        /// other than 0, or of a type that can't be drawn into, is refused
+        /// by name (the executor draws only into mip 0).
+        fn attachment_view(&self, raw: u32, role: &str) -> Result<(ResourceId, u32, Option<u32>), String> {
+            let id = ResourceId(raw);
+            let Some(v) = self.image_views.get(&id) else {
+                return Ok((id, 0, None));
+            };
+            if !matches!(
+                v.view_type,
+                WireImageViewType::Tex2D | WireImageViewType::Tex2DArray | WireImageViewType::Cube
+            ) {
+                return Err(format!("{role} attachment view {raw} is not a 2D, 2D-array or cube view"));
+            }
+            if v.base_mip_level != 0 {
+                return Err(format!(
+                    "{role} attachment view {raw} starts at mip {}: drawing into a mip other than 0 is not supported",
+                    v.base_mip_level
+                ));
+            }
+            let t = self
+                .targets
+                .get(&v.image_id)
+                .ok_or_else(|| format!("{role} attachment view {raw} of unknown image {}", v.image_id.raw()))?;
+            if v.base_array_layer.checked_add(v.layer_count).is_none_or(|e| e > t.array_layers.max(1)) {
+                return Err(format!("{role} attachment view {raw} layers past its image's"));
+            }
+            Ok((v.image_id, v.base_array_layer, Some(v.layer_count)))
+        }
+
         /// An HTILE for a `width` x `height` depth image, every word
         /// expanded (the texels hold the depth). `None` when it can't be
         /// had: the image then goes without, as before.
@@ -2431,7 +2472,8 @@ mod hw {
             match &buf.backing {
                 BufferBacking::Dedicated { mapped, bo } => {
                     if let Some(m) = mapped.as_ref() {
-                        Some(m.as_slice()[start..end].to_vec())
+                        let mut out = vec![0u8; len];
+                        m.copy_out(start, &mut out).then_some(out)
                     } else if !buf.is_vram {
                         let mut out = vec![0u8; len];
                         bo.read(offset, &mut out).ok()?;
@@ -2449,8 +2491,8 @@ mod hw {
                     let s_off = slab_off.checked_add(offset)?;
                     if let Some(m) = slab.mapped.as_ref() {
                         let m_start = usize::try_from(s_off).ok()?;
-                        let m_end = m_start.checked_add(len)?;
-                        Some(m.as_slice()[m_start..m_end].to_vec())
+                        let mut out = vec![0u8; len];
+                        m.copy_out(m_start, &mut out).then_some(out)
                     } else {
                         let mut out = vec![0u8; len];
                         slab.bo.read(s_off, &mut out).ok()?;
@@ -3000,7 +3042,11 @@ mod hw {
                     BufferBacking::Dedicated { mapped, bo } => {
                         let eff_start = usize::try_from(eff_off).map_err(|_| "buffer offset overflow")?;
                         if let Some(m) = mapped.as_ref() {
-                            return Ok(m.as_slice()[eff_start..eff_start + len].to_vec());
+                            let mut out = vec![0u8; len];
+                            if !m.copy_out(eff_start, &mut out) {
+                                return Err("native buffer read past its mapping".into());
+                            }
+                            return Ok(out);
                         }
                         if !is_vram {
                             let mut out = vec![0u8; len];
@@ -3034,11 +3080,9 @@ mod hw {
                 let mut out = vec![0u8; len];
                 if let Some(m) = slab.mapped.as_ref() {
                     let s_idx = usize::try_from(s_off).map_err(|_| "staging slab offset overflow")?;
-                    let e_idx = s_idx
-                        .checked_add(len)
-                        .filter(|&e| e <= m.as_slice().len())
-                        .ok_or("staging slab read out of range")?;
-                    out.copy_from_slice(&m.as_slice()[s_idx..e_idx]);
+                    if !m.copy_out(s_idx, &mut out) {
+                        return Err("staging slab read out of range".into());
+                    }
                     return Ok(out);
                 }
                 slab.bo
@@ -4978,6 +5022,15 @@ mod hw {
         height: u32,
         view_index: u32,
         multiview: bool,
+        /// The image layer the attachments' views start at (every attachment
+        /// of a pass must start at the same one), and the pass's own layer
+        /// count when the client sent it.
+        base_layer: u32,
+        base_layer_set: bool,
+        pass_layers: Option<u32>,
+        /// The fewest layers any attachment's view has (None: every
+        /// attachment is a whole image).
+        view_layers: Option<u32>,
         rp_builder: Option<RenderPassBuilder>,
         pre_clears_applied: bool,
         pending_fast_clear: bool,
@@ -4992,6 +5045,42 @@ mod hw {
         pending_queries: PendingQueryWrites,
         leading_timestamps: Vec<(u64, ResourceId, u32)>,
         pass_began: bool,
+    }
+
+    impl ActiveRenderPass {
+        /// The image layer this pass draws into now: the views' base layer
+        /// plus the view index (0 outside multiview).
+        fn layer(&self) -> Result<u32, String> {
+            self.base_layer
+                .checked_add(self.view_index)
+                .ok_or_else(|| "attachment layer overflows".to_string())
+        }
+
+        /// Every attachment of a pass starts at one layer; a second one
+        /// starting elsewhere is refused (the executor offsets all
+        /// attachments of a pass by one layer).
+        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>) -> Result<(), String> {
+            if self.base_layer_set && self.base_layer != base {
+                return Err(format!(
+                    "attachments start at layers {} and {base}: one base layer per pass is supported",
+                    self.base_layer
+                ));
+            }
+            self.base_layer = base;
+            self.base_layer_set = true;
+            if let Some(n) = view_layers {
+                self.view_layers = Some(self.view_layers.map_or(n, |m| m.min(n)));
+            }
+            Ok(())
+        }
+
+        /// A ClearAttachments rect's layers, cut to the image. The client
+        /// sends them as image layers (the view's base already added).
+        fn clear_rect_layers(&self, base: u32, count: u32, array_layers: u32) -> std::ops::Range<u32> {
+            let start = base.min(array_layers);
+            let end = start.saturating_add(count.max(1)).min(array_layers);
+            start..end
+        }
     }
 
     impl Rdna4DirectBackend {
@@ -5045,6 +5134,7 @@ mod hw {
                 buffers: HashMap::new(),
                 shared_buffer_backings: HashMap::new(),
                 next_shared_backing_key: 1,
+                htile_logged: 0,
                 region_buffers: HashMap::new(),
                 targets: HashMap::new(),
                 shared_target_bos: HashMap::new(),
@@ -5548,7 +5638,17 @@ mod hw {
             }) else {
                 return Ok(());
             };
+            // The rect covers the pass's extent. A whole-image fill also needs
+            // the image to be that size (an attachment may be larger than the
+            // pass), and, unless it fills one layer's mip 0, one mip: else
+            // the fill would reach texels outside the render area.
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
+            let fills_whole = |t: &DirectTarget| {
+                is_full_rect
+                    && t.width == rp.width
+                    && t.height == rp.height
+                    && (t.array_layers > 1 || t.mip_levels <= 1)
+            };
             if need_color_clear {
                 for cid in rp.color_ids.iter().flatten().copied().collect::<Vec<_>>() {
                     let array_layers = st
@@ -5557,12 +5657,13 @@ mod hw {
                         .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?
                         .array_layers
                         .max(1);
-                    for clear_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, array_layers, rp.single_layer_clear) {
-                        let (kind, bo_va, logical_bytes, is_layered, is_dcc) = {
+                    for clear_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, rp.base_layer, rp.pass_layers, rp.view_layers, array_layers, rp.single_layer_clear)? {
+                        let (kind, bo_va, logical_bytes, is_layered, is_dcc, whole) = {
                             let t = st
                                 .targets
                                 .get(&cid)
                                 .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
+                            let whole = fills_whole(t);
                             if t.array_layers > 1 {
                                 let bo_size = t
                                     .storage
@@ -5583,9 +5684,9 @@ mod hw {
                                     .gpu_va()
                                     .checked_add(sub_off)
                                     .ok_or("multiview color clear VA overflow")?;
-                                (t.kind, va, mip0_bytes, true, false)
+                                (t.kind, va, mip0_bytes, true, false, whole)
                             } else {
-                                (t.kind, t.gpu_va(), t.logical_bytes, false, t.dcc)
+                                (t.kind, t.gpu_va(), t.logical_bytes, false, t.dcc, whole)
                             }
                         };
                         let pix = match rp.clear_words {
@@ -5593,7 +5694,7 @@ mod hw {
                             None => encode_color_pixel(kind, rp.clear_f32),
                         };
                         if !is_dcc
-                            && is_full_rect
+                            && whole
                             && pix.len() == 4
                             && logical_bytes >= 4
                             && (logical_bytes % 4 == 0)
@@ -5634,13 +5735,19 @@ mod hw {
                         .ok_or("bound depth attachment does not have a depth format")?;
                     (fmt, t.array_layers.max(1), t.stencil_gpu_va().is_some())
                 };
-                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, d_layers, rp.single_layer_clear) {
-                    let (z_va, z_bytes, z_dcc, s_va_bytes) = {
+                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, rp.base_layer, rp.pass_layers, rp.view_layers, d_layers, rp.single_layer_clear)? {
+                    let (z_va, z_bytes, z_dcc, s_va_bytes, whole) = {
                         let t = st
                             .targets
                             .get(&did)
                             .ok_or_else(|| format!("missing depth attachment {}", did.raw()))?;
-                        let (z_va, z_bytes) = if t.array_layers > 1 {
+                        // A layer's span holds all its mips (and a layered
+                        // image's last span runs past mip 0), so a whole fill
+                        // of a layer of depth or stencil needs a single mip.
+                        let whole = fills_whole(t) && t.mip_levels <= 1;
+                        let (z_va, z_bytes) = if !whole {
+                            (t.gpu_va(), 0)
+                        } else if t.array_layers > 1 {
                             let bo_size = t
                                 .storage
                                 .lock()
@@ -5685,7 +5792,7 @@ mod hw {
                         } else {
                             None
                         };
-                        (z_va, z_bytes, t.dcc, s_info)
+                        (z_va, z_bytes, t.dcc, s_info, whole)
                     };
                     if need_depth_clear {
                         let z_word = match db_fmt {
@@ -5706,7 +5813,7 @@ mod hw {
                         let htile = st.targets.get(&did).and_then(|t| t.htile.as_ref()).map(|h| (h.va, h.bytes));
                         if let Some((htile_va, htile_bytes)) = htile {
                             use atrium_rdna4_cmd::descriptors::{gfx10_htile_clear_word, GFX10_HTILE_EXPANDED};
-                            if !is_full_rect {
+                            if !whole {
                                 // Edge tiles may hold compressed data a fill
                                 // can't see: the DB clears the rect instead.
                                 // Its IB goes at once, so what this builder
@@ -5745,7 +5852,7 @@ mod hw {
                                     }
                                 }
                             }
-                        } else if !z_dcc && is_full_rect && z_bytes >= 4 {
+                        } else if !z_dcc && whole && z_bytes >= 4 {
                             rp.rp_builder
                                 .as_mut()
                                 .expect("rp_builder initialized")
@@ -5765,7 +5872,7 @@ mod hw {
                     }
                     if need_stencil_clear {
                         if let Some((sva, sbytes)) = s_va_bytes {
-                            if is_full_rect && sbytes >= 4 {
+                            if whole && sbytes >= 4 {
                                 let s_word = u32::from_le_bytes([rp.stencil_clear; 4]);
                                 rp.rp_builder
                                     .as_mut()
@@ -5906,9 +6013,10 @@ mod hw {
                             ))
                         }
                     };
-                    let att_va = if rp.multiview && t.array_layers > 1 {
+                    let layer = rp.layer()?;
+                    let att_va = if layer != 0 && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
-                            image_subresource_offset(&t.layout, 0, rp.view_index, t.array_layers)?;
+                            image_subresource_offset(&t.layout, 0, layer, t.array_layers)?;
                         t.gpu_va()
                             .checked_add(sub_off)
                             .ok_or("multiview color attachment VA overflow")?
@@ -5961,9 +6069,10 @@ mod hw {
                             did.raw()
                         ));
                     }
-                    let z_va = if rp.multiview && t.array_layers > 1 {
+                    let layer = rp.layer()?;
+                    let z_va = if layer != 0 && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
-                            image_subresource_offset(&t.layout, 0, rp.view_index, t.array_layers)?;
+                            image_subresource_offset(&t.layout, 0, layer, t.array_layers)?;
                         t.gpu_va()
                             .checked_add(sub_off)
                             .ok_or("multiview depth attachment VA overflow")?
@@ -5971,11 +6080,11 @@ mod hw {
                         t.gpu_va()
                     };
                     let s_va = if let Some(base_sva) = t.stencil_gpu_va() {
-                        if rp.multiview && t.array_layers > 1 {
+                        if layer != 0 && t.array_layers > 1 {
                             let (s_off, _) = stencil_layer_offset(
                                 t.stencil_one_layer_bytes,
                                 t.stencil_bytes,
-                                rp.view_index,
+                                layer,
                                 t.array_layers,
                             )?;
                             Some(
@@ -7399,8 +7508,12 @@ mod hw {
                             flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         }
                         let parsed = parse_begin_render_pass(body)?;
+                        let mut target_base = None;
+                        let mut target_view_layers = None;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
-                            let tid = ResourceId(parsed.target_image_id);
+                            let (tid, base, vl) = st.attachment_view(parsed.target_image_id, "colour")?;
+                            target_base = Some(base);
+                            target_view_layers = vl;
                             let t = st
                                 .targets
                                 .get(&tid)
@@ -7447,6 +7560,10 @@ mod hw {
                             height,
                             view_index: 0,
                             multiview: false,
+                            base_layer: target_base.unwrap_or(0),
+                            base_layer_set: target_base.is_some(),
+                            pass_layers: parsed.layer_count,
+                            view_layers: target_view_layers,
                             rp_builder: None,
                             pre_clears_applied: false,
                             pending_fast_clear: false,
@@ -7482,7 +7599,8 @@ mod hw {
                                 rp.color_ids.push(None);
                                 continue;
                             }
-                            let id = ResourceId(raw);
+                            let (id, base, vl) = st.attachment_view(raw, "colour")?;
+                            rp.take_base_layer(base, vl)?;
                             let t = st
                                 .targets
                                 .get(&id)
@@ -7518,7 +7636,8 @@ mod hw {
                         }
                         let cmd =
                             BindDepthAttachmentCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        let did = ResourceId(cmd.image_id);
+                        let (did, base, vl) = st.attachment_view(cmd.image_id, "depth")?;
+                        rp.take_base_layer(base, vl)?;
                         let t = st
                             .targets
                             .get(&did)
@@ -7958,7 +8077,7 @@ mod hw {
                                             st.fill_target_subresource_rect_bytes(
                                                 cid,
                                                 0,
-                                                rp.view_index,
+                                                rp.layer()?,
                                                 x0,
                                                 y0,
                                                 w,
@@ -7966,12 +8085,7 @@ mod hw {
                                                 &pix,
                                             )?;
                                         } else {
-                                            let start_layer = r.base_array_layer.min(array_layers);
-                                            let end_layer = r
-                                                .base_array_layer
-                                                .saturating_add(r.layer_count.max(1))
-                                                .min(array_layers);
-                                            for layer in start_layer..end_layer {
+                                            for layer in rp.clear_rect_layers(r.base_array_layer, r.layer_count, array_layers) {
                                                 st.fill_target_layer_rect_bytes(
                                                     cid, layer, x0, y0, w, h, &pix,
                                                 )?;
@@ -7994,14 +8108,11 @@ mod hw {
                                         };
                                         let (d_start_layer, d_end_layer) =
                                             if rp.multiview && d_array_layers > 1 {
-                                                (rp.view_index, rp.view_index + 1)
+                                                let l = rp.layer()?;
+                                                (l, l + 1)
                                             } else {
-                                                let s = r.base_array_layer.min(d_array_layers);
-                                                let e = r
-                                                    .base_array_layer
-                                                    .saturating_add(r.layer_count.max(1))
-                                                    .min(d_array_layers);
-                                                (s, e)
+                                                let lr = rp.clear_rect_layers(r.base_array_layer, r.layer_count, d_array_layers);
+                                                (lr.start, lr.end)
                                             };
                                         if (att.aspect_mask & 2) != 0 {
                                             let z = rf(0);
@@ -8565,7 +8676,7 @@ mod hw {
                                 .get(&cid)
                                 .ok_or("SetViewIndex missing color attachment")?;
                             validate_view_index_against_layers(
-                                cmd.view_index,
+                                rp.base_layer.saturating_add(cmd.view_index),
                                 t.array_layers,
                                 "color",
                                 cid,
@@ -8577,11 +8688,18 @@ mod hw {
                                 .get(&did)
                                 .ok_or("SetViewIndex missing depth attachment")?;
                             validate_view_index_against_layers(
-                                cmd.view_index,
+                                rp.base_layer.saturating_add(cmd.view_index),
                                 t.array_layers,
                                 "depth",
                                 did,
                             )?;
+                        }
+                        if rp.view_layers.is_some_and(|n| cmd.view_index >= n) {
+                            return Err(format!(
+                                "SetViewIndex {} past the attachments' views of {} layers",
+                                cmd.view_index,
+                                rp.view_layers.unwrap_or(0)
+                            ));
                         }
                         let view_changed = rp.view_index != cmd.view_index;
                         if view_changed && rp.rp_builder.is_some() {
@@ -12155,6 +12273,7 @@ mod hw {
                 || (req.is_3d() && (req.array_layers != 1 || req.mip_levels != 1 || req.samples > 1))
                 || st.targets.len() >= MAX_TARGETS
                 || st.targets.contains_key(&id)
+                || st.image_views.contains_key(&id)
             {
                 return Err("invalid native image dimensions, mip/layer count, id, or quota".into());
             }
@@ -12344,6 +12463,20 @@ mod hw {
             } else {
                 None
             };
+            if let Some(h) = &htile {
+                // stderr, not the log: a jailed executor's log level is the
+                // broker's, and this line is what shows HTILE was in use.
+                if st.htile_logged < HTILE_LOG_MAX {
+                    let fmt = match kind {
+                        DirectImageKind::DepthStencil { db_format, .. } => format!("{db_format:?}"),
+                        _ => "?".into(),
+                    };
+                    eprintln!("htile: depth image {}x{} {fmt}, {} bytes", req.width, req.height, h.bytes);
+                } else if st.htile_logged == HTILE_LOG_MAX {
+                    eprintln!("htile: further HTILE allocations of this client not reported");
+                }
+                st.htile_logged = st.htile_logged.saturating_add(1);
+            }
             st.targets.insert(
                 id,
                 DirectTarget {
@@ -12378,7 +12511,10 @@ mod hw {
 
         fn image_view_create(&self, req: &ImageViewCreatePayload) -> Result<(), String> {
             let mut st = self.state()?;
-            if st.image_views.len() >= MAX_TARGETS * 4 || st.image_views.contains_key(&req.view_id) {
+            if st.image_views.len() >= MAX_TARGETS * 4
+                || st.image_views.contains_key(&req.view_id)
+                || st.targets.contains_key(&req.view_id)
+            {
                 return Err("image view id already exists or quota exceeded".into());
             }
             let t = st
@@ -16074,9 +16210,25 @@ mod tests {
         );
 
         // 8. Wave 43 Cause 3 + Wave 44 Cluster 2: render pass pre-clear layer ranges.
-        assert_eq!(rp_preclear_layer_range(true, 2, 4, false), 2..3);
-        assert_eq!(rp_preclear_layer_range(false, 2, 4, false), 0..4);
-        assert_eq!(rp_preclear_layer_range(false, 0, 4, true), 0..1);
+        assert_eq!(rp_preclear_layer_range(true, 2, 0, None, None, 4, false), Ok(2..3));
+        assert_eq!(rp_preclear_layer_range(false, 2, 0, None, None, 4, false), Ok(0..4));
+        assert_eq!(rp_preclear_layer_range(false, 0, 0, None, None, 4, true), Ok(0..1));
+        // A view of layer 2, of layers 1-2, or of layers 0-1, of a 4-layer image.
+        assert_eq!(rp_preclear_layer_range(false, 0, 2, None, Some(1), 4, true), Ok(2..3));
+        assert_eq!(rp_preclear_layer_range(false, 0, 1, Some(2), Some(2), 4, false), Ok(1..3));
+        assert_eq!(rp_preclear_layer_range(false, 0, 1, None, Some(2), 4, false), Ok(1..3));
+        assert_eq!(rp_preclear_layer_range(false, 0, 0, None, Some(2), 4, false), Ok(0..2));
+        assert_eq!(rp_preclear_layer_range(true, 1, 2, None, Some(2), 4, false), Ok(3..4));
+        assert_eq!(rp_preclear_layer_range(false, 0, 2, None, None, 4, false), Ok(2..4));
+        // Past the views or the image, or overflowing: refused.
+        assert!(rp_preclear_layer_range(false, 0, 0, Some(3), Some(2), 4, false).is_err());
+        assert!(rp_preclear_layer_range(true, 2, 0, None, Some(2), 4, false).is_err());
+        assert!(rp_preclear_layer_range(false, 0, 3, Some(2), None, 4, false).is_err());
+        assert!(rp_preclear_layer_range(true, 2, 2, None, None, 4, false).is_err());
+        assert!(rp_preclear_layer_range(false, 0, 5, None, None, 4, false).is_err());
+        assert!(rp_preclear_layer_range(false, 0, 3, None, Some(2), 4, false).is_err());
+        assert!(rp_preclear_layer_range(true, u32::MAX, 1, None, None, 4, false).is_err());
+        assert!(rp_preclear_layer_range(false, 0, u32::MAX, Some(2), Some(2), 4, false).is_err());
     }
 
     #[test]
@@ -17924,6 +18076,17 @@ mod tests {
         assert_eq!(parsed.stencil_clear, 9);
         assert_eq!(parsed.clear_words.unwrap()[0] as i32, -7);
         assert_eq!(parsed.area, Some((2, 3, 10, 12)));
+        assert_eq!(parsed.layer_count, None);
+        // The 48-byte form adds the pass's layer count; 0 and > 2048 refused.
+        let mut ext48 = ext.to_vec();
+        ext48.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(parse_begin_render_pass(&ext48).unwrap().layer_count, Some(2));
+        assert_eq!(parse_begin_render_pass(&ext48).unwrap().area, Some((2, 3, 10, 12)));
+        ext48[44..48].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_begin_render_pass(&ext48).is_err());
+        ext48[44..48].copy_from_slice(&2049u32.to_le_bytes());
+        assert!(parse_begin_render_pass(&ext48).is_err());
+        assert!(parse_begin_render_pass(&ext48[..46]).is_err());
         // A depth-only pass's extent reaches the far edge of an offset area.
         assert_eq!(extent_without_color((37, 19, 666, 360)), Ok((703, 379)));
         assert!(extent_without_color((u32::MAX, 0, 1, 1)).is_err());

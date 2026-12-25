@@ -8,7 +8,8 @@
 //!   - a 2D-array view of layers 0 and 1 (framebuffer of 2 layers),
 //! begun with a render pass object or with dynamic rendering, on an RGBA8
 //! colour image and on a D32 depth image; each once with no draws and once
-//! with a full-screen triangle drawn after the clear: 24 cases. Every
+//! with a full-screen triangle drawn after the clear (24 cases), and a clear through a view of
+//! layer 2 of a 2-mip image, whose mip 1 must keep its bytes (4 cases). Every
 //! texel of every layer is read back: the view's first layer holds the draw
 //! (when there is one), its other layers the clear value, and the rest of
 //! the image its own bytes.
@@ -107,6 +108,8 @@ enum Start {
 
 struct Case {
     depth: bool,
+    /// The image's mip levels; mip 1 of every layer must keep its bytes.
+    mips: u32,
     draw: bool,
     start: Start,
     /// The view's first layer and layer count.
@@ -168,7 +171,9 @@ fn main() -> std::process::ExitCode {
             .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
             .expect("cb")[0];
 
-        let bytes = u64::from(W * H * 4 * LAYERS);
+        // Mip 0 of every layer, then mip 1 of every layer.
+        const MIP1: u32 = W * H * LAYERS;
+        let bytes = u64::from((W * H + (W / 2) * (H / 2)) * 4 * LAYERS);
         let buf = dev
             .create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -196,9 +201,15 @@ fn main() -> std::process::ExitCode {
             for depth in [false, true] {
                 for start in [Start::RenderPass, Start::Dynamic] {
                     for (base, count) in [(2, 1), (1, 2), (0, 2)] {
-                        cases.push(Case { depth, draw, start, base, count });
+                        cases.push(Case { depth, mips: 1, draw, start, base, count });
                     }
                 }
+            }
+        }
+        // A 2-mip image: the clear of a layer's mip 0 leaves every mip 1 alone.
+        for depth in [false, true] {
+            for start in [Start::RenderPass, Start::Dynamic] {
+                cases.push(Case { depth, mips: 2, draw: false, start, base: 2, count: 1 });
             }
         }
         // A full-screen triangle at depth 0.25.
@@ -241,7 +252,7 @@ fn main() -> std::process::ExitCode {
                         .image_type(vk::ImageType::TYPE_2D)
                         .format(format)
                         .extent(vk::Extent3D { width: W, height: H, depth: 1 })
-                        .mip_levels(1)
+                        .mip_levels(c.mips)
                         .array_layers(LAYERS)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
@@ -385,20 +396,34 @@ fn main() -> std::process::ExitCode {
                 for t in 0..W * H {
                     map.add((l * W * H + t) as usize).write_unaligned(initial(c.depth, l));
                 }
+                for t in 0..(W / 2) * (H / 2) {
+                    map.add((MIP1 + l * (W / 2) * (H / 2) + t) as usize).write_unaligned(initial(c.depth, l + LAYERS));
+                }
             }
             let all = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: LAYERS };
-            let region = [vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: all,
-                image_offset: vk::Offset3D::default(),
-                image_extent: vk::Extent3D { width: W, height: H, depth: 1 },
-            }];
+            let regions = [
+                vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: all,
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: W, height: H, depth: 1 },
+                },
+                vk::BufferImageCopy {
+                    buffer_offset: u64::from(MIP1) * 4,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers { mip_level: 1, ..all },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: W / 2, height: H / 2, depth: 1 },
+                },
+            ];
+            let region = &regions[..c.mips as usize];
             let range = vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: c.mips,
                 base_array_layer: 0,
                 layer_count: LAYERS,
             };
@@ -440,7 +465,7 @@ fn main() -> std::process::ExitCode {
                 &[],
                 &barrier(vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::ImageLayout::UNDEFINED),
             );
-            dev.cmd_copy_buffer_to_image(cb, buf, img, vk::ImageLayout::GENERAL, &region);
+            dev.cmd_copy_buffer_to_image(cb, buf, img, vk::ImageLayout::GENERAL, region);
             dev.cmd_pipeline_barrier(
                 cb,
                 vk::PipelineStageFlags::TRANSFER,
@@ -485,7 +510,7 @@ fn main() -> std::process::ExitCode {
                 &[],
                 &barrier(att_access, vk::AccessFlags::TRANSFER_READ, vk::ImageLayout::GENERAL),
             );
-            dev.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::GENERAL, buf, &region);
+            dev.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::GENERAL, buf, region);
             let host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
             dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host, &[], &[]);
             dev.end_command_buffer(cb).expect("end");
@@ -493,8 +518,9 @@ fn main() -> std::process::ExitCode {
             dev.queue_wait_idle(queue).expect("wait");
 
             let name = format!(
-                "{} {}{}, view of layers {}..{}",
+                "{}{} {}{}, view of layers {}..{}",
                 if c.depth { "D32" } else { "RGBA8" },
+                if c.mips > 1 { " 2-mip" } else { "" },
                 if matches!(c.start, Start::RenderPass) { "render pass" } else { "dynamic rendering" },
                 if c.draw { " and a draw" } else { "" },
                 c.base,
@@ -513,6 +539,14 @@ fn main() -> std::process::ExitCode {
                 if bad != 0 {
                     let got = map.add((l * W * H) as usize).read_unaligned();
                     wrong.push(format!("layer {l}: {bad} texels wrong, e.g. {got:#010x} want {want:#010x}"));
+                }
+                if c.mips > 1 {
+                    let want = initial(c.depth, l + LAYERS);
+                    let at = |t: u32| map.add((MIP1 + l * (W / 2) * (H / 2) + t) as usize).read_unaligned();
+                    let bad = (0..(W / 2) * (H / 2)).filter(|&t| at(t) != want).count();
+                    if bad != 0 {
+                        wrong.push(format!("layer {l} mip 1: {bad} texels wrong, e.g. {:#010x} want {want:#010x}", at(0)));
+                    }
                 }
             }
             if wrong.is_empty() {

@@ -1,0 +1,350 @@
+module md5 8f1222a4f6a25f1d7c837a2aa11858e7
+===== sweep HTILE=0 (1: the default, unset)
+loader_compute_depth_upload | exit 0 | PASS: a 200x136 D32 upload reads back exactly, by texelFetch and by copy
+loader_compute_roundtrip | exit 0 | PASS: full compute round-trip through the Khronos loader
+loader_compute_storage_image | exit 0 | PASS: storage image load, 2D-array store and atomic add, all 16 texels and the counter checked
+loader_graphics_array | exit 0 | PASS: sampler2DArray fetched layer 1's green texel
+loader_graphics_bgra | exit 0 | PASS: BGRA texture sampled with R/B swap -> red
+loader_graphics_blit_convert | exit 0 | PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+loader_graphics_clear | exit 0 | PASS: clear colour and triangle readback
+loader_graphics_cube | exit 0 | PASS: samplerCube selected +Z face 4 (magenta)
+loader_graphics_cull | exit 0 | PASS: back-facing (CW) triangle culled; pixel stayed clear
+loader_graphics_cull_dynamic | exit 0 | PASS: vkCmdSetCullMode/SetFrontFace override flipped runtime cull policy
+loader_graphics_damage | exit 0 | PASS: loadOp=LOAD preserved pass-1 pixels; scissor confined the pass-2 damage
+loader_graphics_depth | exit 0 | PASS: depth test rejected the back triangle at overlapping pixels
+loader_graphics_depth_bias | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_bias_dynamic | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_bounds | exit 0 | PASS: depth bounds test rejected every fragment (existing=1.0 vs [0.0, 0.5])
+loader_graphics_depth_cmp | exit 0 | PASS: vkCmdSetDepthCompareOp(NEVER) rejected every fragment
+loader_graphics_depth_dynamic | exit 0 | PASS: vkCmdSetDepthTestEnable(false) dynamic override skipped LESS test
+loader_graphics_depth_order | exit 0 | PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+loader_graphics_depth_range | exit 0 | PASS: viewport depth-range remap flipped which triangle wins the depth test
+loader_graphics_deriv | exit 0 | PASS: dFdx(u*u) produced a position-dependent derivative via 2x2-quad lockstep
+loader_graphics_discard | exit 0 | PASS: vkCmdSetRasterizerDiscardEnable(true) short-circuited the draw
+loader_graphics_fragdepth | exit 0 | PASS: gl_FragDepth drove a late depth test (left passes, right fails)
+loader_graphics_frontface | exit 0 | PASS: opposite-winding triangles distinguished by gl_FrontFacing (one green, one red)
+loader_graphics_fs_writes_memory | exit 0 | PASS: a memory-writing pixel shader ran for every fragment that then failed the depth test, and an early-tests one for none
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compile
+loader_graphics_htile_sample | exit 0 | PASS: 9 cases at 1000x600, every sampled depth exact in all 3 runs
+loader_graphics_indexed | exit 0 | PASS: both indexed triangles rendered + pixels reached the client
+loader_graphics_instance_rate | exit 0 | PASS: 3 instances read distinct per-instance attribute records
+loader_graphics_instanced | exit 0 | PASS: 3 instances painted 3 distinct bands via gl_InstanceIndex
+loader_graphics_interp | exit 0 | PASS: per-vertex colour interpolated across triangle
+loader_graphics_lines | exit 0 | PASS: LineList rasterized a DDA segment with interpolated colour
+loader_graphics_linestrip | exit 0 | PASS: LineStrip rasterized a connected 2-segment polyline
+loader_graphics_lod | exit 0 | PASS: implicit LOD picked mip 1 (blue) from the minified UV gradient
+loader_graphics_lod_clamp | exit 0 | PASS: max_lod 0 clamped explicit LOD 1 to level 0
+loader_graphics_mipmap | exit 0 | PASS: explicit LOD=1 fetched mip level 1's blue texel
+loader_graphics_mrt | exit 0 | PASS: MRT wrote red->attachment0, green->attachment1
+loader_graphics_mrt_blend | exit 0 | PASS: per-attachment write masks honoured (RGBA vs R-only)
+loader_graphics_msaa | exit 0 | SKIP: the device offers no 4x colour samples (TYPE_1)
+loader_graphics_multi_fs_in | exit 0 | PASS: FS read 2 varyings at distinct offsets + modulated correctly
+loader_graphics_multi_vbuf | exit 0 | PASS: two vertex buffers gathered across binding slots
+loader_graphics_multidraw | exit 0 | PASS: two draws in one pass routed to their own shaders (draw_idx)
+loader_graphics_pcf | exit 0 | PASS: PCF blended 4 shadow taps to mid-grey (0.5)
+loader_graphics_points | exit 0 | PASS: PointList rasterized 3 distinct 1x1 fragments
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compi
+loader_graphics_pushc | exit 0 | PASS: FS push-constant colour reached the client unchanged
+loader_graphics_r8 | exit 0 | PASS: R8 single-channel texture sampled natively -> (R,0,0,1)
+loader_graphics_restart | exit 0 | PASS: TRIANGLE_STRIP + primitive restart drew two disjoint triangles
+loader_graphics_rg8 | exit 0 | PASS: RG8 two-channel texture sampled natively -> (R,G,0,1)
+loader_graphics_rgb10a2 | exit 0 | PASS: A2B10G10R10_UNORM_PACK32 vertex colour unpacked + normalised
+loader_graphics_roundtrip | exit 0 | PASS: triangle rendered + pixels reached the client
+loader_graphics_scissor | exit 0 | PASS: scissor clipped left-half triangle pixels; right half survived
+loader_graphics_shadow | exit 0 | PASS: shadow Dref compare (0.5 <= 0.75) returned lit red
+loader_graphics_shadow_cmp | exit 0 | PASS: sampler compareOp=LESS honoured (dref 0.25 < texel 0.5 = lit)
+loader_graphics_srgb | exit 0 | PASS: sRGB texture decoded via EOTF (188 -> ~128 linear)
+loader_graphics_stencil | exit 0 | PASS: stencil mask gated pass-2 blue to the pass-1 region
+loader_graphics_stencil_dynamic | exit 0 | PASS: dynamic stencil state drove the two-pass mask correctly
+loader_graphics_stencil_faces | exit 0 | PASS: front and back stencil ops, a partial write mask and depth_fail ZERO all landed
+loader_graphics_stencil_rebind | exit 0 | PASS: a static stencil reference wins over a dynamic one set before its bind, and a dynamic pipeline keeps the value set for it
+loader_graphics_strip | exit 0 | PASS: TRIANGLE_STRIP quad covered all 4 corners + centre
+loader_graphics_texture | exit 0 | PASS: textured triangle sampled all 2x2 texel corners
+loader_graphics_tiled_colour | exit 0 | PASS: 1, 2, 4, 8 and 16 bpp colour images at 5 sizes keep every value through upload, render, copy, blit, clear, texelFetch and copy back
+loader_graphics_trifan | exit 0 | PASS: TriangleFan rasterized triangles sharing vertex 0
+loader_graphics_ubo | exit 0 | PASS: FS UBO read returned the host-supplied colour
+loader_graphics_unorm | exit 0 | PASS: R8G8B8A8_UNORM vertex colours decoded + interpolated
+loader_graphics_vertex_color | exit 0 | PASS: clear colour and triangle readback
+loader_graphics_viewport | exit 0 | PASS: viewport-bound triangle only paints inside vp; outside stays clear
+loader_graphics_vs_pushc | exit 0 | PASS: VS push constant shifted the triangle as expected
+loader_graphics_write_mask | exit 0 | PASS: R|A and G-only write masks, with and without blending, leave the other channels at the clear colour
+loader_layer_clear | exit 1 | FAIL: 20 of 24 cases wrong
+loader_ring_wrap_compute_gfx | exit 0 | PASS: compute and a 300-draw pass sharing the descriptor ring across its wraps, with a whole and a part render area, every count and pixel right
+loader_smoke | exit 0 | 
+rdna4_perf_parity_bench | exit 0 | HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+SWEEP HTILE=0: 69 of 72 exit 0
+  HTILE allocations: 0
+===== sweep HTILE=1 (1: the default, unset)
+loader_compute_depth_upload | exit 0 | PASS: a 200x136 D32 upload reads back exactly, by texelFetch and by copy
+loader_compute_roundtrip | exit 0 | PASS: full compute round-trip through the Khronos loader
+loader_compute_storage_image | exit 0 | PASS: storage image load, 2D-array store and atomic add, all 16 texels and the counter checked
+loader_graphics_array | exit 0 | PASS: sampler2DArray fetched layer 1's green texel
+loader_graphics_bgra | exit 0 | PASS: BGRA texture sampled with R/B swap -> red
+loader_graphics_blit_convert | exit 0 | PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+loader_graphics_clear | exit 0 | PASS: clear colour and triangle readback
+loader_graphics_cube | exit 0 | PASS: samplerCube selected +Z face 4 (magenta)
+loader_graphics_cull | exit 0 | PASS: back-facing (CW) triangle culled; pixel stayed clear
+loader_graphics_cull_dynamic | exit 0 | PASS: vkCmdSetCullMode/SetFrontFace override flipped runtime cull policy
+loader_graphics_damage | exit 0 | PASS: loadOp=LOAD preserved pass-1 pixels; scissor confined the pass-2 damage
+loader_graphics_depth | exit 0 | PASS: depth test rejected the back triangle at overlapping pixels
+loader_graphics_depth_bias | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_bias_dynamic | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_bounds | exit 0 | PASS: depth bounds test rejected every fragment (existing=1.0 vs [0.0, 0.5])
+loader_graphics_depth_cmp | exit 0 | PASS: vkCmdSetDepthCompareOp(NEVER) rejected every fragment
+loader_graphics_depth_dynamic | exit 0 | PASS: vkCmdSetDepthTestEnable(false) dynamic override skipped LESS test
+loader_graphics_depth_order | exit 0 | PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+loader_graphics_depth_range | exit 0 | PASS: viewport depth-range remap flipped which triangle wins the depth test
+loader_graphics_deriv | exit 0 | PASS: dFdx(u*u) produced a position-dependent derivative via 2x2-quad lockstep
+loader_graphics_discard | exit 0 | PASS: vkCmdSetRasterizerDiscardEnable(true) short-circuited the draw
+loader_graphics_fragdepth | exit 0 | PASS: gl_FragDepth drove a late depth test (left passes, right fails)
+loader_graphics_frontface | exit 0 | PASS: opposite-winding triangles distinguished by gl_FrontFacing (one green, one red)
+loader_graphics_fs_writes_memory | exit 0 | PASS: a memory-writing pixel shader ran for every fragment that then failed the depth test, and an early-tests one for none
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compile
+loader_graphics_htile_sample | exit 0 | PASS: 9 cases at 1000x600, every sampled depth exact in all 3 runs
+loader_graphics_indexed | exit 0 | PASS: both indexed triangles rendered + pixels reached the client
+loader_graphics_instance_rate | exit 0 | PASS: 3 instances read distinct per-instance attribute records
+loader_graphics_instanced | exit 0 | PASS: 3 instances painted 3 distinct bands via gl_InstanceIndex
+loader_graphics_interp | exit 0 | PASS: per-vertex colour interpolated across triangle
+loader_graphics_lines | exit 0 | PASS: LineList rasterized a DDA segment with interpolated colour
+loader_graphics_linestrip | exit 0 | PASS: LineStrip rasterized a connected 2-segment polyline
+loader_graphics_lod | exit 0 | PASS: implicit LOD picked mip 1 (blue) from the minified UV gradient
+loader_graphics_lod_clamp | exit 0 | PASS: max_lod 0 clamped explicit LOD 1 to level 0
+loader_graphics_mipmap | exit 0 | PASS: explicit LOD=1 fetched mip level 1's blue texel
+loader_graphics_mrt | exit 0 | PASS: MRT wrote red->attachment0, green->attachment1
+loader_graphics_mrt_blend | exit 0 | PASS: per-attachment write masks honoured (RGBA vs R-only)
+loader_graphics_msaa | exit 0 | SKIP: the device offers no 4x colour samples (TYPE_1)
+loader_graphics_multi_fs_in | exit 0 | PASS: FS read 2 varyings at distinct offsets + modulated correctly
+loader_graphics_multi_vbuf | exit 0 | PASS: two vertex buffers gathered across binding slots
+loader_graphics_multidraw | exit 0 | PASS: two draws in one pass routed to their own shaders (draw_idx)
+loader_graphics_pcf | exit 0 | PASS: PCF blended 4 shadow taps to mid-grey (0.5)
+loader_graphics_points | exit 0 | PASS: PointList rasterized 3 distinct 1x1 fragments
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compi
+loader_graphics_pushc | exit 0 | PASS: FS push-constant colour reached the client unchanged
+loader_graphics_r8 | exit 0 | PASS: R8 single-channel texture sampled natively -> (R,0,0,1)
+loader_graphics_restart | exit 0 | PASS: TRIANGLE_STRIP + primitive restart drew two disjoint triangles
+loader_graphics_rg8 | exit 0 | PASS: RG8 two-channel texture sampled natively -> (R,G,0,1)
+loader_graphics_rgb10a2 | exit 0 | PASS: A2B10G10R10_UNORM_PACK32 vertex colour unpacked + normalised
+loader_graphics_roundtrip | exit 0 | PASS: triangle rendered + pixels reached the client
+loader_graphics_scissor | exit 0 | PASS: scissor clipped left-half triangle pixels; right half survived
+loader_graphics_shadow | exit 0 | PASS: shadow Dref compare (0.5 <= 0.75) returned lit red
+loader_graphics_shadow_cmp | exit 0 | PASS: sampler compareOp=LESS honoured (dref 0.25 < texel 0.5 = lit)
+loader_graphics_srgb | exit 0 | PASS: sRGB texture decoded via EOTF (188 -> ~128 linear)
+loader_graphics_stencil | exit 0 | PASS: stencil mask gated pass-2 blue to the pass-1 region
+loader_graphics_stencil_dynamic | exit 0 | PASS: dynamic stencil state drove the two-pass mask correctly
+loader_graphics_stencil_faces | exit 0 | PASS: front and back stencil ops, a partial write mask and depth_fail ZERO all landed
+loader_graphics_stencil_rebind | exit 0 | PASS: a static stencil reference wins over a dynamic one set before its bind, and a dynamic pipeline keeps the value set for it
+loader_graphics_strip | exit 0 | PASS: TRIANGLE_STRIP quad covered all 4 corners + centre
+loader_graphics_texture | exit 0 | PASS: textured triangle sampled all 2x2 texel corners
+loader_graphics_tiled_colour | exit 0 | PASS: 1, 2, 4, 8 and 16 bpp colour images at 5 sizes keep every value through upload, render, copy, blit, clear, texelFetch and copy back
+loader_graphics_trifan | exit 0 | PASS: TriangleFan rasterized triangles sharing vertex 0
+loader_graphics_ubo | exit 0 | PASS: FS UBO read returned the host-supplied colour
+loader_graphics_unorm | exit 0 | PASS: R8G8B8A8_UNORM vertex colours decoded + interpolated
+loader_graphics_vertex_color | exit 0 | PASS: clear colour and triangle readback
+loader_graphics_viewport | exit 0 | PASS: viewport-bound triangle only paints inside vp; outside stays clear
+loader_graphics_vs_pushc | exit 0 | PASS: VS push constant shifted the triangle as expected
+loader_graphics_write_mask | exit 0 | PASS: R|A and G-only write masks, with and without blending, leave the other channels at the clear colour
+loader_layer_clear | exit 1 | FAIL: 20 of 24 cases wrong
+loader_ring_wrap_compute_gfx | exit 0 | PASS: compute and a 300-draw pass sharing the descriptor ring across its wraps, with a whole and a part render area, every count and pixel right
+loader_smoke | exit 0 | 
+rdna4_perf_parity_bench | exit 0 | HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+SWEEP HTILE=1: 69 of 72 exit 0
+  HTILE allocations: 10
+===== sweep diff (off vs on, exit and verdict)
+no difference
+===== control: the build before the whole-image fill fix (case 9 must fail), HTILE default
+clear 1.0, LESS, then a smaller framebuffer's whole area cleared to 0.0: run 2: 450000 of 600000 pixels wrong, e.g. (500, 0) 0 want 1; (501, 0) 0 want 1; (502, 0) 0 want 1; (503, 0) 0 want 1
+clear 1.0, LESS, then a smaller framebuffer's whole area cleared to 0.0: WRONG, hash e6375cda6af50f25 e6375cda6af50f25 e6375cda6af50f25 (3 runs)
+FAIL: 1 of 9 cases wrong
+exit 1
+(HTILE=0)
+clear 1.0, LESS, then a smaller framebuffer's whole area cleared to 0.0: WRONG, hash e6375cda6af50f25 e6375cda6af50f25 e6375cda6af50f25 (3 runs)
+FAIL: 1 of 9 cases wrong
+exit 1
+===== ring SHARED_FLUSH=1 (0 must fail)
+whole area: 33 ring wraps, 0 with compute open
+part area: 33 ring wraps, 0 with compute open
+part area: no ring wrap with compute open: the case under test was not reached  WRONG
+FAIL: 1 submits wrong
+exit 1
+  40 ring-wrap: desc, compute open false
+  26 ring-wrap: vb-table, compute open false
+===== ring SHARED_FLUSH=0 (0 must fail)
+whole area n=256: A 3 (want 131), B 2 (want 130), pixel [255, 64, 0, 255] (want [255, 64, 0, 255])  WRONG
+whole area: 33 ring wraps, 1 with compute open
+part area n=256: A 130 (want 131), B 130 (want 130), pixel [255, 64, 0, 255] (want [255, 64, 0, 255])  WRONG
+part area: 33 ring wraps, 1 with compute open
+FAIL: 2 submits wrong
+exit 1
+  38 ring-wrap: desc, compute open false
+   2 ring-wrap: desc, compute open true
+  26 ring-wrap: vb-table, compute open false
+===== views of some layers: the sweeps above ran loader_layer_clear on main's driver (must fail); now the fixed executor and driver, all examples
+executor 2e865445a9099bf31eb273d58efd3303, driver 026b6c5998af715e8e136f1b42b69e91
+loader_compute_depth_upload | exit 0 | PASS: a 200x136 D32 upload reads back exactly, by texelFetch and by copy
+loader_compute_roundtrip | exit 0 | PASS: full compute round-trip through the Khronos loader
+loader_compute_storage_image | exit 0 | PASS: storage image load, 2D-array store and atomic add, all 16 texels and the counter checked
+loader_graphics_array | exit 0 | PASS: sampler2DArray fetched layer 1's green texel
+loader_graphics_bgra | exit 0 | PASS: BGRA texture sampled with R/B swap -> red
+loader_graphics_blit_convert | exit 0 | PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+loader_graphics_clear | exit 0 | PASS: clear colour and triangle readback
+loader_graphics_cube | exit 0 | PASS: samplerCube selected +Z face 4 (magenta)
+loader_graphics_cull | exit 0 | PASS: back-facing (CW) triangle culled; pixel stayed clear
+loader_graphics_cull_dynamic | exit 0 | PASS: vkCmdSetCullMode/SetFrontFace override flipped runtime cull policy
+loader_graphics_damage | exit 0 | PASS: loadOp=LOAD preserved pass-1 pixels; scissor confined the pass-2 damage
+loader_graphics_depth | exit 0 | PASS: depth test rejected the back triangle at overlapping pixels
+loader_graphics_depth_bias | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_bias_dynamic | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_bounds | exit 0 | PASS: depth bounds test rejected every fragment (existing=1.0 vs [0.0, 0.5])
+loader_graphics_depth_cmp | exit 0 | PASS: vkCmdSetDepthCompareOp(NEVER) rejected every fragment
+loader_graphics_depth_dynamic | exit 0 | PASS: vkCmdSetDepthTestEnable(false) dynamic override skipped LESS test
+loader_graphics_depth_order | exit 0 | PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+loader_graphics_depth_range | exit 0 | PASS: viewport depth-range remap flipped which triangle wins the depth test
+loader_graphics_deriv | exit 0 | PASS: dFdx(u*u) produced a position-dependent derivative via 2x2-quad lockstep
+loader_graphics_discard | exit 0 | PASS: vkCmdSetRasterizerDiscardEnable(true) short-circuited the draw
+loader_graphics_fragdepth | exit 0 | PASS: gl_FragDepth drove a late depth test (left passes, right fails)
+loader_graphics_frontface | exit 0 | PASS: opposite-winding triangles distinguished by gl_FrontFacing (one green, one red)
+loader_graphics_fs_writes_memory | exit 0 | PASS: a memory-writing pixel shader ran for every fragment that then failed the depth test, and an early-tests one for none
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compile
+loader_graphics_htile_sample | exit 1 | FAIL: 1 of 9 cases wrong
+loader_graphics_indexed | exit 0 | PASS: both indexed triangles rendered + pixels reached the client
+loader_graphics_instance_rate | exit 0 | PASS: 3 instances read distinct per-instance attribute records
+loader_graphics_instanced | exit 0 | PASS: 3 instances painted 3 distinct bands via gl_InstanceIndex
+loader_graphics_interp | exit 0 | PASS: per-vertex colour interpolated across triangle
+loader_graphics_lines | exit 0 | PASS: LineList rasterized a DDA segment with interpolated colour
+loader_graphics_linestrip | exit 0 | PASS: LineStrip rasterized a connected 2-segment polyline
+loader_graphics_lod | exit 0 | PASS: implicit LOD picked mip 1 (blue) from the minified UV gradient
+loader_graphics_lod_clamp | exit 0 | PASS: max_lod 0 clamped explicit LOD 1 to level 0
+loader_graphics_mipmap | exit 0 | PASS: explicit LOD=1 fetched mip level 1's blue texel
+loader_graphics_mrt | exit 0 | PASS: MRT wrote red->attachment0, green->attachment1
+loader_graphics_mrt_blend | exit 0 | PASS: per-attachment write masks honoured (RGBA vs R-only)
+loader_graphics_msaa | exit 0 | SKIP: the device offers no 4x colour samples (TYPE_1)
+loader_graphics_multi_fs_in | exit 0 | PASS: FS read 2 varyings at distinct offsets + modulated correctly
+loader_graphics_multi_vbuf | exit 0 | PASS: two vertex buffers gathered across binding slots
+loader_graphics_multidraw | exit 0 | PASS: two draws in one pass routed to their own shaders (draw_idx)
+loader_graphics_pcf | exit 0 | PASS: PCF blended 4 shadow taps to mid-grey (0.5)
+loader_graphics_points | exit 0 | PASS: PointList rasterized 3 distinct 1x1 fragments
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compi
+loader_graphics_pushc | exit 0 | PASS: FS push-constant colour reached the client unchanged
+loader_graphics_r8 | exit 0 | PASS: R8 single-channel texture sampled natively -> (R,0,0,1)
+loader_graphics_restart | exit 0 | PASS: TRIANGLE_STRIP + primitive restart drew two disjoint triangles
+loader_graphics_rg8 | exit 0 | PASS: RG8 two-channel texture sampled natively -> (R,G,0,1)
+loader_graphics_rgb10a2 | exit 0 | PASS: A2B10G10R10_UNORM_PACK32 vertex colour unpacked + normalised
+loader_graphics_roundtrip | exit 0 | PASS: triangle rendered + pixels reached the client
+loader_graphics_scissor | exit 0 | PASS: scissor clipped left-half triangle pixels; right half survived
+loader_graphics_shadow | exit 0 | PASS: shadow Dref compare (0.5 <= 0.75) returned lit red
+loader_graphics_shadow_cmp | exit 0 | PASS: sampler compareOp=LESS honoured (dref 0.25 < texel 0.5 = lit)
+loader_graphics_srgb | exit 0 | PASS: sRGB texture decoded via EOTF (188 -> ~128 linear)
+loader_graphics_stencil | exit 0 | PASS: stencil mask gated pass-2 blue to the pass-1 region
+loader_graphics_stencil_dynamic | exit 0 | PASS: dynamic stencil state drove the two-pass mask correctly
+loader_graphics_stencil_faces | exit 0 | PASS: front and back stencil ops, a partial write mask and depth_fail ZERO all landed
+loader_graphics_stencil_rebind | exit 0 | PASS: a static stencil reference wins over a dynamic one set before its bind, and a dynamic pipeline keeps the value set for it
+loader_graphics_strip | exit 0 | PASS: TRIANGLE_STRIP quad covered all 4 corners + centre
+loader_graphics_texture | exit 0 | PASS: textured triangle sampled all 2x2 texel corners
+loader_graphics_tiled_colour | exit 0 | PASS: 1, 2, 4, 8 and 16 bpp colour images at 5 sizes keep every value through upload, render, copy, blit, clear, texelFetch and copy back
+loader_graphics_trifan | exit 0 | PASS: TriangleFan rasterized triangles sharing vertex 0
+loader_graphics_ubo | exit 0 | PASS: FS UBO read returned the host-supplied colour
+loader_graphics_unorm | exit 0 | PASS: R8G8B8A8_UNORM vertex colours decoded + interpolated
+loader_graphics_vertex_color | exit 0 | PASS: clear colour and triangle readback
+loader_graphics_viewport | exit 0 | PASS: viewport-bound triangle only paints inside vp; outside stays clear
+loader_graphics_vs_pushc | exit 0 | PASS: VS push constant shifted the triangle as expected
+loader_graphics_write_mask | exit 0 | PASS: R|A and G-only write masks, with and without blending, leave the other channels at the clear colour
+loader_layer_clear | exit 0 | PASS: 24 load-op clears (and draws) through views of some layers land on those layers only
+loader_ring_wrap_compute_gfx | exit 0 | PASS: compute and a 300-draw pass sharing the descriptor ring across its wraps, with a whole and a part render area, every count and pixel right
+loader_smoke | exit 0 | 
+rdna4_perf_parity_bench | exit 0 | HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+SWEEP view-layers: 69 of 72 exit 0
+--- loader_layer_clear, main's driver then the fixed one
+RGBA8 render pass, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 1: 256 texels wrong, e.g. 0xffffffff want 0x20202020; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0xffffffff want 0x30303030; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 dynamic rendering, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 2: 256 texels wrong, e.g. 0x30303030 want 0xffffffff  WRONG
+RGBA8 dynamic rendering, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xffffffff want 0x10101010; layer 1: 256 texels wrong, e.g. 0x20202020 want 0xffffffff  WRONG
+D32 render pass, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3f800000 want 0x3e4ccccd; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0x3f800000 want 0x3e99999a; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 dynamic rendering, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 2: 256 texels wrong, e.g. 0x3e99999a want 0x3f800000  WRONG
+D32 dynamic rendering, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3f800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3e4ccccd want 0x3f800000  WRONG
+RGBA8 render pass and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 1: 256 texels wrong, e.g. 0xffffffff want 0x20202020; layer 2: 256 texels wrong, e.g. 0xffffffff want 0xff00ff00; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 1: 256 texels wrong, e.g. 0xffffffff want 0xff00ff00; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 render pass and a draw, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0xffffffff want 0x30303030; layer 3: 256 texels wrong, e.g. 0xffffffff want 0x40404040  WRONG
+RGBA8 dynamic rendering and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 2: 256 texels wrong, e.g. 0x30303030 want 0xff00ff00  WRONG
+RGBA8 dynamic rendering and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0xff00ff00 want 0x10101010; layer 1: 256 texels wrong, e.g. 0x20202020 want 0xff00ff00  WRONG
+D32 render pass and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3f800000 want 0x3e4ccccd; layer 2: 256 texels wrong, e.g. 0x3f800000 want 0x3e800000; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3f800000 want 0x3e800000; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 render pass and a draw, view of layers 0..1: layer 2: 256 texels wrong, e.g. 0x3f800000 want 0x3e99999a; layer 3: 256 texels wrong, e.g. 0x3f800000 want 0x3ecccccd  WRONG
+D32 dynamic rendering and a draw, view of layers 2..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 2: 256 texels wrong, e.g. 0x3e99999a want 0x3e800000  WRONG
+D32 dynamic rendering and a draw, view of layers 1..2: layer 0: 256 texels wrong, e.g. 0x3e800000 want 0x3dcccccd; layer 1: 256 texels wrong, e.g. 0x3e4ccccd want 0x3e800000  WRONG
+PASS: 24 load-op clears (and draws) through views of some layers land on those layers only
+===== sweep diff (HTILE off on main's driver vs the view-layers build)
+26c26
+< loader_graphics_htile_sample | exit 0 | PASS: 9 cases at 1000x600, every sampled depth exact in all 3 runs
+---
+> loader_graphics_htile_sample | exit 1 | FAIL: 1 of 9 cases wrong
+69c69
+< loader_layer_clear | exit 1 | FAIL: 20 of 24 cases wrong
+---
+> loader_layer_clear | exit 0 | PASS: 24 load-op clears (and draws) through views of some layers land on those layers only
+--- dmesg (shipped)
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x40
+atrium_gpu_amd_rdna20: fe: copy queues not offered (gfx10.3.6, an APU)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x60
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+shipped module unloaded
+===== export module
+module md5 3dc5ecb3bcacb8fa018a551401508ba0, loaded from:  2    1 0xffffffff82218000    33068 atrium_gpu_amd_rdna2.ko (/root/rdna2x/atrium_gpu_amd_rdna2.ko)
+===== si_export (root on /dev/atrium-gpu0)
+ok: a BO without EXPORTABLE refuses BO_EXPORT_SHARE (EPERM)
+ok: a BO without EXPORTABLE refuses BO_EXPORT_MAP (EPERM)
+ok: an exportable BO starts zeroed
+ok: BO_EXPORT_MAP on an exportable BO
+ok: a map fd maps read and write
+ok: a map fd's mapping sees the BO's bytes
+ok: a write through the map fd reaches the BO
+ok: a map fd refuses PROT_EXEC
+ok: a map fd refuses BO_QUERY
+ok: a map fd refuses BO_EXPORT_SHARE
+ok: a map fd refuses BO_EXPORT_MAP
+ok: BO_EXPORT_SHARE on an exportable BO
+ok: a share fd maps read-only and sees the BO's bytes
+ok: a share fd refuses PROT_WRITE
+ok: a share fd refuses BO_QUERY
+ok: a share fd refuses BO_EXPORT_MAP
+ok: BO_IMPORT_SHARE
+ok: the import says BOQ_IMPORTED and the BO's size
+ok: the import refuses a writable VM_BIND2 (EACCES)
+ok: the import binds read-only
+ok: the import refuses BO_WRITE (EACCES)
+ok: the import reads the BO's bytes
+ok: the import refuses PROT_WRITE
+ok: the import maps read-only
+ok: the import refuses BO_EXPORT_SHARE (EPERM)
+ok: the import refuses BO_EXPORT_MAP (EPERM)
+ok: a second map-fd mapping
+ok: the mapping holds the BO's bytes after every fd is closed
+ok: and stays writable
+PASS: 29 checks
+exit 0
+===== si_export lifetime (mints jail 4242, then unloads the module)
+ok: lifetime: the account holds three BOs
+ok: lifetime: a mapping with every fd closed
+ok: lifetime: the mapping keeps its BO's charge (a third BO gets EDQUOT)
+  fits with the mapping: 2 of 3
+ok: lifetime: the mapping still holds its bytes
+ok: lifetime: munmap returns the charge (three BOs fit again)
+  fits after munmap: 3 of 3
+ok: lifetime: a second mapping with every fd closed
+ok: lifetime: kldunload gets EBUSY while the mapping lives
+ok: lifetime: the mapping reads its bytes after the refused unload
+ok: lifetime: kldunload succeeds after munmap
+PASS: 38 checks
+exit 0
+rdna2 modules loaded after: 0
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+atrium_gpu_amd_rdna20: fe: still open: 0 VMs, 1 BOs, 0 queues, 0 syncobjs, 0 minted clients
+atrium_gpu_amd_rdna20: fe: client objects still open; detach refused
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: detached
+pci0: <display, VGA> at device 5.0 (no driver attached)
