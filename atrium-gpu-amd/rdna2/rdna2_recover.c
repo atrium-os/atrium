@@ -140,8 +140,21 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 static void
 recover_charge(struct rdna2_softc *sc)
 {
-	u_int i;
+	u_int i, k;
+	bool any_ran = false;
 
+	/*
+	 * A queue that ran nothing since the last reset can't have hung the
+	 * CP: when one that did is among the culprits, the idle ones are let
+	 * off (so a hostile app can't get its neighbours banned). With none
+	 * that ran, every one is charged: never an anonymous reset.
+	 */
+	for (i = 0; i < sc->nculprits; i++)
+		any_ran |= sc->culprit[i].ran;
+	for (i = k = 0; i < sc->nculprits; i++)
+		if (!any_ran || sc->culprit[i].ran)
+			sc->culprit[k++] = sc->culprit[i];
+	sc->nculprits = k;
 	for (i = 0; i < sc->nculprits; i++)
 		recover_ban_app(sc, sc->culprit[i].jail, sc->culprit[i].uid);
 	recover_tick(sc);
@@ -159,8 +172,9 @@ rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 			recover_ban_app(sc, jail, uid);
 			recover_tick(sc);
 			device_printf(sc->dev, "recover: a copy-engine reset, "
-			    "charged to jail %d uid %d: no queue or mint for "
-			    "%d s\n", jail, (int)uid, RDNA2_BAN_S);
+			    "charged to jail %d (ban tag %d) uid %d: no queue "
+			    "or mint for %d s\n", jail < 0 ? 0 : jail, jail,
+			    (int)uid, RDNA2_BAN_S);
 		}
 	} else if (jail == 0)
 		sc->sdma_anon = true;
@@ -174,6 +188,7 @@ rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 		else if (i == sc->nculprits) {
 			sc->culprit[i].jail = jail;
 			sc->culprit[i].uid = uid;
+			sc->culprit[i].ran = true;	/* its own copy work wedged it */
 			sc->nculprits++;
 		}
 	}
@@ -260,8 +275,10 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	if (charged)
 		recover_charge(sc);
 	for (i = 0; charged && i < sc->nculprits; i++)
-		device_printf(sc->dev, "recover: %s, charged to jail %d uid "
-		    "%d: no queue or mint for %d s\n", why,
+		/* A jail-0 mint is tagged negative: its own ban, apart from other mints. */
+		device_printf(sc->dev, "recover: %s, charged to jail %d (ban tag "
+		    "%d) uid %d: no queue or mint for %d s\n", why,
+		    sc->culprit[i].jail < 0 ? 0 : sc->culprit[i].jail,
 		    sc->culprit[i].jail, (int)sc->culprit[i].uid, RDNA2_BAN_S);
 	if (charged && rdna2_mint_paused(sc))
 		device_printf(sc->dev, "recover: %d charged resets in %d s: "

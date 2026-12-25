@@ -379,9 +379,14 @@ fn main() -> std::process::ExitCode {
         let stage_fs = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT).module(fs_mod).name(c"main");
         let stages = [stage_vs, stage_fs];
+        // The states set with vkCmdSet* are declared dynamic: a pipeline
+        // that leaves them static overrides them when it is bound.
+        let dyn_states = [vk::DynamicState::STENCIL_TEST_ENABLE, vk::DynamicState::STENCIL_OP, vk::DynamicState::STENCIL_COMPARE_MASK, vk::DynamicState::STENCIL_WRITE_MASK, vk::DynamicState::STENCIL_REFERENCE];
+        let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let cp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages).vertex_input_state(&vi)
             .depth_stencil_state(ds)
+            .dynamic_state(&dyn_info)
             .layout(pl).render_pass(render_pass).subpass(0);
         let ps = unsafe { device.create_graphics_pipelines(
             vk::PipelineCache::null(), &[cp_info], None)

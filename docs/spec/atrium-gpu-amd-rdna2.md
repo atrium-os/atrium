@@ -1338,12 +1338,21 @@ What is left:
   per minted queue with work pending), never the device.
 - Each reset (about 290 ms) fails every app's work that had not landed,
   the compositor's included.
+- A copy-engine reset likewise fails every app's copy work still on the
+  engine.
 - During a pause every minted app's drawing stops for up to a minute, and
   an attacker who can cause four resets can cause that pause.
 - Jail ids are not given a generation: that holds while the kernel picks
   every jid ([app-jails-via-jaild.md](app-jails-via-jaild.md) §3.2).
 - A queue that would not stop only because another queue wedged the CP is
-  named a culprit too, and its app banned with the real one.
+  named a culprit too. A queue that has had no work submitted since the
+  last GPU reset (the driver's own record, `ran_gen`, set at submit; never
+  ring or fence state a client writes) can't have hung the CP: when a
+  culprit that did run is among them, the idle ones are let off, so a
+  hostile app can't get its neighbours banned. With no culprit that ran,
+  every one is charged, never an uncounted-for anonymous reset. A
+  neighbour that ran work recently and stalled behind the culprit is
+  still banned with it.
 
 Checked on the iGPU (`tests/si_contain.c`, logs in
 `docs/igpu-runs/igpu-20261225T083035Z/`): 18/18 on the new module, which
@@ -1360,6 +1369,11 @@ same person's existing copy queue refused; gate, Ludus, `si_quota` and
 `si_privreg` pass again. That run also showed the over-attribution above:
 a queue just made, with no work yet, whose stop timed out during another
 group's teardown was named beside the real culprit.
+With idle queues let off (`docs/igpu-runs/igpu-20261225T091204Z/`): 24/24,
+an idle neighbour runs work and may mint after the culprit's reset; a
+culprit whose earlier fence retired is still charged; two jail-0 mints
+get separate ban tags (logged as `jail 0 (ban tag -N)`) and share only
+their uid's ban. Gate, Ludus, `si_quota`, `si_privreg` pass on it.
 
 **The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
 the RT gate, benches and traces) through the Khronos loader on the iGPU, one

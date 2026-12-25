@@ -86,6 +86,7 @@ queue(int vmfd)
 
 struct job {
 	int d, vm, so, q, bo[2];
+	uint64_t outva;
 	struct atrium_gpu_syncobj_point pt;
 	struct atrium_gpu_queue_submit s;
 };
@@ -117,6 +118,7 @@ prep(int d, int priv, struct job *j)
 		return (errno);
 	if ((j->q = queue(j->vm)) < 0)
 		return (-j->q);
+	j->outva = y.va;
 	p[n++] = PKT3(WRITE_DATA, 3); p[n++] = (5u << 8) | (1u << 20);
 	p[n++] = (uint32_t)y.va; p[n++] = (uint32_t)(y.va >> 32); p[n++] = 1;
 	if (priv) {
@@ -133,6 +135,26 @@ prep(int d, int priv, struct job *j)
 	j->s.blob_size = n * 4;
 	j->s.out_dep_ptr = (uintptr_t)&j->pt;
 	j->s.out_dep_count = 1;
+	return (0);
+}
+
+/* Put a new IB in j's buffer (as prep) for its next submission. */
+static int
+rewrite(struct job *j, int priv)
+{
+	uint32_t p[16], n = 0;
+
+	p[n++] = PKT3(WRITE_DATA, 3); p[n++] = (5u << 8) | (1u << 20);
+	p[n++] = (uint32_t)j->outva; p[n++] = (uint32_t)(j->outva >> 32); p[n++] = 1;
+	if (priv) {
+		p[n++] = PKT3(WRITE_DATA, 3); p[n++] = (1u << 20);
+		p[n++] = CANARY; p[n++] = 0; p[n++] = 0x5a5a0000;
+	}
+	struct atrium_gpu_bo_xfer w = { .bo_fd = j->bo[0], .len = n * 4, .user_ptr = (uintptr_t)p };
+	if (ioctl(j->d, ATRIUM_GPU_IOC_BO_WRITE, &w))
+		return (errno);
+	j->s.blob_size = n * 4;
+	j->pt.value++;
 	return (0);
 }
 
@@ -335,7 +357,17 @@ main(void)
 		return (2);
 	}
 
-	r = go(&a111);
+	/*
+	 * Jail 111 first runs ordinary work to completion (its fence retires),
+	 * then the privileged write: having run since the reset, it is charged.
+	 * Jails 300 and 301 have queues that never ran: idle neighbours, let
+	 * off even if their stops time out in the reset.
+	 */
+	r = rewrite(&a111, 0);
+	r = r ? r : go(&a111);
+	check(r == 0, "3 the culprit-to-be first runs ordinary work");
+	r = rewrite(&a111, 1);
+	r = r ? r : go(&a111);
 	printf("jail 111 uid 5001, privileged write: %s\n", say(r));
 	check(r == EIO, "3 the culprit's work fails EIO");
 	sleep(1);	/* the reset, and with it the ban, runs on the service task */
@@ -345,8 +377,12 @@ main(void)
 	check(mint(111, 5001, 0) == -EBUSY, "3 the culprit's next mint gets EBUSY");
 	check(mint(114, 5001, 0) == -EBUSY, "3 a new jail of the banned uid can't mint");
 	r = go(&a300);
-	printf("jail 300 uid 6000, existing queue: %s\n", say(r));
-	check(r == 0, "3 another person's app still runs work");
+	printf("jail 300 uid 6000, existing queue that had never run: %s\n", say(r));
+	check(r == 0, "3 an idle neighbour is not banned: it runs work");
+	r = mint(300, 6000, 0);
+	check(r >= 0, "3 and its jail may still mint");
+	if (r >= 0)
+		close(r);
 
 	int fired = 0, eio = 0;
 	for (int i = 0; i < 9; i++)
@@ -388,5 +424,27 @@ main(void)
 	r = go(&nj);
 	printf("client node after four charged resets: %s\n", say(r));
 	check(r == 0, "5 the client node still runs work: the GPU was not given up");
+
+	/*
+	 * Mints for jail 0 each get their own ban tag: one's reset bans it and
+	 * its person, not another person's jail-0 mint. The pause and bans
+	 * above last a minute.
+	 */
+	sleep(62);
+	struct job z1, z2, z3;
+	if (app(0, 7100, 1, &z1) | app(0, 7101, 0, &z2) | app(0, 7100, 0, &z3)) {
+		printf("SKIP: the jail-0 mints could not be made\n");
+		return (2);
+	}
+	r = go(&z1);
+	printf("jail-0 mint uid 7100, privileged write: %s\n", say(r));
+	check(r == EIO, "7 a jail-0 mint's hang fails its work");
+	sleep(1);
+	r = go(&z2);
+	printf("another person's jail-0 mint (uid 7101): %s\n", say(r));
+	check(r == 0, "7 another jail-0 mint is not banned with it");
+	r = fire(&z3);
+	printf("the same person's other jail-0 mint (uid 7100): %s\n", say(r));
+	check(r == EBUSY, "7 the same person's other jail-0 mint is (the uid ban)");
 	return (bad);
 }

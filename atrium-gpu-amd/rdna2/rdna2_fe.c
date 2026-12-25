@@ -428,6 +428,9 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	if (((struct rdna2_hq *)q)->gfx)
 		ib[3] &= ~INDIRECT_BUFFER_VALID;
 	((struct rdna2_hq *)q)->vmid = vmid;
+	mtx_lock(&sc->hq_mtx);
+	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
+	mtx_unlock(&sc->hq_mtx);
 	return (rdna2_hq_submit(sc, q, ib, 4, seq));
 }
 

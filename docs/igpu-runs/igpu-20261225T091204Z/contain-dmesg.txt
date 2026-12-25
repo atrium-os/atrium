@@ -1,0 +1,298 @@
+atrium_gpu_amd_rdna20: sdma: started for copy queues: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: sdma: inject: this copy work waits forever
+atrium_gpu_amd_rdna20: sdma: hung: F32_CNTL 0 CNTL 0x400e3 STATUS 0x44dc7042 RB_CNTL 0x941015 rptr 0x40 wptr 0xa0 IB_CNTL 0x20101
+atrium_gpu_amd_rdna20: sdma: fence 0x1 of 0x2, rptr wb 0x40 of wptr 0xa0; resetting the engine
+atrium_gpu_amd_rdna20: sdma: after the reset: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x20101
+atrium_gpu_amd_rdna20: sdma: engine reset (1 so far; safe mode 0); unlanded copy work fails, copy queues run on
+atrium_gpu_amd_rdna20: recover: a copy-engine reset, charged to jail 90 (ban tag 90) uid 5090: no queue or mint for 60 s
+atrium_gpu_amd_rdna2: fe: VMID 1 copy queue lost: its oldest work hung; 1 job(s) failed (0)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 before reset: wptr 24, rptr report 12, fence 1 of 2, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x10
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x18
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8040
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 would not reset; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 111 (ban tag 111) uid 5001: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 16 open compute queue(s)
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+atrium_gpu_amd_rdna20: psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+atrium_gpu_amd_rdna20: psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: sdma: after the GPU reset: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: recover: done in 290 ms (reset 1); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 1 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 1 would not reset; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 7 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 2 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 2 would not reset; its slot is out of use until a GPU reset (2 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 8 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 2 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 2 would not reset; its slot is out of use until a GPU reset (3 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 9 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 2 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 2 would not reset; its slot is out of use until a GPU reset (4 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 10 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 2 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 2 would not reset; its slot is out of use until a GPU reset (5 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 11 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 3 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 3 would not reset; its slot is out of use until a GPU reset (6 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 12 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 3 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 3 would not reset; its slot is out of use until a GPU reset (7 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 13 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 3 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 3 would not reset; its slot is out of use until a GPU reset (8 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 14 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 3 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 3 would not reset; its slot is out of use until a GPU reset (9 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 15 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 121 (ban tag 121) uid 7001: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 122 (ban tag 122) uid 7002: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 123 (ban tag 123) uid 7003: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 124 (ban tag 124) uid 7004: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 125 (ban tag 125) uid 7005: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 126 (ban tag 126) uid 7006: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 127 (ban tag 127) uid 7007: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 128 (ban tag 128) uid 7008: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 129 (ban tag 129) uid 7009: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 1 stop: drain timed out, waves reset (60)
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 1 would not stop; its slot is out of use until a GPU reset (9 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 15 open compute queue(s)
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+atrium_gpu_amd_rdna20: psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+atrium_gpu_amd_rdna20: psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: sdma: after the GPU reset: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: recover: done in 510 ms (reset 2); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 1 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 1 would not reset; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 7 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 121 (ban tag 121) uid 7001: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 131 (ban tag 131) uid 5031: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: 4 charged resets in 60 s: minting paused for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 9 open compute queue(s)
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+atrium_gpu_amd_rdna20: psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+atrium_gpu_amd_rdna20: psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: sdma: after the GPU reset: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: recover: done in 292 ms (reset 3); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 2 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 2 would not reset; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 9 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 0 (ban tag -1) uid 7100: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 12 open compute queue(s)
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+atrium_gpu_amd_rdna20: psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+atrium_gpu_amd_rdna20: psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: sdma: after the GPU reset: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: recover: done in 290 ms (reset 4); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: detached
+vgapci0: <VGA-compatible display> port 0xc000-0xc0ff mem 0x200000000000-0x20000fffffff,0x200010000000-0x2000101fffff,0xc0000000-0xc007ffff at device 5.0 on pci0
+vgapci0: Boot video device
