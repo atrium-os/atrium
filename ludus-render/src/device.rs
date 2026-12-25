@@ -119,4 +119,24 @@ pub trait Device {
     fn read_colour(&mut self) -> Result<Vec<[f32; 4]>>;
     /// The two visibility words of the last scene pass, rows top to bottom.
     fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>>;
+    /// What the scene passes from now on leave to read. A device that keeps
+    /// everything whatever it is told need not override this.
+    fn set_readback(&mut self, _readback: Readback) {}
+    /// The last scene pass as it is shown: four bytes a pixel, rows top to
+    /// bottom, sRGB-encoded red, green and blue clamped to 0..=1, then 255.
+    /// A device that cannot convert reads its colour and encodes it here.
+    fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        let colour = self.read_colour()?;
+        crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))
+    }
+}
+
+/// What a scene pass leaves for the host to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readback {
+    /// Colour as drawn (32-bit float) and visibility: what a check against
+    /// the reference, or a dump, needs.
+    Check,
+    /// Only the frame as it is shown, 8 bits a channel.
+    Shown,
 }

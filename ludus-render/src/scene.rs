@@ -9,8 +9,8 @@ use std::sync::Arc;
 use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams, Texture};
 
 use crate::device::{
-    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result, TargetId,
-    TextureId,
+    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
+    TargetId, TextureId,
 };
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
@@ -34,11 +34,16 @@ const SHADOW_CONSTANTS: u32 = 64;
 const SHADOW_BIAS_TEXELS: f64 = 1.5;
 
 pub struct Frame {
-    /// Rows top to bottom. Where nothing is drawn, the environment.
+    /// Rows top to bottom. Where nothing is drawn, the environment. Empty
+    /// when the renderer reads back only what is shown.
     pub colour: Vec<[f32; 4]>,
     /// For each pixel, the placement seen (small-mesh surfaces in snapshot
     /// order, then geometry placements) and the distance to it from the eye.
+    /// Empty when the renderer reads back only what is shown.
     pub visibility: Vec<Option<(u32, f32)>>,
+    /// The frame as it is shown (`Device::read_shown`). Empty unless the
+    /// renderer reads back only that.
+    pub shown: Vec<u8>,
     /// Vertex, index and texel bytes sent to the device for this frame. A
     /// frame that only moves things sends none for what it already holds.
     pub uploaded_bytes: u64,
@@ -68,6 +73,7 @@ pub struct Renderer<D: Device> {
     /// entry keeps alive so that the address cannot be reused.
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
     frame: u64,
+    readback: Readback,
 }
 
 fn bounds_of<'a>(positions: impl Iterator<Item = &'a [f32; 3]>) -> [[f32; 3]; 2] {
@@ -288,7 +294,15 @@ impl<D: Device> Renderer<D> {
             held: HashMap::new(),
             textures: HashMap::new(),
             frame: 0,
+            readback: Readback::Check,
         })
+    }
+
+    /// What `render` reads back from now on. A renderer starts with
+    /// `Readback::Check`: colour as drawn and visibility.
+    pub fn set_readback(&mut self, readback: Readback) {
+        self.readback = readback;
+        self.device.set_readback(readback);
     }
 
     pub fn device(&self) -> &D {
@@ -465,6 +479,11 @@ impl<D: Device> Renderer<D> {
             keep
         });
         result?;
+        if self.readback == Readback::Shown {
+            let mut shown = Vec::new();
+            self.device.read_shown(&mut shown)?;
+            return Ok(Frame { colour: Vec::new(), visibility: Vec::new(), shown, uploaded_bytes: uploaded });
+        }
         let colour = self.device.read_colour()?;
         let visibility = self
             .device
@@ -472,7 +491,7 @@ impl<D: Device> Renderer<D> {
             .into_iter()
             .map(|[id, distance]| id.checked_sub(1).map(|i| (i, f32::from_bits(distance))))
             .collect();
-        Ok(Frame { colour, visibility, uploaded_bytes: uploaded })
+        Ok(Frame { colour, visibility, shown: Vec::new(), uploaded_bytes: uploaded })
     }
 }
 

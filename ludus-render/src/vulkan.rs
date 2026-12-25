@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use ash::vk;
 
 use crate::device::{
-    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result, TargetId,
+    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
     TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS,
 };
 
@@ -15,6 +15,8 @@ const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const VISIBILITY: vk::Format = vk::Format::R32G32_UINT;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const TEXTURE: vk::Format = vk::Format::R8G8B8A8_SRGB;
+/// A frame as it is shown: the colour target, clamped and sRGB-encoded.
+const SHOWN: vk::Format = vk::Format::R8G8B8A8_SRGB;
 /// The longest side of a texture, matching the scene contract.
 const MAX_TEXTURE_SIDE: u32 = 4096;
 /// How many textures may exist at once.
@@ -95,6 +97,15 @@ pub struct Vulkan {
     white: u32,
     colour_out: Buffer,
     visibility_out: Buffer,
+    /// What a pass leaves for the host to read.
+    readback: Readback,
+    /// Whether the device converts the colour target to `SHOWN` itself.
+    /// Without it a shown frame is read as colour and encoded on the host.
+    converts: bool,
+    /// The colour target as 8-bit sRGB, and its copy for the host. Null
+    /// handles when the device does not convert.
+    shown: Image,
+    shown_out: Buffer,
     pool: vk::CommandPool,
     commands: vk::CommandBuffer,
     fence: vk::Fence,
@@ -103,6 +114,8 @@ pub struct Vulkan {
     next_id: u32,
     /// Whether a pass has completed, so that there is something to read.
     rendered: bool,
+    /// What the last completed scene pass left to read.
+    read_as: Option<Readback>,
 }
 
 impl Vulkan {
@@ -151,6 +164,20 @@ impl Vulkan {
         // SAFETY: `physical` belongs to `instance`.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
 
+        // A blit from the colour target's format to 8-bit sRGB is the
+        // device's own conversion; one that cannot do it is not asked to.
+        // SAFETY: `physical` belongs to `instance`.
+        let converts = unsafe {
+            instance
+                .get_physical_device_format_properties(physical, COLOUR)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::BLIT_SRC)
+                && instance
+                    .get_physical_device_format_properties(physical, SHOWN)
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST)
+        };
+
         // From here every handle lives in `this`, whose drop releases
         // whatever was created before a failure; null handles are skipped.
         let mut this = Self {
@@ -180,6 +207,10 @@ impl Vulkan {
             white: 0,
             colour_out: Buffer::default(),
             visibility_out: Buffer::default(),
+            readback: Readback::Check,
+            converts,
+            shown: Image::default(),
+            shown_out: Buffer::default(),
             pool: vk::CommandPool::null(),
             commands: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -187,6 +218,7 @@ impl Vulkan {
             pipelines: HashMap::new(),
             next_id: 1,
             rendered: false,
+            read_as: None,
         };
         this.build_target(family)?;
         Ok(this)
@@ -432,6 +464,22 @@ impl Vulkan {
         let made = self.host_buffer(pixels * 8, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
         self.visibility_out = buffer;
         made?;
+        if self.converts {
+            let mut image = Image::default();
+            let made = self.image(
+                self.extent,
+                SHOWN,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::ImageAspectFlags::COLOR,
+                &mut image,
+            );
+            self.shown = image;
+            made?;
+            let mut buffer = Buffer::default();
+            let made = self.host_buffer(pixels * 4, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
+            self.shown_out = buffer;
+            made?;
+        }
 
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -908,11 +956,93 @@ impl Vulkan {
                 device.cmd_draw_indexed(commands, draw.index_count, 1, 0, 0, 0);
             }
             device.cmd_end_render_pass(commands);
-            if !pipeline.shadow {
-                for (image, out) in [
-                    (self.colour.image, self.colour_out.buffer),
-                    (self.visibility.image, self.visibility_out.buffer),
-                ] {
+            if !pipeline.shadow && self.readback == Readback::Shown && self.converts {
+                let layers = vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                // Both extents are checked at construction to be at most
+                // MAX_EXTENT, far inside an i32.
+                let corner = vk::Offset3D {
+                    x: self.extent.width as i32,
+                    y: self.extent.height as i32,
+                    z: 1,
+                };
+                let both = [vk::Offset3D::default(), corner];
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets(both)
+                    .dst_subresource(layers)
+                    .dst_offsets(both);
+                // Every pixel is written, so what the image held is dropped.
+                let to_fill = vk::ImageMemoryBarrier::default()
+                    .image(self.shown.image)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(range)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                let to_read = vk::ImageMemoryBarrier::default()
+                    .image(self.shown.image)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_fill],
+                );
+                device.cmd_blit_image(
+                    commands,
+                    self.colour.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.shown.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::NEAREST,
+                );
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_read],
+                );
+                device.cmd_copy_image_to_buffer(
+                    commands,
+                    self.shown.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.shown_out.buffer,
+                    &[whole],
+                );
+            } else if !pipeline.shadow {
+                // A frame for a check is read whole; one only shown, on a
+                // device that does not convert, as its colour alone.
+                let visibility = (self.readback == Readback::Check)
+                    .then_some((self.visibility.image, self.visibility_out.buffer));
+                for (image, out) in
+                    [Some((self.colour.image, self.colour_out.buffer)), visibility].into_iter().flatten()
+                {
                     device.cmd_copy_image_to_buffer(
                         commands,
                         image,
@@ -930,6 +1060,28 @@ impl Vulkan {
             device
                 .wait_for_fences(&[self.fence], true, PASS_TIMEOUT_NS)
                 .map_err(failed("wait for the pass"))?;
+        }
+        Ok(())
+    }
+
+    /// Copy a readback buffer out as it is: bytes in the image's order.
+    fn read_bytes(&self, from: Buffer, out: &mut Vec<u8>) -> Result<()> {
+        if !self.rendered {
+            return Err(Error::Invalid("nothing rendered"));
+        }
+        let bytes = usize::try_from(from.bytes).map_err(|_| Error::Invalid("readback size"))?;
+        out.clear();
+        out.resize(bytes, 0);
+        // SAFETY: the memory is host-visible, `from.bytes` long and not
+        // mapped elsewhere; the pass that wrote it has completed. The copy
+        // stays inside both the mapping and `out`.
+        unsafe {
+            let mapped = self
+                .device
+                .map_memory(from.memory, 0, from.bytes, vk::MemoryMapFlags::empty())
+                .map_err(failed("map readback"))?;
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), bytes);
+            self.device.unmap_memory(from.memory);
         }
         Ok(())
     }
@@ -1233,12 +1385,16 @@ impl Device for Vulkan {
             }
         } else {
             self.rendered = result.is_ok();
+            self.read_as = result.is_ok().then_some(self.readback);
         }
         self.pipelines.insert(pass.pipeline.0, pipeline);
         result
     }
 
     fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
+        if self.read_as == Some(Readback::Shown) && self.converts {
+            return Err(Error::Invalid("the last pass kept its colour as shown bytes only"));
+        }
         let words = self.read(self.colour_out)?;
         Ok(words
             .chunks_exact(4)
@@ -1247,8 +1403,23 @@ impl Device for Vulkan {
     }
 
     fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>> {
+        if self.read_as != Some(Readback::Check) {
+            return Err(Error::Invalid("the last pass kept no visibility"));
+        }
         let words = self.read(self.visibility_out)?;
         Ok(words.chunks_exact(2).map(|px| [px[0], px[1]]).collect())
+    }
+
+    fn set_readback(&mut self, readback: Readback) {
+        self.readback = readback;
+    }
+
+    fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        if self.read_as == Some(Readback::Shown) && self.converts {
+            return self.read_bytes(self.shown_out, out);
+        }
+        let colour = self.read_colour()?;
+        crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))
     }
 }
 
@@ -1312,13 +1483,13 @@ impl Drop for Vulkan {
             self.device.free_memory(self.frame_constants.memory, None);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
-            for buffer in [self.colour_out, self.visibility_out] {
+            for buffer in [self.colour_out, self.visibility_out, self.shown_out] {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
             }
             self.device.destroy_framebuffer(self.framebuffer, None);
             self.device.destroy_render_pass(self.render_pass, None);
-            for image in [self.colour, self.visibility, self.depth] {
+            for image in [self.colour, self.visibility, self.depth, self.shown] {
                 self.device.destroy_image_view(image.view, None);
                 self.device.destroy_image(image.image, None);
                 self.device.free_memory(image.memory, None);

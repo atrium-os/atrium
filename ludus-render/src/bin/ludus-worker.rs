@@ -329,12 +329,18 @@ fn main() -> io::Result<()> {
     };
     let mut last: Option<Vec<[f32; 4]>> = None;
     let keep = opts.contains_key("--dump-last");
+    // A frame that is only shown is read back as it is shown; one that is
+    // kept for a check or a dump, as drawn and with its visibility.
+    if display.is_some() && !keep {
+        renderer.set_readback(ludus_render::device::Readback::Shown);
+    }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
         }
         match display.as_mut() {
-            Some(display) => display.present(&frame.colour),
+            Some(display) if keep => display.present(&frame.colour),
+            Some(display) => display.present_shown(&frame.shown),
             None => Ok(()),
         }
     })?;

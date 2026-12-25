@@ -1391,6 +1391,16 @@ What is still not as it will ship:
   (one run; not a measurement). Evidence on girivs-ubuntu:
   `~/atrium-vm/evidence/ludus-2026-12-25/igpu-17/`; the two runs before
   it (igpu-15, igpu-16) found the door faults fixed here.
+- **What is read back.** A frame that is only shown is read back as it
+  is shown (`Readback::Shown`): the worker blits the 32-bit float colour
+  target to an 8-bit sRGB image on the device and copies that out, a
+  quarter of the bytes, and copies no visibility. A device that cannot
+  blit between the two formats is read as colour and encoded on the
+  host. A worker asked for a dump (`--dump-last`), and every check
+  against the reference, keeps `Readback::Check`: colour as drawn and
+  visibility. The M1 check holds the shown bytes to the host's encoding
+  of the drawn colour within one step. Not yet timed on the iGPU, and
+  not yet run through Atrium's own driver.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
