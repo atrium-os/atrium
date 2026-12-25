@@ -1672,6 +1672,10 @@ pub struct RenderPassBuilder {
     last_z_clamp_viewport: bool,
     last_depth_clamp_zero_one: bool,
     gfx10: bool,
+    /// GFX10.3 packs each face's reference, compare mask and write mask
+    /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
+    /// dynamic update of one field rewrites the others unchanged.
+    gfx10_stencil: [[u8; 3]; 2],
 }
 
 impl Default for RenderPassBuilder {
@@ -1724,6 +1728,7 @@ impl RenderPassBuilder {
             last_z_clamp_viewport: true,
             last_depth_clamp_zero_one: false,
             gfx10: false,
+            gfx10_stencil: [[0; 3]; 2],
         }
     }
 
@@ -2902,15 +2907,6 @@ impl RenderPassBuilder {
 
     /// Apply any subset of [`DynamicState`] updates inside an active render pass.
     pub fn set_dynamic_state(&mut self, dyn_state: &DynamicState) -> Result<&mut Self, &'static str> {
-        if self.gfx10
-            && (dyn_state.depth_bias.is_some()
-                || dyn_state.stencil_reference.is_some()
-                || dyn_state.stencil_compare_mask.is_some()
-                || dyn_state.stencil_write_mask.is_some()
-                || dyn_state.depth_bounds.is_some())
-        {
-            return Err("depth/stencil dynamic state is not implemented for RDNA2 (gfx1036) yet");
-        }
         if !self.in_render_pass {
             return Err("set_dynamic_state called outside render pass");
         }
@@ -2951,6 +2947,29 @@ impl RenderPassBuilder {
         }
         if dyn_state.depth_bias.is_some() {
             self.emit_depth_bias(dyn_state.depth_bias, self.depth_format);
+        }
+        if self.gfx10 {
+            let st = &mut self.gfx10_stencil;
+            for (field, v) in [
+                (0, dyn_state.stencil_reference),
+                (1, dyn_state.stencil_compare_mask),
+                (2, dyn_state.stencil_write_mask),
+            ] {
+                if let Some((front, back)) = v {
+                    st[0][field] = front;
+                    st[1][field] = back;
+                }
+            }
+            if dyn_state.stencil_reference.is_some()
+                || dyn_state.stencil_compare_mask.is_some()
+                || dyn_state.stencil_write_mask.is_some()
+            {
+                self.gfx10_emit_stencil_refmask();
+            }
+            if let Some((min_z, max_z)) = dyn_state.depth_bounds {
+                self.gfx10_depth_bounds(min_z, max_z);
+            }
+            return Ok(self);
         }
         if let Some((front, back)) = dyn_state.stencil_reference {
             self.g

@@ -303,6 +303,41 @@ fn main() -> std::process::ExitCode {
         None).expect("view") };
     println!("color_img + view (8x8 R8G8B8A8)   -> OK");
 
+    // ── Stencil attachment: Vulkan tests stencil only against a
+    // stencil attachment, so the pass has a D32_SFLOAT_S8_UINT one,
+    // cleared to 0.
+    let ds_fmt = vk::Format::D32_SFLOAT_S8_UINT;
+    let ds_img = unsafe { device.create_image(
+        &vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(ds_fmt)
+            .extent(vk::Extent3D { width: W, height: H, depth: 1 })
+            .mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED),
+        None).expect("ds_img") };
+    let dsreq = unsafe { device.get_image_memory_requirements(ds_img) };
+    let dsmt  = unsafe { find_memory_type(&instance, pd, dsreq.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL) };
+    let ds_mem = unsafe { device.allocate_memory(
+        &vk::MemoryAllocateInfo::default().allocation_size(dsreq.size).memory_type_index(dsmt),
+        None).expect("ds_mem") };
+    unsafe { device.bind_image_memory(ds_img, ds_mem, 0).expect("bind ds"); }
+    let ds_view = unsafe { device.create_image_view(
+        &vk::ImageViewCreateInfo::default()
+            .image(ds_img)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(ds_fmt)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                base_mip_level: 0, level_count: 1,
+                base_array_layer: 0, layer_count: 1,
+            }),
+        None).expect("ds_view") };
+
     // ── Render pass + framebuffer. ──────────────────────────────
     let color_att = vk::AttachmentDescription::default()
         .format(vk::Format::R8G8B8A8_UNORM)
@@ -313,21 +348,34 @@ fn main() -> std::process::ExitCode {
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-    let atts = [color_att];
+    let ds_att = vk::AttachmentDescription::default()
+        .format(ds_fmt)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    let atts = [color_att, ds_att];
+    let ds_ref = vk::AttachmentReference::default()
+        .attachment(1)
+        .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     let color_ref = vk::AttachmentReference::default()
         .attachment(0)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
     let color_refs = [color_ref];
     let subpass = vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(&color_refs);
+        .color_attachments(&color_refs)
+        .depth_stencil_attachment(&ds_ref);
     let subpasses = [subpass];
     let render_pass = unsafe { device.create_render_pass(
         &vk::RenderPassCreateInfo::default()
             .attachments(&atts)
             .subpasses(&subpasses),
         None).expect("render_pass") };
-    let fb_atts = [color_view];
+    let fb_atts = [color_view, ds_view];
     let framebuffer = unsafe { device.create_framebuffer(
         &vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -434,7 +482,8 @@ fn main() -> std::process::ExitCode {
 
     unsafe { device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin"); }
     let clear = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 0.0] } };
-    let clears = [clear];
+    let ds_clear = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
+    let clears = [clear, ds_clear];
     unsafe {
         device.cmd_begin_render_pass(cb,
             &vk::RenderPassBeginInfo::default()
@@ -551,6 +600,9 @@ fn main() -> std::process::ExitCode {
         device.destroy_render_pass(render_pass, None);
         device.destroy_image_view(color_view, None);
         device.destroy_image(color_img, None);
+        device.destroy_image_view(ds_view, None);
+        device.destroy_image(ds_img, None);
+        device.free_memory(ds_mem, None);
         device.free_memory(imem, None);
         device.destroy_buffer(vbuf, None);
         device.free_memory(vmem, None);

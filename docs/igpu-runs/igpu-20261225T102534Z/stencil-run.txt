@@ -1,0 +1,20 @@
+loader_graphics_stencil | exit 0 | PASS: stencil mask gated pass-2 blue to the pass-1 region
+loader_graphics_stencil_dynamic | exit 0 | PASS: dynamic stencil state drove the two-pass mask correctly
+unloaded
+render + copy + WaitIdle          -> OK
+pixel(3,3) inside  stencil mask -> [0, 0, 255, 255] (want blue [0, 0, 255, 255])
+pixel(0,0) outside stencil mask -> [0, 0, 0, 0] (want clear [0, 0, 0, 0])
+PASS: stencil mask gated pass-2 blue to the pass-1 region
+render + copy + WaitIdle          -> OK
+pixel(3,3) inside  stencil mask -> [0, 0, 255, 255] (want blue [0, 0, 255, 255])
+pixel(0,0) outside stencil mask -> [0, 0, 0, 0] (want clear [0, 0, 0, 0])
+PASS: dynamic stencil state drove the two-pass mask correctly
+55
+loader_graphics_fragdepth | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): set_pipeline failed: pixel s
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource Non
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource N
+loader_smoke | exit 0 | 
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+a09c7c6ba2e7d8131f48afab67f41cfd

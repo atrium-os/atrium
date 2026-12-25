@@ -1442,6 +1442,17 @@ idle), so the timings below run at the top clock:
 `rdna4_perf_parity_bench` medians W1 delta ~1238 us, W2 130-131 us
 (~257 GFLOP/s), W5 2054-2075 us, W3 7813-7819 us (guest, 4 vCPUs).
 
+Stencil (`igpu-20261225T102534Z`, 55 of 60 pass): a D32_SFLOAT_S8_UINT
+target's 8-bit stencil plane is bound as `STENCIL_8` with the depth
+plane's `SW_64KB_Z_X` (only the DB touches it; clears are a DMA fill),
+`DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` take the faces' funcs and ops,
+and GFX10.3's packed `DB_STENCILREFMASK`/`_BF` are rewritten whole from
+the last reference, compare and write masks on every dynamic update.
+Without a stencil plane the test is off (as Vulkan says), and D24S8 is
+refused. `loader_graphics_stencil` and `_stencil_dynamic` tested stencil
+with no stencil attachment; they now render into a D32S8 one and pass. A
+stencil copy through an R8 view of the tiled plane is still refused.
+
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root
