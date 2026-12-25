@@ -1153,6 +1153,243 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   notes what every `deliver` was given and the harness compares it with what is
   due to that thread, an error with no words.
 
+## 4i. The message buffer (kernel spec §6.1.3; built 2026-12-24)
+
+- **A fourth slot.** A thread object has four slots (`thread::SLOTS`,
+  `thread::BUFFER` the last); every word of the thread after them moved up by
+  16. `Kernel::set_buffer` puts a child copy of the frame capability there
+  with read and write and without the owner's right, after ending the thread's
+  wait. The frame must be an ordinary 4 KiB frame: no device frame, not the
+  page the kernel publishes, not sealed, no executable mapping (`Busy` while
+  one is still being removed on some core).
+- **Counted as a writer.** While the slot holds it the frame's count of
+  writable mappings is one higher, so `Seal` answers `MappingConflict` and a
+  mapping to execute is refused. Emptying the slot (delete, revoke, the
+  thread's destruction, a new buffer) takes the count down in `bereave`. That
+  slot's loss ends no wait and no revoke of the thread's (`set_own`).
+- **Whose slot it is.** The slot's word 9 names the thread and has a bit of
+  its own, `slot::HELD_BUFFER` (bit 54, which no record of a mapping uses).
+  `handle::holder` reads a frame slot's word as a thread's link only with
+  that bit; without it the word is a mapping's and the slot is nobody's own,
+  whatever the word holds (review finding C-IPC-3: the first build inferred
+  the kind from "no access recorded", and any such word that named no thread
+  would have stopped the kernel on a delete).
+- **Reading it.** `Kernel::buffer_word(thread, word)` reads one word of the
+  thread's buffer through the frame's place in memory, `None` with no buffer.
+  The kernel keeps the frame's address nowhere; it is found through the slot
+  at each use, under the lock.
+- **The words of a message.** `sendable` splits a message into the six words
+  the thread object carries and the count beyond them, from the header alone.
+  `sends_words` judges the sender, `takes_words` the receiver, both in the
+  pass that can still refuse; `copy_words(from, to, beyond)` is in the pass
+  that cannot, one read and one store a word, nothing when both are one frame.
+  `call_until`, `send_now` and `reply` are told who sends; `recv_until`
+  judges and copies for a caller it finds queued.
+- **How it is checked.** The model has the buffer and whether a message is
+  long, no words. The lockstep harness writes a pattern that names sender and
+  message into the sender's buffer before each long message, keeps its own
+  copy of every buffer, and after every step compares each buffer frame word
+  for word with what should be there (`compare_buffers`): the words that went,
+  and nothing else written. Walks with and without cores must each see a long
+  message copied at a direct meeting, one taken from a queue, a long answer,
+  and a pair that shares one frame. A refused call must leave every word of
+  the kernel's memory as it was, buffers included. 16 planted faults, 16
+  found, among them the count read again from the sender's buffer at the
+  meeting and the words copied the wrong way.
+
+## 4j. Faults as messages (kernel spec §4.3a; built 2026-12-24)
+
+- **Two words of the thread.** `thread::FAULT_AT` is the slot address its
+  faults are reported through; `thread::FAULTS` has the count in its low 32
+  bits, a bit for "an address is set" and a bit for "the wait this thread is
+  in is a fault's". `Kernel::set_fault_endpoint` writes the first two and
+  looks nothing up; `faults_of` and `fault_wait` read them.
+- **`Kernel::faulted(thread, budget, message)`.** For a thread a core runs.
+  It counts, writes the count into the message's fifth word, and makes a call
+  for the thread through `call_as`, the body `call_until` shares, with no
+  deadline, nothing given and nothing accepted. A refusal of that call (no
+  root, nothing at the address, another kind, no send right, memory under a
+  revoke) stops the thread: its revoke is given up, it is no longer started,
+  it has no answer and no message. `Preempted` leaves it as it was, the count
+  too.
+- **No answer on any end.** `cancel_wait`, the meeting in `recv_until` that
+  sends a caller away, and `reply` leave the thread's answer empty when the
+  mark is set, and `reply` then copies no word and moves no capability (the
+  server is told `WithoutCapabilities` if it sent any). `leave_place` clears
+  the mark; the meeting sets it again on the wait at the Reply object.
+- **How it is checked.** The model has the same step (`State::faulted`) and
+  the mark on its two waits; its invariant says a fault's wait gives and
+  takes nothing, is not long and has no deadline. The lockstep harness
+  compares address, count and mark of every thread after every step, and
+  that a thread which waits in nothing and is owed nothing carries no
+  message. The walk `faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both`
+  mixes faults, resumes, changes of the address and a revoke of all memory a
+  step at a time into the walk of calls and receives. 17 planted faults
+  found, after two lines that no test could tell from their absence were
+  removed (a second refusal of capabilities in `reply`, a second clearing of
+  the address on detach).
+- **A new root forgets the address** (C-F-2): `set_root` clears it in the
+  step that sets the root, in the model too; the walk sets roots again and
+  must see an address forgotten. Two more planted faults found.
+- **Registers** (kernel spec §4.3b): `read_registers` and `write_registers`
+  take a thread that is not started or is in a fault's wait; the write drops
+  the answer and the message of a thread that is not started (S-1f).
+  `buffer_store` writes one word of a thread's buffer for an answer longer
+  than the registers. None of this is in the model.
+
+## 4k. A receiver bound to a notification (2026-12-25)
+
+Kernel spec §6.3a. In the model (`wait.rs`, `notify.rs`, `threads.rs`) and here,
+compared in lockstep.
+
+- **Words.** A thread keeps the address it is bound by (`BOUND_AT`, with a flag
+  in the word of its fault count) and, while it waits to receive, the header of
+  the notification it listens to (`LISTENS`); that notification names the
+  thread as its waiter. `Header::waiter` and `Header::listens` each read both
+  ends. In the model the wait `Receiving` carries the notification and the
+  name it is listened by.
+- **One place to let go.** `stop_listening` frees the notification's place and
+  the thread's word. `leave_place` calls it for a receiver, so every end of a
+  receive goes through it; `bind_notification` calls it and leaves the receive
+  standing.
+- **A signal** takes whichever wait the waiter is in out by `leave`, and for a
+  receiver writes the message `Message::NOTIFIED` (the kernel's mark, no word)
+  beside the answer, which the way out of the kernel puts in the header
+  register as it does a message's header.
+- **A receive** follows the address after its own checks and before it looks at
+  the queue (`listens_at`): the bits, if any, are the answer (`hears_bits`),
+  unless the thread's last receive was answered so (`HEARD`, a flag in the word
+  of its fault count; `Kernel::heard_last`): then the callers are looked at
+  first and the bits answer only if none is met (C-N-3). `AlreadyBound`
+  for a place another thread holds rightly. Before it waits it sends away a
+  holder that can no longer be served, as `Wait` does.
+- **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`,
+  or by the bound address for a receiver.
+- **Compared:** after every step each thread's bound address and what it
+  listens to, each notification's waiter from both ends, and what a thread
+  woken that way is to find in its registers (the harness tells the mock
+  hardware to expect the mark and no word). The walk
+  `receivers_bound_to_a_notification_among_three_cores_go_alike_in_both` binds,
+  unbinds, binds to what is no notification, sets roots again, deletes the
+  notification and makes it again, among calls, receives, signals and waits
+  with deadlines; it must see a receive ended by a signal, one answered at
+  once, one met by a caller, one unbound while it waited, one let go as the
+  notification went, one timed out. 21 of 21 planted faults found (10 in the
+  model by its test, 10 here by the walk, one in the entry by the host test).
+
+## 4l. Lending a SchedContext over a call (2026-12-25; step 1)
+
+Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
+`ready.rs`, `joined.rs`) and here (`lend.rs`, hooks in `wait.rs`,
+`threads.rs`, `ready.rs`, `clock.rs`, `cores.rs`), compared in lockstep.
+
+- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH`. Reply
+  object: `LENT` (the SchedContext) and `OUTER` (the Reply object below). All
+  are cleared by the step that ends the lending, so none outlives the object
+  it names; the model keeps birth stamps beside the names and its invariants
+  check the chain (its length is the depth; each Reply object in it names the
+  SchedContext and holds a caller that waits for the answer; no Reply object
+  outside it names the SchedContext).
+- **`lend_fit`, `lend`.** The depth is checked with the other checks of the
+  caller's side at both places a meeting is made. `lend` runs after the Reply
+  object holds the caller and before the receiver is made ready, so the
+  receiver is queued on the core of the time it now has.
+- **`unlend`.** Called wherever a Reply object lets its caller go: one place
+  in the kernel (`leave_place`, the arm of a thread that waits for an answer),
+  two in the model (`end_wait`, `reply_from`). It walks from the top of the
+  stack down to this Reply object (at most eight), takes the SchedContext from
+  its holder (off the ready queue, its deadline left on that core) and binds
+  it to the caller if that is a live thread with none.
+- **`recall`.** `detach_thread` of a lent SchedContext first cancels the call
+  of the bottom Reply object's caller (found by walking `OUTER`, at most
+  eight).
+- **`may_receive`.** A receive is allowed for a thread that lacks only a
+  SchedContext.
+- **The lender's deadline.** `lend` leaves the lender's deadline on the core of
+  the SchedContext; `lenders_follow`, called where a core takes a thread to
+  run (`take`, and the tests' `dispatch`; `run_thread` in the joined model),
+  moves the lenders' deadlines to that core. Not at `configure_sched_on`: a
+  thread whose time is moved runs on where it is (C-S1-2), and a timer on the
+  new core that ended a lender's call would take the time from a thread
+  another core runs, with no record (C-L-5; the joined model's `RunsStopped`
+  found it once the walk mixed in the other calls of a core). `expire` on a core calls
+  `own_stops` before it settles what the core runs: the timer's entry may have
+  taken the time from the thread this very core runs. The joined model's
+  `Expire` step does the same, and its invariant `RunsStopped` is what found
+  the need.
+- **Longest hold.** Each of the three walks is bounded by `MAX_LEND_DEPTH`.
+- **Not built here.** The reserve is §4m; `ReplyRecv` as one step of the joined model (the traps do it; the walk
+  replies and receives in two steps).
+- **The walk** (`passive_servers_among_three_cores_go_alike_in_both`) must
+  see: time lent, lent two deep, lent and bound to nobody (the holder
+  deleted), lent time moved to another core, time lent to a thread whose
+  registers another core still had, and translations forgotten (it maps and
+  unmaps in the servers' address space among the rest).
+- **Registers and a change of core.** One word per core names the thread
+  whose registers it has, and the hardware layer saves and loads the general
+  and the extended registers together under it; `take` does not run a thread
+  whose registers another core has (C-S1-2). With lending that gate decides
+  only in the corner its own directed test builds: an idle core has saved,
+  and every other way is a record the old core answers first.
+
+## 4m. The reserve (2026-12-25; step 2 of passive servers)
+
+Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
+`ready.rs`, `wait.rs` and `threads.rs`.
+
+- **Words.** `thread::RESERVE` names the thread's reserve and
+  `sched::RESERVE` the thread a SchedContext is the reserve of; both ends are
+  written together (`set_reserve`, `clear_reserve`, and the destruction of
+  either object in `detach_thread`). `Kernel::reserve_of` reads either end
+  for checkers.
+- **The rule in one place.** `requeue` begins with `reserve_fits`: a live
+  thread with a reserve, no SchedContext and no wait is bound to the reserve.
+  Every loss of time and every end of a wait already comes to `requeue`, so
+  no caller knows about reserves. The model does the same from `woke`,
+  `unlend`, `detach_thread` and `set_reserve`, and its invariant says it: a
+  live thread with a reserve has a SchedContext or a wait; a thread that
+  waits to receive does not hold its reserve; a reserve is never lent and is
+  bound to its own thread or to nobody.
+- **Off.** `reserve_rests` after `give_up` where a receive comes to wait, and
+  in `lend` before a caller's time is bound. The thread's deadline stays on
+  the reserve's core (`timer_stays`), as at any unbinding.
+- **Lending decided.** `lend_fit` and `lend` treat a receiver on its reserve
+  as one without time (so the depth limit applies to it), and a caller on its
+  reserve as one with nothing to lend: `NotConfigured` if the receiver has no
+  time at all, a meeting without lending otherwise.
+- **A SchedContext taken from a thread** in `detach_thread` ends with
+  `out_of_time`, not `requeue`: lent time that is called back comes to its
+  lender and can be taken from it in the same entry, and a queue joined and
+  left in one entry must not count as gained, or an idle core is woken for
+  nothing. The walk found this (the two sides disagreed on which core was
+  told), and finds it again when the line is put back, at four times the
+  length the walks had: the walks that lend time are that long now.
+- **Longest hold.** Nothing here walks: each step is a fixed number of word
+  writes. The step that takes a thread to run moves the deadlines of at most
+  `MAX_LEND_DEPTH` (8) lenders to the core, a removal and an insertion in a
+  timer tree each; that is counted in the bound of `take`.
+- **The walks.** `reserves_among_three_cores_go_alike_in_both` must see a
+  thread on its reserve and, of the calls such a thread makes, a receive that
+  came to wait, one that met a lending caller, one where that caller's time
+  was on another core, and a call refused. The passive walk now also counts
+  a holder of moved time that is only queued on its new core while its
+  lender's deadline is still on the old one (the state finding C-L-5 was
+  about). `a_reserve_is_set_used_and_taken_alike_in_both` goes step by step.
+- **Not built.** The timeout message or a signal a server can poll (finding
+  C-L-4); `ReplyRecv` as one step of the joined model.
+
+## 4n. What a Reply object says of its caller (2026-12-25)
+
+Kernel spec §6.2c. Two words of the Reply object, `reply::MET` and
+`reply::ANSWERED`: one more meeting where the object comes to hold a caller
+(`held_for_answer`, the one place), one more answer where `reply` lets the
+caller go. `Kernel::reply_meeting` answers the count of meetings if the
+thread the object holds waits for an answer, else 0; `Kernel::reply_lost`
+answers meetings less answers, less one if a caller is held now. Both read
+through a capability with the read right and write nothing. A new Reply
+object is zeroed memory, so it counts from the start. The lockstep runs
+compare both words of every Reply object with the model's after every step.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

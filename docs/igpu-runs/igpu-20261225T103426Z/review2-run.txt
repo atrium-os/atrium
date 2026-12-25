@@ -1,0 +1,27 @@
+loader_graphics_stencil_faces | exit 0 | PASS: front and back stencil ops, a partial write mask and depth_fail ZERO all landed
+loader_graphics_depth_bias_dynamic | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_fragdepth | exit 0 | PASS: gl_FragDepth drove a late depth test (left passes, right fails)
+SWEEP: 3 of 3 exit 0, 0 do not
+unloaded
+vkCreateGraphicsPipelines x5     -> OK
+readback buffer (256B) + 0xCD seed -> OK
+render + copy + WaitIdle          -> OK
+pixel(2,1) left -> [0, 255, 0, 255], pixel(12,1) right -> [0, 0, 255, 255], pixel(2,5) left band -> [0, 0, 255, 255]
+PASS: front and back stencil ops, a partial write mask and depth_fail ZERO all landed
+bootstrap                          -> OK
+color + depth attachments          -> OK
+pixel(3,3) = [255, 51, 51, 255]  (want red [255, 51, 51, 255], NOT green [51, 255, 51, 255])
+PASS: depth bias pushed front triangle past back; back wins the LESS test
+y=5: (  0,255,  0) (  0,255,  0) (  0,255,  0) (  0,255,  0) (  0,  0,  0) (  0,  0,  0) (  0,  0,  0) (  0,  0,  0) 
+y=6: (  0,255,  0) (  0,255,  0) (  0,255,  0) (  0,255,  0) (  0,  0,  0) (  0,  0,  0) (  0,  0,  0) (  0,  0,  0) 
+y=7: (  0,255,  0) (  0,255,  0) (  0,255,  0) (  0,255,  0) (  0,  0,  0) (  0,  0,  0) (  0,  0,  0) (  0,  0,  0) 
+left col green(0..3,y4)=true  right col black(5..8,y4)=true
+PASS: gl_FragDepth drove a late depth test (left passes, right fails)
+SWEEP: 59 of 62 exit 0, 3 do not
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource Non
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource N
+SWEEP: 59 of 62 exit 0, 3 do not
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+a09c7c6ba2e7d8131f48afab67f41cfd

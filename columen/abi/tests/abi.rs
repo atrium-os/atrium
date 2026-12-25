@@ -53,6 +53,14 @@ fn every_number_names_one_thing_and_decodes_back() {
     for raw in [0x1_0000, u64::MAX, 1 << 32, (1 << 63) | 3] {
         assert_eq!(Trap::from_raw(raw), None);
     }
+    // The kernel's marks in a header are no program's to send: a
+    // receiver that sees one knows who wrote it (spec §6.3a, §4.3a).
+    for mark in [columen_abi::NOTIFIED, columen_abi::FAULT_REPORT] {
+        for with in [0, 1, 0x77, 0x0001_0003] {
+            assert_eq!(MessageInfo::from_raw(mark | with), None);
+        }
+    }
+    assert_eq!(columen_abi::NOTIFIED, 1 << 33);
     // 0 is success, so it is never an error.
     assert_eq!(Error::from_raw(0), None);
     assert_eq!(ObjectType::from_raw(0), None);
@@ -75,8 +83,10 @@ fn a_method_number_holds_its_object_type() {
         let expected: Vec<u8> = (0..u8::try_from(lows.len()).unwrap()).collect();
         assert_eq!(lows, expected, "object {object}");
     }
-    // Endpoints, notifications and replies have no methods: a Call on an
-    // endpoint is a message, and the others are used by their own traps.
+    // Endpoints and notifications have no methods: a Call on an
+    // endpoint is a message, and a notification is used by its own
+    // traps. (A Reply object is used by its traps too, and answers
+    // two questions about its caller.)
     let with_methods: HashSet<_> = Method::ALL.iter().map(|m| m.object()).collect();
     let without: Vec<_> = ObjectType::ALL
         .iter()
@@ -87,7 +97,6 @@ fn a_method_number_holds_its_object_type() {
         [
             &ObjectType::Endpoint,
             &ObjectType::Notification,
-            &ObjectType::Reply,
             // A device is named in a DMA domain's methods.
             &ObjectType::Device
         ]

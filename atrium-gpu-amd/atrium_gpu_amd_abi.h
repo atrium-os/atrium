@@ -113,6 +113,27 @@ struct atrium_gpu_queue_family_info {
 #define ATRIUM_GPU_FEAT_USER_QUEUES	(1u << 2)	/* mmap'd doorbell submit */
 #define ATRIUM_GPU_FEAT_SYNCOBJ		(1u << 3)	/* kqueue-able timeline */
 #define ATRIUM_GPU_FEAT_VM_BIND		(1u << 4)	/* bind apart from submit */
+/*
+ * A minted client's hang or fault is contained to it: a GPU reset its work
+ * causes is charged to its jail (no new queue or mint for a while) and never
+ * counts toward the driver giving the device up. Other clients still lose
+ * work that had not landed when the reset ran. A broker should mint for
+ * apps only where this is set.
+ */
+#define ATRIUM_GPU_FEAT_RESET_CHARGED	(1u << 5)
+/*
+ * Every CLIENT_OPEN for one jail_id shares one account: the quota bounds
+ * the app, not each descriptor.
+ */
+#define ATRIUM_GPU_FEAT_ACCOUNT_PER_JAIL (1u << 6)
+/*
+ * GPU caches cannot carry data between clients, or between the CPU and a
+ * client: the kernel invalidates the shared caches before every client IB
+ * on every queue (copy queues included) and writes them back and
+ * invalidates them before a client page goes back to the system, and pages
+ * the kernel writes for the GPU to read are mapped uncached.
+ */
+#define ATRIUM_GPU_FEAT_CACHE_ISOLATED	(1u << 7)
 
 /* Create a per-process GPU address space; the kernel returns it as an fd. */
 struct atrium_gpu_vm_create {
@@ -469,6 +490,7 @@ struct atrium_gpu_quota {
 
 #define ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES	0x1u
 #define ATRIUM_GPU_CLIENT_ALLOW_PERF		0x2u
+#define ATRIUM_GPU_CLIENT_OWNER_UID		0x4u	/* owner_uid is set */
 
 struct atrium_gpu_client_open {			/* on control_fd */
 	uint32_t	struct_size;
@@ -477,7 +499,12 @@ struct atrium_gpu_client_open {			/* on control_fd */
 	uint32_t	sched_weight;		/* 0 = default */
 	struct atrium_gpu_quota quota;		/* 0 = device default */
 	int32_t		out_device_fd;
-	uint32_t	_pad;
+	/*
+	 * The uid of the person whose app this client serves, with
+	 * CLIENT_OWNER_UID (else 0). A driver with FEAT_RESET_CHARGED charges
+	 * a reset this client causes to it as well as to jail_id.
+	 */
+	uint32_t	owner_uid;
 };
 
 struct atrium_gpu_set_quota {			/* on control_fd */

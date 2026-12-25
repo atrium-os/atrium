@@ -1,0 +1,345 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2_gfxoff.c — GFXOFF on the RDNA2 iGPU (GC 10.3.6, SMU 13.0.5): the
+ * SMU powers GFX down while it is idle and nothing holds it on
+ * (docs/spec/atrium-gpu-amd-rdna2.md §5, "GFXOFF").
+ *
+ * The RLC side is gfx_v10_0's for GC 10.3.6 (MIT): GFX clock gating and
+ * the CP's GUI idle signals (without them the RLC never powered GFX
+ * down), the save-restore machine on (gfx_v10_0_rlc_enable_srm),
+ * RLC_PG_CNTL.GFX_POWER_GATING_ENABLE
+ * with the RLC-SMU handshake left on (bit 23 clear), and a CGPG hysteresis
+ * of 0x4E20 refclks in RLC_PG_DELAY_3 (gfx_v10_cntl_power_gating), in RLC
+ * safe mode. The SMU side is smu_v13_0_gfx_off_control: AllowGfxOff and
+ * DisallowGfxOff.
+ *
+ * A GC register read or write while GFX is powered down can hang the
+ * APU, so the driver touches GC only while it holds GFX on, as
+ * amdgpu_gfx_off_ctrl does: the first hold sends DisallowGfxOff (the SMU
+ * powers GFX up and keeps it up), and 100 ms after the last hold goes
+ * AllowGfxOff is sent again. Every client entry point holds it
+ * (rdna2_fe.c FE_GATE), as do the service task's fault handling, a GPU
+ * reset and detach. Work already queued needs no hold: the SMU leaves
+ * GFX up while the CP is busy, and a doorbell wakes it.
+ *
+ * Off unless kenv hw.atrium_rdna2.gfxoff=1, and only with doorbells (the
+ * write-pointer polling fallback writes GC registers from the tick).
+ */
+#include "rdna2.h"
+#include "rdna2_gc.h"
+
+#define PPSMC_MSG_GetEnabledSmuFeatures	16
+#define PPSMC_MSG_AllowGfxOff		22
+#define PPSMC_MSG_DisallowGfxOff	23
+#define PPSMC_RESULT_OK			1
+#define FEATURE_GFXOFF_BIT		49	/* smu_v13_0_5_pmfw.h */
+/* gc_10_3_0_offset.h / _sh_mask.h, segment 1. */
+#define RLC_PG_CNTL			0x4c43
+#define RLC_PG_CNTL_GFX_PG_ENABLE	0x00000001u
+#define RLC_PG_CNTL_SMU_HANDSHAKE_OFF	0x00800000u
+#define RLC_PG_DELAY_3			0x4c78
+#define RLC_PG_DELAY_3_CGPG_HYST	0x4E20u	/* 16 bits on Vangogh RLC fw */
+#define RLC_SRM_CNTL			0x4c80
+#define RLC_SRM_CNTL_ENABLE		0x00000001u
+#define RLC_SRM_CNTL_AUTO_INCR		0x00000002u
+#define GFX_ALLOW_DELAY_MS		100	/* amdgpu's GFX_OFF_DELAY_ENABLE */
+/* SMUIO, segment 0: not a GC register, so readable while GFX is off. */
+#define SMUIO_GFX_MISC_CNTL		0x00c5
+
+/*
+ * SMUIO_GFX_MISC_CNTL raw (yellow carp keeps PWR_GFXOFF_STATUS in bits
+ * 2:1). This chip's SMUIO is 13.0.10, where it reads a constant 0x17
+ * with GFXOFF on or off: printed in the power sample, not relied on.
+ */
+uint32_t
+rdna2_smuio_gfx_misc(struct rdna2_softc *sc)
+{
+	uint64_t byte;
+	uint32_t v;
+
+	if (!sc->ip.smuio.present ||
+	    !rdna2_reg(&sc->ip.smuio, 0, SMUIO_GFX_MISC_CNTL, &byte) ||
+	    !rdna2_read_any(sc, byte, &v))
+		return (0xffffffff);
+	return (v);
+}
+
+static int
+gfx_msg(struct rdna2_softc *sc, uint32_t msg)
+{
+	uint32_t resp;
+	int err;
+
+	sx_xlock(&sc->smu_sx);
+	err = rdna2_smu_msg(sc, msg, 0, &resp);
+	sx_xunlock(&sc->smu_sx);
+	if (err == 0 && resp != PPSMC_RESULT_OK)
+		err = EIO;
+	if (err != 0)
+		device_printf(sc->dev, "gfxoff: SMU message %u: %d (response "
+		    "%#x)\n", msg, err, resp);
+	return (err);
+}
+
+/* GFX clock gating (gfx_v10_0_update_gfx_clock_gating), GC 10.3.6. */
+#define RLC_CGTT_MGCG_OVERRIDE		0x4c48	/* segment 1 */
+#define MGCG_OV_RLC_CGTT_SCLK		0x00000002u
+#define MGCG_OV_GFXIP_MGCG		0x00000004u
+#define MGCG_OV_GFXIP_CGCG		0x00000008u
+#define MGCG_OV_GFXIP_CGLS		0x00000010u
+#define MGCG_OV_GRBM_CGTT_SCLK		0x00000020u
+#define MGCG_OV_GFXIP_MGLS		0x00000040u
+#define MGCG_OV_GFXIP_GFX3D_CG		0x00000080u
+#define MGCG_OV_GFXIP_FGCG		0x00000100u
+#define MGCG_OV_ENABLE_CGTS_LEGACY	0x00010000u
+#define RLC_CLK_CNTL			0x5b31	/* segment 1 */
+#define RLC_CLK_SRAM_CLK_GATER_OV	0x00000100u
+#define CGTT_VGT_CLK_CTRL		0x5084	/* segment 1 */
+#define CGTT_IA_CLK_CTRL		0x5085
+#define CGTT_WD_CLK_CTRL		0x5086
+#define RLC_MEM_SLP_CNTL		0x4c06	/* segment 1 */
+#define CP_MEM_SLP_CNTL			0x1e19	/* segment 0 */
+#define MEM_LS_EN			0x00000001u
+#define RLC_CGCG_CGLS_CTRL		0x4c49	/* segment 1 */
+#define RLC_CGCG_CGLS_CTRL_3D		0x4cc5	/* segment 1 */
+#define CGCG_CGLS_ON			(0x36u << 8 | 0x0fu << 2 | 0x3u)
+#define CGCG_CGLS_EN			0x3u
+#define CP_INT_CNTL_RING0		0x1e0a	/* segment 0; RING1 next */
+/* CMP_BUSY, CNTX_BUSY, CNTX_EMPTY, GFX_IDLE: what the RLC idles GFX on. */
+#define CP_INT_GUI_IDLE			0x003c0000u
+#define CP_RB_WPTR_POLL_CNTL		0x0f62	/* segment 0 */
+#define WPTR_POLL_IDLE			(0x0090u << 16 | 0x0100u)
+
+static void
+gfx_cg(struct rdna2_softc *sc, bool on)
+{
+	const uint32_t mg = MGCG_OV_GRBM_CGTT_SCLK | MGCG_OV_RLC_CGTT_SCLK |
+	    MGCG_OV_GFXIP_MGCG | MGCG_OV_GFXIP_MGLS | MGCG_OV_GFXIP_FGCG |
+	    MGCG_OV_ENABLE_CGTS_LEGACY;
+	uint32_t ov;
+
+	if (on) {
+		/* Fine grain, then medium grain, then 3D and coarse grain. */
+		gc1_w(sc, RLC_CLK_CNTL, gc1_r(sc, RLC_CLK_CNTL) &
+		    ~RLC_CLK_SRAM_CLK_GATER_OV);
+		gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
+		gc1_w(sc, CGTT_WD_CLK_CTRL, 0xff000000);
+		gc1_w(sc, CGTT_VGT_CLK_CTRL, 0xff000000);
+		gc1_w(sc, CGTT_IA_CLK_CTRL, 0xff000000);
+		ov = gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE) & ~mg;
+		gc1_w(sc, RLC_CGTT_MGCG_OVERRIDE, ov);
+		gc1_w(sc, RLC_MEM_SLP_CNTL, gc1_r(sc, RLC_MEM_SLP_CNTL) |
+		    MEM_LS_EN);
+		gc_w(sc, CP_MEM_SLP_CNTL, gc_r(sc, CP_MEM_SLP_CNTL) | MEM_LS_EN);
+		ov &= ~(MGCG_OV_GFXIP_GFX3D_CG | MGCG_OV_GFXIP_CGCG |
+		    MGCG_OV_GFXIP_CGLS);
+		gc1_w(sc, RLC_CGTT_MGCG_OVERRIDE, ov);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL_3D, CGCG_CGLS_ON);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL, CGCG_CGLS_ON);
+		gc_w(sc, CP_RB_WPTR_POLL_CNTL, WPTR_POLL_IDLE);
+		/* gfx_v10_0_enable_gui_idle_interrupt, ME pipes 0 and 1. */
+		gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) |
+		    CP_INT_GUI_IDLE);
+		gc_w(sc, CP_INT_CNTL_RING0 + 1,
+		    gc_r(sc, CP_INT_CNTL_RING0 + 1) | CP_INT_GUI_IDLE);
+	} else {
+		gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) &
+		    ~CP_INT_GUI_IDLE);
+		gc_w(sc, CP_INT_CNTL_RING0 + 1,
+		    gc_r(sc, CP_INT_CNTL_RING0 + 1) & ~CP_INT_GUI_IDLE);
+		/* Coarse grain and 3D first, then medium and fine grain. */
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL, gc1_r(sc, RLC_CGCG_CGLS_CTRL) &
+		    ~CGCG_CGLS_EN);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL_3D,
+		    gc1_r(sc, RLC_CGCG_CGLS_CTRL_3D) & ~CGCG_CGLS_EN);
+		gc1_w(sc, RLC_CGTT_MGCG_OVERRIDE,
+		    gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE) | mg);
+		gc_w(sc, CP_MEM_SLP_CNTL, gc_r(sc, CP_MEM_SLP_CNTL) & ~MEM_LS_EN);
+		gc1_w(sc, RLC_MEM_SLP_CNTL, gc1_r(sc, RLC_MEM_SLP_CNTL) &
+		    ~MEM_LS_EN);
+		gc1_w(sc, RLC_CLK_CNTL, gc1_r(sc, RLC_CLK_CNTL) |
+		    RLC_CLK_SRAM_CLK_GATER_OV);
+	}
+}
+
+/*
+ * The RLC's clock and power gating, on or off (gfx_v10_0's clock gating,
+ * then gfx_v10_cntl_pg for 10.3.6), with the save-restore machine on.
+ * The RLC asks the SMU for GFXOFF only once coarse grain clock gating
+ * has gated GFX idle. GFX must be held on.
+ */
+void
+rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
+{
+	uint32_t pg;
+
+	mtx_lock(&sc->hq_mtx);
+	(void)rdna2_rlc_safe_mode(sc, true);
+	if (sc->gfxoff_cg && on)
+		gfx_cg(sc, true);
+	if (on)
+		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
+		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
+	pg = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_SMU_HANDSHAKE_OFF;
+	pg = on ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
+	    pg & ~RLC_PG_CNTL_GFX_PG_ENABLE;
+	gc1_w(sc, RLC_PG_CNTL, pg);
+	if (on)
+		gc1_w(sc, RLC_PG_DELAY_3, RLC_PG_DELAY_3_CGPG_HYST);
+	if (sc->gfxoff_cg && !on)
+		gfx_cg(sc, false);
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+}
+
+/* 100 ms after the last hold went: let the SMU power GFX down. */
+static void
+gfx_allow(void *arg, int pending __unused)
+{
+	struct rdna2_softc *sc = arg;
+
+	sx_xlock(&sc->gfx_sx);
+	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_allowed &&
+	    gfx_msg(sc, PPSMC_MSG_AllowGfxOff) == 0) {
+		sc->gfx_allowed = true;
+		sc->gfxoff_allows++;
+	}
+	sx_xunlock(&sc->gfx_sx);
+}
+
+/* Hold GFX on: after this, GC registers are safe to touch. Sleeps. */
+void
+rdna2_gfx_get(struct rdna2_softc *sc)
+{
+	if (!sc->gfxoff_on)
+		return;
+	sx_xlock(&sc->gfx_sx);
+	if (sc->gfx_holds++ == 0 && sc->gfx_allowed) {
+		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
+		if (gfx_msg(sc, PPSMC_MSG_DisallowGfxOff) == 0)
+			sc->gfxoff_wakes++;
+		sc->gfx_allowed = false;
+	}
+	sx_xunlock(&sc->gfx_sx);
+}
+
+void
+rdna2_gfx_put(struct rdna2_softc *sc)
+{
+	if (!sc->gfxoff_on)
+		return;
+	sx_xlock(&sc->gfx_sx);
+	KASSERT(sc->gfx_holds > 0, ("rdna2 gfx hold underflow"));
+	if (--sc->gfx_holds == 0 && sc->fe_tq != NULL)
+		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task,
+		    MAX(1, GFX_ALLOW_DELAY_MS * hz / 1000));
+	sx_xunlock(&sc->gfx_sx);
+}
+
+/* Is GFX held on (or GFXOFF not in use)? For reads that must not wake it. */
+bool
+rdna2_gfx_is_held(struct rdna2_softc *sc)
+{
+	return (!sc->gfxoff_on || sc->gfx_holds != 0 || !sc->gfx_allowed);
+}
+
+/*
+ * Turn GFXOFF on, once the client node runs (its taskqueue carries the
+ * allow task). Refused without doorbells, or if the SMU has no GFXOFF.
+ */
+int
+rdna2_gfxoff_start(struct rdna2_softc *sc)
+{
+	uint32_t resp, lo = 0, hi = 0;
+	int err;
+
+	if (sc->gfxoff_on || sc->fe_tq == NULL)
+		return (EINVAL);
+	if (!sc->db_on && sc->doorbell == NULL) {
+		device_printf(sc->dev, "gfxoff: needs doorbells; left off\n");
+		return (ENXIO);
+	}
+	sx_xlock(&sc->smu_sx);
+	err = rdna2_smu_msg_out(sc, PPSMC_MSG_GetEnabledSmuFeatures, 0,
+	    &resp, &lo);
+	if (err == 0 && resp == PPSMC_RESULT_OK)
+		err = rdna2_smu_msg_out(sc, PPSMC_MSG_GetEnabledSmuFeatures, 1,
+		    &resp, &hi);
+	sx_xunlock(&sc->smu_sx);
+	device_printf(sc->dev, "gfxoff: SMU features %#010x%08x (%d); GFXOFF "
+	    "%s; RLC_PG_CNTL %#x RLC_SRM_CNTL %#x\n", hi, lo, err,
+	    (hi >> (FEATURE_GFXOFF_BIT - 32)) & 1 ? "enabled" : "NOT enabled",
+	    gc1_r(sc, RLC_PG_CNTL), gc1_r(sc, RLC_SRM_CNTL));
+	if (err != 0 || resp != PPSMC_RESULT_OK ||
+	    ((hi >> (FEATURE_GFXOFF_BIT - 32)) & 1) == 0)
+		return (ENXIO);
+	/* kenv hw.atrium_rdna2.gfxoff_cg=0 leaves clock gating off. */
+	sc->gfxoff_cg = 1;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
+	sx_init(&sc->gfx_sx, "rdna2 gfx");
+	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
+	rdna2_gfxoff_rlc(sc, true);
+	device_printf(sc->dev, "gfxoff: RLC power gating on (RLC_PG_CNTL %#x "
+	    "RLC_SRM_CNTL %#x RLC_PG_DELAY_3 %#x); clock gating %s "
+	    "(RLC_CGTT_MGCG_OVERRIDE %#x RLC_CGCG_CGLS_CTRL %#x)\n",
+	    gc1_r(sc, RLC_PG_CNTL), gc1_r(sc, RLC_SRM_CNTL),
+	    gc1_r(sc, RLC_PG_DELAY_3), sc->gfxoff_cg ? "on" : "off",
+	    gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE), gc1_r(sc, RLC_CGCG_CGLS_CTRL));
+	sc->gfx_holds = 0;
+	sc->gfx_allowed = false;
+	sc->gfxoff_on = true;
+	sx_xlock(&sc->gfx_sx);
+	taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task,
+	    MAX(1, GFX_ALLOW_DELAY_MS * hz / 1000));
+	sx_xunlock(&sc->gfx_sx);
+	return (0);
+}
+
+/* GFX up for good, RLC power gating off; before the client node goes. */
+void
+rdna2_gfxoff_stop(struct rdna2_softc *sc)
+{
+	if (!sc->gfxoff_on)
+		return;
+	rdna2_gfx_get(sc);		/* up, and no allow can follow */
+	while (taskqueue_cancel_timeout(sc->fe_tq, &sc->gfx_allow_task,
+	    NULL) != 0)
+		taskqueue_drain_timeout(sc->fe_tq, &sc->gfx_allow_task);
+	rdna2_gfxoff_rlc(sc, false);
+	device_printf(sc->dev, "gfxoff: off; GFXOFF was allowed %u times, "
+	    "GFX woken %u times\n", sc->gfxoff_allows, sc->gfxoff_wakes);
+	sc->gfxoff_on = false;
+	sx_destroy(&sc->gfx_sx);
+}
+
+/*
+ * sysctl gfxoff_probe=1: one GC register read (RLC_GPM_STAT) with GFXOFF
+ * allowed and nothing holding GFX on, to see whether GFX powered down.
+ * A probe for bring-up only: on an APU such a read may hang the machine.
+ */
+#define RLC_GPM_STAT			0x4e6e	/* segment 1 */
+int
+rdna2_gfxoff_probe(struct rdna2_softc *sc)
+{
+	uint32_t before, after;
+
+	if (!sc->gfxoff_on)
+		return (ENXIO);
+	sx_xlock(&sc->gfx_sx);
+	if (sc->gfx_holds != 0 || !sc->gfx_allowed) {
+		sx_xunlock(&sc->gfx_sx);
+		return (EBUSY);
+	}
+	device_printf(sc->dev, "gfxoff: probe: reading RLC_GPM_STAT with "
+	    "GFXOFF allowed\n");
+	DELAY(1000);
+	before = gc1_r(sc, RLC_GPM_STAT);
+	sx_xunlock(&sc->gfx_sx);
+	rdna2_gfx_get(sc);
+	after = gc1_r(sc, RLC_GPM_STAT);
+	rdna2_gfx_put(sc);
+	device_printf(sc->dev, "gfxoff: probe: RLC_GPM_STAT %#x allowed, %#x "
+	    "held on (bit 1 GFX power, bit 2 GFX clock)\n", before, after);
+	return (0);
+}

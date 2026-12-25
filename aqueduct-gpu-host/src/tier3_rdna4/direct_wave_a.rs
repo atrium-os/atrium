@@ -23,12 +23,29 @@ use atrium_gir::build::build as gir_build;
 use atrium_gir::passes::optimize as gir_optimize;
 use atrium_gir::{DescriptorArrayKind, Function, Interp, Node, Op, Stage};
 use atrium_rdna4_cmd::descriptors::{
-    build_image_descriptor, build_sampler_descriptor, bvh_rsrc_descriptor,
+    build_image_descriptor as raw_build_image_descriptor,
+    build_sampler_descriptor as raw_build_sampler_descriptor, bvh_rsrc_descriptor,
     DescriptorTableBuilder, DescriptorTableLayout, ImageDescParams, ImageFormat as CmdImageFormat,
     ImageUsage, ImageViewType, SamplerAddressMode, SamplerDescParams, SamplerFilter,
     SamplerMipmapMode, IMAGE_ALIGN_BYTES, MAX_ARRAY_LAYERS, MAX_MIP_LEVELS,
     MAX_TEXEL_BUFFER_ELEMENTS, SW_MODE_LINEAR,
 };
+/// Image descriptors for the target's generation.
+fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
+    if super::target::is_gfx10() {
+        return atrium_rdna4_cmd::descriptors::build_image_descriptor_gfx10(p);
+    }
+    raw_build_image_descriptor(p)
+}
+
+/// Sampler descriptors for the target's generation.
+fn build_sampler_descriptor(p: &SamplerDescParams) -> Result<[u32; 4], &'static str> {
+    if super::target::is_gfx10() {
+        return atrium_rdna4_cmd::descriptors::build_sampler_descriptor_gfx10(p);
+    }
+    raw_build_sampler_descriptor(p)
+}
+
 use atrium_rdna4_cmd::graphics::{
     sum_occlusion_slot, BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp,
     CullMode, DepthBiasRepresentation, DepthBiasState, DepthStencilFormat, DepthStencilState, FrontFace,
@@ -51,7 +68,7 @@ use std::sync::OnceLock;
 
 #[allow(unused_imports)]
 pub(crate) use crate::tier3_common::shader_meta::{
-    gir_uses_kill, gir_uses_kill_in_func, spirv_has_early_fragment_tests,
+    gir_uses_kill, gir_uses_kill_in_func, spirv_has_early_fragment_tests, spirv_writes_memory,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::tier3_common::wire_decode::{
@@ -298,6 +315,18 @@ impl DirectImageKind {
         }
     }
 
+    /// Whether a view of this kind may stand for an image of kind `image`.
+    /// A descriptor addresses the image's memory with the view's element
+    /// size and the image's swizzle and footprint, so the two must agree on
+    /// element bytes and block shape: a larger element would address past
+    /// the footprint, a smaller one would misplace texels in a tiled image.
+    pub const fn view_fits_image(self, image: Self) -> bool {
+        self.is_bc() == image.is_bc()
+            && self.block_extent().0 == image.block_extent().0
+            && self.block_extent().1 == image.block_extent().1
+            && self.block_bytes() == image.block_bytes()
+    }
+
     pub fn color_format(self) -> Option<ColorFormat> {
         match self {
             Self::Color { cb_format, .. } => Some(cb_format),
@@ -506,7 +535,7 @@ pub(crate) fn compute_image_layout_blocks(
         mip_levels,
         array_layers,
         base_pitch,
-        if mip_levels > 1 || block_w > 1 || block_h > 1 {
+        if !super::target::is_gfx10() && (mip_levels > 1 || block_w > 1 || block_h > 1) {
             GFX12_LINEAR_ROW_ALIGN_BYTES
         } else {
             IMAGE_ALIGN_BYTES as u32
@@ -526,6 +555,28 @@ pub(crate) fn compute_image_layout_blocks_with_row_align(
     array_layers: u32,
     base_pitch: u32,
     row_align: u32,
+) -> Result<ImageLayoutInfo, String> {
+    linear_layout_for(
+        width, height, block_w, block_h, block_bytes, mip_levels, array_layers, base_pitch, row_align,
+        super::target::is_gfx10(),
+    )
+}
+
+/// The linear layout for one generation: `gfx10` pads every level's rows
+/// to 256 bytes (addrlib's `Gfx10Lib::HwlComputeSurfaceInfoLinear`), GFX12
+/// levels past 0 to 128.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_layout_for(
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    block_bytes: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    base_pitch: u32,
+    row_align: u32,
+    gfx10: bool,
 ) -> Result<ImageLayoutInfo, String> {
     if !(1..=MAX_MIP_LEVELS).contains(&mip_levels) {
         return Err(format!("image mip_levels {mip_levels} not in 1..={MAX_MIP_LEVELS}"));
@@ -567,6 +618,8 @@ pub(crate) fn compute_image_layout_blocks_with_row_align(
             let lh_blocks = hw_lh.div_ceil(block_h);
             let lvl_align = if level == 0 {
                 row_align
+            } else if gfx10 {
+                IMAGE_ALIGN_BYTES as u32
             } else {
                 GFX12_LINEAR_ROW_ALIGN_BYTES
             };
@@ -645,6 +698,11 @@ pub(crate) struct ComputedImageFootprint {
     pub alloc_bytes: u64,
     pub samples: u8,
     pub tiled_64kb: bool,
+    /// The swizzle the image is allocated with (`SW_MODE_LINEAR`,
+    /// `SW_MODE_64KB_2D`, or on gfx1036 `SW_MODE_GFX10_64KB_R_X` for tiled
+    /// colour). Every descriptor, colour target, copy and readback of the
+    /// image uses it.
+    pub sw_mode: u32,
 }
 
 pub(crate) const fn is_tiled_64kb_1x_color(
@@ -664,10 +722,58 @@ pub(crate) const fn is_tiled_64kb_1x_color(
         && is_color_4bpp
 }
 
+/// `ATRIUM_RDNA2_TILED_COLOR=0` keeps every gfx1036 colour image linear (A/B).
+pub(crate) fn gfx10_tiled_colour_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATRIUM_RDNA2_TILED_COLOR").map_or(true, |v| v != "0"))
+}
+
+/// Usages a gfx1036 tiled colour image may have: transfer, sampled, colour
+/// attachment, transient. Storage and input attachments stay linear until
+/// they are checked tiled.
+const GFX10_TILED_COLOUR_USAGE: u32 = 0x01 | 0x02 | 0x04 | 0x10 | 0x40;
+
 /// Compute the 256B-aligned mip/layer layout (or 64 KiB tiled MSAA layout) and page-aligned minimum VRAM allocation.
 pub(crate) fn compute_image_footprint(
     req: &ImageCreatePayload,
 ) -> Result<ComputedImageFootprint, String> {
+    let gfx10 = super::target::is_gfx10();
+    let fp = compute_image_footprint_for_target(req, gfx10, gfx10 && gfx10_tiled_colour_enabled())?;
+    gfx10_tiled_swizzle_ok(&fp, gfx10)?;
+    Ok(fp)
+}
+
+/// On GFX10.3 a tiled depth image is `SW_64KB_Z_X` (`SW_MODE_64KB_2D`) and a
+/// tiled colour image `SW_64KB_R_X`; the two must never swap, since every
+/// view of the image (including the R32/R16 views copies use) takes the
+/// image's swizzle.
+pub(crate) fn gfx10_tiled_swizzle_ok(fp: &ComputedImageFootprint, gfx10: bool) -> Result<(), String> {
+    use atrium_rdna4_cmd::descriptors::{SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X};
+    let depth = matches!(fp.kind, DirectImageKind::DepthStencil { .. });
+    let ok = match (fp.tiled_64kb, fp.sw_mode) {
+        (false, SW_MODE_LINEAR) => true,
+        (true, SW_MODE_64KB_2D) => !gfx10 || depth,
+        (true, SW_MODE_GFX10_64KB_R_X) => gfx10 && !depth && fp.samples == 1,
+        _ => false,
+    };
+    if !ok {
+        return Err(format!(
+            "image footprint swizzle {} (tiled {}) does not fit a {} image on {}",
+            fp.sw_mode,
+            fp.tiled_64kb,
+            if depth { "depth" } else { "colour" },
+            if gfx10 { "RDNA2 (gfx1036)" } else { "GFX12" }
+        ));
+    }
+    Ok(())
+}
+
+fn compute_image_footprint_for_target(
+    req: &ImageCreatePayload,
+    gfx10: bool,
+    gfx10_tiled_colour: bool,
+) -> Result<ComputedImageFootprint, String> {
+    use atrium_rdna4_cmd::descriptors::{SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X};
     if !(1..=MAX_ARRAY_LAYERS).contains(&req.depth)
         || !(1..=MAX_MIP_LEVELS).contains(&req.mip_levels)
         || !(1..=MAX_ARRAY_LAYERS).contains(&req.array_layers)
@@ -742,10 +848,22 @@ pub(crate) fn compute_image_footprint(
             alloc_bytes,
             samples: 4,
             tiled_64kb: true,
+            sw_mode: SW_MODE_64KB_2D,
         });
     }
 
-    if let DirectImageKind::Color { cb_format, bpp, .. } = kind {
+    // GFX12 tiles these colour images SW_MODE_64KB_2D. gfx1036 tiles them
+    // SW_64KB_R_X (the same 64 KiB block footprint) only when the client
+    // marks the image device-private (never presented or shared), and only
+    // for the usages checked tiled; the rest stay linear.
+    let colour_sw_mode = if !gfx10 {
+        Some(SW_MODE_64KB_2D)
+    } else {
+        let private = req.usage & ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT != 0;
+        let vk_usage = req.usage & !(ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT | ImageCreatePayload::USAGE_TYPE_3D_BIT);
+        (gfx10_tiled_colour && private && vk_usage & !GFX10_TILED_COLOUR_USAGE == 0).then_some(SW_MODE_GFX10_64KB_R_X)
+    };
+    if let (DirectImageKind::Color { cb_format, bpp, .. }, Some(colour_sw_mode)) = (kind, colour_sw_mode) {
         if !is_3d
             && is_tiled_64kb_1x_color(
                 req.width,
@@ -782,6 +900,7 @@ pub(crate) fn compute_image_footprint(
                 alloc_bytes,
                 samples: 1,
                 tiled_64kb: true,
+                sw_mode: colour_sw_mode,
             });
         }
     }
@@ -792,9 +911,9 @@ pub(crate) fn compute_image_footprint(
         .checked_mul(blk_bytes)
         .ok_or("image stride overflow")?;
     let is_color_att = (req.usage & 0x10) != 0;
-    let linear_row_align = if is_3d
+    let linear_row_align = if !gfx10 && (is_3d
         || kind.is_bc()
-        || ((req.mip_levels > 1 || req.array_layers > 1) && !is_color_att)
+        || ((req.mip_levels > 1 || req.array_layers > 1) && !is_color_att))
     {
         GFX12_LINEAR_ROW_ALIGN_BYTES
     } else {
@@ -887,6 +1006,7 @@ pub(crate) fn compute_image_footprint(
         alloc_bytes,
         samples: 1,
         tiled_64kb: is_depth_tiled_64kb,
+        sw_mode: if is_depth_tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
     })
 }
 
@@ -1094,10 +1214,11 @@ pub(crate) fn build_sampler_desc_from_payload(
             other => Err(format!("unsupported sampler address mode {other}")),
         }
     };
-    if !req.min_lod.is_finite() || !req.max_lod.is_finite() {
-        return Err("non-finite sampler LOD bounds".into());
+    // Infinite bounds are legal (they clamp below); NaN is not.
+    if req.min_lod.is_nan() || req.max_lod.is_nan() {
+        return Err("NaN sampler LOD bounds".into());
     }
-    if req.min_lod > req.max_lod {
+    if req.min_lod.max(0.0).min(17.0) > req.max_lod.max(0.0).min(17.0) {
         return Err(format!(
             "sampler min_lod ({}) > max_lod ({})",
             req.min_lod, req.max_lod
@@ -1132,7 +1253,7 @@ pub(crate) fn build_sampler_desc_from_payload(
     } else {
         None
     };
-    let min_lod = req.min_lod.clamp(0.0, 17.0);
+    let min_lod = req.min_lod.max(0.0).min(17.0);
     let max_lod = req.max_lod.clamp(min_lod, 17.0);
     let parsed_mip = match req.mip_filter {
         0 => SamplerMipmapMode::Nearest,
@@ -2603,6 +2724,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         ps_writes_depth,
         ps_writes_sample_mask,
         ps_early_fragment_tests: false,
+        ps_writes_memory: false,
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
         vs_base_vertex_sgpr_offset: None,
@@ -3585,7 +3707,135 @@ fn supports_rgba_texel(kind: DirectImageKind) -> bool {
     )
 }
 
+/// An integer colour format's texel: channels, bytes per channel, signed.
+fn int_texel_layout(kind: DirectImageKind) -> Option<(usize, usize, bool)> {
+    let DirectImageKind::Color { desc_format, .. } = kind else {
+        return None;
+    };
+    use CmdImageFormat as F;
+    Some(match desc_format {
+        F::R8Uint => (1, 1, false),
+        F::R8Sint => (1, 1, true),
+        F::Rg8Uint => (2, 1, false),
+        F::Rg8Sint => (2, 1, true),
+        F::Rgba8Uint => (4, 1, false),
+        F::Rgba8Sint => (4, 1, true),
+        F::R16Uint => (1, 2, false),
+        F::R16Sint => (1, 2, true),
+        F::Rg16Uint => (2, 2, false),
+        F::Rg16Sint => (2, 2, true),
+        F::Rgba16Uint => (4, 2, false),
+        F::Rgba16Sint => (4, 2, true),
+        F::R32Uint => (1, 4, false),
+        F::R32Sint => (1, 4, true),
+        F::Rg32Uint => (2, 4, false),
+        F::Rg32Sint => (2, 4, true),
+        F::Rgba32Uint => (4, 4, false),
+        F::Rgba32Sint => (4, 4, true),
+        _ => return None,
+    })
+}
+
+fn decode_int_texel(src: &[u8], off: usize, (n, w, signed): (usize, usize, bool)) -> Option<[i64; 4]> {
+    let mut out = [0, 0, 0, 1];
+    for (c, o) in out.iter_mut().enumerate().take(n) {
+        let b = src.get(off + c * w..off + (c + 1) * w)?;
+        *o = match (w, signed) {
+            (1, false) => i64::from(b[0]),
+            (1, true) => i64::from(b[0] as i8),
+            (2, false) => i64::from(u16::from_le_bytes([b[0], b[1]])),
+            (2, true) => i64::from(i16::from_le_bytes([b[0], b[1]])),
+            (_, false) => i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            (_, true) => i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        };
+    }
+    Some(out)
+}
+
+/// Each channel clamped to the destination's range (a narrowing blit
+/// saturates rather than wraps).
+fn encode_int_texel(dst: &mut [u8], off: usize, (n, w, signed): (usize, usize, bool), v: [i64; 4]) {
+    for (c, &x) in v.iter().enumerate().take(n) {
+        let bits = 8 * w as u32;
+        let (lo, hi) = if signed {
+            (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+        } else {
+            (0, (1i64 << bits) - 1)
+        };
+        let le = (x.clamp(lo, hi) as u64).to_le_bytes();
+        if let Some(d) = dst.get_mut(off + c * w..off + (c + 1) * w) {
+            d.copy_from_slice(&le[..w]);
+        }
+    }
+}
+
+/// How a blit carries texels from one format to another: byte for byte
+/// (one format), through RGBA floats (normalized and float formats), or
+/// through integers (integer formats of one signedness). `Err` for a pair
+/// Vulkan forbids (integer with non-integer, or a depth/stencil or
+/// block-compressed format with any other).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlitConversion {
+    Raw,
+    Float,
+    Int,
+}
+
+pub(crate) fn blit_conversion(src: DirectImageKind, dst: DirectImageKind) -> Result<BlitConversion, String> {
+    if src == dst {
+        return Ok(BlitConversion::Raw);
+    }
+    if supports_rgba_texel(src) && supports_rgba_texel(dst) {
+        return Ok(BlitConversion::Float);
+    }
+    match (int_texel_layout(src), int_texel_layout(dst)) {
+        (Some(a), Some(b)) if a.2 == b.2 => Ok(BlitConversion::Int),
+        _ => Err(format!("Blit between {src:?} and {dst:?} is not a pair Vulkan allows")),
+    }
+}
+
+/// The most texels one submit's blits may touch on the CPU: every source
+/// texel read, plus each destination texel written (four for a linear
+/// filter, which reads four source texels a texel). 2^30: a full mip chain
+/// of an 8192x8192 image built by linear blits in one submit counts about
+/// 1.8 x 10^8 (a sixth of it), a 3840x2160 full-screen linear blit
+/// 4 x 10^7, one 16384x16384 linear 2:1 downscale 2^29.
+pub(crate) const BLIT_TEXEL_BUDGET: u64 = 1 << 30;
+
+/// Charge `src_reads` whole `sw`x`sh` source reads and `dst_slices` slices
+/// of `reg`'s destination rectangle (clipped to `dw_img`x`dh_img`) to
+/// `used`; fail the submit past [`BLIT_TEXEL_BUDGET`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn charge_blit_budget(
+    used: &mut u64,
+    sw: u32,
+    sh: u32,
+    src_reads: u64,
+    reg: &ImageBlitRegion,
+    dw_img: u32,
+    dh_img: u32,
+    dst_slices: u64,
+    filter: u32,
+) -> Result<(), String> {
+    let span = |a: i32, b: i32, max: u32| -> u64 {
+        let lo = a.min(b).max(0) as u32;
+        let hi = a.max(b).max(0) as u32;
+        u64::from(hi.min(max).saturating_sub(lo.min(max)))
+    };
+    let dst = span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img) * span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
+    let weight = if filter == 1 { 4 } else { 1 };
+    let cost = (u64::from(sw) * u64::from(sh))
+        .saturating_mul(src_reads)
+        .saturating_add(dst.saturating_mul(dst_slices).saturating_mul(weight));
+    *used = used.saturating_add(cost);
+    if *used > BLIT_TEXEL_BUDGET {
+        return Err(format!("Blit work in one submit is over {BLIT_TEXEL_BUDGET} texels"));
+    }
+    Ok(())
+}
+
 /// Blit one region with optional `VK_FILTER_LINEAR` (`filter == 1`) bilinear sampling.
+/// `bpp` is the destination's pixel size; the source's comes from `src_kind`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_blit_region_pixels_filtered(
     src_pixels: &[u8],
@@ -3599,12 +3849,20 @@ pub(crate) fn execute_blit_region_pixels_filtered(
     dst_kind: Option<DirectImageKind>,
     filter: u32,
 ) -> Result<Option<(u32, u32, u32, u32, Vec<u8>)>, String> {
-    if sw == 0 || sh == 0 || dw_img == 0 || dh_img == 0 || bpp == 0 {
+    let sbpp = src_kind.map_or(bpp, |k| k.bytes_per_pixel() as usize);
+    if sw == 0 || sh == 0 || dw_img == 0 || dh_img == 0 || bpp == 0 || sbpp == 0 {
         return Err("Blit zero-sized image or pixel size".into());
+    }
+    let conv = match (src_kind, dst_kind) {
+        (Some(sk), Some(dk)) => blit_conversion(sk, dk)?,
+        _ => BlitConversion::Raw,
+    };
+    if conv == BlitConversion::Raw && sbpp != bpp {
+        return Err("Blit of one format with two pixel sizes".into());
     }
     let expected_src = (sw as usize)
         .checked_mul(sh as usize)
-        .and_then(|n| n.checked_mul(bpp))
+        .and_then(|n| n.checked_mul(sbpp))
         .ok_or("Blit src byte size overflow")?;
     if src_pixels.len() < expected_src {
         return Err("Blit src pixel buffer too short".into());
@@ -3632,7 +3890,9 @@ pub(crate) fn execute_blit_region_pixels_filtered(
         .checked_mul(dh as usize)
         .and_then(|n| n.checked_mul(bpp))
         .ok_or("Blit dst buffer size overflow")?;
-    let mut dst_buf = vec![0u8; dst_bytes];
+    let mut dst_buf = Vec::new();
+    dst_buf.try_reserve_exact(dst_bytes).map_err(|_| format!("Blit cannot allocate {dst_bytes} bytes"))?;
+    dst_buf.resize(dst_bytes, 0);
 
     let linear_kinds = if filter == 1 {
         match (src_kind, dst_kind) {
@@ -3667,10 +3927,10 @@ pub(crate) fn execute_blit_region_pixels_filtered(
                 let x1 = (x0 + 1).min(sw - 1);
                 let tx = (fx - f64::from(x0)) as f32;
 
-                let p00 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x0 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
-                let p10 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x1 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
-                let p01 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x0 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
-                let p11 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x1 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
+                let p00 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x0 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
+                let p10 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x1 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
+                let p01 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x0 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
+                let p11 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x1 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
                 let mut out = [0.0f32; 4];
                 for c in 0..4 {
                     let top = p00[c] + (p10[c] - p00[c]) * tx;
@@ -3696,9 +3956,22 @@ pub(crate) fn execute_blit_region_pixels_filtered(
                 let dst_x = f64::from(dx0 + dx) + 0.5;
                 let sx_coord = sx0_f + ((dst_x - dx0_f) / dst_x_span) * src_x_span;
                 let sx = sx_coord.floor().clamp(0.0, max_sx) as u32;
-                let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * bpp;
+                let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * sbpp;
                 let d_off = ((dy as usize) * (dw as usize) + (dx as usize)) * bpp;
-                dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]);
+                match (conv, src_kind, dst_kind) {
+                    (BlitConversion::Float, Some(sk), Some(dk)) => {
+                        let t = decode_rgba_texel(src_pixels, s_off, sk).unwrap_or([0.0; 4]);
+                        encode_rgba_texel(&mut dst_buf, d_off, dk, t);
+                    }
+                    (BlitConversion::Int, Some(sk), Some(dk)) => {
+                        let (Some(sl), Some(dl)) = (int_texel_layout(sk), int_texel_layout(dk)) else {
+                            return Err("Blit integer layout missing".into());
+                        };
+                        let t = decode_int_texel(src_pixels, s_off, sl).unwrap_or([0; 4]);
+                        encode_int_texel(&mut dst_buf, d_off, dl, t);
+                    }
+                    _ => dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]),
+                }
             }
         }
     }
@@ -5888,6 +6161,107 @@ impl SlabFreeList {
 mod tests {
     use super::*;
     use atrium_gir::{Inst, Scalar, Space, Ty};
+
+    #[test]
+    fn a_view_must_match_the_image_element_size() {
+        let k = |f: u32| vk_format_to_image_kind(f).expect("format");
+        // R8_UINT 13, R16_UINT 74, R32_UINT 98, R32_SFLOAT 100,
+        // R16G16B16A16_UINT 95, R32G32_UINT 101, R32G32B32A32_UINT 107,
+        // BC1_RGBA_UNORM 133.
+        let (r8, r16, r32, r32f, rgba16, rg32, rgba32, bc1) =
+            (k(13), k(74), k(98), k(100), k(95), k(101), k(107), k(133));
+        // The reviewer's case: an R8 image seen as RGBA32, and the other way.
+        assert!(!rgba32.view_fits_image(r8));
+        assert!(!r8.view_fits_image(rgba32));
+        // Tiled colour images (4 and 8 bytes a texel) keep their element size.
+        for (view, image) in [(r8, r32), (r16, r32), (rg32, r32), (rgba32, rg32), (r32, rg32)] {
+            assert!(!view.view_fits_image(image), "{view:?} on {image:?}");
+        }
+        // Vulkan's compatible classes stay allowed.
+        for (view, image) in [(r32f, r32), (r32, r32f), (rgba16, rg32), (rg32, rgba16), (r32, r32)] {
+            assert!(view.view_fits_image(image), "{view:?} on {image:?}");
+        }
+        // A block-compressed image is viewed only by a block format.
+        assert!(!rg32.view_fits_image(bc1));
+        assert!(bc1.view_fits_image(bc1));
+    }
+
+    #[test]
+    fn gfx10_tiles_only_private_colour_images_and_keeps_their_swizzle() {
+        use atrium_rdna4_cmd::descriptors::{SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X};
+        const P: u32 = ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT;
+        let req = |format: u32, usage: u32, w: u32| ImageCreatePayload {
+            image_id: aqueduct_gpu::ResourceId(1),
+            backing_region: aqueduct_gpu::ResourceId(1),
+            region_offset: 0,
+            format,
+            width: w,
+            height: if w == 64 { 64 } else { 512 },
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage,
+        };
+        let fp = |r: &ImageCreatePayload, gfx10: bool, on: bool| {
+            let f = compute_image_footprint_for_target(r, gfx10, on).unwrap();
+            gfx10_tiled_swizzle_ok(&f, gfx10).unwrap();
+            f
+        };
+        // GFX12 tiles a 512x512 RGBA8 target whether or not it is private.
+        let g12 = fp(&req(37, 0x11, 512), false, false);
+        assert!(g12.tiled_64kb && g12.sw_mode == SW_MODE_64KB_2D);
+        // gfx1036: private colour images take R_X, at the GFX12 footprint.
+        // RGBA8, BGRA8, RGBA16F, R32_UINT.
+        for (format, usage) in [(37, 0x11 | P), (44, 0x15 | P), (97, 0x13 | P), (98, 0x51 | P)] {
+            let f = fp(&req(format, usage, 512), true, true);
+            assert!(f.tiled_64kb && f.sw_mode == SW_MODE_GFX10_64KB_R_X, "{format}");
+            assert_eq!(f.alloc_bytes, fp(&req(format, usage, 512), false, false).alloc_bytes);
+        }
+        // Not private, storage, an input attachment, the switch off, or a
+        // 64x64 image: linear.
+        for (r, on) in [
+            (req(37, 0x11, 512), true),
+            (req(37, 0x19 | P, 512), true),
+            (req(37, 0x91 | P, 512), true),
+            (req(37, 0x11 | P, 512), false),
+            (req(37, 0x11 | P, 64), true),
+        ] {
+            let f = fp(&r, true, on);
+            assert!(!f.tiled_64kb && f.sw_mode == SW_MODE_LINEAR, "{r:?} {on}");
+        }
+        // Depth stays Z_X (SW_MODE_64KB_2D), private or not.
+        let d = fp(&req(126, 0x20 | P, 512), true, true);
+        assert!(d.tiled_64kb && d.sw_mode == SW_MODE_64KB_2D);
+        // The guard: colour may not take the depth swizzle on gfx1036, nor
+        // R_X on GFX12, nor depth R_X.
+        let mut bad = g12.clone();
+        assert!(gfx10_tiled_swizzle_ok(&bad, true).is_err());
+        bad.sw_mode = SW_MODE_GFX10_64KB_R_X;
+        assert!(gfx10_tiled_swizzle_ok(&bad, false).is_err());
+        let mut bad_d = d.clone();
+        bad_d.sw_mode = SW_MODE_GFX10_64KB_R_X;
+        assert!(gfx10_tiled_swizzle_ok(&bad_d, true).is_err());
+    }
+
+    #[test]
+    fn gfx10_linear_chain_matches_the_descriptors_footprint() {
+        // The descriptor builder checks the image's bytes against the GFX10
+        // rule; the allocator must lay the chain out the same way.
+        for (w, h, levels, layers) in [(16, 16, 5, 1), (64, 64, 7, 1), (5, 7, 3, 2), (32, 32, 6, 6), (100, 1, 1, 4)] {
+            let l = linear_layout_for(w, h, 1, 1, 4, levels, layers, (w * 4).next_multiple_of(256), 256, true).unwrap();
+            let want = atrium_rdna4_cmd::descriptors::gfx10_linear_chain_bytes(w, h, 4, levels, layers).unwrap();
+            assert_eq!(l.total_bytes, want, "{w}x{h} {levels} levels {layers} layers");
+            assert!(l.mip_pitches.iter().all(|p| p % 256 == 0), "{:?}", l.mip_pitches);
+            // Smallest level first, as addrlib.
+            assert_eq!(l.mip_offsets[levels as usize - 1], 0);
+        }
+        // GFX12 pitches levels past 0 to 128 bytes, GFX10 to 256.
+        let g12 = linear_layout_for(16, 16, 1, 1, 4, 5, 1, 256, 256, false).unwrap();
+        let g10 = linear_layout_for(16, 16, 1, 1, 4, 5, 1, 256, 256, true).unwrap();
+        assert_eq!(g12.mip_pitches[1], 128);
+        assert_eq!(g10.mip_pitches[1], 256);
+    }
 
     #[test]
     fn choose_rt_trace_rays_local_size_tiles_cleanly() {

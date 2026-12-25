@@ -1,0 +1,45 @@
+retile compute compiler error: Unsupported("gfx1036: image loads and stores")
+y=5: [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] 
+y=6: [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] 
+y=7: [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] [  0   0   0   0] 
+pixel(4,4) = (255,0,0,255)  (want pure blue 0,0,255,255 from mip level 1)
+FAIL: pixel(4,4) not pure blue -- mip level 1 wasn't fetched
+== clocks before
+hw.model: AMD AMD64 Processor
+== run 0
+W1_CALIBRATION gpu_256_us=447.32 gpu_1024_us=1687.52 scaling_ratio=3.77x wall_256_us=552.1 wall_1024_us=1806.7 PASS
+W2_COMPUTE cold_compile_us=1049.6 warm_compile_us=3.5 gpu_med_us=133.14 gpu_p95_us=136.56 wall_med_us=218.0 wall_p95_us=230.4 gflops=252.02 max_err=0.000002 PASS
+W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2103.24 gpu_p95_us=2140.84 wall_med_us=2240.9 gflops=255.26 PASS
+W3_GRAPHICS cold_compile_us=1071.4 warm_compile_us=6.4 gpu_med_us=7826.48 gpu_p95_us=7827.96 wall_med_us=8014.1 wall_p95_us=8077.7 corner=[16, 24, 32, 255] center=[96, 96, 200, 255] PASS
+W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+exit 0
+== clocks after run 0
+hw.model: AMD AMD64 Processor
+== run 1
+W1_CALIBRATION gpu_256_us=448.26 gpu_1024_us=1688.26 scaling_ratio=3.77x wall_256_us=553.1 wall_1024_us=1798.6 PASS
+W2_COMPUTE cold_compile_us=281.9 warm_compile_us=3.0 gpu_med_us=133.02 gpu_p95_us=136.60 wall_med_us=217.6 wall_p95_us=230.3 gflops=252.25 max_err=0.000002 PASS
+W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2089.72 gpu_p95_us=2118.96 wall_med_us=2238.2 gflops=256.91 PASS
+W3_GRAPHICS cold_compile_us=341.4 warm_compile_us=7.9 gpu_med_us=7827.94 gpu_p95_us=7829.12 wall_med_us=8015.9 wall_p95_us=8105.0 corner=[16, 24, 32, 255] center=[69, 117, 200, 255] PASS
+W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+exit 0
+== clocks after run 1
+hw.model: AMD AMD64 Processor
+== run 2
+W1_CALIBRATION gpu_256_us=447.14 gpu_1024_us=1687.20 scaling_ratio=3.77x wall_256_us=568.5 wall_1024_us=1811.5 PASS
+W2_COMPUTE cold_compile_us=274.8 warm_compile_us=3.3 gpu_med_us=133.94 gpu_p95_us=137.48 wall_med_us=215.1 wall_p95_us=228.6 gflops=250.52 max_err=0.000003 PASS
+W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2102.38 gpu_p95_us=2152.52 wall_med_us=2268.9 gflops=255.36 PASS
+W3_GRAPHICS cold_compile_us=332.0 warm_compile_us=8.8 gpu_med_us=7822.78 gpu_p95_us=7824.04 wall_med_us=7995.4 wall_p95_us=8024.9 corner=[16, 24, 32, 255] center=[106, 170, 200, 255] PASS
+W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+exit 0
+== clocks after run 2
+hw.model: AMD AMD64 Processor
+== run 3
+W1_CALIBRATION gpu_256_us=447.82 gpu_1024_us=1686.60 scaling_ratio=3.77x wall_256_us=593.0 wall_1024_us=1825.3 PASS
+W2_COMPUTE cold_compile_us=289.9 warm_compile_us=3.2 gpu_med_us=132.52 gpu_p95_us=136.68 wall_med_us=225.5 wall_p95_us=237.2 gflops=253.20 max_err=0.000003 PASS
+W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2093.20 gpu_p95_us=2165.88 wall_med_us=2264.6 gflops=256.48 PASS
+W3_GRAPHICS cold_compile_us=384.3 warm_compile_us=9.2 gpu_med_us=7823.38 gpu_p95_us=7825.36 wall_med_us=7990.8 wall_p95_us=8022.9 corner=[16, 24, 32, 255] center=[207, 255, 200, 255] PASS
+W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+exit 0
+== clocks after run 3
+hw.model: AMD AMD64 Processor
+unloaded

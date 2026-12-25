@@ -83,7 +83,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// The capability a waiter named, found again now: it must still
     /// name the notification and carry the read right.
-    fn waiter_fit(&self, at: Named, notification: ObjId) -> Result<(), Error> {
+    /// The capability by which the thread a notification holds waits
+    /// there: its own wait's, or the one it listens by while it
+    /// receives at an endpoint.
+    pub(crate) fn waits_by(&self, thread: ObjId) -> Result<Named, Error> {
+        match self.obj(thread)?.wait {
+            Some(
+                Wait::Notified { at, .. }
+                | Wait::Receiving {
+                    also: Some((_, at)),
+                    ..
+                },
+            ) => Ok(at),
+            _ => Err(Error::Internal),
+        }
+    }
+
+    pub(crate) fn waiter_fit(&self, at: Named, notification: ObjId) -> Result<(), Error> {
         let slot = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
         let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Notification {
@@ -130,9 +146,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Ok(Signalled::Kept);
         };
         let t = *self.obj(thread)?;
-        let Some(Wait::Notified { at, .. }) = t.wait else {
-            return Err(Error::Internal);
-        };
+        let at = self.waits_by(thread)?;
         if t.born != born {
             return Err(Error::Internal);
         }
@@ -143,14 +157,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // A thread waits only at an empty word.
         let word = n.signalled | bits;
-        let n = self.obj_mut(notification)?;
-        n.signalled = 0;
-        n.holds = None;
-        let t = self.obj_mut(thread)?;
-        t.wait = None;
-        t.until = None;
-        t.answer = Some(Ok(word));
-        self.woke(thread)?;
+        self.obj_mut(notification)?.signalled = 0;
+        // A thread that listened while it waited to receive leaves
+        // the endpoint and its Reply object with it.
+        self.end_wait(thread, Ok(word))?;
         Ok(Signalled::Woke(thread))
     }
 
@@ -254,9 +264,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // a signal: one that can no longer be served does not keep
         // the place (review finding C-N-1).
         if let Some((held, _)) = n.holds {
-            let Some(Wait::Notified { at: theirs, .. }) = self.obj(held)?.wait else {
-                return Err(Error::Internal);
-            };
+            let theirs = self.waits_by(held)?;
             match self.waiter_fit(theirs, cap.obj) {
                 Ok(()) => return Err(Error::AlreadyBound),
                 Err(why) => self.cancel_wait(held, why)?,

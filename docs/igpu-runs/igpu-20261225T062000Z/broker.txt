@@ -1,0 +1,90 @@
+[2026-12-25T06:19:07Z WARN  aqueduct_gpu_host::broker] broker: workers are NOT confined (AQUEDUCT_GPU_WORKER_LAUNCHER=unconfined)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::broker] broker: listening on /tmp/rdna4-broker.sock
+[2026-12-25T06:19:07Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu1 (pid 1713)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:07Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu2 (pid 1717)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:07Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu3 (pid 1726)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:07Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:08Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu4 (pid 1735)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:08Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu5 (pid 1739)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:08Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu6 (pid 1748)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:08Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu7 (pid 1757)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:08Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu8 (pid 1761)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:08Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:09Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu9 (pid 1770)
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:09Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu10 (pid 1783)
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:09Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:11Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu11 (pid 1789)
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:11Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:19:15Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:19:15Z INFO  aqueduct_gpu_host] worker: session ended cleanly

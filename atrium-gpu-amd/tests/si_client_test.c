@@ -2899,9 +2899,23 @@ tri_reg(struct tri_pm4 *p, uint32_t r, uint32_t v)
 }
 
 /* SET_SH_REG_INDEX with index 3 (Mesa ac_pm4_set_reg_idx3: CU masks). */
+/* Bring-up variants of the GFX10.3 triangle state (env TRI10_FIX). */
+static u_int tri10_fix;
+/* Bring-up readbacks (TRI10_FIX bit 4): user-config registers only. */
+static const uint32_t tri10_rb[] = { 0x30908u, 0x3096cu, 0x30980u,
+    0x3090cu, 0x30934u };
+#define TRI10_NRB	(u_int)(sizeof(tri10_rb) / sizeof(tri10_rb[0]))
+
 static void
 tri_sh_idx3(struct tri_pm4 *p, uint32_t r, uint32_t v)
 {
+	/* TRI10_FIX bit 0 (bring-up): plain SET_SH_REG, no CP CU mask. */
+	if (tri10_fix & 1) {
+		tri_put(p, PKT3_GFX(0x76u, 2));
+		tri_put(p, (r - TRI_SH_BASE) >> 2);
+		tri_put(p, v);
+		return;
+	}
 	tri_put(p, PKT3_GFX(0x9bu, 2));
 	tri_put(p, ((r - TRI_SH_BASE) >> 2) | 3u << 28);
 	tri_put(p, v);
@@ -3248,6 +3262,325 @@ tri_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	return (p.n);
 }
 
+/*
+ * 22 and 23 on the RDNA2 module (stage 9c): the same triangles, compiled
+ * for gfx1036 (si_tri_glsl_gfx1036.h), on the gfx queue the KIQ maps.
+ * The state is radv's for GFX10.3: CLEAR_STATE first (the CP holds the
+ * clear-state buffer, rdna2_hq.c), gfx10_init_graphics_preamble_state,
+ * radv_emit_graphics, then an NGG passthrough VS (no attribute ring:
+ * varyings go to the parameter cache by EXP PARAM) and the PS.
+ */
+#include "gfx103_regs.h"
+#include "si_tri_glsl_gfx1036.h"
+
+_Static_assert(sizeof(g10_color_vs) <= 0x400 && sizeof(g10_glsl_vs) <= 0x400 &&
+    sizeof(g10_color_ps) <= 0xc00 && sizeof(g10_glsl_ps) <= 0xc00,
+    "gfx1036 triangle shaders fit the code page (TRI_PS_OFF 0x400)");
+
+/* Whether the module offers a gfx queue (its 9b check passed). */
+static int
+tri10_offered(void)
+{
+	struct job j;
+	int q, r;
+
+	job_init(&j);
+	if (job_open(&j, "22") != 0)
+		return (0);
+	q = queue_create2(j.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	r = q >= 0;
+	if (q >= 0)
+		close(q);
+	job_close(&j);
+	return (r);
+}
+
+/* NGG subgroup: up to 128 vertices and primitives (4 wave32s). */
+#define TRI10_SUBGRP	128u
+
+static u_int
+tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
+    uint64_t cb_va, uint64_t dbg_va, int colour)
+{
+	struct tri_pm4 p = { w, 0, max };
+	uint32_t v[8];
+	u_int i;
+	const char *fx = getenv("TRI10_FIX");
+	const u_int vs_vgprs = colour ? G10_COLOR_VS_VGPRS : G10_GLSL_VS_VGPRS;
+	const u_int vs_user = colour ? G10_COLOR_VS_USER_SGPRS :
+	    G10_GLSL_VS_USER_SGPRS;
+	const u_int ps_vgprs = colour ? G10_COLOR_PS_VGPRS : G10_GLSL_PS_VGPRS;
+	const u_int ps_user = colour ? G10_COLOR_PS_USER_SGPRS :
+	    G10_GLSL_PS_USER_SGPRS;
+	const uint32_t ps_ena = colour ? G10_COLOR_PS_INPUT_ENA :
+	    G10_GLSL_PS_INPUT_ENA;
+	const u_int params = colour ? G10_COLOR_VS_PARAMS : G10_GLSL_VS_PARAMS;
+	const u_int ps_inputs = colour ? G10_COLOR_PS_INPUTS : G10_GLSL_PS_INPUTS;
+
+	tri10_fix = fx != NULL ? (u_int)strtoul(fx, NULL, 0) : 0;
+	/* radv_emit_graphics: load and shadow enables, CLEAR_STATE. */
+	tri_put(&p, PKT3_GFX(0x28u, 2));		/* CONTEXT_CONTROL */
+	tri_put(&p, 1u << 31);
+	tri_put(&p, 1u << 31);
+	if (!(tri10_fix & 4)) {
+		tri_put(&p, PKT3_GFX(0x12u, 1));	/* CLEAR_STATE */
+		tri_put(&p, 0);
+	}
+
+	/* gfx10_init_graphics_preamble_state (GL2 caching left off). */
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_PS, 0xffffu | 0x3fu << 16);
+	tri_reg(&p, R10_SPI_SHADER_REQ_CTRL_PS, 1u | 3u << 1);
+	for (i = 0; i < 4; i++)
+		tri_reg(&p, R10_SPI_SHADER_USER_ACCUM_PS_0 + 4 * i, 0);
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_VS, 0xffffu);
+	tri_reg(&p, R10_SPI_SHADER_REQ_CTRL_VS, 0);
+	for (i = 0; i < 4; i++)
+		tri_reg(&p, R10_SPI_SHADER_USER_ACCUM_VS_0 + 4 * i, 0);
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_PS, 0xffffu);
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_HS, 0xffffu);
+	for (i = 0; i < 4; i++)
+		tri_reg(&p, R10_SPI_SHADER_USER_ACCUM_ESGS_0 + 4 * i, 0);
+	tri_reg(&p, R10_SPI_SHADER_PGM_HI_ES, 0);
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_HS, 0x3fu | 0xffffu << 16);
+	for (i = 0; i < 4; i++)
+		tri_reg(&p, R10_SPI_SHADER_USER_ACCUM_LSHS_0 + 4 * i, 0);
+	tri_reg(&p, R10_SPI_SHADER_PGM_HI_LS, 0);
+	tri_reg(&p, R10_DB_DFSM_CONTROL, 2);		/* PUNCHOUT FORCE_OFF */
+	/* Z, S, HTILE: write STREAM, read NOA; ZPCPSD STREAM. */
+	tri_reg(&p, R10_DB_RMI_L2_CACHE_CONTROL, 1u | 1u << 2 | 1u << 4 |
+	    1u << 6 | 1u << 16 | 1u << 18 | 1u << 20);
+	tri_reg(&p, R10_TA_BC_BASE_ADDR, 0);
+	tri_reg(&p, R10_TA_BC_BASE_ADDR + 4, 0);
+	/* Colour STREAM/NOA; CMASK, DCC LRU (four render backends or fewer). */
+	tri_reg(&p, R10_CB_RMI_GL2_CACHE_CONTROL, 1u << 6 | 1u << 22 |
+	    1u << 2 | 1u << 18);
+	tri_reg(&p, R10_SX_PS_DOWNCONVERT_CONTROL, 0xff);
+	tri_reg(&p, R10_PA_SU_SMALL_PRIM_FILTER_CNTL, 1u);
+	tri_reg(&p, R10_VGT_HOS_MAX_TESS_LEVEL, tri_f(64.0f));
+	tri_reg(&p, R10_VGT_ESGS_RING_ITEMSIZE, 1);
+	tri_reg(&p, R10_VGT_TESS_DISTRIBUTION, 12u | 30u << 8 | 24u << 16 |
+	    24u << 24 | 6u << 29);
+	tri_reg(&p, R10_PA_SC_BINNER_CNTL_1, 15u | 1023u << 16);
+	tri_reg(&p, R10_PA_SC_NGG_MODE_CNTL, 512);
+	tri_reg(&p, R10_VGT_VERTEX_REUSE_BLOCK_CNTL, 14);
+	tri_reg(&p, R10_GE_MIN_VTX_INDX, 0);
+	tri_reg(&p, R10_GE_INDX_OFFSET, 0);
+	tri_reg(&p, R10_GE_MAX_VTX_INDX, 0xffffffffu);
+	tri_reg(&p, R10_VGT_INSTANCE_BASE_ID, 0);
+	tri_reg(&p, R10_GE_STEREO_CNTL, 0);
+	tri_reg(&p, R10_GE_USER_VGPR_EN, 0);
+	/* No primitive restart: CLEAR_STATE leaves it on with restart index 0,
+	 * which drops auto-index vertex 0 (radv writes it before every draw). */
+	tri_reg(&p, R10_GE_MULTI_PRIM_IB_RESET_EN, 0);
+	tri_reg(&p, R10_PA_SU_LINE_STIPPLE_VALUE, 0);
+	tri_reg(&p, R10_PA_SC_LINE_STIPPLE_STATE, 0);
+
+	/* radv_emit_graphics, the rest. */
+	tri_reg(&p, R10_PA_CL_NGG_CNTL, 30u << 2);	/* VERTEX_REUSE_DEPTH */
+	tri_reg(&p, R10_PA_SU_POINT_SIZE, 8u | 8u << 16);
+	tri_reg(&p, R10_PA_SU_POINT_MINMAX, 0xffffu << 16);
+	/* SMALL_PRIM_FILTER_ENABLE, SC_1XMSAA_COMPATIBLE_DISABLE. */
+	tri_reg(&p, R10_PA_SU_SMALL_PRIM_FILTER_CNTL, 1u | 1u << 6);
+	tri_reg(&p, R10_SPI_INTERP_CONTROL_0, 1u | 1u << 1 | 2u << 2 |
+	    3u << 5 | 4u << 8 | 5u << 11);
+	tri_reg(&p, R10_PA_SU_VTX_CNTL, 1u | 2u << 1 | 5u << 3);
+	tri_reg(&p, R10_PA_CL_VTE_CNTL, 0x3fu | 1u << 10);
+	tri_reg(&p, R10_PA_SU_LINE_STIPPLE_SCALE, tri_f(1.0f));
+
+	/* Colour target 0: linear 64 x 64 COLOR_8_8_8_8 UNORM, SWAP_STD
+	 * (radv_initialise_color_surface for GFX10.3). */
+	tri_reg(&p, R10_CB_COLOR0_BASE, (uint32_t)(cb_va >> 8));
+	tri_reg(&p, R10_CB_COLOR0_BASE_EXT, (uint32_t)(cb_va >> 40));
+	tri_reg(&p, R10_CB_COLOR0_VIEW, 0);
+	tri_reg(&p, R10_CB_COLOR0_ATTRIB, 0);
+	tri_reg(&p, R10_CB_COLOR0_ATTRIB2, (TRI_H - 1) | (TRI_W - 1) << 14);
+	/* COLOR_SW_MODE linear, RESOURCE_TYPE 2D. */
+	tri_reg(&p, R10_CB_COLOR0_ATTRIB3, 1u << 24);
+	/* FORMAT 8_8_8_8, NUMBER_TYPE UNORM, BLEND_CLAMP, SIMPLE_FLOAT. */
+	tri_reg(&p, R10_CB_COLOR0_INFO, 10u << 2 | 1u << 15 | 1u << 17);
+	for (i = 1; i < 8; i++)
+		tri_reg(&p, R10_CB_COLOR0_INFO + 0x3c * i, 0);	/* INVALID */
+	/* No depth/stencil. */
+	tri_reg(&p, R10_DB_Z_INFO, 0);
+	tri_reg(&p, R10_DB_STENCIL_INFO, 0);
+	tri_reg(&p, R10_DB_RENDER_CONTROL, 0);
+	tri_reg(&p, R10_DB_DEPTH_CONTROL, 0);
+	tri_reg(&p, R10_DB_STENCIL_CONTROL, 0);
+	tri_reg(&p, R10_DB_SHADER_CONTROL, 1u << 4);	/* EARLY_Z_THEN_LATE_Z */
+
+	/* Viewport 0 over the target (y down), scissors, guard band. */
+	v[0] = tri_f(TRI_W / 2.0f);
+	v[1] = tri_f(TRI_W / 2.0f);
+	v[2] = tri_f(TRI_H / 2.0f);
+	v[3] = tri_f(TRI_H / 2.0f);
+	v[4] = tri_f(1.0f);
+	v[5] = 0;
+	tri_regs(&p, R10_PA_CL_VPORT_XSCALE, v, 6);
+	tri_reg(&p, R10_PA_SC_VPORT_ZMIN_0, 0);
+	tri_reg(&p, R10_PA_SC_VPORT_ZMIN_0 + 4, tri_f(1.0f));
+	v[0] = v[1] = v[2] = v[3] = tri_f(1.0f);
+	tri_regs(&p, R10_PA_CL_GB_VERT_CLIP_ADJ, v, 4);
+	v[0] = 0;
+	v[1] = TRI_W | TRI_H << 16;
+	tri_regs(&p, R10_PA_SC_VPORT_SCISSOR_0_TL, v, 2);
+	tri_regs(&p, R10_PA_SC_SCREEN_SCISSOR_TL, v, 2);
+	v[0] = 1u << 31;				/* WINDOW_OFFSET_DISABLE */
+	tri_regs(&p, R10_PA_SC_GENERIC_SCISSOR_TL, v, 2);
+	tri_regs(&p, R10_PA_SC_WINDOW_SCISSOR_TL, v, 2);
+	tri_reg(&p, R10_PA_SC_WINDOW_OFFSET, 0);
+	tri_reg(&p, R10_PA_SC_CLIPRECT_RULE, 0xffff);
+
+	/* Rasteriser: one sample, no culling, binning off. */
+	tri_reg(&p, R10_PA_SC_AA_CONFIG, 0);
+	v[0] = v[1] = 0xffffffffu;
+	tri_regs(&p, R10_PA_SC_AA_MASK_X0Y0_X1Y0, v, 2);
+	tri_reg(&p, R10_PA_SC_MODE_CNTL_0, 1u << 1);	/* VPORT_SCISSOR_ENABLE */
+	tri_reg(&p, R10_PA_SC_MODE_CNTL_1, 0);
+	tri_reg(&p, R10_PA_SC_LINE_CNTL, 0);
+	tri_reg(&p, R10_PA_SU_LINE_CNTL, 8);
+	/* DISABLE_BINNING_USE_NEW_SC, DISABLE_START_OF_PRIM, FPOVS 63,
+	 * OPTIMAL_BIN_SELECTION (radv_get_disabled_binning_state). */
+	tri_reg(&p, R10_PA_SC_BINNER_CNTL_0, 2u | 1u << 18 | 63u << 19 |
+	    1u << 27);
+	/* Triangles front and back, no cull. */
+	tri_reg(&p, R10_PA_SU_SC_MODE_CNTL, 2u << 5 | 2u << 8);
+	/* DX_CLIP_SPACE_DEF, DX_LINEAR_ATTR_CLIP_ENA. */
+	tri_reg(&p, R10_PA_CL_CLIP_CNTL, 1u << 19 | 1u << 24);
+
+	/* Colour output: write RGBA, no blend, ROP3 copy. */
+	tri_reg(&p, R10_CB_TARGET_MASK, 0xf);
+	tri_reg(&p, R10_CB_SHADER_MASK, 0xf);
+	tri_reg(&p, R10_CB_COLOR_CONTROL, 1u << 4 | 0xccu << 16);
+	tri_reg(&p, R10_CB_BLEND0_CONTROL, 0);
+	tri_reg(&p, R10_SX_PS_DOWNCONVERT, 0);
+	tri_reg(&p, R10_SX_BLEND_OPT_EPSILON, 0);
+	tri_reg(&p, R10_SX_BLEND_OPT_CONTROL, 0);
+
+	/* VS on the NGG stage (radv_precompute_registers_hw_ngg), passthrough:
+	 * the GE packs each primitive into v0, which the VS exports. Wave32;
+	 * GS VGPRs v0-v4, ES VGPRs from v5 (vertex id; instance id v8). */
+	tri_reg(&p, R10_SPI_SHADER_PGM_LO_ES, (uint32_t)(vs_va >> 8));
+	tri_reg(&p, R10_SPI_SHADER_PGM_HI_ES, (uint32_t)(vs_va >> 40));
+	tri_reg(&p, R10_SPI_SHADER_PGM_RSRC1_GS, (vs_vgprs - 1) / 8 |
+	    0xc0u << 12 | 1u << 21 | 3u << 29);	/* DX10_CLAMP, GS_VGPR 3 */
+	tri_reg(&p, R10_SPI_SHADER_PGM_RSRC2_GS, vs_user << 1 | 3u << 16);
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_GS, 0xffffu | 0x3fu << 16);
+	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_GS, 0xffffu);
+	tri_reg(&p, R10_GE_PC_ALLOC, (tri10_fix & 2) ? 1u | 63u << 1 : 0);
+	v[0] = v[1] = 0;			/* first vertex, first instance */
+	tri_regs(&p, R10_SPI_SHADER_USER_DATA_GS_0, v, vs_user);
+	/* VS_EXPORT_COUNT (params - 1), or NO_PC_EXPORT. */
+	tri_reg(&p, R10_SPI_VS_OUT_CONFIG, params != 0 ? (params - 1) << 1 :
+	    1u << 7);
+	v[0] = 1;				/* IDX0: SPI_SHADER_1COMP */
+	v[1] = 4;				/* POS0: SPI_SHADER_4COMP */
+	tri_regs(&p, R10_SPI_SHADER_IDX_FORMAT, v, 2);
+	tri_reg(&p, R10_PA_CL_VS_OUT_CNTL, 0);
+	tri_reg(&p, R10_VGT_GS_INSTANCE_CNT, 1u << 2);
+	tri_reg(&p, R10_VGT_PRIMITIVEID_EN, 0);
+	tri_reg(&p, R10_VGT_REUSE_OFF, 0);
+	tri_reg(&p, R10_VGT_GS_OUT_PRIM_TYPE, 2);	/* TRISTRIP */
+	tri_reg(&p, R10_GE_MAX_OUTPUT_PER_SUBGROUP, TRI10_SUBGRP);
+	tri_reg(&p, R10_GE_NGG_SUBGRP_CNTL, 1);	/* PRIM_AMP_FACTOR 1 */
+	tri_reg(&p, R10_VGT_GS_ONCHIP_CNTL, TRI10_SUBGRP |
+	    TRI10_SUBGRP << 11 | TRI10_SUBGRP << 22);
+	tri_reg(&p, R10_GE_CNTL, TRI10_SUBGRP | TRI10_SUBGRP << 9);
+	/* ES_EN REAL, PRIMGEN_EN, MAX_PRIMGRP_IN_WAVE 2, GS_W32_EN,
+	 * PRIMGEN_PASSTHRU_EN (the VS sends GS_ALLOC_REQ itself, so not
+	 * PASSTHRU_NO_MSG). */
+	tri_reg(&p, R10_VGT_SHADER_STAGES_EN, 2u << 3 | 1u << 13 | 2u << 15 |
+	    1u << 22 | 1u << 25);
+
+	/* PS: wave32. */
+	tri_reg(&p, R10_SPI_SHADER_PGM_LO_PS, (uint32_t)(ps_va >> 8));
+	tri_reg(&p, R10_SPI_SHADER_PGM_HI_PS, (uint32_t)(ps_va >> 40));
+	tri_reg(&p, R10_SPI_SHADER_PGM_RSRC1_PS, (ps_vgprs - 1) / 8 |
+	    0xc0u << 12 | 1u << 21);
+	tri_reg(&p, R10_SPI_SHADER_PGM_RSRC2_PS, ps_user << 1);
+	v[0] = v[1] = ps_ena;			/* SPI_PS_INPUT_ENA, _ADDR */
+	tri_regs(&p, R10_SPI_PS_INPUT_ENA, v, 2);
+	if (ps_inputs != 0)
+		tri_regs(&p, R10_SPI_PS_INPUT_CNTL_0, g10_color_ps_input_cntl,
+		    ps_inputs);
+	/* NUM_INTERP, PS_W32_EN. */
+	tri_reg(&p, R10_SPI_PS_IN_CONTROL, ps_inputs | 1u << 15);
+	tri_reg(&p, R10_SPI_BARYC_CNTL, 1u << 24);	/* FRONT_FACE_ALL_BITS */
+	tri_reg(&p, R10_SPI_SHADER_Z_FORMAT, 0);
+	tri_reg(&p, R10_SPI_SHADER_COL_FORMAT, 9);	/* SPI_SHADER_32_ABGR */
+
+	if (tri10_fix & 32) {
+		/* Bring-up: the rest of what radv emits for this draw on
+		 * gfx1036 (RADV_DEBUG=dumpibs under the amdgpu drm-shim). */
+		tri_reg(&p, R10_PA_SU_HARDWARE_SCREEN_OFFSET, 0x00020002u);
+		v[0] = v[2] = tri_f(1024.0f);
+		v[1] = v[3] = tri_f(1.0f);
+		tri_regs(&p, R10_PA_CL_GB_VERT_CLIP_ADJ, v, 4);
+		tri_reg(&p, R10_PA_SC_MODE_CNTL_0, 0x22u);
+		tri_reg(&p, R10_PA_SC_MODE_CNTL_1, 0x760201bcu);
+		tri_reg(&p, R10_VGT_DRAW_PAYLOAD_CNTL, 0x40u);
+		tri_reg(&p, R10_DB_RENDER_OVERRIDE2, 0x08000000u);
+		tri_reg(&p, R10_DB_COUNT_CONTROL, 1);
+		tri_reg(&p, R10_PA_SU_PRIM_FILTER_CNTL, 0xc0000000u);
+		tri_reg(&p, R10_DB_EQAA, 0x00130000u);
+		tri_reg(&p, R10_DB_ALPHA_TO_MASK, 0x00018700u);
+		tri_reg(&p, R10_PA_SC_CONSERVATIVE_RASTERIZATION_CNTL,
+		    0x00100000u);
+		tri_reg(&p, R10_DB_VRS_OVERRIDE_CNTL, 0x51u);
+		tri_reg(&p, R10_PA_SC_LINE_STIPPLE, 0x40ff0000u);
+		tri_reg(&p, R10_CB_DCC_CONTROL, 0x418u);
+		tri_reg(&p, R10_CB_COLOR0_DCC_CONTROL, 0x00100038u);
+		tri_reg(&p, R10_DB_DEPTH_CONTROL, 0x00700770u);
+		tri_reg(&p, R10_GE_PC_ALLOC, 0x7feu);
+		tri_put(&p, PKT3_GFX(0x7au, 2));	/* SET_UCONFIG_REG_INDEX */
+		tri_put(&p, ((R10_VGT_INDEX_TYPE - TRI_UC_BASE) >> 2) |
+		    2u << 28);
+		tri_put(&p, 0);
+	}
+
+	/* Pipeline statistics around the draw (11 counters on GFX10.3). */
+	tri_put(&p, PKT3_GFX(0x46u, 1));		/* EVENT_WRITE */
+	tri_put(&p, 25);				/* PIPELINESTAT_START */
+	tri_put(&p, PKT3_GFX(0x46u, 3));
+	tri_put(&p, 30 | 2u << 8);			/* SAMPLE_PIPELINESTAT */
+	tri_put(&p, (uint32_t)(dbg_va + TRI_STATS0));
+	tri_put(&p, (uint32_t)((dbg_va + TRI_STATS0) >> 32));
+
+	/* The draw: a triangle list, one instance, three auto-index vertices. */
+	if (tri10_fix & 8)
+		tri_reg(&p, R10_VGT_PRIMITIVE_TYPE, 4);
+	else {
+		tri_put(&p, PKT3_GFX(0x7au, 2));	/* SET_UCONFIG_REG_INDEX */
+		tri_put(&p, ((R10_VGT_PRIMITIVE_TYPE - TRI_UC_BASE) >> 2) |
+		    1u << 28);
+		tri_put(&p, 4);				/* DI_PT_TRILIST */
+	}
+	if (tri10_fix & 16)
+		for (i = 0; i < TRI10_NRB && p.n + 6 <= p.max; i++)
+			p.n += pr_copy_read(p.w + p.n, tri10_rb[i] >> 2,
+			    dbg_va + 0xc00u + 4 * i);
+	tri_put(&p, PKT3_GFX(0x2fu, 1));		/* NUM_INSTANCES */
+	tri_put(&p, 1);
+	if (!(tri10_fix & 64)) {	/* bit 6: no draw (stats control) */
+		tri_put(&p, PKT3_GFX(0x2du, 2));	/* DRAW_INDEX_AUTO */
+		tri_put(&p, getenv("TRI10_COUNT") != NULL ?
+		    (uint32_t)strtoul(getenv("TRI10_COUNT"), NULL, 0) : 3);
+		tri_put(&p, 2);				/* DI_SRC_SEL_AUTO_INDEX */
+	}
+	tri_put(&p, PKT3_GFX(0x46u, 3));
+	tri_put(&p, 30 | 2u << 8);			/* SAMPLE_PIPELINESTAT */
+	tri_put(&p, (uint32_t)(dbg_va + TRI_STATS1));
+	tri_put(&p, (uint32_t)((dbg_va + TRI_STATS1) >> 32));
+	tri_put(&p, PKT3_GFX(0x46u, 1));
+	tri_put(&p, 26);				/* PIPELINESTAT_STOP */
+	if (tri10_fix & 16) {
+		/* Bring-up: what the GE and GRBM hold after the draw. */
+		for (i = 0; i < TRI10_NRB && p.n + 6 <= p.max; i++)
+			p.n += pr_copy_read(p.w + p.n, tri10_rb[i] >> 2,
+			    dbg_va + 0xc20u + 4 * i);
+	}
+	return (p.n);
+}
+
 /* Edge function of (a, b) at (x, y), > 0 inside for this winding. */
 static float
 tri_edge(const float *a, const float *b, float x, float y)
@@ -3331,7 +3664,7 @@ triangle(int glsl)
 	u_int dw, i;
 
 	job_init(&j);
-	if (gfxq_set(1, &old) != 0) {
+	if (!rdna2 && gfxq_set(1, &old) != 0) {
 		check(0, t, "%s: %s", GFXQ_SYSCTL, strerror(errno));
 		return;
 	}
@@ -3345,8 +3678,10 @@ triangle(int glsl)
 	code = bo_alloc(4096, 0);
 	cb = bo_alloc(TRI_PITCH * TRI_H, 0);
 	dbgbo = bo_alloc(4096, 0);
-	rings = bo_alloc(TRI_RINGS, ATRIUM_GPU_BO_VRAM);
-	if (q < 0 || code < 0 || cb < 0 || dbgbo < 0 || rings < 0) {
+	/* GFX10.3 needs no attribute, position or primitive ring. */
+	if (!rdna2)
+		rings = bo_alloc(TRI_RINGS, ATRIUM_GPU_BO_VRAM);
+	if (q < 0 || code < 0 || cb < 0 || dbgbo < 0 || (!rdna2 && rings < 0)) {
 		check(0, t, "queue/BOs: %s", strerror(errno));
 		goto out;
 	}
@@ -3354,7 +3689,15 @@ triangle(int glsl)
 		uint8_t img[4096];
 
 		memset(img, 0, sizeof(img));
-		if (glsl == 2) {
+		if (rdna2 && glsl == 2) {
+			memcpy(img, g10_color_vs, sizeof(g10_color_vs));
+			memcpy(img + TRI_PS_OFF, g10_color_ps,
+			    sizeof(g10_color_ps));
+		} else if (rdna2) {
+			memcpy(img, g10_glsl_vs, sizeof(g10_glsl_vs));
+			memcpy(img + TRI_PS_OFF, g10_glsl_ps,
+			    sizeof(g10_glsl_ps));
+		} else if (glsl == 2) {
 			memcpy(img, color_vs, sizeof(color_vs));
 			memcpy(img + TRI_PS_OFF, color_ps, sizeof(color_ps));
 		} else if (glsl) {
@@ -3381,12 +3724,14 @@ triangle(int glsl)
 		if (vm_bind(j.vm, code, BIND_CODE, &code_va) != 0 ||
 		    vm_bind(j.vm, cb, 0, &cb_va) != 0 ||
 		    vm_bind(j.vm, dbgbo, 0, &dbg_va) != 0 ||
-		    (r = vm_bind_at(j.vm, rings, TRI_RINGS_VA)) != 0) {
+		    (!rdna2 && (r = vm_bind_at(j.vm, rings, TRI_RINGS_VA)) != 0)) {
 			check(0, t, "bind: %s", strerror(errno));
 			goto out;
 		}
-		dw = tri_build(ib, 4096, code_va, code_va + TRI_PS_OFF, cb_va,
-		    dbg_va, TRI_RINGS_VA, glsl);
+		dw = rdna2 ? tri10_build(ib, 4096, code_va, code_va +
+		    TRI_PS_OFF, cb_va, dbg_va, glsl == 2) : tri_build(ib, 4096,
+		    code_va, code_va + TRI_PS_OFF, cb_va, dbg_va, TRI_RINGS_VA,
+		    glsl);
 		printf("%s: VS %#jx, PS %#jx, target %#jx, debug %#jx, rings "
 		    "%#jx (%u KiB); %u dwords of PM4\n", tn, (uintmax_t)code_va,
 		    (uintmax_t)(code_va + TRI_PS_OFF), (uintmax_t)cb_va,
@@ -3412,8 +3757,15 @@ triangle(int glsl)
 		const uint32_t *a = dbg + TRI_STATS0 / 4, *b = dbg +
 		    TRI_STATS1 / 4;
 
+		if (rdna2 && getenv("TRI10_FIX") != NULL)
+			for (i = 0; i < 2; i++)
+				printf("%s: readback %s draw: prim %#x ge_cntl %#x "
+				    "pc_alloc %#x index_type %#x instances %#x\n",
+				    tn, i ? "after" : "before", dbg[0x300 + 8 * i],
+				    dbg[0x301 + 8 * i], dbg[0x302 + 8 * i],
+				    dbg[0x303 + 8 * i], dbg[0x304 + 8 * i]);
 		printf("%s: pipeline statistics:", tn);
-		for (i = 0; i < 14; i++)
+		for (i = 0; i < (rdna2 ? 11u : 14u); i++)
 			printf(" %s %jd", nm[i], (intmax_t)(((uint64_t)b[2 * i] |
 			    (uint64_t)b[2 * i + 1] << 32) - ((uint64_t)a[2 * i] |
 			    (uint64_t)a[2 * i + 1] << 32)));
@@ -3534,7 +3886,7 @@ out:
 	job_close(&j);
 	free(ib);
 	free(pix);
-	if (gfxq_set(old, &tmp) != 0)
+	if (!rdna2 && gfxq_set(old, &tmp) != 0)
 		check(0, t, "restore: %s", strerror(errno));
 }
 
@@ -4348,6 +4700,65 @@ done:
  * the reset, and a copy queue (where offered) all run clean work, so the
  * VMs, their mappings and the queues came through.
  */
+/*
+ * 9e: queues across GFXOFF (rdna2; SI_GFXOFF=1, with kenv
+ * hw.atrium_rdna2.gfxoff=1). A queue made and used, then left idle long
+ * enough for the SMU to power GFX down, runs again; so does another VM's
+ * queue, and a queue made after. The driver counted GFXOFF allowed and
+ * GFX woken again in between.
+ */
+#define GFXOFF_ALLOWS	"dev.atrium_gpu_amd_rdna2.0.gfxoff_allows"
+#define GFXOFF_WAKES	"dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes"
+static u_int
+sysctl_u(const char *n)
+{
+	u_int v = 0;
+	size_t len = sizeof(v);
+
+	(void)sysctlbyname(n, &v, &len, NULL, 0);
+	return (v);
+}
+
+static void
+gfxoff_idle(struct job *a)
+{
+	struct job g;
+	u_int al0, wk0, al1, wk1;
+	int k;
+
+	if (getenv("SI_GFXOFF") == NULL) {
+		printf("SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)\n");
+		return;
+	}
+	if (job_open(&g, "9e") != 0) {
+		check(0, "9e GFXOFF", "setup: %s", strerror(errno));
+		job_close(&g);
+		return;
+	}
+	run_clean(&g, "9e a queue runs before the idle time");
+	for (k = 1; k <= 3; k++) {
+		al0 = sysctl_u(GFXOFF_ALLOWS);
+		wk0 = sysctl_u(GFXOFF_WAKES);
+		sleep(2);
+		al1 = sysctl_u(GFXOFF_ALLOWS);
+		check(al1 > al0, "9e GFXOFF was allowed while idle", "allows %u "
+		    "-> %u", al0, al1);
+		run_clean(&g, "9e the same queue runs after 2 s idle");
+		run_clean(a, "9e another VM's queue runs after the idle time");
+		wk1 = sysctl_u(GFXOFF_WAKES);
+		check(wk1 > wk0, "9e GFX was woken for the work", "wakes %u -> "
+		    "%u", wk0, wk1);
+	}
+	job_close(&g);
+	sleep(2);
+	if (job_open(&g, "9e new") != 0)
+		check(0, "9e a new queue after GFXOFF", "setup: %s",
+		    strerror(errno));
+	else
+		run_clean(&g, "9e a queue made after GFXOFF runs");
+	job_close(&g);
+}
+
 #define RECOVER_SYSCTL	"dev.atrium_gpu_amd_rdna2.0.recover"
 #define RESETS_SYSCTL	"dev.atrium_gpu_amd_rdna2.0.gpu_resets"
 static void
@@ -4731,6 +5142,17 @@ main(int argc, char **argv)
 		/* 9c: copy queues, where the device offers them. */
 		if (!skipped(9, "copy queue"))
 			copy_queue(&a);
+		gfxoff_idle(&a);
+		/* 22, 23 (stage 9c): triangles on the gfx queue, offered when
+		 * the module's gfx queue check passed (kenv hw.atrium_rdna2.gfx). */
+		if (!skipped(22, "gfx1036 triangles")) {
+			if (tri10_offered()) {
+				triangle(1);
+				triangle(2);
+			} else
+				printf("SKIP: 22, 23 gfx1036 triangles (no gfx "
+				    "queue: kenv hw.atrium_rdna2.gfx=1 offers it)\n");
+		}
 		gpu_reset(&a);
 		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */
 	}

@@ -1,0 +1,5 @@
+bootstrap                          -> OK
+pixel(1,1) tri-A interior -> [255, 51, 51, 255] (want red [255, 51, 51, 255])
+pixel(5,5) tri-B interior -> [255, 51, 51, 255] (want red [255, 51, 51, 255])
+pixel(4,1) between        -> [0, 0, 0, 0] (want clear [0, 0, 0, 0])
+PASS: TRIANGLE_STRIP + primitive restart drew two disjoint triangles

@@ -66,6 +66,13 @@ pub const ENGINE_COMPUTE: u32 = 1;
 
 pub const CLIENT_ALLOW_USER_QUEUES: u32 = 0x1;
 pub const CLIENT_ALLOW_PERF: u32 = 0x2;
+/// `client_open_owned`'s `owner_uid` is set (atrium_gpu_amd_abi.h).
+pub const CLIENT_OWNER_UID: u32 = 0x4;
+/// CAP_FEATURES_V1 bits a broker checks before minting for apps.
+pub const FEAT_RESET_CHARGED: u32 = 1 << 5;
+pub const FEAT_ACCOUNT_PER_JAIL: u32 = 1 << 6;
+/// GPU caches carry no data between clients or from the CPU (rdna2 only so far).
+pub const FEAT_CACHE_ISOLATED: u32 = 1 << 7;
 
 pub const BOQ_SEALED: u32 = 0x1;
 pub const BOQ_LOST: u32 = 0x2;
@@ -252,7 +259,7 @@ struct ClientOpen {
     sched_weight: u32,
     quota: Quota,
     out_device_fd: i32,
-    pad: u32,
+    owner_uid: u32,
 }
 
 #[repr(C)]
@@ -706,76 +713,9 @@ impl Gpu {
         self.caps().is_ok_and(|c| c.vendor.contains("gpusim"))
     }
 
-    /// Walk the QUERY_CAPS TLV (two-phase: size probe, then fill).
+    /// What the driver reports of itself (QUERY_CAPS).
     pub fn caps(&self) -> io::Result<Caps> {
-        // A size-probe (caps_size=0) is unusable here: the driver reports the
-        // needed size only via ENOMEM, and FreeBSD skips the IOC_OUT copyout when
-        // the handler errors — so the probe can never learn the size. Pass a
-        // generous fixed buffer up front (driver TLV is <128 bytes), like the C test.
-        let mut buf = vec![0u8; 512];
-        let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
-        // SAFETY: `self.fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
-        unsafe { call(self.fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
-        buf.truncate(q.caps_size as usize);
-        let mut caps = Caps::default();
-        let mut i = 0usize;
-        while i + 8 <= buf.len() {
-            let cap_id = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
-            let cap_size = u32::from_le_bytes(buf[i + 4..i + 8].try_into().unwrap()) as usize;
-            let data = &buf[i + 8..(i + 8 + cap_size).min(buf.len())];
-            match cap_id {
-                1 if data.len() >= 8 => {
-                    caps.abi_major = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                    caps.abi_minor = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                }
-                2 => {
-                    let n = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-                    caps.vendor = String::from_utf8_lossy(&data[..n]).into_owned();
-                }
-                // Ids as include/atrium/gpu_abi_v2.h numbers them (ABI rev 4).
-                0x100 if data.len() >= 4 => {
-                    caps.features = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                }
-                5 if data.len() >= 24 => {
-                    caps.va_base = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                    caps.va_size = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                    caps.va_align = u64::from_le_bytes(data[16..24].try_into().unwrap());
-                }
-                3 => {
-                    // array of heap_info { u32 kind, u32 flags, u64 size }; take
-                    // the DEVICE (VRAM) heap's size.
-                    for h in data.chunks_exact(16) {
-                        let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
-                        if kind == 0 {
-                            caps.vram_bytes = u64::from_le_bytes(h[8..16].try_into().unwrap());
-                        }
-                    }
-                }
-                9 if data.len() >= 8 => {
-                    caps.bind_features = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                }
-                18 if data.len() >= 32 => {
-                    caps.isa_family = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                    caps.isa_revision = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                    let name = &data[8..32];
-                    let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-                    caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
-                }
-                4 => {
-                    for f in data.chunks_exact(16) {
-                        caps.queue_families.push(QueueFamilyInfo {
-                            family_id: u32::from_le_bytes(f[0..4].try_into().unwrap()),
-                            engine: u32::from_le_bytes(f[4..8].try_into().unwrap()),
-                            flags: u32::from_le_bytes(f[8..12].try_into().unwrap()),
-                            priority_levels: u32::from_le_bytes(f[12..16].try_into().unwrap()),
-                        });
-                    }
-                }
-                _ => {}
-            }
-            i += 8 + ((cap_size + 3) & !3); // pad to 4 bytes
-        }
-        Ok(caps)
+        query_caps(self.fd)
     }
 
     /// Create a per-process address space (VMID + page tables).
@@ -849,11 +789,90 @@ impl Drop for Gpu {
 // ioctls with EPERM (GPU isolation, review 2026-11-03 §A2.4).
 // ---------------------------------------------------------------------------
 
+/// Walk the QUERY_CAPS TLV of an open client or control descriptor.
+fn query_caps(fd: RawFd) -> io::Result<Caps> {
+    // A size-probe (caps_size=0) is unusable here: the driver reports the
+    // needed size only via ENOMEM, and FreeBSD skips the IOC_OUT copyout when
+    // the handler errors — so the probe can never learn the size. Pass a
+    // generous fixed buffer up front (driver TLV is <128 bytes), like the C test.
+    let mut buf = vec![0u8; 512];
+    let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
+    // SAFETY: `fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
+    unsafe { call(fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
+    buf.truncate(q.caps_size as usize);
+    let mut caps = Caps::default();
+    let mut i = 0usize;
+    while i + 8 <= buf.len() {
+        let cap_id = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+        let cap_size = u32::from_le_bytes(buf[i + 4..i + 8].try_into().unwrap()) as usize;
+        let data = &buf[i + 8..(i + 8 + cap_size).min(buf.len())];
+        match cap_id {
+            1 if data.len() >= 8 => {
+                caps.abi_major = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                caps.abi_minor = u32::from_le_bytes(data[4..8].try_into().unwrap());
+            }
+            2 => {
+                let n = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                caps.vendor = String::from_utf8_lossy(&data[..n]).into_owned();
+            }
+            // Ids as include/atrium/gpu_abi_v2.h numbers them (ABI rev 4).
+            0x100 if data.len() >= 4 => {
+                caps.features = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            }
+            5 if data.len() >= 24 => {
+                caps.va_base = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                caps.va_size = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                caps.va_align = u64::from_le_bytes(data[16..24].try_into().unwrap());
+            }
+            3 => {
+                // array of heap_info { u32 kind, u32 flags, u64 size }; take
+                // the DEVICE (VRAM) heap's size.
+                for h in data.chunks_exact(16) {
+                    let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
+                    if kind == 0 {
+                        caps.vram_bytes = u64::from_le_bytes(h[8..16].try_into().unwrap());
+                    }
+                }
+            }
+            9 if data.len() >= 8 => {
+                caps.bind_features = u64::from_le_bytes(data[0..8].try_into().unwrap());
+            }
+            18 if data.len() >= 32 => {
+                caps.isa_family = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                caps.isa_revision = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                let name = &data[8..32];
+                let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
+            }
+            4 => {
+                for f in data.chunks_exact(16) {
+                    caps.queue_families.push(QueueFamilyInfo {
+                        family_id: u32::from_le_bytes(f[0..4].try_into().unwrap()),
+                        engine: u32::from_le_bytes(f[4..8].try_into().unwrap()),
+                        flags: u32::from_le_bytes(f[8..12].try_into().unwrap()),
+                        priority_levels: u32::from_le_bytes(f[12..16].try_into().unwrap()),
+                    });
+                }
+            }
+            _ => {}
+        }
+        i += 8 + ((cap_size + 3) & !3); // pad to 4 bytes
+    }
+    Ok(caps)
+}
+
 pub struct GpuCtl { fd: RawFd }
 
 impl GpuCtl {
     pub fn open() -> io::Result<Self> {
         Ok(Self { fd: open_rdwr("/dev/atrium-gpu0ctl")? })
+    }
+
+    /// What the driver reports of itself, asked on the control node, so
+    /// that nothing has to be minted to learn it. A driver whose control
+    /// node does not answer returns the error.
+    pub fn caps(&self) -> io::Result<Caps> {
+        query_caps(self.fd)
     }
 
     // --- firmware scheduler (regSCHED via the 'A' SCHED ioctl) ---
@@ -894,14 +913,27 @@ impl GpuCtl {
         sched_weight: u32,
         quota: Quota,
     ) -> io::Result<Gpu> {
+        self.client_open_owned(jail_id, None, flags, sched_weight, quota)
+    }
+
+    /// `client_open` naming the person whose app it serves: a driver with
+    /// `FEAT_RESET_CHARGED` charges a reset the client causes to that uid too.
+    pub fn client_open_owned(
+        &self,
+        jail_id: i32,
+        owner_uid: Option<u32>,
+        flags: u32,
+        sched_weight: u32,
+        quota: Quota,
+    ) -> io::Result<Gpu> {
         let mut co = ClientOpen {
             struct_size: std::mem::size_of::<ClientOpen>() as u32,
-            flags,
+            flags: flags | if owner_uid.is_some() { CLIENT_OWNER_UID } else { 0 },
             jail_id,
             sched_weight,
             quota,
             out_device_fd: -1,
-            pad: 0,
+            owner_uid: owner_uid.unwrap_or(0),
         };
         // SAFETY: `self.fd` is an open control fd and `co` matches `ClientOpen`.
         unsafe { call(self.fd, iowr(G, 65, std::mem::size_of::<ClientOpen>()), &mut co)? };
@@ -2539,6 +2571,46 @@ pub fn gpu_reset(ctl: &GpuCtl) -> io::Result<()> {
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Every ioctl a client makes on its device descriptor: what Capsicum
+/// leaves on it. With [`CLIENT_OBJECT_IOCTLS`], and without the two of
+/// [`CLIENT_IOCTLS_NOT_FILTERED_IN`], it is the `gpu-client` system call
+/// class in etc/jaild.policy.toml (a test holds them together).
+pub const CLIENT_DEVICE_IOCTLS: [u64; 15] = [
+    iowr(G, 0, std::mem::size_of::<BoAlloc>()),
+    iow(G, 1, std::mem::size_of::<BoXfer>()),
+    iow(G, 2, std::mem::size_of::<BoXfer>()),
+    ior(G, 6, std::mem::size_of::<Irqs>()),
+    iowr(G, 8, std::mem::size_of::<SyncobjCreate>()),
+    iow(G, 9, std::mem::size_of::<SyncobjOp>()),
+    iowr(G, 10, std::mem::size_of::<SyncobjOp>()),
+    iow(G, 11, std::mem::size_of::<SyncobjWait>()),
+    iowr(G, 12, std::mem::size_of::<VmCreate>()),
+    iowr(G, 13, std::mem::size_of::<VmBind>()),
+    iowr(G, 15, std::mem::size_of::<CapsQuery>()),
+    iowr(G, 27, std::mem::size_of::<VmBind2>()),
+    iow(G, 28, std::mem::size_of::<VmUnbind>()),
+    iowr(G, 67, std::mem::size_of::<QueryUsage>()),
+    iowr(G, 77, std::mem::size_of::<BoImportShare>()),
+];
+
+/// Client ioctls the `gpu-client` class leaves out: interrupt counts
+/// (diagnostic) and the usage query, which a jailed executor never makes.
+pub const CLIENT_IOCTLS_NOT_FILTERED_IN: [u64; 2] = [
+    ior(G, 6, std::mem::size_of::<Irqs>()),
+    iowr(G, 67, std::mem::size_of::<QueryUsage>()),
+];
+
+/// The ioctls a client makes on what the device gives it: a buffer's
+/// mapping, facts, seal and share; a queue in its VM; work on that queue.
+pub const CLIENT_OBJECT_IOCTLS: [u64; 6] = [
+    iowr(G, 71, std::mem::size_of::<BoMmapInfo>()),
+    iowr(G, 72, std::mem::size_of::<BoQuery>()),
+    iow(G, 75, std::mem::size_of::<BoSeal>()),
+    iowr(G, 76, std::mem::size_of::<BoExportShare>()),
+    iowr(G, 79, std::mem::size_of::<QueueCreate>()),
+    iowr(G, 83, std::mem::size_of::<QueueSubmit>()),
+];
+
 /// Restrict `device_fd` to client ABI ioctls and enter FreeBSD Capsicum capability mode.
 #[cfg(target_os = "freebsd")]
 pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
@@ -2550,23 +2622,7 @@ pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
         ) -> c_int;
         fn cap_enter() -> c_int;
     }
-    let allowed: [libc::c_ulong; 15] = [
-        iowr(G, 0, std::mem::size_of::<BoAlloc>()) as libc::c_ulong,
-        iow(G, 1, std::mem::size_of::<BoXfer>()) as libc::c_ulong,
-        iow(G, 2, std::mem::size_of::<BoXfer>()) as libc::c_ulong,
-        ior(G, 6, std::mem::size_of::<Irqs>()) as libc::c_ulong,
-        iowr(G, 8, std::mem::size_of::<SyncobjCreate>()) as libc::c_ulong,
-        iow(G, 9, std::mem::size_of::<SyncobjOp>()) as libc::c_ulong,
-        iowr(G, 10, std::mem::size_of::<SyncobjOp>()) as libc::c_ulong,
-        iow(G, 11, std::mem::size_of::<SyncobjWait>()) as libc::c_ulong,
-        iowr(G, 12, std::mem::size_of::<VmCreate>()) as libc::c_ulong,
-        iowr(G, 13, std::mem::size_of::<VmBind>()) as libc::c_ulong,
-        iowr(G, 15, std::mem::size_of::<CapsQuery>()) as libc::c_ulong,
-        iowr(G, 27, std::mem::size_of::<VmBind2>()) as libc::c_ulong,
-        iow(G, 28, std::mem::size_of::<VmUnbind>()) as libc::c_ulong,
-        iowr(G, 67, std::mem::size_of::<QueryUsage>()) as libc::c_ulong,
-        iowr(G, 77, std::mem::size_of::<BoImportShare>()) as libc::c_ulong,
-    ];
+    let allowed = CLIENT_DEVICE_IOCTLS.map(|c| c as libc::c_ulong);
     // SAFETY: `allowed` is a valid C array of `allowed.len()` ioctl commands.
     if unsafe { cap_ioctls_limit(device_fd, allowed.as_ptr(), allowed.len()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -2581,6 +2637,25 @@ pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `gpu-client` class lists the client's ioctls and no other.
+    #[test]
+    fn the_gpu_device_class_is_the_client_ioctls() {
+        let policy = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../etc/jaild.policy.toml")).unwrap();
+        let class = policy.split("[sysfil.profiles.gpu-client]").nth(1).expect("the class is in the policy");
+        let list = class.split("ioctls = [").nth(1).and_then(|l| l.split("\n]").next()).expect("its ioctls");
+        // Entries only: a comment may hold any character but ends its line.
+        let mut listed: Vec<u64> = list.lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .filter_map(|l| l.trim().strip_prefix("\"0x"))
+            .map(|l| u64::from_str_radix(l.split('"').next().unwrap(), 16).unwrap())
+            .collect();
+        let mut made: Vec<u64> = CLIENT_DEVICE_IOCTLS.iter().chain(&CLIENT_OBJECT_IOCTLS).copied()
+            .filter(|c| !CLIENT_IOCTLS_NOT_FILTERED_IN.contains(c)).collect();
+        listed.sort_unstable();
+        made.sort_unstable();
+        assert_eq!(listed, made, "{:x?}", made);
+    }
 
     #[test]
     fn abi_v23_sizes_and_ioctls() {

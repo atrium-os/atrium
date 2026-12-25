@@ -118,6 +118,7 @@ fn calls(gift: Option<bool>) -> Call {
         item: gift.map(|moved| (own(GIFT), moved)),
         into: own(BACK),
         more: [None; 2],
+        accept: columen_model::Accept::ANY,
         budget: BIG,
     }
 }
@@ -126,9 +127,11 @@ const RECV: Call = Call::Recv {
     reply: own(REPLY),
     into: own(IN),
     more: [None; 2],
+    accept: columen_model::Accept::ANY,
     budget: BIG,
 };
 const ANSWER: Call = Call::Reply {
+    long: false,
     reply: root(REPLY),
     item: None,
 };
@@ -269,6 +272,43 @@ fn a_receiver_that_waits_is_woken_by_the_call_and_dispatched_later() {
     assert_eq!(step(&mut m, dispatch(1, B)), JoinOutcome::Stepped);
     assert_eq!(call(&mut m, 1, ANSWER), JoinOutcome::Done);
     assert_eq!(step(&mut m, dispatch(0, A)), JoinOutcome::Stepped);
+    m.check().unwrap();
+    sound(&m, &[a, b]).unwrap();
+}
+
+/// An error only when nothing has changed: a receive that only looks,
+/// and sent away a caller it could not meet, is preempted and not
+/// refused, and the caller stays sent away.
+#[test]
+fn a_receive_that_sent_callers_away_is_preempted_and_not_refused() {
+    let mut m = J::<2>::new(world(), JoinRules::SPEC);
+    let [a, b] = ids(m.caps());
+    step(&mut m, dispatch(0, A));
+    step(&mut m, dispatch(1, B));
+    assert_eq!(call(&mut m, 0, calls(None)), JoinOutcome::Done);
+    assert!(matches!(m.caps().wait_of(a), Some(Wait::Calling { .. })));
+    // The capability the caller called through goes: it waits on, and
+    // can be met no more.
+    let via = slot(home(m.caps()), VIA);
+    assert_eq!(call(&mut m, 1, delete(via, BIG)), JoinOutcome::Done);
+    assert!(matches!(m.caps().wait_of(a), Some(Wait::Calling { .. })));
+    let looks = Call::RecvUntil {
+        at: own(EP),
+        reply: own(REPLY),
+        deadline: 0,
+        budget: BIG,
+    };
+    assert_eq!(call(&mut m, 1, looks), JoinOutcome::Preempted);
+    assert!(m.caps().wait_of(a).is_none() && m.caps().can_run(a));
+    // Made again, it is refused with nothing changed.
+    let before = m.caps().clone();
+    assert_eq!(
+        call(&mut m, 1, looks),
+        JoinOutcome::Refused(Error::NotReady)
+    );
+    assert!(*m.caps() == before);
+    assert!(matches!(m.caps().answer(a), Some(Err(_))));
+    assert_eq!(m.running(1), Some(b));
     m.check().unwrap();
     sound(&m, &[a, b]).unwrap();
 }
@@ -485,10 +525,12 @@ fn steps() -> Vec<JoinStep> {
         RECV,
         ANSWER,
         Call::Reply {
+            long: false,
             reply: root(REPLY),
             item: Some(root(IN)),
         },
         Call::SendNow {
+            long: false,
             via: slot(x, VIA),
             budget: 1,
         },
@@ -850,6 +892,7 @@ fn crowd_call(n: usize, budget: u32) -> Call {
         item: None,
         into: own(INTO[n]),
         more: [None; 2],
+        accept: columen_model::Accept::ANY,
         budget,
     }
 }
@@ -859,6 +902,7 @@ fn crowd_recv(n: usize, budget: u32) -> Call {
         reply: own(REPLIES[n]),
         into: own(INTO[n]),
         more: [None; 2],
+        accept: columen_model::Accept::ANY,
         budget,
     }
 }
@@ -927,6 +971,7 @@ fn sending_waiters_away_takes_a_round_for_each_among_cores() {
     // The same for a send, which then finds nobody.
     let mut m = receivers.clone();
     let send = Call::SendNow {
+        long: false,
         via: root(CROWD_EP),
         budget: 1,
     };
@@ -966,10 +1011,12 @@ fn every_short_interleaving_of_the_send_away_loops_keeps_every_invariant() {
     let ep = obj(&s, root(CROWD_EP));
     let mut calls = vec![
         Call::SendNow {
+            long: false,
             via: root(CROWD_EP),
             budget: 1,
         },
         Call::Reply {
+            long: false,
             reply: root(REPLIES[0]),
             item: None,
         },

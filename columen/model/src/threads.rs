@@ -42,8 +42,9 @@
 
 use crate::state::{Budget, Cap, Error, Halt, Kind, ObjId, Progress, Rights, SlotRef, State};
 
-/// The slots inside a thread: its address space and its root CNode.
-pub(crate) const THREAD_SLOTS: u16 = 2;
+/// The slots inside a thread: its address space, its root CNode and
+/// the frame that is its message buffer.
+pub(crate) const THREAD_SLOTS: u16 = 3;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
@@ -69,6 +70,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The last capability to a thread or a SchedContext is gone: the two
     /// let go of each other, and the thread's revoke is given up.
     pub(crate) fn detach_thread(&mut self, id: ObjId) -> Result<(), Error> {
+        // A SchedContext that is lent comes back first.
+        if self.obj(id)?.kind == Some(Kind::SchedContext) {
+            self.recall(id)?;
+        }
+        // A thread and its reserve let go of each other.
+        if let Some((other, _)) = self.obj(id)?.reserve {
+            self.obj_mut(other)?.reserve = None;
+            self.obj_mut(id)?.reserve = None;
+        }
         let o = *self.obj(id)?;
         let thread = match o.kind {
             Some(Kind::Thread) => Some(id),
@@ -83,6 +93,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::space_slot(id))?;
+        }
+        if o.kind == Some(Kind::Thread) && self.slot(Self::buffer_slot(id))?.cap.is_some() {
+            self.clear_leaf(Self::buffer_slot(id))?;
         }
         // Its root CNode capability goes too, unless that takes steps:
         // then the thread stays as a zombie until they are done.
@@ -104,6 +117,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.obj_mut(t)?.timed = core;
             self.obj_mut(other)?.sched = None;
             self.obj_mut(id)?.sched = None;
+            // A thread whose time is taken goes on on its reserve.
+            if o.kind == Some(Kind::SchedContext) {
+                self.reserve_fits(t)?;
+            }
         }
         Ok(())
     }
@@ -113,6 +130,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         SlotRef {
             cnode: thread,
             index: 0,
+        }
+    }
+
+    /// The slot inside a thread that holds the capability to its
+    /// message buffer.
+    pub(crate) fn buffer_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 2,
         }
     }
 
@@ -193,6 +219,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let mask = Rights::READ.union(Rights::WRITE);
         next.derive_into(cnode, own, mask, None, None, None)?;
+        // An address chosen in the earlier root names nothing the
+        // owner chose in this one (review finding C-F-2).
+        next.obj_mut(tcap.obj)?.fault_at = None;
+        next.obj_mut(tcap.obj)?.bound_at = None;
         *self = next;
         Ok(Progress::Done)
     }
@@ -238,6 +268,150 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// `Thread.SetIPCBuffer` (kernel spec §6.1.3): the frame is the
+    /// thread's message buffer from now on, which the kernel writes
+    /// what a message has beyond its registers into. Needs WRITE on
+    /// the thread, and READ and WRITE on the frame. The thread gets a
+    /// child copy of the capability, without the owner's right, in
+    /// place of any earlier one, so a revoke of the frame from above
+    /// takes the buffer away. While it is set the buffer counts as a
+    /// mapping to write: the frame is not sealed and not run. A wait
+    /// the thread is in ends with `Cancelled`.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `NoRights`; `WrongKind` for
+    /// anything but a frame of the smallest size that is ordinary
+    /// memory (not a device's, not the page the kernel publishes);
+    /// `Sealed`, and `MappingConflict` for a frame that is mapped to
+    /// run, as a mapping to write would get; `RevokeInProgress` and
+    /// `TooDeep` as for a copy. A refused call changes nothing.
+    pub fn set_buffer(&mut self, thread: SlotRef, frame: SlotRef) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        let fcap = self.written(frame, Kind::Frame)?;
+        if !fcap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        let fo = *self.obj(fcap.obj)?;
+        if fo.device || fo.published || fo.bits != crate::state::FRAME_BITS {
+            return Err(Error::WrongKind);
+        }
+        if fo.sealed {
+            return Err(Error::Sealed);
+        }
+        if fo.executors != 0 {
+            return Err(Error::MappingConflict);
+        }
+        let own = Self::buffer_slot(tcap.obj);
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        next.cancel_wait(tcap.obj, Error::Cancelled)?;
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
+        }
+        let mask = Rights::READ.union(Rights::WRITE);
+        next.derive_into(frame, own, mask, None, None, None)?;
+        let o = next.obj_mut(fcap.obj)?;
+        o.cpu_writers = o.cpu_writers.checked_add(1).ok_or(Error::Internal)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): from now on the
+    /// thread's faults are reported through the capability at this
+    /// address from its root CNode, followed when a fault comes and
+    /// again where a handler meets it; `None` for nowhere. Needs
+    /// WRITE on the thread. Nothing is looked up now, and no wait
+    /// ends.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn set_fault_endpoint(
+        &mut self,
+        thread: SlotRef,
+        at: Option<crate::SlotAddr>,
+    ) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        self.obj_mut(tcap.obj)?.fault_at = at;
+        Ok(())
+    }
+
+    /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
+    /// while the thread waits to receive at an endpoint it also has
+    /// the waiter's place at the notification this address from its
+    /// root CNode leads to, and a signal there ends the receive;
+    /// `None` for none. Needs WRITE on the thread. Nothing is looked
+    /// up now. A receive the thread waits in listens to no
+    /// notification from this call on, whatever is named: the place
+    /// it had there is free, in this one step, and the next receive
+    /// follows the new address.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn bind_notification(
+        &mut self,
+        thread: SlotRef,
+        at: Option<crate::SlotAddr>,
+    ) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        self.stop_listening(tcap.obj)?;
+        self.obj_mut(tcap.obj)?.bound_at = at;
+        Ok(())
+    }
+
+    /// The address of the notification the thread listens to while
+    /// it receives. For checkers.
+    #[must_use]
+    pub fn bound_of(&self, thread: ObjId) -> Option<crate::SlotAddr> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        (t.kind == Some(Kind::Thread))
+            .then_some(t.bound_at)
+            .flatten()
+    }
+
+    /// Whether the thread's last receive was answered at once by the
+    /// bits of its bound notification. For checkers.
+    #[must_use]
+    pub fn heard_last(&self, thread: ObjId) -> bool {
+        self.objs
+            .get(usize::from(thread.0))
+            .is_some_and(|t| t.kind == Some(Kind::Thread) && t.heard)
+    }
+
+    /// Where the thread's faults are reported, and how many it has
+    /// had. For checkers.
+    #[must_use]
+    pub fn faults_of(&self, thread: ObjId) -> Option<(Option<crate::SlotAddr>, u32)> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        (t.kind == Some(Kind::Thread)).then_some((t.fault_at, t.faults))
+    }
+
+    /// The frame that is the thread's message buffer. For checkers.
+    #[must_use]
+    pub fn thread_buffer(&self, thread: ObjId) -> Option<ObjId> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let cap = self.slot(Self::buffer_slot(thread)).ok()?.cap?;
+        Some(cap.obj)
+    }
+
+    /// A thread's buffer slot is about to lose its capability: the
+    /// kernel writes the frame no longer, and it counts one writer
+    /// less. Any other slot: nothing.
+    pub(crate) fn unbuffer(&mut self, node: SlotRef) -> Result<(), Error> {
+        if node != Self::buffer_slot(node.cnode) || self.obj(node.cnode)?.kind != Some(Kind::Thread)
+        {
+            return Ok(());
+        }
+        let Some(cap) = self.slot(node)?.cap else {
+            return Ok(());
+        };
+        let o = self.obj_mut(cap.obj)?;
+        o.cpu_writers = o.cpu_writers.checked_sub(1).ok_or(Error::Internal)?;
+        Ok(())
+    }
+
     /// `Thread.BindSchedContext`. Needs WRITE on both; each is bound to
     /// at most one of the other.
     ///
@@ -248,7 +422,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let tcap = self.written(thread, Kind::Thread)?;
         let scap = self.written(sched, Kind::SchedContext)?;
         let (t, s) = (*self.obj(tcap.obj)?, *self.obj(scap.obj)?);
-        if t.sched.is_some() || s.sched.is_some() {
+        if t.sched.is_some()
+            || s.sched.is_some()
+            || s.lent.is_some()
+            || s.reserve.is_some()
+            || self.has_lent(tcap.obj)?
+        {
             return Err(Error::AlreadyMapped);
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
@@ -265,7 +444,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// if it is bound to no thread.
     pub fn unbind_sched(&mut self, sched: SlotRef) -> Result<(), Error> {
         let scap = self.written(sched, Kind::SchedContext)?;
-        if self.obj(scap.obj)?.sched.is_none() {
+        let s = self.obj(scap.obj)?;
+        // A reserve stops being one, and is taken from its thread if
+        // the thread runs on it.
+        if let Some((thread, _)) = s.reserve {
+            return self.clear_reserve(thread);
+        }
+        if s.sched.is_none() && s.lent.is_none() {
             return Err(Error::NotMapped);
         }
         self.detach_thread(scap.obj)

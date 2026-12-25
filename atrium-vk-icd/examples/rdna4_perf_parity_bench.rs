@@ -33,9 +33,23 @@ use std::time::Instant;
 const COMPUTE_ELEMS: usize = 262_144; // 1 MiB f32
 const COMPUTE_WORKGROUP_SIZE: u32 = 64;
 const VRAM_BW_ELEMS: usize = 16_777_216; // 64 MiB f32 per buffer (192 MiB/dispatch)
-const GFX_WIDTH: u32 = 512;
-const GFX_HEIGHT: u32 = 512;
-const GFX_TRIS: usize = 1024;
+/// W3's square target side and triangle count: 512 and 1024 unless
+/// `BENCH_W3_SIZE` / `BENCH_W3_TRIS` say otherwise (for splitting its time
+/// into per-pixel and per-triangle work).
+fn w3_param(var: &str, default: usize, max: usize) -> usize {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    let m = CACHE.get_or_init(Default::default);
+    *m.lock().unwrap().entry(var.to_string()).or_insert_with(|| {
+        std::env::var(var).ok().and_then(|v| v.parse().ok()).filter(|&v| v >= 16 && v <= max).unwrap_or(default)
+    })
+}
+#[allow(non_snake_case)]
+fn GFX_WIDTH() -> u32 { w3_param("BENCH_W3_SIZE", 512, 4096) as u32 }
+#[allow(non_snake_case)]
+fn GFX_HEIGHT() -> u32 { GFX_WIDTH() }
+#[allow(non_snake_case)]
+fn GFX_TRIS() -> usize { w3_param("BENCH_W3_TRIS", 1024, 1 << 20) }
 const W7_WIDTH: u32 = 1920;
 const W7_HEIGHT: u32 = 1080;
 const W7_DRAWS: usize = 64;
@@ -216,14 +230,33 @@ impl VkCtx {
         if phys_list.is_empty() {
             return Err("no Vulkan physical devices found".into());
         }
-        // Prefer discrete GPU (skip llvmpipe / CPU devices when present).
+        // BENCH_DEVICE_ID (e.g. 0x13c0, the Ryzen iGPU) picks that PCI device id,
+        // so a host with a discrete card and an iGPU on RADV times the iGPU.
+        let want_id = std::env::var("BENCH_DEVICE_ID").ok().map(|v| {
+            u32::from_str_radix(v.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("BENCH_DEVICE_ID {v:?}: {e}"))
+        });
+        let want_id = match want_id {
+            Some(r) => Some(r?),
+            None => None,
+        };
+        if let Some(id) = want_id {
+            if !phys_list.iter().any(|&p| unsafe { instance.get_physical_device_properties(p) }.device_id == id) {
+                return Err(format!("BENCH_DEVICE_ID {id:#x}: no such device"));
+            }
+        }
+        // Else prefer a discrete GPU (skip llvmpipe / CPU devices when present).
         let phys = phys_list
             .iter()
             .copied()
             .find(|&p| {
                 let props = unsafe { instance.get_physical_device_properties(p) };
-                props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+                want_id.is_some_and(|id| props.device_id == id)
             })
+            .or_else(|| phys_list.iter().copied().find(|&p| {
+                let props = unsafe { instance.get_physical_device_properties(p) };
+                want_id.is_none() && props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+            }))
             .or_else(|| {
                 phys_list.iter().copied().find(|&p| {
                     let props = unsafe { instance.get_physical_device_properties(p) };
@@ -1769,9 +1802,9 @@ fn run_graphics(
 
     // 1024 indexed triangles in a centered quad [-0.5, 0.5] x [-0.5, 0.5] so
     // corners stay clear color (16, 24, 32, 255) and center hits the triangle color!
-    let mut verts: Vec<[f32; 7]> = Vec::with_capacity(GFX_TRIS * 3);
-    let mut idxs: Vec<u32> = Vec::with_capacity(GFX_TRIS * 3);
-    for t in 0..GFX_TRIS {
+    let mut verts: Vec<[f32; 7]> = Vec::with_capacity(GFX_TRIS() * 3);
+    let mut idxs: Vec<u32> = Vec::with_capacity(GFX_TRIS() * 3);
+    for t in 0..GFX_TRIS() {
         let base = (t * 3) as u32;
         if t % 2 == 0 {
             verts.push([-0.5, -0.5, 0.0, tri_col[0], tri_col[1], tri_col[2], tri_col[3]]);
@@ -1812,8 +1845,8 @@ fn run_graphics(
         .image_type(vk::ImageType::TYPE_2D)
         .format(vk::Format::R8G8B8A8_UNORM)
         .extent(vk::Extent3D {
-            width: GFX_WIDTH,
-            height: GFX_HEIGHT,
+            width: GFX_WIDTH(),
+            height: GFX_HEIGHT(),
             depth: 1,
         })
         .mip_levels(1)
@@ -1889,8 +1922,8 @@ fn run_graphics(
             &vk::FramebufferCreateInfo::default()
                 .render_pass(rp)
                 .attachments(&[iv])
-                .width(GFX_WIDTH)
-                .height(GFX_HEIGHT)
+                .width(GFX_WIDTH())
+                .height(GFX_HEIGHT())
                 .layers(1),
             None,
         )
@@ -1997,16 +2030,16 @@ fn run_graphics(
     let vp = [vk::Viewport {
         x: 0.0,
         y: 0.0,
-        width: GFX_WIDTH as f32,
-        height: GFX_HEIGHT as f32,
+        width: GFX_WIDTH() as f32,
+        height: GFX_HEIGHT() as f32,
         min_depth: 0.0,
         max_depth: 1.0,
     }];
     let sc = [vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent: vk::Extent2D {
-            width: GFX_WIDTH,
-            height: GFX_HEIGHT,
+            width: GFX_WIDTH(),
+            height: GFX_HEIGHT(),
         },
     }];
 
@@ -2044,7 +2077,7 @@ fn run_graphics(
         wall_samples.push(w);
     }
 
-    let read_bytes = (GFX_WIDTH * GFX_HEIGHT * 4) as u64;
+    let read_bytes = (GFX_WIDTH() * GFX_HEIGHT() * 4) as u64;
     let stage_rb = ctx.alloc_host_buf(read_bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
     ctx.submit_sync(|cb| unsafe {
         let reg = [vk::BufferImageCopy::default()
@@ -2055,8 +2088,8 @@ fn run_graphics(
                 layer_count: 1,
             })
             .image_extent(vk::Extent3D {
-                width: GFX_WIDTH,
-                height: GFX_HEIGHT,
+                width: GFX_WIDTH(),
+                height: GFX_HEIGHT(),
                 depth: 1,
             })];
         ctx.device.cmd_copy_image_to_buffer(
@@ -2069,11 +2102,11 @@ fn run_graphics(
     })?;
     let pixels = ctx.read_host(&stage_rb, read_bytes as usize)?;
     let px = |x: u32, y: u32| -> [u8; 4] {
-        let off = ((y * GFX_WIDTH + x) * 4) as usize;
+        let off = ((y * GFX_WIDTH() + x) * 4) as usize;
         [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]]
     };
     let corner = px(4, 4);
-    let center = px(GFX_WIDTH / 2, GFX_HEIGHT / 2);
+    let center = px(GFX_WIDTH() / 2, GFX_HEIGHT() / 2);
     let near_eq = |a: [u8; 4], b: [u8; 4]| {
         a.iter()
             .zip(b.iter())
@@ -2092,8 +2125,8 @@ fn run_graphics(
     let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
     let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
     println!(
-        "W3_GRAPHICS cold_compile_us={:.1} warm_compile_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} corner={:?} center={:?} PASS",
-        cold_compile_us, warm_compile_us, gpu_med, gpu_p95, wall_med, wall_p95, corner, center
+        "W3_GRAPHICS size={} tris={} cold_compile_us={:.1} warm_compile_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} corner={:?} center={:?} PASS",
+        GFX_WIDTH(), GFX_TRIS(), cold_compile_us, warm_compile_us, gpu_med, gpu_p95, wall_med, wall_p95, corner, center
     );
 
     ctx.free_buf(stage_rb);

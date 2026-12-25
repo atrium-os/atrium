@@ -17,6 +17,11 @@ The scene, in metres, +y up:
   post    a tall blue box at x = -4, z = -3, no body
   goal    a flat blue pad 2 m square at x = -5, z = 5, no body: where the
           ball is to be rolled
+  wall    a low blue wall, 4 m long, across the straight line from the
+          ball to the goal, fixed box
+  ramp    a blue slab 2 m square on the way round the wall, its far edge
+          raised 0.4 m, so the ball climbs it and drops to the goal, fixed
+          box turned about x
   camera  at (0, 4, 11), tipped down 0.3 radians
   sun     white, 2049 lux (3 W/m2), shining down and across
 """
@@ -139,6 +144,10 @@ def main():
         {"name": "sun", "extensions": {"KHR_lights_punctual": {"light": 0}},
          "rotation": [-0.5, 0.25, 0.0, 0.8291562]},
         {"name": "goal", "mesh": post, "translation": [-5, 0.02, 5], "scale": [1, 0.02, 1]},
+        {"name": "wall", "mesh": post, "translation": [-2, 0.3, 2.5], "scale": [2, 0.3, 0.15],
+         "extras": body("fixed", "box")},
+        {"name": "ramp", "mesh": post, "translation": [-5.25, 0.1, 2.5], "scale": [1, 0.1, 1],
+         "rotation": [math.sin(-0.1), 0, 0, math.cos(-0.1)], "extras": body("fixed", "box")},
     ]
     (out / "yard.bin").write_bytes(bytes(in_file.data))
     (out / "ground.png").write_bytes(png(64, 64, lambda x, y: (230, 230, 230) if (x // 8 + y // 8) % 2 else (90, 110, 90)))
@@ -148,7 +157,7 @@ def main():
         "extensions": {"KHR_lights_punctual": {"lights": [
             {"type": "directional", "color": [1, 1, 1], "intensity": 2049}]}},
         "scene": 0,
-        "scenes": [{"nodes": [0, 1, 2, 3, 5, 6, 7, 8]}],
+        "scenes": [{"nodes": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]}],
         "nodes": nodes,
         "cameras": [{"type": "perspective", "perspective": {"yfov": 0.7, "aspectRatio": 16 / 9, "znear": 0.1}}],
         "meshes": meshes,

@@ -439,6 +439,8 @@ const EXT_DYN_DEPTH_BIAS: u32 = 1 << 14;
 const EXT_DYN_PRIMITIVE_RESTART: u32 = 1 << 15;
 const EXT_DYN_COLOR_WRITE_ENABLE: u32 = 1 << 16;
 const EXT_DYN_VERTEX_BINDING_STRIDE: u32 = 1 << 17;
+const EXT_DYN_DEPTH_BOUNDS: u32 = 1 << 18;
+const EXT_DYN_BLEND_CONSTANTS: u32 = 1 << 19;
 
 const EXT_DYN3_POLYGON_MODE: u32 = 1 << 0;
 const EXT_DYN3_DEPTH_CLAMP_ENABLE: u32 = 1 << 1;
@@ -456,6 +458,45 @@ const VK_ATTACHMENT_LOAD_OP_NONE: u32 = 1_000_400_000;
 const fn load_op_preserves(op: u32) -> bool {
     op == 0 || op == VK_ATTACHMENT_LOAD_OP_NONE
 }
+
+/// Every dynamic state whose static value a pipeline bind re-sends: the
+/// state, whether its bit is in `dyn_mask_eds3` (else `dyn_mask`), and the
+/// bit. `emit_static_pipeline_dyn_state` sends the pipeline's value for
+/// each one not in its masks; the `every_dynamic_state_is_resent_on_bind`
+/// test fails for a row whose value is not sent and for an `EXT_DYN*`
+/// constant with no row.
+const DYN_STATE_BITS: &[(ash::vk::DynamicState, bool, u32)] = &[
+    (ash::vk::DynamicState::CULL_MODE, false, EXT_DYN_CULL_MODE),
+    (ash::vk::DynamicState::FRONT_FACE, false, EXT_DYN_FRONT_FACE),
+    (ash::vk::DynamicState::PRIMITIVE_TOPOLOGY, false, EXT_DYN_TOPOLOGY),
+    (ash::vk::DynamicState::DEPTH_TEST_ENABLE, false, EXT_DYN_DEPTH_TEST),
+    (ash::vk::DynamicState::DEPTH_WRITE_ENABLE, false, EXT_DYN_DEPTH_WRITE),
+    (ash::vk::DynamicState::DEPTH_COMPARE_OP, false, EXT_DYN_DEPTH_COMPARE),
+    (ash::vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE, false, EXT_DYN_DEPTH_BOUNDS_TEST),
+    (ash::vk::DynamicState::STENCIL_TEST_ENABLE, false, EXT_DYN_STENCIL_TEST),
+    (ash::vk::DynamicState::STENCIL_OP, false, EXT_DYN_STENCIL_OP),
+    (ash::vk::DynamicState::STENCIL_COMPARE_MASK, false, EXT_DYN_STENCIL_COMPARE_MASK),
+    (ash::vk::DynamicState::STENCIL_WRITE_MASK, false, EXT_DYN_STENCIL_WRITE_MASK),
+    (ash::vk::DynamicState::STENCIL_REFERENCE, false, EXT_DYN_STENCIL_REFERENCE),
+    (ash::vk::DynamicState::RASTERIZER_DISCARD_ENABLE, false, EXT_DYN_RASTERIZER_DISCARD),
+    (ash::vk::DynamicState::DEPTH_BIAS_ENABLE, false, EXT_DYN_DEPTH_BIAS_ENABLE),
+    (ash::vk::DynamicState::DEPTH_BIAS, false, EXT_DYN_DEPTH_BIAS),
+    (ash::vk::DynamicState::PRIMITIVE_RESTART_ENABLE, false, EXT_DYN_PRIMITIVE_RESTART),
+    (ash::vk::DynamicState::COLOR_WRITE_ENABLE_EXT, false, EXT_DYN_COLOR_WRITE_ENABLE),
+    (ash::vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE, false, EXT_DYN_VERTEX_BINDING_STRIDE),
+    (ash::vk::DynamicState::DEPTH_BOUNDS, false, EXT_DYN_DEPTH_BOUNDS),
+    (ash::vk::DynamicState::BLEND_CONSTANTS, false, EXT_DYN_BLEND_CONSTANTS),
+    (ash::vk::DynamicState::POLYGON_MODE_EXT, true, EXT_DYN3_POLYGON_MODE),
+    (ash::vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT, true, EXT_DYN3_DEPTH_CLAMP_ENABLE),
+    (ash::vk::DynamicState::DEPTH_CLIP_ENABLE_EXT, true, EXT_DYN3_DEPTH_CLIP_ENABLE),
+    (ash::vk::DynamicState::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT, true, EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE),
+    (ash::vk::DynamicState::PROVOKING_VERTEX_MODE_EXT, true, EXT_DYN3_PROVOKING_VERTEX_MODE),
+    (ash::vk::DynamicState::LOGIC_OP_ENABLE_EXT, true, EXT_DYN3_LOGIC_OP_ENABLE),
+    (ash::vk::DynamicState::COLOR_BLEND_ENABLE_EXT, true, EXT_DYN3_COLOR_BLEND_ENABLE),
+    (ash::vk::DynamicState::COLOR_BLEND_EQUATION_EXT, true, EXT_DYN3_COLOR_BLEND_EQUATION),
+    (ash::vk::DynamicState::COLOR_WRITE_MASK_EXT, true, EXT_DYN3_COLOR_WRITE_MASK),
+    (ash::vk::DynamicState::LINE_RASTERIZATION_MODE_EXT, true, EXT_DYN3_LINE_RASTERIZATION_MODE),
+];
 
 #[derive(Debug, Clone, Copy)]
 struct StaticPipelineDynState {
@@ -493,6 +534,8 @@ struct StaticPipelineDynState {
     color_blend_enable: [u8; 8],
     color_blend_equation: [[u32; 6]; 8],
     color_write_mask: [u8; 8],
+    depth_bounds: [f32; 2],
+    blend_constants: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1547,6 +1590,8 @@ struct AtriumImage {
     /// shift (1 / 4 / 8 of the base for 1D / 2D / 3D).
     image_type:   u32, /* VkImageType */
     tiling:       u32, /* VkImageTiling (0=OPTIMAL, 1=LINEAR) */
+    /// A swapchain image: presented to another process, so never tiled.
+    wsi:          bool,
     device_dirty: bool,
     memory:        Option<u64>,
     memory_offset: u64,
@@ -5389,10 +5434,11 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
         | F::BLIT_DST
         | F::TRANSFER_SRC
         | F::TRANSFER_DST;
+    // No BLIT for depth + stencil formats: the executor's blit carries one
+    // plane (depth) and no aspect, so a stencil blit would copy depth.
+    // Vulkan requires neither feature for these formats.
     let depth_stencil_features =
           F::DEPTH_STENCIL_ATTACHMENT
-        | F::BLIT_SRC
-        | F::BLIT_DST
         | F::TRANSFER_SRC
         | F::TRANSFER_DST;
 
@@ -8148,6 +8194,16 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                 rollback(&created);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            // Alpha-to-coverage has no hardware path yet (DB_ALPHA_TO_MASK
+            // stays 0 on both GPUs): refuse it rather than draw without it.
+            // SAFETY: `p_multisample_state` is null or a caller-owned `VkPipelineMultisampleStateCreateInfo`.
+            if !info.p_multisample_state.is_null()
+                && unsafe { (*info.p_multisample_state).alpha_to_coverage_enable } != 0
+            {
+                eprintln!("atrium-vk-icd: vkCreateGraphicsPipelines: alphaToCoverageEnable is not implemented yet");
+                rollback(&created);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             // SAFETY: `info` is a caller-owned `VkGraphicsPipelineCreateInfo` for this call.
             let Some((shaders, state, key_hash)) = (unsafe { build_tier2_pipeline_blob(dev, info) }) else {
                 eprintln!("atrium-vk-icd: vkCreateGraphicsPipelines: build_tier2_pipeline_blob returned None");
@@ -9459,74 +9515,10 @@ unsafe fn extract_static_pipeline_dyn_state(
             for idx in 0..ds.dynamic_state_count as usize {
                 // SAFETY: `p_dynamic_states` holds `dynamic_state_count` elements.
                 let st = unsafe { *ds.p_dynamic_states.add(idx) };
-                match st {
-                    ash::vk::DynamicState::CULL_MODE => dyn_mask |= EXT_DYN_CULL_MODE,
-                    ash::vk::DynamicState::FRONT_FACE => dyn_mask |= EXT_DYN_FRONT_FACE,
-                    ash::vk::DynamicState::PRIMITIVE_TOPOLOGY => dyn_mask |= EXT_DYN_TOPOLOGY,
-                    ash::vk::DynamicState::DEPTH_TEST_ENABLE => dyn_mask |= EXT_DYN_DEPTH_TEST,
-                    ash::vk::DynamicState::DEPTH_WRITE_ENABLE => dyn_mask |= EXT_DYN_DEPTH_WRITE,
-                    ash::vk::DynamicState::DEPTH_COMPARE_OP => dyn_mask |= EXT_DYN_DEPTH_COMPARE,
-                    ash::vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE => {
-                        dyn_mask |= EXT_DYN_DEPTH_BOUNDS_TEST
+                for &(state, eds3, bit) in DYN_STATE_BITS {
+                    if st == state {
+                        if eds3 { dyn_mask_eds3 |= bit } else { dyn_mask |= bit }
                     }
-                    ash::vk::DynamicState::STENCIL_TEST_ENABLE => dyn_mask |= EXT_DYN_STENCIL_TEST,
-                    ash::vk::DynamicState::STENCIL_OP => dyn_mask |= EXT_DYN_STENCIL_OP,
-                    ash::vk::DynamicState::STENCIL_COMPARE_MASK => {
-                        dyn_mask |= EXT_DYN_STENCIL_COMPARE_MASK
-                    }
-                    ash::vk::DynamicState::STENCIL_WRITE_MASK => {
-                        dyn_mask |= EXT_DYN_STENCIL_WRITE_MASK
-                    }
-                    ash::vk::DynamicState::STENCIL_REFERENCE => {
-                        dyn_mask |= EXT_DYN_STENCIL_REFERENCE
-                    }
-                    ash::vk::DynamicState::RASTERIZER_DISCARD_ENABLE => {
-                        dyn_mask |= EXT_DYN_RASTERIZER_DISCARD
-                    }
-                    ash::vk::DynamicState::DEPTH_BIAS_ENABLE => {
-                        dyn_mask |= EXT_DYN_DEPTH_BIAS_ENABLE
-                    }
-                    ash::vk::DynamicState::DEPTH_BIAS => dyn_mask |= EXT_DYN_DEPTH_BIAS,
-                    ash::vk::DynamicState::PRIMITIVE_RESTART_ENABLE => {
-                        dyn_mask |= EXT_DYN_PRIMITIVE_RESTART
-                    }
-                    ash::vk::DynamicState::COLOR_WRITE_ENABLE_EXT => {
-                        dyn_mask |= EXT_DYN_COLOR_WRITE_ENABLE
-                    }
-                    ash::vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE => {
-                        dyn_mask |= EXT_DYN_VERTEX_BINDING_STRIDE
-                    }
-                    ash::vk::DynamicState::POLYGON_MODE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_POLYGON_MODE
-                    }
-                    ash::vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLAMP_ENABLE
-                    }
-                    ash::vk::DynamicState::DEPTH_CLIP_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLIP_ENABLE
-                    }
-                    ash::vk::DynamicState::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE
-                    }
-                    ash::vk::DynamicState::PROVOKING_VERTEX_MODE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_PROVOKING_VERTEX_MODE
-                    }
-                    ash::vk::DynamicState::LOGIC_OP_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_LOGIC_OP_ENABLE
-                    }
-                    ash::vk::DynamicState::COLOR_BLEND_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_COLOR_BLEND_ENABLE
-                    }
-                    ash::vk::DynamicState::COLOR_BLEND_EQUATION_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_COLOR_BLEND_EQUATION
-                    }
-                    ash::vk::DynamicState::COLOR_WRITE_MASK_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_COLOR_WRITE_MASK
-                    }
-                    ash::vk::DynamicState::LINE_RASTERIZATION_MODE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_LINE_RASTERIZATION_MODE
-                    }
-                    _ => {}
                 }
             }
         }
@@ -9661,6 +9653,12 @@ unsafe fn extract_static_pipeline_dyn_state(
             s.compare_op.as_raw() as u32,
         ]
     };
+    let blend_constants = if info.p_color_blend_state.is_null() {
+        [0.0; 4]
+    } else {
+        // SAFETY: `p_color_blend_state` points to a caller-owned `VkPipelineColorBlendStateCreateInfo`.
+        unsafe { (*info.p_color_blend_state).blend_constants }
+    };
     if info.p_depth_stencil_state.is_null() {
         StaticPipelineDynState {
             dyn_mask,
@@ -9697,6 +9695,8 @@ unsafe fn extract_static_pipeline_dyn_state(
             color_blend_enable,
             color_blend_equation,
             color_write_mask,
+            depth_bounds: [0.0, 1.0],
+            blend_constants,
         }
     } else {
         // SAFETY: `p_depth_stencil_state` points to a valid `VkPipelineDepthStencilStateCreateInfo`.
@@ -9736,6 +9736,8 @@ unsafe fn extract_static_pipeline_dyn_state(
             color_blend_enable,
             color_blend_equation,
             color_write_mask,
+            depth_bounds: [ds.min_depth_bounds, ds.max_depth_bounds],
+            blend_constants,
         }
     }
 }
@@ -9851,6 +9853,21 @@ fn emit_static_pipeline_dyn_state(
             FrameOp::SetColorWriteEnable,
             &sds.color_write_enable_mask.to_le_bytes(),
         );
+    }
+    if (dm & EXT_DYN_DEPTH_BOUNDS) == 0 && sds.depth_bounds.iter().all(|v| v.is_finite()) {
+        let mut body = [0u8; 8];
+        body[0..4].copy_from_slice(&sds.depth_bounds[0].to_le_bytes());
+        body[4..8].copy_from_slice(&sds.depth_bounds[1].to_le_bytes());
+        let _ = cb.frame.push(FrameOp::SetDepthBounds, &body);
+    }
+    // SAFETY: `cb` borrows a live `AtriumCommandBuffer` whose `device` is null or live.
+    if (dm & EXT_DYN_BLEND_CONSTANTS) == 0
+        && sds.blend_constants.iter().all(|c| c.is_finite())
+        && !unsafe { checked_compute_lacks_extended_cmds(cb) }
+    {
+        let _ = cb.frame.push_set_blend_constants(aqueduct_gpu::frame::SetBlendConstantsCmd {
+            constants: sds.blend_constants,
+        });
     }
     if (dm & EXT_DYN_VERTEX_BINDING_STRIDE) == 0 {
         let _ = cb.frame.push(
@@ -12009,6 +12026,7 @@ pub unsafe extern "C" fn vkCreateImage(
             width, height, depth, mip_levels, array_layers,
             samples: samples as u8,
             format, usage, image_type, tiling,
+            wsi: false,
             device_dirty: false,
             memory: None, memory_offset: 0,
             image_id: None,
@@ -12049,6 +12067,80 @@ pub unsafe extern "C" fn vkDestroyImage(
 ///
 /// `device` must be `VK_NULL_HANDLE` or a live `VkDevice` from `vkCreateDevice`.
 /// `p_requirements` must be null or point to a writable `VkMemoryRequirements`.
+/// `Some(is_8bpp)` when the image is sized as a 64 KiB tiled colour image
+/// (single-sample 2D, one mip and layer, above 64x64, a 4 or 8 bpp colour
+/// format): the host may tile it, and its memory requirement covers that.
+fn tiled_colour_candidate(img: &AtriumImage) -> Option<bool> {
+    let (is_color_4bpp, is_color_8bpp) = colour_tile_format(img.format);
+    (img.image_type == 1
+        && img.depth == 1
+        && img.samples <= 1
+        && img.width >= 64
+        && img.height >= 64
+        && (img.width > 64 || img.height > 64)
+        && img.mip_levels == 1
+        && img.array_layers == 1
+        && (is_color_4bpp || is_color_8bpp))
+        .then_some(is_color_8bpp)
+}
+
+/// `(4 bpp, 8 bpp)`: whether `format` is one of the colour formats sized
+/// for 64 KiB tiling.
+fn colour_tile_format(format: u32) -> (bool, bool) {
+    let raw_fmt = i32::try_from(format).ok().map(ash::vk::Format::from_raw);
+    let is_color_4bpp = matches!(
+        raw_fmt,
+        Some(
+            ash::vk::Format::R8G8B8A8_UNORM
+                | ash::vk::Format::R8G8B8A8_SNORM
+                | ash::vk::Format::R8G8B8A8_UINT
+                | ash::vk::Format::R8G8B8A8_SINT
+                | ash::vk::Format::R8G8B8A8_SRGB
+                | ash::vk::Format::B8G8R8A8_UNORM
+                | ash::vk::Format::B8G8R8A8_SRGB
+                | ash::vk::Format::A2B10G10R10_UNORM_PACK32
+                | ash::vk::Format::R16G16_UNORM
+                | ash::vk::Format::R16G16_SNORM
+                | ash::vk::Format::R16G16_UINT
+                | ash::vk::Format::R16G16_SINT
+                | ash::vk::Format::R16G16_SFLOAT
+                | ash::vk::Format::R32_UINT
+                | ash::vk::Format::R32_SINT
+                | ash::vk::Format::R32_SFLOAT
+                | ash::vk::Format::B10G11R11_UFLOAT_PACK32
+        )
+    );
+    let is_color_8bpp = matches!(
+        raw_fmt,
+        Some(
+            ash::vk::Format::R16G16B16A16_UNORM
+                | ash::vk::Format::R16G16B16A16_SNORM
+                | ash::vk::Format::R16G16B16A16_UINT
+                | ash::vk::Format::R16G16B16A16_SINT
+                | ash::vk::Format::R16G16B16A16_SFLOAT
+                | ash::vk::Format::R32G32_UINT
+                | ash::vk::Format::R32G32_SINT
+                | ash::vk::Format::R32G32_SFLOAT
+        )
+    );
+    (is_color_4bpp, is_color_8bpp)
+}
+
+/// The image-create usage the host sees: the Vulkan usage, the 3D marker,
+/// and `USAGE_DEVICE_PRIVATE_BIT` for an optimal-tiling image that is never
+/// presented and whose memory requirement covers 64 KiB tiling.
+fn wire_image_usage(img: &AtriumImage) -> u32 {
+    use aqueduct_gpu::payloads::ImageCreatePayload as P;
+    let mut u = img.usage & !(P::USAGE_TYPE_3D_BIT | P::USAGE_DEVICE_PRIVATE_BIT);
+    if img.image_type == 2 {
+        u |= P::USAGE_TYPE_3D_BIT;
+    }
+    if img.tiling == 0 && !img.wsi && tiled_colour_candidate(img).is_some() {
+        u |= P::USAGE_DEVICE_PRIVATE_BIT;
+    }
+    u
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vkGetImageMemoryRequirements(
     device:           VkDevice,
@@ -12109,51 +12201,8 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     }
                     let slices = u64::from(img.depth.max(img.array_layers).max(1));
                     let logical = one_layer.saturating_mul(slices);
-                    let raw_fmt = i32::try_from(img.format).ok().map(ash::vk::Format::from_raw);
-                    let is_color_4bpp = matches!(
-                        raw_fmt,
-                        Some(
-                            ash::vk::Format::R8G8B8A8_UNORM
-                                | ash::vk::Format::R8G8B8A8_SNORM
-                                | ash::vk::Format::R8G8B8A8_UINT
-                                | ash::vk::Format::R8G8B8A8_SINT
-                                | ash::vk::Format::R8G8B8A8_SRGB
-                                | ash::vk::Format::B8G8R8A8_UNORM
-                                | ash::vk::Format::B8G8R8A8_SRGB
-                                | ash::vk::Format::A2B10G10R10_UNORM_PACK32
-                                | ash::vk::Format::R16G16_UNORM
-                                | ash::vk::Format::R16G16_SNORM
-                                | ash::vk::Format::R16G16_UINT
-                                | ash::vk::Format::R16G16_SINT
-                                | ash::vk::Format::R16G16_SFLOAT
-                                | ash::vk::Format::R32_UINT
-                                | ash::vk::Format::R32_SINT
-                                | ash::vk::Format::R32_SFLOAT
-                                | ash::vk::Format::B10G11R11_UFLOAT_PACK32
-                        )
-                    );
-                    let is_color_8bpp = matches!(
-                        raw_fmt,
-                        Some(
-                            ash::vk::Format::R16G16B16A16_UNORM
-                                | ash::vk::Format::R16G16B16A16_SNORM
-                                | ash::vk::Format::R16G16B16A16_UINT
-                                | ash::vk::Format::R16G16B16A16_SINT
-                                | ash::vk::Format::R16G16B16A16_SFLOAT
-                                | ash::vk::Format::R32G32_UINT
-                                | ash::vk::Format::R32G32_SINT
-                                | ash::vk::Format::R32G32_SFLOAT
-                        )
-                    );
-                    if img.image_type == 1
-                        && img.depth == 1
-                        && img.width >= 64
-                        && img.height >= 64
-                        && (img.width > 64 || img.height > 64)
-                        && img.mip_levels == 1
-                        && img.array_layers == 1
-                        && (is_color_4bpp || is_color_8bpp)
-                    {
+                    let is_color_4bpp = colour_tile_format(img.format).0;
+                    if let Some(is_color_8bpp) = tiled_colour_candidate(&img) {
                         let bx = (img.width as u64).div_ceil(128);
                         let tile_h = if is_color_8bpp { 64 } else { 128 };
                         let by = (img.height as u64).div_ceil(tile_h);
@@ -12247,11 +12296,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
                         mip_levels:     img.mip_levels,
                         array_layers:   img.array_layers,
                         samples:        u32::from(img.samples),
-                        usage:          if img.image_type == 2 {
-                            img.usage | aqueduct_gpu::payloads::ImageCreatePayload::USAGE_TYPE_3D_BIT
-                        } else {
-                            img.usage
-                        },
+                        usage:          wire_image_usage(&img),
                     }).ok()
                 })
             })
@@ -26362,6 +26407,11 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
             return r;
         }
         images.push(handle);
+        if let Ok(mut i) = dev.images.lock() {
+            if let Some(img) = i.get_mut(&handle) {
+                img.wsi = true;
+            }
+        }
         if bind_swapchain_mem {
             let mut req = ash::vk::MemoryRequirements::default();
             vkGetImageMemoryRequirements(device, handle, &mut req);
@@ -31397,6 +31447,17 @@ devices: Vec::new(),
             .rasterization_state(&rast)
             .depth_stencil_state(&ds)
             .push_next(&mut dyn_rend_ci);
+        // Alpha-to-coverage is refused by name, not drawn without.
+        let ms_a2c = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .alpha_to_coverage_enable(true);
+        let gp_a2c = gp_ci.multisample_state(&ms_a2c);
+        let mut a2c_pipe: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateGraphicsPipelines(dev, 0, 1, (&gp_a2c as *const vk::GraphicsPipelineCreateInfo).cast(), std::ptr::null(), &mut a2c_pipe) },
+            VK_ERROR_INITIALIZATION_FAILED
+        );
+        assert_eq!(a2c_pipe, 0);
         let mut gfx_pipe: u64 = 0;
         assert_eq!(unsafe { vkCreateGraphicsPipelines(dev, 0, 1, (&gp_ci as *const vk::GraphicsPipelineCreateInfo).cast(), std::ptr::null(), &mut gfx_pipe) }, VK_SUCCESS);
 
@@ -37941,6 +38002,132 @@ devices: Vec::new(),
             }
         }
         assert_eq!(cull_vals, vec![vk::CullModeFlags::BACK.as_raw(), 0]);
+
+        // 3b. Dynamic, then static, then dynamic again in one command
+        // buffer: binding the pipeline that declares STENCIL_REFERENCE and
+        // DEPTH_BIAS dynamic leaves the values set before it; binding the
+        // static one overwrites them with its own (reference 9, bias
+        // 2.0); the dynamic one bound again keeps the values set after.
+        let st_face = vk::StencilOpState { reference: 9, ..Default::default() };
+        let ds_static = vk::PipelineDepthStencilStateCreateInfo::default()
+            .stencil_test_enable(true)
+            .front(st_face)
+            .back(st_face)
+            .min_depth_bounds(0.25)
+            .max_depth_bounds(0.75);
+        let cb_static = vk::PipelineColorBlendStateCreateInfo::default().blend_constants([0.5; 4]);
+        let rs_static = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_bias_enable(true)
+            .depth_bias_constant_factor(2.0);
+        let dyn_list = [
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BIAS,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
+        let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_list);
+        let gp_d = vk::GraphicsPipelineCreateInfo::default()
+            .depth_stencil_state(&ds_static)
+            .rasterization_state(&rs_static)
+            .color_blend_state(&cb_static)
+            .dynamic_state(&dyn_ci);
+        let gp_s = vk::GraphicsPipelineCreateInfo::default()
+            .depth_stencil_state(&ds_static)
+            .rasterization_state(&rs_static)
+            .color_blend_state(&cb_static);
+        let (sds_d, sds_s) = unsafe { (extract_static_pipeline_dyn_state(&gp_d), extract_static_pipeline_dyn_state(&gp_s)) };
+        dev_ref.static_dyn_states.lock().unwrap().insert(78, sds_d);
+        dev_ref.static_dyn_states.lock().unwrap().insert(79, sds_s);
+        let mut cb2: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb2) },
+            VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { vkBeginCommandBuffer(cb2, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+            VK_SUCCESS
+        );
+        let gfx = vk::PipelineBindPoint::GRAPHICS.as_raw() as u32;
+        unsafe {
+            vkCmdSetStencilReference(cb2, 3, 5);
+            vkCmdSetDepthBias(cb2, 7.0, 0.0, 0.0);
+            vkCmdSetDepthBounds(cb2, 0.1, 0.2);
+            vkCmdSetBlendConstants(cb2, [0.1f32; 4].as_ptr());
+            vkCmdBindPipeline(cb2, gfx, 78);
+            vkCmdBindPipeline(cb2, gfx, 79);
+            vkCmdSetStencilReference(cb2, 3, 6);
+            vkCmdSetDepthBias(cb2, 8.0, 0.0, 0.0);
+            vkCmdSetDepthBounds(cb2, 0.3, 0.4);
+            vkCmdSetBlendConstants(cb2, [0.3f32; 4].as_ptr());
+            vkCmdBindPipeline(cb2, gfx, 78);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb2) }, VK_SUCCESS);
+        let cb2_ref = unsafe { &*(cb2 as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb2_ref.frame.as_bytes());
+        let (mut refs, mut biases, mut bounds, mut consts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        while let Some((op, body)) = dec.next().unwrap() {
+            let w = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::SetStencilReference => refs.push((w(0), w(1))),
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBias => biases.push(f32::from_bits(w(0))),
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBounds => bounds.push((f32::from_bits(w(0)), f32::from_bits(w(1)))),
+                aqueduct_gpu::opcodes::FrameOp::SetBlendConstants => consts.push(f32::from_bits(w(0))),
+                _ => {}
+            }
+        }
+        // Set 5; bind dynamic (nothing); bind static (9 per face); set 6;
+        // bind dynamic (nothing): the last value before a draw is 6.
+        assert_eq!(refs, vec![(3, 5), (1, 9), (2, 9), (3, 6)]);
+        assert_eq!(biases, vec![7.0, 2.0, 8.0]);
+        assert_eq!(bounds, vec![(0.1, 0.2), (0.25, 0.75), (0.3, 0.4)]);
+        assert_eq!(consts, vec![0.1, 0.5, 0.3]);
+
+        // 3c. Every row of DYN_STATE_BITS is re-sent on bind: with every
+        // state dynamic the bind sends nothing, and leaving any one state
+        // static sends something. Every EXT_DYN* bit has a row.
+        let cba = [vk::PipelineColorBlendAttachmentState::default()];
+        let cb_one = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+        let all_states: Vec<vk::DynamicState> = DYN_STATE_BITS.iter().map(|r| r.0).collect();
+        let sent_by = |states: &[vk::DynamicState]| -> usize {
+            let dci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(states);
+            let gp = vk::GraphicsPipelineCreateInfo::default()
+                .depth_stencil_state(&ds_static)
+                .rasterization_state(&rs_static)
+                .color_blend_state(&cb_one)
+                .dynamic_state(&dci);
+            let sds = unsafe { extract_static_pipeline_dyn_state(&gp) };
+            let mut c: VkCommandBuffer = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut c) },
+                VK_SUCCESS
+            );
+            assert_eq!(
+                unsafe { vkBeginCommandBuffer(c, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+                VK_SUCCESS
+            );
+            let cr = unsafe { &mut *(c as *mut AtriumCommandBuffer) };
+            let before = cr.frame.as_bytes().len();
+            emit_static_pipeline_dyn_state(cr, sds);
+            cr.frame.as_bytes().len() - before
+        };
+        assert_eq!(sent_by(&all_states), 0, "a bind with every state dynamic sends nothing");
+        for (k, row) in DYN_STATE_BITS.iter().enumerate() {
+            let mut rest = all_states.clone();
+            rest.remove(k);
+            assert!(sent_by(&rest) > 0, "{:?} static is not re-sent on bind", row.0);
+        }
+        let src = include_str!("lib.rs");
+        for line in src.lines() {
+            let l = line.trim_start();
+            if let Some(name) = l.strip_prefix("const EXT_DYN").and_then(|r| r.split(':').next()) {
+                let bit = format!("EXT_DYN{name}");
+                if bit == "EXT_DYN_STATE_BITS" { continue; }
+                let shift: u32 = l.rsplit("<<").next().unwrap().trim().trim_end_matches(';').parse().unwrap();
+                let eds3 = bit.starts_with("EXT_DYN3_");
+                let row = DYN_STATE_BITS.iter().any(|r| r.1 == eds3 && r.2 == 1 << shift);
+                assert!(row, "{bit} has no row in DYN_STATE_BITS");
+            }
+        }
 
         // 4. Static depthCompareOp (e.g. NEVER) is preserved even when static depth_test_enable=false.
         dev_ref.shaders.lock().unwrap().insert(11, AtriumShaderModule {

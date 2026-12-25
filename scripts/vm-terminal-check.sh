@@ -137,7 +137,9 @@ typ "id -u; ls /; ls /home; echo end-of-looking
 waitscreen "| end-of-looking |" 20
 S=$(screen)
 echo "$S" | grep -q "No such file" && ok "no home to look at" || bad "home: $S"
-echo "$S" | grep -Eq "\| atrium +dev +etc +root +tmp \|" && ok "its root holds only the toolbox, dev, etc, root and tmp" || bad "root: $S"
+# var holds only var/tmp, which vi needs for its recovery files (empty.rs).
+echo "$S" | grep -Eq "\| atrium +dev +etc +root +tmp +var \|" && ok "its root holds only the toolbox, dev, etc, root, tmp and var" || bad "root: $S"
+check "its var holds only tmp" "tmp" "$(V "ls -A \$(jls -j empty_alice path)/var" | tr -d '\r\n')"
 U=$(V "ps -J \$(jls -j empty_alice jid) -o uid= | sort -u | tr -d ' '")
 case "$U" in ''|0) bad "the shell's uid: [$U]";; *) [ "$(V "id -u alice")" != "$U" ] && ok "its own uid ($U), not alice's" || bad "runs as alice";; esac
 check "no network but loopback" "lo0" "$(V "ifconfig -j empty_alice -l 2>/dev/null")"

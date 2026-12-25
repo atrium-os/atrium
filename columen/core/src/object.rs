@@ -6,7 +6,7 @@
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
 use crate::layout::{
-    endpoint, header, notification, reply, slot, space, thread, Field, ADDRESS, SLOT_BITS,
+    endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS, SLOT_BITS,
 };
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
@@ -1060,6 +1060,160 @@ impl Header {
         }
     }
 
+    fn reserve_word<M: Mem>(self, m: &M) -> Result<Phys, Fault> {
+        match self.kind(m)? {
+            ObjectType::Thread => self.thread_word(m, thread::RESERVE),
+            ObjectType::SchedContext => self
+                .body(m)?
+                .word(sched::RESERVE)
+                .ok_or(Fault::Corrupt(self.at())),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    /// Thread: the SchedContext that is its reserve. SchedContext:
+    /// the thread whose reserve it is. Both ends are read: each
+    /// names the other.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is neither or the two ends disagree;
+    /// `NotAnObject`, `NoMemory`.
+    pub fn reserve<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let raw = m.load(self.reserve_word(m)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        let pair = matches!(
+            (self.kind(m)?, other.kind(m)?),
+            (ObjectType::Thread, ObjectType::SchedContext)
+                | (ObjectType::SchedContext, ObjectType::Thread)
+        );
+        if !pair || m.load(other.reserve_word(m)?)? != self.at().raw() {
+            return Err(corrupt);
+        }
+        Ok(Some(other))
+    }
+
+    pub(crate) fn set_reserve<M: Mem>(self, m: &mut M, other: Option<Header>) -> Result<(), Fault> {
+        let at = self.reserve_word(m)?;
+        m.store(at, other.map_or(0, |o| o.at().raw()))
+    }
+
+    /// Reply: its count of meetings (`answered` false) or of
+    /// answers.
+    ///
+    /// # Errors
+    /// `Corrupt` for a header that is no Reply object's.
+    pub fn counted<M: Mem>(self, m: &M, answered: bool) -> Result<u64, Fault> {
+        m.load(self.count_word(m, answered)?)
+    }
+
+    /// Reply: one more meeting, or one more answer.
+    pub(crate) fn count_one<M: Mem>(self, m: &mut M, answered: bool) -> Result<(), Fault> {
+        let at = self.count_word(m, answered)?;
+        let n = m.load(at)?;
+        m.store(at, n.checked_add(1).ok_or(Fault::Corrupt(self.at()))?)
+    }
+
+    fn count_word<M: Mem>(self, m: &M, answered: bool) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let n = if answered {
+            reply::ANSWERED
+        } else {
+            reply::MET
+        };
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
+    fn lend_word<M: Mem>(self, m: &M, outer: bool) -> Result<Phys, Fault> {
+        let n = match (self.kind(m)?, outer) {
+            (ObjectType::SchedContext, false) => sched::LENT,
+            (ObjectType::SchedContext, true) => sched::DEPTH,
+            (ObjectType::Reply, false) => reply::LENT,
+            (ObjectType::Reply, true) => reply::OUTER,
+            _ => return Err(Fault::Corrupt(self.at())),
+        };
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// SchedContext: the Reply object through which it reached the
+    /// thread that has it. Reply: the SchedContext lent through it.
+    /// The other end is read too: a Reply object the SchedContext
+    /// names must name it back, and a SchedContext a Reply object
+    /// names must be one.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is neither or the other end does not
+    /// fit; `NotAnObject`, `NoMemory`.
+    pub fn lent<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let raw = m.load(self.lend_word(m, false)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        let fits = match (self.kind(m)?, other.kind(m)?) {
+            (ObjectType::SchedContext, ObjectType::Reply) => {
+                m.load(other.lend_word(m, false)?)? == self.at().raw()
+            }
+            (ObjectType::Reply, ObjectType::SchedContext) => true,
+            _ => false,
+        };
+        if !fits {
+            return Err(corrupt);
+        }
+        Ok(Some(other))
+    }
+
+    pub(crate) fn set_lent<M: Mem>(self, m: &mut M, other: Option<Header>) -> Result<(), Fault> {
+        let at = self.lend_word(m, false)?;
+        m.store(at, other.map_or(0, |o| o.at().raw()))
+    }
+
+    /// Reply: the Reply object its SchedContext named before it.
+    ///
+    /// # Errors
+    /// `Corrupt` if this is no Reply object or that is none;
+    /// `NotAnObject`, `NoMemory`.
+    pub fn lent_outer<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let raw = m.load(self.lend_word(m, true)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        other.expect(m, ObjectType::Reply)?;
+        Ok(Some(other))
+    }
+
+    pub(crate) fn set_lent_outer<M: Mem>(
+        self,
+        m: &mut M,
+        other: Option<Header>,
+    ) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let at = self.lend_word(m, true)?;
+        m.store(at, other.map_or(0, |o| o.at().raw()))
+    }
+
+    /// SchedContext: through how many Reply objects it is lent.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a SchedContext; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn lent_depth<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        m.load(self.lend_word(m, true)?)
+    }
+
+    pub(crate) fn set_lent_depth<M: Mem>(self, m: &mut M, depth: u64) -> Result<(), Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        let at = self.lend_word(m, true)?;
+        m.store(at, depth)
+    }
+
     /// Write the Reply object's end.
     pub(crate) fn set_held<M: Mem>(self, m: &mut M, thread: Option<Header>) -> Result<(), Fault> {
         self.expect(m, ObjectType::Reply)?;
@@ -1103,8 +1257,34 @@ impl Header {
         let t = Header::from_link(m, keys, raw)?;
         match t.wait(m, keys)? {
             Some(Waiting::Notified(n)) if n == self => Ok(Some(t)),
+            Some(Waiting::Receiving(..)) if t.listens(m, keys)? == Some(self) => Ok(Some(t)),
             _ => Err(Fault::Corrupt(self.at())),
         }
+    }
+
+    /// Thread: the notification it listens to while it waits to
+    /// receive (kernel spec §6.3a). Both ends are read: the
+    /// notification names the thread as its waiter.
+    ///
+    /// # Errors
+    /// `Corrupt` if what is named is no notification or does not name
+    /// the thread back; `NotAnObject`, `NoMemory`.
+    pub fn listens<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let raw = m.load(self.thread_word(m, thread::LISTENS)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let n = Header::from_link(m, keys, raw)?;
+        if m.load(n.notification_word(m, notification::HOLDS)?)? != self.at().raw() {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Ok(Some(n))
+    }
+
+    /// Write the thread's end of that.
+    pub(crate) fn set_listens<M: Mem>(self, m: &mut M, to: Option<Header>) -> Result<(), Fault> {
+        let at = self.thread_word(m, thread::LISTENS)?;
+        m.store(at, to.map_or(0, |n| n.at().raw()))
     }
 
     /// Write the notification's end.

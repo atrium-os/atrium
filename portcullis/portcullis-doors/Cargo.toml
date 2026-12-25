@@ -1,0 +1,15 @@
+[package]
+name = "portcullis-doors"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+repository.workspace = true
+description = "Per-jail doors: a listening socket made for one jail when it starts and handed to the service behind it with the jail's id and uid, so a jailed service knows its caller from the socket the call came in on and never from a pid."
+
+[lib]
+name = "portcullis_doors"
+path = "src/lib.rs"
+
+[dependencies]
+portcullis-ipc = { path = "../portcullis-ipc" }
+libc = "0.2"

@@ -1,0 +1,48 @@
+sw=0 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=7826.86
+W3 failed: unchecked
+sw=0 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=7827.66
+W3 failed: unchecked
+sw=0 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=7828.02
+W3 failed: unchecked
+sw=0 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=30955.40
+W3 failed: unchecked
+sw=0 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=30956.96
+W3 failed: unchecked
+sw=0 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=30956.28
+W3 failed: unchecked
+sw=27 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3871.54
+W3 failed: unchecked
+sw=27 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3871.62
+W3 failed: unchecked
+sw=27 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3871.42
+W3 failed: unchecked
+sw=27 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15419.84
+W3 failed: unchecked
+sw=27 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15420.56
+W3 failed: unchecked
+sw=27 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15422.94
+W3 failed: unchecked
+sw=25 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3871.32
+W3 failed: unchecked
+sw=25 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3870.74
+W3 failed: unchecked
+sw=25 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3871.26
+W3 failed: unchecked
+sw=25 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15421.06
+W3 failed: unchecked
+sw=25 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15419.54
+W3 failed: unchecked
+sw=25 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=16269.40
+W3 failed: unchecked
+sw=24 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3872.14
+W3 failed: unchecked
+sw=24 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3871.66
+W3 failed: unchecked
+sw=24 W3_GRAPHICS size=512 tris=1024 UNCHECKED gpu_med_us=3869.60
+W3 failed: unchecked
+sw=24 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15397.24
+W3 failed: unchecked
+sw=24 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15744.88
+W3 failed: unchecked
+sw=24 W3_GRAPHICS size=1024 tris=1024 UNCHECKED gpu_med_us=15424.76
+W3 failed: unchecked

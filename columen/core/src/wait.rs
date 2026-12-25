@@ -49,6 +49,11 @@ pub const MAX_MESSAGE_CAPS: usize = 3;
 /// thread has a buffer for more.
 pub const MESSAGE_WORDS: usize = 6;
 const _: () = assert!(MESSAGE_WORDS == 6 && columen_abi::REGISTER_WORDS == 6);
+/// The words of a message buffer: one frame of the smallest size.
+const BUFFER_WORDS: u64 = 1 << (columen_abi::MIN_FRAME_BITS - 3);
+const _: () = assert!(
+    BUFFER_WORDS == 512 && columen_abi::MAX_MESSAGE_WORDS - columen_abi::REGISTER_WORDS == 234
+);
 
 /// A message's words: its header as the sender had it, which the
 /// kernel does not read, and the words that travel in registers.
@@ -60,6 +65,15 @@ pub struct Message {
     pub info: u64,
     /// The words.
     pub words: [u64; MESSAGE_WORDS],
+}
+
+impl Message {
+    /// What a receive that a notification's bits ended is answered
+    /// with (kernel spec §6.3a): the kernel's mark and no word.
+    pub const NOTIFIED: Self = Self {
+        info: columen_abi::NOTIFIED,
+        words: [0; MESSAGE_WORDS],
+    };
 }
 
 /// What the sender does with a capability it puts in a message.
@@ -490,10 +504,15 @@ impl<M: Mem> Kernel<M> {
         match wait {
             Waiting::Calling(endpoint) => self.dequeue(endpoint, t)?,
             Waiting::Receiving(endpoint, reply) => {
+                self.stop_listening(t)?;
                 self.dequeue(endpoint, t)?;
                 reply.set_held(&mut self.mem, None)?;
             }
-            Waiting::Answering(reply) => reply.set_held(&mut self.mem, None)?,
+            Waiting::Answering(reply) => {
+                reply.set_held(&mut self.mem, None)?;
+                // The time it lent comes back with it.
+                self.unlend(reply, Some(t))?;
+            }
             Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
         t.set_wait(&mut self.mem, None)?;
@@ -503,7 +522,184 @@ impl<M: Mem> Kernel<M> {
         for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
             self.thread_store(t, n, 0)?;
         }
+        self.set_fault_wait(t, false)
+    }
+
+    /// A thread that waits to receive listens to no notification any
+    /// more: the place it had there is free. Its receive goes on.
+    pub(crate) fn stop_listening(&mut self, t: Header) -> Result<(), Fault> {
+        if let Some(notification) = t.listens(&self.mem, self.keys)? {
+            notification.set_waiter(&mut self.mem, None)?;
+            t.set_listens(&mut self.mem, None)?;
+        }
         Ok(())
+    }
+
+    /// The thread a notification holds as its one waiter, and the
+    /// thread a Reply object holds. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::waiter`] and [`Header::held`].
+    pub fn waiter_of(&self, notification: Header) -> Result<Option<Header>, Fault> {
+        notification.waiter(&self.mem, self.keys)
+    }
+
+    /// See [`Kernel::waiter_of`].
+    ///
+    /// # Errors
+    /// As [`Header::held`].
+    pub fn held_by(&self, reply: Header) -> Result<Option<Header>, Fault> {
+        reply.held(&self.mem, self.keys)
+    }
+
+    /// The Reply object's meetings, its answers, and whether it
+    /// holds a caller now.
+    fn meetings(&self, reply: Header) -> Result<(u64, u64, bool), Fault> {
+        let holds = match reply.held(&self.mem, self.keys)? {
+            Some(t) => matches!(t.wait(&self.mem, self.keys)?, Some(Waiting::Answering(_))),
+            None => false,
+        };
+        Ok((
+            reply.counted(&self.mem, false)?,
+            reply.counted(&self.mem, true)?,
+            holds,
+        ))
+    }
+
+    /// The call that asks a Reply object whether it holds a caller
+    /// (kernel spec §6.2c): the number of the meeting that caller
+    /// came by, counted from 1 for each Reply object, or 0 if it
+    /// holds none. Needs the read right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn reply_meeting(&self, reply: SlotName) -> Result<u64, Stop> {
+        let r = self.held(reply, ObjectType::Reply, Rights::READ)?.object;
+        let (met, _, holds) = self.meetings(r)?;
+        Ok(if holds { met } else { 0 })
+    }
+
+    /// The call that asks a Reply object how many callers it held
+    /// and let go without an answer. Needs the read right.
+    ///
+    /// # Errors
+    /// As [`Kernel::reply_meeting`].
+    pub fn reply_lost(&self, reply: SlotName) -> Result<u64, Stop> {
+        let r = self.held(reply, ObjectType::Reply, Rights::READ)?.object;
+        let (met, answered, holds) = self.meetings(r)?;
+        let lost = met
+            .checked_sub(answered)
+            .and_then(|n| n.checked_sub(u64::from(holds)))
+            .ok_or(Fault::Corrupt(r.at()))?;
+        Ok(lost)
+    }
+
+    /// The address of the notification the thread is bound to
+    /// (kernel spec §6.3a).
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn bound_of(&self, t: Header) -> Result<Option<SlotAddr>, Fault> {
+        if thread::BOUND_SET.get(self.thread_load(t, thread::FAULTS)?) == 0 {
+            return Ok(None);
+        }
+        Ok(Some(SlotAddr::from_raw(
+            self.thread_load(t, thread::BOUND_AT)?,
+        )))
+    }
+
+    /// Whether the thread's last receive was answered at once by the
+    /// bits of its bound notification: its next receive meets a
+    /// caller that waits before it takes bits again (kernel spec
+    /// §6.3a).
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn heard_last(&self, t: Header) -> Result<bool, Fault> {
+        Ok(thread::HEARD.get(self.thread_load(t, thread::FAULTS)?) != 0)
+    }
+
+    fn set_heard(&mut self, t: Header, heard: bool) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::HEARD
+            .set(word, u64::from(heard))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)
+    }
+
+    /// Answer a receive with the bits of the notification it listens
+    /// to, if there are any: whether it did.
+    fn hears_bits(&mut self, receiver: Header, listens: Option<Header>) -> Result<bool, Stop> {
+        let Some(notification) = listens else {
+            return Ok(false);
+        };
+        let bits = notification.signalled(&self.mem)?;
+        if bits == 0 {
+            return Ok(false);
+        }
+        notification.set_signalled(&mut self.mem, 0)?;
+        receiver.set_answer(&mut self.mem, Some(Ok(bits)))?;
+        receiver.set_message(&mut self.mem, Some(Message::NOTIFIED))?;
+        self.set_heard(receiver, true)?;
+        Ok(true)
+    }
+
+    pub(crate) fn bind_at(&mut self, t: Header, at: Option<SlotAddr>) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::BOUND_SET
+            .set(word, u64::from(at.is_some()))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)?;
+        self.thread_store(t, thread::BOUND_AT, at.map_or(0, SlotAddr::raw))
+    }
+
+    /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
+    /// while the thread waits to receive at an endpoint it also has
+    /// the waiter's place at the notification this address from its
+    /// root CNode leads to, and a signal there ends the receive;
+    /// `None` for none. Needs the write right on the thread. Nothing
+    /// is looked up now. A receive the thread waits in listens to no
+    /// notification from this call on: the place it had is free, in
+    /// this one step.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn bind_notification(
+        &mut self,
+        thread: SlotName,
+        at: Option<SlotAddr>,
+    ) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        self.stop_listening(t)?;
+        self.bind_at(t, at)?;
+        Ok(())
+    }
+
+    /// The notification a receiver listens to, by the address it was
+    /// bound with: the capability must be a notification's with the
+    /// read right, and with no bits there its memory not being taken
+    /// back and its one place not another thread's that can still be
+    /// served.
+    fn listens_at(&self, root: Header, addr: SlotAddr) -> Result<Header, Stop> {
+        let (_, cap) = self.named_cap(self.resolve(root, addr, Reach::Use)?)?;
+        if cap.kind != ObjectType::Notification {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(cap.rights, Rights::READ) {
+            return Err(Error::NoRights.into());
+        }
+        let notification = cap.object;
+        if notification.signalled(&self.mem)? == 0 {
+            self.may_wait_at(notification)?;
+            if let Some(other) = notification.waiter(&self.mem, self.keys)? {
+                match self.waiter_fit(other, notification) {
+                    Ok(()) => return Err(Error::AlreadyBound.into()),
+                    Err(Stop::Refused(_)) => {}
+                    Err(fault) => return Err(fault),
+                }
+            }
+        }
+        Ok(notification)
     }
 
     /// End the thread's wait, if it has one, from outside. One step.
@@ -511,9 +707,157 @@ impl<M: Mem> Kernel<M> {
         let Some(wait) = t.wait(&self.mem, self.keys)? else {
             return Ok(());
         };
+        // A thread that waits for its fault to be heard made no
+        // call: there is nothing to tell it, and it runs its
+        // instruction again.
+        let fault = self.fault_wait(t)?;
         self.leave(t, wait)?;
-        t.set_answer(&mut self.mem, Some(Err(why)))?;
+        t.set_answer(&mut self.mem, (!fault).then_some(Err(why)))?;
         self.requeue(t)
+    }
+
+    /// Whether the wait the thread is in is a fault's (kernel spec
+    /// §4.3a).
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn fault_wait(&self, t: Header) -> Result<bool, Fault> {
+        Ok(thread::FAULT_WAIT.get(self.thread_load(t, thread::FAULTS)?) != 0)
+    }
+
+    fn set_fault_wait(&mut self, t: Header, on: bool) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::FAULT_WAIT
+            .set(word, u64::from(on))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)
+    }
+
+    /// Where the thread's faults are reported, and how many it has
+    /// had.
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn faults_of(&self, t: Header) -> Result<(Option<SlotAddr>, u32), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let at = if thread::FAULT_SET.get(word) == 0 {
+            None
+        } else {
+            Some(SlotAddr::from_raw(self.thread_load(t, thread::FAULT_AT)?))
+        };
+        let count =
+            u32::try_from(thread::FAULT_COUNT.get(word)).map_err(|_| Fault::Corrupt(t.at()))?;
+        Ok((at, count))
+    }
+
+    /// `Thread.ReadFaults` (kernel spec §4.3a): what
+    /// [`Kernel::faults_of`] says of the thread named by the
+    /// capability in `thread`. Needs the read right. This is how a
+    /// fault that was reported nowhere is heard of at all.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn read_faults(&self, thread: SlotName) -> Result<(Option<SlotAddr>, u32), Stop> {
+        let t = self.held(thread, ObjectType::Thread, Rights::READ)?.object;
+        Ok(self.faults_of(t)?)
+    }
+
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): the thread's
+    /// faults are reported through the capability at this address
+    /// from its root CNode, followed when a fault comes and again
+    /// where a handler meets it; `None` for nowhere. Nothing is
+    /// looked up now and no wait ends.
+    ///
+    /// # Errors
+    /// `EmptySlot`, `WrongKind`; `NoRights` without the write right
+    /// on the thread capability.
+    pub fn set_fault_endpoint(
+        &mut self,
+        thread: SlotName,
+        at: Option<SlotAddr>,
+    ) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        self.fault_at(t, at)?;
+        Ok(())
+    }
+
+    pub(crate) fn fault_at(&mut self, t: Header, at: Option<SlotAddr>) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::FAULT_SET
+            .set(word, u64::from(at.is_some()))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)?;
+        self.thread_store(t, thread::FAULT_AT, at.map_or(0, SlotAddr::raw))
+    }
+
+    /// The thread `thread`, which a core runs, has faulted (kernel
+    /// spec §4.3a). With a fault endpoint that can be waited at it
+    /// waits there as a caller does, with `message` as what it
+    /// sends, until a handler answers; no end of that wait leaves it
+    /// an answer. Without one it is stopped as `Suspend` stops a
+    /// thread, and the message is dropped. Either way the fault
+    /// is counted, and the count is the message's fifth word.
+    /// `Preempted` means receivers that could not be served were
+    /// sent away and the budget ran out: the thread is as it was,
+    /// runs its instruction again and faults again.
+    ///
+    /// The message's header and first four words are the caller's
+    /// (the kernel proper's entry code); it has at most six words
+    /// and no capability.
+    ///
+    /// # Errors
+    /// `NotConfigured` for a thread that cannot run, which no core
+    /// runs; a `Fault`.
+    pub fn faulted(
+        &mut self,
+        thread: Header,
+        budget: u32,
+        message: Message,
+    ) -> Result<Progress, Stop> {
+        self.may_block(thread)?;
+        let (at, count) = self.faults_of(thread)?;
+        let count = count.saturating_add(1);
+        let mut message = message;
+        if let Some(word) = message.words.get_mut(4) {
+            *word = u64::from(count);
+        }
+        let heard = match at {
+            // It takes nothing of the answer.
+            Some(via) => self.call_as(
+                thread,
+                via,
+                &[],
+                (
+                    &[],
+                    Accept {
+                        moved: false,
+                        owner: false,
+                        kinds: Kinds::NONE,
+                    },
+                ),
+                budget,
+                (FOREVER, Some(message), true),
+            ),
+            None => Err(Error::NotConfigured.into()),
+        };
+        match heard {
+            Ok(Progress::Preempted) => return Ok(Progress::Preempted),
+            Ok(Progress::Done) => {}
+            // Nobody to hear of it: the thread stops.
+            Err(Stop::Refused(_)) => {
+                self.give_up(thread)?;
+                thread.set_started(&mut self.mem, false)?;
+                thread.set_answer(&mut self.mem, None)?;
+                self.requeue(thread)?;
+            }
+            Err(fault) => return Err(fault),
+        }
+        let word = self.thread_load(thread, thread::FAULTS)?;
+        let word = thread::FAULT_COUNT
+            .set(word, u64::from(count))
+            .ok_or(Fault::Corrupt(thread.at()))?;
+        self.thread_store(thread, thread::FAULTS, word)?;
+        Ok(Progress::Done)
     }
 
     /// The last capability to a Reply object is gone: the thread it
@@ -601,18 +945,32 @@ impl<M: Mem> Kernel<M> {
         let mut given: Items = [None; MAX_MESSAGE_CAPS];
         for (place, item) in given.iter_mut().zip(items) {
             let Some((addr, give)) = item else { continue };
-            let slot = match give {
-                Give::Move => self.resolve_removal(
-                    root,
-                    *addr,
-                    Reach::Take,
-                    Reach::Take.needs().union(Reach::Own.needs()),
-                )?,
-                Give::Copy(_) => self.resolve(root, *addr, Reach::Use)?,
-            };
+            let slot = self.resolve_item(root, *addr, *give)?;
             *place = Some((slot, *give));
         }
         Ok((badge, given))
+    }
+
+    /// The slot a thread names for a capability it puts in a message,
+    /// by an address from its root CNode: reached as a capability
+    /// that is given away or as one that is copied must be. For the
+    /// traps that send without waiting and that answer, whose slots
+    /// are looked up as the trap is made.
+    ///
+    /// # Errors
+    /// As [`Kernel::resolve`]; `NoRights` also where a capability to
+    /// be given away is reached through a CNode capability without
+    /// the owner's right.
+    pub fn resolve_item(&self, root: Header, addr: SlotAddr, give: Give) -> Result<SlotName, Stop> {
+        match give {
+            Give::Move => self.resolve_removal(
+                root,
+                addr,
+                Reach::Take,
+                Reach::Take.needs().union(Reach::Own.needs()),
+            ),
+            Give::Copy(_) => self.resolve(root, addr, Reach::Use),
+        }
     }
 
     /// Whether a waiting receiver can be handed a message now: its
@@ -672,6 +1030,23 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
+    /// As [`Kernel::may_block`], for a receive: a thread that lacks
+    /// nothing but a SchedContext may wait to receive, for it is by
+    /// waiting there that a passive server comes by time (kernel spec
+    /// §6.2).
+    pub(crate) fn may_receive(&self, t: Header) -> Result<(), Stop> {
+        let passive = t.kind(&self.mem)? == ObjectType::Thread
+            && t.caps(&self.mem)? != 0
+            && !t.is_dying(&self.mem)?
+            && t.is_started(&self.mem)?
+            && t.wait(&self.mem, self.keys)?.is_none()
+            && t.sched(&self.mem, self.keys)?.is_none();
+        if !(passive || self.can_run(t)?) || self.thread_space(t)?.is_none() {
+            return Err(Error::NotConfigured.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn may_block(&self, t: Header) -> Result<(), Stop> {
         if !self.can_run(t)? || self.thread_space(t)?.is_none() {
             return Err(Error::NotConfigured.into());
@@ -690,16 +1065,76 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    /// A message as a call may send it: its header has bit 63 clear
-    /// (the kernel's own mark in a thread object). A message that is
-    /// delivered goes to the receiving thread's registers with its
-    /// answer ([`crate::Hardware::deliver`]); the kernel reads none
-    /// of it.
-    fn sendable(message: Option<Message>) -> Result<Option<Message>, Stop> {
-        match message {
-            Some(m) if thread::MESSAGE_THERE.get(m.info) != 0 => Err(Error::BadArgument.into()),
-            other => Ok(other),
+    /// A message as a call may send it, and how many of its words
+    /// are beyond the registers: its header is one the ABI allows,
+    /// which also leaves bit 63 clear (the kernel's own mark in a
+    /// thread object). The words in registers go to the receiving
+    /// thread's registers with its answer
+    /// ([`crate::Hardware::deliver`]); the rest are copied from the
+    /// sender's message buffer into the receiver's where the two
+    /// meet (kernel spec §6.1.3). The kernel reads none of them.
+    fn sendable(message: Option<Message>) -> Result<(Option<Message>, u64), Stop> {
+        let Some(m) = message else {
+            return Ok((None, 0));
+        };
+        let info = columen_abi::MessageInfo::from_raw(m.info).ok_or(Error::BadArgument)?;
+        let beyond = info.words().saturating_sub(columen_abi::REGISTER_WORDS);
+        Ok((Some(m), u64::from(beyond)))
+    }
+
+    /// The words of a message beyond the registers, of a message as
+    /// a thread object keeps it.
+    fn beyond(message: Option<Message>) -> u64 {
+        let words = message.map_or(0, |m| thread::MESSAGE_COUNT.get(m.info));
+        words.saturating_sub(u64::from(columen_abi::REGISTER_WORDS))
+    }
+
+    /// Whether a thread can be handed a message with `beyond` words
+    /// more than registers hold: only with a message buffer for
+    /// them. Judged where the two meet, like the slots.
+    fn takes_words(&self, thread: Header, beyond: u64) -> Result<(), Stop> {
+        if beyond != 0 && self.thread_buffer(thread)?.is_none() {
+            return Err(Error::NotAccepted.into());
         }
+        Ok(())
+    }
+
+    /// Whether a thread has the buffer its message's `beyond` words
+    /// are sent from.
+    fn sends_words(&self, thread: Option<Header>, beyond: u64) -> Result<(), Stop> {
+        let buffer = match thread {
+            Some(t) => self.thread_buffer(t)?,
+            None => None,
+        };
+        if beyond != 0 && buffer.is_none() {
+            return Err(Error::NotConfigured.into());
+        }
+        Ok(())
+    }
+
+    /// Copy the first `beyond` words of one thread's message buffer
+    /// into another's: each word read once and stored once, in one
+    /// pass, and nothing read back. Both have a buffer: the caller
+    /// has judged that. Two threads that share one frame as their
+    /// buffer already have the words where they belong.
+    fn copy_words(&mut self, from: Header, to: Header, beyond: u64) -> Result<(), Fault> {
+        if beyond == 0 {
+            return Ok(());
+        }
+        let source = self.thread_buffer(from)?.ok_or(Fault::Corrupt(from.at()))?;
+        let target = self.thread_buffer(to)?.ok_or(Fault::Corrupt(to.at()))?;
+        if source == target {
+            return Ok(());
+        }
+        let (source, target) = (source.body(&self.mem)?, target.body(&self.mem)?);
+        for n in 0..beyond.min(BUFFER_WORDS) {
+            let word = self
+                .mem
+                .load(source.word(n).ok_or(Fault::Corrupt(source))?)?;
+            self.mem
+                .store(target.word(n).ok_or(Fault::Corrupt(target))?, word)?;
+        }
+        Ok(())
     }
 
     /// `Call` on an endpoint, by the thread `caller`: send the message
@@ -761,18 +1196,39 @@ impl<M: Mem> Kernel<M> {
         budget: u32,
         sent: (u64, Option<Message>),
     ) -> Result<Progress, Stop> {
-        let (into, accept) = taking;
         let (until, message) = sent;
-        let message = Self::sendable(message)?;
+        // A program's header never has the kernel's bits.
+        Self::sendable(message)?;
+        self.call_as(caller, via, items, taking, budget, (until, message, false))
+    }
+
+    /// A call, or (`fault`) the report of a fault as one: the same
+    /// wait, marked so that no end of it gives the thread an answer.
+    fn call_as(
+        &mut self,
+        caller: Header,
+        via: SlotAddr,
+        items: &[(SlotAddr, Give)],
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        sent: (u64, Option<Message>, bool),
+    ) -> Result<Progress, Stop> {
+        let (into, accept) = taking;
+        let (until, message, fault) = sent;
+        let beyond = Self::beyond(message);
+        // The order of errors (kernel spec §6.1.2): the thread's own
+        // state, then the capability it names, then the arguments.
+        let root = self.thread_root(caller)?.ok_or(Error::NotConfigured)?;
+        self.named_cap(self.resolve(root, via, Reach::Use)?)?;
         if until == 0 {
             return Err(Error::BadArgument.into());
         }
-        let root = self.thread_root(caller)?.ok_or(Error::NotConfigured)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }
         let (items, into) = (pack(items), pack(into));
         self.may_block(caller)?;
+        self.sends_words(Some(caller), beyond)?;
         if until <= self.time {
             return Err(Error::TimedOut.into());
         }
@@ -808,20 +1264,30 @@ impl<M: Mem> Kernel<M> {
             caller.set_answer(&mut self.mem, None)?;
             // What it sends waits with it.
             caller.set_message(&mut self.mem, message)?;
+            self.set_fault_wait(caller, fault)?;
             self.timer_begin(caller, until)?;
             return Ok(Progress::Done);
         };
-        match self.hand_over(given, theirs, they) {
+        match self
+            .lend_fit(caller, receiver)
+            .and_then(|()| self.takes_words(receiver, beyond))
+            .and_then(|()| self.hand_over(given, theirs, they))
+        {
             Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
             done => done?,
         }
+        self.copy_words(caller, receiver, beyond)?;
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         receiver.set_message(&mut self.mem, message)?;
-        self.requeue(receiver)?;
         self.give_up(caller)?;
         caller.set_message(&mut self.mem, None)?;
         self.held_for_answer(caller, reply, root, &into, accept)?;
+        // A receiver with no time of its own runs on the caller's
+        // (kernel spec §6.2).
+        self.lend(caller, receiver, reply)?;
+        self.requeue(receiver)?;
+        self.set_fault_wait(caller, fault)?;
         self.timer_begin(caller, until)?;
         Ok(Progress::Done)
     }
@@ -838,6 +1304,7 @@ impl<M: Mem> Kernel<M> {
         accept: Accept,
     ) -> Result<(), Stop> {
         reply.set_held(&mut self.mem, Some(caller))?;
+        reply.count_one(&mut self.mem, false)?;
         caller.set_wait(&mut self.mem, Some(Waiting::Answering(reply)))?;
         self.set_names(
             caller,
@@ -905,7 +1372,7 @@ impl<M: Mem> Kernel<M> {
         // A receive sends nothing.
         let root = self.thread_root(receiver)?.ok_or(Error::NotConfigured)?;
         let into = pack(into);
-        self.may_block(receiver)?;
+        self.may_receive(receiver)?;
         let (_, rcap) = self.named_cap(self.resolve(root, at, Reach::Use)?)?;
         if rcap.kind != ObjectType::Endpoint {
             return Err(Error::WrongKind.into());
@@ -922,13 +1389,41 @@ impl<M: Mem> Kernel<M> {
         let slots = self.receiving_slots(root, &into)?;
         let endpoint = rcap.object;
         self.may_wait_at(endpoint)?;
+        // The notification the receiver also listens to (kernel spec
+        // §6.3a) is found by its address now. Bits that are there
+        // are the answer before any caller, under the kernel's mark
+        // in the header, and nothing else changes; but not twice
+        // running: after such an answer a caller that waits is met
+        // first, so whoever may signal cannot keep the callers out
+        // (review finding C-N-3). The flag stands through a
+        // receive that is preempted, which so looks at the callers
+        // again.
+        let listens = match self.bound_of(receiver)? {
+            Some(addr) => Some(self.listens_at(root, addr)?),
+            None => None,
+        };
+        if !self.heard_last(receiver)? && self.hears_bits(receiver, listens)? {
+            return Ok(Progress::Done);
+        }
         let mut left = budget;
         // Each turn but the last takes a unit of the budget.
         while let Some((caller, false)) = self.first_waiter(endpoint)? {
             let names = self.wait_names(caller)?;
             let theirs = self.rooted(caller)?;
+            // What the caller sends waits in its thread object, and
+            // the words beyond the registers in its buffer. A caller
+            // that lost its buffer has nothing to send them from; a
+            // receiver without one cannot take them. Either way the
+            // caller has the error and the receiver looks on.
+            let message = caller.message(&self.mem)?;
+            let beyond = Self::beyond(message);
             let met = match self.caller_fit(theirs, names.via, endpoint, &names.items) {
-                Ok((badge, given)) => self.hand_over(given, slots, accept).map(|()| badge),
+                Ok((badge, given)) => self
+                    .sends_words(Some(caller), beyond)
+                    .and_then(|()| self.lend_fit(caller, receiver))
+                    .and_then(|()| self.takes_words(receiver, beyond))
+                    .and_then(|()| self.hand_over(given, slots, accept))
+                    .map(|()| badge),
                 Err(stop) => Err(stop),
             };
             match met {
@@ -936,11 +1431,15 @@ impl<M: Mem> Kernel<M> {
                     // What the caller sends goes over with the
                     // capabilities, and is the caller's no longer.
                     // (`leave_place` clears the caller's.)
-                    let message = caller.message(&self.mem)?;
+                    self.copy_words(caller, receiver, beyond)?;
                     receiver.set_message(&mut self.mem, message)?;
+                    let fault = self.fault_wait(caller)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
+                    self.lend(caller, receiver, held)?;
+                    self.set_fault_wait(caller, fault)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+                    self.set_heard(receiver, false)?;
                     return Ok(Progress::Done);
                 }
                 Err(Stop::Refused(e)) => {
@@ -953,23 +1452,55 @@ impl<M: Mem> Kernel<M> {
                 Err(fault) => return Err(fault),
             }
         }
-        // Nobody to meet: a receive that only asks does not wait,
-        // nor one whose time has come.
-        if deadline == 0 {
-            return Err(Error::NotReady.into());
+        // Nobody to meet: the bits that waited their turn answer.
+        if self.hears_bits(receiver, listens)? {
+            return Ok(Progress::Done);
         }
-        if deadline <= self.time {
-            return Err(Error::TimedOut.into());
+        // An error only when nothing has changed (kernel spec §6.1.2):
+        // a receive that sent callers away and would now be refused
+        // is preempted instead, and made again meets the refusal.
+        // A receive that only asks does not wait, nor one whose time
+        // has come.
+        let refused = if deadline == 0 {
+            Some(Error::NotReady)
+        } else if deadline <= self.time {
+            Some(Error::TimedOut)
+        } else if deadline != FOREVER && self.cores.is_none() {
+            Some(Error::BadArgument)
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            return if left == budget {
+                Err(e.into())
+            } else {
+                Ok(Progress::Preempted)
+            };
         }
-        if deadline != FOREVER && self.cores.is_none() {
-            return Err(Error::BadArgument.into());
+        // The waiter's place at the notification: whoever has it and
+        // can no longer be served is sent away now, as a thread that
+        // comes to wait there would send it (review finding C-N-1).
+        if let Some(notification) = listens {
+            if let Some(other) = notification.waiter(&self.mem, self.keys)? {
+                match self.waiter_fit(other, notification) {
+                    Ok(()) => return Err(Fault::Corrupt(notification.at()).into()),
+                    Err(Stop::Refused(why)) => self.cancel_wait(other, why)?,
+                    Err(fault) => return Err(fault),
+                }
+            }
         }
         self.give_up(receiver)?;
+        // A thread that waits to receive has no need of its reserve.
+        self.reserve_rests(receiver)?;
         // As for a caller: the model's place in line.
         self.stamp()?;
         self.enqueue(endpoint, receiver, true)?;
         held.set_held(&mut self.mem, Some(receiver))?;
         receiver.set_wait(&mut self.mem, Some(Waiting::Receiving(endpoint, held)))?;
+        if let Some(notification) = listens {
+            notification.set_waiter(&mut self.mem, Some(receiver))?;
+            receiver.set_listens(&mut self.mem, Some(notification))?;
+        }
         self.set_names(
             receiver,
             root,
@@ -978,6 +1509,7 @@ impl<M: Mem> Kernel<M> {
             (&into, accept),
         )?;
         receiver.set_answer(&mut self.mem, None)?;
+        self.set_heard(receiver, false)?;
         self.timer_begin(receiver, deadline)?;
         Ok(Progress::Done)
     }
@@ -1007,8 +1539,9 @@ impl<M: Mem> Kernel<M> {
         reply: SlotName,
         items: &[(SlotName, Give)],
         message: Option<Message>,
+        from: Option<Header>,
     ) -> Result<Answered, Stop> {
-        let message = Self::sendable(message)?;
+        let (message, beyond) = Self::sendable(message)?;
         let held = self.written(reply, ObjectType::Reply)?.object;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
@@ -1020,7 +1553,17 @@ impl<M: Mem> Kernel<M> {
         if caller.wait(&self.mem, self.keys)? != Some(Waiting::Answering(held)) {
             return Err(Error::ReplyUsed.into());
         }
-        let mut answer = Ok(0);
+        self.sends_words(from, beyond)?;
+        // The answer to a fault only lets the thread go on: it takes
+        // no word and no capability of it (kernel spec §4.3a).
+        let fault = self.fault_wait(caller)?;
+        // A caller that cannot take the words takes nothing.
+        let mut answer = match self.takes_words(caller, if fault { 0 } else { beyond }) {
+            Ok(()) => Ok(0),
+            Err(Stop::Refused(e)) => Err(e),
+            Err(fault) => return Err(fault),
+        };
+        let fits = answer.is_ok();
         if !items.is_empty() {
             // The server's items first: each is there, none twice.
             let mut offered = [None; MAX_MESSAGE_CAPS];
@@ -1047,16 +1590,22 @@ impl<M: Mem> Kernel<M> {
                 Ok(slots)
             });
             match taken {
+                _ if !fits => {}
                 Ok(slots) => self.hand_over(pack(items), slots, names.accept)?,
                 Err(Stop::Refused(e)) => answer = Err(e),
                 Err(fault) => return Err(fault),
             }
         }
+        if let (Ok(_), Some(server), false) = (answer, from, fault) {
+            self.copy_words(server, caller, beyond)?;
+        }
         self.leave(caller, Waiting::Answering(held))?;
-        caller.set_answer(&mut self.mem, Some(answer))?;
+        held.count_one(&mut self.mem, true)?;
+        caller.set_answer(&mut self.mem, (!fault).then_some(answer))?;
         // The answer's words go with an answer that is whole: a
         // caller let go with an error has the error and no more.
-        caller.set_message(&mut self.mem, message.filter(|_| answer.is_ok()))?;
+        let whole = answer.is_ok() && !fault;
+        caller.set_message(&mut self.mem, message.filter(|_| whole))?;
         self.requeue(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
@@ -1076,15 +1625,17 @@ impl<M: Mem> Kernel<M> {
         via: SlotName,
         items: &[(SlotName, Give)],
         budget: u32,
-        message: Option<Message>,
+        sent: (Option<Message>, Option<Header>),
     ) -> Result<Progress, Stop> {
-        let message = Self::sendable(message)?;
+        let (message, from) = sent;
+        let (message, beyond) = Self::sendable(message)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }
         let (_, cap) = self.named_cap(via)?;
         let endpoint = cap.object;
         let badge = self.sender(via, endpoint, !items.is_empty())?;
+        self.sends_words(from, beyond)?;
         let mut left = budget;
         let found = match self.fit_receiver(endpoint, &mut left) {
             Ok(found) => found,
@@ -1100,9 +1651,15 @@ impl<M: Mem> Kernel<M> {
                 Err(Error::NotReady.into())
             };
         };
-        match self.hand_over(pack(items), into, accept) {
+        match self
+            .takes_words(receiver, beyond)
+            .and_then(|()| self.hand_over(pack(items), into, accept))
+        {
             Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
             done => done?,
+        }
+        if let Some(sender) = from {
+            self.copy_words(sender, receiver, beyond)?;
         }
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
@@ -1433,7 +1990,7 @@ mod tests {
             .unwrap();
         w.k.thread_store(t1, thread::WAIT_ROOT_BORN, born).unwrap();
         assert_eq!(
-            w.k.send_now(w.name(ENDPOINT), &[], 5, None),
+            w.k.send_now(w.name(ENDPOINT), &[], 5, (None, None)),
             Err(Stop::Fault(corrupt(t1)))
         );
         w.k = good.clone();

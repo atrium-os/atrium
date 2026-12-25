@@ -1,0 +1,4 @@
+bootstrap                          -> OK
+color + depth attachments          -> OK
+pixel(3,3) = [255, 51, 51, 255]  (want red [255, 51, 51, 255], NOT green [51, 255, 51, 255])
+PASS: viewport depth-range remap flipped which triangle wins the depth test

@@ -184,9 +184,11 @@ fn main() -> std::process::ExitCode {
         // seg0 (V0->V1) horizontal at row 6, seg1 (V1->V2)
         // vertical down column 4.  All white.
         let verts: [[f32; 5]; 3] = [
-            [-0.9,  0.5,  1.0, 1.0, 1.0], // V0 -> ~(0,6)
-            [ 0.0,  0.5,  1.0, 1.0, 1.0], // V1 -> ~(4,6) (shared corner)
-            [ 0.0, -0.5,  1.0, 1.0, 1.0], // V2 -> ~(4,2)
+            // On pixel-centre rows and columns: a line along a pixel edge
+            // lights whichever side the diamond-exit rule picks.
+            [-0.9,  0.625, 1.0, 1.0, 1.0], // V0 -> ~(0,6)
+            [ 0.125, 0.625, 1.0, 1.0, 1.0], // V1 -> ~(4,6) (shared corner)
+            [ 0.125, -0.375, 1.0, 1.0, 1.0], // V2 -> ~(4,2)
         ];
         let mut i = 0;
         for v in verts { for f in v { p.add(i).write_unaligned(f); i += 1; } }

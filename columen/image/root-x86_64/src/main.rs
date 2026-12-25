@@ -75,6 +75,21 @@ impl Kernel {
     #[cfg(feature = "test")]
     fn message(self, trap: Trap, slots: (u32, u32), words: [u64; 2], deadline: u64) -> [u64; 4] {
         let header = MessageInfo::new(0x77, 2, 0).map_or(0, MessageInfo::raw);
+        self.message_of(header, trap, slots, words, deadline)
+    }
+
+    /// The same with the header given: a message of more words than
+    /// the registers carry, or with capabilities, has the rest in
+    /// the thread's message buffer (kernel spec §6.1.3).
+    #[cfg(feature = "test")]
+    fn message_of(
+        self,
+        header: u64,
+        trap: Trap,
+        slots: (u32, u32),
+        words: [u64; 2],
+        deadline: u64,
+    ) -> [u64; 4] {
         let (status, said, first, second): (u64, u64, u64, u64);
         // SAFETY: as in `trap_answered`; the kernel answers a
         // message trap in the registers named as written.
@@ -94,6 +109,34 @@ impl Kernel {
             );
         }
         [status, said, first, second]
+    }
+
+    /// A receive (`Recv`, or `ReplyRecv` with nothing in its answer)
+    /// with a deadline, for a thread that handles faults: the status,
+    /// the badge, the header and the five words of a fault's message
+    /// (kernel spec §4.3a).
+    #[cfg(feature = "test")]
+    fn heard(self, trap: Trap, slots: (u32, u32), deadline: u64) -> [u64; 8] {
+        let (status, badge, said): (u64, u64, u64);
+        let (a, b, c, d, e): (u64, u64, u64, u64, u64);
+        // SAFETY: as in `trap_answered`; the kernel answers a
+        // message trap in the registers named as written.
+        unsafe {
+            asm!(
+                "call {page}",
+                page = in(reg) self.page,
+                inout("rax") trap.raw() => status,
+                inout("rdi") SlotAddr::root(slots.0).raw() => badge,
+                inout("rsi") 0u64 => said,
+                inout("rdx") SlotAddr::root(slots.1).raw() => _,
+                inout("r10") deadline => _,
+                inout("r8") 0u64 => a, inout("r9") 0u64 => b,
+                inout("r12") 0u64 => c, inout("r13") 0u64 => d,
+                inout("r14") 0u64 => e, inout("r15") 0u64 => _,
+                out("rcx") _, out("r11") _,
+            );
+        }
+        [status, badge, said, a, b, c, d, e]
     }
 
     /// `Wait` on the notification in `slot` without end: the status,
@@ -277,6 +320,14 @@ mod test {
     // it counts in the word its stack register points at, for as
     // long as it runs. It uses no stack and makes no call.
     core::arch::global_asm!(
+        // The same begun with the flag set that would open program
+        // memory to a kernel that kept it (bit 18; the two words
+        // under the count are the thread's own).
+        ".global columen_test_count_open",
+        "columen_test_count_open:",
+        "pushfq",
+        "bts qword ptr [rsp], 18",
+        "popfq",
         ".global columen_test_count",
         "columen_test_count:",
         "2:",
@@ -377,7 +428,10 @@ mod test {
     // it finds an endpoint, and in the fourth word a Reply object.
     // It receives, counts the call, answers with the sum of the
     // two words it was sent in the first and waits for the next
-    // call in the same trap. A trap that is refused is added to
+    // call in the same trap, with the header it was sent: a longer
+    // message goes back as it came, but for the first word of the
+    // thread's message buffer, which it counts up by one where the
+    // fifth word says the buffer is. A trap that is refused is added to
     // the count shifted up, and the thread then yields for good.
     core::arch::global_asm!(
         ".global columen_test_serves",
@@ -393,6 +447,11 @@ mod test {
         "jnz 3f",
         "mov rcx, [rsp + 16]",
         "lock inc qword ptr [rcx]",
+        "mov rcx, [rsp + 32]",
+        "test rcx, rcx",
+        "jz 5f",
+        "inc qword ptr [rcx]",
+        "5:",
         "add r8, r9",
         "mov eax, 1",
         "mov rdi, [rsp + 24]",
@@ -411,16 +470,62 @@ mod test {
         "call qword ptr [rsp]",
         "jmp 4b",
     );
+    // And one that faults: it waits at the notification until it is
+    // told to go, counts one, writes to the address in the fourth
+    // word, where nothing is mapped until whoever hears of the fault
+    // maps something, counts 256 for having gone on, and runs an
+    // instruction that is none, which nobody can mend: what comes
+    // after it is run only if whoever hears of that fault moves the
+    // thread past it. Then it counts 65536 and waits for good.
+    core::arch::global_asm!(
+        ".global columen_test_faults",
+        "columen_test_faults:",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "mov r10, -1",
+        "call qword ptr [rsp]",
+        "mov rcx, [rsp + 16]",
+        "mov rbx, [rsp + 24]",
+        "lock inc qword ptr [rcx]",
+        "mov qword ptr [rbx], 0x5a",
+        "lock add qword ptr [rcx], 0x100",
+        "ud2",
+        "lock add qword ptr [rcx], 0x10000",
+        "2:",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "mov r10, -1",
+        "call qword ptr [rsp]",
+        "jmp 2b",
+    );
+    // An interrupt instruction for each number, four bytes each:
+    // the instruction, and a jump to where the second register
+    // says for the one that comes back.
+    core::arch::global_asm!(
+        ".global columen_test_ints",
+        "columen_test_ints:",
+        ".set columen_test_n, 0",
+        ".rept 256",
+        ".byte 0xcd, columen_test_n",
+        "jmp rsi",
+        ".set columen_test_n, columen_test_n + 1",
+        ".endr",
+    );
     const _: () =
         assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
     const _: () = assert!(Trap::Recv.raw() == 2 && Trap::ReplyRecv.raw() == 1);
     extern "C" {
         /// The code above, only ever named for its address.
         fn columen_test_count();
+        fn columen_test_count_open();
         fn columen_test_waits();
         fn columen_test_signals();
         fn columen_test_times_out();
         fn columen_test_serves();
+        fn columen_test_faults();
+        fn columen_test_ints();
     }
 
     /// Where a thread that runs one of them begins.
@@ -458,6 +563,9 @@ mod test {
     /// The trap flag and the nested-task flag.
     const TRAP_FLAG: u64 = 1 << 8;
     const NESTED_TASK: u64 = 1 << 14;
+    /// The alignment flag, which is also the one that opens program
+    /// memory to a kernel that has that guarded.
+    const ALIGNMENT: u64 = 1 << 18;
     /// What the trap register has when no fault came.
     const NONE: u64 = 0xffff;
 
@@ -622,13 +730,15 @@ mod test {
         (status, after)
     }
 
-    /// A call made with the nested-task flag set, and the flags
-    /// after it.
-    fn flag_kept(kernel: Kernel) -> (u64, u64) {
+    /// A call made with a flag set that a program may set and that
+    /// does nothing to it, and the flags after it.
+    fn flag_kept(kernel: Kernel, flag: u64) -> (u64, u64) {
         let (status, flags): (u64, u64);
-        // SAFETY: as in `Kernel::trap`. The flag means nothing to a
-        // program in 64-bit mode but for an `IRETQ` of its own, and
-        // is clear again afterwards; what is pushed is popped.
+        // SAFETY: as in `Kernel::trap`. The flag is the nested-task
+        // one, which means nothing to a program in 64-bit mode but
+        // for an `IRETQ` of its own, or the alignment one, which
+        // the kernel has without effect; it is clear again
+        // afterwards, and what is pushed is popped.
         unsafe {
             asm!(
                 "pushfq",
@@ -638,9 +748,10 @@ mod test {
                 "call {page}",
                 "pushfq",
                 "mov {flags}, [rsp]",
-                "btr qword ptr [rsp], 14",
+                "and qword ptr [rsp], {clear}",
                 "popfq",
-                flag = const NESTED_TASK,
+                flag = in(reg) flag,
+                clear = in(reg) !flag,
                 yield_ = const Trap::Yield.raw(),
                 page = in(reg) kernel.page,
                 flags = out(reg) flags,
@@ -658,8 +769,8 @@ mod test {
         };
         let word = core::ptr::with_exposed_provenance::<u64>(place);
         // SAFETY: the address is one the boot information says the
-        // kernel mapped for this program to read, and nothing writes
-        // there while it is read.
+        // kernel mapped for this program to read, or one it has had
+        // mapped itself; nothing writes there while it is read.
         unsafe { word.read_volatile() }
     }
 
@@ -670,8 +781,10 @@ mod test {
         };
         let word = core::ptr::with_exposed_provenance_mut::<u64>(place);
         // SAFETY: the address is one this program has just had the
-        // kernel map to write, from a frame nothing else names, and
-        // no reference of the program's is to it.
+        // kernel map to write, from a frame no other mapping names
+        // (the kernel writes it too where it is a message buffer,
+        // which a volatile access allows for), and no reference of
+        // the program's is to it.
         unsafe { word.write_volatile(value) }
     }
 
@@ -1490,6 +1603,96 @@ mod test {
         let fault = probe!(kernel, ["int 0x80"]);
         faulted(kernel, "int-0x80", fault, &[(13, 0x80 * 8 + 2, 0)]);
 
+        // Every number an interrupt instruction can name: none
+        // reaches what the kernel has at that number, its timer and
+        // the interrupt its cores send each other included. Each is
+        // refused as the one above (review finding C-F-3). The
+        // breakpoint's own instruction is refused the same way.
+        let stubs = begins_at(columen_test_ints);
+        let mut refused = 0u64;
+        let mut odd = Fault {
+            code: 0,
+            error: 0,
+            address: 0,
+        };
+        for n in 0..256u64 {
+            let fault = probe!(
+                kernel,
+                ["lea rsi, [rip + 2f]", "jmp {stub}"],
+                stub = stubs.wrapping_add(n.wrapping_mul(4)),
+            );
+            if (fault.code, fault.error, fault.address) == (13, n * 8 + 2, 0) {
+                refused = refused.wrapping_add(1);
+            } else {
+                odd = fault;
+            }
+        }
+        result(
+            kernel,
+            "int-every-number",
+            refused == 256,
+            [refused, odd.code, odd.error],
+        );
+        let fault = probe!(kernel, ["int3"]);
+        faulted(
+            kernel,
+            "breakpoint-instruction",
+            fault,
+            &[(13, 3 * 8 + 2, 0)],
+        );
+
+        // What else a program can have the processor raise. A
+        // division by nought.
+        let fault = probe!(kernel, ["xor edx, edx", "xor ecx, ecx", "div ecx"]);
+        faulted(kernel, "divide-by-nought", fault, &[(0, 0, 0)]);
+        // A stack that is at no address there is: the access is
+        // refused as the stack's.
+        let fault = probe!(
+            kernel,
+            ["mov rsi, rsp", "mov rsp, {bad}", "mov rcx, [rsp]"] then ["mov rsp, rsi"],
+            bad = 1u64 << 47,
+        );
+        faulted(kernel, "stack-at-no-address", fault, &[(12, 0, 0)]);
+        // A SIMD division by nought with that exception unmasked
+        // (the control word 0x1d80), and the default put back:
+        // ldmxcsr [rsp]; pxor xmm1, xmm1; cvtsi2ss xmm0, esi;
+        // divss xmm0, xmm1. The image is built without those
+        // registers, so the compiler has nothing in them.
+        let fault = probe!(
+            kernel,
+            [
+                "sub rsp, 8",
+                "mov dword ptr [rsp], 0x1d80",
+                ".byte 0x0f, 0xae, 0x14, 0x24",
+                ".byte 0x66, 0x0f, 0xef, 0xc9",
+                "mov esi, 1",
+                ".byte 0xf3, 0x0f, 0x2a, 0xc6",
+                ".byte 0xf3, 0x0f, 0x5e, 0xc1"
+            ] then [
+                "mov dword ptr [rsp], 0x1f80",
+                ".byte 0x0f, 0xae, 0x14, 0x24",
+                "add rsp, 8"
+            ],
+        );
+        faulted(kernel, "simd-exception", fault, &[(19, 0, 0)]);
+        // The same in the older floating point (control word
+        // 0x037b), which says so at the next instruction that waits
+        // for it: fninit; fldcw [rsp]; fld1; fldz; fdivp; fwait.
+        let fault = probe!(
+            kernel,
+            [
+                "sub rsp, 8",
+                "mov dword ptr [rsp], 0x037b",
+                ".byte 0xdb, 0xe3",
+                ".byte 0xd9, 0x2c, 0x24",
+                ".byte 0xd9, 0xe8",
+                ".byte 0xd9, 0xee",
+                ".byte 0xde, 0xf9",
+                ".byte 0x9b"
+            ] then [".byte 0xdb, 0xe3", "add rsp, 8"],
+        );
+        faulted(kernel, "x87-exception", fault, &[(16, 0, 0)]);
+
         let fault = probe!(kernel, ["hlt"]);
         faulted(kernel, "privileged-instruction", fault, &[(13, 0, 0)]);
 
@@ -1506,12 +1709,34 @@ mod test {
             [status, after, 0],
         );
 
-        let (status, flags) = flag_kept(kernel);
+        let (status, flags) = flag_kept(kernel, NESTED_TASK);
         result(
             kernel,
             "call-with-nested-task-flag",
             ok(status) && flags & NESTED_TASK != 0,
             [status, flags, 0],
+        );
+
+        // The flag that would open program memory to a kernel that
+        // ran with it (review finding C-R-2): a call and a fault
+        // made with it set. The program keeps it over the call; the
+        // kernel stops the machine if it finds itself with it, and
+        // a test image says how many such entries there were.
+        let (status, flags) = flag_kept(kernel, ALIGNMENT);
+        let fault = probe!(
+            kernel,
+            ["pushfq", "bts qword ptr [rsp], 18", "popfq", "mov rcx, [{at}]"]
+                then ["pushfq", "btr qword ptr [rsp], 18", "popfq"],
+            at = KERNELS,
+        );
+        let refused = [(14, 5, KERNELS), (14, 4, KERNELS)];
+        result(
+            kernel,
+            "entries-with-access-flag",
+            ok(status)
+                && flags & ALIGNMENT != 0
+                && refused.contains(&(fault.code, fault.error, fault.address)),
+            [status, flags, fault.code],
         );
 
         // A read from user mode, of a page that is there or is not.
@@ -2037,7 +2262,9 @@ mod test {
         let spun = |words: &[AtomicU64; 16]| words.get(8).map_or(0, |w| w.load(Ordering::Relaxed));
         let words = block_of(0);
         let none = spun(&words);
-        let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+        // It runs with the flag that would open program memory to a
+        // kernel that kept it, so the timer's interrupt finds it set.
+        let begun = begin(kernel, here, begins_at(columen_test_count_open), &words);
         let before = now();
         let first = yields(kernel);
         let away = now().wrapping_sub(before);
@@ -2146,6 +2373,125 @@ mod test {
                 && served == 2,
             [first[0], first[2], served],
         );
+        // Longer messages and capabilities (kernel spec §6.1.3).
+        // Without a message buffer a thread sends neither. With one
+        // (a frame of its own for each thread, both mapped here to
+        // be looked at) the words beyond the registers go from the
+        // caller's buffer to the server's and the answer's come
+        // back; a capability each buffer names goes into the slot
+        // the other names; and a thread whose buffer is taken back
+        // has none.
+        {
+            use columen_abi::{buffer, MessageInfo, Rights, Taking, Transfer};
+            let (mine, theirs) = (free.wrapping_add(5), free.wrapping_add(6));
+            let (taken, back) = (free.wrapping_add(7), free.wrapping_add(8));
+            let own = slot(What::Thread).map_or(0, |(slot, _)| slot);
+            let long = |caps: u8| MessageInfo::new(0x77, 10, caps).map_or(0, MessageInfo::raw);
+            let word = |base: u64, n: u16| base.wrapping_add(u64::from(n).wrapping_mul(8));
+            let none = kernel.message_of(long(0), Trap::Call, (door, 0), [3, 4], u64::MAX)[0];
+            let mut made = [0; 6];
+            for ((frame, at_address, of), status) in [(mine, place, own), (theirs, fresh, thread)]
+                .into_iter()
+                .zip(made.chunks_mut(3))
+            {
+                let did = [
+                    kernel.call(
+                        block,
+                        Method::UntypedRetype,
+                        &[u64::from(ObjectType::Frame.raw()), 12, at(frame)],
+                    ),
+                    kernel.call(
+                        frame,
+                        Method::FrameMap,
+                        &[
+                            at(space),
+                            at_address | u64::from(Access::Write.raw()),
+                            NO_SLOT,
+                        ],
+                    ),
+                    // The server's is set once there is a server.
+                    if of == own {
+                        kernel.call(of, Method::ThreadSetIpcBuffer, &[at(frame)])
+                    } else {
+                        0
+                    },
+                ];
+                status.copy_from_slice(&did);
+            }
+            if made == [0; 6] {
+                let copy = Transfer::Copy(Rights::READ.union(Rights::WRITE)).raw();
+                let kinds = (1 << 56) - 1;
+                let taking = Taking::new(1, false, true, kinds).map_or(0, Taking::raw);
+                for (base, into) in [(place, back), (fresh, taken)] {
+                    write(word(base, buffer::GIVEN), at(bell));
+                    write(word(base, buffer::GIVEN + 1), copy);
+                    write(word(base, buffer::TAKEN), at(into));
+                    write(word(base, buffer::TAKING), taking);
+                }
+                for n in 0..5u16 {
+                    write(word(place, buffer::MESSAGE + n), 100 + u64::from(n));
+                    write(word(fresh, buffer::MESSAGE + n), 0xfeed);
+                }
+            }
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            if let Some(buffer) = words.get(12) {
+                buffer.store(fresh, Ordering::Relaxed);
+            }
+            let begun = begin(kernel, here, begins_at(columen_test_serves), &words);
+            let set = kernel.call(thread, Method::ThreadSetIpcBuffer, &[at(theirs)]);
+            // Ten words, four of them by the buffers: the server has
+            // them, counts the first up, and they come back.
+            let first = kernel.message_of(long(0), Trap::Call, (door, 0), [3, 4], u64::MAX);
+            let there = [0, 1, 2, 3, 4].map(|n| read(word(fresh, buffer::MESSAGE + n)));
+            let here_now = [0, 1, 2, 3, 4].map(|n| read(word(place, buffer::MESSAGE + n)));
+            result(
+                kernel,
+                "long-call-answered",
+                none == error(Error::NotConfigured)
+                    && made == [0; 6]
+                    && begun
+                    && set == 0
+                    && first == [0, long(0), 7, 4]
+                    && there == [101, 101, 102, 103, 0xfeed]
+                    && here_now == [101, 101, 102, 103, 104],
+                [first[0], there[0], here_now[0]],
+            );
+            // The same with a capability each way: a copy of the
+            // notification's is in the slot each buffer names, and a
+            // bit signalled through the one is there through the
+            // other. The server's next receive names a slot that is
+            // full now, so it is refused once its answer has gone.
+            let second = kernel.message_of(long(1), Trap::Call, (door, 0), [5, 6], u64::MAX);
+            let rung = kernel.trap(Trap::Signal.raw(), at(taken), 0);
+            let heard = kernel.wait_until(back, 1);
+            let served = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            result(
+                kernel,
+                "capability-each-way",
+                second == [0, long(1), 11, 6]
+                    && rung == 0
+                    && heard == (0, 1)
+                    && served & 0xffff_ffff == 2
+                    && served >> 32 != 0
+                    && ended,
+                [second[0], heard.1, served],
+            );
+            // The frame taken back from everybody who has it from
+            // this capability: this thread has no buffer again.
+            let revoked = kernel.call(root, Method::CNodeRevoke, &[u64::from(mine)]);
+            let lost = kernel.message_of(long(0), Trap::Call, (door, 0), [3, 4], u64::MAX)[0];
+            let gone = [mine, theirs, taken, back]
+                .map(|slot| kernel.call(root, Method::CNodeDelete, &[u64::from(slot)]));
+            result(
+                kernel,
+                "buffer-taken-back",
+                revoked == 0 && lost == error(Error::NotConfigured) && gone == [0; 4],
+                [revoked, lost, gone[0]],
+            );
+        }
         // Nobody serves now. A send is not made, a receive that
         // only asks is told so, an answer finds no caller; a receive
         // and a call with a deadline end at it, not before and not
@@ -2164,7 +2510,7 @@ mod test {
             "message-nobody-there",
             sent == error(Error::NotReady)
                 && asked == error(Error::NotReady)
-                && answered == error(Error::ReplyUsed)
+                && answered == error(Error::NotReady)
                 && received == error(Error::TimedOut)
                 && called == error(Error::TimedOut)
                 && after >= until
@@ -2197,6 +2543,387 @@ mod test {
                 "other-core-call-answered",
                 begun && ended && good == 100 && served == 100,
                 [good, served, bad[0]],
+            );
+        }
+        // A passive server (kernel spec §6.2): one call is served on
+        // the server's own time; that time is then taken from it as
+        // it waits, and every call after lends it the caller's: it
+        // is served on this core, on this thread's time, and the
+        // answer brings the time back. Started on the other core,
+        // the server comes here with each call.
+        for (core, name, calls) in [
+            (Some(here), "passive-call-answered", 3u64),
+            (other, "other-core-passive-call-answered", 100),
+        ] {
+            let Some(core) = core else {
+                continue;
+            };
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            let begun = begin(kernel, core, begins_at(columen_test_serves), &words);
+            let own = kernel.message(Trap::Call, (door, 0), [1, 2], u64::MAX);
+            let taken = kernel.method(sched, Method::SchedContextUnbind);
+            let mut good = 0u64;
+            let mut bad = [0; 4];
+            for n in 0..calls {
+                let got = kernel.message(Trap::Call, (door, 0), [n, 500], u64::MAX);
+                if got == [0, header, n.wrapping_add(500), 500] {
+                    good = good.wrapping_add(1);
+                } else {
+                    bad = got;
+                }
+            }
+            let served = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            result(
+                kernel,
+                name,
+                begun
+                    && ended
+                    && own == [0, header, 3, 2]
+                    && taken == 0
+                    && good == calls
+                    && served == calls.wrapping_add(1),
+                [good, served, bad[0] | taken << 32],
+            );
+        }
+        // A reserve (kernel spec §6.2b). A passive server is sent a
+        // message that is no call: nothing is lent, and it has the
+        // message and no time to look at it. Given a spare
+        // SchedContext as its reserve it runs at once and counts the
+        // message; its answer finds nobody and it receives all the
+        // same, passive again: the call after that is served on
+        // this thread's time.
+        for (core, name) in [
+            (Some(here), "reserve-serves-a-message"),
+            (other, "other-core-reserve-serves-a-message"),
+        ] {
+            let Some(core) = core else {
+                continue;
+            };
+            let spare = free.wrapping_add(5);
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            let begun = begin(kernel, core, begins_at(columen_test_serves), &words);
+            let own = kernel.message(Trap::Call, (door, 0), [1, 2], u64::MAX);
+            let taken = kernel.method(sched, Method::SchedContextUnbind);
+            let sent = kernel.message(Trap::Send, (door, 0), [7, 8], u64::MAX)[0];
+            let _ = yields(kernel);
+            let _ = yields(kernel);
+            let idle = count.load(Ordering::Relaxed);
+            let set = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(spare)],
+                ),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(spare), columen_abi::ENDLESS, 0, core],
+                ),
+                kernel.call(thread, Method::ThreadSetReserve, &[at(spare)]),
+            ];
+            let want = 2;
+            let mut served = count.load(Ordering::Relaxed);
+            for _ in 0..4 {
+                if served == want {
+                    break;
+                }
+                let _ = yields(kernel);
+                served = if core == here {
+                    count.load(Ordering::Relaxed)
+                } else {
+                    moves(&count, served).1
+                };
+            }
+            let after = kernel.message(Trap::Call, (door, 0), [4, 5], u64::MAX);
+            let last = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(spare)]);
+            result(
+                kernel,
+                name,
+                begun
+                    && ended
+                    && own == [0, header, 3, 2]
+                    && taken == 0
+                    && sent == 0
+                    && idle == 1
+                    && set == [0, 0, 0]
+                    && served == want
+                    && after == [0, header, 9, 5]
+                    && last == 3
+                    && gone == 0,
+                [served, idle | sent << 8 | taken << 16, set[2] | gone << 8],
+            );
+        }
+        // Faults as messages (kernel spec §4.3a). A thread whose
+        // faults go to the endpoint, through a capability with a
+        // badge, writes where nothing is mapped: this thread hears
+        // of it (the kind, the kernel's mark, the address, the
+        // processor's error code and number, the count), maps a
+        // frame there and answers; the thread makes its write again
+        // and goes on to an instruction that is none, which is heard
+        // of next and never answered: the thread is suspended. On
+        // this core it is then resumed with nowhere for its faults
+        // to go, faults and is stopped, which the count of the fault
+        // after that shows.
+        {
+            use columen_abi::{fault, Fault, MessageInfo, Rights, FAULT_REPORT};
+            let (told, mine) = (free.wrapping_add(5), free.wrapping_add(6));
+            const BADGE: u64 = 0x51;
+            // This thread's own message buffer, mapped where it can
+            // look: a thread's registers are read and written there.
+            let own = slot(What::Thread).map_or(0, |(slot, _)| slot);
+            let buffer = free.wrapping_add(7);
+            let image = |n: u16| {
+                let word = u64::from(columen_abi::buffer::MESSAGE.wrapping_add(n));
+                place.wrapping_add(word.wrapping_mul(8))
+            };
+            let buffered = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::Frame.raw()), 12, at(buffer)],
+                ),
+                kernel.call(
+                    buffer,
+                    Method::FrameMap,
+                    &[at(space), place | u64::from(Access::Write.raw()), NO_SLOT],
+                ),
+                kernel.call(own, Method::ThreadSetIpcBuffer, &[at(buffer)]),
+            ];
+            let minted = kernel.call(
+                root,
+                Method::CNodeMint,
+                &[
+                    at(door),
+                    u64::from(told),
+                    u64::from(Rights::WRITE.raw()),
+                    BADGE,
+                ],
+            );
+            let kind = |kind: Fault| {
+                MessageInfo::new(kind.raw(), fault::WORDS, 0).map_or(0, MessageInfo::raw)
+                    | FAULT_REPORT
+            };
+            let code = begins_at(columen_test_faults);
+            let within = |at: u64| at >= code && at < code.wrapping_add(96);
+            let cores = [(here, true)]
+                .into_iter()
+                .chain(other.map(|core| (core, false)));
+            for (core, alone) in cores {
+                count.store(0, Ordering::Relaxed);
+                let words = block_of(fresh);
+                let begun = begin(kernel, core, code, &words);
+                let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
+                let rung = signal(kernel);
+                let until = now().wrapping_add(hz.wrapping_mul(20));
+                let first = kernel.heard(Trap::Recv, (door, reply), until);
+                let made = [
+                    kernel.call(
+                        block,
+                        Method::UntypedRetype,
+                        &[u64::from(ObjectType::Frame.raw()), 12, at(mine)],
+                    ),
+                    kernel.call(
+                        mine,
+                        Method::FrameMap,
+                        &[at(space), fresh | u64::from(Access::Write.raw()), NO_SLOT],
+                    ),
+                ];
+                // The answer, and the wait for what comes next.
+                let second = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                let (written, counted) = (read(fresh), count.load(Ordering::Relaxed));
+                result(
+                    kernel,
+                    if alone {
+                        "fault-mended"
+                    } else {
+                        "other-core-fault-mended"
+                    },
+                    minted == 0
+                        && begun
+                        && set == 0
+                        && rung == 0
+                        && first[..3] == [0, BADGE, kind(Fault::Page)]
+                        && within(first[3])
+                        && first[4..] == [fresh, 0b110, 14, 1]
+                        && made == [0, 0]
+                        && written == 0x5a
+                        && counted == 0x101,
+                    [first[0], first[2], first[4]],
+                );
+                let stopped = kernel.method(thread, Method::ThreadSuspend);
+                let nobody = kernel.message(Trap::ReplyRecv, (reply, door), [0, 0], 0)[0];
+                result(
+                    kernel,
+                    if alone {
+                        "fault-never-answered"
+                    } else {
+                        "other-core-fault-never-answered"
+                    },
+                    second[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
+                        && within(second[3])
+                        && second[3] > first[3]
+                        && second[4..] == [0, 0, 6, 2]
+                        && stopped == 0
+                        && nobody == error(Error::NotReady),
+                    [second[0], second[2], second[7]],
+                );
+                if alone {
+                    let unset = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[NO_SLOT]);
+                    let resumed = kernel.method(thread, Method::ThreadResume);
+                    // It runs, faults with nobody to hear of it, and
+                    // is stopped: the core is this thread's again.
+                    let yielded = yields(kernel);
+                    // Nothing was said of that fault but its count,
+                    // which this thread reads into its own buffer
+                    // with the address the faults go to (none).
+                    let asked = kernel.method(thread, Method::ThreadReadFaults);
+                    let counted = [read(image(0)), read(image(1))];
+                    let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
+                    let again = kernel.method(thread, Method::ThreadResume);
+                    let third = kernel.heard(Trap::Recv, (door, reply), until);
+                    result(
+                        kernel,
+                        "fault-nowhere",
+                        [unset, resumed, yielded, asked, set, again] == [0; 6]
+                            && counted == [3, NO_SLOT]
+                            && third[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
+                            && third[3] == second[3]
+                            && third[4..] == [0, 0, 6, 4],
+                        [third[0], third[2], third[7]],
+                    );
+                }
+                // The handler moves the thread on (kernel spec
+                // §4.3b). On this core it holds the fault already;
+                // on the other the thread, suspended at its
+                // instruction, is resumed and heard of once more.
+                // Its registers are read into this thread's buffer,
+                // the instruction's address is moved past the two
+                // bytes, they are written back, and the fault is
+                // answered: the thread counts what comes after.
+                let held = if alone {
+                    [0, BADGE, 0, second[3]]
+                } else {
+                    let resumed = kernel.method(thread, Method::ThreadResume);
+                    let again = kernel.heard(Trap::Recv, (door, reply), until);
+                    [resumed | again[0], again[1], 0, again[3]]
+                };
+                let got = kernel.method(thread, Method::ThreadReadRegisters);
+                let was = read(image(16));
+                write(image(16), was.wrapping_add(2));
+                let put = kernel.method(thread, Method::ThreadWriteRegisters);
+                let answered = kernel.message(Trap::ReplyRecv, (reply, door), [0, 0], 0)[0];
+                let before = count.load(Ordering::Relaxed);
+                yields(kernel);
+                let (went_on, counted) = if before == 0x1_0101 {
+                    (true, before)
+                } else {
+                    moves(&count, before)
+                };
+                result(
+                    kernel,
+                    if alone {
+                        "fault-moved-past"
+                    } else {
+                        "other-core-fault-moved-past"
+                    },
+                    buffered == [0; 3]
+                        && held[..2] == [0, BADGE]
+                        && got == 0
+                        && was == held[3]
+                        && put == 0
+                        && answered == columen_abi::REPLIED | error(Error::NotReady)
+                        && went_on
+                        && counted == 0x1_0101,
+                    [got | put << 8, was, counted],
+                );
+                let after = count.load(Ordering::Relaxed);
+                let ended = end(kernel);
+                let unmapped = kernel.call(root, Method::CNodeDelete, &[u64::from(mine)]);
+                result(
+                    kernel,
+                    if alone {
+                        "fault-thread-ended"
+                    } else {
+                        "other-core-fault-thread-ended"
+                    },
+                    after == 0x1_0101 && ended && unmapped == 0,
+                    [after, unmapped, 0],
+                );
+            }
+            let gone = [
+                kernel.call(root, Method::CNodeDelete, &[u64::from(told)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(buffer)]),
+            ];
+            result(
+                kernel,
+                "fault-capability-deleted",
+                gone == [0, 0],
+                [gone[0], gone[1], 0],
+            );
+        }
+        // This thread bound to the notification (kernel spec §6.3a):
+        // a receive is answered with bits that are there, under the
+        // kernel's mark and with its Reply object left free; a
+        // signal from the other core ends a receive that waits, the
+        // same way; unbound, a receive hears nothing of a signal,
+        // which is kept.
+        {
+            use columen_abi::NOTIFIED;
+            let own = slot(What::Thread).map_or(0, |(slot, _)| slot);
+            let bind = |to: u64| kernel.call(own, Method::ThreadBindNotification, &[to]);
+            let bound = bind(at(bell));
+            let rung = signal(kernel);
+            let soon = now().wrapping_add(hz);
+            let first = kernel.heard(Trap::Recv, (door, reply), soon);
+            // Nothing more is there, and nobody calls: a receive
+            // that only asks says so, with the same Reply object.
+            let second = kernel.heard(Trap::Recv, (door, reply), 0);
+            result(
+                kernel,
+                "receive-hears-bits",
+                [bound, rung] == [0, 0]
+                    && first[..3] == [0, 1, NOTIFIED]
+                    && second[0] == error(Error::NotReady),
+                [first[0], first[1], second[0]],
+            );
+            if let Some(core) = other {
+                count.store(0, Ordering::Relaxed);
+                let words = block_of(BEFORE_SIGNAL);
+                let begun = begin(kernel, core, begins_at(columen_test_signals), &words);
+                let far = now().wrapping_add(hz.saturating_mul(30));
+                let woken = kernel.heard(Trap::Recv, (door, reply), far);
+                let early = now() < far;
+                let ended = end(kernel);
+                let again = kernel.heard(Trap::Recv, (door, reply), 0);
+                result(
+                    kernel,
+                    "receive-woken-by-signal",
+                    begun
+                        && ended
+                        && early
+                        && woken[..3] == [0, 1, NOTIFIED]
+                        && again[0] == error(Error::NotReady),
+                    [woken[0], woken[1], woken[2]],
+                );
+            }
+            let unbound = bind(NO_SLOT);
+            let rung = signal(kernel);
+            let deaf = kernel.heard(Trap::Recv, (door, reply), 0);
+            let (status, kept) = kernel.wait_until(bell, 0);
+            result(
+                kernel,
+                "receive-unbound",
+                [unbound, rung, status] == [0, 0, 0]
+                    && deaf[0] == error(Error::NotReady)
+                    && kept == 1,
+                [deaf[0], status, kept],
             );
         }
         let gone = [

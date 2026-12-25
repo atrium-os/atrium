@@ -161,10 +161,21 @@ enum Op {
     SetTrapPage(SlotRef, SlotRef, bool),
     /// The thread runs in the space.
     SetSpace(SlotRef, SlotRef),
+    /// The frame is the thread's message buffer.
+    SetBuffer(SlotRef, SlotRef),
+    /// Where the thread's faults are reported.
+    SetFaultEndpoint(SlotRef, Option<A>),
+    /// The notification the thread listens to while it receives.
+    BindNotification(SlotRef, Option<A>),
+    /// The thread the core runs faults.
+    Faulted,
     /// The thread's slot addresses start at the CNode.
     SetRoot(SlotRef, SlotRef, u32),
     /// The thread and the SchedContext.
     BindSched(SlotRef, SlotRef),
+    SetReserve(SlotRef, Option<SlotRef>),
+    /// What the Reply object says of its caller: both questions.
+    ReplyAsks(SlotRef),
     UnbindSched(SlotRef),
     /// By the control capability, time into the SchedContext or out.
     Configure(SlotRef, SlotRef, bool),
@@ -214,6 +225,17 @@ enum Op {
     /// with the Reply object its capabilities name, with a deadline:
     /// nought only looks.
     RecvUntil(A, A, u64),
+    /// The `ReplyRecv` trap by the thread its core runs: the answer
+    /// through the Reply capability at the first address, then a
+    /// receive at the endpoint with the same Reply object and a
+    /// deadline.
+    ReplyRecv(A, A, u64, Option<A>),
+    /// Among cores, by the thread the core runs: the `Send` trap on
+    /// the capability at the address.
+    SendAt(A),
+    /// Among cores, by the thread the core runs: the `Signal` trap
+    /// on the capability at the address.
+    SignalAt(A),
     /// `SchedControl.Configure` with a budget, a period and a core.
     ConfigureBudget(SlotRef, SlotRef, u64, u64, u8),
 }
@@ -340,6 +362,41 @@ struct Seen {
     /// whose words went when its wait was ended.
     words_met: u64,
     words_answered: u64,
+    /// Long messages whose words went from a buffer into a buffer:
+    /// all, those of a caller that had waited in a queue, those of an
+    /// answer, and those between two threads that share one frame.
+    long_copied: u64,
+    /// Receives a signal ended, and receives answered at once with
+    /// bits that were there (kernel spec §6.3a).
+    heard_signal: u64,
+    heard_at_once: u64,
+    /// States in which a SchedContext was lent, lent through more
+    /// than one Reply object, and lent but bound to no thread.
+    lent: u64,
+    lent_deep: u64,
+    lent_unheld: u64,
+    lent_away: u64,
+    asked: u64,
+    asked_there: u64,
+    asked_lost: u64,
+    asked_refused: u64,
+    lent_behind: u64,
+    /// Threads seen to run on their reserve; and, of calls made by a
+    /// thread on its reserve: a receive that waited (the reserve
+    /// off), one that met a caller whose time took over, that on
+    /// another core's time, and a call refused because a reserve
+    /// is not lent.
+    reserve_on: u64,
+    reserve_did: [u64; 4],
+    /// Of those a signal ended: the signaller's core was the
+    /// receiver's own.
+    heard_same_core: u64,
+    /// Receives that met a caller while bits waited their turn at
+    /// the bound notification (review finding C-N-3).
+    heard_in_turn: u64,
+    long_from_queue: u64,
+    long_answered: u64,
+    long_shared: u64,
     words_queued: u64,
     words_gone: u64,
     sent: u64,
@@ -474,9 +531,19 @@ struct World {
     /// made, which every message says of itself.
     carried: HashMap<u16, columen_core::Message>,
     messages: u64,
+    /// Whether some messages are long: more words than registers
+    /// hold, the rest written to the sender's message buffer before
+    /// the call. Without cores, the thread that sends and answers
+    /// where the call does not say. And every frame that is a
+    /// thread's buffer as the harness has it from who met whom.
+    longs: bool,
+    sender: Option<ObjId>,
+    shadow: HashMap<u16, Vec<u64>>,
     /// Among cores: the thread the calling core ran when the step
     /// began, which is the caller or receiver of a thread's call.
     actor: Option<ObjId>,
+    /// Among cores: the core that makes the step's call.
+    acting: Option<usize>,
     /// Each endpoint's queue as it was last read: the endpoint's birth
     /// stamp, whether receivers waited, and the threads.
     queues: HashMap<u16, (u64, bool, Vec<u16>)>,
@@ -886,7 +953,11 @@ impl World {
             queues: HashMap::new(),
             carried: HashMap::new(),
             messages: 0,
+            longs: false,
+            sender: None,
+            shadow: HashMap::new(),
             actor: None,
+            acting: None,
             cored: None,
             used: HashSet::new(),
             place_of: HashMap::new(),
@@ -907,6 +978,10 @@ impl World {
                 seen: CoreSeen::default(),
                 core: 0,
                 log: Vec::new(),
+                traps: false,
+                trapped: [None; CORES],
+                by_trap: 0,
+                unfound: 0,
             }));
             // Every core of these worlds runs.
             for core in 0..CORES {
@@ -1285,6 +1360,19 @@ impl World {
         if self.cored.is_some() {
             return self.apply_cored(op);
         }
+        // The message a call, an answer or a send of this step
+        // carries, made first: what a sender wrote to its buffer is
+        // there whether the call is refused or not.
+        let from = match op {
+            Op::Call(t, ..) => u64::from(t.0),
+            _ => u64::MAX,
+        };
+        let sender = match op {
+            Op::Call(t, ..) => Some(*t),
+            Op::SendNow(..) | Op::Reply(..) => self.sender,
+            _ => None,
+        };
+        let (tag, long) = self.tag([from, 1, 2, 3], sender);
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
         let running_before = self.running();
@@ -1313,15 +1401,6 @@ impl World {
         // The message a call, an answer or a send of this step
         // carries: it says who sent it and which message it is, so
         // that words that reach anyone else are seen.
-        self.messages += 1;
-        let from = match op {
-            Op::Call(t, ..) => u64::from(t.0),
-            _ => u64::MAX,
-        };
-        let tag = columen_core::Message {
-            info: self.messages,
-            words: [from, self.messages, !self.messages, 1, 2, 3],
-        };
         let (m, k) = match op {
             Op::Retype {
                 untyped,
@@ -1724,6 +1803,12 @@ impl World {
                     true
                 }),
             ),
+            Op::SetBuffer(t, f) => (
+                from_model(self.model.set_buffer(*t, *f), |()| true),
+                from_kernel(self.kernel.set_buffer(self.name(*t), self.name(*f)), |()| {
+                    true
+                }),
+            ),
             Op::SetRoot(t, c, budget) => (
                 from_model(self.model.set_root(*t, *c, *budget), |p| {
                     p == Progress::Done
@@ -1740,6 +1825,34 @@ impl World {
                     |()| true,
                 ),
             ),
+            Op::SetReserve(t, sc) => (
+                from_model(self.model.set_reserve(*t, *sc), |()| true),
+                from_kernel(
+                    self.kernel
+                        .set_reserve(self.name(*t), sc.map(|sc| self.name(sc))),
+                    |()| true,
+                ),
+            ),
+            Op::ReplyAsks(r) => {
+                let name = self.name(*r);
+                let m = self
+                    .model
+                    .reply_meeting(*r)
+                    .and_then(|met| self.model.reply_lost(*r).map(|lost| (met, lost)));
+                let k = self
+                    .kernel
+                    .reply_meeting(name)
+                    .and_then(|met| self.kernel.reply_lost(name).map(|lost| (met, lost)));
+                if let (Ok(m), Ok(k)) = (&m, &k) {
+                    assert_eq!(m, k, "what {r:?} says of its caller");
+                    self.seen.asked += 1;
+                    self.seen.asked_there += u64::from(m.0 != 0);
+                    self.seen.asked_lost += u64::from(m.1 != 0);
+                } else if m.is_err() {
+                    self.seen.asked_refused += 1;
+                }
+                (from_model(m, |_| true), from_kernel(k, |_| true))
+            }
             Op::UnbindSched(sc) => (
                 from_model(self.model.unbind_sched(*sc), |()| true),
                 from_kernel(self.kernel.unbind_sched(self.name(*sc)), |()| true),
@@ -1779,7 +1892,14 @@ impl World {
                 let taking: Vec<_> = into.iter().map(|a| addr(*a)).collect();
                 (
                     from_model(
-                        self.model.call_at(*t, *via, items, into, *accept, *budget),
+                        self.model.call_with(
+                            *t,
+                            *via,
+                            items,
+                            (into, *accept),
+                            *budget,
+                            (columen_model::FOREVER, long),
+                        ),
                         |p| p == Progress::Done,
                     ),
                     from_kernel(
@@ -1821,12 +1941,19 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    from_model(self.model.reply(*r, items), |a| {
-                        a == columen_model::Answered::Whole
-                    }),
-                    from_kernel(self.kernel.reply(self.name(*r), &given, Some(tag)), |a| {
-                        a == columen_core::Answered::Whole
-                    }),
+                    from_model(
+                        self.model.reply_from(sender.filter(|_| long), *r, items),
+                        |a| a == columen_model::Answered::Whole,
+                    ),
+                    from_kernel(
+                        self.kernel.reply(
+                            self.name(*r),
+                            &given,
+                            Some(tag),
+                            sender.map(|t| self.headers[&t.0]),
+                        ),
+                        |a| a == columen_core::Answered::Whole,
+                    ),
                 )
             }
             Op::SendNow(via, items, budget) => {
@@ -1835,12 +1962,18 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    from_model(self.model.send_now(*via, items, *budget), |p| {
-                        p == Progress::Done
-                    }),
+                    from_model(
+                        self.model
+                            .send_from(sender.filter(|_| long), *via, items, *budget),
+                        |p| p == Progress::Done,
+                    ),
                     from_kernel(
-                        self.kernel
-                            .send_now(self.name(*via), &given, *budget, Some(tag)),
+                        self.kernel.send_now(
+                            self.name(*via),
+                            &given,
+                            *budget,
+                            (Some(tag), sender.map(|t| self.headers[&t.0])),
+                        ),
                         |p| p == columen_core::Progress::Done,
                     ),
                 )
@@ -1866,6 +1999,12 @@ impl World {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::ReplyRecv(..)
+            | Op::SendAt(..)
+            | Op::SignalAt(..)
+            | Op::SetFaultEndpoint(..)
+            | Op::BindNotification(..)
+            | Op::Faulted
             | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
@@ -1984,9 +2123,113 @@ impl World {
     /// neither has a caller once its message is delivered. Any other
     /// thread has what it had. The kernel's thread objects are read
     /// and must say the same.
+    /// The message of this step: it says who sent it and which
+    /// message it is, so that words that reach anyone else are seen.
+    /// Every other one that a thread sends is long where the world has
+    /// long messages: its words beyond the registers are written to
+    /// the sender's buffer here, as the sender would have, each
+    /// saying which message and which word it is.
+    fn tag(&mut self, say: [u64; 4], sender: Option<ObjId>) -> (columen_core::Message, bool) {
+        self.note_buffers();
+        self.messages += 1;
+        let n = self.messages;
+        let long = self.longs && sender.is_some() && n.is_multiple_of(2);
+        let words = if long { 7 + (n * 37) % 234 } else { n % 7 };
+        let mut tag = columen_core::Message {
+            info: (n & 0xffff) | (words << 16),
+            words: [say[0], n, !n, say[1], say[2], say[3]],
+        };
+        // A trap carries the words its header counts and no more:
+        // what the registers hold beyond is not the receiver's to
+        // see. The thread sets every register all the same.
+        if self.cored.as_deref().is_some_and(|c| c.traps) {
+            for word in tag.words.iter_mut().skip(words as usize) {
+                *word = 0;
+            }
+        }
+        let frame = sender.and_then(|t| self.model.thread_buffer(t));
+        if let (true, Some(frame)) = (long, frame) {
+            let base = self.headers[&frame.0].body(self.kernel.mem()).unwrap();
+            for i in 0..words - 6 {
+                let word = (n << 16) | i;
+                columen_core::Mem::store(self.kernel.mem_mut(), base.word(i).unwrap(), word)
+                    .unwrap();
+                self.shadow.get_mut(&frame.0).unwrap()[i as usize] = word;
+            }
+        }
+        (tag, long)
+    }
+
+    /// The frames that are a thread's message buffer now.
+    fn buffers(&self) -> HashSet<u16> {
+        self.threads()
+            .into_iter()
+            .filter_map(|t| self.model.thread_buffer(t))
+            .map(|f| f.0)
+            .collect()
+    }
+
+    /// Before a step: what each message buffer holds is read once,
+    /// when the frame becomes one, and followed from then on.
+    fn note_buffers(&mut self) {
+        let now = self.buffers();
+        self.shadow.retain(|f, _| now.contains(f));
+        for f in now {
+            if self.shadow.contains_key(&f) {
+                continue;
+            }
+            let mem = self.kernel.mem();
+            let base = self.headers[&f].body(mem).unwrap();
+            let words = (0..512)
+                .map(|i| columen_core::Mem::load(mem, base.word(i).unwrap()).unwrap())
+                .collect();
+            self.shadow.insert(f, words);
+        }
+    }
+
+    /// A message went from one thread to another: if it is long, so
+    /// did its words beyond the registers, buffer to buffer, and no
+    /// other word of the receiver's buffer changed.
+    fn copy_long(
+        &mut self,
+        before: &S,
+        from: Option<ObjId>,
+        to: ObjId,
+        tag: columen_core::Message,
+    ) {
+        let beyond = (((tag.info >> 16) & 0xff) as usize).saturating_sub(6);
+        if beyond == 0 {
+            return;
+        }
+        let source = before.thread_buffer(from.unwrap()).unwrap();
+        let target = before.thread_buffer(to).unwrap();
+        let words = self.shadow[&source.0][..beyond].to_vec();
+        self.shadow.get_mut(&target.0).unwrap()[..beyond].copy_from_slice(&words);
+        self.seen.long_copied += 1;
+        self.seen.long_shared += u64::from(source == target);
+    }
+
+    /// After a step: every message buffer holds what the harness says.
+    fn compare_buffers(&self, op: &Op) {
+        let mem = self.kernel.mem();
+        let now = self.buffers();
+        for (f, words) in self.shadow.iter().filter(|(f, _)| now.contains(f)) {
+            let base = self.headers[f].body(mem).unwrap();
+            for (i, want) in (0u64..).zip(words) {
+                let has = columen_core::Mem::load(mem, base.word(i).unwrap()).unwrap();
+                assert_eq!(has, *want, "word {i} of buffer frame {f} after {op:?}");
+            }
+        }
+    }
+
     fn carry(&mut self, op: &Op, before: &S, tag: columen_core::Message) {
         let threads = self.threads();
         let cored = self.cored.is_some();
+        let sender = match op {
+            Op::Call(c, ..) if !cored => Some(*c),
+            _ if cored => self.actor,
+            _ => self.sender,
+        };
         let mut due = Vec::new();
         let mut next = self.carried.clone();
         next.retain(|t, _| threads.iter().any(|x| x.0 == *t));
@@ -2021,7 +2264,7 @@ impl World {
                 (_, Some(Wait::Calling { .. })) => {
                     let by = match op {
                         Op::Call(c, ..) if !cored => Some(*c),
-                        Op::Call(..) | Op::CallUntil(..) => self.actor,
+                        Op::Call(..) | Op::CallUntil(..) | Op::Faulted => self.actor,
                         _ => None,
                     };
                     assert_eq!(by, Some(t), "{op:?}");
@@ -2031,20 +2274,51 @@ impl World {
                 (_, Some(Wait::Answering { .. })) => {
                     next.remove(&t.0);
                 }
+                // A signal ended its receive: what it is to find in
+                // its registers is the kernel's mark and no word.
+                (Some(Wait::Receiving { also: Some(_), .. }), None)
+                    if well(self, t)
+                        && !matches!(
+                            op,
+                            Op::Call(..)
+                                | Op::CallUntil(..)
+                                | Op::SendNow(..)
+                                | Op::SendAt(..)
+                                | Op::Faulted
+                        ) =>
+                {
+                    assert!(matches!(op, Op::Signal(..) | Op::SignalAt(..)), "{op:?}");
+                    next.insert(t.0, columen_core::Message::NOTIFIED);
+                    due.push(t);
+                    self.seen.heard_signal += 1;
+                    let home = self.model.home_of(t).map(usize::from);
+                    self.seen.heard_same_core += u64::from(home.is_some() && home == self.acting);
+                }
                 (Some(Wait::Receiving { .. }), None) if well(self, t) => {
                     assert!(
-                        matches!(op, Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..)),
+                        matches!(
+                            op,
+                            Op::Call(..)
+                                | Op::CallUntil(..)
+                                | Op::SendNow(..)
+                                | Op::SendAt(..)
+                                | Op::Faulted
+                        ),
                         "{op:?}"
                     );
                     next.insert(t.0, tag);
                     due.push(t);
                     self.seen.words_met += 1;
+                    self.copy_long(before, sender, t, tag);
                 }
                 (Some(Wait::Answering { .. }), None) if well(self, t) => {
-                    assert!(matches!(op, Op::Reply(..)), "{op:?}");
+                    assert!(matches!(op, Op::Reply(..) | Op::ReplyRecv(..)), "{op:?}");
                     next.insert(t.0, tag);
                     due.push(t);
                     self.seen.words_answered += 1;
+                    let had = self.seen.long_copied;
+                    self.copy_long(before, sender, t, tag);
+                    self.seen.long_answered += self.seen.long_copied - had;
                 }
                 (Some(_), None) => {
                     if next.remove(&t.0).is_some() {
@@ -2058,7 +2332,7 @@ impl World {
         }
         let receiver = match op {
             Op::Recv(t, ..) if !cored => Some(*t),
-            Op::Recv(..) | Op::RecvUntil(..) => self.actor,
+            Op::Recv(..) | Op::RecvUntil(..) | Op::ReplyRecv(..) => self.actor,
             _ => None,
         };
         if let (Some(t), Some(caller)) = (receiver.as_ref(), met) {
@@ -2071,9 +2345,36 @@ impl World {
                 };
                 due.push(*t);
                 self.seen.words_met += 1;
+                if let Some(words) = words {
+                    let had = self.seen.long_copied;
+                    self.copy_long(before, Some(caller), *t, words);
+                    self.seen.long_from_queue += self.seen.long_copied - had;
+                }
+            }
+        }
+        // A receive that found bits at the notification its thread
+        // is bound to was answered at once, the same way.
+        if let (Some(t), None) = (receiver, met) {
+            let taken = self
+                .headers
+                .keys()
+                .any(|id| before.bits_of(ObjId(*id)) != 0 && self.model.bits_of(ObjId(*id)) == 0);
+            let stood = before.wait_of(t).is_none() && self.model.wait_of(t).is_none();
+            if taken && stood {
+                next.insert(t.0, columen_core::Message::NOTIFIED);
+                due.push(t);
+                self.seen.heard_at_once += 1;
+            }
+        }
+        // After such an answer a caller that waits has its turn,
+        // whatever bits are there by then.
+        if let (Some(t), Some(_)) = (receiver, met) {
+            if before.heard_last(t) && before.wait_of(t).is_none() {
+                self.seen.heard_in_turn += u64::from(before.bound_bits(t) != 0);
             }
         }
         self.carried = next;
+        self.compare_buffers(op);
         if cored {
             // Among cores a thread has its words in its registers
             // when its core takes it: the hardware is told what to
@@ -2329,7 +2630,7 @@ impl World {
                 Kind::CNode | Kind::Thread | Kind::Endpoint => {
                     let slots = match kind {
                         Kind::CNode => CN + 1,
-                        Kind::Thread => 3,
+                        Kind::Thread => 4,
                         _ => 1,
                     };
                     assert_eq!(h.slots(mem).unwrap() as usize, slots, "{ctx}");
@@ -2453,6 +2754,27 @@ impl World {
                         self.model.held_by(ObjId(id)).map(|t| self.headers[&t.0]),
                         "holds: {ctx}"
                     );
+                    let lent = self.model.lent_through(ObjId(id));
+                    assert_eq!(
+                        h.lent(mem, KEYS).unwrap(),
+                        lent.map(|(sched, _)| self.headers[&sched.0]),
+                        "lent through: {ctx}"
+                    );
+                    assert_eq!(
+                        h.lent_outer(mem, KEYS).unwrap(),
+                        lent.and_then(|(_, outer)| outer)
+                            .map(|r| self.headers[&r.0]),
+                        "lent before: {ctx}"
+                    );
+                    // Its meetings and its answers.
+                    assert_eq!(
+                        (h.counted(mem, false).ok(), h.counted(mem, true).ok()),
+                        match self.model.met_of(ObjId(id)) {
+                            Some((met, answered)) => (Some(met), Some(answered)),
+                            None => (None, None),
+                        },
+                        "meetings: {ctx}"
+                    );
                 }
                 Kind::Notification => {
                     let bits = self.model.bits_of(ObjId(id));
@@ -2466,11 +2788,12 @@ impl World {
                     // names the notification back.
                     if let Some(waiter) = h.waiter(mem, KEYS).unwrap() {
                         assert_eq!(bits, 0, "a waiter at a word with bits: {ctx}");
-                        assert_eq!(
-                            waiter.wait(mem, KEYS).unwrap(),
-                            Some(Waiting::Notified(h)),
-                            "the waiter names another: {ctx}"
-                        );
+                        let names = match waiter.wait(mem, KEYS).unwrap() {
+                            Some(Waiting::Notified(n)) => Some(n),
+                            Some(Waiting::Receiving(..)) => waiter.listens(mem, KEYS).unwrap(),
+                            _ => None,
+                        };
+                        assert_eq!(names, Some(h), "the waiter names another: {ctx}");
                     }
                     self.seen.bits_kept += u64::from(bits != 0);
                     self.seen.badge_kept += u64::from(bits >> 63 != 0);
@@ -2482,6 +2805,51 @@ impl World {
                         "thread: {ctx}"
                     );
                     assert_eq!(h.has_time(mem).unwrap(), o.budget, "time: {ctx}");
+                    // Whether it is lent, how deep, and through
+                    // which Reply object it came to its thread.
+                    let lent = self.model.lent_of(ObjId(id));
+                    assert_eq!(
+                        self.kernel.lent_of(h).unwrap(),
+                        lent.map(|(depth, reply)| (u64::from(depth), self.headers[&reply.0])),
+                        "lent: {ctx}"
+                    );
+                    if lent.is_none() {
+                        assert_eq!(h.lent_depth(mem).unwrap(), 0, "depth: {ctx}");
+                    }
+                    // The thread it is the reserve of.
+                    let of = (0..OBJS as u16)
+                        .find(|t| self.model.reserve_of(ObjId(*t)) == Some(ObjId(id)));
+                    assert_eq!(
+                        self.kernel.reserve_of(h).unwrap(),
+                        of.map(|t| self.headers[&t]),
+                        "reserve of: {ctx}"
+                    );
+                    self.seen.lent += u64::from(lent.is_some());
+                    self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
+                    self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
+                    let reserved = o
+                        .sched
+                        .is_some_and(|t| self.model.reserve_of(t) == Some(ObjId(id)));
+                    self.seen.reserve_on += u64::from(reserved);
+                    // Lent to a thread whose registers another core
+                    // still has: this core waits for them.
+                    if let (Some(_), Some(holder), Some(c)) = (lent, o.sched, self.cored.as_deref())
+                    {
+                        let home = self.model.home_of(holder).map(usize::from);
+                        let away = (0..CORES)
+                            .any(|k| Some(k) != home && c.joined.registers(k) == Some(holder));
+                        self.seen.lent_away += u64::from(away);
+                        // The time was moved and its holder is only
+                        // queued on the new core: the lender's
+                        // deadline is still on the old one, and
+                        // follows when the holder is next taken.
+                        let lender = lent.and_then(|(_, reply)| self.model.held_by(reply));
+                        let timed = lender.and_then(|l| self.model.timer_core(l));
+                        let queued = (0..CORES).all(|k| c.joined.registers(k) != Some(holder))
+                            && self.model.can_run(holder);
+                        let behind = queued && timed.is_some() && timed.map(usize::from) != home;
+                        self.seen.lent_behind += u64::from(behind);
+                    }
                     // Its budget and period, what is left of the
                     // budget, and until when it is out of time.
                     let id = ObjId(id);
@@ -2796,6 +3164,12 @@ impl World {
             self.model.timer_core(id).map(u32::from),
             "the core its deadline is on: {ctx}"
         );
+        let reserve = self.model.reserve_of(id);
+        assert_eq!(
+            self.kernel.reserve_of(h).unwrap(),
+            reserve.map(|r| self.headers[&r.0]),
+            "its reserve: {ctx}"
+        );
         let runs = self.model.can_run(id);
         assert_eq!(self.kernel.can_run(h).unwrap(), runs, "can run: {ctx}");
         let space = self.model.thread_space(id);
@@ -2956,6 +3330,7 @@ impl World {
                 reply,
                 into,
                 accept,
+                ..
             }) => {
                 assert_eq!(k, Some(Waiting::Answering(object(reply))), "wait: {ctx}");
                 // A caller held for its answer with no slot named
@@ -2974,8 +3349,20 @@ impl World {
         assert_eq!((names.via, names.by), (via, by), "capabilities: {ctx}");
         assert_eq!(names.items, items, "items: {ctx}");
         assert_eq!(names.into, into, "slots: {ctx}");
+        // By the kinds there are: a trap of a thread with no buffer
+        // accepts "every kind" as the kernel writes it, bits of
+        // kinds that do not exist among them.
+        let mut kinds = columen_core::Kinds::NONE;
+        for kind in ALL_KINDS.map(kind_of) {
+            if names.accept.kinds.contains(kind) {
+                kinds = kinds.with(kind);
+            }
+        }
         assert_eq!(
-            names.accept,
+            columen_core::Accept {
+                kinds,
+                ..names.accept
+            },
             accept.map_or(
                 columen_core::Accept {
                     moved: false,
@@ -2992,13 +3379,56 @@ impl World {
             answer,
             "answer: {ctx}"
         );
+        // The notification it is bound to, and the one it listens to
+        // while it receives.
+        assert_eq!(
+            self.kernel.bound_of(h).unwrap(),
+            self.model.bound_of(id).map(addr),
+            "bound: {ctx}"
+        );
+        assert_eq!(
+            self.kernel.heard_last(h).unwrap(),
+            self.model.heard_last(id),
+            "heard last: {ctx}"
+        );
+        let listens = match self.model.wait_of(id) {
+            Some(Wait::Receiving {
+                also: Some((n, _)), ..
+            }) => Some(object(n)),
+            _ => None,
+        };
+        assert_eq!(h.listens(mem, KEYS).unwrap(), listens, "listens: {ctx}");
+        // Where its faults go, how many it has had, and whether the
+        // wait it is in is a fault's.
+        let (at, faults) = self.model.faults_of(id).unwrap();
+        assert_eq!(
+            self.kernel.faults_of(h).unwrap(),
+            (at.map(addr), faults),
+            "faults: {ctx}"
+        );
+        let fault = matches!(
+            self.model.wait_of(id),
+            Some(Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. })
+        );
+        assert_eq!(
+            self.kernel.fault_wait(h).unwrap(),
+            fault,
+            "fault wait: {ctx}"
+        );
+        // A thread that waits in nothing and is to be told nothing
+        // carries no message: the words of an answer to its fault
+        // never reach its registers.
+        if self.model.wait_of(id).is_none() && answer.is_none() {
+            assert_eq!(h.message(mem).unwrap(), None, "message: {ctx}");
+        }
         (k, answer)
     }
 
     fn compare_slots(&self, id: ObjId, h: Header, kind: Kind, ctx: &str) {
         let mem = self.kernel.mem();
         let own = match kind {
-            Kind::Thread | Kind::IrqHandler => 2,
+            Kind::Thread => 3,
+            Kind::IrqHandler => 2,
             Kind::Endpoint => 0,
             _ => CN as u16,
         };
@@ -3042,7 +3472,11 @@ impl World {
             assert_eq!(at.born(mem).unwrap(), s.born, "born: {ctx}");
             assert_eq!(k.zombie, s.zombie, "zombie: {ctx}");
             // A thread's own slot says whose it is, a CNode's slot and
-            // the kernel's own slot of either say nothing.
+            // the kernel's own slot of either say nothing. A frame
+            // slot's bit for "a thread's message buffer" anywhere
+            // but in that thread's buffer slot is a fault here and
+            // fails the run (review of C-IPC-3): a path that copied
+            // the slot's word whole into a CNode is found at once.
             assert_eq!(
                 at.holder(mem, KEYS).unwrap(),
                 (matches!(kind, Kind::Thread | Kind::IrqHandler) && index != S::PARK_INDEX)
@@ -3298,6 +3732,9 @@ struct Hw {
     /// came with words.
     due: HashMap<u64, columen_core::Message>,
     words: u64,
+    /// `ReplyRecv` calls whose answer went and whose receive was
+    /// then refused.
+    late: u64,
     /// What `deliver` was asked to hand over since the last look: the
     /// thread, whether its answer was no error, and the words its
     /// object held for it. A thread that does not wait has its
@@ -3322,6 +3759,46 @@ struct Hw {
     plant_interrupts_kept: bool,
     /// The real hardware layer, told everything the kernel says here.
     under: Option<Under>,
+    /// For an entry by the trap code (`columen_kernel::call`): the
+    /// core that entered and the time it reads.
+    entering: usize,
+    now: u64,
+    /// Interrupts the trap code said were handled.
+    handled: u64,
+    /// The steps the trap code may take in a message call, where the
+    /// harness gives the call a budget of its own; nought is four.
+    steps: u32,
+}
+
+/// What the trap code asks of a core's hardware. The registers of
+/// the thread that entered are the hardware layer's own machine's,
+/// which is told everything the kernel says here.
+impl columen_kernel::call::Enters for Hw {
+    fn time(&self) -> u64 {
+        self.now
+    }
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+        self.under.as_mut()?.machines[self.entering].registers_mut()
+    }
+    fn handled(&mut self) {
+        self.handled += 1;
+    }
+    fn path_stands(&mut self, group: u16) -> bool {
+        panic!("a trap asked whether the path of group {group} stands")
+    }
+    // Nothing new: what the IOMMU has answered the harness tells
+    // the kernel itself.
+    fn answered(&self) -> u64 {
+        0
+    }
+    // As the calls the harness makes without the trap code.
+    fn steps(&self) -> u32 {
+        if self.steps == 0 {
+            4
+        } else {
+            self.steps
+        }
+    }
 }
 
 /// What an x86-64 processor was told, as the hardware layer's
@@ -3345,6 +3822,9 @@ struct Told {
     /// been made into something else since: what the processor's own
     /// mark in the area would say.
     saved: HashSet<u64>,
+    /// The words the machine stored: a thread's general registers,
+    /// where the thread keeps them.
+    words: HashMap<u64, u64>,
 }
 
 impl columen_hal::x86_64::Cpu for Told {
@@ -3374,10 +3854,14 @@ impl columen_hal::x86_64::Cpu for Told {
         self.did.push(Did::Fill);
     }
     fn load_word(&self, at: u64) -> u64 {
-        u64::from(self.saved.contains(&at.wrapping_sub(520)))
+        match self.words.get(&at) {
+            Some(word) => *word,
+            None => u64::from(self.saved.contains(&at.wrapping_sub(520))),
+        }
     }
     fn store_word(&mut self, at: u64, word: u64) {
         self.did.push(Did::Store(at, word));
+        self.words.insert(at, word);
     }
     fn load_register(&self, unit: u64, offset: u64) -> u64 {
         self.load_word(unit + offset)
@@ -3767,6 +4251,18 @@ impl Hardware for Hw {
             match into {
                 Some(thread) => {
                     let area = Under::area(mem, thread);
+                    // The registers of a thread that entered by a
+                    // trap go where the thread keeps them.
+                    let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+                    let (stores, did): (Vec<Did>, Vec<Did>) =
+                        did.into_iter().partition(|d| matches!(d, Did::Store(..)));
+                    assert!(stores.is_empty() || stores.len() == 20, "core {core}");
+                    for d in stores {
+                        assert!(
+                            matches!(d, Did::Store(at, _) if (kept..kept + 160).contains(&at)),
+                            "core {core}: {d:?} for registers"
+                        );
+                    }
                     assert_eq!(did, [Did::Save(area, UNDER_MASK)], "core {core}");
                     let key = (thread.at().raw(), thread.born(mem).unwrap());
                     under.saved.insert(key, area);
@@ -3815,6 +4311,18 @@ impl Hardware for Hw {
         let has = thread.message(mem).unwrap();
         self.delivered
             .push((thread.at().raw(), answer.is_ok(), has));
+        if let Some(under) = &mut self.under {
+            // Into the registers the machine has for the thread, or
+            // where the thread keeps them: nowhere else.
+            let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+            let did = under.told(core as usize, |m| m.deliver(mem, core, thread, answer));
+            for d in did {
+                assert!(
+                    matches!(d, Did::Store(at, _) if (kept..kept + 160).contains(&at)),
+                    "core {core}: {d:?} for an answer"
+                );
+            }
+        }
     }
 
     fn registers_ok(_: &[u64]) -> bool {
@@ -3934,6 +4442,15 @@ struct Cored {
     /// The core `apply` calls as.
     core: usize,
     log: Vec<String>,
+    /// Whether the message calls of this world are made as traps,
+    /// by the kernel's own trap code.
+    traps: bool,
+    /// The trap of each core that waits: what the trap code keeps
+    /// of it, the thread that made it and where.
+    trapped: [Option<(columen_kernel::call::Pending, Header, u64)>; CORES],
+    by_trap: u64,
+    /// `Call` traps on a capability that was not found.
+    unfound: u64,
 }
 
 impl Cored {
@@ -3986,8 +4503,9 @@ impl World {
     fn prepare(
         &self,
         op: &Op,
-        tag: columen_core::Message,
+        tag: (columen_core::Message, bool),
     ) -> Option<(KernelCall, KernelSide, Note)> {
+        let (tag, long) = tag;
         let done = |r: Result<(), Stop>| r.map(|()| CP::Done);
         Some(match op.clone() {
             Op::Retype {
@@ -4068,6 +4586,46 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::SetBuffer(thread, frame) => {
+                let (t, f) = (self.name(thread), self.name(frame));
+                (
+                    KernelCall::SetBuffer { thread, frame },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_buffer(t, f))),
+                    Note::Nothing,
+                )
+            }
+            Op::SetFaultEndpoint(thread, at) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::SetFaultEndpoint { thread, at },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.set_fault_endpoint(t, at.map(addr)))
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::BindNotification(thread, at) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::BindNotification { thread, at },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.bind_notification(t, at.map(addr)))
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::Faulted => (
+                KernelCall::Faulted { budget: 4 },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    // The kernel writes the count over the fifth
+                    // word, whatever the entry code left there.
+                    let mut said = tag;
+                    said.words[4] = 0xbad;
+                    k.faulted(thread, 4, said)
+                }),
+                Note::Nothing,
+            ),
             Op::SetRoot(thread, cnode, budget) => {
                 let (t, c) = (self.name(thread), self.name(cnode));
                 (
@@ -4085,6 +4643,14 @@ impl World {
                 (
                     KernelCall::BindSched { thread, sched },
                     Box::new(move |k: &mut K, _: &mut Hw| done(k.bind_sched(t, sc))),
+                    Note::Nothing,
+                )
+            }
+            Op::SetReserve(thread, sched) => {
+                let (t, sc) = (self.name(thread), sched.map(|sc| self.name(sc)));
+                (
+                    KernelCall::SetReserve { thread, sched },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_reserve(t, sc))),
                     Note::Nothing,
                 )
             }
@@ -4162,8 +4728,7 @@ impl World {
             Op::Call(_, via, items, into, accept, budget) => {
                 let [into] = into[..] else { return None };
                 let plain = |g: &Give| matches!(g, Give::Move | Give::Copy(Rights::ALL));
-                if accept != Accept::ANY || items.len() > 3 || !items.iter().all(|(_, g)| plain(g))
-                {
+                if items.len() > 3 || !items.iter().all(|(_, g)| plain(g)) {
                     return None;
                 }
                 let nth = |n: usize| items.get(n).map(|(a, g)| (*a, *g == Give::Move));
@@ -4174,6 +4739,7 @@ impl World {
                         item: nth(0),
                         more: [nth(1), nth(2)],
                         into,
+                        accept,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
@@ -4182,7 +4748,7 @@ impl World {
                             caller,
                             addr(via),
                             &given,
-                            (&[addr(into)], accepts(Accept::ANY)),
+                            (&[addr(into)], accepts(accept)),
                             budget,
                             (columen_core::FOREVER, Some(tag)),
                         )
@@ -4192,7 +4758,7 @@ impl World {
             }
             Op::Recv(_, at, reply, slots, accept, budget) => {
                 let into = slots.first().copied()?;
-                if accept != Accept::ANY || slots.len() > 3 {
+                if slots.len() > 3 {
                     return None;
                 }
                 let taking: Vec<_> = slots.iter().map(|a| addr(*a)).collect();
@@ -4202,6 +4768,7 @@ impl World {
                         reply,
                         into,
                         more: [slots.get(1).copied(), slots.get(2).copied()],
+                        accept,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
@@ -4211,7 +4778,7 @@ impl World {
                             addr(at),
                             addr(reply),
                             &taking,
-                            accepts(Accept::ANY),
+                            accepts(accept),
                             budget,
                         )
                     }),
@@ -4229,9 +4796,10 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    KernelCall::Reply { reply, item },
+                    KernelCall::Reply { reply, item, long },
                     Box::new(move |k: &mut K, _: &mut Hw| {
-                        k.reply(r, &given, Some(tag)).map(|_| CP::Done)
+                        let from = k.current()?;
+                        k.reply(r, &given, Some(tag), from).map(|_| CP::Done)
                     }),
                     Note::Nothing,
                 )
@@ -4242,8 +4810,11 @@ impl World {
                 }
                 let v = self.name(via);
                 (
-                    KernelCall::SendNow { via, budget },
-                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget, Some(tag))),
+                    KernelCall::SendNow { via, budget, long },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let from = k.current()?;
+                        k.send_now(v, &[], budget, (Some(tag), from))
+                    }),
                     Note::Nothing,
                 )
             }
@@ -4255,11 +4826,41 @@ impl World {
                     Note::Nothing,
                 )
             }
+            // As the traps do it: the thread, its root, the capability.
+            Op::SendAt(via) => (
+                KernelCall::SendBy {
+                    via,
+                    budget: 4,
+                    long,
+                },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    let root = k
+                        .thread_root(thread)?
+                        .ok_or(columen_abi::Error::NotConfigured)?;
+                    let v = k.resolve(root, addr(via), columen_core::Reach::Use)?;
+                    k.send_now(v, &[], 4, (Some(tag), Some(thread)))
+                }),
+                Note::Nothing,
+            ),
+            Op::SignalAt(at) => (
+                KernelCall::SignalBy { at },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    let root = k
+                        .thread_root(thread)?
+                        .ok_or(columen_abi::Error::NotConfigured)?;
+                    let v = k.resolve(root, addr(at), columen_core::Reach::Use)?;
+                    k.signal(v).map(|_| CP::Done)
+                }),
+                Note::Nothing,
+            ),
             Op::CallUntil(via, deadline) => (
                 KernelCall::CallUntil {
                     via,
                     deadline,
                     budget: 4,
+                    long,
                 },
                 Box::new(move |k: &mut K, _: &mut Hw| {
                     let caller = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
@@ -4271,6 +4872,51 @@ impl World {
                         4,
                         (deadline, Some(tag)),
                     )
+                }),
+                Note::Nothing,
+            ),
+            // As the trap does it (`columen-kernel`'s `call.rs`): the
+            // answer, whose `ReplyUsed` is not this thread's matter,
+            // then the receive, whose outcome is the trap's.
+            Op::ReplyRecv(by, at, deadline, item) => (
+                KernelCall::ReplyRecv {
+                    by,
+                    at,
+                    item,
+                    deadline,
+                    budget: 4,
+                    long,
+                },
+                Box::new(move |k: &mut K, hw: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    let root = k
+                        .thread_root(thread)?
+                        .ok_or(columen_abi::Error::NotConfigured)?;
+                    let reply = k.resolve(root, addr(by), columen_core::Reach::Use)?;
+                    let whole = give(Give::Copy(Rights::ALL));
+                    let item = item
+                        .map(|a| k.resolve_item(root, addr(a), whole).map(|s| (s, whole)))
+                        .transpose()?;
+                    let items = item.as_slice();
+                    let went = match k.reply(reply, items, Some(tag), Some(thread)) {
+                        Ok(_) => true,
+                        Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
+                        Err(e) => return Err(e),
+                    };
+                    let received = k.recv_until(
+                        thread,
+                        (addr(at), addr(by)),
+                        (&[], accepts(Accept::ANY)),
+                        4,
+                        deadline,
+                    );
+                    match received {
+                        Err(columen_core::Stop::Refused(_)) if went => {
+                            hw.late += 1;
+                            Ok(CP::Done)
+                        }
+                        other => other,
+                    }
                 }),
                 Note::Nothing,
             ),
@@ -4508,6 +5154,334 @@ impl World {
 
     /// One call by one core, in both. `None` if the core is waiting in
     /// the kernel (it makes no call) or the world does not do the call.
+    /// A message call made as a trap: the registers as the ABI says
+    /// a thread sets them, the trap from the thread's trap page, and
+    /// the kernel's own trap code (`columen_kernel::call::entered`)
+    /// over this harness's hardware. What it came to is read back
+    /// from the thread's registers, as the thread would read it.
+    fn trapped(&mut self, core: usize, op: &Op, tag: columen_core::Message) -> Result<Ran, Stop> {
+        use columen_abi::x86_64::{CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
+        use columen_abi::Trap;
+        let actor = self.actor.expect("a core that calls runs a thread");
+        let thread = self.headers[&actor.0];
+        assert_eq!(
+            self.kernel.running(core as u32).unwrap().thread,
+            Some(thread.at().raw())
+        );
+        let base = self.trap_base(core);
+        let mut r = columen_hal::registers::Registers {
+            general: [0; 16],
+            instruction: base + 2,
+            flags: 2,
+            fs_base: 0,
+            gs_base: 0,
+        };
+        #[allow(clippy::type_complexity)]
+        let mut named: Option<(Vec<(A, Give)>, Vec<A>, Accept, u32)> = None;
+        let mut set = |which: columen_abi::x86_64::Register, word: u64| {
+            r.general[usize::from(which.raw())] = word;
+        };
+        let message = |set: &mut dyn FnMut(columen_abi::x86_64::Register, u64)| {
+            // Every register is set; those past the header's count
+            // hold what is nobody's to see.
+            set(INFO, tag.info);
+            let counted = columen_abi::MessageInfo::from_raw(tag.info)
+                .unwrap()
+                .words();
+            for (i, (which, word)) in WORDS.into_iter().zip(tag.words).enumerate() {
+                let stale = 0x5eed_0000 + i as u64;
+                set(
+                    which,
+                    if i < usize::from(counted) {
+                        word
+                    } else {
+                        stale
+                    },
+                );
+            }
+        };
+        match *op {
+            Op::CallUntil(via, deadline) => {
+                set(TRAP, Trap::Call.raw());
+                set(CAPABILITY, addr(via).raw());
+                set(TIMEOUT, deadline);
+                message(&mut set);
+            }
+            Op::RecvUntil(at, reply, deadline) => {
+                set(TRAP, Trap::Recv.raw());
+                set(CAPABILITY, addr(at).raw());
+                set(SECOND, addr(reply).raw());
+                set(TIMEOUT, deadline);
+            }
+            Op::ReplyRecv(by, at, deadline, item) => {
+                let whole = Give::Copy(Rights::ALL);
+                let items = item.map(|a| (a, whole)).into_iter().collect();
+                named = Some((items, Vec::new(), Accept::ANY, 0));
+                set(TRAP, Trap::ReplyRecv.raw());
+                set(CAPABILITY, addr(by).raw());
+                set(SECOND, addr(at).raw());
+                set(TIMEOUT, deadline);
+                message(&mut set);
+            }
+            // With capabilities: those given are named in the
+            // thread's message buffer, and so are the slots for
+            // those that come.
+            Op::Call(_, via, ref items, ref into, accept, budget) => {
+                set(TRAP, Trap::Call.raw());
+                set(CAPABILITY, addr(via).raw());
+                set(TIMEOUT, columen_abi::FOREVER);
+                message(&mut set);
+                named = Some((items.clone(), into.clone(), accept, budget));
+            }
+            Op::Recv(_, at, reply, ref into, accept, budget) => {
+                set(TRAP, Trap::Recv.raw());
+                set(CAPABILITY, addr(at).raw());
+                set(SECOND, addr(reply).raw());
+                set(TIMEOUT, columen_abi::FOREVER);
+                named = Some((Vec::new(), into.clone(), accept, budget));
+            }
+            Op::SendAt(via) => {
+                set(TRAP, Trap::Send.raw());
+                set(CAPABILITY, addr(via).raw());
+                message(&mut set);
+            }
+            Op::SignalAt(at) => {
+                set(TRAP, Trap::Signal.raw());
+                set(CAPABILITY, addr(at).raw());
+            }
+            Op::WaitUntil(at, deadline) => {
+                set(TRAP, Trap::Wait.raw());
+                set(CAPABILITY, addr(at).raw());
+                set(TIMEOUT, deadline);
+            }
+            ref other => panic!("{other:?} has no trap here"),
+        }
+        // A thread with a message buffer says there what it accepts
+        // and into which slots: everything, into none, as the calls
+        // the harness makes without the trap code say it.
+        if let Some(frame) = self.model.thread_buffer(actor) {
+            use columen_abi::buffer::{GIVEN, TAKEN, TAKING};
+            let (items, into, accept, _) =
+                named
+                    .clone()
+                    .unwrap_or((Vec::new(), Vec::new(), Accept::ANY, 0));
+            // Every kind, those that do not exist among them, where
+            // anything is accepted; the kinds named otherwise.
+            let kinds = if accept.kinds == Kinds::ALL {
+                (1 << 56) - 1
+            } else {
+                ALL_KINDS
+                    .into_iter()
+                    .filter(|k| accept.kinds.contains(*k))
+                    .fold(0u64, |bits, k| bits | (1 << kind_of(k).raw()))
+            };
+            let taking =
+                columen_abi::Taking::new(into.len() as u8, accept.moved, accept.owner, kinds);
+            let mut words = vec![(TAKING, taking.unwrap().raw())];
+            for (i, (slot, give)) in items.iter().enumerate() {
+                let how = match give {
+                    Give::Move => columen_abi::Transfer::Give,
+                    Give::Copy(mask) => columen_abi::Transfer::Copy(rights(*mask)),
+                };
+                words.push((GIVEN + 2 * i as u16, addr(*slot).raw()));
+                words.push((GIVEN + 2 * i as u16 + 1, how.raw()));
+            }
+            for (i, slot) in into.iter().enumerate() {
+                words.push((TAKEN + i as u16, addr(*slot).raw()));
+            }
+            let base = self.headers[&frame.0].body(self.kernel.mem()).unwrap();
+            for (at, word) in words {
+                let at = u64::from(at);
+                columen_core::Mem::store(self.kernel.mem_mut(), base.word(at).unwrap(), word)
+                    .unwrap();
+                self.shadow.get_mut(&frame.0).unwrap()[at as usize] = word;
+            }
+        }
+        let cored = self.cored.as_deref_mut().unwrap();
+        cored.hw.steps = named.map_or(0, |(.., budget)| budget);
+        for other in 0..CORES as u32 {
+            assert!(self.kernel.has_started(other).unwrap(), "core {other}");
+        }
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+        cored.by_trap += 1;
+        trap_seen(0);
+        let went = columen_kernel::call::entered(
+            &mut self.kernel,
+            &mut cored.hw,
+            core as u32,
+            CORES as u32,
+            columen_kernel::trap::Entry::Call,
+            |_, _| false,
+        )
+        .map_err(Stop::Fault);
+        cored.hw.steps = 0;
+        let went = went?;
+        self.went(core, went, (thread, base))
+    }
+
+    /// The address of the trap page of the thread `core` runs.
+    fn trap_base(&self, core: usize) -> u64 {
+        let space = self.kernel.running(core as u32).unwrap().space;
+        let space = self.headers.values().find(|h| Some(h.at().raw()) == space);
+        let space = space.expect("a thread that traps has a space");
+        let page = space.trap_page(self.kernel.mem()).unwrap();
+        page.expect("a thread that traps has a trap page").address
+    }
+
+    /// A fault of the thread `core` runs, reported by the kernel's
+    /// own code for it (`columen_kernel::call::faulted`): a page
+    /// fault at `FAULT_AT`. Nothing is written to the thread's
+    /// registers, so what the report came to is not the thread's to
+    /// read: the model's outcome is taken, the comparison after the
+    /// step holds the kernel to it, and what the trap code says of a
+    /// thread nobody heard is held against the model here.
+    fn fault_trapped(&mut self, core: usize, m: JoinOutcome) -> Result<Ran, Stop> {
+        let actor = self.actor.expect("a core that faults runs a thread");
+        let base = self.trap_base(core);
+        let r = columen_hal::registers::Registers {
+            general: [0; 16],
+            instruction: base + FAULT_FROM,
+            flags: 2,
+            fs_base: 0,
+            gs_base: 0,
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+        trap_seen(12);
+        let why = columen_kernel::call::Why::Processor {
+            vector: 14,
+            error: FAULT_ERROR,
+            address: FAULT_AT,
+        };
+        let told = columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
+            .map_err(Stop::Fault)?;
+        use columen_kernel::call::Went;
+        assert!(
+            matches!(told.went, Went::Back | Went::Idle),
+            "core {core}: the fault went {:?}",
+            told.went
+        );
+        // Nobody heard it: it was done, and the thread does not wait
+        // with its report.
+        let waits = matches!(
+            cored.joined.caps().wait_of(actor),
+            Some(Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. })
+        );
+        let unheard = m == JoinOutcome::Done && !waits;
+        assert_eq!(
+            told.unheard.map(|t| t.at().raw()),
+            unheard.then(|| self.headers[&actor.0].at().raw()),
+            "core {core}: a fault nobody heard"
+        );
+        trap_seen(if unheard { 13 } else { 14 });
+        match m {
+            JoinOutcome::Done => Ok(Ran::Done),
+            JoinOutcome::Preempted => Ok(Ran::Preempted),
+            JoinOutcome::Fault => Ok(Ran::Stopped),
+            other => panic!("core {core}: the model says {other:?} of a fault"),
+        }
+    }
+
+    /// What a trap came to, from where the trap code left the core
+    /// and from the registers of the thread that made it.
+    fn went(
+        &mut self,
+        core: usize,
+        went: columen_kernel::call::Went,
+        (thread, base): (Header, u64),
+    ) -> Result<Ran, Stop> {
+        use columen_kernel::call::Went;
+        let cored = self.cored.as_deref_mut().unwrap();
+        match went {
+            Went::Waiting(pending) => {
+                cored.trapped[core] = Some((pending, thread, base));
+                trap_seen(5);
+                return Ok(Ran::Waiting);
+            }
+            Went::Back | Went::Idle => {}
+            other => panic!("core {core}: the trap went {other:?}"),
+        }
+        // On the core still if the thread goes on; where the thread
+        // keeps them otherwise.
+        cored.hw.entering = core;
+        let under = cored.hw.under.as_mut().unwrap();
+        let r = match under.machines[core].registers_mut() {
+            Some(r) => *r,
+            None => {
+                let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+                let cpu = under.machines[core].cpu_mut();
+                let words: Vec<u64> = (0..20u64)
+                    .map(|i| {
+                        let at = kept.raw() + i * 8;
+                        *cpu.words.get(&at).expect("registers that were saved")
+                    })
+                    .collect();
+                columen_hal::registers::from_words(&words).unwrap()
+            }
+        };
+        // A thread that was stopped before its trap makes it again.
+        if r.instruction == base {
+            trap_seen(4);
+            return Ok(Ran::Stopped);
+        }
+        assert_eq!(r.instruction, base + 2, "core {core}");
+        let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
+        let (status, replied) = (
+            status & !columen_abi::REPLIED,
+            status & columen_abi::REPLIED != 0,
+        );
+        let error = u16::try_from(status)
+            .ok()
+            .and_then(columen_abi::Error::from_raw);
+        match (status, error) {
+            (0, _) => {
+                trap_seen(1);
+                Ok(Ran::Done)
+            }
+            (_, Some(columen_abi::Error::Preempted)) => {
+                trap_seen(3);
+                Ok(Ran::Preempted)
+            }
+            // The answer went and the receive was refused: the call
+            // was made.
+            (_, Some(_)) if replied => {
+                cored.hw.late += 1;
+                trap_seen(7);
+                Ok(Ran::Done)
+            }
+            (_, Some(e)) => {
+                trap_seen(2);
+                Err(Stop::Refused(e))
+            }
+            (_, None) => panic!("core {core}: status {status:#x}"),
+        }
+    }
+
+    /// The core looks again at a trap that waits.
+    fn waited(
+        &mut self,
+        core: usize,
+        (pending, thread, base): (columen_kernel::call::Pending, Header, u64),
+    ) -> Result<Ran, Stop> {
+        let cored = self.cored.as_deref_mut().unwrap();
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        trap_seen(6);
+        let went = columen_kernel::call::waited(
+            &mut self.kernel,
+            &mut cored.hw,
+            core as u32,
+            CORES as u32,
+            pending,
+        )
+        .map_err(Stop::Fault)?;
+        self.went(core, went, (thread, base))
+    }
+
     fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
         // A core that waits makes no call, and neither does one that
         // has set its idle word.
@@ -4523,14 +5497,64 @@ impl World {
         if self.cored().joined.is_idle(core) {
             return None;
         }
-        self.messages += 1;
-        let tag = columen_core::Message {
-            info: self.messages,
-            words: [u64::MAX - 1, self.messages, !self.messages, 4, 5, 6],
-        };
-        let (call, kernel_side, note) = self.prepare(op, tag)?;
-        let model_before = self.model.clone();
         self.actor = self.cored().joined.running(core);
+        self.acting = Some(core);
+        // Among cores the calls that may be long are those the
+        // joined model can be told so of.
+        let sender = match op {
+            Op::CallUntil(..)
+            | Op::SendNow(..)
+            | Op::SendAt(..)
+            | Op::Reply(..)
+            | Op::ReplyRecv(..) => self.actor,
+            _ => None,
+        };
+        let (mut tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
+        let fault_by_trap = matches!(op, Op::Faulted) && self.cored().traps && self.actor.is_some();
+        if matches!(op, Op::Faulted) {
+            // A fault's message has the kernel's bit in its header
+            // and the thread's count of faults as its fifth word.
+            let had = self.actor.and_then(|t| self.model.faults_of(t));
+            tag.info |= 1 << 32;
+            tag.words[4] = u64::from(had.map_or(0, |(_, n)| n)) + 1;
+            // Reported by the kernel's own code for it: the message
+            // is the one that code writes for the fault the harness
+            // gives it.
+            if fault_by_trap {
+                let info = columen_abi::MessageInfo::new(
+                    columen_abi::Fault::Page.raw(),
+                    columen_abi::fault::WORDS,
+                    0,
+                );
+                tag.info = info.unwrap().raw() | columen_abi::FAULT_REPORT;
+                let from = self.trap_base(core) + FAULT_FROM;
+                tag.words = [from, FAULT_AT, FAULT_ERROR, 14, tag.words[4], 0];
+            }
+        }
+        // A call or a receive with capabilities is a trap where the
+        // thread has a message buffer to name them in; the header of
+        // a call counts those it gives.
+        let buffered = self.actor.and_then(|t| self.model.thread_buffer(t));
+        let budgeted = matches!(op, Op::Call(.., budget) | Op::Recv(.., budget) if *budget > 0);
+        let caps_by_trap = budgeted && self.cored().traps && buffered.is_some();
+        if let (true, Op::Call(_, _, items, ..)) = (caps_by_trap, op) {
+            tag.info |= (items.len() as u64) << 24;
+        }
+        // An answer that carries a capability is a trap only of a
+        // thread with a buffer to name it in.
+        let carries = matches!(op, Op::ReplyRecv(.., Some(_)));
+        let answer_by_trap = carries && self.cored().traps && buffered.is_some();
+        if answer_by_trap {
+            tag.info |= 1 << 24;
+        }
+        let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
+        let on_reserve = self.actor.filter(|t| {
+            let r = self.model.reserve_of(*t);
+            r.is_some() && r == self.model.sched_of(*t)
+        });
+        let model_before = self.model.clone();
+        let held_before = self.slots_where(|c| c.is_some());
+        let empty_before = self.slots_where(|c| c.is_none());
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -4543,9 +5567,66 @@ impl World {
             Ok(outcome) => outcome,
             Err(e) => panic!("the joined model: {e:?} on {op:?}"),
         };
-        let k = self
-            .kernel
-            .run_with(core as u32, &mut cored.hw, kernel_side);
+        // A core that runs no thread has nothing that traps: the
+        // call is refused as the harness makes it.
+        // And the `Call` trap on a capability that is no endpoint is
+        // a method of that object, by the label: no message call.
+        // On one that is not found the trap refuses with what the
+        // lookup found wrong, before anything the message call would
+        // refuse for (a deadline of nought, say): there both must
+        // refuse, and which error it is the model does not say.
+        let mut unfound = false;
+        let method = match (op, self.actor) {
+            (Op::CallUntil(via, _) | Op::Call(_, via, ..), Some(actor)) => {
+                let k = &self.kernel;
+                let cap = k
+                    .thread_root(self.headers[&actor.0])
+                    .ok()
+                    .flatten()
+                    .and_then(|root| k.resolve(root, addr(*via), columen_core::Reach::Use).ok())
+                    .and_then(|name| k.slot(name).ok())
+                    .and_then(|at| k.cap(at).ok().flatten());
+                unfound = cap.is_none_or(|c| c.zombie);
+                cap.is_some_and(|c| !c.zombie && c.kind != ObjectType::Endpoint)
+            }
+            _ => false,
+        };
+        let by_trap = cored.traps
+            && self.actor.is_some()
+            && !method
+            && (!carries || answer_by_trap)
+            && (caps_by_trap
+                || matches!(
+                    op,
+                    Op::CallUntil(..)
+                        | Op::RecvUntil(..)
+                        | Op::ReplyRecv(..)
+                        | Op::WaitUntil(..)
+                        | Op::SendAt(..)
+                        | Op::SignalAt(..)
+                ));
+        if by_trap {
+            match op {
+                Op::Call(_, _, items, ..) => trap_seen(if items.is_empty() { 18 } else { 16 }),
+                Op::Recv(..) => trap_seen(17),
+                Op::ReplyRecv(.., Some(_)) => trap_seen(26),
+                Op::WaitUntil(..) => trap_seen(9),
+                Op::SendAt(..) => trap_seen(10),
+                Op::SignalAt(..) => trap_seen(11),
+                _ => {}
+            }
+        }
+        let k = if fault_by_trap {
+            drop(kernel_side);
+            self.fault_trapped(core, m)
+        } else if by_trap {
+            drop(kernel_side);
+            self.trapped(core, op, tag)
+        } else {
+            self.kernel
+                .run_with(core as u32, &mut cored.hw, kernel_side)
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
         let k_answer: Result<JoinOutcome, &'static str> = match k {
             Ok(Ran::Done) => Ok(JoinOutcome::Done),
             Ok(Ran::Preempted) => Ok(JoinOutcome::Preempted),
@@ -4559,12 +5640,78 @@ impl World {
             JoinOutcome::Refused(e) => Err(model_error_name(e)),
             other => Ok(other),
         };
+        // Also for a capability that is not found: the trap, the
+        // kernel proper and the model have one order of errors
+        // (C-L-13).
         assert_eq!(
             m_answer, k_answer,
             "model and kernel answer differently to {op:?} by core {core}"
         );
+        // Capabilities that a trap moved or copied: the slots that
+        // hold one are others after it.
+        if by_trap && caps_by_trap {
+            let held = cored.joined.caps().clone();
+            let kept = held_before
+                .iter()
+                .filter(|s| held.slot_view(**s).is_ok_and(|v| v.cap.is_some()))
+                .count();
+            let count = |m: &S| {
+                (0..OBJS as u16)
+                    .filter_map(|o| m.obj_view(ObjId(o)).ok())
+                    .map(|o| u64::from(o.caps))
+                    .sum::<u64>()
+            };
+            let changed = kept < held_before.len() || count(&model_before) != count(&held);
+            match op {
+                Op::Call(..) if changed => trap_seen(19),
+                Op::Recv(..) if changed => trap_seen(20),
+                _ => {}
+            }
+            // With less than everything accepted: capabilities
+            // taken all the same, and a call refused for it.
+            let narrow = matches!(op, Op::Call(.., a, _) | Op::Recv(.., a, _) if *a != Accept::ANY);
+            if narrow && changed {
+                trap_seen(21);
+            }
+            // Two and three capabilities landed by one trap, and a
+            // call with two or more that was refused.
+            let landed = empty_before
+                .iter()
+                .filter(|s| held.slot_view(**s).is_ok_and(|v| v.cap.is_some()))
+                .count();
+            if landed >= 2 {
+                trap_seen(landed.min(3) + 21);
+            }
+            if matches!(op, Op::Call(_, _, items, ..) if items.len() >= 2) && k_answer.is_err() {
+                trap_seen(25);
+            }
+            if k_answer == Err("NotAccepted") {
+                trap_seen(22);
+            }
+        }
+        if let (true, Op::SendAt(..), Err(why)) = (by_trap, op, k_answer) {
+            SENDS_REFUSED.with(|all| *all.borrow_mut().entry(why).or_default() += 1);
+        }
+        if by_trap && unfound {
+            cored.unfound += 1;
+            trap_seen(8);
+        }
         cored.say(format!("  {m:?}"));
         cored.seen.calls += 1;
+        if let Some(t) = on_reserve {
+            let after = cored.joined.caps();
+            let (now, reserve) = (after.sched_of(t), after.reserve_of(t));
+            let receiving = matches!(after.wait_of(t), Some(Wait::Receiving { .. }));
+            let moved = now.is_some() && now != reserve && reserve.is_some();
+            let far = moved && after.home_of(t).map(usize::from) != Some(core);
+            let refused = matches!(op, Op::CallUntil(..)) && m_answer == Err("NotConfigured");
+            for (n, did) in [now.is_none() && receiving, moved, far, refused]
+                .into_iter()
+                .enumerate()
+            {
+                self.seen.reserve_did[n] += u64::from(did);
+            }
+        }
         if m == JoinOutcome::Waiting {
             match op {
                 Op::Attach(..) => cored.seen.attach_waited += 1,
@@ -4587,6 +5734,7 @@ impl World {
                     Op::Map(_, _, _, Access::Exec, _) => "Map to run",
                     Op::Map(..) => "Map to write",
                     Op::MapTable(..) => "MapTable",
+                    Op::SetBuffer(..) => "SetBuffer",
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
                     Op::IssueDevice(..) => "IssueDevice",
                     Op::IssueHandler { .. } => "IssueHandler",
@@ -5478,7 +6626,15 @@ impl World {
             Err(JoinError::NotEnabled) => JoinOutcome::Waiting,
             other => panic!("{other:?} from a resume"),
         };
-        let k = match self.kernel.retire(core as u32, &mut cored.hw).unwrap() {
+        let ran = match cored.trapped[core].take() {
+            Some(waits) => match self.waited(core, waits) {
+                Ok(ran) => ran,
+                Err(e) => panic!("core {core} looks again at its trap: {e:?}"),
+            },
+            None => self.kernel.retire(core as u32, &mut cored.hw).unwrap(),
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        let k = match ran {
             Ran::Done => JoinOutcome::Done,
             Ran::Preempted => JoinOutcome::Preempted,
             Ran::Waiting => JoinOutcome::Waiting,
@@ -5787,7 +6943,46 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a yield"),
         };
-        let k = self.kernel.yield_core(core as u32, &mut cored.hw).unwrap();
+        // As a trap where a thread can make one: what the trap
+        // came to is not the thread's to read (its status is
+        // nought either way), so the comparison after the step
+        // holds the kernel to the model.
+        let runs = self.kernel.running(core as u32).unwrap().thread.is_some();
+        let k = if cored.traps && runs && m {
+            let base = self.trap_base(core);
+            let mut r = columen_hal::registers::Registers {
+                general: [0; 16],
+                instruction: base + 2,
+                flags: 2,
+                fs_base: 0,
+                gs_base: 0,
+            };
+            r.general[usize::from(columen_abi::x86_64::TRAP.raw())] =
+                columen_abi::Trap::Yield.raw();
+            let cored = self.cored.as_deref_mut().unwrap();
+            cored.hw.entering = core;
+            cored.hw.now = self.kernel.now();
+            cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+            trap_seen(15);
+            let went = columen_kernel::call::entered(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                columen_kernel::trap::Entry::Call,
+                |_, _| false,
+            )
+            .unwrap();
+            use columen_kernel::call::Went;
+            assert!(
+                matches!(went, Went::Back | Went::Idle),
+                "core {core}: {went:?}"
+            );
+            m
+        } else {
+            self.kernel.yield_core(core as u32, &mut cored.hw).unwrap()
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
         cored.say(format!("core {core} yields: {m}"));
         assert_eq!(m, k, "core {core} yields");
         cored.seen.yielded += u64::from(m);
@@ -6042,8 +7237,12 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Detach(..)
             | Op::PathMoved(..)
             | Op::SetSpace(..)
+            | Op::SetBuffer(..)
+            | Op::SetFaultEndpoint(..)
+            | Op::BindNotification(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
+            | Op::SetReserve(..)
             | Op::UnbindSched(..)
             | Op::Configure(..)
             | Op::ConfigureBudget(..)
@@ -6063,6 +7262,11 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::ReplyRecv(..)
+            | Op::SendAt(..)
+            | Op::SignalAt(..)
+            | Op::ReplyAsks(..)
+            | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -6112,8 +7316,13 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Detach(..)
         | Op::PathMoved(..)
         | Op::SetSpace(..)
+        | Op::SetBuffer(..)
+        | Op::SetFaultEndpoint(..)
+        | Op::BindNotification(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
+        | Op::SetReserve(..)
+        | Op::ReplyAsks(..)
         | Op::UnbindSched(..)
         | Op::Configure(..)
         | Op::ConfigureBudget(..)
@@ -6132,7 +7341,11 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Wait(..)
         | Op::WaitUntil(..)
         | Op::CallUntil(..)
-        | Op::RecvUntil(..) => unreachable!(),
+        | Op::RecvUntil(..)
+        | Op::ReplyRecv(..)
+        | Op::SendAt(..)
+        | Op::SignalAt(..)
+        | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -6652,6 +7865,11 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
                 Some(slot) => slot,
                 None => slot_of(w, rng, Kind::Reply),
             };
+            // What the Reply object says of its caller, asked now
+            // and then in place of the answer.
+            if roll == 79 {
+                return Op::ReplyAsks(by);
+            }
             Op::Reply(
                 by,
                 offered(rng)
@@ -8791,6 +10009,10 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.callers_queued += s.callers_queued;
         total.receivers_queued += s.receivers_queued;
         total.held_for_answer += s.held_for_answer;
+        total.asked += s.asked;
+        total.asked_there += s.asked_there;
+        total.asked_lost += s.asked_lost;
+        total.asked_refused += s.asked_refused;
         total.notified += s.notified;
         total.signals_woke += s.signals_woke;
         total.waits_begun += s.waits_begun;
@@ -8842,6 +10064,17 @@ fn threads_wait_meet_and_answer_alike_in_both() {
     }
     assert!(total.callers_queued > worlds && total.receivers_queued > worlds);
     assert!(total.held_for_answer > worlds, "few calls were delivered");
+    // What a Reply object says of its caller was asked of one that
+    // held a caller, of one that had lost one, and of what would not
+    // say.
+    assert!(
+        total.asked_there > 0 && total.asked_lost > 0 && total.asked_refused > 0,
+        "Reply objects asked {}: {} with a caller, {} that lost one, {} refused",
+        total.asked,
+        total.asked_there,
+        total.asked_lost,
+        total.asked_refused
+    );
     assert!(
         total.notified > worlds / 4
             && total.waits_begun > worlds / 8
@@ -8906,6 +10139,118 @@ fn through(via: u16, index: u16) -> A {
         via: Some(via),
         index,
     }
+}
+
+/// A reserve in the kernel as in the model (kernel spec §6.2b), a
+/// step at a time: a thread whose time is taken goes on on its
+/// reserve; a revoke it began there ends when the reserve is taken
+/// away; and time that is lent, with nobody left who holds it, is
+/// no thread's reserve.
+#[test]
+fn a_reserve_is_set_used_and_taken_alike_in_both() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (first, second, third) = (at(a, 0), at(a, 1), at(c, 3));
+    let (t1, t2) = (object(&w, first), object(&w, second));
+    let spare = at(c, 5);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::SchedContext,
+        bits: 0,
+        dsts: vec![spare],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let control = S::sched_control_slot();
+    assert_eq!(w.apply(&Op::Configure(control, spare, true)), Ok(true));
+    let reserve = object(&w, spare);
+    let time = |w: &World, t: ObjId| w.model.sched_of(t);
+
+    // Set, it is used the moment the thread's own time is taken.
+    assert_eq!(w.apply(&Op::SetReserve(first, Some(spare))), Ok(true));
+    assert_eq!(time(&w, t1), Some(object(&w, at(a, 2))));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 2))), Ok(true));
+    assert_eq!(time(&w, t1), Some(reserve));
+    assert!(w.model.can_run(t1));
+    // A revoke it begins on its reserve ends with the reserve.
+    for to in [5, 6] {
+        assert_eq!(
+            w.apply(&Op::Copy(at(c, 0), at(b, to), Rights::ALL)),
+            Ok(true)
+        );
+    }
+    assert_eq!(w.apply(&Op::RevokeAs(t1, at(c, 0), 1)), Ok(false));
+    assert_eq!(w.model.revoker(at(c, 0)), Some(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(spare)), Ok(true));
+    assert_eq!(w.model.revoker(at(c, 0)), None);
+    assert_eq!((time(&w, t1), w.model.reserve_of(t1)), (None, None));
+    assert!(!w.model.can_run(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(spare)), Err("NotMapped"));
+    assert_eq!(w.apply(&Op::SetReserve(first, None)), Err("NotMapped"));
+
+    // The second thread serves with no time of its own and is
+    // deleted while it holds its caller's: that time is lent still,
+    // and refused as a reserve.
+    assert_eq!(w.apply(&Op::BindSched(first, at(a, 2))), Ok(true));
+    let recv = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 3))), Ok(true));
+    let call = Op::Call(t1, here(0), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&call), Ok(true));
+    let lent = object(&w, at(a, 2));
+    assert_eq!(time(&w, t2), Some(lent));
+    assert_eq!(w.apply(&Op::Delete(second, 99)), Ok(true));
+    assert!(w.model.lent_of(lent).is_some());
+    assert_eq!(time(&w, t1), None);
+    assert_eq!(
+        w.apply(&Op::SetReserve(third, Some(at(a, 2)))),
+        Err("AlreadyMapped")
+    );
+    assert_eq!(w.apply(&Op::SetReserve(third, Some(spare))), Ok(true));
+}
+
+/// A server on its caller's time calls on, waits in the queue, and is
+/// sent away by another thread's receive because the capability it
+/// called through has gone. It goes on on the lent time, which is
+/// lent still, and its answer gives the time back.
+#[test]
+fn a_server_on_lent_time_sent_away_from_its_own_call_goes_on_alike_in_both() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (first, third) = (at(a, 0), at(c, 3));
+    let (t1, t2, t3) = (object(&w, first), object(&w, at(a, 1)), object(&w, third));
+    let recv = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 3))), Ok(true));
+    let call = Op::Call(t1, here(0), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&call), Ok(true));
+    let lent = object(&w, at(a, 2));
+    assert_eq!(w.model.sched_of(t2), Some(lent));
+    // Its own call, through a copy that then goes.
+    assert_eq!(
+        w.apply(&Op::Copy(at(b, 0), at(b, 5), Rights::ALL)),
+        Ok(true)
+    );
+    let on = Op::Call(t2, here(5), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&on), Ok(true));
+    assert!(matches!(w.model.wait_of(t2), Some(Wait::Calling { .. })));
+    assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+    // The third thread's receive sends it away and waits.
+    let other = Op::Recv(t3, here(0), here(2), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&other), Ok(true));
+    assert!(matches!(w.model.wait_of(t3), Some(Wait::Receiving { .. })));
+    assert_eq!(w.model.wait_of(t2), None);
+    assert_eq!(w.model.answer(t2), Some(Err(Error::EmptySlot)));
+    assert!(w.model.can_run(t2));
+    assert_eq!(w.model.sched_of(t2), Some(lent));
+    assert!(w.model.lent_of(lent).is_some());
+    assert!(matches!(w.model.wait_of(t1), Some(Wait::Answering { .. })));
+    // Its answer gives the time back.
+    assert_eq!(w.apply(&Op::Reply(at(b, 1), vec![])), Ok(true));
+    assert_eq!(
+        (w.model.sched_of(t1), w.model.sched_of(t2)),
+        (Some(lent), None)
+    );
+    assert!(w.model.lent_of(lent).is_none());
 }
 
 /// An endpoint with threads waiting, whose last capability lies in a
@@ -10872,8 +12217,15 @@ fn run_world_in(booted: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId, ObjId) 
 /// elsewhere is taken. Returns the first and the fourth CNode.
 fn trap_world(dispatch: Option<bool>) -> (Box<World>, ObjId, ObjId) {
     let (mut w, a, _, _, d) = run_world();
+    trap_page(&mut w, a, d, dispatch);
+    (w, a, d)
+}
+
+/// The page of trap stubs of [`trap_world`], in a world made by
+/// [`run_world`].
+fn trap_page(w: &mut World, a: ObjId, d: ObjId, dispatch: Option<bool>) {
     let (space, stubs, ticket) = (slot(a, 4), slot(d, 4), slot(d, 5));
-    let leaf = object(&w, slot(d, 3));
+    let leaf = object(w, slot(d, 3));
     for op in [
         Op::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
@@ -10891,7 +12243,79 @@ fn trap_world(dispatch: Option<bool>) -> (Box<World>, ObjId, ObjId) {
         let op = Op::SetTrapPage(space, stubs, dispatch);
         assert_eq!(w.apply(&op), Ok(true), "{op:?}");
     }
-    (w, a, d)
+}
+
+/// The message calls made as traps (review finding C-L-12, half a):
+/// the registers set as the ABI says, the kernel's own trap code
+/// entered, and the model beside it as for every other call. A
+/// client calls, the server answers and receives in one trap with
+/// nobody to receive from, and the client has its answer.
+#[test]
+fn message_calls_made_as_traps_come_to_what_the_model_says() {
+    let (mut w, a, b, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    let free: Vec<SlotRef> = (0..8)
+        .map(|i| slot(c, i))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    for (kind, dst) in [(Kind::Endpoint, free[0]), (Kind::Reply, free[1])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (client, server) = (slot(a, 0), slot(a, 1));
+    assert!(w.dispatch(1, server));
+    assert_eq!(
+        by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(0, client));
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(1, server));
+    assert_eq!(
+        by(&mut w, 1, Op::ReplyRecv(reply, ep, 0, None)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.cored().hw.late, 1);
+    assert!(w.dispatch(0, client));
+    // A send through a capability that may only receive is refused
+    // for the right it lacks, by the trap as by the model.
+    let near = (0..8)
+        .map(|i| slot(b, i))
+        .rfind(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .unwrap();
+    assert_eq!(w.apply(&Op::Copy(free[0], near, Rights::READ)), Ok(true));
+    let listening = A {
+        via: None,
+        index: near.index,
+    };
+    assert_eq!(
+        by(&mut w, 0, Op::SendAt(listening)),
+        JoinOutcome::Refused(Error::NoRights)
+    );
+    assert_eq!(
+        SENDS_REFUSED.with(|all| all.borrow().get("NoRights").copied()),
+        Some(1)
+    );
+    // Nobody receives: the client's next call waits in the queue.
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.cored().by_trap, 5);
 }
 
 /// A trap is a kernel call only when the whole trap instruction lies
@@ -11504,6 +12928,226 @@ fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
     assert_eq!(w.kernel.record(2).unwrap().threads, 1);
     w.settle();
     assert!(w.kernel.running(1).unwrap().thread.is_none());
+}
+
+/// Review finding C-L-10. A `ReplyRecv` whose answer takes lent time
+/// from a server that another core runs, and whose receive is then
+/// refused, is not a refused call: the other core is told to stop
+/// the server, and the core that made the call waits for it. (After
+/// a refused call the kernel proper tells no core anything, and the
+/// server would run on with no time until its core next came into
+/// the kernel.)
+#[test]
+fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() {
+    answer_from_elsewhere();
+    refusal_after_a_removal();
+}
+
+/// The same with every message call made as a trap: the trap that
+/// answers waits for the core whose thread it stopped, the trap code
+/// looks again when that core has answered, and the status says the
+/// answer went and what the receive was refused for. With the trap's
+/// rule gone (C-L-10) the refusal follows a removal, and the kernel
+/// stops.
+#[test]
+fn an_answer_by_a_trap_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() {
+    BY_TRAPS.set(true);
+    answer_from_elsewhere();
+    let seen = TRAPS_SEEN.get();
+    assert!(seen[5] == 1 && seen[6] > 0 && seen[7] == 1, "{seen:?}");
+}
+
+/// A third thread answers for a server that runs on lent time on
+/// another core, and only looks for the next caller.
+fn answer_from_elsewhere() {
+    let (mut w, reply, ep, third, (client_id, server_id), lent) = lent_elsewhere();
+    // A third thread answers for it and only looks for the next.
+    assert!(w.dispatch(2, third));
+    let late = w.cored().hw.late;
+    assert_eq!(
+        by(&mut w, 2, Op::ReplyRecv(reply, ep, 0, None)),
+        JoinOutcome::Waiting
+    );
+    // A trap's status is the thread's to read when the trap is
+    // over: after the core has looked again.
+    assert_eq!(w.cored().hw.late, late + u64::from(!BY_TRAPS.get()));
+    assert_eq!(w.kernel.record(2).unwrap().threads, 1);
+    assert_eq!(w.model.sched_of(client_id), Some(lent));
+    assert_eq!(w.model.sched_of(server_id), None);
+    assert!(w.model.lent_of(lent).is_none());
+    assert!(w.serve(1) && w.serve(0));
+    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    assert_eq!(w.cored().hw.late, late + 1);
+    assert!(w.kernel.running(1).unwrap().thread.is_none());
+}
+
+/// A fault report that waits in the queue is received by a handler
+/// on its reserve (kernel spec §4.3a beside §6.2b): the faulter's
+/// time takes over and the reserve rests, and the answer gives the
+/// time back and lets the faulter go on with no answer. Directly
+/// and with the receive and the answer as traps and the fault
+/// through the kernel's own code for faults.
+#[test]
+fn a_queued_fault_report_is_received_by_a_handler_on_its_reserve() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        let (mut w, a, b, c, d) = run_world();
+        if traps {
+            trap_page(&mut w, a, d, Some(false));
+            w.cored_mut().traps = true;
+        }
+        let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+            (0..8)
+                .map(|i| slot(cnode, i))
+                .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+                .collect()
+        };
+        let (far, near) = (empty(&w, c), empty(&w, b));
+        let free = [far[0], far[1], near[near.len() - 1]];
+        let through = |s: SlotRef| A {
+            via: Some(3),
+            index: s.index,
+        };
+        let kinds = [Kind::Endpoint, Kind::Reply, Kind::SchedContext];
+        for (kind, dst) in kinds.into_iter().zip(&free) {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts: vec![*dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        let (ep, reply, spare) = (through(free[0]), through(free[1]), free[2]);
+        let (faulter, handler) = (slot(a, 0), slot(a, 1));
+        let (f, h) = (object(&w, faulter), object(&w, handler));
+        let reserve = object(&w, spare);
+        let control = S::sched_control_slot();
+        for op in [
+            Op::Configure(control, spare, true),
+            Op::SetReserve(handler, Some(spare)),
+            Op::SetFaultEndpoint(faulter, Some(ep)),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        // The fault is reported and waits: nobody receives.
+        assert!(w.dispatch(0, faulter));
+        assert_eq!(by(&mut w, 0, Op::Faulted), JoinOutcome::Done);
+        assert!(matches!(
+            w.model.wait_of(f),
+            Some(Wait::Calling { fault: true, .. })
+        ));
+        let own = w.model.sched_of(f).expect("the faulter's time");
+        // The handler loses its time and goes on on its reserve.
+        assert_eq!(
+            by(&mut w, 2, Op::UnbindSched(slot(a, 3))),
+            JoinOutcome::Done
+        );
+        assert_eq!(w.model.sched_of(h), Some(reserve));
+        // Its receive takes the report: the faulter's time takes
+        // over, lent, and the reserve rests.
+        assert!(w.dispatch(1, handler));
+        assert_eq!(
+            by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+            JoinOutcome::Done
+        );
+        assert!(matches!(
+            w.model.wait_of(f),
+            Some(Wait::Answering { fault: true, .. })
+        ));
+        assert_eq!(w.model.sched_of(h), Some(own));
+        assert!(w.model.lent_of(own).is_some());
+        assert_eq!(w.model.reserve_of(h), Some(reserve));
+        // The answer gives the time back; the faulter goes on with
+        // no answer, and the handler is on its reserve again.
+        assert_eq!(
+            by(&mut w, 1, Op::ReplyRecv(reply, ep, 0, None)),
+            JoinOutcome::Done
+        );
+        w.settle();
+        assert_eq!(w.model.wait_of(f), None);
+        assert!(w.model.answer(f).is_none() && w.model.can_run(f));
+        assert_eq!(w.model.sched_of(f), Some(own));
+        assert!(w.model.lent_of(own).is_none());
+        assert_eq!(w.model.sched_of(h), Some(reserve));
+    }
+}
+
+/// The structure behind it (C-L-11): a call that took from a thread
+/// on another core and is then refused all the same is the kernel's
+/// own fault, and stops the machine instead of leaving that thread
+/// to run on untold.
+fn refusal_after_a_removal() {
+    let (mut w, reply, _, third, _, _) = lent_elsewhere();
+    assert!(w.dispatch(2, third));
+    let name = w.name(SlotRef {
+        cnode: third.cnode,
+        index: reply.index,
+    });
+    let cored = w.cored.as_deref_mut().unwrap();
+    let ran = w.kernel.run_with(2, &mut cored.hw, |k, _| {
+        k.reply(name, &[], None, None)?;
+        Err(columen_core::Stop::Refused(columen_abi::Error::NotReady))
+    });
+    assert!(
+        matches!(
+            ran,
+            Err(columen_core::Stop::Fault(columen_core::Fault::Corrupt(_)))
+        ),
+        "a refusal after an answer that stopped a thread elsewhere"
+    );
+}
+
+/// A server on core 1 that runs on the time of a client it has not
+/// answered; the Reply capability, the endpoint, a third thread, the
+/// two threads and the lent SchedContext.
+#[allow(clippy::type_complexity)]
+fn lent_elsewhere() -> (Box<World>, A, A, SlotRef, (ObjId, ObjId), ObjId) {
+    let (mut w, a, _, c, d) = run_world();
+    if BY_TRAPS.get() {
+        trap_page(&mut w, a, d, Some(false));
+        w.cored_mut().traps = true;
+    }
+    let free: Vec<SlotRef> = (0..8)
+        .map(|i| slot(c, i))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    for (kind, dst) in [(Kind::Endpoint, free[0]), (Kind::Reply, free[1])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (client, server, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    let (client_id, server_id) = (object(&w, client), object(&w, server));
+    // The server waits to receive and has its time taken; the client
+    // calls, and the server runs on the client's time on core 1.
+    assert!(w.dispatch(1, server));
+    assert_eq!(
+        by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert_eq!(
+        by(&mut w, 2, Op::UnbindSched(slot(a, 3))),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(0, client));
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    let lent = w.model.sched_of(server_id).expect("the client's time");
+    assert!(w.model.lent_of(lent).is_some());
+    assert!(w.dispatch(1, server));
+    (w, reply, ep, third, (client_id, server_id), lent)
 }
 
 /// A thread whose last capability goes while another core runs it is
@@ -13260,13 +14904,342 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
+    deadline_walk(false, false, false, (false, false));
+}
+
+/// The same with long messages (kernel spec §6.1.3): each thread has
+/// a message buffer, two of them the same frame (in one world in
+/// four the third has none), and every other message that a thread
+/// sends has words beyond the registers. After
+/// every step every buffer holds what the harness says from who met
+/// whom: the words of the message at the meeting, in the receiver's
+/// buffer and nowhere else. A send is among the calls.
+#[test]
+fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
+    deadline_walk(true, false, false, (false, false));
+}
+
+/// The same with faults (kernel spec §4.3a): two threads report
+/// theirs at the endpoint and the third, world by world, there too,
+/// nowhere, or at a capability that is no endpoint. A thread that
+/// faults waits as a caller with the message the kernel wrote, its
+/// count of faults in the fifth word; a receive that meets it has
+/// those words; whatever ends the wait, the thread is told nothing
+/// and nothing is written to its registers; with nowhere to report
+/// it the thread stops until it is resumed.
+#[test]
+fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
+    deadline_walk(false, true, false, (false, false));
+}
+
+/// The same with threads bound to a notification (kernel spec
+/// §6.3a): two of the three are, and are bound and unbound as the
+/// walk goes. A receive finds bits and is answered with them under
+/// the kernel's mark, before a caller that waits; a receiver that
+/// waits has the notification's one place, and a signal, a caller, a
+/// timer, a suspension, a new root or the notification's end each
+/// free it; a thread unbound while it waits goes on receiving. After
+/// every step the two ends name each other in the kernel's memory as
+/// in the model.
+#[test]
+fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, true, (false, false));
+}
+
+/// Servers that have no SchedContext run on their callers' (kernel
+/// spec §6.2), among three cores: threads that wait to receive have
+/// their time taken and given back while the walk's calls, answers
+/// and deadlines go on, so that a call lends, an answer or any other
+/// end of the call returns, and the thread that had the time may be
+/// running on another core when it goes. The kernel and the model
+/// agree after every step on which thread each SchedContext is
+/// bound to, through which Reply object it is lent and how deep.
+#[test]
+fn passive_servers_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, false, (true, false));
+}
+
+/// The same walk with reserves (kernel spec §6.2b): threads are
+/// given a free SchedContext as their reserve, and rarely lose it.
+/// A thread left with work and no time goes on on its reserve; the
+/// walk must see such a thread come to wait in a receive (the
+/// reserve off), meet a caller whose time takes over, that caller's
+/// time being on another core, and have a call refused because a
+/// reserve is not lent.
+#[test]
+fn reserves_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, false, (true, true));
+}
+
+/// What the trap code asks of a core's hardware, as the hardware
+/// layer's own machine gives it (the harness's hardware gives the
+/// registers through that machine, and the rest by itself): the
+/// processor's time, the end of an interrupt told to the interrupt
+/// controller, nothing to read for a machine given no IOMMU and no
+/// watched words, and the kernel's own count of steps.
+#[test]
+fn the_machine_gives_the_trap_code_what_it_asks() {
+    use columen_kernel::call::Enters;
+    let mut under = Under::new();
+    let m = &mut under.machines[1];
+    assert_eq!(Enters::time(m), 0);
+    assert!(Enters::registers_mut(m).is_none());
+    let r = columen_hal::registers::Registers {
+        general: [7; 16],
+        instruction: 0x1000,
+        flags: 2,
+        fs_base: 0,
+        gs_base: 0,
+    };
+    m.arrive(r);
+    assert_eq!(Enters::registers_mut(m).copied(), Some(r));
+    assert_eq!(Enters::answered(m), 0);
+    assert!(!Enters::path_stands(m, 0));
+    assert_eq!(Enters::steps(m), 32);
+    m.cpu_mut().did.clear();
+    Enters::handled(m);
+    assert_eq!(m.cpu_mut().did, [Did::Msr(columen_hal::apic::msr::END, 0)]);
+}
+
+/// The walk with long messages, by traps: the header counts words
+/// beyond the registers, which go from the sender's buffer to the
+/// receiver's, and each thread's buffer says what it accepts. The
+/// sends are traps too.
+#[test]
+fn long_messages_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(true, false, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 2, 7, 10].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    // The refusals of a `Send` trap that the walk reaches (the right
+    // it lacks is in the directed test: every capability here has
+    // every right).
+    let refused = SENDS_REFUSED.with(|all| all.borrow().clone());
+    for why in ["NotReady", "EmptySlot", "WrongKind", "NotConfigured"] {
+        assert!(refused.get(why).is_some_and(|n| *n > 0), "{refused:?}");
+    }
+}
+
+/// Faults where time is lent (kernel spec §4.3a beside §6.2a): the
+/// walk with passive servers, whose threads also fault and report
+/// at the endpoint the servers receive from. A report lends the
+/// faulter's time as a call does; a thread on lent time faults, and
+/// the deadline of the thread that lent it is on the faulter's core
+/// then, never on another.
+#[test]
+fn faults_of_threads_on_lent_time_go_alike_in_both() {
+    deadline_walk(false, true, false, (true, false));
+}
+
+/// The same with reserves: a report met by a handler on its reserve.
+#[test]
+fn faults_met_by_handlers_on_their_reserve_go_alike_in_both() {
+    deadline_walk(false, true, false, (true, true));
+}
+
+/// Both, with every call a trap and every fault through the
+/// kernel's own code for faults.
+#[test]
+fn faults_where_time_is_lent_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, true, false, (true, false));
+    deadline_walk(false, true, false, (true, true));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 12, 13, 14].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+/// Capabilities in messages, by traps (kernel spec §6.1.3): the
+/// walk with message buffers, with the calls and receives of any
+/// core among it that give and take capabilities. Where the thread
+/// has a buffer those are traps: the capabilities given and the
+/// slots for those that come are named in the buffer, and the
+/// header counts those given.
+/// The world keeps three slots free, so that one message lands two
+/// capabilities and three, copies and gifts mixed; a call that
+/// names one source twice, or whose second or third capability is
+/// not accepted or cannot be handed over, is refused and nothing of
+/// it has gone.
+#[test]
+fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    CAPS_TOO.set(true);
+    deadline_walk(true, false, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!(
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+            .iter()
+            .all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
+}
+
+/// The walk with reserves, by traps.
+#[test]
+fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, false, (true, true));
+    let seen = TRAPS_SEEN.get();
+    assert!(
+        [0, 1, 2, 3, 4, 7, 8].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
+}
+
+/// The walk with receivers bound to a notification, by traps: the
+/// receives, the waits and the signals are traps.
+#[test]
+fn bound_receivers_whose_calls_are_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, true, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 2, 7, 9, 11].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+/// The walk with faults, by traps: the calls, receives and answers
+/// beside the faults are traps, and each fault is reported by the
+/// kernel's own code for faults, with the message that code writes.
+#[test]
+fn faults_beside_calls_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, true, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!(
+        [0, 1, 2, 7, 12, 13, 14].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
+}
+
+std::thread_local! {
+    /// Whether the walk of this test makes its message calls as
+    /// traps.
+    static BY_TRAPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the traps of this test's worlds came to: made at all,
+    /// done, refused, preempted, not made because the thread had
+    /// been stopped, waited for another core, looked at again by
+    /// the trap code, done with the receive refused after the
+    /// answer went, on a capability that was not found, and the
+    /// `Wait`, `Send` and `Signal` traps among them; then faults
+    /// reported by the kernel's code for them, those nobody heard,
+    /// those somebody may, and `Yield` traps; then calls that name
+    /// capabilities to give, receives that name slots, calls that
+    /// name only a slot for the answer's, and calls and receives
+    /// after which other slots hold capabilities than before; of
+    /// those the ones that accepted less than everything, and
+    /// calls refused because what they carry is not accepted; traps
+    /// after which two more slots hold a capability, and three; and
+    /// calls with two capabilities or more that were refused.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 27]> = const { std::cell::Cell::new([0; 27]) };
+}
+
+std::thread_local! {
+    /// What `Send` traps were refused with, and how often.
+    static SENDS_REFUSED: std::cell::RefCell<HashMap<&'static str, u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The fault the harness gives the kernel's code for faults: a page
+/// fault, where in the thread's trap page it happened, its address
+/// and the processor's error code.
+const FAULT_FROM: u64 = 0x40;
+const FAULT_AT: u64 = 0x1234_5000;
+const FAULT_ERROR: u64 = 4;
+
+thread_local! {
+    /// Whether the walk with long messages also makes the calls that
+    /// carry capabilities.
+    static CAPS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn trap_seen(which: usize) {
+    TRAPS_SEEN.with(|seen| {
+        let mut all = seen.get();
+        all[which] += 1;
+        seen.set(all);
+    });
+}
+
+/// The walk with deadlines again, its calls, receives and answers
+/// made as traps (review finding C-L-12, half a): the registers set
+/// as the ABI says, the kernel's own trap code entered from the
+/// threads' trap page, and the model beside it step by step.
+#[test]
+fn calls_and_receives_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!(
+        [0, 1, 2, 3, 7, 8, 9, 15].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
+}
+
+/// The same with servers that run on their callers' time (kernel
+/// spec §6.2b): here an answer takes lent time from a thread that
+/// another core runs, so a trap waits for that core, the trap code
+/// looks again, and a thread stopped meanwhile does not make its
+/// trap.
+#[test]
+fn passive_servers_whose_calls_are_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, false, false, (true, false));
+    let seen = TRAPS_SEEN.get();
+    assert!(seen.iter().take(9).all(|n| *n > 0), "{seen:?}");
+}
+
+fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (bool, bool)) {
     const PER_WORLD: u64 = 300;
-    let worlds = steps() / 16 / PER_WORLD;
+    // Four times the worlds for the walks that lend time: what is
+    // rare there (lent time called back to a lender that loses it in
+    // the same call) is not met in fewer.
+    let worlds = steps() / 16 / PER_WORLD * if passive || CAPS_TOO.get() { 4 } else { 1 };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
     let (mut timed_out, mut held_timed, mut receiving_timed, mut queued_timed) = (0u64, 0, 0, 0);
     let mut words = 0u64;
+    let mut long = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // Faults: reported from the queue, held by a handler, gone on
+    // with nothing told, stopped the thread.
+    let mut fault = (0u64, 0u64, 0u64, 0u64);
+    // And those that stopped a thread in the middle of a revoke,
+    // which ends with it.
+    let mut gave_up = 0u64;
+    // And the addresses a new root CNode made a thread forget.
+    let mut forgot = 0u64;
+    let mut moved = 0u64;
+    let mut away = 0u64;
+    let mut behind = 0u64;
+    // Receives that only looked, sent callers away and so were
+    // preempted and not refused.
+    let mut looked = 0u64;
+    // `ReplyRecv` that was done: at all, with an answer that went,
+    // by a server on lent time that then waits with none, and by one
+    // that met its next caller in the same entry and runs on.
+    let mut both = (0u64, 0u64, 0u64, 0u64);
+    let mut reserve = (0u64, [0u64; 4]);
+    let mut forgot_pages = 0u64;
+    // Receivers that listened: woken by a signal, answered with bits
+    // that were there, met by a caller, unbound while they waited,
+    // let go as their notification or their Reply object went,
+    // ended by a timer.
+    let mut heard = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut turns = (0u64, 0u64);
+    // States in which a SchedContext was lent to a server without
+    // one: at all, through two Reply objects or more, and bound to
+    // no thread meanwhile.
+    let mut lent = (0u64, 0u64, 0u64);
+    // Faults where time is lent: by a thread on lent time, a report
+    // that lent the faulter's time to its handler, a report met by a
+    // handler on its reserve, a fault while the deadline of the
+    // faulter's lender is armed on another core (never: the deadline
+    // follows the lent time to the core its holder runs on, C-L-5)
+    // and on the faulter's own; and a lender whose deadline ended its
+    // call while a thread on its time waited with a fault report.
+    let mut fault_lent = [0u64; 6];
+    // Answers that carried a capability to a caller that waited for
+    // one: at all, after which another slot held a capability, and
+    // those that let the caller go with an error.
+    let mut answered_with = [0u64; 3];
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13275,7 +15248,11 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         // reach through slot 3 of their root, and one in the root.
         // The walk's waits and signals find no notification there,
         // alike in both.
-        let (mut w, _, b, c, _) = run_world();
+        let (mut w, a, b, c, d) = run_world();
+        if BY_TRAPS.get() {
+            trap_page(&mut w, a, d, Some(false));
+            w.cored_mut().traps = true;
+        }
         let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
             (0..8)
                 .map(|i| slot(cnode, i))
@@ -13283,16 +15260,40 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
                 .collect()
         };
         let (far, near) = (empty(&w, c), empty(&w, b));
-        let free = [far[0], far[1], near[near.len() - 1]];
+        // Where capabilities travel the walk makes nothing: it uses
+        // the endpoint and a Reply object the world has in its root
+        // CNode, and the three slots stay free for what travels.
+        let caps = CAPS_TOO.get();
+        let free = if caps {
+            [slot(b, 0), slot(b, 1), near[near.len() - 1]]
+        } else {
+            [far[0], far[1], near[near.len() - 1]]
+        };
+        let rooms = [near[near.len() - 1], far[0], far[1]];
         let through = |s: SlotRef| A {
             via: (s.cnode == c).then_some(3),
             index: s.index,
         };
-        let bells = free.map(|s| (s, through(s)));
-        for (kind, dsts) in [
+        let mut bells = free.map(|s| (s, through(s)));
+        let mut made = vec![
             (Kind::Endpoint, vec![free[0]]),
             (Kind::Reply, vec![free[1], free[2]]),
-        ] {
+        ];
+        // With a notification there is room for one Reply object.
+        if bound {
+            made[1].1.pop();
+        }
+        if caps {
+            made.clear();
+        }
+        // One notification, which the walk's waits and signals then
+        // do find, most of the time.
+        let bell = (free[2], through(free[2]));
+        if bound {
+            made.push((Kind::Notification, vec![bell.0]));
+            bells = [bell, bell, bells[2]];
+        }
+        for (kind, dsts) in made {
             let make = Op::Retype {
                 untyped: S::BOOT_UNTYPED_SLOT,
                 kind,
@@ -13301,7 +15302,54 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
             };
             assert_eq!(w.apply(&make), Ok(true));
         }
-        let (ep, replies) = (through(free[0]), [free[1], free[2]]);
+        let second = if bound || caps { free[1] } else { free[2] };
+        let (ep, replies) = (through(free[0]), [free[1], second]);
+        // Where the endpoint's capability is put now and then while
+        // callers wait: they called through a slot that is empty
+        // then, and the receive that comes by the other slot can
+        // meet none of them. The world has no slot to spare, so the
+        // second Reply object makes room and is made again after:
+        // 0 as made, 1 the slot empty, 2 the endpoint there, 3 the
+        // endpoint back.
+        let spare = free[2];
+        let mut hidden = 0u8;
+        if longs {
+            // Two threads share the frame the world has mapped; the
+            // third has one of its own.
+            let own = empty(&w, d)[0];
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![own],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+            let third = (seed % 4 != 0).then_some((slot(c, 3), own));
+            let both = [(slot(a, 0), slot(c, 0)), (slot(a, 1), slot(c, 0))];
+            for (thread, frame) in both.into_iter().chain(third) {
+                assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+            }
+            w.longs = true;
+        }
+        let threads = [slot(a, 0), slot(a, 1), slot(c, 3)];
+        if faults {
+            let third = match seed % 3 {
+                0 => Some(ep),
+                1 => None,
+                _ => Some(through(replies[0])),
+            };
+            for (thread, at) in threads.into_iter().zip([Some(ep), Some(ep), third]) {
+                assert_eq!(w.apply(&Op::SetFaultEndpoint(thread, at)), Ok(true));
+            }
+        }
+        if bound {
+            for thread in [threads[0], threads[2]] {
+                assert_eq!(
+                    w.apply(&Op::BindNotification(thread, Some(bell.1))),
+                    Ok(true)
+                );
+            }
+        }
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
         for _ in 0..PER_WORLD {
@@ -13309,22 +15357,540 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
                 break;
             }
             let core = rng.below(CORES);
-            if rng.chance(45) && !w.cored().joined.is_waiting(core) {
+            let waits_before: Vec<(ObjId, Option<Wait>, bool)> = w
+                .threads()
+                .into_iter()
+                .map(|t| (t, w.model.wait_of(t), w.model.can_run(t)))
+                .collect();
+            let queued = waits_before
+                .iter()
+                .any(|(_, was, _)| matches!(was, Some(Wait::Calling { .. })));
+            let revoking =
+                |w: &World, t: ObjId| w.model.obj_view(t).is_ok_and(|o| o.revoking.is_some());
+            let revokers: Vec<ObjId> = w
+                .threads()
+                .into_iter()
+                .filter(|t| revoking(&w, *t))
+                .collect();
+            let there = |w: &World| w.model.slot_view(bell.0).is_ok_and(|v| v.cap.is_some());
+            let rang = there(&w);
+            let counts = |w: &World, t: ObjId| w.model.faults_of(t).map(|(_, n)| n);
+            let had: Vec<Option<u32>> = revokers.iter().map(|t| counts(&w, *t)).collect();
+            let runner = w.cored().joined.running(core);
+            // The time each thread has lent that its deadline may
+            // call back, and whether a thread in a fault wait is on
+            // that time or has lent it on.
+            let lender_of = |w: &World, l: ObjId| match w.model.wait_of(l) {
+                Some(Wait::Answering { reply, .. }) => {
+                    w.model.lent_through(reply.0).map(|(sc, _)| sc)
+                }
+                _ => None,
+            };
+            let fault_waits = |w: &World, f: ObjId| {
+                matches!(
+                    w.model.wait_of(f),
+                    Some(Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. })
+                )
+            };
+            let timed_lenders: Vec<ObjId> = w
+                .threads()
+                .into_iter()
+                .filter(|l| {
+                    let Some(sc) = lender_of(&w, *l) else {
+                        return false;
+                    };
+                    let on_it = |f: &ObjId| {
+                        fault_waits(&w, *f)
+                            && (w.model.sched_of(*f) == Some(sc) || lender_of(&w, *f) == Some(sc))
+                    };
+                    w.model.timer_core(*l).is_some()
+                        && !fault_waits(&w, *l)
+                        && w.threads().iter().any(on_it)
+                })
+                .collect();
+            let timed_before = w.cored().seen.timed_out;
+            let on_reserve = |w: &World, t: ObjId| {
+                let sc = w.model.sched_of(t);
+                sc.is_some() && sc == w.model.reserve_of(t)
+            };
+            // A thread on its reserve that receives leaves it as it
+            // meets a report, so it is asked before the step.
+            let reserved = runner.filter(|t| on_reserve(&w, *t));
+            // Where time is lent, a thread on lent time faults more
+            // often than the rest: that is what the walk is for.
+            let on_lent = runner.is_some_and(|t| {
+                let sc = w.model.sched_of(t);
+                sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
+            });
+            let fault_chance = match (passive, on_lent) {
+                (true, true) => 45,
+                (true, false) => 10,
+                _ => 25,
+            };
+            if faults && rng.chance(fault_chance) && !w.cored().joined.is_waiting(core) {
+                let op = match rng.below(40) {
+                    _ if passive && on_lent && rng.chance(80) => Op::Faulted,
+                    // A revoke of all the memory, a step at a time:
+                    // the thread that began it finds no endpoint to
+                    // report a fault at.
+                    39 => Op::Revoke(S::BOOT_UNTYPED_SLOT, 1),
+                    // Its root CNode again: the address its faults
+                    // went to is forgotten (C-F-2).
+                    37 | 38 => Op::SetRoot(threads[rng.below(3)], slot(a, 5), 1000),
+                    n => match n % 8 {
+                        0..=4 => Op::Faulted,
+                        5 | 6 => Op::Resume(threads[rng.below(3)]),
+                        _ => Op::SetFaultEndpoint(
+                            threads[rng.below(3)],
+                            [Some(ep), None][rng.below(2)],
+                        ),
+                    },
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                let named = |w: &World| {
+                    let Op::SetRoot(thread, ..) = op else {
+                        return None;
+                    };
+                    let t = w.model.slot_view(thread).ok()?.cap?.obj;
+                    w.model.faults_of(t)?.0
+                };
+                let had = named(&w).is_some();
+                if let (Op::Faulted, Some(t), true) = (&op, runner, on_lent) {
+                    fault_lent[0] += 1;
+                    // Who lent it, and where their deadlines are.
+                    let sc = w.model.sched_of(t);
+                    let timers: Vec<usize> = w
+                        .threads()
+                        .into_iter()
+                        .filter(|l| lender_of(&w, *l) == sc)
+                        .filter_map(|l| w.model.timer_core(l).map(usize::from))
+                        .collect();
+                    fault_lent[3] += u64::from(timers.iter().any(|k| *k != core));
+                    fault_lent[4] += u64::from(timers.contains(&core));
+                }
+                w.call_on(core, &op);
+                forgot += u64::from(had && named(&w).is_none());
+            } else if passive && rng.chance(4) {
+                // Anything else a core may do, mappings made and
+                // removed in the servers' address space among it.
+                core_step(&mut w, &mut rng);
+            } else if passive && rng.chance(26) && !w.cored().joined.is_waiting(core) {
+                // Time taken from a thread, most often one that
+                // waits to receive, or given to one that has none.
+                let is = |kind: Kind| {
+                    move |c: Option<columen_model::Cap>| c.is_some_and(|c| c.kind == kind)
+                };
+                let times = w.slots_where(is(Kind::SchedContext));
+                let all = w.slots_where(is(Kind::Thread));
+                let waits = |w: &World, s: &SlotRef| {
+                    let t = w
+                        .model
+                        .slot_view(*s)
+                        .ok()
+                        .and_then(|v| v.cap)
+                        .map(|c| c.obj);
+                    t.is_some_and(|t| matches!(w.model.wait_of(t), Some(Wait::Receiving { .. })))
+                };
+                let of = |w: &World, s: &SlotRef| {
+                    let t = w
+                        .model
+                        .slot_view(*s)
+                        .ok()
+                        .and_then(|v| v.cap)
+                        .map(|c| c.obj);
+                    let sc = t.and_then(|t| w.model.sched_of(t));
+                    times.iter().copied().find(|x| {
+                        w.model
+                            .slot_view(*x)
+                            .ok()
+                            .and_then(|v| v.cap)
+                            .map(|c| c.obj)
+                            == sc
+                    })
+                };
+                let receivers: Vec<SlotRef> =
+                    all.iter().copied().filter(|s| waits(&w, s)).collect();
+                let theirs = rng.pick(&receivers).and_then(|r| of(&w, &r));
+                let out: Vec<SlotRef> = times
+                    .iter()
+                    .copied()
+                    .filter(|x| {
+                        let sc = w
+                            .model
+                            .slot_view(*x)
+                            .ok()
+                            .and_then(|v| v.cap)
+                            .map(|c| c.obj);
+                        sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
+                    })
+                    .collect();
+                // A thread that has time lent to it.
+                let holder = all.iter().copied().find(|x| {
+                    let t = w
+                        .model
+                        .slot_view(*x)
+                        .ok()
+                        .and_then(|v| v.cap)
+                        .map(|c| c.obj);
+                    let sc = t.and_then(|t| w.model.sched_of(t));
+                    sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
+                });
+                let op = match (rng.below(10), theirs, rng.pick(&all), rng.pick(&times)) {
+                    // The holder of lent time deleted: the time is
+                    // nobody's until its lender's call ends.
+                    (8, ..) if holder.is_some() && rng.chance(30) => {
+                        Op::Delete(holder.unwrap_or(threads[0]), 1_000_000)
+                    }
+                    // A reserve given to a thread (any SchedContext
+                    // that is free will do), and rarely taken away.
+                    (2..=6, _, Some(t), Some(s)) if reserves && rng.chance(95) => {
+                        Op::SetReserve(t, Some(s))
+                    }
+                    (7, _, Some(t), _) if reserves && rng.chance(15) => Op::SetReserve(t, None),
+                    // Lent time is nobody's reserve.
+                    (1, _, Some(t), _) if reserves && !out.is_empty() => {
+                        Op::SetReserve(t, rng.pick(&out))
+                    }
+                    // Lent time moved to another core: its lenders'
+                    // deadlines go with it.
+                    (9, ..) if !out.is_empty() => {
+                        moved += 1;
+                        Op::Configure(S::sched_control_slot(), out[0], true)
+                    }
+                    (0..=4, Some(s), ..) => Op::UnbindSched(s),
+                    (0..=6, _, Some(t), Some(s)) => Op::BindSched(t, s),
+                    // Time moved to another core, lent or not.
+                    (7 | 8, _, _, Some(s)) => Op::Configure(S::sched_control_slot(), s, true),
+                    (_, _, _, Some(s)) => Op::UnbindSched(s),
+                    _ => Op::BindNotification(threads[0], None),
+                };
+                w.cored_mut().on = Some(rng.below(CORES) as u8);
+                // A deletion is made by whichever core has a thread
+                // to make it.
+                let cores = if matches!(op, Op::Delete(..)) {
+                    0..CORES
+                } else {
+                    core..core + 1
+                };
+                for core in cores {
+                    if w.call_on(core, &op).is_some() {
+                        break;
+                    }
+                }
+            } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
+                // A signaller that is busy: bits are there before
+                // most receives.
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                let signal = if BY_TRAPS.get() {
+                    Op::SignalAt(bell.1)
+                } else {
+                    Op::Signal(bell.0)
+                };
+                w.call_on(core, &signal);
+            } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
+                // Bound to the notification, to a capability that is
+                // none, or to nothing; now and then a new root, which
+                // forgets it.
+                let thread = threads[rng.below(3)];
+                let op = match rng.below(10) {
+                    0..=4 => Op::BindNotification(thread, Some(bell.1)),
+                    5 => Op::BindNotification(thread, Some(ep)),
+                    6 => Op::SetRoot(thread, slot(a, 5), 1000),
+                    // The notification goes; the walk makes it again
+                    // when it next comes here.
+                    7 if there(&w) => Op::Delete(bell.0, 1000),
+                    7 => Op::Retype {
+                        untyped: S::BOOT_UNTYPED_SLOT,
+                        kind: Kind::Notification,
+                        bits: 0,
+                        dsts: vec![bell.0],
+                    },
+                    _ => Op::BindNotification(thread, None),
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &op);
+            } else if caps && rng.chance(35) && !w.cored().joined.is_waiting(core) {
+                // Capabilities in messages: a call that gives up
+                // to three, copies and gifts mixed and now and then
+                // the same slot twice; a receive that names up to
+                // three of the free slots for those that come; and
+                // a free slot emptied for the next.
+                let room = rooms.map(through);
+                let whole = Give::Copy(Rights::ALL);
+                let root = |index| A { via: None, index };
+                let pool = [
+                    (ep, whole),
+                    (through(free[1]), whole),
+                    (through(slot(c, 0)), whole),
+                    (root(2), Give::Move),
+                    (root(4), Give::Move),
+                    (root(2), whole),
+                    (room[0], Give::Move),
+                    (room[1], Give::Move),
+                    (room[2], Give::Move),
+                    (room[1], whole),
+                    // A page table that is installed is not given
+                    // away: the refusal comes after the receiver
+                    // was asked what it accepts, from the checks of
+                    // the handing over itself.
+                    (
+                        A {
+                            via: Some(5),
+                            index: 0,
+                        },
+                        Give::Move,
+                    ),
+                ];
+                let budget = [1, 2, 4, 4, 1000][rng.below(5)];
+                // (Among cores the caller is the thread the core runs.)
+                let anyone = ObjId(0);
+                let full =
+                    |w: &World, s: SlotRef| w.model.slot_view(s).is_ok_and(|v| v.cap.is_some());
+                let op = match rng.below(13) {
+                    0..=3 => {
+                        let items = (0..[0, 1, 2, 2, 3, 3][rng.below(6)])
+                            .map(|_| pool[rng.below(pool.len())])
+                            .collect();
+                        let into = vec![room[rng.below(3)]];
+                        Op::Call(anyone, ep, items, into, any_accept(&mut rng), budget)
+                    }
+                    4..=7 => {
+                        // The one Reply object is answered through
+                        // first if it holds a caller, and the slots
+                        // made room in as often as not.
+                        let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
+                        if reply.is_some_and(|c| w.model.held_by(c.obj).is_some()) {
+                            w.call_on(core, &Op::Reply(free[1], Vec::new()));
+                        }
+                        for s in rooms {
+                            if full(&w, s) && rng.chance(75) {
+                                w.call_on(core, &Op::Delete(s, 1000));
+                            }
+                        }
+                        // Three slots, each once, from any of them
+                        // on; now and then one of them twice.
+                        let first = rng.below(3);
+                        let mut into: Vec<A> = (0..[1, 2, 3, 3][rng.below(4)])
+                            .map(|i| room[(first + i) % 3])
+                            .collect();
+                        if rng.chance(8) {
+                            into.push(room[first]);
+                            into.truncate(3);
+                        }
+                        Op::Recv(
+                            anyone,
+                            ep,
+                            through(free[1]),
+                            into,
+                            any_accept(&mut rng),
+                            budget,
+                        )
+                    }
+                    8 | 9 => Op::Delete(rooms[rng.below(3)], 1000),
+                    // An answer that carries a capability, and the
+                    // receive after it.
+                    _ => {
+                        let item = pool[rng.below(pool.len())].0;
+                        let until = [0, u64::MAX, w.model.now() + 3][rng.below(3)];
+                        Op::ReplyRecv(through(free[1]), ep, until, Some(item))
+                    }
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                // Whom an answer with a capability is for, and what
+                // slots hold one.
+                let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
+                let caller = reply.and_then(|c| w.model.held_by(c.obj));
+                let caller =
+                    caller.filter(|c| matches!(w.model.wait_of(*c), Some(Wait::Answering { .. })));
+                let had = rooms.map(|s| full(&w, s));
+                let went = w.call_on(core, &op);
+                if let (Op::ReplyRecv(.., Some(_)), Some(c), Some(_)) = (&op, caller, went) {
+                    if w.model.wait_of(c).is_none() {
+                        answered_with[0] += 1;
+                        let landed = had != rooms.map(|s| full(&w, s));
+                        answered_with[1] += u64::from(landed);
+                        // The caller could not take it and is let
+                        // go with the error (C-K4-1).
+                        let refused = matches!(w.model.answer(c), Some(Err(_)));
+                        answered_with[2] += u64::from(refused);
+                    }
+                }
+            } else if !bound
+                && !caps
+                && (hidden != 0 || queued)
+                && rng.chance(match hidden {
+                    0 => 3,
+                    2 => 25,
+                    _ => 40,
+                })
+                && !w.cored().joined.is_waiting(core)
+            {
+                let op = match hidden {
+                    0 => Op::Delete(spare, 1000),
+                    1 => Op::Move(free[0], spare),
+                    2 => Op::Move(spare, free[0]),
+                    _ => Op::Retype {
+                        untyped: S::BOOT_UNTYPED_SLOT,
+                        kind: Kind::Reply,
+                        bits: 0,
+                        dsts: vec![spare],
+                    },
+                };
+                w.cored_mut().on = Some(rng.below(CORES) as u8);
+                if w.call_on(core, &op) == Some(JoinOutcome::Done) {
+                    hidden = (hidden + 1) % 4;
+                }
+            } else if rng.chance(45) && !w.cored().joined.is_waiting(core) {
                 let now = w.model.now();
                 let soon = |rng: &mut Rng| match rng.below(10) {
                     0 => 0,
                     1 => u64::MAX,
                     _ => now + rng.below(6) as u64,
                 };
+                // Where callers wait, a receive only looks more often
+                // than not: one that cannot be met is sent away by a
+                // receive that then has nobody.
                 let op = match rng.below(10) {
-                    0..=3 => Op::CallUntil(ep, soon(&mut rng)),
-                    4..=7 => Op::RecvUntil(ep, through(replies[rng.below(2)]), soon(&mut rng)),
+                    0..=3 if hidden != 2 => Op::CallUntil(ep, soon(&mut rng)),
+                    0..=7 => {
+                        let reply = through(replies[rng.below(2)]);
+                        let until = soon(&mut rng);
+                        let at = if hidden == 2 { through(spare) } else { ep };
+                        let reply = if hidden == 2 {
+                            through(replies[0])
+                        } else {
+                            reply
+                        };
+                        Op::RecvUntil(at, reply, if queued && until % 2 == 0 { 0 } else { until })
+                    }
+                    8 if longs && BY_TRAPS.get() => Op::SendAt(ep),
+                    8 if longs => Op::SendNow(free[0], Vec::new(), 4),
+                    // The answer and the next receive in one entry,
+                    // as a server makes them.
+                    // Mostly through a Reply object that holds a
+                    // caller, where there is one.
+                    8 | 9 if passive || rng.chance(50) => {
+                        let holds = |r: &&SlotRef| {
+                            let cap = w.model.slot_view(**r).ok().and_then(|v| v.cap);
+                            cap.is_some_and(|c| w.model.held_by(c.obj).is_some())
+                        };
+                        let any = replies[rng.below(2)];
+                        let by = match replies.iter().find(holds) {
+                            Some(r) if rng.chance(70) => *r,
+                            _ => any,
+                        };
+                        // As often as not it only looks, and is
+                        // refused when nobody waits.
+                        let until = soon(&mut rng);
+                        Op::ReplyRecv(
+                            through(by),
+                            ep,
+                            if until % 2 == 0 { 0 } else { until },
+                            None,
+                        )
+                    }
                     _ => Op::Reply(replies[rng.below(2)], Vec::new()),
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
-                w.call_on(core, &op);
+                // What a `ReplyRecv` finds: the Reply object holding
+                // a caller, and the server on that caller's time.
+                let server = w.cored().joined.running(core);
+                let serving = match (&op, server) {
+                    (Op::ReplyRecv(by, ..), Some(t)) => {
+                        let slot = replies.iter().find(|r| through(**r) == *by);
+                        let reply = slot.and_then(|r| w.model.slot_view(*r).ok()?.cap);
+                        let held = reply.and_then(|c| w.model.held_by(c.obj));
+                        let lent = w.model.sched_of(t).and_then(|sc| w.model.lent_of(sc));
+                        Some((t, held, lent.is_some()))
+                    }
+                    _ => None,
+                };
+                let only_looks = matches!(op, Op::RecvUntil(_, _, until) if until <= now);
+                match w.call_on(core, &op) {
+                    Some(JoinOutcome::Preempted) if only_looks => looked += 1,
+                    Some(JoinOutcome::Done) if serving.is_some() => {
+                        let Some((t, held, on_lent)) = serving else {
+                            unreachable!()
+                        };
+                        both.0 += 1;
+                        // The answer went, and the receive was made.
+                        let answered = held.is_some_and(|c| {
+                            !matches!(w.model.wait_of(c), Some(Wait::Answering { .. }))
+                        });
+                        both.1 += u64::from(answered);
+                        // A server that gave its caller's time back
+                        // waits for the next with none, or has met
+                        // the next and runs on that one's.
+                        let waits = matches!(w.model.wait_of(t), Some(Wait::Receiving { .. }));
+                        let timeless = w.model.sched_of(t).is_none();
+                        both.2 += u64::from(answered && on_lent && waits && timeless);
+                        both.3 += u64::from(answered && on_lent && !waits && !timeless);
+                    }
+                    Some(JoinOutcome::Refused(Error::NotAccepted)) => long.4 += 1,
+                    Some(JoinOutcome::Refused(Error::NotConfigured)) => long.5 += 1,
+                    _ => {}
+                }
             } else {
                 clock_step(&mut w, &mut rng, &bells);
+            }
+            for (t, was, _) in waits_before.iter().filter(|_| bound) {
+                let Some(Wait::Receiving {
+                    reply,
+                    also: Some(_),
+                    ..
+                }) = was
+                else {
+                    continue;
+                };
+                match (w.model.wait_of(*t), w.model.answer(*t)) {
+                    // Still receiving: unbound, if it listens no more.
+                    (Some(Wait::Receiving { also, .. }), _) => heard.3 += u64::from(also.is_none()),
+                    // Met by a caller, whom the Reply object holds.
+                    (None, _) if w.model.held_by(reply.0).is_some() => heard.2 += 1,
+                    (None, Some(Err(Error::TimedOut))) => heard.5 += 1,
+                    // The notification went, with its last capability.
+                    (None, _) if rang && !there(&w) => heard.4 += 1,
+                    _ => {}
+                }
+            }
+            if w.cored().seen.timed_out > timed_before {
+                let ended = |l: &&ObjId| w.model.wait_of(**l).is_none();
+                fault_lent[5] += timed_lenders.iter().filter(ended).count() as u64;
+            }
+            for (t, was, ran) in waits_before {
+                let is = |x: Option<Wait>, held: bool| match x {
+                    Some(Wait::Calling { fault, .. }) => fault && !held,
+                    Some(Wait::Answering { fault, .. }) => fault && held,
+                    _ => false,
+                };
+                let now = w.model.wait_of(t);
+                let (queued, held) = (is(was, false), is(was, true));
+                if queued && is(now, true) {
+                    fault.0 += 1;
+                }
+                if !held && is(now, true) {
+                    let Some(Wait::Answering { reply, .. }) = now else {
+                        unreachable!()
+                    };
+                    fault_lent[1] += u64::from(w.model.lent_through(reply.0).is_some());
+                    // Its handler was on its reserve: the thread
+                    // whose receive this step was (one that waits
+                    // to receive is on no reserve).
+                    fault_lent[2] += u64::from(queued && reserved.is_some_and(|h| h != t));
+                }
+                if !held && !queued && is(now, true) {
+                    fault.1 += 1;
+                }
+                if (queued || held) && now.is_none() && w.model.answer(t).is_none() {
+                    fault.2 += u64::from(w.model.can_run(t));
+                }
+                if ran && was.is_none() && now.is_none() && !w.model.can_run(t) {
+                    fault.3 += u64::from(w.model.faults_of(t).is_some_and(|(_, n)| n > 0));
+                }
+            }
+            for (t, had) in revokers.into_iter().zip(had) {
+                let stopped = !revoking(&w, t) && !w.model.can_run(t);
+                gave_up += u64::from(stopped && counts(&w, t) != had);
             }
             for id in w.headers.keys().copied().collect::<Vec<_>>() {
                 let id = ObjId(id);
@@ -13340,9 +15906,95 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         w.settle();
         timed_out += w.cored().seen.timed_out;
         words += w.cored().hw.words;
+        long.0 += w.seen.long_copied;
+        long.1 += w.seen.long_from_queue;
+        long.2 += w.seen.long_answered;
+        long.3 += w.seen.long_shared;
+        heard.0 += w.seen.heard_signal;
+        heard.1 += w.seen.heard_at_once;
+        lent.0 += w.seen.lent;
+        lent.1 += w.seen.lent_deep;
+        lent.2 += w.seen.lent_unheld;
+        away += w.seen.lent_away;
+        behind += w.seen.lent_behind;
+        reserve.0 += w.seen.reserve_on;
+        for (sum, one) in reserve.1.iter_mut().zip(w.seen.reserve_did) {
+            *sum += one;
+        }
+        forgot_pages += {
+            let hw = &w.cored().hw;
+            hw.forgets + hw.space_forgets
+        };
+        turns.0 += w.seen.heard_same_core;
+        turns.1 += w.seen.heard_in_turn;
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
+    println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
+    println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
+    println!("faults where time is lent (on lent time, lent to the handler, handler on its reserve, lender's deadline on another core, on the faulter's, a lender timed out over a fault wait): {fault_lent:?}");
+    println!("answers with a capability (to a caller that waited, landed, caller let go with an error): {answered_with:?}");
+    println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
+    println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
+    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
+    println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
+    if only.is_none() && passive && !reserves {
+        assert!(
+            lent.0 > 0
+                && lent.1 > 0
+                && lent.2 > 0
+                && moved > 0
+                && away > 0
+                && behind > 0
+                && forgot_pages > 0,
+            "{lent:?}, moved {moved}, away {away}, behind {behind}, forgotten {forgot_pages}"
+        );
+    }
+    // (With faults the walk spends its steps on those.)
+    if only.is_none() && reserves && !faults {
+        assert!(
+            reserve.0 > 0 && reserve.1.iter().all(|n| *n > 0) && lent.0 > 0,
+            "{reserve:?} {lent:?}"
+        );
+    }
+    if only.is_none() && bound {
+        assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
+        assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");
+        assert!(heard.3 > 0 && heard.4 > 0 && heard.5 > 0, "{heard:?}");
+    }
+    if only.is_none() && faults && passive {
+        let [on_lent, lent_on, reserved, elsewhere, here, timed] = fault_lent;
+        assert!(on_lent > 0 && lent_on > 0 && here > 0, "{fault_lent:?}");
+        assert!(!reserves || reserved > 0, "{fault_lent:?}");
+        assert_eq!(elsewhere, 0, "{fault_lent:?}");
+        assert!(reserves || timed > 0, "{fault_lent:?}");
+    }
+    if only.is_none() && faults {
+        assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
+        assert!(gave_up > 0 && forgot > 0, "{gave_up} {forgot}");
+    }
+    if only.is_none() && CAPS_TOO.get() {
+        assert!(answered_with.iter().all(|n| *n > 0), "{answered_with:?}");
+    }
+    // (With capabilities the walk spends its steps on those.)
+    if only.is_none() && longs && !CAPS_TOO.get() {
+        assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
+        assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
+        assert!(long.4 > 0 && long.5 > 0, "{long:?}");
+    }
+    // Every walk answers and receives in one; with passive servers one
+    // of them then waits with no time of its own.
     if only.is_none() {
+        assert!(both.0 > 0 && both.1 > 0, "{both:?}");
+        assert!(!passive || both.2 > 0, "{both:?}");
+    }
+    // (The walk with a notification has no Reply object to spare.)
+    // (Nor does the walk with faults come to it every time.)
+    if only.is_none() && !bound && !faults && !CAPS_TOO.get() {
+        assert!(looked > 0, "no receive that only looked sent a caller away");
+    }
+    // (The walk with faults spends its steps on those: the two
+    // walks before it are held to these counts.)
+    if only.is_none() && !faults && !bound && !passive && !CAPS_TOO.get() {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
         assert!(words > worlds, "{words}");
@@ -13790,4 +16442,308 @@ fn a_published_page_is_read_and_nothing_else_in_both() {
     assert!(w.kernel.publish(&[5]).is_err());
     assert_eq!(w.kernel.published(), Ok(None));
     assert_eq!([word(&w, 0), word(&w, 1)], [4, 1]);
+}
+
+/// A thread's message buffer (kernel spec §6.1.3) by hand: set, set
+/// again, refused for what is no buffer, counted as a writer of the
+/// frame so that nothing seals it, and given back by a revoke from
+/// above and by the thread's end. After each call the thread's third
+/// slot and the frame's counts are the model's.
+#[test]
+fn a_message_buffer_is_set_kept_and_lost_alike_in_both() {
+    let (mut w, a, _, c, d) = run_world_in(Box::new(World::boot_inner(
+        BIG_BITS, true, true, true, false,
+    )));
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (thread, frame) = (at(a, 0), at(c, 0));
+    let (t, f) = (object(&w, thread), object(&w, frame));
+    let free: Vec<SlotRef> = [c, d]
+        .into_iter()
+        .flat_map(|cnode| (0..CN as u16).map(move |i| at(cnode, i)))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    assert!(free.len() >= 4, "{free:?}");
+    let writers = |w: &World| w.model.frame_writers(f).unwrap();
+    // The world maps the frame to write already.
+    assert_eq!(writers(&w), 1);
+    assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (Some(f), 2));
+    assert_eq!(w.apply(&Op::Seal(frame)), Err("MappingConflict"));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+    assert_eq!(writers(&w), 2);
+    // Not through a capability that only reads, nor one that only
+    // writes; not an address space; not a thread that is none.
+    for (n, rights) in [Rights::READ, Rights::WRITE].into_iter().enumerate() {
+        assert_eq!(w.apply(&Op::Copy(frame, free[n], rights)), Ok(true));
+        assert_eq!(w.apply(&Op::SetBuffer(thread, free[n])), Err("NoRights"));
+    }
+    assert_eq!(w.apply(&Op::SetBuffer(thread, at(a, 4))), Err("WrongKind"));
+    assert_eq!(w.apply(&Op::SetBuffer(frame, frame)), Err("WrongKind"));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[2])), Err("EmptySlot"));
+    // A larger frame is none, and a sealed one.
+    for (bits, dst) in [(13, free[2]), (0, free[3])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Frame,
+            bits,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[2])), Err("WrongKind"));
+    assert_eq!(w.apply(&Op::Seal(free[3])), Ok(true));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[3])), Err("Sealed"));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (Some(f), 2));
+    // A revoke from above takes the thread's copy with the others.
+    assert_eq!(w.apply(&Op::Revoke(frame, 99)), Ok(true));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (None, 1));
+    // Set through a copy, it outlives the copy and goes with the
+    // thread.
+    assert_eq!(w.apply(&Op::Copy(frame, free[0], Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[0])), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(free[0], 9)), Ok(true));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (Some(f), 2));
+    assert_eq!(w.apply(&Op::Unmap(frame)), Ok(true));
+    assert_eq!(w.apply(&Op::Seal(frame)), Err("MappingConflict"));
+    let mut left = 50;
+    while w.model.obj_view(t).unwrap().kind.is_some() {
+        left -= 1;
+        assert!(left > 0, "the thread does not end");
+        w.apply(&Op::Delete(thread, 9)).unwrap();
+    }
+    assert_eq!(writers(&w), 0);
+    assert_eq!(w.apply(&Op::Seal(frame)), Ok(true));
+}
+
+/// What the buffer walks count.
+#[derive(Default, Debug)]
+struct Buffers {
+    set: u64,
+    replaced: u64,
+    lost: u64,
+    refused: std::collections::BTreeMap<&'static str, u64>,
+    sealed_refused: u64,
+}
+
+impl Buffers {
+    fn note(&mut self, had: bool, has: bool, answer: Option<Answer>) {
+        match answer {
+            Some(Ok(_)) => {
+                self.set += 1;
+                self.replaced += u64::from(had);
+            }
+            Some(Err(e)) => *self.refused.entry(e).or_default() += 1,
+            None => self.lost += u64::from(had && !has),
+        }
+    }
+}
+
+fn buffers_of(w: &World) -> Vec<(ObjId, Option<ObjId>)> {
+    w.threads()
+        .into_iter()
+        .map(|t| (t, w.model.thread_buffer(t)))
+        .collect()
+}
+
+/// Message buffers set at random among every other call, without
+/// cores: threads and frames made and destroyed, frames mapped,
+/// sealed and revoked. After each call each thread's third slot and
+/// each frame's count of writers are the model's.
+#[test]
+fn message_buffers_come_and_go_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 8 / PER_WORLD;
+    let mut seen = Buffers::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, ..) = run_world_in(Box::new(World::boot_inner(
+            BIG_BITS, true, true, true, false,
+        )));
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            let before = buffers_of(&w);
+            let had = |t: ObjId| before.iter().any(|(b, f)| *b == t && f.is_some());
+            if rng.chance(25) {
+                let thread = slot_of(&w, &mut rng, Kind::Thread);
+                let frame = slot_of(&w, &mut rng, Kind::Frame);
+                let t = w
+                    .model
+                    .slot_view(thread)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .map(|c| c.obj);
+                let answer = w.apply(&Op::SetBuffer(thread, frame));
+                seen.note(t.is_some_and(had), true, Some(answer));
+            } else {
+                let op = plain_op(&w, &mut rng);
+                let answer = w.apply(&op);
+                if matches!(op, Op::Seal(s) if answer == Err("MappingConflict")
+                && w.model.slot_view(s).ok().and_then(|v| v.cap).is_some_and(|c| {
+                    before.iter().any(|(_, f)| *f == Some(c.obj))
+                })) {
+                    seen.sealed_refused += 1;
+                }
+                for (t, f) in buffers_of(&w) {
+                    seen.note(had(t), f.is_some(), None);
+                }
+                // A thread that is gone lost its buffer with itself.
+                let now = buffers_of(&w);
+                for (t, f) in &before {
+                    if f.is_some() && !now.iter().any(|(n, _)| n == t) {
+                        seen.lost += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{worlds} worlds: {seen:?}");
+    if steps() >= 400_000 {
+        assert!(
+            seen.set > worlds && seen.replaced > 0 && seen.lost > 0,
+            "{seen:?}"
+        );
+        for e in ["NoRights", "WrongKind", "RevokeInProgress"] {
+            assert!(
+                seen.refused.contains_key(e),
+                "never refused with {e}: {seen:?}"
+            );
+        }
+    }
+}
+
+/// The same among three cores beside the joined model: a buffer set
+/// while records of removed mappings are unanswered, and lost to a
+/// revoke another core works on.
+#[test]
+fn three_cores_set_message_buffers_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 16 / PER_WORLD;
+    let mut seen = Buffers::default();
+    let mut busy = 0u64;
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        // Every other world has a sealed page that is run.
+        let mut w = if seed % 2 == 0 {
+            trap_world(Some(true)).0
+        } else {
+            run_world().0
+        };
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            let before = buffers_of(&w);
+            let had = |t: ObjId| before.iter().any(|(b, f)| *b == t && f.is_some());
+            let core = rng.below(CORES);
+            if rng.chance(25) && !w.cored().joined.is_waiting(core) {
+                let thread = slot_of(&w, &mut rng, Kind::Thread);
+                let frame = slot_of(&w, &mut rng, Kind::Frame);
+                let t = w
+                    .model
+                    .slot_view(thread)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .map(|c| c.obj);
+                match w.call_on(core, &Op::SetBuffer(thread, frame)) {
+                    Some(JoinOutcome::Done) => seen.note(t.is_some_and(had), true, Some(Ok(true))),
+                    Some(JoinOutcome::Refused(e)) => {
+                        seen.note(false, false, Some(Err(model_error_name(e))));
+                    }
+                    Some(JoinOutcome::Busy) => busy += 1,
+                    _ => {}
+                }
+            } else {
+                core_step(&mut w, &mut rng);
+                for (t, f) in buffers_of(&w) {
+                    seen.note(had(t), f.is_some(), None);
+                }
+            }
+        }
+        w.settle();
+    }
+    eprintln!("{worlds} worlds: {seen:?}, busy {busy}");
+    if steps() >= 400_000 {
+        assert!(seen.set > worlds && seen.lost > 0, "{seen:?}");
+        assert!(seen.refused.contains_key("Sealed"), "{seen:?}");
+        assert!(
+            busy > 0,
+            "no buffer set while a removed mapping to run lingered"
+        );
+    }
+}
+
+/// Long messages without cores, among every other call (kernel spec
+/// §6.1.3): threads call, receive, answer and send as in
+/// `threads_wait_meet_and_answer_alike_in_both`, each with a message
+/// buffer at first, two of them the same frame, and buffers are set
+/// again and lost to deletes and revokes on the way. Every other
+/// message a thread sends has words beyond the registers. After each
+/// call every buffer holds what the harness says from who met whom.
+#[test]
+fn long_messages_go_from_buffer_to_buffer_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = (steps() / 4) / PER_WORLD;
+    let mut long = (0u64, 0u64, 0u64, 0u64);
+    let mut refused: HashMap<&'static str, u64> = HashMap::new();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, a, b, c) = wait_world();
+        let own = [c, b, a]
+            .into_iter()
+            .flat_map(|cnode| (0..CN as u16).map(move |i| slot(cnode, i)))
+            .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .unwrap();
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts: vec![own],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        for (thread, frame) in [
+            (slot(a, 0), slot(c, 0)),
+            (slot(a, 1), slot(c, 0)),
+            (slot(c, 3), own),
+        ] {
+            assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+        }
+        w.longs = true;
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            // Who sends and answers where the call does not say.
+            w.sender = rng.pick(&w.threads());
+            let op = if rng.chance(4) {
+                Op::SetBuffer(
+                    slot_of(&w, &mut rng, Kind::Thread),
+                    slot_of(&w, &mut rng, Kind::Frame),
+                )
+            } else {
+                any_op(&w, &mut rng)
+            };
+            let sends = matches!(
+                op,
+                Op::Call(..) | Op::SendNow(..) | Op::SendAt(..) | Op::Reply(..)
+            );
+            if let (true, Err(e)) = (sends, w.apply(&op)) {
+                *refused.entry(e).or_default() += 1;
+            }
+        }
+        long.0 += w.seen.long_copied;
+        long.1 += w.seen.long_from_queue;
+        long.2 += w.seen.long_answered;
+        long.3 += w.seen.long_shared;
+    }
+    println!("long messages (copied, from a queue, answers, in a shared frame): {long:?}; refused {refused:?}");
+    if steps() >= 400_000 {
+        assert!(long.0 > worlds / 4 && long.1 > 0 && long.2 > 0, "{long:?}");
+        assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
+        for name in ["NotAccepted", "NotConfigured"] {
+            assert!(refused.contains_key(name), "never refused with {name}");
+        }
+    }
 }

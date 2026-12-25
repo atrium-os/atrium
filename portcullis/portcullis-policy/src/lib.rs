@@ -194,6 +194,22 @@ pub struct WorkerRule {
     /// with the desktop for the same 64 slots.
     #[serde(default)]
     pub concurrent: Option<usize>,
+    /// How many descriptors past its stdio a caller of this rule may hand
+    /// the worker, which finds them at fd 3, 4, ... (the GPU broker's
+    /// minted device for an executor). Zero unless the rule says so; never
+    /// more than jaild passes on.
+    #[serde(default)]
+    pub descriptors: usize,
+}
+
+impl WorkerRule {
+    /// The rule for a request whose caller the rule's `callers` did not
+    /// vouch for (a decoder or fetcher any entitled app may ask for):
+    /// `descriptors` is a promise about the rule's named callers alone.
+    pub fn without_descriptors(mut self) -> Self {
+        self.descriptors = 0;
+        self
+    }
 }
 
 /// Check one `(name, colour)` persona entry.
@@ -1175,7 +1191,20 @@ impl Policy {
         }
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        toml::from_str(&text).map_err(io::Error::other)
+        let policy: Self = toml::from_str(&text).map_err(io::Error::other)?;
+        policy.check_worker_rules().map_err(io::Error::other)?;
+        Ok(policy)
+    }
+
+    /// A rule that lets callers pass descriptors names system services
+    /// only: portcullisd does not look at what a descriptor is, so an app
+    /// must never be such a caller.
+    pub fn check_worker_rules(&self) -> Result<(), String> {
+        match self.workers.iter().find(|(_, r)| r.descriptors > 0 && !r.caller_apps.is_empty()) {
+            Some((app, _)) => Err(format!(
+                "workers.\"{app}\": descriptors with caller_apps; only system services may pass descriptors")),
+            None => Ok(()),
+        }
     }
 
     /// Persist the system policy: root-owned, 0644, atomically.
@@ -1451,6 +1480,12 @@ run_as = "_navpage"
         assert!(!p.workers[ui].per_instance, "one uid for all unless asked");
         let q: Policy = toml::from_str("[workers.\"org.atrium.navigator.page\"]\ncallers = [\"_limen\"]\nrun_as = \"_navpage\"\nper_instance = true\n").unwrap();
         assert!(q.worker_rule_for("org.atrium.navigator.page", "_limen", None).unwrap().per_instance);
+        assert_eq!(q.workers["org.atrium.navigator.page"].descriptors, 0, "no descriptor past stdio unless the rule says so");
+        let g: Policy = toml::from_str("[workers.\"org.atrium.aqueduct.gpu-direct\"]\ncallers = [\"_aqueduct-gpu\"]\nrun_as = \"_aqueduct-gpu-app\"\ndescriptors = 1\n").unwrap();
+        assert_eq!(g.workers["org.atrium.aqueduct.gpu-direct"].descriptors, 1);
+        assert!(g.check_worker_rules().is_ok());
+        let bad: Policy = toml::from_str("[workers.\"org.example.w\"]\ncaller_apps = [\"org.example.app\"]\nrun_as = \"_w\"\ndescriptors = 1\n").unwrap();
+        assert!(bad.check_worker_rules().is_err(), "an app must not be a caller that passes descriptors");
     }
 
     #[test]
@@ -1971,6 +2006,7 @@ mod kani_proofs {
             run_as: "_navui".into(),
             per_instance: false,
             concurrent: None,
+            descriptors: 0,
         };
         let mut caller_buf: [u8; 10] = kani::any();
         let caller = bounded_ascii_str(&mut caller_buf);

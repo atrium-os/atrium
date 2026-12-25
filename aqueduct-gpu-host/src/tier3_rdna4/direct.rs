@@ -761,7 +761,7 @@ mod hw {
         copy_image_dst_extent, decode_ext_dyn_state3, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
-        execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
+        charge_blit_budget, execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
         has_push_ring_space, image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
         map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
         pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
@@ -772,7 +772,7 @@ mod hw {
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
         rt_wave27_multibounce_opt_enabled, rt_wave31_bvh_spill_enabled, serialize_as_bytes,
         serialized_as_byte_size,
-        should_use_query_pool_staging_slab, spirv_has_early_fragment_tests,
+        should_use_query_pool_staging_slab, spirv_has_early_fragment_tests, spirv_writes_memory,
         stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
@@ -833,7 +833,8 @@ mod hw {
             ImageFormat as CmdImageFormat, ImageUsage, ImageViewType, MAX_ARRAY_LAYERS,
             SW_MODE_64KB_2D, SW_MODE_LINEAR,
         },
-        dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
+        dispatch_indirect as raw_dispatch_indirect, emit_dispatch_at as raw_emit_dispatch_at,
+        emit_dispatch_direct_only,
         graphics::{
             draw, BlendAttachmentState, ColorAttachment, ColorFormat, CompareOp, CullMode,
             DepthBiasState,
@@ -845,10 +846,50 @@ mod hw {
         Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
     use atrium_rdna4_compiler::{
-        compile as compile_rdna4, compile_with as compile_rdna4_with,
-        compile_with_fp16 as compile_rdna4_with_fp16, vertex_fetch, Abi, Binary,
-        Options as CompilerOptions, RtSbtConfig,
+        compile_with as raw_compile_with, compile_with_fp16 as raw_compile_with_fp16,
+        vertex_fetch, Abi, Binary, Options as CompilerOptions, RtSbtConfig,
     };
+    use crate::tier3_rdna4::target;
+
+    // The compiler and dispatch entry points, for this worker's GPU
+    // (`target`): GFX12 as before, or GFX10.3 on the RDNA2 iGPU.
+
+    fn targeted(o: &CompilerOptions) -> CompilerOptions {
+        CompilerOptions { target: target::get(), ..o.clone() }
+    }
+
+    fn compile_rdna4(f: &atrium_gir::Function) -> Result<Binary, atrium_rdna4_compiler::Error> {
+        raw_compile_with(f, &targeted(&CompilerOptions::default()))
+    }
+
+    fn compile_rdna4_with(
+        f: &atrium_gir::Function,
+        o: &CompilerOptions,
+    ) -> Result<Binary, atrium_rdna4_compiler::Error> {
+        raw_compile_with(f, &targeted(o))
+    }
+
+    fn compile_rdna4_with_fp16(
+        f: &atrium_gir::Function,
+        o: &CompilerOptions,
+        mask: u8,
+    ) -> Result<Binary, atrium_rdna4_compiler::Error> {
+        raw_compile_with_fp16(f, &targeted(o), mask)
+    }
+
+    fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) -> Result<(), String> {
+        if target::is_gfx10() {
+            return atrium_rdna4_cmd::gfx10::emit_dispatch_at(b, d, start)
+                .map_err(|e| format!("gfx1036 dispatch refused: {}", e.0));
+        }
+        raw_emit_dispatch_at(b, d, start);
+        Ok(())
+    }
+
+    fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), String> {
+        target::require_gfx12("an indirect dispatch")?;
+        raw_dispatch_indirect(b, d).map_err(|e| e.to_string())
+    }
     use atrium_rdna4_rt::ACCEL_HEADER_BYTES;
     use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
     use sha2::{Digest, Sha256};
@@ -858,6 +899,10 @@ mod hw {
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
     fn wgp_mode_enabled() -> bool {
+        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        if target::is_gfx10() {
+            return false;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_WGP_MODE")
@@ -867,6 +912,10 @@ mod hw {
     }
 
     fn wave64_enabled() -> bool {
+        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        if target::is_gfx10() {
+            return false;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_WAVE64")
@@ -921,6 +970,10 @@ mod hw {
     }
 
     fn ps_wave64_enabled() -> bool {
+        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        if target::is_gfx10() {
+            return false;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_PS_WAVE64")
@@ -1033,7 +1086,24 @@ mod hw {
         })
     }
 
+    /// Bring-up: with `RDNA4_DIRECT_DUMP=1`, print each submitted IB and
+    /// each shader upload to stderr as `DUMP <kind> <tag> <hex dwords>`
+    /// for offline decoding (the worker runs in capability mode, so it
+    /// cannot open files of its own).
+    fn debug_dump(kind: &str, tag: u64, dwords: &[u32]) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("RDNA4_DIRECT_DUMP").is_some()) {
+            return;
+        }
+        let mut line = format!("DUMP {kind} {tag:x}");
+        for w in dwords {
+            line.push_str(&format!(" {w:08x}"));
+        }
+        eprintln!("{line}");
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
+        b.set_gfx10(target::is_gfx10());
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())
@@ -1086,6 +1156,13 @@ mod hw {
                 .map(|v| v != "0")
                 .unwrap_or(true)
         })
+    }
+
+    /// FP16 colour exports (EXP COMPR) and RB+ on gfx1036; on unless
+    /// `ATRIUM_RDNA2_FP16_EXPORT=0` (for timing the 32-bit exports).
+    fn gfx10_fp16_export_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA2_FP16_EXPORT").map(|v| v != "0").unwrap_or(true))
     }
 
     fn ps_fma_mix_enabled() -> bool {
@@ -1243,6 +1320,9 @@ mod hw {
         kind: DirectImageKind,
         pitch_bytes: u32,
         tiled_64kb: bool,
+        /// The swizzle the image was allocated with; every descriptor,
+        /// colour target and copy of it uses this value.
+        sw_mode: u32,
         dcc: bool,
         logical_bytes: u64,
         layout: ImageLayoutInfo,
@@ -1625,6 +1705,12 @@ mod hw {
         }
 
         fn alloc_exec_code(&mut self, code: &[u32]) -> Result<(Option<Bo<'static>>, u64), String> {
+            let r = self.alloc_exec_code_inner(code)?;
+            debug_dump("code", r.1, code);
+            Ok(r)
+        }
+
+        fn alloc_exec_code_inner(&mut self, code: &[u32]) -> Result<(Option<Bo<'static>>, u64), String> {
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
             if bytes.is_empty() {
                 return Err("compiled shader binary is empty".into());
@@ -1880,6 +1966,7 @@ mod hw {
                 ps_writes_depth: false,
                 ps_writes_sample_mask: false,
                 ps_early_fragment_tests: false,
+                ps_writes_memory: false,
                 ps_uses_kill: false,
                 ps_primitive_id: false,
                 vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
@@ -1925,8 +2012,9 @@ mod hw {
             if self.fast_clear_pipeline.is_some() {
                 return Ok(());
             }
+            // GFX10.3 has no 16-bit colour exports here yet (EXP COMPR).
             let (vs_func, ps_func) = build_fast_clear_gir();
-            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, 0, true)?;
+            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, 0, !target::is_gfx10())?;
             self.fast_clear_pipeline = Some(entry);
             Ok(())
         }
@@ -2879,12 +2967,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target write layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc))
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode)) = tiled_plane {
                 if dst_x.checked_add(w).is_none_or(|e| e > t_w)
                     || dst_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -2928,6 +3016,7 @@ mod hw {
                     bpp,
                     surface_bytes,
                     dcc,
+                    sw_mode,
                     dst_x,
                     dst_y,
                     w,
@@ -3079,12 +3168,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target read layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc))
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode)) = tiled_plane {
                 if src_x.checked_add(w).is_none_or(|e| e > t_w)
                     || src_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -3101,6 +3190,7 @@ mod hw {
                     bpp,
                     surface_bytes,
                     dcc,
+                    sw_mode,
                     src_x,
                     src_y,
                     w,
@@ -3559,6 +3649,7 @@ mod hw {
                 1,
                 layer_bytes,
                 false,
+                SW_MODE_64KB_2D,
                 x,
                 y,
                 w,
@@ -3624,6 +3715,7 @@ mod hw {
                 1,
                 layer_bytes,
                 false,
+                SW_MODE_64KB_2D,
                 x,
                 y,
                 w,
@@ -3707,6 +3799,7 @@ mod hw {
                 1,
                 layer_bytes,
                 false,
+                SW_MODE_64KB_2D,
                 x,
                 y,
                 w,
@@ -3809,7 +3902,7 @@ mod hw {
                 } else {
                     t.kind
                 };
-                if kind.bytes_per_pixel() != t.kind.bytes_per_pixel() {
+                if !kind.view_fits_image(t.kind) {
                     return Err(format!(
                         "image view {id} format bpp mismatches backing image {}",
                         view.image_id.raw()
@@ -3941,11 +4034,7 @@ mod hw {
                         view.layer_count,
                         t.depth,
                     )?;
-                let sw_mode = if t.tiled_64kb {
-                    SW_MODE_64KB_2D
-                } else {
-                    SW_MODE_LINEAR
-                };
+                let sw_mode = t.sw_mode;
                 return Ok(ImageDescSource {
                     va,
                     width: t.width,
@@ -4008,11 +4097,7 @@ mod hw {
             } else {
                 (ImageViewType::Tex2D, t.array_layers)
             };
-            let sw_mode = if t.tiled_64kb {
-                SW_MODE_64KB_2D
-            } else {
-                SW_MODE_LINEAR
-            };
+            let sw_mode = t.sw_mode;
             Ok(ImageDescSource {
                 va: t.gpu_va(),
                 width: t.width,
@@ -4081,6 +4166,11 @@ mod hw {
                 .collect()
         }
 
+        /// How long a submission waits out the driver's EBUSY, and the
+        /// pause between tries.
+        const SUBMIT_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(70);
+        const SUBMIT_BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
         fn submit_ib(&mut self, dwords: &[u32], engine: u32, require_gfx: bool) -> Result<(), String> {
             if self.device_lost {
                 return Err("RDNA4 direct device lost after prior GPU timeout".into());
@@ -4088,6 +4178,7 @@ mod hw {
             if dwords.is_empty() {
                 return Ok(());
             }
+            debug_dump("ib", u64::from(engine), dwords);
             self.write_cmd_bo_dwords(dwords)?;
             let fence_val = self
                 .next_fence
@@ -4096,8 +4187,12 @@ mod hw {
             self.next_fence = fence_val;
             let (_, cmd_bo, _) = self.cmd_bo.as_ref().expect("cmd_bo populated");
             let n_dwords = u32::try_from(dwords.len()).map_err(|_| "IB dword count overflow")?;
-            self.vm
-                .submit_multi(
+            // EBUSY is the driver holding this client back for a while (its
+            // app or person caused a reset, or the device is recovering),
+            // not a failure of this work: wait a little longer than the
+            // driver's minute.
+            crate::broker::wait_out_busy(Self::SUBMIT_BUSY_WAIT, Self::SUBMIT_BUSY_PAUSE, || {
+                self.vm.submit_multi(
                     cmd_bo,
                     n_dwords,
                     engine,
@@ -4106,7 +4201,8 @@ mod hw {
                     &[(&*self.sync, fence_val)],
                     SUBMIT_DEADLINE_NS,
                 )
-                .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
+            })
+            .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
             if let Err(e) = self.sync.wait(fence_val, WAIT_TIMEOUT_MS) {
                 self.device_lost = true;
                 return Err(format!("sync.wait failed (device lost): {e}"));
@@ -4263,6 +4359,7 @@ mod hw {
             bpp: u32,
             surface_bytes: u64,
             dcc: bool,
+            sw_mode: u32,
             x: u32,
             y: u32,
             w: u32,
@@ -4342,7 +4439,7 @@ mod hw {
                 base_array_layer: 0,
                 byte_size: Some(surface_bytes),
                 allow_storage: !detile,
-                sw_mode: SW_MODE_64KB_2D,
+                sw_mode,
                 samples: 1,
                 dcc,
                 swizzle_override: None,
@@ -4388,7 +4485,7 @@ mod hw {
                     scratch,
                 },
                 [0; 3],
-            );
+            )?;
             blob.cs_partial_flush();
             blob.acquire_all();
             blob.pad(8);
@@ -4406,6 +4503,7 @@ mod hw {
             bpp: u32,
             surface_bytes: u64,
             dcc: bool,
+            sw_mode: u32,
             src_x: u32,
             src_y: u32,
             w: u32,
@@ -4420,6 +4518,7 @@ mod hw {
                 bpp,
                 surface_bytes,
                 dcc,
+                sw_mode,
                 src_x,
                 src_y,
                 w,
@@ -4457,6 +4556,7 @@ mod hw {
             bpp: u32,
             surface_bytes: u64,
             dcc: bool,
+            sw_mode: u32,
             dst_x: u32,
             dst_y: u32,
             w: u32,
@@ -4507,6 +4607,7 @@ mod hw {
                 bpp,
                 surface_bytes,
                 dcc,
+                sw_mode,
                 dst_x,
                 dst_y,
                 w,
@@ -4631,6 +4732,7 @@ mod hw {
             if caps.va_size == 0 {
                 return Err("GPU reported zero VA size".into());
             }
+            target::set(target::for_isa(caps.isa_family)?)?;
             let gpu_box = Box::new(gpu);
             let vm = gpu_box
                 .create_vm()
@@ -5481,6 +5583,18 @@ mod hw {
                     } else {
                         t.gpu_va()
                     };
+                    // The gfx1036 CB writes a tiled colour target as
+                    // SW_64KB_R_X: the image must have been allocated so.
+                    if target::is_gfx10()
+                        && t.tiled_64kb
+                        && t.sw_mode != atrium_rdna4_cmd::descriptors::SW_MODE_GFX10_64KB_R_X
+                    {
+                        return Err(format!(
+                            "colour attachment {} is tiled with swizzle {}, not SW_64KB_R_X",
+                            cid.raw(),
+                            t.sw_mode
+                        ));
+                    }
                     color_atts.push(ColorAttachment {
                         va: att_va,
                         width: t.width,
@@ -5590,7 +5704,7 @@ mod hw {
                                 matches!(
                                     t.kind,
                                     DirectImageKind::Color { cb_format, .. }
-                                        if cb_format.prefers_fp16_export()
+                                        if !target::is_gfx10() && cb_format.prefers_fp16_export()
                                 )
                             })
                         });
@@ -5657,7 +5771,7 @@ mod hw {
                             if let Some(t) = st.targets.get(cid) {
                                 if let DirectImageKind::Color { cb_format, .. } = t.kind {
                                     let bit = 1u8 << (i as u8);
-                                    if cb_format.prefers_fp16_export() {
+                                    if !target::is_gfx10() && cb_format.prefers_fp16_export() {
                                         fp16_mask |= bit;
                                     } else if matches!(
                                         cb_format,
@@ -6154,6 +6268,7 @@ mod hw {
                         if let DirectImageKind::Color { cb_format, .. } = t.kind {
                             if cb_format.prefers_fp16_export()
                                 && (fs_f32_output_mask & (1u8 << (orig as u8))) != 0
+                                && (!target::is_gfx10() || gfx10_fp16_export_enabled())
                             {
                                 fp16_mask |= 1u8 << (phys as u8);
                             }
@@ -6175,7 +6290,7 @@ mod hw {
                 );
             }
             let want_ps_wave64 = ps_wave64_enabled();
-            let want_ps_fma_mix = ps_fma_mix_enabled() && fp16_mask != 0;
+            let want_ps_fma_mix = ps_fma_mix_enabled() && fp16_mask != 0 && !target::is_gfx10();
             let cached_variant = {
                 let p = st
                     .graphics_pipelines
@@ -6276,6 +6391,7 @@ mod hw {
             gfx_state.ps_lds_bytes = ps_lds_bytes;
             gfx_state.ps_scratch = ps_scratch;
             gfx_state.ps_fp16_export_mask = fp16_mask;
+            log::debug!("pixel shader colour exports: fp16 mask {fp16_mask:#x}, gfx10 {}", target::is_gfx10());
             gfx_state.ps_col_export_comps = ps_col_export_comps;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
             gfx_state.ps_sched_tune = ps_sched_tune_enabled();
@@ -6508,6 +6624,8 @@ mod hw {
             let mut comp_has_work = false;
             let mut comp_flushed = false;
             let mut comp_wrote_image = false;
+            // CPU blit work this submit (direct_wave_a::charge_blit_budget).
+            let mut blit_texels: u64 = 0;
             type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>, bool, bool);
             let mut last_compute_state: Option<ComputeStateKey> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
@@ -8189,7 +8307,7 @@ mod hw {
                                         scratch,
                                     },
                                     [0; 3],
-                                );
+                                )?;
                             }
                             last_compute_state = Some(state_key);
                             if abi.descriptor_table
@@ -8230,7 +8348,7 @@ mod hw {
                                         scratch,
                                     },
                                     base,
-                                );
+                                )?;
                                 comp_blob.cs_partial_flush();
                                 comp_blob.acquire_l1();
                                 last_compute_state = None;
@@ -9313,9 +9431,9 @@ mod hw {
                         if src_kind.is_bc() || dst_kind.is_bc() {
                             return Err("Blit does not support block-compressed formats".into());
                         }
-                        if sbpp != dbpp {
-                            return Err("Blit incompatible pixel bpp".into());
-                        }
+                        // Any pair Vulkan allows converts (direct_wave_a::blit_conversion).
+                        let _ = sbpp;
+                        crate::tier3_rdna4::direct_wave_a::blit_conversion(src_kind, dst_kind)?;
                         let src_effective = src_depth.max(src_layers);
                         let dst_effective = dst_depth.max(dst_layers);
                         for reg in &regions {
@@ -9364,6 +9482,10 @@ mod hw {
                                 if dz_min == dz_max || sz0 == sz1 {
                                     continue;
                                 }
+                                // Each destination slice reads one or two
+                                // whole source slices (a 2D source once).
+                                let src_reads = if src_depth == 1 { 1 } else { 2 * u64::from(dz_max - dz_min) };
+                                charge_blit_budget(&mut blit_texels, sw, sh, src_reads, reg, dw_img, dh_img, u64::from(dz_max - dz_min), filter)?;
                                 let cached_2d_src = if src_depth == 1 {
                                     Some(
                                         st.read_target_subresource_rect(
@@ -9462,6 +9584,11 @@ mod hw {
                                 if sz0 > sz1 || dz0 > dz1 || sz1 > 1 || dz1 > 1 {
                                     return Err("Blit 3D Z slice out of range for 2D image".into());
                                 }
+                                if reg.src_layer_count != reg.dst_layer_count {
+                                    return Err("Blit src and dst layer counts differ".into());
+                                }
+                                let n = u64::from(reg.src_layer_count);
+                                charge_blit_budget(&mut blit_texels, sw, sh, n, reg, dw_img, dh_img, n, filter)?;
                                 for layer_off in 0..reg.src_layer_count {
                                     let src_layer = reg.src_base_layer + layer_off;
                                     let dst_layer = reg.dst_base_layer + layer_off;
@@ -9637,7 +9764,7 @@ mod hw {
                                         dst_kind,
                                         DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
                                     ),
-                                    sw_mode: if t.tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
+                                    sw_mode: t.sw_mode,
                                     samples: t.samples,
                                     dcc: t.dcc,
                                     swizzle_override: None,
@@ -9755,7 +9882,7 @@ mod hw {
                                         scratch,
                                     },
                                     [0; 3],
-                                );
+                                )?;
                                 last_compute_state = None;
                                 comp_has_work = true;
                                 comp_flushed = false;
@@ -10672,7 +10799,7 @@ mod hw {
                                 scratch,
                             },
                             [0; 3],
-                        );
+                        )?;
                         last_compute_state = None;
                         comp_has_work = true;
                         comp_flushed = false;
@@ -10966,25 +11093,22 @@ mod hw {
             vs_func,
             attrs,
             ps_primitive_id,
-            &CompilerOptions {
+            &targeted(&CompilerOptions {
                 rt_wave31_bvh_spill: want_w31_spill,
                 inline_push_constants: want_inline_push,
                 robust_buffer_access,
                 ..CompilerOptions::default()
-            },
+            }),
         )
         .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
         isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);
         Ok((vs_bin, vs_input_len))
     }
 
-    impl Backend for Rdna4DirectBackend {
-        fn identity(&self) -> BackendId {
-            BACKEND_ID
-        }
-
-        fn caps(&self) -> u64 {
-            HandshakeResponse::CAPS_COMPUTE
+    impl Rdna4DirectBackend {
+        /// Everything the direct backend can offer; `target::offered_caps`
+        /// trims it to what this worker's GPU generation honours.
+        const ALL_CAPS: u64 = HandshakeResponse::CAPS_COMPUTE
                 | HandshakeResponse::CAPS_SPIRV_UPLOAD
                 | HandshakeResponse::CAPS_CHECKED_COMPUTE
                 | HandshakeResponse::CAPS_CHECKED_GRAPHICS
@@ -11003,7 +11127,16 @@ mod hw {
                 | HandshakeResponse::CAPS_SHADER_I8_I16_DOT
                 | HandshakeResponse::CAPS_EXTENDED_CMDS
                 | HandshakeResponse::CAPS_BC_FORMATS
-                | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS
+                | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS;
+    }
+
+    impl Backend for Rdna4DirectBackend {
+        fn identity(&self) -> BackendId {
+            target::backend_id()
+        }
+
+        fn caps(&self) -> u64 {
+            target::offered_caps(Self::ALL_CAPS, target::get())
         }
 
         fn max_frame_bytes(&self) -> u32 {
@@ -11015,7 +11148,7 @@ mod hw {
         }
 
         fn profile(&self) -> aqueduct_gpu::BackendProfile {
-            aqueduct_gpu::BackendProfile::for_backend(BACKEND_ID, true)
+            aqueduct_gpu::BackendProfile::for_backend(target::backend_id(), true)
         }
 
         fn allocate_memory(&self, _size: u64, _mem_type_index: u8) -> [u8; 32] {
@@ -11452,6 +11585,16 @@ mod hw {
             let samples = footprint.samples;
             let pitch_bytes = footprint.pitch_bytes;
             let tiled_64kb = footprint.tiled_64kb;
+            let footprint_sw_mode = footprint.sw_mode;
+            log::debug!(
+                "image {} {}x{} format {} usage {:#x}: swizzle {}",
+                id.raw(),
+                req.width,
+                req.height,
+                req.format,
+                req.usage,
+                footprint_sw_mode
+            );
             let layout = footprint.layout;
             let logical_bytes = layout.total_bytes;
             let alloc_sz = footprint.alloc_bytes;
@@ -11464,7 +11607,9 @@ mod hw {
             } else {
                 alloc_sz
             };
+            // gfx1036 has no colour DCC yet.
             let want_color_dcc = dcc_enabled()
+                && !target::is_gfx10()
                 && tiled_64kb
                 && samples == 1
                 && matches!(kind, DirectImageKind::Color { .. });
@@ -11611,6 +11756,7 @@ mod hw {
                     kind,
                     pitch_bytes,
                     tiled_64kb,
+                    sw_mode: footprint_sw_mode,
                     dcc,
                     logical_bytes,
                     layout,
@@ -11663,10 +11809,7 @@ mod hw {
             }
             if req.format != 0 {
                 let vk = vk_format_to_image_kind(req.format)?;
-                if vk.is_bc() != t.kind.is_bc()
-                    || vk.block_extent() != t.kind.block_extent()
-                    || vk.block_bytes() != t.kind.block_bytes()
-                {
+                if !vk.view_fits_image(t.kind) {
                     return Err("image view format bpp or block extent incompatible with backing image".into());
                 }
                 if vk.desc_format().is_none() && vk.depth_format().is_none() {
@@ -12039,6 +12182,7 @@ mod hw {
                     (vbo, vs_bin.abi, vs_bin.scratch_dwords, None, lm, bs)
                 };
             base_state.ps_early_fragment_tests = spirv_has_early_fragment_tests(fs);
+            base_state.ps_writes_memory = spirv_writes_memory(fs);
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
                 (0, want_ps_wave64, false, default_mrt_remap),
@@ -12154,6 +12298,16 @@ mod hw {
                 .targets
                 .get_mut(&image_id)
                 .ok_or_else(|| format!("unknown share image {}", image_id.raw()))?;
+            // A gfx1036 image is tiled only when its client marked it
+            // device-private; sharing one would hand out a layout the reader
+            // takes for linear.
+            if target::is_gfx10() && t.sw_mode != SW_MODE_LINEAR {
+                return Err(format!(
+                    "image {} is tiled (swizzle {}) and cannot be shared",
+                    image_id.raw(),
+                    t.sw_mode
+                ));
+            }
             if t.share_fd.is_none() {
                 let guard = t
                     .storage
@@ -12184,6 +12338,17 @@ mod hw {
         fn present(&self, image_id: ResourceId, surface_id: u64, frame_id: u64) {
             if let Ok(mut st) = self.state() {
                 if let Some(t) = st.targets.get_mut(&image_id) {
+                    // A presented image goes to another process, which
+                    // takes it for linear: a tiled one is not presented,
+                    // whatever bits its client set.
+                    if target::is_gfx10() && t.sw_mode != SW_MODE_LINEAR {
+                        log::warn!(
+                            "present of image {} refused: it is tiled (swizzle {})",
+                            image_id.raw(),
+                            t.sw_mode
+                        );
+                        return;
+                    }
                     t.present_count = t.present_count.saturating_add(1);
                 }
             }
@@ -12210,7 +12375,9 @@ mod hw {
             if st.device_lost {
                 return Err("RDNA4 direct device lost after prior GPU timeout".into());
             }
-            let maybe_fast_gfx = commands.len() >= 2
+            // The fast path's prototype draw emits GFX12 state only.
+            let maybe_fast_gfx = !target::is_gfx10()
+                && commands.len() >= 2
                 && u16::from_le_bytes([commands[0], commands[1]]) == FrameOp::BeginRenderPass.as_u16();
             if maybe_fast_gfx {
                 if let Ok(plan) = plan_direct_graphics(
@@ -13317,6 +13484,14 @@ mod tests {
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { compare_enable: 1, compare_op: 9, ..base_samp.clone() }).is_err());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 4.0, ..base_samp.clone() }).is_ok());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 17.0, ..base_samp.clone() }).is_err());
+        // Infinite LOD bounds are legal and clamp; NaN is refused.
+        assert_eq!(
+            build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: f32::NEG_INFINITY, max_lod: f32::INFINITY, ..base_samp.clone() }),
+            build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: 0.0, max_lod: 17.0, ..base_samp.clone() }),
+        );
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: 0.0, max_lod: f32::INFINITY, ..base_samp.clone() }).is_ok());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: f32::NAN, ..base_samp.clone() }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_lod: f32::NAN, ..base_samp.clone() }).is_err());
         let white_border = build_sampler_desc_from_payload(&SamplerCreatePayload {
             address_modes: [3, 3, 3],
             border_color: 5,
@@ -14949,6 +15124,90 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(dst_rgba, vec![150, 150, 60, 255]);
+    }
+
+    #[test]
+    fn blit_converts_between_pixel_sizes() {
+        use super::super::direct_wave_a::{blit_conversion, execute_blit_region_pixels_filtered, BlitConversion, ImageBlitRegion};
+        let kind = |vk: u32| super::super::direct_wave_a::vk_format_to_image_kind(vk).unwrap();
+        let (rgba32f, srgb8, rgba8u, rgba16u, rgba8s, d32) = (kind(109), kind(43), kind(41), kind(95), kind(42), kind(126));
+        let reg = |s: i32, d: i32| ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [0, 0, s, s],
+            dst_mip: 0,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, d, d],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
+        };
+        // RGBA32F (16 bytes) to 8-bit sRGB (4 bytes), the game engine's
+        // case: 1.0 and 0.0 exact, linear 0.5 to sRGB 188.
+        let px: Vec<u8> = [1.0f32, 0.0, 0.5, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        for filter in [0, 1] {
+            let (_, _, w, h, out) = execute_blit_region_pixels_filtered(
+                &px, 1, 1, 1, 1, 4, &reg(1, 1), Some(rgba32f), Some(srgb8), filter,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!((w, h), (1, 1));
+            assert_eq!(out, vec![255, 0, 188, 255], "filter {filter}");
+        }
+        // A 2x downscale from 2x2 RGBA32F, filtered, into one sRGB texel.
+        let px4: Vec<u8> = [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let (_, _, _, _, out) = execute_blit_region_pixels_filtered(
+            &px4, 2, 2, 1, 1, 4, &reg(2, 1), Some(rgba32f), Some(srgb8), 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out, vec![188, 188, 188, 255], "the average of the four, 0.5 each");
+        // Integers widen and narrow (saturating) within one signedness.
+        let (_, _, _, _, wide) = execute_blit_region_pixels_filtered(
+            &[1, 2, 255, 4], 1, 1, 1, 1, 8, &reg(1, 1), Some(rgba8u), Some(rgba16u), 0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(wide, vec![1, 0, 2, 0, 255, 0, 4, 0]);
+        let (_, _, _, _, narrow) = execute_blit_region_pixels_filtered(
+            &[0x34, 0x12, 9, 0, 0, 0, 0xff, 0xff], 1, 1, 1, 1, 4, &reg(1, 1), Some(rgba16u), Some(rgba8u), 0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(narrow, vec![255, 9, 0, 255]);
+        // The pairs Vulkan forbids are refused, not copied as bytes.
+        assert_eq!(blit_conversion(rgba32f, srgb8), Ok(BlitConversion::Float));
+        assert!(blit_conversion(rgba8u, rgba8s).is_err());
+        assert!(blit_conversion(rgba8u, srgb8).is_err());
+        assert!(blit_conversion(d32, rgba32f).is_err());
+        assert_eq!(blit_conversion(d32, d32), Ok(BlitConversion::Raw));
+        // The per-submit budget: a 4K full-screen linear blit and an 8192²
+        // mip chain fit; 16384² linear downscales fit twice, not three times.
+        use super::super::direct_wave_a::{charge_blit_budget, BLIT_TEXEL_BUDGET};
+        let mut used = 0;
+        let r = |s: i32, d: i32| ImageBlitRegion { src_bounds: [0, 0, s, s], dst_bounds: [0, 0, d, d], ..reg(1, 1) };
+        charge_blit_budget(&mut used, 3840, 2160, 1, &ImageBlitRegion { dst_bounds: [0, 0, 3840, 2160], ..r(1, 1) }, 3840, 2160, 1, 1).unwrap();
+        let mut used = 0;
+        let mut s = 8192;
+        while s > 1 {
+            charge_blit_budget(&mut used, s as u32, s as u32, 1, &r(s, s / 2), (s / 2) as u32, (s / 2) as u32, 1, 1).unwrap();
+            s /= 2;
+        }
+        assert!(used < BLIT_TEXEL_BUDGET / 5, "{used}");
+        let mut used = 0;
+        // 2^29 each: the budget holds exactly two.
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap();
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap();
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap_err();
+        // A destination rectangle outside the image costs nothing beyond its source read.
+        let mut used = 0;
+        charge_blit_budget(&mut used, 4, 4, 1, &ImageBlitRegion { dst_bounds: [-100, -100, 0, 0], ..r(4, 4) }, 4, 4, 1, 0).unwrap();
+        assert_eq!(used, 16);
     }
 
     #[test]
@@ -17508,6 +17767,7 @@ mod tests {
             ps_writes_depth: false,
             ps_writes_sample_mask: false,
             ps_early_fragment_tests: false,
+            ps_writes_memory: false,
             ps_uses_kill: false,
             ps_primitive_id: false,
             vs_base_vertex_sgpr_offset: Some(0),

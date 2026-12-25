@@ -82,3 +82,88 @@ fn gfx12_only_ops_are_refused() {
         assert_eq!(name10(n), None, "{n}");
     }
 }
+
+/// Storage images (load, store, array store, atomics, compare-exchange)
+/// compile for gfx1036 as MIMG with GFX10.3 names, device-scope loads and
+/// returning atomics set GLC, and LLVM's gfx1036 disassembler agrees.
+#[test]
+fn storage_images_compile_for_gfx1036() {
+    use atrium_gir::*;
+    let mut f = Function {
+        name: "img10".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [8, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let lid = f.new_value(Ty::I32);
+    let c0 = f.new_value(Ty::I32);
+    let c1 = f.new_value(Ty::I32);
+    let c7 = f.new_value(Ty::I32);
+    let coord = f.new_value(Ty::V(Scalar::I32, 2));
+    let coord3 = f.new_value(Ty::V(Scalar::I32, 3));
+    let texel = f.new_value(Ty::V(Scalar::F32, 4));
+    let prev = f.new_value(Ty::I32);
+    let mx = f.new_value(Ty::I32);
+    let cas = f.new_value(Ty::I32);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LocalIndex) }),
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(c7), op: Op::Const(7) }),
+        Node::Inst(Inst { result: Some(coord), op: Op::Construct(vec![lid, c0]) }),
+        Node::Inst(Inst { result: Some(coord3), op: Op::Construct(vec![lid, c0, c1]) }),
+        Node::Inst(Inst {
+            result: Some(texel),
+            op: Op::ImageLoad { image: (0, 1), coord, dim: ImageDim::Dim2D, sample: None, lod: None },
+        }),
+        Node::Inst(Inst { result: None, op: Op::ImageStore { image: (0, 2), coord: coord3, texel, dim: ImageDim::Dim2DArray } }),
+        Node::Inst(Inst { result: None, op: Op::Barrier }),
+        Node::Inst(Inst { result: Some(prev), op: Op::ImageAtomic { op: AtomicOp::Add, image: (0, 3), coord, val: c1, dim: ImageDim::Dim2D } }),
+        Node::Inst(Inst { result: Some(mx), op: Op::ImageAtomic { op: AtomicOp::UMax, image: (0, 3), coord, val: prev, dim: ImageDim::Dim2D } }),
+        Node::Inst(Inst { result: Some(cas), op: Op::ImageAtomicCompareExchange { image: (0, 3), coord, expected: mx, desired: c7, dim: ImageDim::Dim2D } }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c0, cas) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    let o = Options { target: Target::Gfx1036, ..Default::default() };
+    let b = atrium_rdna4_compiler::compile_with(&f, &o).expect("storage images compile for gfx1036");
+    let ops = decode("img10", &b.code);
+    for want in ["IMAGE_LOAD", "IMAGE_STORE", "IMAGE_ATOMIC_ADD", "IMAGE_ATOMIC_UMAX", "IMAGE_ATOMIC_CMPSWAP"] {
+        assert!(ops.contains(&want), "no {want} in {ops:?}");
+    }
+    let mut at = 0;
+    while at < b.code.len() {
+        let d = RDNA2.decode(&b.code[at..]).unwrap();
+        let fld = |k: &str| d.fields.iter().find(|(f, _)| *f == k).map(|(_, v)| *v);
+        match d.inst {
+            "IMAGE_STORE" => assert_eq!(fld("DIM"), Some(5), "2D array store"),
+            "IMAGE_ATOMIC_ADD" | "IMAGE_ATOMIC_UMAX" => {
+                assert_eq!(fld("GLC"), Some(1), "{} returns", d.inst);
+                assert_eq!(fld("DMASK"), Some(1));
+            }
+            "IMAGE_ATOMIC_CMPSWAP" => {
+                assert_eq!(fld("GLC"), Some(1));
+                assert_eq!(fld("DMASK"), Some(3));
+            }
+            _ => {}
+        }
+        let lit = d.fields.iter().any(|(f, v)| matches!(*f, "SRC0" | "SRC1" | "SRC2" | "SSRC0" | "SSRC1") && *v == 255);
+        at += d.words + usize::from(lit);
+    }
+    if let Some(text) = llvm_mc(&b.code) {
+        assert!(!text.contains("warning") && !text.contains("invalid"), "llvm-mc gfx1036 rejects\n{text}");
+        assert!(text.contains("image_atomic_cmpswap") && text.contains("dim:SQ_RSRC_IMG_2D_ARRAY"), "\n{text}");
+    }
+}
+

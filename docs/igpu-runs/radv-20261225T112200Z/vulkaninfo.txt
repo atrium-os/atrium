@@ -1,0 +1,6 @@
+	deviceName         = AMD Radeon AI PRO R9700 (RADV GFX1201)
+	driverInfo         = Mesa 26.2.4-1ubuntu1
+	deviceName         = AMD Ryzen 9 9900X 12-Core Processor (RADV RAPHAEL_MENDOCINO)
+	driverInfo         = Mesa 26.2.4-1ubuntu1
+	deviceName         = llvmpipe (LLVM 22.1.8, 256 bits)
+	driverInfo         = Mesa 26.2.4-1ubuntu1 (LLVM 22.1.8)

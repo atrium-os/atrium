@@ -172,6 +172,24 @@ struct Args {
     /// a buffer triggers a real differential certification (render on both
     /// tiers, compare). Replaces `--trust-tiers`; mutually exclusive with it.
     auto_certify: bool,
+    /// `--cpu-share PERCENT`: the share of one processor this executor
+    /// may use, as a bundle's `[resources] cpu` states it; the CPU backend
+    /// draws with that many whole processors. A jailed worker reads it
+    /// from its own bundle's manifest.
+    cpu_share: Option<u32>,
+}
+
+/// The CPU share in the manifest of the bundle this program was started
+/// from (`<bundle>/bin/<program>`), which in a jail is its root.
+fn own_bundle_share() -> Option<u32> {
+    let exe = std::env::current_exe().ok()?;
+    let manifest = exe.parent()?.parent()?.join("atrium.toml");
+    // A manifest is a few kilobytes; one that is not is not read.
+    let size = std::fs::metadata(&manifest).ok()?.len();
+    if size > 1 << 20 {
+        return None;
+    }
+    aqueduct_gpu_host::share::manifest_share(&std::fs::read_to_string(manifest).ok()?)
 }
 
 fn parse_args() -> Result<Args> {
@@ -189,6 +207,7 @@ fn parse_args() -> Result<Args> {
     let mut calibrate = false;
     let mut trust_tiers = false;
     let mut auto_certify = false;
+    let mut cpu_share: Option<u32> = None;
     let mut iter: Box<dyn Iterator<Item = String>> = Box::new(std::env::args().skip(1));
     // Installed as `aqueduct-gpu-worker` (the per-app jail's entry,
     // which portcullisd starts with no arguments): a Tier-2 worker on
@@ -197,6 +216,18 @@ fn parse_args() -> Result<Args> {
     if worker_named("aqueduct-gpu-rdna4-worker") {
         transport = Transport::Stdin;
         backend = BackendKind::Rdna4;
+    } else if worker_named(DIRECT_WORKER) {
+        // The jail's entry for a worker that drives the GPU itself: the
+        // broker minted its device descriptor and portcullisd put it at
+        // fd 3. The jail has no GPU node to fall back on, so say so here
+        // rather than fail later on a path that is not there.
+        if !is_device(3) {
+            anyhow::bail!("{DIRECT_WORKER}: fd 3 is not a device; the broker must pass a minted GPU descriptor \
+                           (AQUEDUCT_GPU_WORKER_DEVICE=minted)");
+        }
+        std::env::set_var("ATRIUM_GPU_DEVICE_FD", "3");
+        transport = Transport::Stdin;
+        backend = BackendKind::Rdna4Direct;
     } else if worker_named("aqueduct-gpu-worker") {
         let compiler = std::env::current_exe().ok()
             .map(|e| e.with_file_name("atrium-spv-compile"))
@@ -217,6 +248,10 @@ fn parse_args() -> Result<Args> {
                 socket = Some(PathBuf::from(
                     iter.next().ok_or_else(|| anyhow!("--socket needs an argument"))?
                 ));
+            }
+            // The broker's own setting, read by `worker_device`.
+            "--worker-device" => {
+                iter.next().ok_or_else(|| anyhow!("--worker-device needs an argument"))?;
             }
             "--transport" => {
                 let v = iter.next().ok_or_else(|| anyhow!("--transport needs an argument"))?;
@@ -242,6 +277,10 @@ fn parse_args() -> Result<Args> {
             "--backend" => {
                 let v = iter.next().ok_or_else(|| anyhow!("--backend needs an argument"))?;
                 backend = BackendKind::from_str(&v)?;
+            }
+            "--cpu-share" => {
+                let v = iter.next().ok_or_else(|| anyhow::anyhow!("--cpu-share needs a percentage"))?;
+                cpu_share = Some(v.parse().map_err(|_| anyhow::anyhow!("--cpu-share {v}: not a percentage"))?);
             }
             "--tier2" => {
                 tier2 = true;
@@ -377,7 +416,22 @@ fn parse_args() -> Result<Args> {
         calibrate,
         trust_tiers,
         auto_certify,
+        cpu_share,
     })
+}
+
+/// The entry name of a jailed worker that drives the GPU directly.
+const DIRECT_WORKER: &str = "aqueduct-gpu-direct-worker";
+
+/// Whether `fd` is open on a character device.
+fn is_device(fd: std::os::fd::RawFd) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    // SAFETY: the descriptor is only borrowed for one fstat; a closed
+    // number makes `try_clone_to_owned` fail.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    borrowed.try_clone_to_owned().ok()
+        .and_then(|owned| std::fs::File::from(owned).metadata().ok())
+        .is_some_and(|m| m.file_type().is_char_device())
 }
 
 fn worker_named(name: &str) -> bool {
@@ -394,11 +448,25 @@ fn worker_args() -> Vec<String> {
     while let Some(a) = it.next() {
         if a == "--transport" { it.next(); continue; }
         if a == "--socket" { it.next(); continue; }
+        if a == "--worker-device" { it.next(); continue; }
         out.push(a);
     }
     out.push("--transport".into());
     out.push("stdin".into());
     out
+}
+
+/// `--worker-device minted|cpu`: the broker's choice of what its workers
+/// draw with, where a service file states it (a service's environment
+/// takes only a few keys). It goes before `AQUEDUCT_GPU_WORKER_DEVICE`.
+fn worker_device() -> Option<String> {
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--worker-device" {
+            return it.next();
+        }
+    }
+    None
 }
 
 /// Build the [`Tier2Registry`] from a base [`LoaderConfig::production`]
@@ -619,16 +687,41 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .init();
 
+    // `--drawing [SOCKET]`: what the running broker's workers draw with,
+    // as it wrote it beside its socket.
+    let mut asked = std::env::args().skip(1);
+    if asked.next().as_deref() == Some("--drawing") {
+        let socket = asked.next().unwrap_or_else(|| "/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock".into());
+        let file = std::path::Path::new(&socket)
+            .parent()
+            .map(|dir| dir.join(aqueduct_gpu_host::broker::DRAWING_FILE))
+            .ok_or_else(|| anyhow::anyhow!("{socket}: no directory"))?;
+        let said = std::fs::read_to_string(&file)
+            .map_err(|e| anyhow::anyhow!("no GPU broker has said what it draws with ({}: {e})", file.display()))?;
+        print!("{said}");
+        return Ok(());
+    }
+
     let args = parse_args()?;
     // The broker builds no backend and parses no client data.
     if args.transport == Transport::Broker {
-        let launch = aqueduct_gpu_host::broker::WorkerLaunch::from_env(worker_args())?;
+        let launch = aqueduct_gpu_host::broker::WorkerLaunch::from_settings(worker_args(), worker_device())?;
         return aqueduct_gpu_host::broker::run(&args.socket, launch);
     }
     log::info!(
         "aqueduct-gpu-host starting (backend: {:?}, tier2: {})",
         args.backend, args.tier2,
     );
+    let share = args.cpu_share.or_else(|| {
+        (worker_named("aqueduct-gpu-worker") || worker_named("aqueduct-gpu-rdna4-worker"))
+            .then(own_bundle_share)
+            .flatten()
+    });
+    let threads = aqueduct_gpu_host::share::settle(share);
+    match share {
+        Some(percent) => log::info!("cpu share {percent}%: drawing with {threads} thread(s)"),
+        None => log::info!("no cpu share stated: drawing with {threads} thread(s)"),
+    }
 
     // Build the registry up front (when --tier2): both the
     // listener and the Tier2Backend point at the same Arc, so

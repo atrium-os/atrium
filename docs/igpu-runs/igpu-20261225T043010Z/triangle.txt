@@ -1,0 +1,52 @@
+ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+gfx queue check (stage 9b): passed (0); offered to clients
+4: VM fd 23, queue fd 28: shader 0x100000000, IB 0x100001000, out 0x100002000
+7: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+22: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+22: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+22: VS 0x100003000, PS 0x100003400, target 0x100004000, debug 0x100008000, rings 0x18000000 (10752 KiB); 431 dwords of PM4
+PASS: 22 GLSL triangle: the draw completes on the gfx queue (completion ok after 0 ms)
+22: pipeline statistics: PS inv 640 clip prims 1 clip inv 1 VS inv 3 GS inv 1 GS prims 0 IA prims 1 IA verts 3 HS inv 0 DS inv 0 CS inv 0
+22: |................................|
+22: |................................|
+22: |................................|
+22: |................................|
+22: |........################........|
+22: |..........##############........|
+22: |...........############.........|
+22: |............###########.........|
+22: |.............##########.........|
+22: |..............########..........|
+22: |................######..........|
+22: |.................####...........|
+22: |..................###...........|
+22: |...................##...........|
+22: |................................|
+22: |................................|
+PASS: 22 GLSL triangle: every pixel inside is the colour, every pixel outside untouched (inside 0/600 wrong, outside 0/3368 wrong, edge pixels lit 40, pixel (32,24) 0xff00ffff want 0xff00ffff; first wrong (-1,-1) 0 want 0)
+23: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+23: VS 0x100003000, PS 0x100003400, target 0x100004000, debug 0x100008000, rings 0x18000000 (10752 KiB); 435 dwords of PM4
+PASS: 23 colour triangle: the draw completes on the gfx queue (completion ok after 0 ms)
+23: pipeline statistics: PS inv 640 clip prims 1 clip inv 1 VS inv 3 GS inv 1 GS prims 0 IA prims 1 IA verts 3 HS inv 0 DS inv 0 CS inv 0
+23: |................................|
+23: |................................|
+23: |................................|
+23: |................................|
+23: |........################........|
+23: |..........##############........|
+23: |...........############.........|
+23: |............###########.........|
+23: |.............##########.........|
+23: |..............########..........|
+23: |................######..........|
+23: |.................####...........|
+23: |..................###...........|
+23: |...................##...........|
+23: |................................|
+23: |................................|
+PASS: 23 colour triangle: every pixel inside is the interpolated colour (within 3/255), every pixel outside untouched (inside 0/600 wrong, outside 0/3368 wrong, edge pixels lit 40, pixel (32,24) 0xff365b6e want 0xff365b6e; first wrong (-1,-1) 0 want 0)
+si_client_test: 32 passed, 0 failed: PASS
+ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+unloaded

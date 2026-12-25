@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * fe/queue.rs — queue fds on the RDNA2 node, made with QUEUE_CREATE on a VM
- * fd. A compute queue is a kernel compute queue of its own on MEC1
+ * fd. A compute queue (or the graphics queue, ME pipe 0 queue 0, which
+ * runs IBs and fences the same way) is a kernel compute queue of its own on MEC1
  * (rdna2_hq.c); its QUEUE_SUBMIT is one IB at a VA of the queue's VM, run
  * under its VMID, then a fence. A copy queue (where the device offers one,
  * rdna2_fe_copy_on) shares the kernel's SDMA0 ring; its QUEUE_SUBMIT is a
@@ -32,6 +33,7 @@
 
 use super::syncobj::SyncObj;
 use super::vm::Vm;
+use super::account::{Charge, Cost};
 use super::{Dev, ObjCount, check, sys};
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
@@ -102,6 +104,8 @@ pub struct Queue {
     copy: bool,
     vm: FileRef<Vm>,
     state: SxLock<QState>,
+    /// On the VM's account: a minted client holds at most its queue quota.
+    _charge: Charge,
     _count: ObjCount,
 }
 
@@ -421,7 +425,9 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         return Err(EINVAL);
     }
     let copy = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_COPY as u32;
-    if (a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy) || a.priority != 0 {
+    // The graphics queue runs IBs and fences as a compute queue does; only its HQD differs.
+    let gfx = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_GFX as u32;
+    if (a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy && !gfx) || a.priority != 0 {
         return Err(EINVAL);
     }
     if a.flags & sys::ATRIUM_GPU_QUEUE_FLAG_USER_MODE as u32 != 0 {
@@ -437,12 +443,19 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     if copy && !unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
         return Err(EINVAL); // not offered on this device (QUERY_CAPS does not list it)
     }
+    // SAFETY: plain read of a device flag.
+    if gfx && !unsafe { sys::rdna2_fe_gfx_on(dev.raw()) } {
+        return Err(EINVAL); // likewise
+    }
+    let charge = Charge::take(vm.account(), Cost { bytes: 0, queues: 1, vms: 0, objs: 1 })?;
+    // A reset this queue's work causes is charged to its app (rdna2_recover.c).
+    let (blame, uid) = vm.account().map_or((0, super::account::NO_UID), |a| (a.blame, a.uid));
     let mut err: c_int = 0;
     // SAFETY: plain read of a counter, before the queue can run anything.
     let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
     // SAFETY: plain calls, `vm` held for the queue's life; NULL with err set on failure.
     let hw = NonNull::new(unsafe {
-        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), &mut err) }
+        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), blame, uid, &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, blame, uid, &mut err) }
     })
     .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
     let q = Box::new(
@@ -461,6 +474,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
                 lost: false,
                 seqno: 0,
             }),
+            _charge: charge,
             _count: ObjCount::new(dev, sys::RDNA2_FE_QUEUE as u32),
         },
         M_WAITOK,

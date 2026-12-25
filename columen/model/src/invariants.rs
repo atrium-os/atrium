@@ -280,13 +280,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 continue;
             };
             let holder = self.objs.get(usize::from(r.cnode.0));
-            // A thread holds two capabilities of its own, to its address
-            // space and to its root CNode: plain leaves that a revoke
-            // from above reaches. The second may be the last to its
-            // CNode, and so a zombie.
+            // A thread holds three capabilities of its own, to its
+            // address space, to its root CNode and to its message
+            // buffer: plain leaves that a revoke from above reaches.
+            // The second may be the last to its CNode, and so a zombie.
+            // The third names ordinary memory of one page that nothing
+            // seals: the kernel writes it (kernel spec §6.1.3).
             let own_kind = match r.index {
                 0 => cap.kind == Kind::AddressSpace && !s.zombie,
                 1 => cap.kind == Kind::CNode,
+                2 => {
+                    cap.kind == Kind::Frame
+                        && !s.zombie
+                        && cap.rights == Rights::READ.union(Rights::WRITE)
+                        && self.objs.get(usize::from(cap.obj.0)).is_some_and(|f| {
+                            !f.device
+                                && !f.published
+                                && !f.sealed
+                                && f.bits == crate::state::FRAME_BITS
+                        })
+                }
                 _ => false,
             };
             let in_thread = holder.and_then(|o| o.kind) == Some(Kind::Thread)
@@ -836,6 +849,96 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// A lent SchedContext and the Reply objects it is lent through
+    /// (kernel spec §6.2): the chain from the SchedContext is as long
+    /// as its depth says, every Reply object in it names the
+    /// SchedContext and holds a caller that waits for its answer
+    /// there, and a Reply object that names a SchedContext is in
+    /// that one's chain.
+    /// A thread and its reserve name each other; a reserve is bound
+    /// to its thread or to nobody and is never lent; a thread that
+    /// has one is not left with no time and no wait; and a thread
+    /// that waits to receive does not hold it (kernel spec §6.2b).
+    fn check_reserve(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let Some((other, born)) = o.reserve else {
+            return Ok(());
+        };
+        let Some(x) = self.objs.get(usize::from(other.0)) else {
+            return bad;
+        };
+        let (thread, t, sched, s) = match (o.kind, x.kind) {
+            (Some(Kind::Thread), Some(Kind::SchedContext)) => (id, o, other, x),
+            (Some(Kind::SchedContext), Some(Kind::Thread)) => (other, x, id, o),
+            _ => return bad,
+        };
+        if x.born != born || x.reserve != Some((id, o.born)) {
+            return bad;
+        }
+        if s.lent.is_some() || s.depth != 0 || s.sched.is_some_and(|(b, _)| b != thread) {
+            return bad;
+        }
+        let on = t.sched.is_some_and(|(b, _)| b == sched);
+        if t.caps != 0 && !t.dying && t.sched.is_none() && t.wait.is_none() {
+            return bad;
+        }
+        if on && matches!(t.wait, Some(crate::wait::Wait::Receiving { .. })) {
+            return bad;
+        }
+        Ok(())
+    }
+
+    fn check_lent(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let is_sched = o.kind == Some(Kind::SchedContext);
+        let is_reply = o.kind == Some(Kind::Reply);
+        if (!is_sched && !is_reply && o.lent.is_some())
+            || (!is_reply && o.outer.is_some())
+            || (!is_sched && o.depth != 0)
+        {
+            return bad;
+        }
+        let chain = |sched: ObjId, s: &Obj| -> Option<(usize, bool)> {
+            let (mut found, mut has) = (0usize, false);
+            let mut at = s.lent;
+            while let Some((reply, born)) = at {
+                let r = self.objs.get(usize::from(reply.0))?;
+                let named = r.kind == Some(Kind::Reply)
+                    && r.born == born
+                    && r.lent == Some((sched, s.born));
+                let (caller, stamp) = r.holds?;
+                let c = self.objs.get(usize::from(caller.0))?;
+                let waits = c.born == stamp
+                    && matches!(c.wait, Some(Wait::Answering { reply: at, .. }) if at == (reply, born));
+                if !named || !waits || found >= usize::from(crate::MAX_LEND_DEPTH) {
+                    return None;
+                }
+                found = found.saturating_add(1);
+                has |= reply == id;
+                at = r.outer;
+            }
+            Some((found, has))
+        };
+        if is_sched {
+            let Some((found, _)) = chain(id, o) else {
+                return bad;
+            };
+            if found != usize::from(o.depth) || (o.lent.is_some() && o.caps == 0) {
+                return bad;
+            }
+        }
+        if let (true, Some((sched, born))) = (is_reply, o.lent) {
+            let Some(s) = self.objs.get(usize::from(sched.0)) else {
+                return bad;
+            };
+            let live = s.kind == Some(Kind::SchedContext) && s.born == born;
+            if !live || !chain(sched, s).is_some_and(|(_, has)| has) {
+                return bad;
+            }
+        }
+        Ok(())
+    }
+
     /// A thread and its SchedContext name each other; a thread's revoke
     /// is a revoke in progress that names the thread, and the thread can
     /// run.
@@ -863,6 +966,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return bad;
             }
         }
+        self.check_lent(id, o)?;
+        self.check_reserve(id, o)?;
         // A deadline is a waiting thread's, for as long as it waits
         // (kernel spec §8.1), whatever it waits in.
         // And the count at which a SchedContext that is out of time
@@ -920,6 +1025,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
+        if !is_thread && (o.fault_at.is_some() || o.faults != 0 || o.bound_at.is_some() || o.heard)
+        {
+            return bad;
+        }
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
             || (!holder && o.holds.is_some())
         {
@@ -940,7 +1049,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some(wait) = o.wait {
             let sound = match wait {
                 Wait::Calling { ep, .. } => exists(ep, Kind::Endpoint),
-                Wait::Receiving { ep, reply, .. } => exists(ep, Kind::Endpoint) && held_by(reply),
+                // A notification it listens to holds it, as one it
+                // waits at would.
+                Wait::Receiving {
+                    ep, reply, also, ..
+                } => {
+                    exists(ep, Kind::Endpoint)
+                        && held_by(reply)
+                        && also.is_none_or(|(n, _)| {
+                            exists(n, Kind::Notification)
+                                && self.objs.get(usize::from(n.0 .0)).is_some_and(|n| {
+                                    n.holds == Some((id, o.born)) && n.signalled == 0
+                                })
+                        })
+                }
                 Wait::Answering { reply, .. } => held_by(reply),
                 // The notification holds this thread and has no bits:
                 // a thread waits only at an empty word.
@@ -955,6 +1077,29 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !sound || !o.started || o.caps == 0 || o.revoking.is_some() {
                 return bad;
             }
+            // A thread that waits for its fault to be heard sends and
+            // takes no capability, no word beyond the registers, and
+            // has no deadline (kernel spec §4.3a).
+            let plain = match wait {
+                Wait::Calling {
+                    fault: true,
+                    items,
+                    into,
+                    long,
+                    ..
+                } => items.iter().all(Option::is_none) && into.iter().all(Option::is_none) && !long,
+                Wait::Answering {
+                    fault: true, into, ..
+                } => into.iter().all(Option::is_none),
+                _ => true,
+            };
+            let fault = matches!(
+                wait,
+                Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. }
+            );
+            if !plain || (fault && o.until.is_some()) {
+                return bad;
+            }
         }
         // Only a notification somebody still names has bits.
         if o.signalled != 0 && (o.kind != Some(Kind::Notification) || o.caps == 0) {
@@ -965,6 +1110,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 t.kind == Some(Kind::Thread)
                     && t.born == born
                     && match t.wait {
+                        Some(Wait::Receiving {
+                            also: Some((n, _)), ..
+                        }) if o.kind == Some(Kind::Notification) => n == (id, o.born),
                         Some(Wait::Receiving { reply, .. } | Wait::Answering { reply, .. }) => {
                             o.kind == Some(Kind::Reply) && reply == (id, o.born)
                         }
@@ -1226,7 +1374,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
                 continue;
             }
-            if count(Access::Write, false) != Some(o.cpu_writers)
+            // A thread's message buffer is written by the kernel and
+            // counts as one mapping to write (kernel spec §6.1.3).
+            let buffers = (0..OBJS)
+                .filter_map(|n| u16::try_from(n).ok())
+                .filter(|n| self.thread_buffer(ObjId(*n)) == Some(id))
+                .count();
+            let written = count(Access::Write, false)
+                .zip(u32::try_from(buffers).ok())
+                .and_then(|(maps, buffers)| maps.checked_add(buffers));
+            if written != Some(o.cpu_writers)
                 || count(Access::Write, true) != Some(o.dma_writers)
                 || count(Access::Exec, false) != Some(o.executors)
             {

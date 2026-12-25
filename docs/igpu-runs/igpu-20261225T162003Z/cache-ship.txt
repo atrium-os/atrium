@@ -1,0 +1,19 @@
+MD5 (/boot/atrium/atrium_gpu_amd_rdna2.ko) = 8f1222a4f6a25f1d7c837a2aa11858e7
+PASS: 1 host writes reach the shader (1000 rounds run of 1000, 0 with stale words, first -1)
+PASS: 2 freed pages come back clean (300 rounds of 300 x 16 pages, 0 pages read not 0, first round -1)
+PASS: 3 FEATURES_V1 has CACHE_ISOLATED (features 0xe0)
+PASS: 4 a killed queue's dirty lines stay away (20 rounds of 20 x 16 pages, 0 pages read not 0, first round -1)
+PASS: 5 a client killed in a reset leaves the GPU up (3 rounds of 3, parked 0)
+si_cache: PASS
+si-cache exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_resets_ok: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.gl2_parked_pages: 0
+recover: asked for (sysctl recover); resetting GFX under 3 open compute queue(s)
+recover: done in 293 ms (reset 1); unlanded work fails with EIO, queues run on
+recover: asked for (sysctl recover); resetting GFX under 3 open compute queue(s)
+recover: done in 294 ms (reset 2); unlanded work fails with EIO, queues run on
+recover: asked for (sysctl recover); resetting GFX under 3 open compute queue(s)
+recover: done in 295 ms (reset 3); unlanded work fails with EIO, queues run on
+unloaded

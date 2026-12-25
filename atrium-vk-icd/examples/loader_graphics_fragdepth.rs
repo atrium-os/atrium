@@ -12,11 +12,12 @@
 //! Left half: depth 0.25 < 0.5 -> passes -> green.
 //! Right half: depth 0.75 < 0.5 is false -> fails -> stays clear.
 //!
-//! gl_Position.z is 0 everywhere, so WITHOUT honouring
-//! gl_FragDepth the interpolated depth (0 < 0.5) would pass
-//! everywhere and the whole triangle would be green.  The
-//! right-half being black proves the shader-written depth drove
-//! a late depth test.
+//! gl_Position.z is 0.65 - 0.3 t, so the interpolated depth is the
+//! other way round: it FAILS on the left (above 0.5) and PASSES on the
+//! right. Both directions are checked: the left must be drawn although
+//! its interpolated depth fails (what an early Z test would get wrong),
+//! and the right must be rejected although its interpolated depth
+//! passes. Without gl_FragDepth the halves swap colours.
 
 use ash::vk;
 use ash::vk::Handle;
@@ -57,7 +58,6 @@ fn build_vs() -> Vec<u8> {
     let out_t = b.variable(ptr_out_f32, None, StorageClass::Output, None);
     b.decorate(out_t, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(0)]);
     let c_zero = b.constant_bit32(i32_ty, 0u32);
-    let c_zero_f = b.constant_bit32(f32_ty, 0.0f32.to_bits());
     let c_one_f = b.constant_bit32(f32_ty, 1.0f32.to_bits());
     let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
     b.begin_block(None).unwrap();
@@ -65,7 +65,13 @@ fn build_vs() -> Vec<u8> {
     let t = b.load(f32_ty, None, in_t, None, vec![]).unwrap();
     let px = b.composite_extract(f32_ty, None, pos, vec![0]).unwrap();
     let py = b.composite_extract(f32_ty, None, pos, vec![1]).unwrap();
-    let pos4 = b.composite_construct(vec4, None, vec![px, py, c_zero_f, c_one_f]).unwrap();
+    // z = 0.65 - 0.3 t: above 0.5 left of t = 0.5, below it to the right,
+    // and 0.05 at the far vertex (t = 2), so nothing is depth-clipped.
+    let c_a = b.constant_bit32(f32_ty, 0.65f32.to_bits());
+    let c_b = b.constant_bit32(f32_ty, 0.3f32.to_bits());
+    let bt = b.f_mul(f32_ty, None, c_b, t).unwrap();
+    let pz = b.f_sub(f32_ty, None, c_a, bt).unwrap();
+    let pos4 = b.composite_construct(vec4, None, vec![px, py, pz, c_one_f]).unwrap();
     let dst = b.access_chain(ptr_out_vec4, None, pv_var, vec![c_zero]).unwrap();
     b.store(dst, pos4, None, vec![]).unwrap();
     b.store(out_t, t, None, vec![]).unwrap();

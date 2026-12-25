@@ -19,6 +19,7 @@
 #include <sys/rman.h>
 #include <sys/callout.h>
 #include <sys/_task.h>
+#include <sys/taskqueue.h>
 #include <sys/sx.h>
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -29,6 +30,9 @@
 
 #define RDNA2_HQ_PIPES	4
 #define RDNA2_HQ_QUEUES	8
+/* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
+#define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
+#define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
 
 #define RDNA2_IP_NBASE	8
 /* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
@@ -40,6 +44,7 @@ struct rdna2_ip_ver {
 };
 struct rdna2_ip_info {
 	struct rdna2_ip_ver gc, mp0, mp1, sdma0, mmhub, osssys, hdp, nbif, dmu, vcn;
+	struct rdna2_ip_ver smuio;
 	uint32_t	nips;
 };
 int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
@@ -112,7 +117,18 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
-	struct rdna2_hq		*hq_live[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES];
+	struct rdna2_hq		*hq_live[RDNA2_HQ_SLOTS];
+	/*
+	 * The graphics side (rdna2_hq.c): the ME runs (me_on), the KIQ that
+	 * maps its queue, the clear-state page RLC_CSIB names (kept until
+	 * detach), one graphics queue at a time (gq_owner), and whether its
+	 * HQD would not stop (gq_bad: a GPU reset is owed).
+	 */
+	bool			me_on;
+	struct rdna2_hq		*kiq;
+	void			*csb_page;
+	struct rdna2_hq		*gq_owner;
+	bool			gq_bad;
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -120,10 +136,11 @@ struct rdna2_softc {
 	 * in the slot's GART window on its first use and kept until detach,
 	 * so the window never points at freed memory (rdna2_hq.c).
 	 */
-	void			*hq_page[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES][4];
+	void			*hq_page[RDNA2_HQ_SLOTS][4];
 	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
 	bool			fe_on;
 	struct cdev		*fe_cdev;
+	struct cdev		*fe_ctl_cdev;	/* atrium-gpuNctl */
 	void			*fe_state;	/* the Rust front-end's */
 	volatile u_int		fe_objs[RDNA2_FE_NKINDS]; /* open, by kind */
 	volatile uint32_t	fe_fault_vmids;
@@ -141,7 +158,64 @@ struct rdna2_softc {
 	bool			gpu_dead;
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
+	/*
+	 * GL2 write-back and invalidate for freed client pages (rdna2_fe.c
+	 * fe_gl2_sync): flushes are numbered as they start (gl2_started) and
+	 * gl2_done is the last to finish; one runs at a time (gl2_busy).
+	 * A thread in a free batch (gl2_batch_td) queues its BOs on
+	 * gl2_batch and frees them after one flush. BOs whose flush could
+	 * not run (a reset in progress, or a flush timed out, which asks for
+	 * one) wait on gl2_parked, freed by the next good flush (fe_task) or
+	 * successful recovery, or once the device is dead with bus mastering
+	 * off. gpu_resets_ok counts recoveries that succeeded, each ending
+	 * with its own GL2 flush.
+	 */
+	struct mtx		gl2_mtx;
+	struct sx		kiq_sx;		/* making the KIQ */
+	u_int			gl2_started;
+	u_int			gl2_done;
+	bool			gl2_busy;
+	struct thread		*gl2_batch_td;
+	void			*gl2_batch;
+	void			*gl2_parked;
+	u_long			gl2_parked_pages;
+	u_int			gpu_resets_ok;
+	/*
+	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
+	 * gfx_holds is 0 the SMU may power GFX down; every path that touches
+	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
+	 */
+	bool			gfxoff_on;
+	int			gfxoff_cg;	/* clock gating with it */
+	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
+	u_int			gfx_holds;	/* gfx_sx */
+	struct sx		gfx_sx;
+	struct timeout_task	gfx_allow_task;
+	u_int			gfxoff_allows, gfxoff_wakes;
 	int			reset_ticks[3];	/* the last three, for the limit */
+	/*
+	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
+	 * minted client whose queue stuck (its jail and its person's uid), or
+	 * anon when a kernel or client-node queue is involved. A charged
+	 * reset does not count toward giving up; its jails and uids are
+	 * banned for RDNA2_BAN_S instead (new queues, mints and submissions),
+	 * and past RDNA2_CHARGED_MAX charged resets a minute all minted work
+	 * waits (rdna2_recover.c). One record per queue that can stick: 32
+	 * compute slots and the graphics queue.
+	 */
+	struct { int32_t jail; uint32_t uid; bool ran; } culprit[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES + 1];
+	u_int			nculprits;
+	bool			culprits_more;	/* defence: one did not fit; pause */
+	/*
+	 * The copy engine wedged (sdma_wedged) on a minted copy queue's work,
+	 * which is then among the culprits: the GFX reset it needs may be
+	 * charged. sdma_anon: it wedged on the client node's.
+	 */
+	bool			sdma_charged, sdma_anon;
+	bool			recover_anon;
+	struct { int64_t who; int at; } banned[128];	/* hq_mtx */
+	int			charged_ticks[4];	/* RDNA2_CHARGED_MAX */
+	int			mint_paused_at;		/* 0: not paused */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
@@ -157,6 +231,7 @@ struct rdna2_softc {
 	/* The stage 3 CP check (rdna2_cp.c). */
 	void			*cp_page[6];	/* ring, data, EOP, MQD, code, out */
 	bool			cp_on;
+	bool			gfx_offer;	/* graphics queues for clients */
 	/*
 	 * Failure containment (what the RDNA4 driver learned on the R9700):
 	 * one TLB invalidation at a time; a hub that stopped acking fails
@@ -193,6 +268,14 @@ struct rdna2_softc {
 #define RDNA2_INJECT_SDMA_HANG	0x10
 #define RDNA2_INJECT_SDMA_MARK	0x4a4e4721u
 #define RDNA2_INJECT_NO_DOORBELL 0x20	/* submits skip the doorbell */
+/*
+ * No cache upkeep for clients: no kernel ACQUIRE_MEM before client IBs, no
+ * GL2 flush before freed pages go back. The negative control for
+ * si_cache; FEAT_CACHE_ISOLATED is not reported while it is set.
+ */
+#define RDNA2_INJECT_NO_CACHE	0x40
+/* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
+#define RDNA2_GL2_PARKED_MAX	65536ul
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
@@ -211,6 +294,17 @@ int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    uint32_t *resp);				/* rdna2_smu.c */
 bool	rdna2_rlc_running(struct rdna2_softc *sc);
 int	rdna2_smu_metrics(struct rdna2_softc *sc, const char *label);
+int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
+	    uint32_t *resp, uint32_t *out);
+/* GFXOFF (rdna2_gfxoff.c). */
+int	rdna2_gfxoff_start(struct rdna2_softc *sc);
+void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
+void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
+int	rdna2_gfxoff_probe(struct rdna2_softc *sc);
+uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
+void	rdna2_gfx_get(struct rdna2_softc *sc);
+void	rdna2_gfx_put(struct rdna2_softc *sc);
+bool	rdna2_gfx_is_held(struct rdna2_softc *sc);
 int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
 int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */
@@ -233,7 +327,18 @@ struct rdna2_hq {
 	uint32_t	seq;		/* last fence issued */
 	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
+	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
+	uint32_t	blame_uid;	/* and that app's person; RDNA2_NO_UID none */
+	/*
+	 * sc->gpu_resets + 1 when work was last submitted (fe_q_submit), 0
+	 * never: a queue that has run nothing since the last GPU reset can't
+	 * have hung the CP. The driver's own record, not ring or fence state
+	 * the client can write.
+	 */
+	u_int		ran_gen;
 	bool		live;
+	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
+	bool		kiq;
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;
 	uint32_t	dead_lo, dead_hi;
@@ -244,6 +349,12 @@ void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);
 int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
+int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
+int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
+int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
+void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
+void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq);
 bool	rdna2_hq_done(struct rdna2_hq *q, uint32_t seq);
@@ -252,6 +363,17 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
+#define RDNA2_NO_UID	0xffffffffu
+/* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
+bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
+bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
+/*
+ * A copy queue's work hung the copy engine. Reset (wedged false): charged
+ * now to the queue's jail and uid, if minted. Wedged: the GFX reset it
+ * needs is the queue's to owe (charged if every other culprit is minted).
+ */
+void	rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
+	    bool wedged);
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);
 void	rdna2_hq_pages_free(struct rdna2_softc *sc);
@@ -272,6 +394,10 @@ bool	rdna2_sdma_done(uint32_t seq);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
 void	rdna2_sdma_wedge(struct rdna2_softc *sc);
+/* rdna2_gq.c: the graphics queue (stage 9b). */
+int	rdna2_gq_test(struct rdna2_softc *sc, int level);
+void	rdna2_gq_stop(struct rdna2_softc *sc);
+void	rdna2_gq_free(struct rdna2_softc *sc);
 int	rdna2_sdma_test(struct rdna2_softc *sc);		/* rdna2_sdma.c */
 void	rdna2_sdma_stop(struct rdna2_softc *sc);
 void	rdna2_sdma_free(struct rdna2_softc *sc);
@@ -285,6 +411,11 @@ struct rdna2_vm {
 #define RDNA2_VM_X	(1ull << 4)
 #define RDNA2_VM_R	(1ull << 5)
 #define RDNA2_VM_W	(1ull << 6)
+/*
+ * Map the page MTYPE UC, not NC: for pages the kernel writes from the CPU
+ * and the GPU reads with no invalidate between (copy queues' IB slots).
+ */
+#define RDNA2_VM_UC	(1ull << 62)
 int	rdna2_vm_init(struct rdna2_softc *sc);
 void	rdna2_vm_fini(struct rdna2_softc *sc);
 int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);

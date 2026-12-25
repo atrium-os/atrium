@@ -4138,6 +4138,658 @@ Review of 2de36fe (no High). Asked for and built:
     its buffer while it waits. Answers: refuse and never cut short;
     2 KiB under the lock is fine and is counted in the longest
     hold; capability names in registers if they fit.
+  - **The message buffer and capabilities by a trap (mine,
+    2026-12-24; not reviewed).** Kernel spec §6.1.3 "As built",
+    core spec §4i, hal spec §10zb. The review's points as built:
+    one frame as both buffers is allowed and nothing is copied
+    (seen in both walks); the copy is one pass with the count from
+    the header kept in the thread object (the plant that reads it
+    again from the sender's buffer is found); the ABI text says a
+    caller keeps its buffer while it waits. Capability names are
+    in the buffer, read once: x86-64 has two registers free, not
+    three. What the comparison with the model found while it was
+    built: the kernel assumed that emptying any slot of a thread
+    ends the thread's revoke, which is not so for the buffer slot
+    (`Corrupt` in the random walk; fixed in `set_own`). Planted
+    faults: 16 of 16 in model and core, 10 of 10 in the traps.
+    **Asked of the review:** losing a buffer ends no wait and is
+    judged at the meeting (only `SetIPCBuffer` cancels); a
+    receiver with no buffer names no slots and accepts by the
+    default; `NotAccepted` for the sender whose receiver has no
+    buffer, `NotConfigured` for the one who has none itself.
+    **Reviewed 2026-12-24 (of 30e81d57): nothing High; the
+    questions are answered with "fine"; the Low on C-IPC-2 is
+    closed.** **C-IPC-3 (Medium, the reviewer's; built, not
+    reviewed):** a thread's buffer slot was told from a frame
+    capability in a CNode by inference (a frame, no access
+    recorded, a non-zero word), so a frame slot whose mapping word
+    had no access and named no thread would have been `Corrupt`,
+    which stops the kernel, on a path a program reaches. Fixed as
+    the review preferred: the slot's word has a bit of its own
+    (`slot::HELD_BUFFER`), a frame slot without it is never read
+    as a thread's, and the unit test
+    `only_the_buffer_bit_makes_a_frame_slot_a_threads` writes
+    eight mapping words without the bit (none is a fault) and one
+    with it that names no thread (a fault); it fails on the first
+    build. The review's test for point 1 (a waiting receiver whose
+    buffer is revoked is not handed a long message, the sender has
+    `NotAccepted`, no word is written) is the last part of the
+    traps' host test.
+  - **Faults as messages (mine, 2026-12-24; the design
+    reviewed, the build not).** Kernel spec §4.3a, core spec §4j,
+    hal spec §10zc. **C-F-1 (Medium, the reviewer's, on the
+    design; built):** the error code of a page fault at a kernel
+    address would tell a program, through its handler, whether
+    the kernel has a page there. The message carries a fixed code
+    for every address at or above the end of the programs' range;
+    the host test compares four such addresses with different
+    error codes from the processor and the last address a program
+    has, and both off-by-one plants are found. **Changed from the
+    reviewed note, with the reviewer's agreement:** the fault
+    endpoint is a slot address in the thread's root CNode, looked
+    up at each fault, not a capability in a slot of the thread
+    (that slot could have held the last capability to an endpoint
+    with waiters). The reviewer's two conditions are in §4.3a and
+    in the ABI's text: the kernel's mark says a message is a
+    fault and nothing about whose, which the badge says; and
+    where the name must not be changed by the cell, a supervisor
+    keeps the slot out of its reach. A thread stopped for want of
+    an endpoint keeps no message. What the comparison with the
+    model found while it was built: nothing in the kernel code; a
+    mismatch in what a fault's wait accepts (the harness and the
+    kernel spelled "everything" differently; a fault now accepts
+    nothing in both). Planted faults: 17 of 17 in model and core
+    (five were missed at first: two were lines with no effect,
+    now removed; one needed a check that a thread owed nothing
+    carries no message; two needed a revoker that faults in the
+    walk), 9 of 9 in the entries. **Asked of the review:** the
+    build; whether `Preempted` from the fault path (the thread
+    simply faults again) can be made to spin by another cell that
+    keeps feeding the endpoint receivers that must be sent away.
+    **Reviewed 2026-12-24 (of 5bca2269): nothing High; C-F-1
+    closed; the spin is no worse than for a call.** **C-F-2 (Low,
+    the reviewer's; built, not reviewed):** after `SetRoot` the
+    old address was read in the new CNode; `SetRoot` now forgets
+    it (model, core, the walk; two plants found). **C-F-3 (Medium,
+    the reviewer's; checked, test built, not reviewed):** no
+    program may reach a kernel vector by an interrupt instruction.
+    Every gate was already for the kernel only, the breakpoint's
+    too (the reviewer expected that one open; kept closed, the
+    one-byte breakpoint is a protection fault with error code 26:
+    asked). Boot test `int-every-number` and four exceptions made
+    on purpose; which exceptions a program can cause at all is
+    listed in kernel spec §4.3a. **Reviewed 2026-12-24 (of
+    123fad8f): C-F-2 and C-F-3 closed; the breakpoint's gate
+    stays closed.** The Low of mine (alignment checking in CR0
+    left as the loader had it) is built as the reviewer chose:
+    a known bit, clear; vector 17 cannot come from a program.
+    **C-R-2 (Medium, the reviewer's; checked, test built, not
+    reviewed):** a program may run with the flag that opens its
+    memory to the kernel, and gates do not clear it. The call
+    mask holds it and the one entry path clears it (both were so);
+    now the image stops if it ever finds itself with it, the test
+    program enters by a call, a fault and a timer's interrupt
+    with it set, and the plant (the clearing instruction removed)
+    stops the machine. Hal spec §10ze. **Reviewed 2026-12-24 (of
+    1b2b83aa): closed, and the alignment Low with it.** Asked and
+    built: the image build refuses a kernel that holds the
+    instruction that opens program memory.
+  - **A receiver bound to a notification (mine, 2026-12-25;
+    reviewed at d749208e, no High).** Kernel spec §6.3a, core spec §4k, hal spec
+    §10zf. The thread is bound by an address; a receive takes
+    bits that are there before any caller; while it waits it has
+    the notification's one place; a signal ends the receive under
+    the kernel's mark; every other end frees the place; unbinding
+    is one step. Model, kernel proper, lockstep walk, entries,
+    boot test. 21 of 21 planted faults. **Asked of the review:**
+    bits before callers (a flood of signals can keep a server
+    from its callers: is that the server's own matter?); a
+    receive refused outright when the bound address leads
+    nowhere; the mark alone telling an answer from a message.
+    **Answered:** refused, not deaf, is right; a rebind taking
+    effect at the next receive is fine and is now said in the
+    ABI; the mark is safe only if no program can set it, which
+    the host test now shows for `Call`, `Send` and `ReplyRecv`
+    and the ABI's test pins. **C-N-3 (Medium, the reviewer's;
+    built, not reviewed):** bits gather, so a holder of the right
+    to signal needs only one bit between each two receives to
+    keep every caller out for good, and servers hand that right
+    to clients. Built as asked: after a receive answered at once
+    with bits, a caller that waits is met first and the bits
+    wait one receive (one flag in the thread object); model test
+    and host test with a signal before every receive, the caller
+    met by the second; the walk compares the flag and counts
+    such turns. The walk also counts signals from the receiver's
+    own core (the reviewer's weak point).
+  - **Passive servers: lending a SchedContext over a call (mine,
+    2026-12-25; the rule reviewed before and during the build,
+    the build not reviewed).** Kernel spec §6.2a, core spec §4l,
+    hal spec §10zg. Step 1 of two: lending and its return; no
+    timeout message yet. 23 of 23 planted faults.
+    **C-L-1 (the reviewer's, before the build; built, the answer
+    read and agreed):** time taken from a thread that runs on
+    another core must stop it there first. Built so that the one
+    path that is not a call (a lender's deadline) fires on the
+    core where the server runs: the deadline is kept on the lent
+    SchedContext's core and moves with it, a lender is bound to
+    no other time meanwhile, and the timer's entry stops what its
+    own core runs. The walk failed with `RunsStopped` before this
+    and finds each part removed.
+    **C-L-2 (the reviewer's; built, agreed):** a link that
+    outlives its object. The stack is at most 8 deep and the step
+    that ends a lending clears every link above it, so none is
+    left; the model test deletes a Reply object two deep and
+    retypes one in its place.
+    **C-L-3 (High as a gate, the reviewer's; OPEN, gate in
+    force):** the receiving half of a passive server's
+    `ReplyRecv` can be made to come back `Preempted` by any
+    client that queues more unservable callers than one entry
+    sends away; the server has given the time back and never
+    receives again, for every client. **Gate, also in kernel
+    spec §6.2a: no passive server on main serves an endpoint an
+    untrusted cell can call until step 2's emergency
+    SchedContext covers this case.** Step 2 must also bound it:
+    sending away is charged to the emergency SchedContext, which
+    goes on from the head of the queue in its next period; test
+    with ten times the per-entry bound of unservable callers
+    ahead of a good caller, served within a bounded number of
+    periods.
+    **Reviewed 2026-12-25 (of 60376f5a): no High; the gate in
+    force is the right state for main.** Asked and built: a host
+    test of the kernel at the depth limit and one more (3 of 3
+    plants); deletion of the holder in the walk; the walk counts
+    lending to a thread whose registers another core has, and
+    maps and unmaps in the servers' space. On the extended
+    registers: one owner word covers general and extended state,
+    saved and loaded together; the plant (take while another
+    core owns them) is found by the directed test of C-S1-2 and
+    by no walk, because every other path is a record answered
+    first or an idle core that has saved. **Not reviewed: these
+    answers.**
+    **C-L-5 (High, mine, found by the walk once it mixed in a
+    core's other calls; fixed, not reviewed):** a lender's
+    deadline followed the SchedContext when `Configure` moved
+    it, but the thread that has the time runs on where it ran;
+    the timer on the new core then ended the lender's call and
+    took the time from a thread another core was running, with
+    no record (`RunsStopped`). Was on main from 60376f5a, under
+    the C-L-3 gate. Now the deadlines follow the thread, at each
+    take. Old rule in both model and kernel: the walk fails;
+    either side alone: the walk fails.
+    **C-L-4 (Medium, the reviewer's, on the design of step 2;
+    OPEN):** with the reserve and no timeout message, a client
+    that cuts every call short makes the server finish each dead
+    request at the reserve's rate, and real callers queue behind
+    it: one client can throttle all to about that rate. Bound to
+    state: per dead request, at most its remaining work at the
+    reserve's rate. Closing it needs the timeout message or a
+    signal the server can poll. Until then: passive servers for
+    trusted cells, and for app cells only with the reserve sized
+    for it.
+    **Reviewed 2026-12-25 (of b68cb0bd): the C-L-5 fix is right.
+    C-L-5 was found by the model's invariant in the walk, under
+    the C-L-3 gate, before any app cell could use a passive
+    server.** Its three checks, built: the take's bound counts
+    the up to eight lenders' deadlines it moves (core spec §4m);
+    the passive walk counts a holder that is only queued on its
+    new core while its lender's deadline is on the old one, and
+    must see it; this wording.
+    **Step 2, the reserve (built 2026-12-25; not reviewed).**
+    Kernel spec §6.2b, core spec §4m, hal spec §10zh. C-L-3 is
+    answered for a server with a reserve: it is never left with
+    no SchedContext and no wait. Departures from the reviewed
+    note, for the reviewer: a link, not a thread slot;
+    `SchedContext.Unbind` takes it away; one rule in place of
+    three cases, which also covers a server woken by a message
+    that is no call; the dead request's answer is `ReplyUsed`,
+    and a `ReplyRecv` refused so has not received (a server
+    makes a `Recv` next). 29 planted faults, all found: four
+    escaped the first tests (the depth limit for a receiver on
+    its reserve, two reserves meeting, lent time nobody holds as
+    a reserve, a revoke not given up) and have tests now; one
+    (a queue joined and left in one entry counted as gained)
+    needed the lending walks four times as long. The reviewer's
+    tests: reserve then a caller on another core (counted in
+    the walk); 20 unservable callers at 2 an entry ahead of a
+    good one (model; not through the traps, where it needs more
+    than 32); sent-away callers stay sent away when the entry
+    that meets the good caller comes mid-way (same test).
+    **Reviewed 2026-12-25 (of 8082a0b2): no High. C-L-3 is
+    CLOSED for servers with a reserve; the gate stands for
+    servers without one. The C-L-5 checks are closed. C-L-4
+    stays open, and beside it now: a passive server pays from
+    its reserve for every Send and Signal it accepts (kernel
+    spec §6.2b).** Asked and built: the wording on taking a
+    reserve back; a receive cut short on the reserve through
+    the traps (33 unservable callers, the entry bound as it
+    is); the reserve's budget ending mid-work (model).
+    **C-L-6 (Low, the reviewer's; built, not reviewed):** a
+    `ReplyRecv` whose answer found nobody was refused whole, so
+    a server loop that only made it again would spin on its
+    reserve. Now the receive half is made all the same; only
+    the server's own errors refuse the whole. Host tests (a
+    dead caller, then one `ReplyRecv` that meets the next) and
+    the boot cases follow; the line taken out fails three host
+    tests. **Reviewed 2026-12-25 (of c6f2fb5f): C-L-6 closed,
+    the two tests closed.**
+    **C-L-4, step 3 (built 2026-12-25):** `Reply.Meeting` and `Reply.Lost`, kernel spec
+    §6.2c. A server asks whether its caller is still there and
+    drops a dead request; the bound becomes the work between
+    two questions. **C-L-7 (Low, the reviewer's; built):** the
+    answer is the number of the meeting, not yes or no, so a
+    Reply object reused for a later caller is not mistaken for
+    the request that died. Departures for the reviewer: the
+    number is read by the question, not delivered with the
+    receive (no register is free in an answer); the count of
+    dead requests is `Reply.Lost`, not a status flag (a receive
+    that succeeds answers 0, at once or later from the hardware
+    layer). 15 planted faults, all found. **Reviewed 2026-12-25
+    (of 2a9e94b7): C-L-4 closed as a kernel finding, C-L-7
+    closed, both departures accepted.** The gate now reads as a
+    rule for the server (kernel spec §6.2b): a passive server
+    may serve app cells when it has a reserve sized for the
+    Sends and Signals it accepts, and it asks `Reply.Meeting`
+    at its cheap give-up points. The root task's design keeps
+    it. At the reviewer's ask the two questions are steps of
+    the lockstep walks (asked with a caller there, with one
+    lost, and refused).
+    **C-L-8 (Medium, mine; fixed 2026-12-25; reviewed
+    2026-12-25 of 9ae1f453: closed, and C-L-9 with it, nothing
+    to reword. Low owed: the directed test's case among cores,
+    with the lender's deadline following a nested caller that
+    is sent away, when a walk's world has room for it):** the new steps changed the walks' order
+    and a walk of three cores then failed. A receive that only
+    looks, or is past its deadline, sent away the callers it
+    could not meet and was then refused (`NotReady`,
+    `TimedOut`): an error from a call that had changed
+    something, against the rule of kernel spec §6.1.2 that
+    `Call` and `Send` already kept by answering `Preempted`.
+    The joined model of several cores drops a refused call's
+    copy, so there the callers waited on, and model and kernel
+    parted. First fix (main cd94854d, reviewed: right): the
+    joined model kept the send-aways. Second fix, in its place:
+    the kernel and the model answer `Preempted` for such a
+    receive, as for a call, so "an error has changed nothing"
+    holds for every call and the reviewer's C-L-9 (reword the
+    rule for five calls) has nothing left to reword. Test
+    `a_receive_that_sent_callers_away_is_preempted_and_not_refused`
+    (the same receive made again is refused with the state
+    equal). At the reviewer's ask the walks of three cores now
+    put the endpoint's capability aside while callers wait and
+    receive by the other slot, mostly only looking: the old
+    code planted back in the kernel, or in the model, fails
+    five walks. The walk with a bound notification has no slot
+    to spare and does not. A server on lent time, queued in a
+    call of its own and sent away by another's receive, is a
+    directed lockstep test
+    (`a_server_on_lent_time_sent_away_from_its_own_call_goes_on_alike_in_both`),
+    not a counted case of the passive walk: that world has
+    three threads and no slot for a third Reply object, which
+    the case needs. It is without cores, so it does not show
+    the lender's deadline following (C-L-5). A fault report
+    never answers an error after send-aways: `Preempted`
+    passes through it.
+    **C-L-11 (Medium, the reviewer's, on C-L-10; part one
+    built 2026-12-25 and reviewed: accepted; part two built
+    the same day, not reviewed):** C-L-10 lived in the trap
+    layer, which no check among cores runs. Part one, built:
+    `run_unsettled` looks for threads that other cores can no
+    longer run after a refused call as well, and a refused call
+    that left one is the kernel's own fault and stops the
+    machine ("no refusal follows a removal"), where before the
+    thread ran on untold. So the shape of C-L-10 cannot recur
+    silently in another trap, and `Pending.late` is a choice
+    about the status word. The same directed test plants it: a
+    call that answers and then returns an error is `Corrupt`;
+    with the old wrapper it is a plain refusal. Part two, as
+    the reviewer set it out (several machines over one kernel,
+    one for each core): `columen/kernel/tests/boot.rs` has a
+    world of three threads on two cores with a machine each
+    (`two_cores`), the directed case of C-L-10 through
+    `entered` and `waited`
+    (`an_answer_from_another_core_stops_the_server_before_the_call_returns`:
+    core 1 waits, core 0 is interrupted and stops the server,
+    then the status is the receive's error with `REPLIED`),
+    and a walk, `the_traps_among_two_cores_never_stop_the_machine`:
+    120 worlds of 250 steps, about 12,900 traps (Call, Recv,
+    ReplyRecv with deadlines of nought, soon and never, Yield,
+    the server's time unbound and bound, Suspend, Resume) and
+    interrupts (the other core's and the timer's), with time
+    passing; 64 calls waited for the other core, 278 answers
+    had a refused receive. It compares with no model: the
+    kernel's own stops are its checks, and it asserts that it
+    came through those states. With the old `ReplyRecv` planted
+    back it stops in world 5. Weak points: no model beside it,
+    so a wrong answer that breaks no kernel check passes; two
+    cores and three threads; no Signal or notification in it;
+    one endpoint. **Reviewed 2026-12-25 (of 9bb729fa): C-L-11
+    closed.**
+    **C-L-12 (Medium, the reviewer's: give that walk an
+    oracle; half (b) built 2026-12-25, not reviewed; half (a)
+    owed):** (b) the walk keeps each thread's registers across
+    entries (an interrupt finds them as they are; the core
+    leaves for the thread before each look) and checks what
+    every trap left: each message carries a tag of its own in
+    two words; a receive that met a caller must show the badge
+    and the tag of a call that was made and that no receive
+    had before; a call that came back with nought must show
+    the tag of the answer that was sent to it, by the trap
+    that made the Reply object let its caller go, and a call
+    with an answer sent must not come back with an error. A
+    thread stopped before its trap was made is told from one
+    whose trap was made by its instruction. Four wrong
+    deliveries planted in the kernel proper (no words from the
+    queue, badge nought, an answer without words, no words at
+    a waiting receiver) are each found in the first world.
+    **Reviewed 2026-12-25 (of 21f4a2af): half (b) closed with
+    one change, built the same day and not reviewed:** the walk
+    keeps its own record of the call the Reply object holds,
+    from the tag the receive showed, and an answer must go to
+    that call (315 of 330 answers; the other 15 went while a
+    receive that had met a caller was not yet looked at, where
+    the record is behind and the check is waived). What the
+    kernel says of the Reply object stays as the second
+    source. The record cannot say that a caller was dropped
+    unanswered: a caller's own deadline does the same, and
+    only the model (half a) knows the time. The label and the
+    length of every message received and every answer are
+    checked too. **Reviewed 2026-12-25 (of ab2ed4f2): closed,**
+    with two plants asked for and run: a header that says one
+    word more than the message has (in the hardware layer's
+    delivery) is found in the first world by the header check;
+    an answer written to the first queued caller in place of
+    the held one is found in the sixth, by the receive check
+    ("received a call nobody sent": the queued caller's own
+    message was overwritten).
+    Half (a), how it is to be built: not by reading a booted
+    kernel back into a model state (the lockstep run compares
+    a kernel and a model that were made alike, by a map from
+    the model's objects to the kernel's; it has no reader of
+    an arbitrary kernel), but by putting the traps into the
+    lockstep run: `columen_kernel::call::entered` is generic
+    over what it asks of a core's hardware (the trait
+    `Enters`: the time, the entered thread's registers, the
+    end of an interrupt, two reads for devices), so the
+    lockstep's own hardware can stand under the real trap
+    code, and a cored walk there can make its message calls
+    as traps with the model beside them and the whole
+    comparison after every step. **Reviewed 2026-12-25: the
+    plan agreed,** with conditions: the booted walk and its
+    oracle stay (they alone see the hardware layer's machine
+    under the trap code, the state a boot makes, and the real
+    bounds); budgets small in the lockstep run; the place
+    where a step's records are told stays in the kernel
+    proper. The trait is on main (cb47032c; no change of
+    behaviour).
+    **Half (a) built 2026-12-25, not reviewed.** A world of
+    the lockstep run can make its `Call`, `Recv` and
+    `ReplyRecv` as traps: the registers set as the ABI says
+    (every message register set, those past the header's
+    count with words that are nobody's), the trap from the
+    threads' trap page, `call::entered` over the harness's
+    hardware (the registers are the hardware layer's own
+    machine's, which is told everything), the model beside
+    it, the whole comparison after every step, and what the
+    trap came to read from the thread's registers as the
+    thread would read it. A trap that waits is looked at
+    again by `call::waited`. The steps of one entry are 4
+    there (`Enters::steps`; a machine gives 32). Five walks
+    among three cores run so (plain, passive servers,
+    reserves, bound receivers, beside faults: about 9,000
+    traps), and the directed test of C-L-10 runs by traps
+    too. Seen and asserted in the passive walk: done,
+    refused, preempted, a thread stopped before its trap, a
+    trap that waited for another core and was looked at
+    again, an answer that went with the receive refused.
+    Plants in the trap code, 8 of 8 found: words past the
+    count kept; C-L-10's rule gone (by the directed test
+    only: the status reads the same, and the kernel stops
+    only where the answer took time from a thread elsewhere,
+    which the walks did not meet with a refused receive); a
+    stopped thread's trap not rewound; `ReplyUsed` refusing
+    the whole; `Preempted` told as done; the timeout
+    ignored; `REPLIED` not said; the receive half given the
+    endpoint's slot as its Reply.
+    What it does not check, said plainly: a `Call` on a
+    capability that is no endpoint is a method and is not
+    made by a trap there; long messages are not made by traps
+    (a thread with a buffer accepts what its buffer says,
+    and the harness does not write that word yet); `Signal`,
+    `Wait`, `Send`, `Yield` and the faults themselves are
+    not traps there yet; the depth bound of 8 is the
+    kernel's own in both. The hardware layer's machine gives
+    the trap code its part in one small test
+    (`the_machine_gives_the_trap_code_what_it_asks`).
+    **C-L-13 (Low, mine; fixed 2026-12-25 as the reviewer
+    ruled, the fix not reviewed):** one order of errors for
+    every trap, written in the kernel spec §6.1.2 and in the
+    ABI's `Error`: the thread's own state, then the
+    capability named, then the arguments. The traps say
+    `NotConfigured` for a thread with no root CNode (was
+    `InvalidSlot`); the kernel proper's call and the model's
+    look the capability up before they judge the deadline.
+    The lockstep run asserts equal errors again for a call
+    whose capability is not found. Plants: the old order in
+    the kernel proper, and in the model, are each found by
+    the walks; `InvalidSlot` back in the trap was found by
+    nothing then. **Reviewed 2026-12-25 (of 9c2cbd43):
+    C-L-13 closed,** with a test asked for and added the same
+    day (not reviewed): a thread with an address space, a
+    trap page and time but no root CNode makes `Call`,
+    `Signal`, `Send`, `Recv` and `ReplyRecv` through the trap
+    code, and each answers `NotConfigured`
+    (`a_trap_of_a_thread_with_no_root_cnode_is_refused_for_that_first`
+    in the kernel crate's boot tests); with `InvalidSlot`
+    back in the traps it fails at `Call`. As it was found: the `Call` trap looks its
+    capability up before anything else, to tell a message
+    call from a method, so a call with a capability that is
+    not found and a deadline of nought is refused for the
+    capability; the kernel proper and the model judge the
+    deadline first, and name a thread with no root CNode
+    `NotConfigured` where the trap says `InvalidSlot`. One
+    order should be written into the ABI. (Making the trap
+    fall through to the message call was tried and undone:
+    a method on an empty slot then answered with a
+    deadline's error.)
+    **Reviewed 2026-12-25 (of 50a416fb): C-L-12 closed.**
+    Grown the same day (not reviewed): long messages by
+    traps (before each trap the harness writes into the
+    thread's buffer what it accepts: everything, into no
+    slot; the walk with long messages runs by traps; plant:
+    the accept word read from the wrong place, found) and
+    `Wait` by traps (the walk with bound receivers, 285 of
+    them; plant: its timeout ignored, found).
+    **Reviewed 2026-12-25 (of 3ab61e13): closed.** Then
+    `Signal` and `Send` (not reviewed): the joined model has
+    them by the running thread with the capability named by
+    an address (`SignalBy`, `SendBy`: the thread, its root,
+    the lookup, then the call), apart from the signal of an
+    interrupt, which names no capability and looks nothing
+    up; the walks by traps use them (the sends of the
+    long-message walk, the signals of the bound-receivers
+    walk). Plants: a `Send` trap that does not say who sends
+    (a long message is then refused or not copied), and a
+    `Signal` trap that signals nothing: both found.
+    **Reviewed 2026-12-25 (of 880f1a35): closed,** with a
+    count asked for and added: what `Send` traps are refused
+    with is counted by kind; the long-message walk asserts
+    `NotReady`, `EmptySlot`, `WrongKind` and `NotConfigured`
+    (it also meets `NotAccepted`), and `NoRights`, which no
+    walk can meet since every capability there has every
+    right, is in the directed test (a send through a copy
+    that may only receive).
+    Then the faults and `Yield` (**reviewed 2026-12-25, of
+    effa7d0f: closed,** with faults where time is lent asked
+    for next, below). A fault of
+    the walk with faults is reported by the kernel's own
+    code for it (`call::faulted`, a page fault with a fixed
+    address and error code), and the words a handler
+    receives are held against the message that code writes.
+    Nothing is written to a faulting thread's registers, so
+    the outcome is not read back: the model's is taken and
+    the comparison after the step holds the kernel to it;
+    what the code says of a thread nobody heard is held
+    against the model (176 faults in the walk, 51 unheard).
+    `Yield` is a trap wherever the model lets the core
+    yield, likewise with the model's outcome taken. Plants:
+    an unheard fault not told, the report's address and
+    error swapped, a `Yield` that does not yield: all found.
+    Not reached: a fault whose report the model refuses or
+    makes wait for another core would be "unbuilt" in the
+    trap code and stop the machine; the walks never met one
+    (the harness would panic on it).
+    Faults where time is lent (**reviewed 2026-12-25, of
+    e89963e5: closed,** with a directed test asked for so
+    the handler on its reserve does not rest on one seeded
+    case: `a_queued_fault_report_is_received_by_a_handler_on_its_reserve`,
+    directly and by traps; the two plants that touch it are
+    found by it alone): three walks
+    more, the passive-server walk and the walk with
+    reserves with faults among them, directly and with
+    every call a trap and every fault through
+    `call::faulted`. A thread on lent time faults there more
+    often than the rest. Counted and asserted: faults by a
+    thread on lent time (43 in the passive walk), reports
+    that lent the faulter's time to a handler (25), a report
+    met by a handler on its reserve (1, in the walk with
+    reserves: only a receive that takes the report from the
+    queue can be made on a reserve), lenders whose deadline
+    ended their call while a thread on their time waited
+    with a report (4; 13 with reserves). A fault while the
+    lender's deadline is armed on *another* core is counted
+    and asserted to be nought: the deadline follows the lent
+    time to the core its holder runs on (C-L-5), and a
+    thread that faults is running; it was on the faulter's
+    core all 43 times. Kernel and model agree in every walk,
+    and no report came to the "unbuilt" stop: none was
+    refused or left a record. Plants in the core's waits: a
+    report met at once that lends nothing (found), one met
+    from the queue that lends nothing (found only with
+    reserves, as it must be: a receiver that runs without a
+    reserve has time already), an answered report that
+    leaves an answer (found).
+    Capabilities in messages by traps (**reviewed
+    2026-12-25, of aed2f0aa: closed,** with the limits
+    ordered: two and three in one message first, then an
+    answer that carries one, then deadlines; first of them
+    below). A
+    call or a receive of a thread with a message buffer
+    that gives or takes capabilities is a trap: the harness
+    writes the capabilities given (slot address and how each
+    travels), the slots for those that come and the word
+    that says what is accepted into the thread's buffer, and
+    the header counts those given. The joined model's `Call`
+    and `Recv` take what is accepted now (they were
+    "anything"), so narrower accepts run beside the model.
+    A walk aimed at it (the long-message walk with one slot
+    kept free for what travels): 900 calls that name
+    capabilities, 1,157 receives that name slots, 37 calls
+    and 18 receives after which other slots hold
+    capabilities, 19 of those with less than everything
+    accepted, 14 calls refused `NotAccepted`. Plants in
+    `given` and `taken` (slot and manner swapped, a copy as
+    a gift, no slot named, slots read from the wrong words,
+    the header's count ignored, owner never accepted, gifts
+    always accepted, every kind accepted): 8 of 8 found.
+    Two and three in one message (not reviewed). The walk
+    makes nothing now: it uses the endpoint and a Reply
+    object the world has in its root CNode, so three slots
+    are free for what travels. Calls give up to three,
+    copies and gifts mixed, now and then one source twice
+    or a page table that is installed (refused by the
+    checks of the handing over itself, after the receiver
+    was asked what it accepts); receives name one to three
+    of the free slots. Counted and asserted: traps after
+    which two more slots hold a capability (23), three (7),
+    calls with two or more refused (381), beside 46 calls
+    and 28 receives that moved any and 43 `NotAccepted`.
+    What a wrong capability delivered would be caught by:
+    after every step each slot is compared between kernel
+    and model for object, kind, rights, badge, birth stamp,
+    zombie, holder, revoker and mapping, and each object
+    for its parent, children and count of capabilities (the
+    derivation is by object; a slot has no parent of its
+    own). A refused call is held to the model's state, which
+    a refusal does not change; the byte-for-byte check of
+    the kernel's memory on a refusal is off in worlds with
+    ready queues, as before. Plants in `hand_over`: only the
+    first item asked whether it is accepted (found), the
+    third item not checked before the first is handed over
+    (found, once the installed table was among the gifts:
+    it had escaped before), one source named twice allowed
+    (found), what each copy adds to an object's count not
+    added up (escaped, and no test can find it: the count
+    is 32 bits wide and no world comes near its end, so
+    that line is held by reading only).
+    An answer that carries a capability (not reviewed). The
+    joined model's `ReplyRecv` takes one, copied whole,
+    named by an address looked up after the Reply
+    capability's and before anything is done; by trap where
+    the thread has a buffer to name it in. In the same walk:
+    147 such answers to a caller that waited for one, 30
+    after which another slot held a capability, 100 that let
+    the caller go with an error because it could not take it
+    (C-K4-1: it named no slot, the slot was full, or it does
+    not accept the kind). Plants: the trap drops the
+    answer's capabilities (found); the caller that cannot
+    take is told all is well (found); the answer does not
+    ask what the caller accepts (found).
+    Seen while building it, for the reviewer to rule on: the
+    `ReplyRecv` trap does not tell the server that its
+    answer went without its capabilities; the core says so
+    (`Answered::WithoutCapabilities`) and the trap drops it,
+    its status being the receive's.
+    Limits: the calls that carry capabilities wait for ever
+    (no deadline with capabilities, so a queued caller with
+    capabilities that times out is not walked); an answer
+    carries one capability, copied, never a gift.
+    **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
+    2026-12-25 of b84c2ee4: the fix is right):**
+    found by putting `ReplyRecv` into the joined model as one
+    call and into the walks of three cores (it was two calls
+    there, so the walks never made the trap's own sequence). A
+    thread other than the server that holds lent time answers
+    through the Reply object, on another core than the one the
+    server runs on: the answer takes the time back. If the
+    receive half was then refused (`NotReady` for a receive
+    that only looks, a wrong endpoint capability), the trap
+    returned the refusal, and `run_unsettled` tells other cores
+    to stop what they can no longer run only after a call that
+    was made. So the server ran on with no SchedContext, on
+    nobody's time, until its core next entered the kernel. Any
+    cell with three threads and two cores could do it to
+    itself, for uncounted time. Fix in `columen/kernel/src/call.rs`:
+    after an answer that went the trap's call is made (`Ok`),
+    and the receive's error goes to the status word aside
+    (`Pending.late`), with `REPLIED` as before. Kernel spec
+    §6.1.2. Test
+    `an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused`
+    (lockstep, three cores): the old behaviour planted back
+    answers `NotReady` where the model waits for the other
+    core. Weak points: the lockstep closure repeats the trap's
+    few lines and does not run `call.rs` itself, whose hosts
+    tests have one core; the walks reached "answer stops a
+    thread elsewhere" once in a walk and never with a refused
+    receive, so the directed test is the only cover; the same
+    shape (work that takes from other cores, then a refusal)
+    was looked for in the other traps by reading only: `Call`,
+    `Send` and `Recv` answer `Preempted` after work (C-L-8),
+    and no other trap has two halves.
+  - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
+    fault reported nowhere left only a count nobody could read.
+    The call reads it and the address faults go to, into the
+    caller's buffer, for the read right alone. Kernel spec §4.3a,
+    hal spec §10ze. **Reviewed 2026-12-24 (of a9695a6b): no
+    finding; two lines of wording asked for and written (the
+    count is a side signal; it saturates).** The image build's
+    check for the opening instruction: closed.
+  - **The registers' calls (mine, 2026-12-24; not reviewed).**
+    Kernel spec §4.3b, hal spec §10zd. By the caller's message
+    buffer; a thread in a fault's wait may be read and written
+    (its handler moves it on); S-1f built. 9 of 9 planted faults.
+    Not in the model, said in TRUSTED. **Reviewed 2026-12-24 (of
+    123fad8f): good; owed when a cell other than the first can
+    call it: the image in the lockstep mock.**
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out
@@ -4861,8 +5513,9 @@ Review of 2de36fe (no High). Asked for and built:
   firmware's namespace). Functions listed behind a broken bridge
   would be apart from it.
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
-- A fault of the first program stops the machine until faults are messages:
-  accepted, the root task is in the critical set.
+- A fault of the first program's own thread with nowhere to report it stops
+  the machine (kernel spec §4.3a): accepted, the root task is in the critical
+  set.
 
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)

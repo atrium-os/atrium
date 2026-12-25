@@ -155,21 +155,26 @@ fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), Str
 }
 
 /// Tell whoever launched the game that it has reached `frame`, on standard
-/// output, and wait there for `GO`. Standard output is then a socket: this
-/// is how a gate holds a game still while it inspects its jail.
-fn hold(frame: u64) -> Result<(), String> {
+/// output, and wait there for an answer. Standard output is then a socket:
+/// this is how a gate holds a game still while it inspects its jail. `GO`
+/// lets the game go on (`false`); `K?` asks it to stay until a key has gone
+/// down in its window and to say so (`true`), after which the gate answers
+/// again without a new announcement.
+fn hold(frame: u64, announce: bool) -> Result<bool, String> {
     use std::io::{Read, Write};
     use std::os::fd::AsFd;
     let fd = std::io::stdout().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
     let mut control = std::os::unix::net::UnixStream::from(fd);
     control.set_read_timeout(Some(std::time::Duration::from_secs(120))).map_err(|e| format!("hold: {e}"))?;
-    writeln!(control, "holding {frame}").map_err(|e| format!("hold: {e}"))?;
+    if announce {
+        writeln!(control, "holding {frame}").map_err(|e| format!("hold: {e}"))?;
+    }
     let mut answer = [0u8; 3];
     control.read_exact(&mut answer).map_err(|e| format!("hold: {e}"))?;
-    if &answer == b"GO\n" {
-        Ok(())
-    } else {
-        Err("hold: expected GO".into())
+    match &answer {
+        b"GO\n" => Ok(false),
+        b"K?\n" => Ok(true),
+        _ => Err("hold: expected GO or K?".into()),
     }
 }
 
@@ -337,6 +342,8 @@ fn run() -> Result<(), String> {
     let opened_bytes = game.link().sent_bytes();
 
     let ball = game.named("ball");
+    // Where the level puts the ball: a restart goes back here.
+    let start = ball.and_then(|ball| game.transform(ball)).map(|t| t.translation);
     // Sound: a mixer pumped once a frame, and the knock.
     let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut mixer = match options.get("--sound").copied() {
@@ -384,11 +391,39 @@ fn run() -> Result<(), String> {
     let goal = game.named("goal").and_then(|goal| game.transform(goal)).map(|t| t.translation);
     let chime = ludus::sound::Clip::struck(660.0, 0.4).ok_or("the chime is not a sound")?;
     let (mut began, mut reached): (Option<u64>, Option<u64>) = (None, None);
+    let (mut action_was, mut restarts) = (false, 0u64);
+    let mut best = saves.as_ref().and_then(|saves| saves.read(BEST).ok().flatten()).and_then(|b| best_from(&b));
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
     for frame in 0..last {
         if holds.contains(&frame) {
-            hold(frame)?;
+            let mut announce = true;
+            while hold(frame, announce)? {
+                announce = false;
+                // The gate has pressed a key at the compositor and wants
+                // to know it is here before the play goes on: a slow
+                // compositor must not decide how far the ball rolls.
+                let window = window.as_mut().ok_or("hold: there is no window for a key to reach")?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let mut seen = false;
+                while !seen {
+                    for (press, button) in window.happened()?.buttons {
+                        if press {
+                            game.input().press(button);
+                            seen = true;
+                        } else {
+                            game.input().release(button);
+                        }
+                    }
+                    if !seen {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("hold: no key reached the window".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                println!("seen key");
+            }
         }
         if let Some(ms) = pauses.get(&frame) {
             println!("pausing {frame}");
@@ -427,10 +462,30 @@ fn run() -> Result<(), String> {
             // The heads-up line: where the ball is, to a tenth, twice a second.
             if frame % 30 == 0 {
                 if let Some(at) = ball.and_then(|ball| game.transform(ball)) {
-                    window.hud(&format!("Ludus yard   ball {:+.1} m", at.translation.x))?;
+                    // Then the course clock, in seconds, and the best time.
+                    let seconds = |steps: u64| steps as f64 / ludus::TICK_RATE;
+                    let time = match (reached, began) {
+                        (Some(steps), _) => format!("   done {:.1} s", seconds(steps)),
+                        (None, Some(from)) => format!("   time {:.1} s", seconds(frame - from)),
+                        (None, None) => String::new(),
+                    };
+                    let kept = best.map_or(String::new(), |steps| format!("   best {:.1} s", seconds(steps)));
+                    window.hud(&format!("Ludus yard   ball {:+.1} m{time}{kept}", at.translation.x))?;
                 }
             }
         }
+        // The action button starts the course again: the ball back where
+        // the level put it, at rest, and the clock unstarted. It acts once
+        // a press, however long it is held.
+        let action = game.input().held(Button::ACTION);
+        if action && !action_was {
+            if let (Some(ball), Some(start)) = (ball, start) {
+                game.place(ball, start);
+                (began, reached) = (None, None);
+                restarts += 1;
+            }
+        }
+        action_was = action;
         if began.is_none() && [Button::LEFT, Button::RIGHT, Button::UP, Button::DOWN].iter().any(|b| game.input().held(*b)) {
             began = Some(frame);
         }
@@ -439,6 +494,7 @@ fn run() -> Result<(), String> {
             let at = ball.and_then(|ball| game.transform(ball)).map(|t| t.translation);
             if at.is_some_and(|at| Vec3::new(at.x - goal.x, 0.0, at.z - goal.z).length() <= GOAL_REACH) {
                 reached = Some(frame + 1 - from);
+                best = Some(best.map_or(frame + 1 - from, |best| best.min(frame + 1 - from)));
                 if let Some(mixer) = mixer.as_mut() {
                     mixer.play(&chime, 0.5);
                 }
@@ -481,6 +537,9 @@ fn run() -> Result<(), String> {
         saves.write(SAVE, format!("ball {} {} {}\n", at.x, at.y, at.z).as_bytes()).map_err(|e| format!("save: {e}"))?;
         println!("saved ball {:.4} {:.4} {:.4}", at.x, at.y, at.z);
     }
+    if restarts != 0 {
+        println!("restarts {restarts}");
+    }
     if goal.is_some() {
         match reached {
             Some(steps) => println!("goal {steps}"),
@@ -489,7 +548,7 @@ fn run() -> Result<(), String> {
     }
     // The best time is kept only by a play that beat it, so a damaged or
     // missing one is replaced by the next play that reaches the goal.
-    if let (Some(saves), Some(steps)) = (saves.as_ref(), reached) {
+    if let (Some(saves), Some(best)) = (saves.as_ref(), best) {
         let before = match saves.read(BEST) {
             Ok(kept) => kept.and_then(|bytes| best_from(&bytes)),
             Err(e) => {
@@ -497,10 +556,12 @@ fn run() -> Result<(), String> {
                 None
             }
         };
-        if before.is_none_or(|best| steps < best) {
-            saves.write(BEST, format!("steps {steps}\n").as_bytes()).map_err(|e| format!("save: {e}"))?;
+        if before.is_none_or(|kept| best < kept) {
+            saves.write(BEST, format!("steps {best}\n").as_bytes()).map_err(|e| format!("save: {e}"))?;
         }
-        println!("best {}", before.map_or(steps, |best| best.min(steps)));
+        if reached.is_some() || before.is_some_and(|kept| best < kept) {
+            println!("best {}", before.map_or(best, |kept| kept.min(best)));
+        }
     }
     if let Some(mixer) = mixer.as_ref() {
         println!("knocks {knocks}");
@@ -520,11 +581,10 @@ fn run() -> Result<(), String> {
     println!("move-bytes {}", sent - opened_bytes);
     println!("device-bytes-at-open {device_bytes}");
     println!("device-bytes-at-end {}", stats.device_bytes);
-    let times = game.link_mut().scene().frame_times().map_err(|e| e.to_string())?;
-    println!(
-        "frame-us {} {} {} {} {}",
-        times.frames, times.median, times.p95, times.p99, times.longest
-    );
+    let split = game.link_mut().scene().frame_split().map_err(|e| e.to_string())?;
+    for (name, times) in [("frame-us", split.whole), ("draw-us", split.drawing), ("show-us", split.showing)] {
+        println!("{name} {} {} {} {} {}", times.frames, times.median, times.p95, times.p99, times.longest);
+    }
     let (presented, shown) = game.quit().map_err(|e| e.to_string())?;
     println!("presented {presented}");
     println!("shown {shown}");

@@ -16,7 +16,7 @@ use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w39-v3";
+const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w39-v4";
 const MAX_MEM_ENTRIES: usize = 256;
 const MAX_DISK_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -143,6 +143,9 @@ struct SerAbi {
     vs_params: u8,
     gs_prim_export: bool,
     vertex_attributes: Vec<SerVertexAttr>,
+    /// GFX10.3 code: its user-SGPR layout has no attribute-ring SGPRs.
+    #[serde(default)]
+    gfx10: bool,
 }
 
 impl From<&Abi> for SerAbi {
@@ -180,6 +183,7 @@ impl From<&Abi> for SerAbi {
             vertex_buffer_sizes: a.vertex_buffer_sizes,
             vs_params: a.vs_params,
             gs_prim_export: a.gs_prim_export,
+            gfx10: a.gfx10,
             vertex_attributes: a
                 .vertex_attributes()
                 .iter()
@@ -229,7 +233,7 @@ impl From<SerAbi> for Abi {
                 divisor: v.divisor,
             })
             .collect();
-        Abi::from_parts(
+        let mut abi = Abi::from_parts(
             s.stage.into(),
             s.buffers,
             s.images,
@@ -247,7 +251,12 @@ impl From<SerAbi> for Abi {
         )
         .with_buffer_sizes(s.buffer_sizes)
         .with_vertex_buffer_sizes(s.vertex_buffer_sizes)
-        .with_inline_push_dwords(s.inline_push_dwords)
+        .with_inline_push_dwords(s.inline_push_dwords);
+        // The record's own layout wins over what from_parts derived for
+        // an RDNA4 layout (it may have promoted the descriptor table).
+        abi.gfx10 = s.gfx10;
+        abi.descriptor_table = s.descriptor_table;
+        abi
     }
 }
 
@@ -368,6 +377,13 @@ fn hex_key(key: &[u8; 32]) -> String {
 }
 
 pub(crate) fn compute_cache_key(kind_tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    // GFX12 keys stay as they were; another target's binaries never share one.
+    if super::target::is_gfx10() {
+        let mut v: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
+        v.push(b"gfx1036");
+        v.extend_from_slice(parts);
+        return byte_cache().compute_key(kind_tag, &v);
+    }
     byte_cache().compute_key(kind_tag, parts)
 }
 
@@ -561,6 +577,22 @@ mod tests {
             ps_primitive_id: false,
             gs_prim_export: false,
         }
+    }
+
+    #[test]
+    fn gfx10_abi_survives_the_record() {
+        let mut bin = sample_binary();
+        bin.abi.stage = Stage::Vertex;
+        bin.abi.vs_params = 2;
+        bin.abi.gfx10 = true;
+        assert_eq!(bin.abi.attr_ring_sgprs(), 0);
+        let bytes = encode_record(&bin, 0, 0, false).expect("encode");
+        let rec: CachedRecord = postcard::from_bytes(&bytes).expect("decode");
+        let back: Binary = rec.binary.into();
+        assert!(back.abi.gfx10, "a cached gfx10 binary came back with an RDNA4 ABI");
+        assert_eq!(back.abi.attr_ring_sgprs(), 0);
+        assert_eq!(back.abi.base_vertex_sgpr(), bin.abi.base_vertex_sgpr());
+        assert_eq!(back.abi.descriptor_table, bin.abi.descriptor_table);
     }
 
     #[test]

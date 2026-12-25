@@ -309,6 +309,13 @@ pub trait Backend: Send + Sync {
         _frame_id:   u64,
     ) {}
 
+    /// True when this backend draws and dispatches only through
+    /// Tier-2 compiled shaders: a pipeline whose shader failed its
+    /// Tier-2 compile would run nothing, so the session refuses it.
+    fn executes_tier2_shaders(&self) -> bool {
+        false
+    }
+
     /// Tell the backend that pipeline `pipeline_id` should run
     /// `tier2_shader_id`'s compiled fragment shader during
     /// subsequent draws against it. Called by `Session::handle_

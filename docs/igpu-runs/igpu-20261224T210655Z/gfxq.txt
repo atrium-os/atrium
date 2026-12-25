@@ -1,0 +1,10 @@
+atrium_gpu_amd_rdna20: gq before: CP_ME_CNTL 0x15000000 CP_STAT 0 CP_BUSY_STAT 0 CP_STALLED_STAT1 0 GRBM_STATUS 0x3028 ME header 0xdef0def0 PFP header 0xdef0def0
+atrium_gpu_amd_rdna20: gq before: HQD ACTIVE 0 RPTR 0 WPTR 0 CNTL 0xa00000 BASE 0xfedcbaef DOORBELL 0 CSMD_RPTR 0; rptr report 0, fence 0
+atrium_gpu_amd_rdna20: gq mapped: CP_ME_CNTL 0x15000000 CP_STAT 0 CP_BUSY_STAT 0 CP_STALLED_STAT1 0 GRBM_STATUS 0x3028 ME header 0xdef1def1 PFP header 0xdef1def1
+atrium_gpu_amd_rdna20: gq mapped: HQD ACTIVE 0x1 RPTR 0 WPTR 0 CNTL 0xa00709 BASE 0x6000 DOORBELL 0x40000458 CSMD_RPTR 0; rptr report 0, fence 0
+atrium_gpu_amd_rdna20: gq: CP_ME_CNTL 0x15000000 -> 0 (read back 0)
+atrium_gpu_amd_rdna20: ih: gq: wptr writeback 0x20, IH_RB_WPTR 0x20, rptr 0x20
+atrium_gpu_amd_rdna20: gq: 966 dwords on ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 1 ms, rptr report 966
+atrium_gpu_amd_rdna20: gfx queue check (stage 9b): passed (0)
+atrium_gpu_amd_rdna20: gq: CP_ME_CNTL 0 -> 0x15000000 (read back 0x15000000)
+# CLIENT=1 run, after the gfx queue check (si-client-test): si_client_test: 28 passed, 0 failed: PASS

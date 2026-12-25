@@ -84,6 +84,7 @@ mod invariants;
 mod ipc;
 mod irq;
 mod joined;
+mod lend;
 mod notify;
 mod ops;
 mod ready;
@@ -103,6 +104,7 @@ pub use joined::{
     JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Translation,
 };
 pub use joined::{MOST_STOOD_DOWN, RECORD_FULL, RECORD_ROOM, TLB_SIZE};
+pub use lend::MAX_LEND_DEPTH;
 pub use notify::{Signalled, Waited};
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,

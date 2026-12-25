@@ -1,0 +1,13 @@
+bootstrap                          -> OK
+vbuf write 6 verts (bottom quad)   -> OK
+--- 8x8 framebuffer R channel (instanced bands) ---
+y=0:  85  85  85  85  85  85  85  85 
+y=1:  85  85  85  85  85  85  85  85 
+y=2:  85  85  85  85  85  85  85  85 
+y=3: 170 170 170 170 170 170 170 170 
+y=4: 170 170 170 170 170 170 170 170 
+y=5: 255 255 255 255 255 255 255 255 
+y=6: 255 255 255 255 255 255 255 255 
+y=7: 255 255 255 255 255 255 255 255 
+band R: instance0(y=1)=85  instance1(y=4)=170  instance2(y=6)=255  (want ~85 < ~170 < ~255)
+PASS: 3 instances painted 3 distinct bands via gl_InstanceIndex

@@ -160,6 +160,14 @@ pub enum Request {
     Hello { version: u32 },
     /// Cheap liveness probe.
     Ping,
+    /// A service that serves each jail through that jail's own door
+    /// (`portcullis-doors`) asks for its doors. Only the service's own uid in
+    /// its own jail is answered: with [`Response::Doors`], then one
+    /// [`Response::Door`] for each jail that has one, each followed by its
+    /// listening socket (SCM_RIGHTS), and from then on a `Door` when a jail
+    /// starts and a [`Response::DoorRevoked`] before one is removed. The
+    /// connection is the subscription; the service writes nothing more on it.
+    Doors { service: String },
     /// On the connection that holds an `ExecInstance` (and only there,
     /// after `ReadyForFds`): how much memory that instance's jail uses now.
     /// Holding the connection is the authority, since only the launcher
@@ -1410,6 +1418,16 @@ pub enum Response {
     /// Handshake reply; daemon advertises its proto version.
     Hello { version: u32 },
     Pong,
+    /// [`Request::Doors`] accepted: a new set begins, and `count` doors
+    /// follow at once. Doors the service held from an earlier connection
+    /// are not in it unless sent again.
+    Doors { count: u32 },
+    /// One jail's door: the listening socket follows as one descriptor.
+    /// Whoever connects through it is in jail `jid` (named `jail`) and runs
+    /// as `uid`.
+    Door { jid: i32, uid: u32, jail: String },
+    /// The jail is going: close its door and end what was served through it.
+    DoorRevoked { jid: i32 },
     /// [`Request::InstanceUsage`]: the jail's resident memory and its
     /// smallest memory cap, in bytes; `None` where racct can't say.
     InstanceUsage { seq: u32, memory: Option<u64>, memory_cap: Option<u64> },
@@ -1754,6 +1772,12 @@ pub fn read_request<R: BufRead>(r: &mut R) -> io::Result<Request> {
 /// newline, so data (and descriptors) sent after the answer stay on the
 /// socket for [`recv_fds`].
 pub fn read_response_unbuffered<R: Read>(r: &mut R) -> io::Result<Response> {
+    read_response_bounded(r, 1 << 20)
+}
+
+/// [`read_response_unbuffered`] for a reader that expects only short
+/// answers: a line past `max` bytes is an error.
+pub fn read_response_bounded<R: Read>(r: &mut R, max: usize) -> io::Result<Response> {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {
@@ -1764,7 +1788,7 @@ pub fn read_response_unbuffered<R: Read>(r: &mut R) -> io::Result<Response> {
             break;
         }
         line.push(b[0]);
-        if line.len() > 1 << 20 {
+        if line.len() > max {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "response frame too long"));
         }
     }
@@ -2068,4 +2092,35 @@ mod kani_proofs {
         let res = check_wire_line_bounds(n, ends_nl, max_bytes);
         assert_eq!(res.is_ok(), n > 0 && ends_nl && n <= max_bytes);
     }
+}
+
+/// The jail the peer connected to `stream` runs in (0: the host), from its
+/// pid (`LOCAL_PEERCRED`) and `kern.proc.pid`. None when either read fails,
+/// so a caller that needs the host denies. cr_pid is the process that
+/// connected: if it passed the socket on and exited, and a host process got
+/// its pid, this reads jid 0 (hard to time; kern.randompid makes it harder).
+#[cfg(target_os = "freebsd")]
+pub fn peer_jid(stream: &UnixStream) -> Option<i32> {
+    // SAFETY: xucred is plain data; zeroed is a valid value to be overwritten.
+    let mut xu: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    // SAFETY: `xu` and `len` are valid out-pointers sized for LOCAL_PEERCRED.
+    let r = unsafe { libc::getsockopt(std::os::fd::AsRawFd::as_raw_fd(stream), 0, libc::LOCAL_PEERCRED, (&mut xu as *mut libc::xucred).cast(), &mut len) };
+    if r != 0 || xu.cr_version != libc::XUCRED_VERSION {
+        return None;
+    }
+    // SAFETY: with XUCRED_VERSION the kernel fills cr_pid in the union.
+    let pid = unsafe { xu.cr_pid__c_anonymous_union.cr_pid };
+    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: kinfo_proc is plain data; zeroed is a valid value to be overwritten.
+    let mut k: libc::kinfo_proc = unsafe { std::mem::zeroed() };
+    let mut klen = std::mem::size_of::<libc::kinfo_proc>();
+    // SAFETY: `k` has room for one entry of `klen` bytes; the kernel writes at most that.
+    let r = unsafe { libc::sysctl(mib.as_ptr(), 4, (&mut k as *mut libc::kinfo_proc).cast(), &mut klen, std::ptr::null(), 0) };
+    (r == 0 && klen == std::mem::size_of::<libc::kinfo_proc>() && k.ki_pid == pid).then_some(k.ki_jid)
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn peer_jid(_stream: &UnixStream) -> Option<i32> {
+    None
 }

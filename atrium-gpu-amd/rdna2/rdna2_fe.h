@@ -16,7 +16,7 @@
 struct cdev;
 struct rdna2_softc;
 
-#define RDNA2_FE_BO_MAX_PAGES	16384u		/* 64 MiB per BO */
+#define RDNA2_FE_BO_MAX_PAGES	65536u		/* 256 MiB per BO, the backend's largest image */
 #define RDNA2_FE_VA_BASE	0x100000000ull	/* client GPU-VA: 4 GiB */
 #define RDNA2_FE_VA_SIZE	(64ull << 30)	/* to 68 GiB */
 #define RDNA2_FE_PROT_X		(1ull << 4)	/* PTE bits (rdna2.h) */
@@ -24,18 +24,30 @@ struct rdna2_softc;
 #define RDNA2_FE_PROT_W		(1ull << 6)
 
 struct rdna2_softc *rdna2_fe_cdev_softc(struct cdev *cdev);
+int	rdna2_fe_priv_driver(void);	/* priv_check(curthread, PRIV_DRIVER) */
+/* 1 when the file this ioctl runs on was opened, for writing, by the caller's
+ * real uid: devfs checked that uid against the node's owner and mode then. */
+int	rdna2_fe_caller_opened_rw(void);
 void	*rdna2_fe_state(struct rdna2_softc *sc);
 /* Client objects, counted by kind (rdna2_fe_obj). */
 #define RDNA2_FE_VM	0u
 #define RDNA2_FE_BO	1u
 #define RDNA2_FE_QUEUE	2u
 #define RDNA2_FE_SYNCOBJ 3u
-#define RDNA2_FE_NKINDS	4u
+#define RDNA2_FE_CLIENT	4u	/* minted client fds */
+#define RDNA2_FE_NKINDS	5u
 void	rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta);
 
 void	*rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages);
 void	rdna2_fe_bo_free(void *bo);
+int	rdna2_fe_free_batch(struct rdna2_softc *sc, int begin);
+bool	rdna2_fe_cache_isolated(struct rdna2_softc *sc);
+int	rdna2_fe_gl2_sync(struct rdna2_softc *sc);
+int	rdna2_gl2_selftest(struct rdna2_softc *sc);
 void	*rdna2_fe_bo_kva(void *bo, size_t i);
+/* fo_mmap's arguments (vm_map_t, vm_offset_t *, ..., struct thread *). */
+int	rdna2_fe_bo_mmap(void *bo, void *map, void *addr, size_t size,
+	    int prot, int cap_maxprot, int flags, int64_t foff, void *td);
 
 void	*rdna2_fe_vm_new(struct rdna2_softc *sc, int *err);
 void	rdna2_fe_vm_free(struct rdna2_softc *sc, void *vm);
@@ -43,7 +55,20 @@ u_int	rdna2_fe_vm_vmid(void *vm);
 int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 	    void *bo, size_t n, uint64_t prot);
 
-void	*rdna2_fe_q_new(struct rdna2_softc *sc, int *err);
+/* gfx: the graphics queue (one per device, EBUSY while taken). */
+/*
+ * blame, uid: the jail and person a reset this queue causes is charged to
+ * (0 and 0xffffffff: none, a kernel or client-node queue).
+ */
+void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame,
+	    uint32_t uid, int *err);
+/*
+ * The jail or uid owed a GPU reset in the last minute (no new queue or
+ * client), or with `mint`, mints are paused after too many charged resets.
+ */
+bool	rdna2_fe_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
+	    bool mint);
+bool	rdna2_fe_gfx_on(struct rdna2_softc *sc);
 void	rdna2_fe_q_stop(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_q_free(struct rdna2_softc *sc, void *q);
 int	rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va,
@@ -65,7 +90,8 @@ void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
 #define RDNA2_FE_CQ_PAGES	64u		/* CQ_BYTES / 4 KiB */
 struct atrium_gpu_copy_op;
 bool	rdna2_fe_copy_on(struct rdna2_softc *sc);
-void	*rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err);
+void	*rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame,
+	    uint32_t uid, int *err);	/* blame, uid: as rdna2_fe_q_new */
 int	rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
 	    const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
 	    uint32_t *seq);

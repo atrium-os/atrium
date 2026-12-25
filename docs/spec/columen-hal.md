@@ -451,7 +451,7 @@ of `columen-kernel` with (core, kind, vector, error code). Everything after is s
 code over `Machine`: for a `SYSCALL`, the saved return address and the instruction's
 length (2) go to `Kernel::judge_trap` inside `run`; `Call` runs the call, `Dispatch`
 writes the entry into the saved instruction pointer, `Fault` makes the fault message
-(until fault endpoints exist: suspends the thread and prints a line).
+(§10zc).
 **`Stopped` rewinds the saved instruction pointer by 2 only when the stub recorded
 "`SYSCALL` from the trap page"** in the entry kind, and writes no result register; an
 interrupt or exception that finds the thread stopped changes nothing in its saved
@@ -4519,6 +4519,258 @@ Kernel spec §6.1.2 "As built by the traps", core spec §4h.
   `committed-4035f86/`): the four cases pass in every image that runs the
   program, with the server on the caller's core and on another. The box was
   loaded (about 5), so no timing is taken from these runs.
+
+### 10zb. As built (the message buffer and capabilities by a trap, 2026-12-24)
+
+Kernel spec §6.1.3 "As built", core spec §4i.
+
+- `kernel/src/call.rs`: `carried` no longer refuses a long message or one with
+  capabilities. `given` reads from the sender's buffer, once, the slot address
+  and the way of travelling of each capability the header counts; `taken`
+  reads what a receive names; `sent_by` looks the slots up. `Call` on an
+  endpoint, `Send`, `Recv` and `ReplyRecv` use them. `ReplyRecv` reads
+  everything its two halves need from the buffer before the answer goes.
+  `Thread.SetIPCBuffer` has its row of arguments and is dispatched.
+- Nothing in the hardware layer changed: the kernel reaches a buffer by the
+  frame's place in its own mapping of memory, as it reaches any object.
+- Host test
+  `a_long_message_and_a_capability_go_by_the_traps_through_the_buffers`
+  (`kernel/tests/boot.rs`): the refusals without a buffer; a capability given
+  away to a server that takes none given away; a call of ten words with a
+  copied capability met from the queue, four words written and not a fifth; a
+  long answer; a long send; a server that lost its buffer to a revoke waits
+  on, is not handed a long message and is handed a short one. 10 planted
+  faults, 10 found.
+- The test program's server answers with the header it was sent and counts up
+  the first word of its buffer. Cases `long-call-answered` (ten words there
+  and back, read in both frames), `capability-each-way` (a copy of a
+  notification's capability into the slot each side names, a bit signalled
+  through one and heard through the other) and `buffer-taken-back` (after a
+  revoke of the frame the thread has no buffer). Smoke boot 193 checks, under
+  Vaahana's software machine in the cloud.
+- Under KVM (b3b2315b, the box, three runs, 193 of 193 each;
+  `committed-b3b2315b/`): the three cases pass in every image that runs the
+  program. The box was loaded (about 6), so no timing is taken from these
+  runs.
+
+### 10zc. As built (faults as messages, 2026-12-24)
+
+Kernel spec §4.3a, core spec §4j.
+
+- `kernel/src/call.rs`: `entered` and `waited` still answer `Went::Fault(why)`
+  and change nothing. The image then calls `faulted(k, hw, core, why)` (a test
+  image first asks whether its program said the fault would come). `report`
+  makes the message: the kind from the vector (`kind`), the instruction, the
+  address only for a page fault, the error code or the fixed one for an
+  address at or above `registers::USER_END` (C-F-1), the vector, and the
+  kernel's mark in the header. For the two faults of a trap the saved
+  instruction pointer is put back by the trap's length first, so the trap is
+  what is told and what is made again. `Kernel::faulted` runs inside
+  `run_unsettled`, and the core settles afterwards: the thread has left it,
+  waiting or stopped.
+- `Reported::unheard` names the thread when nobody could be told. The image
+  stops the machine if that is the first program's own thread, and goes on
+  otherwise.
+- Nothing is delivered to a thread whose wait was a fault's: its answer is
+  none, so `settle` writes no register, and the registers saved when it left
+  the core are loaded as they were.
+- `Thread.SetFaultEndpoint` has its row of arguments (one value: the address,
+  or all ones) and is dispatched.
+- Host test `a_fault_is_a_message_at_the_threads_fault_endpoint`
+  (`kernel/tests/boot.rs`). 9 planted faults, 9 found: the processor's error
+  code told for a kernel address; an earlier page fault's address left in;
+  the mark not set; a trap's instruction not put back; a stopped thread not
+  told of; a kind wrong; the boundary of the programs' addresses off by one
+  either way; all ones taken for an address.
+- The test program has a thread that faults (`columen_test_faults`) and hears
+  of it itself: cases `fault-mended`, `fault-never-answered`, `fault-nowhere`,
+  `fault-thread-ended`, the first, second and last again with the thread on
+  another core, and `fault-capability-deleted`. Smoke boot 201 checks, under
+  Vaahana's software machine in the cloud.
+- Under KVM (80fc8944, the box, three runs, 201 of 201 each;
+  `committed-80fc8944/`): the eight cases pass in every image that runs the
+  program (looked at in all six images of the third run). The box was loaded
+  (5 to 8), so no timing is taken from these runs.
+
+### 10zd. As built (after the review of faults; the registers' calls, 2026-12-24)
+
+- **C-F-2.** `Kernel::set_root` forgets the thread's fault address in the step
+  that sets the new root (core spec §4j).
+- **C-F-3.** Nothing to change: `descriptors::gate` makes every gate for
+  privilege level 0, the breakpoint's too, and a unit test says so
+  (`every_gate_is_for_the_kernel_only_and_four_have_their_own_stack`). New in
+  the test program: `int-every-number` (an interrupt instruction for each of
+  the 256 numbers, from a table of four-byte stubs; each must be refused as
+  vector 13 with error code n * 8 + 2, and none may come back),
+  `breakpoint-instruction`, and four exceptions made on purpose:
+  `divide-by-nought` (0), `stack-at-no-address` (12), `simd-exception` (19),
+  `x87-exception` (16).
+- **Vaahana's software machine** gets three of these wrong (2026-12-24, told
+  to the Vaahana thread): `int 8` from a program resets the guest; a read
+  through a stack pointer at no address arrives as vector 13; an unmasked SIMD
+  division by nought ends the Vaahana process with the host's own
+  floating-point signal. Until it is mended the boot test passes only under
+  KVM.
+- **The registers' calls** (kernel spec §4.3b). `invoke` in
+  `kernel/src/call.rs`: `Thread.ReadRegisters` asks for the caller's buffer
+  first, has the kernel proper read the twenty words, and stores them with
+  `Kernel::buffer_store`; `Thread.WriteRegisters` reads the twenty words from
+  the buffer once and goes through `first::write_registers`, which makes them
+  a thread's (`registers::clean`) or refuses. In the kernel proper
+  `registers_of_stopped` also takes a thread in a fault's wait, and
+  `write_registers` drops the answer a stopped thread was owed.
+- Test program: `fault-moved-past` and `other-core-fault-moved-past`; the
+  thread that faults now waits for good after the instruction that is none.
+  Smoke boot 209 checks.
+- Under KVM (9218fcc1, the box, three runs, 209 of 209 each, load about 2.5;
+  `committed-9218fcc1/`): the processor refuses each of the 256 interrupt
+  instructions and the one-byte breakpoint as said, and raises vectors 0, 12,
+  16 and 19 for the four cases, in every image that runs the program. The
+  software machine's three bugs are mended in Vaahana PR 161 (not merged when
+  this was written).
+
+### 10ze. As built (second review of faults: the access flag, 2026-12-24)
+
+- **C-R-2 (Medium, the reviewer's).** A program may set the alignment flag
+  (bit 18), which is also the flag that opens program memory to a kernel that
+  guards it (SMAP); `registers::clean` lets it keep the flag, as the processor
+  does. Checked: `FMASK` holds it (and trap, interrupts, direction, nested
+  task, resume), so a call arrives without it; every other entry (all 256
+  stubs and both call entries) goes through `columen_entered`, which clears
+  direction and the access flag before any compiled code runs. New: the image
+  refuses to go on (`STOP`) if an entry from a program finds the core's own
+  flags with either set. Test program: `entries-with-access-flag` (a call and
+  a page fault made with the flag set; the program still has the flag after
+  the call), and the thread of `budget-ends` now runs with the flag set, so
+  the timer's interrupt finds it so; a test image counts such entries by kind
+  and the smoke check wants each kind at least once. Planted fault: with the
+  clearing instruction removed the machine stops at the page fault (the call
+  alone would not show it: `FMASK` covers it).
+- **Alignment checking off.** `CR0_KNOWN` now includes the alignment mask
+  (bit 18), wanted clear: the firmware here leaves it set, the kernel clears
+  it on every core and refuses a core where it stays. Vector 17 cannot come
+  from a program.
+- Smoke boot 211 checks.
+- The image build (`scripts/columen-image.sh`) refuses a kernel whose
+  disassembly has the instruction that opens program memory, or has the one
+  that closes it other than once (asked by the review; plant found).
+- Under KVM (20f0ed4d, the box, three runs, 211 of 211 each, load 1.5 to 3;
+  `committed-20f0ed4d/`): one call, one fault and two interrupts found the
+  program with the flag set in each run, and the kernel never had it; every
+  core took the control registers with the alignment mask clear.
+- **`Thread.ReadFaults`** (kernel spec §4.3a; mine, after the review).
+  `Kernel::read_faults` in the kernel proper (the read right, not the
+  owner's), and in `invoke` two words stored into the caller's buffer: the
+  count and the address the faults are reported through. Host test: in
+  `a_threads_registers_are_read_and_written_through_the_callers_buffer`. Test
+  program: `fault-nowhere` now reads the count (3) of a thread whose fault was
+  reported nowhere. Not in the model or the lockstep comparison, as the
+  registers' calls are not: it changes nothing.
+  Planted faults: 6 of 6 found (words swapped, a third word, the owner's
+  right asked for, the address left out, no look for the buffer: the host
+  test; the count left at nought: the boot test). Run on the software machine
+  only (211 of 211): it is the kernel's own logic and nothing of the
+  processor's.
+
+### 10zf. As built (a receiver bound to a notification, 2026-12-25)
+
+- Kernel spec §6.3a, core spec §4k. In the entries: `invoke` hands
+  `Thread.BindNotification` to the kernel proper (one word, the address or
+  all ones). The traps needed nothing: a receive answered by a notification
+  leaves an answer and a message in the thread as a meeting does, and the way
+  out writes status, badge register and header as for any message.
+- Host test `a_receiver_hears_the_notification_it_is_bound_to` (through the
+  traps: bits before a caller, a signal ending a receive, unbound while it
+  waits, bound again).
+- Test program: `receive-hears-bits`, `receive-woken-by-signal` (the signal
+  comes from the other core), `receive-unbound`. Smoke boot 214 checks. (The
+  count the script declared had stood at 209 while 211 ran; the script only
+  fails when fewer run than declared. It is right again.)
+- Under KVM (79458998, the box, three runs, 214 of 214 each, load 1 to 3;
+  `committed-79458998/`): the three cases pass in every run, the signal that
+  ends the receive coming from the other core.
+- After the review (no High; C-N-3 Medium): bits no longer answer twice
+  running while a caller waits (kernel spec §6.3a). The host test through the
+  traps signals before every receive and sees the caller met by the second;
+  it also sends a header with the kernel's mark by `Call`, `Send` and
+  `ReplyRecv` and has `BadArgument` each time with nothing sent, and the ABI's
+  own test pins that no header with a kernel's mark is a program's. The
+  three-core walk has a busy signaller, compares the flag after every step,
+  and counts receives ended by a signal from the receiver's own core and
+  callers met while bits waited; both must be seen. Planted faults: 15 of 15
+  found (bits always first, in the model, in the kernel and in both at once;
+  each place the flag is set or cleared). Kernel logic only: run on
+  the software machine, not again under KVM.
+
+### 10zg. As built (a passive server, 2026-12-25)
+
+- Kernel spec §6.2a, core spec §4l. The entries needed nothing new: the
+  traps call the kernel proper as before, and `SchedContext.Unbind` was
+  already wired.
+- Host test `a_server_without_time_runs_on_its_callers` (through the traps: a
+  server with time of its own is lent none; its time taken, three rounds of a
+  call that lends and a `ReplyRecv` that gives back and waits without time;
+  the lender refused other time meanwhile; the server unbinding the time it
+  was lent ends the client's call with `Cancelled` and leaves the core idle).
+- Test program: `passive-call-answered` (the server on this core) and
+  `other-core-passive-call-answered` (the server is started on the other
+  core, its time is taken there, and each of a hundred calls then runs it on
+  this core on this thread's time). Smoke boot 216 checks.
+- Planted faults: 23 of 23 found (each place time is taken, given back or
+  forgotten; the depth and its limit at both meeting places; the lender's
+  deadline at the lending and when the time is moved; the core's own stop
+  when its timer takes the time; the two refusals; the receive allowed to a
+  thread without time).
+- The second boot case moves a thread between cores from one call to the
+  next, which is the processor's business: run under KVM before main.
+- After the review (no High; four asks): host test
+  `lending_ends_at_the_depth_limit_in_the_kernel` through the traps (eight
+  servers in a row are lent the time, the ninth is refused with `TooDeep` and
+  nothing changes, and from one step back it is reached at depth eight; 3 of
+  3 planted faults). The walk deletes the holder of lent time, counts time
+  lent to a thread whose registers another core has, and maps and unmaps.
+  That last mix found C-L-5 (core spec §4l), fixed: kernel logic only, run
+  on the software machine.
+- Under KVM (5f654ff4, the box, three runs, 216 of 216 each, load 1 to 2;
+  `committed-5f654ff4/`): both cases pass in every run and in each of the six
+  boots that run the test program.
+
+### 10zh. As built (the reserve, 2026-12-25)
+
+- Kernel spec §6.2b, core spec §4m. One new entry: `Thread.SetReserve`
+  (`kernel/src/call.rs`), which calls the kernel proper. Nothing in the
+  hardware layer changed, and nothing here is the processor's business: the
+  reserve is bound and taken off by the kernel's own bookkeeping.
+- Host tests through the traps: `a_server_left_without_time_finishes_on_its_reserve`
+  (a deadline passes mid-request and the timer's entry leaves the server on
+  its reserve; `ReplyRecv` answers `ReplyUsed`, a `Recv` then meets the next
+  caller and that caller's time takes over; with nobody waiting the server
+  waits and the reserve is off; a caller on its own reserve is refused by a
+  server with no time, and meets one that is on its reserve with nothing
+  lent; `SchedContext.Unbind` takes the reserve away), and the depth limit
+  with the ninth server on its reserve.
+- Test image: `reserve-serves-a-message` and
+  `other-core-reserve-serves-a-message`. A passive server is sent a message
+  that is no call and does not run (the count stays); given a reserve it runs
+  at once, counts the message and finds nobody to answer. 218 checks.
+- After the review (C-L-6): `ReplyRecv` goes on to receive when its answer
+  finds nobody; the boot cases expect that (`NotReady` from a `ReplyRecv`
+  that only asks; the server of `reserve-serves-a-message` is passive again
+  and serves a call after). Host test
+  `a_receive_cut_short_on_the_reserve_is_made_again`. Kernel logic only: run
+  on the software machine, 218 of 218.
+- Under Vaahana's software machine: 218 of 218.
+- Under KVM (b3b18ba4, the box, three runs, 218 of 218 each, load under 2;
+  `committed-b3b18ba4/`): both cases pass in each of the six boots of every
+  run that go through the test program.
+
+### 10zi. As built (a Reply object's two questions, 2026-12-25)
+
+- Kernel spec §6.2c, core spec §4n. Two entries in `kernel/src/call.rs`,
+  `Reply.Meeting` and `Reply.Lost`, each answering with a word in the first
+  message register as `IRQHandler.Ack` does. Nothing in the hardware layer
+  changed. Host test: within
+  `a_server_left_without_time_finishes_on_its_reserve`. No boot case.
 
 ## 11. How it is checked
 

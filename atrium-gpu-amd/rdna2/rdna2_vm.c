@@ -28,6 +28,17 @@
 #define PTE_VALID		(1ull << 0)
 #define PTE_SYSTEM		(1ull << 1)
 #define PTE_SNOOPED		(1ull << 2)
+/*
+ * Leaf pages are MTYPE NC (0), as amdgpu maps GTT and APU memory: GL2
+ * caches them. GL2 is physically tagged and shared by every VMID, so the
+ * kernel keeps it honest for clients: an ACQUIRE_MEM (GL2 written back and
+ * invalidated) before every client IB on every queue, a write-back after
+ * every one (the fence's RELEASE_MEM, or SDMA's GCR_REQ), and a GL2
+ * write-back and invalidate before a client page goes back to the system
+ * (rdna2_fe.c fe_gl2_sync). UC (3) made the depth test non-deterministic on
+ * gfx1036 (the DB kept farther fragments at random pixels).
+ */
+#define PTE_MTYPE_NV10_NC	(0ull << 48)
 #define PTE_MTYPE_NV10_UC	(3ull << 48)
 #define PTE_ADDR_MASK		0x0000fffffffff000ull
 
@@ -181,7 +192,7 @@ rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 
 	if (vm->vmid == 0 || (va & PAGE_MASK) != 0 || (pa & PAGE_MASK) != 0 ||
 	    (va >> PAGE_SHIFT) >= VM_MAX_PFN || (pa & ~PTE_ADDR_MASK) != 0 ||
-	    (prot & ~(RDNA2_VM_R | RDNA2_VM_W | RDNA2_VM_X)) != 0)
+	    (prot & ~(RDNA2_VM_R | RDNA2_VM_W | RDNA2_VM_X | RDNA2_VM_UC)) != 0)
 		return (EINVAL);
 	for (level = 0; level + 1 < VM_LEVELS; level++) {
 		idx = (u_int)(va >> (39 - 9 * level)) & (PT_ENTRIES - 1);
@@ -196,7 +207,8 @@ rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 	}
 	idx = (u_int)(va >> PAGE_SHIFT) & (PT_ENTRIES - 1);
 	pt_write(sc, page, idx, (uint64_t)pa | PTE_VALID | PTE_SYSTEM |
-	    PTE_SNOOPED | PTE_MTYPE_NV10_UC | prot);
+	    PTE_SNOOPED | ((prot & RDNA2_VM_UC) != 0 ? PTE_MTYPE_NV10_UC :
+	    PTE_MTYPE_NV10_NC) | (prot & ~RDNA2_VM_UC));
 	return (0);
 }
 

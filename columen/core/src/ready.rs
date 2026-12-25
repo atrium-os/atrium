@@ -167,6 +167,8 @@ impl<M: Mem> Kernel<M> {
         if t.kind(&self.mem)? != ObjectType::Thread {
             return Ok(());
         }
+        // Left with no time and no wait, it goes on on its reserve.
+        self.reserve_fits(t)?;
         // The core its time is on may be another now: a deadline of
         // its wait goes there with it.
         self.timer_follows(t)?;
@@ -318,6 +320,11 @@ impl<M: Mem> Kernel<M> {
             // core counts from now, by the words it reads here.
             if let Some(s) = t.sched(&self.mem, self.keys)? {
                 self.begins(s)?;
+                // Time that is lent: its lenders' deadlines are kept
+                // on the core that runs the thread that has it, so
+                // that the timer which ends a lender's call fires
+                // where that thread runs (kernel spec §6.2a).
+                self.lenders_follow(s, core)?;
             }
             let counted = self.counted(t)?;
             self.set_count(block, counted)?;

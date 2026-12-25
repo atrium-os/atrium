@@ -556,6 +556,19 @@ pub(crate) struct Obj {
     pub(crate) sched: Option<(ObjId, u64)>,
     /// Thread: resumed and not suspended since.
     pub(crate) started: bool,
+    /// Thread: where its faults are reported, as an address from its
+    /// root CNode (kernel spec §4.3a), and how many it has had that
+    /// were reported or stopped it.
+    pub(crate) fault_at: Option<crate::SlotAddr>,
+    pub(crate) faults: u32,
+    /// Thread: the notification it also listens to while it waits to
+    /// receive at an endpoint, as an address from its root CNode
+    /// (kernel spec §6.3a).
+    pub(crate) bound_at: Option<crate::SlotAddr>,
+    /// Its last receive was answered at once by the bits of its
+    /// bound notification: the next takes a caller that waits first
+    /// (kernel spec §6.3a, review finding C-N-3).
+    pub(crate) heard: bool,
     /// SchedContext: the `SchedControl` has put time in it.
     pub(crate) budget: bool,
     /// SchedContext: the core its time is on. The thread bound to it
@@ -598,6 +611,22 @@ pub(crate) struct Obj {
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
     pub(crate) holds: Option<(ObjId, u64)>,
+    /// SchedContext: the Reply object through which it reached the
+    /// thread that has it. Reply: the SchedContext lent through it
+    /// (kernel spec §6.2).
+    pub(crate) lent: Option<(ObjId, u64)>,
+    /// Reply: what the SchedContext lent through it named before.
+    pub(crate) outer: Option<(ObjId, u64)>,
+    /// Reply: how many callers it has come to hold, and how many of
+    /// them were answered (kernel spec §6.2c).
+    pub(crate) met: u64,
+    pub(crate) answered: u64,
+    /// SchedContext: through how many Reply objects it is lent.
+    pub(crate) depth: u8,
+    /// A thread: the SchedContext that is its reserve. A
+    /// SchedContext: the thread whose reserve it is (kernel spec
+    /// §6.2b).
+    pub(crate) reserve: Option<(ObjId, u64)>,
     /// Notification: the bits signalled and not yet taken.
     pub(crate) signalled: u64,
     /// Device: the DMA domain it is attached to and when that was made.
@@ -657,6 +686,10 @@ impl Obj {
         adrift: false,
         sched: None,
         started: false,
+        fault_at: None,
+        faults: 0,
+        bound_at: None,
+        heard: false,
         budget: false,
         core: 0,
         queued: None,
@@ -670,6 +703,12 @@ impl Obj {
         left: 0,
         period: None,
         holds: None,
+        lent: None,
+        outer: None,
+        met: 0,
+        answered: 0,
+        depth: 0,
+        reserve: None,
         signalled: 0,
         attached: None,
         devices: 0,
@@ -1348,6 +1387,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .get(usize::from(id.0))
             .filter(|o| o.kind == Some(Kind::Frame))
             .map(|o| o.version)
+    }
+
+    /// How many writers a frame counts that are not devices: mappings
+    /// to write, and threads whose message buffer it is. For checkers.
+    #[must_use]
+    pub fn frame_writers(&self, id: ObjId) -> Option<u32> {
+        self.objs
+            .get(usize::from(id.0))
+            .filter(|o| o.kind == Some(Kind::Frame))
+            .map(|o| o.cpu_writers)
     }
 
     /// Whether a mapping record still leads anywhere: the address space or

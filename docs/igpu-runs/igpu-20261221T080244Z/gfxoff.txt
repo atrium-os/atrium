@@ -1,0 +1,273 @@
+GFXOFF on the iGPU (GC 10.3.6, SMU 13.0.5), 2026-12-25, girivs-ubuntu Vaahana amd64 guest.
+kenv hw.atrium_rdna2.gfxoff=1; spec §5 "GFXOFF".
+
+== probe: RLC_GPM_STAT with GFXOFF allowed (1: SMU+RLC PG only; 2: + clock gating; 3: + CP GUI idle)
+probe start Thu Dec 24 08:28:10 PM UTC 2026
+probe 1 rc 0
+probe 2 rc 0
+probe 3 rc 0
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0xb40016 allowed, 0xb40016 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0xb40016 allowed, 0xb40016 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0xb40016 allowed, 0xb40016 held on (bit 1 GFX power, bit 2 GFX clock)
+unloaded
+rc=0
+probe2 (clock gating) start Thu Dec 24 08:30:49 PM UTC 2026
+probe 1 rc 0
+probe 2 rc 0
+probe 3 rc 0
+gfxoff: RLC power gating on (RLC_PG_CNTL 0x1 RLC_SRM_CNTL 0x3 RLC_PG_DELAY_3 0x4e20); clock gating on (RLC_CGTT_MGCG_OVERRIDE 0xfffefe01 RLC_CGCG_CGLS_CTRL 0x363f)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x140016 allowed, 0x140016 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x140016 allowed, 0x140016 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x140016 allowed, 0x140016 held on (bit 1 GFX power, bit 2 GFX clock)
+unloaded
+rc=0
+probe3 (gui idle) start
+probe 1 rc 0
+probe 2 rc 0
+probe 3 rc 0
+gfxoff: RLC power gating on (RLC_PG_CNTL 0x1 RLC_SRM_CNTL 0x3 RLC_PG_DELAY_3 0x4e20); clock gating on (RLC_CGTT_MGCG_OVERRIDE 0xfffefe01 RLC_CGCG_CGLS_CTRL 0x363f)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x40000 allowed, 0x40000 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x40000 allowed, 0x40000 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x40000 allowed, 0x40000 held on (bit 1 GFX power, bit 2 GFX clock)
+unloaded
+rc=0
+
+== first try (SMU+RLC PG only), gfxoff.sh
+gfxoff: SMU features 0x0006ff37a15fefbf (0); GFXOFF enabled; RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3
+gfxoff: RLC power gating on (RLC_PG_CNTL 0x1 RLC_SRM_CNTL 0x3 RLC_PG_DELAY_3 0x4e20)
+-- idle
+gfx 600 MHz busy 0.00%, VDD 984 mV 5500 mA 5417 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 39.50 C, soc 43.00 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1015 mV 5000 mA 5075 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 39.75 C, soc 42.75 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1035 mV 5000 mA 5174 mW, SOC 1015 mV 9875 mA 10023 mW; gfx 39.50 C, soc 42.75 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+allows 1 wakes 0
+9e: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 9e a queue runs before the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFXOFF was allowed while idle (allows 2 -> 3)
+PASS: 9e the same queue runs after 2 s idle (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e another VM's queue runs after the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFX was woken for the work (wakes 2 -> 3)
+PASS: 9e GFXOFF was allowed while idle (allows 3 -> 4)
+PASS: 9e the same queue runs after 2 s idle (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e another VM's queue runs after the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFX was woken for the work (wakes 3 -> 4)
+PASS: 9e GFXOFF was allowed while idle (allows 4 -> 5)
+PASS: 9e the same queue runs after 2 s idle (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e another VM's queue runs after the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFX was woken for the work (wakes 4 -> 5)
+9e new: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 9e a queue made after GFXOFF runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+si_client_test: 42 passed, 0 failed: PASS
+-- idle after
+gfx 600 MHz busy 0.00%, VDD 1095 mV 14500 mA 15877 mW, SOC 1015 mV 11750 mA 11926 mW; gfx 39.00 C, soc 42.25 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1005 mV 5000 mA 5025 mW, SOC 1015 mV 9625 mA 9769 mW; gfx 39.50 C, soc 42.50 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1005 mV 5500 mA 5527 mW, SOC 1015 mV 9625 mA 9769 mW; gfx 39.25 C, soc 42.75 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+allows 7 wakes 6
+gfxoff: off; GFXOFF was allowed 7 times, GFX woken 7 times
+unloaded
+
+== idle power, VDD (first 4 arms, no clock gating)
+== GFXOFF=0
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1060 mV 6000 mA 6359 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1005 mV 5000 mA 5025 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1084 mV 6500 mA 7052 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 995 mV 5000 mA 4975 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1079 mV 12500 mA 13499 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 995 mV 5000 mA 4975 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+allows 0 wakes 0
+== GFXOFF=1
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1079 mV 6500 mA 7019 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1005 mV 5500 mA 5527 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 989 mV 8000 mA 7919 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1015 mV 6000 mA 6090 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 979 mV 4500 mA 4410 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 974 mV 5000 mA 4875 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+allows 1 wakes 0
+== GFXOFF=0
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1079 mV 7500 mA 8099 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1084 mV 6000 mA 6509 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 989 mV 6000 mA 5939 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1079 mV 7000 mA 7559 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1005 mV 6000 mA 6029 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+gfx 600 MHz busy 0.00%, VDD 1015 mV 5500 mA 5582 mW; GRBM_STATUS 0x3028 CPC_BUSY 0
+allows 0 wakes 0
+== GFXOFF=1
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1015 mV 8000 mA 8120 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 979 mV 4500 mA 4410 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1079 mV 6500 mA 7019 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1025 mV 5000 mA 5125 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1074 mV 5500 mA 5912 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+gfx 600 MHz busy 0.00%, VDD 1030 mV 5000 mA 5149 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef
+allows 1 wakes 0
+== GFXOFF=0
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1005 mV 5000 mA 5025 mW; GRBM_STATUS 0x3028 CPC_BUSY 0; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 1015 mV 7000 mA 7105 mW; GRBM_STATUS 0x3028 CPC_BUSY 0; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 1079 mV 6500 mA 7019 mW; GRBM_STATUS 0x3028 CPC_BUSY 0; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 969 mV 10000 mA 9700 mW; GRBM_STATUS 0x3028 CPC_BUSY 0; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 995 mV 5500 mA 5472 mW; GRBM_STATUS 0x3028 CPC_BUSY 0; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 979 mV 6500 mA 6370 mW; GRBM_STATUS 0x3028 CPC_BUSY 0; GFXOFF status 3
+allows 0 wakes 0
+== GFXOFF=1
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1020 mV 6000 mA 6120 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 1079 mV 6000 mA 6479 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 1084 mV 7000 mA 7594 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 995 mV 18500 mA 18407 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 984 mV 5000 mA 4924 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; GFXOFF status 3
+gfx 600 MHz busy 0.00%, VDD 1084 mV 7000 mA 7594 mW; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; GFXOFF status 3
+allows 1 wakes 0
+
+== idle SOC, no clock gating, 15 samples per arm
+GFXOFF=0 SOC mean 10310 mW min 9642 max 12053 (n=15)
+GFXOFF=1 SOC mean 10192 mW min 9769 max 11545 (n=15)
+GFXOFF=0 SOC mean 10243 mW min 9769 max 11799 (n=15)
+GFXOFF=1 SOC mean 10302 mW min 9642 max 11799 (n=15)
+GFXOFF=0 SOC mean 10353 mW min 9769 max 11926 (n=15)
+GFXOFF=1 SOC mean 10403 mW min 9769 max 11545 (n=15)
+
+== idle SOC and VDD, final (clock gating + GUI idle), 15 samples per arm
+GFXOFF=0 SOC mean 10353 mW (n=15)  VDD mean 13345 mW
+GFXOFF=1 SOC mean 10686 mW (n=15)  VDD mean 9768 mW
+GFXOFF=0 SOC mean 10632 mW (n=15)  VDD mean 26388 mW
+GFXOFF=1 SOC mean 10911 mW (n=15)  VDD mean 44461 mW
+GFXOFF=0 SOC mean 10843 mW (n=15)  VDD mean 46454 mW
+GFXOFF=1 SOC mean 10813 mW (n=15)  VDD mean 37369 mW
+
+== final gfxoff.sh (9e)
+gfxoff: SMU features 0x0006ff37a15fefbf (0); GFXOFF enabled; RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3
+gfxoff: RLC power gating on (RLC_PG_CNTL 0x1 RLC_SRM_CNTL 0x3 RLC_PG_DELAY_3 0x4e20); clock gating on (RLC_CGTT_MGCG_OVERRIDE 0xfffefe01 RLC_CGCG_CGLS_CTRL 0x363f)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x40000 allowed, 0x40000 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x40000 allowed, 0x40000 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: probe: reading RLC_GPM_STAT with GFXOFF allowed
+gfxoff: probe: RLC_GPM_STAT 0x40000 allowed, 0x40000 held on (bit 1 GFX power, bit 2 GFX clock)
+gfxoff: off; GFXOFF was allowed 4 times, GFX woken 4 times
+gfxoff: SMU features 0x0006ff37a15fefbf (0); GFXOFF enabled; RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3
+gfxoff: RLC power gating on (RLC_PG_CNTL 0x1 RLC_SRM_CNTL 0x3 RLC_PG_DELAY_3 0x4e20); clock gating on (RLC_CGTT_MGCG_OVERRIDE 0xfffefe01 RLC_CGCG_CGLS_CTRL 0x363f)
+-- idle
+gfx 600 MHz busy 0.00%, VDD 1350 mV 30000 mA 40500 mW, SOC 1015 mV 10125 mA 10276 mW; gfx 41.00 C, soc 44.75 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 600 MHz busy 0.00%, VDD 1380 mV 21500 mA 29670 mW, SOC 1015 mV 11375 mA 11545 mW; gfx 39.50 C, soc 43.75 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 600 MHz busy 0.00%, VDD 1350 mV 21500 mA 29025 mW, SOC 1015 mV 9875 mA 10023 mW; gfx 39.75 C, soc 44.25 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 600 MHz busy 0.00%, VDD 1355 mV 23500 mA 31842 mW, SOC 1015 mV 9875 mA 10023 mW; gfx 39.25 C, soc 43.50 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 600 MHz busy 0.00%, VDD 1334 mV 31500 mA 42052 mW, SOC 1015 mV 10000 mA 10150 mW; gfx 39.00 C, soc 43.25 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 600 MHz busy 0.00%, VDD 1385 mV 23500 mA 32547 mW, SOC 1015 mV 11500 mA 11672 mW; gfx 40.00 C, soc 44.25 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+allows 1 wakes 0
+9e: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 9e a queue runs before the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFXOFF was allowed while idle (allows 2 -> 3)
+PASS: 9e the same queue runs after 2 s idle (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e another VM's queue runs after the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFX was woken for the work (wakes 2 -> 3)
+PASS: 9e GFXOFF was allowed while idle (allows 3 -> 4)
+PASS: 9e the same queue runs after 2 s idle (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e another VM's queue runs after the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFX was woken for the work (wakes 3 -> 4)
+PASS: 9e GFXOFF was allowed while idle (allows 4 -> 5)
+PASS: 9e the same queue runs after 2 s idle (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e another VM's queue runs after the idle time (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9e GFX was woken for the work (wakes 4 -> 5)
+9e new: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 9e a queue made after GFXOFF runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+si_client_test: 42 passed, 0 failed: PASS
+-- idle after
+gfx 2200 MHz busy 100.00%, VDD 1355 mV 39500 mA 53522 mW, SOC 1015 mV 9875 mA 10023 mW; gfx 41.00 C, soc 44.50 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 2200 MHz busy 100.00%, VDD 1355 mV 39500 mA 53522 mW, SOC 1015 mV 11000 mA 11165 mW; gfx 41.00 C, soc 44.25 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+gfx 2200 MHz busy 100.00%, VDD 1350 mV 31000 mA 41850 mW, SOC 1015 mV 12000 mA 12180 mW; gfx 41.50 C, soc 43.75 C; GRBM_STATUS 0xdeadbeef CPC_BUSY 0xdeadbeef; SMUIO_GFX_MISC 0x17
+allows 7 wakes 6
+gfxoff: off; GFXOFF was allowed 7 times, GFX woken 7 times
+unloaded
+
+== regressions with gfxoff=1
+=== client 1
+si_client_test: 46 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+=== client 2
+si_client_test: 46 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+=== client 3
+si_client_test: 46 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+=== client copy=1 1
+si_client_test: 69 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+=== client copy=1 2
+si_client_test: 69 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+=== frescod 8
+8
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 7 times, GFX woken 7 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 6 times, GFX woken 6 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 6 times, GFX woken 6 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 6 times, GFX woken 6 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 6 times, GFX woken 6 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 6 times, GFX woken 6 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 8 times, GFX woken 8 times
+=== recover 1
+si_client_test: 4 passed, 2 failed: FAIL
+si_client_test: 28 passed, 0 failed: PASS
+recover: a TLB flush timed out; resetting GFX under 0 open compute queue(s)
+recover: done in 286 ms (reset 1); unlanded work fails with EIO, queues run on
+=== recover 2
+si_client_test: 28 passed, 0 failed: PASS
+si_client_test: 28 passed, 0 failed: PASS
+recover: a compute queue's HQD would not stop; resetting GFX under 3 open compute queue(s)
+recover: done in 287 ms (reset 1); unlanded work fails with EIO, queues run on
+=== resetload
+recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+recover: asked for (sysctl recover); resetting GFX under 0 open compute queue(s)
+recover: done in 297 ms (reset 2); unlanded work fails with EIO, queues run on
+recover: asked for (sysctl recover); resetting GFX under 0 open compute queue(s)
+recover: done in 297 ms (reset 3); unlanded work fails with EIO, queues run on
+-- the limit: a 4th reset inside 60 s
+recover: asked for (sysctl recover), but 3 resets in the last 60 s: giving up; client work fails until detach
+si_client_test: 0 passed, 2 failed: FAIL
+sysctl: dev.atrium_gpu_amd_rdna2.0.recover=1: Device not configured
+-- fresh attach after the dead one
+si_client_test: 28 passed, 0 failed: PASS
+unloaded
+=== contain pair
+si_client_test: 28 passed, 0 failed: PASS
+A exit 0
+si_client_test: 28 passed, 0 failed: PASS
+B exit 0
+unloaded
+=== cycle
+cycle 4 unloaded
+=== done
+
+== resetload with gfxoff=1, full
+frescod: 60 of 60 runs passed, 0 failed; resets: 3
+recover: asked for (sysctl recover); resetting GFX under 0 open compute queue(s)
+recover: done in 290 ms (reset 1); unlanded work fails with EIO, queues run on
+recover: asked for (sysctl recover); resetting GFX under 0 open compute queue(s)
+recover: done in 297 ms (reset 2); unlanded work fails with EIO, queues run on
+recover: asked for (sysctl recover); resetting GFX under 0 open compute queue(s)
+recover: done in 297 ms (reset 3); unlanded work fails with EIO, queues run on
+-- the limit: a 4th reset inside 60 s
+recover: asked for (sysctl recover), but 3 resets in the last 60 s: giving up; client work fails until detach
+si_client_test: 0 passed, 2 failed: FAIL
+sysctl: dev.atrium_gpu_amd_rdna2.0.recover=1: Device not configured
+-- fresh attach after the dead one
+si_client_test: 28 passed, 0 failed: PASS
+unloaded
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 61 times, GFX woken 61 times
+atrium_gpu_amd_rdna20: gfxoff: off; GFXOFF was allowed 1 times, GFX woken 1 times

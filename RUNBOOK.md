@@ -3986,6 +3986,9 @@ struct atrium_sampler_desc {
     uint32_t mag_filter;        // 0=nearest 1=linear
     uint32_t min_filter;
     uint32_t wrap_s, wrap_t;    // 0=clamp 1=repeat 2=mirror
+    uint32_t compare_enable;    // VkSamplerCreateInfo::compareEnable
+    uint32_t compare_op;        // VkCompareOp
+    float min_lod, max_lod;     // every sampled LOD is clamped to this range
 };
 void atrium_tex_sample_2d(
     const struct atrium_tex_desc *tex,

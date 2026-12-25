@@ -906,6 +906,20 @@ impl Capabilities {
         if self.syscalls.as_deref() == Some("terminal") {
             out.push("syscalls = terminal");
         }
+        // Starts programs from its bundle: the GPU executor's class, for
+        // that system bundle alone.
+        if self.syscalls.as_deref() == Some("gpu-executor") {
+            out.push("syscalls = gpu-executor");
+        }
+        // GPU driver calls, which act on any buffer, syncobj or queue
+        // descriptor the jail holds or is passed: the device executor's
+        // classes, for that system bundle alone.
+        if self.syscalls.as_deref() == Some("gpu-client") {
+            out.push("syscalls = gpu-client");
+        }
+        if self.syscalls.as_deref() == Some("gpu-device-executor") {
+            out.push("syscalls = gpu-device-executor");
+        }
         out
     }
 }
@@ -1261,6 +1275,16 @@ mod merge_tests {
         assert!(!caps("network = \"full\"").declares_nothing());
         assert!(!caps("decoders = []").declares_nothing());
         assert!(!caps("a-key-from-later = true").declares_nothing(), "an unknown key counts");
+    }
+
+    #[test]
+    fn the_classes_that_start_programs_are_restricted() {
+        let caps = |t: &str| -> Capabilities { toml::from_str(t).expect("caps parse") };
+        assert_eq!(caps("syscalls = \"gpu-executor\"").restricted(), vec!["syscalls = gpu-executor"]);
+        assert_eq!(caps("syscalls = \"terminal\"").restricted(), vec!["syscalls = terminal"]);
+        assert_eq!(caps("syscalls = \"gpu-client\"").restricted(), vec!["syscalls = gpu-client"]);
+        assert_eq!(caps("syscalls = \"gpu-device-executor\"").restricted(), vec!["syscalls = gpu-device-executor"]);
+        assert!(caps("syscalls = \"renderer\"").restricted().is_empty());
     }
 
     #[test]

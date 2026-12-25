@@ -98,6 +98,69 @@ fn lyrad_manifest_passes_the_shipped_policy_and_owns_the_audio_ruleset() {
     assert_eq!((pin.jail_name.as_str(), pin.uid), ("atrium-lyrad", 65016));
 }
 
+/// The GPU broker's manifest (ludus.md §9.12) passes the shipped policy on its
+/// own ruleset (38), which is pinned to it; a service under another name or
+/// uid that asks for that ruleset is refused; and no other ruleset in the
+/// shipped devfs rules shows the GPU's control node, by name or by a pattern.
+#[test]
+fn the_gpu_control_node_is_shown_to_the_gpu_broker_alone() {
+    let p = policy();
+    let out = load_dir(&repo().join("aqueduct-gpu-host/etc/services.d")).expect("read aqueduct-gpu-host/etc/services.d");
+    assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
+    let m = out.manifests.iter().find(|m| m.name == "atrium-aqueduct-gpu").expect("atrium-aqueduct-gpu manifest");
+    let req = m.to_create_request().unwrap();
+    if let Err(e) = validate_create(&req, &p) {
+        panic!("atrium-aqueduct-gpu: jaild would refuse it: {e:?}");
+    }
+    assert_eq!(req.devfs_ruleset, 38);
+    assert_eq!(m.exec.as_ref().map(|e| (e.uid, e.gid)), Some((65014, 65014)), "the broker never runs as root");
+    let pin = p.devfs_rulesets.pin(38).expect("ruleset 38 is pinned");
+    assert_eq!((pin.jail_name.as_str(), pin.exec_path.as_str(), pin.uid),
+               ("atrium-aqueduct-gpu", "/usr/local/bin/atrium-aqueduct-gpu", 65014));
+    assert!(!pin.name_prefix, "one jail, not a family of them");
+
+    let mut other = req.clone();
+    other.name = "atrium-aqueduct-gpu-2".into();
+    assert!(validate_create(&other, &p).is_err(), "another jail name got the broker's ruleset");
+    let mut root = req.clone();
+    if let Some(exec) = root.exec.as_mut() {
+        exec.uid = 0;
+    }
+    assert!(validate_create(&root, &p).is_err(), "the broker's ruleset was given to root");
+
+    let rules = std::fs::read_to_string(repo().join("etc/atrium.devfs.rules")).expect("etc/atrium.devfs.rules");
+    let mut section = String::new();
+    let mut shown_in = Vec::new();
+    for line in rules.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.trim_end_matches(']').to_string();
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("add path ") else { continue };
+        let pattern = rest.split_whitespace().next().unwrap_or("").trim_matches('\'');
+        if devfs_pattern_matches(pattern, "atrium-gpu0ctl") {
+            shown_in.push(section.clone());
+        }
+    }
+    shown_in.dedup();
+    assert_eq!(shown_in, ["atrium_gpu_broker=38"], "rulesets whose rules reach /dev/atrium-gpu0ctl");
+}
+
+/// Whether a devfs rule's path pattern (`*`, `?`; no classes are used in the
+/// shipped rules, and one with `[` counts as matching) reaches `name`.
+fn devfs_pattern_matches(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    pattern.contains('[') || go(pattern.as_bytes(), name.as_bytes())
+}
+
 /// choragusd's manifest (lyra-v1.md §3) passes the shipped policy.
 #[test]
 fn choragusd_manifest_passes_the_shipped_policy() {

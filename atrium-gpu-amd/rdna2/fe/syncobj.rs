@@ -37,6 +37,7 @@ pub struct SyncObj {
     fast_value: AtomicU64,
     fast_error: AtomicI32,
     dev: Dev,
+    _charge: super::account::Charge,
     _count: super::ObjCount,
 }
 
@@ -127,7 +128,8 @@ impl SyncObj {
 }
 
 /// SYNCOBJ_CREATE: a new syncobj fd at value 0.
-pub fn create_fd(dev: Dev) -> Result<c_int> {
+pub fn create_fd(dev: Dev, acct: Option<&kpi::sync::arc::Arc<super::account::Account>>) -> Result<c_int> {
+    let charge = super::account::Charge::take(acct, super::account::Cost::obj())?;
     let so = Box::new(
         SyncObj {
             sel: SelInfo::new(),
@@ -135,6 +137,7 @@ pub fn create_fd(dev: Dev) -> Result<c_int> {
             fast_value: AtomicU64::new(0),
             fast_error: AtomicI32::new(0),
             dev,
+            _charge: charge,
             _count: super::ObjCount::new(dev, sys::RDNA2_FE_SYNCOBJ as u32),
         },
         M_WAITOK,

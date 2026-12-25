@@ -37,6 +37,7 @@ pub struct IpInfo {
     pub nbif: IpVer,
     pub dmu: IpVer,
     pub vcn: IpVer,
+    pub smuio: IpVer,
     pub nips: u32,
 }
 
@@ -92,6 +93,7 @@ pub fn fill(bin: &[u8], out: &mut IpInfo) -> i32 {
             hwid::NBIF => &mut out.nbif,
             hwid::DMU => &mut out.dmu,
             hwid::VCN => &mut out.vcn,
+            hwid::SMUIO => &mut out.smuio,
             _ => return,
         };
         if slot.present == 0 {

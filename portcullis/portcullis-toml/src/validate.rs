@@ -447,6 +447,16 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
                 "{ctx}.syscalls = \"develop\": portcullisd gives this class to workspaces \
                  only (ptrace, ktrace); an app can't ask for it"));
         }
+        if class == "gpu-executor" {
+            r.warnings.push(format!(
+                "{ctx}.syscalls = \"gpu-executor\": restricted (starts programs from its \
+                 bundle); the GPU executor's class, granted by the system policy only"));
+        }
+        if class == "gpu-client" || class == "gpu-device-executor" {
+            r.warnings.push(format!(
+                "{ctx}.syscalls = {class:?}: restricted (GPU driver calls on any buffer or queue \
+                 descriptor it holds); the device executor's class, granted by the system policy only"));
+        }
         if class == "terminal" {
             r.warnings.push(format!(
                 "{ctx}.syscalls = \"terminal\": restricted (runs programs, controls \

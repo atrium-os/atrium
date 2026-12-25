@@ -832,6 +832,7 @@ struct amd_ip_ver {
 /* Order matters: rs (base/base_rs.rs) fills the same layout. */
 struct amd_ip_info {
 	struct amd_ip_ver gc, mp0, mp1, sdma0, mmhub, osssys, hdp, nbif, dmu, vcn;
+	struct amd_ip_ver smuio;
 	uint32_t	nips;			/* IP instances in the table */
 };
 int	atrium_amd_discovery_parse(const uint8_t *bin, size_t len,

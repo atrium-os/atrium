@@ -17,6 +17,7 @@ use aqueduct_gpu::backends::{BackendId, GpuVendor};
 pub mod direct;
 pub(crate) mod direct_wave_a;
 pub(crate) mod isa_cache;
+pub(crate) mod target;
 #[cfg(target_os = "freebsd")]
 mod device;
 #[cfg(target_os = "freebsd")]
@@ -26,6 +27,8 @@ pub use direct::Rdna4DirectBackend;
 
 /// Navi48 (gfx1201) through Atrium's native GPU service.
 pub const BACKEND_ID: BackendId = BackendId::new(GpuVendor::Amd, 0x1201);
+/// The Ryzen 7000 iGPU (gfx1036) through the same direct backend.
+pub const BACKEND_ID_GFX1036: BackendId = BackendId::new(GpuVendor::Amd, 0x1036);
 #[cfg(test)]
 mod tests;
 

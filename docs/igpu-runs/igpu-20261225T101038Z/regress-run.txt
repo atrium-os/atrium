@@ -1,0 +1,33 @@
+fe: copy queues not offered (gfx10.3.6, an APU)
+fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+unloaded
+gfx queue check (stage 9b): passed (0); offered to clients
+ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x40
+fe: copy queues not offered (gfx10.3.6, an APU)
+fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+unloaded
+52
+loader_graphics_fragdepth | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None)
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation er
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pip
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation 
+loader_graphics_stencil | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): 
+loader_graphics_stencil_dynamic | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource
+loader_smoke | exit 0 | 
+unloaded
+PASS W7: depth test (8x8, D32 cleared to 1.0, LESS: near wins over a later far triangle)
+PASS W8: sampled texture (8x8 RGBA8 through a combined image sampler, texel-exact)
+PASS W9: depth target sampled as a texture (D32 SW_64KB_Z_X, 0.25 under the triangle, 1.0 elsewhere)
+PASS W10: two colour targets (R32G32B32A32_SFLOAT + R32G32_UINT, every pixel of both)
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+gfx queue check (stage 9b): passed (0); offered to clients
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+gate exit 0
+--- ludus still
+ludus still exit 0
+at ball 0.0000 0.4999 0.0000
+--- ludus pushed
+ludus pushed exit 0
+at ball 2.1927 0.4999 0.0002

@@ -16,6 +16,16 @@
 #define PACKET3_WRITE_DATA	0x37
 #define PACKET3_INDIRECT_BUFFER	0x3f
 #define PACKET3_RELEASE_MEM	0x49
+#define PACKET3_ACQUIRE_MEM	0x58
+/*
+ * gfx_v10_0_emit_mem_sync's GCR_CNTL (nvd.h PACKET3_ACQUIRE_MEM_GCR_CNTL_*):
+ * GLI, GLK, GLV and GL1 invalidated, GLM and GL2 written back and
+ * invalidated, over the whole address range.
+ */
+#define ACQUIRE_MEM_GCR_ALL	((1u << 0) | (1u << 4) | (1u << 5) | \
+				    (1u << 7) | (1u << 8) | (1u << 9) | \
+				    (1u << 14) | (1u << 15))
+#define ACQUIRE_MEM_DW		8
 #define PACKET3_SET_SH_REG	0x76
 #define SET_SH_REG_START	0x2c00		/* absolute dword offset */
 #define WRITE_DATA_DST_MEM	(5u << 8)
@@ -94,6 +104,45 @@
 #define RLC_SAFE_MODE		0x4ca0		/* segment 1 */
 #define RLC_CP_SCHEDULERS	0x4ca1		/* segment 1 */
 #define GFX10_MEC_HPD_SIZE	2048
+
+/* The graphics pipe (ME/PFP/CE) and its HQD (gfx_v10_0_gfx_mqd_init). */
+#define PACKET3_NOP		0x10
+#define PACKET3_SET_BASE	0x11
+#define CE_PARTITION_BASE	3
+#define CP_STAT			0x0f40
+#define CP_ME_HEADER_DUMP	0x0f41
+#define CP_PFP_HEADER_DUMP	0x0f42
+#define CP_STALLED_STAT1	0x0f3d
+#define CP_BUSY_STAT		0x0f3f
+#define CP_ME_CNTL		0x0f56
+#define CP_ME_HALTS		((1u << 24) | (1u << 26) | (1u << 28)) /* CE PFP ME */
+#define CP_DEVICE_ID		0x1deb
+#define CP_RB_DOORBELL_RANGE_LOWER 0x1dfa
+#define CP_RB_DOORBELL_RANGE_UPPER 0x1dfb
+#define CP_MAX_CONTEXT		0x1e4e
+#define CP_GFX_HQD_ACTIVE	0x1e80
+#define CP_GFX_HQD_VMID		0x1e81
+#define CP_GFX_HQD_QUEUE_PRIORITY 0x1e84
+#define CP_GFX_HQD_QUANTUM	0x1e85
+#define CP_GFX_HQD_BASE		0x1e86
+#define CP_GFX_HQD_BASE_HI	0x1e87
+#define CP_GFX_HQD_RPTR		0x1e88
+#define CP_GFX_HQD_RPTR_ADDR	0x1e89
+#define CP_GFX_HQD_RPTR_ADDR_HI	0x1e8a
+#define CP_RB_WPTR_POLL_ADDR_LO	0x1e8b
+#define CP_RB_WPTR_POLL_ADDR_HI	0x1e8c
+#define CP_RB_DOORBELL_CONTROL	0x1e8d
+#define CP_GFX_HQD_CNTL		0x1e8f
+#define CP_GFX_HQD_CSMD_RPTR	0x1e90
+#define CP_GFX_HQD_WPTR		0x1e91
+#define CP_GFX_HQD_WPTR_HI	0x1e92
+#define CP_GFX_HQD_DEQUEUE_REQUEST 0x1e93
+#define CP_GFX_MQD_CONTROL	0x1e9a
+#define RB_DOORBELL_OFFSET(dw)	((uint32_t)(dw) << 2)
+#define RB_DOORBELL_EN		(1u << 30)
+#define RLC_CSIB_ADDR_LO	0x4ca2		/* segment 1 */
+#define RLC_CSIB_ADDR_HI	0x4ca3		/* segment 1 */
+#define RLC_CSIB_LENGTH		0x4ca4		/* segment 1, dwords */
 
 /* CP_HQD_DEQUEUE_REQUEST.DEQUEUE_REQ */
 #define DEQUEUE_DRAIN		1

@@ -20,6 +20,7 @@
  * after every queue that could reach it has stopped.
  */
 
+use super::account::{Account, Charge, Cost};
 use super::{Dev, ObjCount, check, sys};
 use core::ffi::{c_int, c_void};
 use core::pin::Pin;
@@ -28,6 +29,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use kpi::bindings;
 use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
+use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
 use kpi::sync::sx::{SxLock, sx_init, sx_xlock};
@@ -72,6 +74,16 @@ impl Deferred {
     }
 }
 
+/// Drop every deferred entry under one GL2 flush for all the pages freed
+/// (rdna2_fe_free_batch), not one flush a BO.
+fn free_batched(dev: Dev, d: &mut Deferred) {
+    // SAFETY: our device; the batch is ended below on this thread.
+    let opened = unsafe { sys::rdna2_fe_free_batch(dev.raw(), 1) };
+    d.clear();
+    // SAFETY: as above; 0 when another thread held the batch (a no-op).
+    unsafe { sys::rdna2_fe_free_batch(dev.raw(), if opened != 0 { 0 } else { -1 }) };
+}
+
 impl Drop for Deferred {
     fn drop(&mut self) {
         self.clear();
@@ -82,6 +94,7 @@ impl Drop for Deferred {
 pub struct Backing {
     hw: NonNull<c_void>,
     npages: usize,
+    _charge: Charge,
     _count: ObjCount,
 }
 
@@ -106,6 +119,8 @@ pub struct Vm {
     pub busy: AtomicU32,
     /// Pages unbound while `busy`; freed once it is 0.
     deferred: SxLock<Deferred>,
+    /// On the minting client's account, if any; queues made on this VM charge it too.
+    charge: Charge,
     _count: ObjCount,
 }
 
@@ -122,7 +137,7 @@ impl Drop for Vm {
     fn drop(&mut self) {
         // No queue holds us, so none can reach the deferred pages: free them, then the
         // tables and VMID.
-        sx_xlock(&self.deferred).clear();
+        free_batched(self.dev, &mut sx_xlock(&self.deferred));
         // SAFETY: from rdna2_fe_vm_new, freed only here.
         unsafe { sys::rdna2_fe_vm_free(self.dev.raw(), self.hw.as_ptr()) };
     }
@@ -137,6 +152,11 @@ impl Vm {
         self.vmid
     }
 
+    /// The account this VM's queues are charged to (None: made through the client node).
+    pub fn account(&self) -> Option<&Arc<Account>> {
+        self.charge.account()
+    }
+
     /// The C VM, for a copy queue's IB window (rdna2_fe_cq_new).
     pub fn hw(&self) -> *mut c_void {
         self.hw.as_ptr()
@@ -147,7 +167,7 @@ impl Vm {
         if self.busy.load(Ordering::Acquire) == 0 {
             let mut d = sx_xlock(&self.deferred);
             if !d.is_empty() {
-                d.clear();
+                free_batched(self.dev, &mut d);
             }
         }
     }
@@ -161,7 +181,8 @@ impl Vm {
 }
 
 /// VM_CREATE: a new VM fd.
-pub fn create_fd(dev: Dev) -> Result<c_int> {
+pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
+    let charge = Charge::take(acct, Cost { bytes: 0, queues: 0, vms: 1, objs: 1 })?;
     let mut err: c_int = 0;
     // SAFETY: plain call; NULL with err set on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_vm_new(dev.raw(), &mut err) })
@@ -184,6 +205,7 @@ pub fn create_fd(dev: Dev) -> Result<c_int> {
             arena,
             busy: AtomicU32::new(0),
             deferred: SxLock::new(Deferred::new()),
+            charge,
             _count: ObjCount::new(dev, sys::RDNA2_FE_VM as u32),
         },
         M_WAITOK,
@@ -209,7 +231,76 @@ pub struct BoFile {
 unsafe impl Send for BoFile {}
 unsafe impl Sync for BoFile {}
 
-kpi::file_ops!(BoFile);
+kpi::file_ops!(BoFile, |ops| {
+    ops.fo_ioctl = Some(bo_ioctl);
+    ops.fo_mmap = Some(bo_mmap);
+});
+
+/// The BO fd's own ioctls: where to mmap it, and what it is.
+unsafe extern "C" fn bo_ioctl(
+    fp: *mut bindings::file,
+    com: bindings::u_long,
+    data: *mut c_void,
+    _cred: *mut bindings::ucred,
+    _td: *mut bindings::thread,
+) -> c_int {
+    // SAFETY: the file is a held BoFile, its f_data the boxed BoFile.
+    let bf = unsafe { &*(*fp).f_data.cast::<BoFile>() };
+    match com {
+        sys::RDNA2_RS_IOC_BO_MMAP_INFO => {
+            // SAFETY: the ioctl layer copied in a buffer of this command's size.
+            let a = unsafe { &mut *data.cast::<sys::atrium_gpu_bo_mmap_info>() };
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_mmap_info>() || a._reserved != 0 {
+                return EINVAL.as_c_type();
+            }
+            a.out_offset = 0;
+            a.out_size = bf.size;
+            0
+        }
+        sys::RDNA2_RS_IOC_BO_QUERY => {
+            // SAFETY: as above.
+            let a = unsafe { &mut *data.cast::<sys::atrium_gpu_bo_query>() };
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_query>() || a._reserved != 0 {
+                return EINVAL.as_c_type();
+            }
+            a.out_size = bf.size;
+            a.out_heap_index = sys::ATRIUM_GPU_HEAP_SYSTEM as u32;
+            a.out_flags = sys::ATRIUM_GPU_BOQ_CPU_ACCESS as u32;
+            0
+        }
+        _ => ENOTTY.as_c_type(),
+    }
+}
+
+/// mmap of a BO fd: its system pages, shared (rdna2_fe_bo_mmap checks the range).
+unsafe extern "C" fn bo_mmap(
+    fp: *mut bindings::file,
+    map: bindings::vm_map_t,
+    addr: *mut bindings::vm_offset_t,
+    size: bindings::vm_size_t,
+    prot: bindings::vm_prot_t,
+    cap_maxprot: bindings::vm_prot_t,
+    flags: c_int,
+    foff: bindings::vm_ooffset_t,
+    td: *mut bindings::thread,
+) -> c_int {
+    // SAFETY: the file is a held BoFile; the C object lives while it does, and the
+    // pager object it makes takes its own reference on the pages.
+    unsafe {
+        let bf = &*(*fp).f_data.cast::<BoFile>();
+        sys::rdna2_fe_bo_mmap(
+            bf.pages.hw.as_ptr(),
+            map.cast(),
+            addr.cast(),
+            size as usize,
+            prot as c_int,
+            cap_maxprot as c_int,
+            flags,
+            foff as i64,
+            td.cast(),
+        )
+    }
+}
 
 impl Drop for BoFile {
     fn drop(&mut self) {
@@ -336,12 +427,12 @@ impl BoFile {
     }
 }
 
-/// BO_ALLOC: System pages only (the iGPU's carve-out is the kernel's).
-pub fn bo_create_fd(dev: Dev, size: u64, flags: u32) -> Result<c_int> {
-    if flags & sys::ATRIUM_GPU_BO_VRAM as u32 != 0 {
-        return Err(EOPNOTSUPP);
-    }
-    if flags != 0 {
+/// BO_ALLOC: system pages, always CPU-mappable (the iGPU's carve-out is the
+/// kernel's). On this APU device memory is system memory, so `BO_VRAM` and
+/// `BO_CPU_ACCESS` are accepted and give the same pages; `BO_DCC` is not.
+pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32) -> Result<c_int> {
+    const OK: u32 = (sys::ATRIUM_GPU_BO_VRAM | sys::ATRIUM_GPU_BO_CPU_ACCESS) as u32;
+    if flags & !OK != 0 {
         return Err(EINVAL);
     }
     let max = sys::RDNA2_FE_BO_MAX_PAGES as u64 * PAGE_SIZE;
@@ -349,9 +440,12 @@ pub fn bo_create_fd(dev: Dev, size: u64, flags: u32) -> Result<c_int> {
         return Err(EINVAL);
     }
     let npages = size.div_ceil(PAGE_SIZE) as usize;
+    // Charged before the pages are wired; the pages carry the charge, so it
+    // lasts as long as any VM still holds them.
+    let charge = Charge::take(acct, Cost { bytes: npages as u64 * PAGE_SIZE, queues: 0, vms: 0, objs: 1 })?;
     // SAFETY: plain call; NULL on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_bo_new(dev.raw(), npages) }).ok_or(ENOMEM)?;
-    let pages = Arc::new(Backing { hw, npages, _count: ObjCount::new(dev, sys::RDNA2_FE_BO as u32) }, M_WAITOK);
+    let pages = Arc::new(Backing { hw, npages, _charge: charge, _count: ObjCount::new(dev, sys::RDNA2_FE_BO as u32) }, M_WAITOK);
     let bo = Box::new(
         BoFile {
             dev,

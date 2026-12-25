@@ -104,7 +104,7 @@
 use crate::ipc::{Accept, Give};
 use crate::irq::MOST_CORES;
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, ABOVE};
-use crate::SlotAddr;
+use crate::{Reach, SlotAddr};
 
 /// Translations a core can hold.
 const TLB: usize = 2;
@@ -370,6 +370,8 @@ pub enum KernelCall {
         item: Option<(SlotAddr, bool)>,
         more: [Option<(SlotAddr, bool)>; 2],
         into: SlotAddr,
+        /// What it accepts of the capabilities in the answer.
+        accept: Accept,
         budget: u32,
     },
     /// The `Recv` trap, by the thread the core runs: capabilities
@@ -379,6 +381,8 @@ pub enum KernelCall {
         reply: SlotAddr,
         into: SlotAddr,
         more: [Option<SlotAddr>; 2],
+        /// What it accepts of the capabilities in a message.
+        accept: Accept,
         budget: u32,
     },
     /// The answer through a Reply object, with at most one capability,
@@ -386,17 +390,35 @@ pub enum KernelCall {
     Reply {
         reply: SlotRef,
         item: Option<SlotRef>,
+        /// Whether the answer has more words than registers hold.
+        long: bool,
     },
     /// The `Send` trap as the kernel has it: to a receiver that waits,
     /// or not at all.
     SendNow {
         via: SlotRef,
         budget: u32,
+        long: bool,
     },
     /// The `Signal` trap: the capability's bits to its notification,
     /// and the thread waiting there woken. One step, never put off.
     Signal {
         via: SlotRef,
+    },
+    /// The `Send` trap by the thread the core runs: the capability is
+    /// named by an address and looked up in that thread's root
+    /// CNode, as the trap does it.
+    SendBy {
+        via: SlotAddr,
+        budget: u32,
+        long: bool,
+    },
+    /// The `Signal` trap by the thread the core runs, its capability
+    /// named by an address in that thread's root CNode. Not the
+    /// signal of an interrupt, which names no capability and looks
+    /// nothing up (`signal_object`).
+    SignalBy {
+        at: SlotAddr,
     },
     /// The `Wait` trap, by the thread the core runs: take the
     /// notification's bits or wait for them.
@@ -415,6 +437,7 @@ pub enum KernelCall {
         via: SlotAddr,
         deadline: u64,
         budget: u32,
+        long: bool,
     },
     /// The `Recv` trap with a deadline, by the thread the core runs,
     /// taking no capability: nought only looks.
@@ -423,6 +446,27 @@ pub enum KernelCall {
         reply: SlotAddr,
         deadline: u64,
         budget: u32,
+    },
+    /// The `ReplyRecv` trap, by the thread the core runs (kernel spec
+    /// §6.1.2): the answer through the Reply capability at `by`, with
+    /// no capability, then the receive at `at`
+    /// with the same Reply object. One entry into the kernel: no
+    /// other core's step comes between the halves. An error of the
+    /// answer other than `ReplyUsed` refuses the whole. After an
+    /// answer that found nobody the outcome is the receive's. After
+    /// one that went the call is done, or preempted in its receive,
+    /// and never refused: the trap's status word says what the
+    /// receive was refused for, which this model does not carry.
+    ReplyRecv {
+        by: SlotAddr,
+        at: SlotAddr,
+        /// A capability the answer carries, copied whole: its
+        /// address in the thread's root CNode, looked up after the
+        /// Reply capability's and before anything is done.
+        item: Option<SlotAddr>,
+        deadline: u64,
+        budget: u32,
+        long: bool,
     },
     /// `Thread.SetRoot`.
     SetRoot {
@@ -443,6 +487,26 @@ pub enum KernelCall {
         thread: SlotRef,
         space: SlotRef,
     },
+    /// `Thread.SetIPCBuffer`.
+    SetBuffer {
+        thread: SlotRef,
+        frame: SlotRef,
+    },
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a).
+    SetFaultEndpoint {
+        thread: SlotRef,
+        at: Option<SlotAddr>,
+    },
+    /// `Thread.BindNotification` (kernel spec §6.3a).
+    BindNotification {
+        thread: SlotRef,
+        at: Option<SlotAddr>,
+    },
+    /// No call: the thread the core runs has faulted, and the kernel
+    /// reports it or stops the thread.
+    Faulted {
+        budget: u32,
+    },
     /// `SchedContext.Unbind`.
     Unbind {
         sched: SlotRef,
@@ -450,6 +514,11 @@ pub enum KernelCall {
     BindSched {
         thread: SlotRef,
         sched: SlotRef,
+    },
+    /// Set (`Some`) or clear a thread's reserve.
+    SetReserve {
+        thread: SlotRef,
+        sched: Option<SlotRef>,
     },
     /// `SchedControl.Configure`.
     Configure {
@@ -1789,6 +1858,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 item,
                 more: [second, third],
                 into,
+                accept,
                 budget,
             } => {
                 // Only a thread calls: a core of which the model does
@@ -1809,13 +1879,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let items = items.get(..count).ok_or(Error::Internal)?;
-                caps.call_at(caller, via, items, &[into], Accept::ANY, budget)
+                caps.call_at(caller, via, items, &[into], accept, budget)
             }
             KernelCall::Recv {
                 at,
                 reply,
                 into,
                 more: [second, third],
+                accept,
                 budget,
             } => {
                 let receiver = by.ok_or(Error::NotConfigured)?;
@@ -1827,14 +1898,33 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let slots = slots.get(..count).ok_or(Error::Internal)?;
-                caps.recv_at(receiver, at, reply, slots, Accept::ANY, budget)
+                caps.recv_at(receiver, at, reply, slots, accept, budget)
             }
-            KernelCall::Reply { reply, item } => {
+            KernelCall::Reply { reply, item, long } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
-                done(caps.reply(reply, item.as_slice()).map(|_| ()))
+                // A long answer is a thread's: it comes from a buffer.
+                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
+                done(caps.reply_from(from, reply, item.as_slice()).map(|_| ()))
             }
-            KernelCall::SendNow { via, budget } => caps.send_now(via, &[], budget),
+            KernelCall::SendNow { via, budget, long } => {
+                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
+                caps.send_from(from, via, &[], budget)
+            }
             KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
+            // The thread's own state, then the capability it names
+            // (kernel spec §6.1.2, the order of errors).
+            KernelCall::SendBy { via, budget, long } => {
+                let sender = by.ok_or(Error::NotConfigured)?;
+                let root = caps.thread_root(sender).ok_or(Error::NotConfigured)?;
+                let via = caps.resolve(root, via, Reach::Use)?;
+                caps.send_from(long.then_some(sender), via, &[], budget)
+            }
+            KernelCall::SignalBy { at } => {
+                let signaller = by.ok_or(Error::NotConfigured)?;
+                let root = caps.thread_root(signaller).ok_or(Error::NotConfigured)?;
+                let via = caps.resolve(root, at, Reach::Use)?;
+                done(caps.signal(via).map(|_| ()))
+            }
             KernelCall::Wait { at } => {
                 let waiter = by.ok_or(Error::NotConfigured)?;
                 done(caps.wait_at(waiter, at).map(|_| ()))
@@ -1847,9 +1937,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 via,
                 deadline,
                 budget,
+                long,
             } => {
                 let caller = by.ok_or(Error::NotConfigured)?;
-                caps.call_until(caller, via, &[], (&[], Accept::ANY), budget, deadline)
+                let sent = (deadline, long);
+                caps.call_with(caller, via, &[], (&[], Accept::ANY), budget, sent)
             }
             KernelCall::RecvUntil {
                 at,
@@ -1868,8 +1960,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Suspend { thread } => done(caps.suspend(thread)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
+            KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
+            KernelCall::SetFaultEndpoint { thread, at } => {
+                done(caps.set_fault_endpoint(thread, at))
+            }
+            KernelCall::BindNotification { thread, at } => done(caps.bind_notification(thread, at)),
+            KernelCall::Faulted { budget } => {
+                let thread = by.ok_or(Error::NotConfigured)?;
+                caps.faulted(thread, budget)
+            }
+            // Made as its two halves by `call`.
+            KernelCall::ReplyRecv { .. } => Err(Error::Internal),
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
+            KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
             KernelCall::Configure {
                 control,
                 sched,
@@ -1983,6 +2087,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     self.caps.expire(mine).map_err(|_| JoinError::Internal)?;
                     // It has fired: it fires again only when set.
                     *self.armed.get_mut(core).ok_or(JoinError::Internal)? = None;
+                    // A call that ended took back the time it had
+                    // lent: the thread that ran on it runs on this
+                    // core, where the lender's deadline is kept, and
+                    // the core stops running it there and then
+                    // (kernel spec §6.2, review finding C-L-1).
+                    let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                    if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                        *run = None;
+                    }
                 }
                 *self.retime.get_mut(core).ok_or(JoinError::Internal)? = false;
                 if at == Idle::Halted {
@@ -2197,6 +2310,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // A period of its budget starts, if none runs, and the core
         // counts from now.
         self.caps.begins(t).map_err(|_| JoinError::Internal)?;
+        // Time that is lent: its lenders' deadlines are kept on the
+        // core that runs the thread that has it (kernel spec §6.2a).
+        if let Some(sched) = self.caps.sched_of(t) {
+            let on = u8::try_from(core).map_err(|_| JoinError::Internal)?;
+            self.caps
+                .lenders_follow(sched, on)
+                .map_err(|_| JoinError::Internal)?;
+        }
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
         *self.uncounted.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
@@ -2839,7 +2960,72 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     }
 
     fn call(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
-        let outcome = self.call_as_made(core, call)?;
+        let outcome = match call {
+            // Two calls in one entry. The thread that made the trap
+            // makes the receive whatever the answer did to it: a
+            // server that ran on its caller's time has none after
+            // the answer, and waits all the same.
+            KernelCall::ReplyRecv {
+                by,
+                at,
+                item,
+                deadline,
+                budget,
+                long,
+            } => {
+                let root = self
+                    .running(core)
+                    .and_then(|t| self.caps.thread_root(t))
+                    .ok_or(Error::NotConfigured);
+                let found = root.and_then(|root| {
+                    let reply = self.caps.resolve(root, by, Reach::Use)?;
+                    let item = item
+                        .map(|item| self.caps.resolve(root, item, Reach::Use))
+                        .transpose()?;
+                    Ok((reply, item))
+                });
+                let (reply, item) = match found {
+                    Ok(found) => found,
+                    Err(Error::Internal) => return Err(JoinError::Internal),
+                    Err(e) => return Ok(JoinOutcome::Refused(e)),
+                };
+                let answer = KernelCall::Reply { reply, item, long };
+                let first = self.call_as_made(core, answer)?;
+                let went = matches!(first, JoinOutcome::Done | JoinOutcome::Waiting);
+                if !went && first != JoinOutcome::Refused(Error::ReplyUsed) {
+                    return Ok(first);
+                }
+                let receive = KernelCall::RecvUntil {
+                    at,
+                    reply: by,
+                    deadline,
+                    budget,
+                };
+                // After an answer that went, a refused receive does
+                // not refuse the call: what the answer took from the
+                // threads other cores run is told to those cores.
+                // The receive itself takes nothing from them, so the
+                // record, if there is one, is the answer's, and says
+                // how the whole call ended.
+                match (first, self.call_as_made(core, receive)?) {
+                    (JoinOutcome::Waiting, JoinOutcome::Waiting) => {
+                        return Err(JoinError::Internal)
+                    }
+                    (JoinOutcome::Waiting, second) => {
+                        if second == JoinOutcome::Preempted {
+                            let record = self.records.get_mut(core).and_then(Option::as_mut);
+                            record.ok_or(JoinError::Internal)?.then = Progress::Preempted;
+                        }
+                        JoinOutcome::Waiting
+                    }
+                    (JoinOutcome::Done, JoinOutcome::Refused(_) | JoinOutcome::Busy) => {
+                        JoinOutcome::Done
+                    }
+                    (_, second) => second,
+                }
+            }
+            _ => self.call_as_made(core, call)?,
+        };
         self.bind_slots()?;
         Ok(outcome)
     }
@@ -2851,9 +3037,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 (KernelCall::Seal { frame }, _) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Write)),
-                (_, Some((frame, Access::Write))) => self
-                    .frame_of(frame)
-                    .is_some_and(|f| self.lingers(f, Access::Exec)),
+                // The kernel writes a message buffer.
+                (KernelCall::SetBuffer { frame, .. }, _) | (_, Some((frame, Access::Write))) => {
+                    self.frame_of(frame)
+                        .is_some_and(|f| self.lingers(f, Access::Exec))
+                }
                 (_, Some((frame, Access::Exec))) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Write)),

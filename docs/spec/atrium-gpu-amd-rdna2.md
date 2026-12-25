@@ -59,7 +59,8 @@ FLR and no BACO, so stage 2 brings up the SMU **mode-2 reset** early.
 | 7 | **SDMA.** Copy/fill engine for uploads. | Copies verified, fenced. |
 | 8 | **Display (DCN 3.1.5).** DMCUB, one pipe, linear scanout of a BO on the motherboard output. | A known pattern on a monitor plugged into the iGPU. |
 
-Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
+Graphics and Vulkan were planned for after stage 8; Ludus moved them ahead
+of it (Shankar, 2026-12-24): see "Stage 9 plan: 3D graphics for Ludus" in §5.
 
 ## 4. Open questions
 
@@ -335,7 +336,8 @@ with four table levels, as amdgpu lays it out with block size 9: PDB2
 covers bits 47:39, PDB1 38:30, PDB0 29:21 and the PTB 20:12. The tables
 are 4 KiB pages from a 32 MiB pool in the carve-out (+160 MiB), as amdgpu
 keeps them in VRAM. A PDE is the table's physical address with VALID; a
-leaf PTE maps a system page as valid, system, snooped and UC, plus the
+leaf PTE maps a system page as valid, system, snooped and NC (UC until
+2026-12-25: see "Pages are mapped NC"), plus the
 R/W/X the caller asks for. The VMID's context on both hubs is set as in
 `gfxhub_v2_1_setup_vmid_config`: depth 3, block size 0, retry off, every
 `*_FAULT_ENABLE_DEFAULT` bit, and the fault interrupts. Its
@@ -403,7 +405,7 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
 
 - **VMs** (`fe/vm.rs`): a VM fd is a VMID with its tables (5a) and a
   GPU-VA arena over `[4 GiB, 68 GiB)`. **BOs** are system pages, one
-  `contigmalloc` page each, up to 64 MiB; VRAM is refused (`EOPNOTSUPP`).
+  `contigmalloc` page each, up to 256 MiB (the backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus its 64 KiB alignment slack).
   `VM_BIND2` honours `READONLY` and `EXEC` (W^X: `EXEC` only with
   `READONLY`); a binding holds a reference on its VM. `BO_WRITE`/`BO_READ`
   copy page by page.
@@ -661,8 +663,9 @@ Checks on the iGPU (`contain.sh`; log
 
 Still open from the RDNA4 list:
 - reset blame per uid (9e337339);
-- power: GC now idles at its lowest clock (below), but there is no GFXOFF
-  yet (rule A3.7 in [gpu-power-management.md](gpu-power-management.md));
+- power: GC idles at its lowest clock (below); GFXOFF exists but is
+  opt-in (`hw.atrium_rdna2.gfxoff=1`, "GFXOFF" below; rule A3.7 in
+  [gpu-power-management.md](gpu-power-management.md));
 - a WITNESS kernel run.
 
 ### Idle power (2026-12-21)
@@ -700,9 +703,8 @@ at once (6 pairs), the SDMA, CP and queue checks, and frescod's GPU check
 (8/8 ×3, the same GPU times as before) still pass. Log:
 [idle-power.txt](../igpu-runs/igpu-20261221T081000Z/idle-power.txt).
 
-Not done: GFXOFF (powering GC down between jobs). On an APU, a GC register
-read while GC is off can hang the machine, so it needs every GC access
-behind a GFXOFF hold first, and the person's go-ahead before it is tried.
+GFXOFF (powering GC down between jobs) came later, opt-in: see "GFXOFF"
+below.
 
 ### Copy queues for clients (2026-12-21)
 
@@ -884,4 +886,960 @@ Checks on the iGPU (log
 
 Not done: blaming the client that caused the reset (all unlanded work
 fails alike), and resubmitting innocent work.
+
+### GFXOFF (2026-12-25)
+
+Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
+node and doorbells (the polling fallback writes GC registers from the
+tick, so GFXOFF refuses to start without doorbells). Code:
+`rdna2/rdna2_gfxoff.c`. Tried with Shankar's go-ahead (2026-12-24); no
+hang in any run.
+
+What it turns on, following amdgpu for GC 10.3.6 / SMU 13.0.5 (MIT):
+- **SMU side** (`smu_v13_0_gfx_off_control`): `AllowGfxOff` (22) and
+  `DisallowGfxOff` (23). At start the driver reads
+  `GetEnabledSmuFeatures` and refuses unless `FEATURE_GFXOFF_BIT` (49) is
+  set; on this chip it is (features `0x0006ff37a15fefbf`).
+- **RLC side**, in RLC safe mode: GFX clock gating as
+  `gfx_v10_0_update_gfx_clock_gating` does it (fine grain, medium grain
+  with RLC and CP memory light sleep, 3D and coarse grain CGCG/CGLS with
+  idle threshold 0x36, `CP_RB_WPTR_POLL_CNTL` idle count), the CP's GUI
+  idle signals (`CP_INT_CNTL_RING0/1` CMP_BUSY, CNTX_BUSY, CNTX_EMPTY,
+  GFX_IDLE), then the save-restore machine, `RLC_PG_CNTL.GFX_PG_ENABLE`
+  with the RLC-SMU handshake left on (bit 23 clear) and a CGPG hysteresis
+  of 0x4E20 refclks in `RLC_PG_DELAY_3` (`gfx_v10_cntl_power_gating`).
+  `hw.atrium_rdna2.gfxoff_cg=0` leaves the clock gating out.
+
+The rule that keeps it safe: GC registers are touched only while GFX is
+held on. `rdna2_gfx_get` / `rdna2_gfx_put` count holds (`gfx_sx`); the
+first hold sends `DisallowGfxOff` (the SMU answers once GFX is up), and
+100 ms after the last hold goes (amdgpu's `GFX_OFF_DELAY_ENABLE`) a timeout
+task on the client node's taskqueue sends `AllowGfxOff`. Every client
+entry point holds GFX (`FE_GATE` in `rdna2_fe.c`), as do the service
+task's fault clearing, a GPU reset (`rdna2_recover`, which turns the RLC
+gating back on after the reset) and detach (`rdna2_gfxoff_stop`: GFX held
+on for good, gating off). Work already queued needs no hold: the SMU keeps
+GFX up while the CP is busy, and a doorbell wakes it. The power sample
+(`power_sample=1`) does not wake GFX: while GFXOFF is allowed it prints
+`0xdeadbeef` instead of reading `GRBM_STATUS`. sysctls `gfxoff_allows` and
+`gfxoff_wakes` count the transitions; `gfxoff_probe=1` is a bring-up probe
+that reads `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on.
+
+What was measured (logs:
+[gfxoff.txt](../igpu-runs/igpu-20261221T080244Z/gfxoff.txt)):
+- **GFX powers down when idle.** With the SMU and RLC power gating alone,
+  the probe read `RLC_GPM_STAT` 0xb40016: GFX power and clock status on,
+  so GFX never went down. With clock gating added it was 0x140016, still
+  on. With the CP's GUI idle signals added it is 0x40000: GFX power and
+  clock off. The probe's GC read itself did not hang (the RLC answers).
+- **Watts: no visible change.** The SMU metrics' VDD and SOC rails are
+  shared with the CPU cores and the rest of the SoC; idle SOC was
+  10.2-10.9 W in both arms over 3 runs of 15 samples each, and VDD moved
+  with the host's CPU load (5-46 W). GFX's own share at 600 MHz idle is
+  below that noise. There is no per-GFX power reading on this chip.
+- **SMUIO's GFXOFF status** (`SMUIO_GFX_MISC_CNTL`, 0x00c5 in yellow
+  carp's SMUIO) read a constant 0x17 in both arms: this chip's SMUIO is
+  13.0.10, where the register is elsewhere and Linux has no reader. SMUIO
+  is now in IP discovery (`rs/ipinfo.rs`), and the raw value is printed
+  in the power sample; it is not used.
+- **Work across it.** si_client_test 9e (`SI_GFXOFF=1`): a queue used,
+  idled 2 s three times (GFXOFF allowed each time), runs again, as does
+  another VM's queue and a queue made after; GFX woken for each. The full
+  test 46/46 ×3, with copy queues 69/69 ×2, frescod's GPU check 8/8,
+  recovery (inject 1 and 2, the 60-run reset load, the give-up limit), two
+  clients at once, and 4 attach cycles all pass as without GFXOFF.
+
+Why it stays opt-in: no measurable saving on this chip yet, and the
+evidence that the SMU itself (not only the RLC's coarse power gating)
+takes GFX off is indirect. Turn it on by default once a GFX-only power
+reading or the SMUIO status register for 13.0.10 is found.
+
+### Stage 9 plan: 3D graphics for Ludus (2026-12-25)
+
+Ludus (the game) first runs on real hardware here, so graphics comes before
+display. Until now the iGPU ran compute only: the compiler refused vertex
+and pixel shaders for gfx1036, the module had no graphics queue, and the
+command builder and the Vulkan backend knew only GFX12's draw state.
+
+What Ludus's renderer needs (ludus-render/src/vulkan.rs and shaders/,
+Vulkan 1.0, no extensions; the list came from the Ludus thread):
+- shaders: `shadow.vert` (push mat4, one vec3 attribute, position only,
+  depth-only pass with no pixel shader); `scene.vert` (push constants,
+  vec3 + vec2 attributes, a vec3 and a vec2 varying); `scene.frag` (push
+  constants, one uniform buffer, two `sampler2D`, `dFdx`/`dFdy`,
+  `normalize`/`cross`/`dot`/`length`, `floatBitsToUint`, `textureLod` at
+  lod 0, branches, a vec4 and a uvec2 output). No loops, discard,
+  geometry or tessellation.
+- targets: R32G32B32A32_SFLOAT and R32G32_UINT colour in one pass,
+  D32_SFLOAT depth, up to 4096 wide; a 4096x4096 D32 shadow map rendered,
+  then sampled as an ordinary texture; R8G8B8A8_SRGB textures, no mips;
+  samplers linear+repeat and nearest+clamp-to-edge.
+- pipeline: indexed triangle lists with 32-bit indices, one instance,
+  R32G32B32 and R32G32 float attributes from one binding; no culling, no
+  blending, one sample; depth test and write with LESS (and GREATER);
+  push constants in both stages; clears on load; image-to-buffer and
+  buffer-to-image copies.
+- the gate: `scripts/ludus-m1-check.sh` against the CPU oracle.
+
+Order, each step checked before the next:
+1. **Compiler, gfx1036 graphics** (host only). An NGG vertex shader, as
+   on GFX12 (`GS_ALLOC_REQ`, primitive export), with positions by `EXP
+   POS0` and varyings by `EXP PARAMn` (GFX11+ write an attribute ring
+   instead). Pixel shaders interpolate
+   with `V_INTERP_P1/P2_F32` (VINTRP, `m0` = the primitive mask) instead of
+   GFX12's `LDS_PARAM_LOAD`; colour by `EXP MRTn` (`compr` for 16-bit),
+   depth-only pipelines with no pixel shader. Then MIMG sampling, DPP
+   derivatives, and the scalar loads for push constants and the uniform
+   buffer. Checked by `tests/gfx1036.rs` and `llvm-mc -mcpu=gfx1036`.
+2. **Kernel graphics queue.** The legacy ring CP_RB0 did not take a
+   write pointer at stage 3; amdgpu runs gfx on 10.3 as a gfx HQD
+   (`gfx_v10_0_gfx_mqd_init`, `CP_GFX_HQD_*`), with the clear-state
+   preamble. Offered to clients as the graphics queue family.
+3. **Command stream** (`atrium-rdna4-cmd`): gfx10.3 context registers
+   (VGT, PA, SPI, SX, CB, DB), `DRAW_INDEX_2`, colour and depth targets
+   in gfx10.3's surface layout (linear first).
+4. **Vulkan backend**: the iGPU arch in the native backend; a triangle
+   against the Tier-2 oracle, then the three Ludus shaders, then the gate.
+
+The Vulkan steps follow the R9700's bring-up
+([atrium-vulkan-delivery-plan.md](atrium-vulkan-delivery-plan.md)),
+Shankar's call (2026-12-24): phase 0 (storage-buffer compute that turns
+the seed into 42, a solid and a smooth triangle, through the Khronos
+loader, every pixel checked), phase 1 (the capability audit: each query
+against what the iGPU does), then Ludus, then paired timings against
+RADV on this same iGPU, three runs per arm, workload by workload, as the
+R9700 did for W1-W15. The RADV arm needs the iGPU bound to `amdgpu` on the
+host for the run and returned to `vfio-pci` after; ask first.
+
+The native backend (`aqueduct-gpu-host/src/tier3_rdna4/`) is GFX12
+throughout: shader compiles, dispatch and draw emission, and image and
+buffer descriptors. The iGPU path takes the target from
+`QUERY_CAPS.isa_family` when the backend opens and passes it to those
+four places: `Target::Gfx1036` for the compiler, `gfx10::emit_dispatch_at`
+for dispatches, a gfx10.3 draw builder (`atrium-rdna4-cmd`, modelled on
+si-client-test's `tri10_build`) for render passes, and gfx10.3
+descriptors. Anything not yet done for gfx10.3 is refused by name, never
+emitted as GFX12.
+
+### Stage 9a-9b: shaders and the graphics queue (2026-12-25)
+
+**9a, compiler** (d9859bce1). `Target::Gfx1036` takes vertex and fragment
+shaders. Vertex shaders are NGG as on GFX12. The SPI inputs differ: user
+SGPRs from s8, and 9 input VGPRs with the vertex id in v5 and the
+instance id in v8. Varyings go out as `EXP PARAMn`, in location order.
+Fragment inputs use VINTRP (`v_interp_p1/p2_f32` with `m0` = the
+primitive mask, `v_interp_mov_f32` P0 for flat inputs), and the last
+colour export sets VM. Writing a VGPR that an export still reads waits on
+`expcnt`. DPP16 is VOP1 with SRC0 0xfa and a second dword. `S_LOAD_B96`
+becomes two loads, and MIMG is used for sampling. 16-bit colour exports
+(`EXP COMPR`) are refused for now. `tests/gfx1036_graphics.rs` compiles
+Ludus's `shadow.vert`, `scene.vert` and `scene.frag`. It checks that
+every word decodes with the RDNA2 tables and that `llvm-mc -mcpu=gfx1036`
+gives the same instruction count with no warning. It also counts the
+exports, the VINTRPs and the sample.
+
+**9b, graphics queue** (`rdna2_gq.c`, `kenv hw.atrium_rdna2.gfx=1`). ME
+pipe 0 queue 0 is mapped by the KIQ (MEC1 pipe 0 queue 0, named in
+`RLC_CP_SCHEDULERS`) with `MAP_QUEUES` engine 4.
+The MQD is built as `gfx_v10_0_gfx_mqd_init` builds it. Before the ME
+starts, the RLC gets the clear-state buffer (`gfx10_csb.h`, generated
+from Linux `clearstate_gfx10.h`, 949 dwords) in `RLC_CSIB_*`, and the CP
+gets `CP_MAX_CONTEXT` 7 and `CP_DEVICE_ID` 1. The write pointer goes by
+doorbell 0x116, Navi10's `GFX_RING0`, with `CP_RB_DOORBELL_RANGE_*` set
+to it. The check sends the clear-state preamble as `gfx_v10_0_cp_gfx_start`
+does, then `SET_BASE` CE, a `WRITE_DATA` and a `RELEASE_MEM` fence. Both
+land within 1 ms, and the rptr reports 966. si-client-test 28/28 then runs
+with the KIQ in place. When the HQD was programmed by registers instead,
+it went active and took the doorbell, but the ME sat in a `PFP_SYNC_ME`
+with the PFP busy and read nothing, so the queue is mapped through the
+KIQ. Logs:
+[docs/igpu-runs/igpu-20261224T210655Z](../igpu-runs/igpu-20261224T210655Z/).
+
+**The graphics queue for clients.** The gfx queue is a kind of
+`rdna2_hq` (`gfx`), in slot `RDNA2_HQ_GFX_SLOT` (32) past the 32 compute
+slots, so it shares submit, fence, wait, report and stop with compute
+queues. `rdna2_hq_create_gfx` maps the KIQ and the clear-state page
+once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`;
+`EBUSY` for a second). `gq_program` does the whole bring-up above and
+waits for the CP to read the preamble before the queue is handed out.
+Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
+VMID's waves and a reset unmap. Reset after a fault kills the waves, then
+unmaps and remaps. A queue that will not stop or reset sets `gq_bad`, and
+`rdna2_recover_needed` then asks for a GPU reset. When the 9b check
+passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
+`QUERY_CAPS` and accepts it in queue create. On the iGPU the 9b check
+passes on this path, and si-client-test stays 28/28. No client test makes
+a gfx queue yet; the first triangle (9c) is that test. Log:
+[docs/igpu-runs/igpu-20261224T212130Z](../igpu-runs/igpu-20261224T212130Z/).
+**9c, first triangle** (si-client-test 22 and 23 on the RDNA2 module).
+The GLSL `tri` and `tri_color` shaders, compiled for gfx1036, draw on a
+client gfx queue with radv's GFX10.3 state (`tri10_build`): `CLEAR_STATE`,
+the gfx10 preamble, an NGG passthrough VS (wave32, address in
+`SPI_SHADER_PGM_LO_ES`, `RSRC*_GS`, user SGPRs from `USER_DATA_GS_0`),
+varyings by `EXP PARAM`, a linear 64x64 8888 target. The client IB's
+`INDIRECT_BUFFER` on the ME leaves VALID clear. Register addresses come
+from Mesa's `gfx103.json` through `tests/gen_gfx103_regs.py`. Both
+triangles are pixel-exact (solid, and interpolated within 3/255); the
+statistics read IA verts 3, VS 3, prims 1, PS 640. si-client-test 32/32.
+The first runs drew nothing: the GE counted one vertex fewer than the
+draw asked for. The clear state leaves `GE_MULTI_PRIM_IB_RESET_EN` on
+with restart index 0, so auto-index vertex 0 restarted the strip.
+radv writes it 0 before every draw, and so does `tri10_build`. Found by
+diffing against radv's own command stream for the same draw on gfx1036,
+captured on the host with Mesa's amdgpu noop drm-shim
+(`AMDGPU_GPU_ID=raphael_mendocino RADV_DEBUG=dumpibs`; Mesa 26.2.4 built
+in `~/tools/mesa`, harness `~/tools/radv-tri/tri.c`). That capture is
+the reference for the Vulkan backend's GFX10.3 draw state. `TRI10_FIX`
+bits in the test switch on bring-up variants (radv's remaining draw
+registers, readbacks, no draw) for the next difference hunt. Log:
+[docs/igpu-runs/igpu-20261225T043010Z](../igpu-runs/igpu-20261225T043010Z/).
+
+**Vulkan backend on the iGPU.** The native backend takes its target
+from `QUERY_CAPS` (gfx1036 shaders and dispatches; render passes,
+indirect dispatch, image and sampler descriptors refused by name on
+gfx10). For it the front end now serves the BO fd's own ioctls
+(`BO_MMAP_INFO`, `BO_QUERY`) and `mmap` of a BO fd: a device pager whose
+faults hand out fake pages for the BO's system pages
+(`rdna2_fe_bo_mmap`), each pager object holding a reference on the
+pages so they outlive every mapping. `BO_ALLOC` takes `BO_VRAM` and
+`BO_CPU_ACCESS` and gives system pages (device memory is system memory
+on this APU); `BO_DCC` stays `EINVAL`. Its direct gate
+(`rdna4-direct-gate` through an unconfined broker, `vkdirect.sh`)
+passes W1-W5 on the iGPU: vector add, cross-submit, LDS reduction, UBO
+matrices, a 10-SSBO table. W3 first summed garbage: `emit10` let a VALU
+read an LDS load's result before `LGKMCNT` reached 0 (it waited only
+before the next LDS op); it now tracks LDS destinations and waits on
+any instruction that touches one. Logs:
+[docs/igpu-runs/igpu-20261225T044255Z](../igpu-runs/igpu-20261225T044255Z/).
+
+**Vulkan backend draws on the iGPU.** `rdna4-direct-gate` passes 6/6
+on the iGPU, W6 the 8x8 vertex-colour triangle with its clear. The
+render-pass builder (`atrium-rdna4-cmd/src/graphics.rs`) emits GFX10.3
+state when `set_gfx10` is on (`graphics/gfx10.rs`, registers from
+Mesa's `gfx103.json` by `tools/gen_regs10.py`): `CLEAR_STATE` and the
+radv preamble, linear colour targets (no pitch register on GFX10: the
+pitch is the width rounded up to 256 bytes), an NGG passthrough VS
+(`ES_VGPR_COMP_CNT` 3, varyings by `EXP PARAM`, no rings) and a wave32
+PS, the same state `tri10_build` drew pixel-exact with. The backend
+sets it from the target, keeps colour images linear on GFX10.3 and
+skips its prototype fast path (GFX12 only). Refused by name on
+gfx1036 at the time: tiled, DCC or 4x targets, depth/stencil, indexed and indirect
+draws, occlusion queries, FP16 colour exports, wave64 PS, scratch, VS
+LDS, `gl_PrimitiveID`. W6 first cleared but drew nothing: its
+pipeline blob came from a derived `Default`, whose colour-write-enable
+mask is 0 (a decoded blob without the field gets all ones), so
+`CB_TARGET_MASK` was 0; on the R9700 the fast path hid it.
+`Tier2PipelineStateBlob::default()` now matches an empty decoded blob.
+For bring-up, `RDNA4_DIRECT_DUMP=1` prints every IB and shader upload
+to the worker's stderr (`DUMP ib|code <tag> <dwords>`). Logs:
+[docs/igpu-runs/igpu-20261225T051000Z](../igpu-runs/igpu-20261225T051000Z/).
+
+**Depth and indexed draws on the iGPU.** `rdna4-direct-gate` passes
+7/7 on the iGPU. W7 draws a near green and then a far red triangle
+over the whole target in one draw against a D32 depth target cleared
+to 1.0 with a LESS test that writes; every pixel is green, so the
+test ran (red would win without it) and the clear landed (the clear
+colour would show otherwise). The depth target follows radv's gfx1036
+stream (captured with `radv-tri-depth.c` under drm-shim, kept with the
+logs): `DB_Z_INFO` Z_32_FLOAT with `SW_MODE` 24 (`SW_64KB_Z_X`, whose
+64 KiB blocks have the footprint the backend already allocates for
+GFX12's `SW_64KB_2D`), `ITERATE_FLUSH` and `ZRANGE_PRECISION`, no
+HTILE, stencil off (`TILE_STENCIL_DISABLE`), `DB_RESERVED_REG_2`
+`RESOURCE_LEVEL` 1. The backend clears it with a full-rect DMA fill,
+which is layout-blind; a partial depth clear or a depth copy still
+assumes the GFX12 swizzle and is wrong on gfx1036 until the image
+paths learn `SW_64KB_Z_X`. Indexed draws need nothing new (same
+packets and `VGT_INDEX_TYPE`). Still refused on gfx1036: stencil,
+indirect draws, occlusion queries. Logs:
+[docs/igpu-runs/igpu-20261225T052141Z](../igpu-runs/igpu-20261225T052141Z/).
+
+**Textures, a sampled depth target and two colour targets on the
+iGPU.** `rdna4-direct-gate` passes 10/10 on the iGPU. W8 samples an
+8x8 RGBA8 texture, a different value in every texel, through a
+combined image sampler at pixel centres and gets it back texel for
+texel. W9 draws depth into a D32 target and samples it in a second
+pass, the way Ludus reads its shadow map: 0.25 under the triangle, 1.0
+elsewhere. W10 writes RGBA8 colour and an R32G32_UINT id at once, the
+pair Ludus's main pass writes; every pixel of both is right. Image and
+sampler descriptors for gfx1036 are in
+`atrium-rdna4-cmd/src/descriptors/gfx10.rs`, from the `_gfx103` word
+types in Mesa's `gfx10-rsrc.json` and `ac_build_gfx10_texture_descriptor`:
+`FORMAT` is 9 bits at 28:20 from the `GFX10_FORMAT` table (it agrees
+with GFX11's below 30 and is renumbered above), `RESOURCE_LEVEL` 1, a
+linear pitch other than width rounded to 256 bytes goes in
+`DEPTH`/`PITCH_MSB`, and a tiled depth image is `SW_64KB_Z_X`, the
+swizzle the DB wrote. Sampler word 1 holds 4.8 LODs (at most 15.996)
+and `PERF_MIP`; the other words are GFX12's. Refused by name on
+gfx1036: image descriptors other than single-mip single-layer 2D (the
+backend's multi-mip, array and BCn linear layouts use GFX12's 128-byte
+rows, GFX10.3 derives 256-byte rows), tiled colour, MSAA, DCC, and
+shader image loads and stores. Logs:
+[docs/igpu-runs/igpu-20261225T053333Z](../igpu-runs/igpu-20261225T053333Z/).
+
+**Ludus runs on the iGPU.** The Ludus yard (`ludus-yard` with
+`ludus-worker`, 300 frames at 640x360, the still and pushed inputs)
+renders through `atrium-vk-icd` and the direct backend on gfx1036:
+both runs exit 0, the pushed ball ends at 2.1927 0.4999 0.0002, every
+commit is shown (179 of 179) and the device bytes at the end equal
+those at open. The frame is lit, shadowed and textured
+(`ludus-pushed.png`). Steady frames take about 24-35 ms, almost all in
+the draw (the first frame builds the pipelines); these are bring-up
+numbers from an unconfined broker, not product timings. The gate's W10
+now uses Ludus's own pair, R32G32B32A32_SFLOAT and R32G32_UINT. Two
+driver changes were needed. A BO may now be up to 256 MiB, the
+backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus the
+64 KiB the backend adds to align it, which the old 64 MiB cap refused.
+A new graphics-queue owner waits up to 3 s for the previous one to
+stop before `EBUSY`, because Ludus probes the device from one process
+and renders from the next while the first is still exiting. Two
+clients drawing at once still get `EBUSY` (there is one graphics
+queue). The host now logs every refused checked mutation
+(`refused op ...`), since the client sees only "initialization
+failed". This run reached `atrium-vk-icd` through `vkshim.c`, a
+bring-up `libvulkan.so.1` that forwards to the ICD; the Khronos-loader
+run is phase 0's. Logs and frames:
+[docs/igpu-runs/igpu-20261225T055200Z](../igpu-runs/igpu-20261225T055200Z/).
+
+**Phase 0 through the Khronos loader on the iGPU.** With the Khronos
+loader (Vulkan-Loader `vulkan-sdk-1.4.341.0`, the sha256 pinned in
+`scripts/vaahana-amd64-dev/vulkan/build.sh`) and an `icd.json` naming
+`libatrium_vk_icd.so`, the compute round trip, the solid triangle and the
+smooth (vertex-colour) triangle each pass 3 runs out of 3 on gfx1036.
+Every 8x8 RGBA8 readback matches the Mac reference sha256, and the Ludus
+yard passes its still and pushed runs through the same loader. The
+first try hung the GPU on the second smooth-triangle process; the driver
+recovered each time with a mode-2 reset. The cause was the ISA disk
+cache, which did not keep `Abi::gfx10`. A cached gfx10 vertex shader with
+varyings came back with the RDNA4 user-SGPR layout (four
+attribute-ring SGPRs that gfx10 does not have), so its descriptors were
+loaded into the wrong SGPRs. The record now carries the flag (cache tag
+`w39-v4`), and `gfx10_abi_survives_the_record` fails without the fix.
+Logs: [docs/igpu-runs/igpu-20261225T062000Z](../igpu-runs/igpu-20261225T062000Z/)
+(`phase0-before-fix.txt` is the hung run).
+
+**Phase 1 capability audit on the iGPU.** The loader probe showed the
+iGPU posing as the R9700. It reported backend `amd:0x1201` ("RDNA4
+(GFX1201)") and offered everything the R9700 does: ray queries and
+pipelines, 4x MSAA, BC formats, 16-bit and 8-bit shader arithmetic,
+multiview, and depth/stencil formats. gfx1036 refuses all of these by
+name today. The direct backend now reports `amd:0x1036`, "RDNA2
+(GFX1036)" (the adapter reads `atrium-vk-icd (amd:4150)`), and
+withholds those capabilities (`target::offered_caps`). Its profile
+lists D16 and D32 only. A cached signed-fixture module can no longer
+take the GFX12 retained path on gfx1036, because that path keys on the
+R9700's identity. With these changes, phase 0 passes 3/3 again and Ludus
+passes both runs (`phase1-probe.txt` in
+[docs/igpu-runs/igpu-20261225T064500Z](../igpu-runs/igpu-20261225T064500Z/)).
+
+The ICD still advertises 100 device extensions on gfx1036, and these
+are not yet proven there: `VK_KHR_buffer_device_address`,
+`VK_EXT_descriptor_indexing`, `VK_KHR_draw_indirect_count`,
+`VK_EXT_shader_atomic_float{,2}`, `VK_KHR_push_descriptor` and
+`VK_KHR_swapchain` (no display on the iGPU guest), timeline semaphores and
+GPU queries. Known gaps that are refused by name rather than advertised
+include stencil, mips and array layers, tiled or DCC colour, shader
+scratch, wave64 PS, FP16 colour exports, `gl_PrimitiveID` in the PS,
+image load/store, and indirect dispatch. Next is to run the existing
+`atrium-vk-icd/examples/loader_graphics_*` set on the iGPU and withhold
+whatever fails.
+
+**The control node and minted clients.** Next to the client node, the
+module makes `/dev/atrium-gpuNctl`, root 0600, and checks `PRIV_DRIVER`
+on every call, so a ctl fd passed to an unprivileged process carries
+nothing. It serves `CLIENT_OPEN`, which is also allowed without
+`PRIV_DRIVER` to the uid that opened the node for writing, so a non-root
+broker that owns the node (a devfs rule) can mint (ABI §4.1). Checked on the
+iGPU (docs/igpu-runs/igpu-20261225T073458Z, `ctl2.sh`): with the old module
+the owner `nobody` got `EPERM` on mint; with the new one it mints and still
+gets `EPERM` on reset, a fd root opened and passed to uid 65533 mints
+nothing, and a non-owner can't open the node. Gate 10/10 and Ludus both runs
+on the new module. RDNA4 has the same rule (rs/ioctl.rs `may_mint`), built,
+not run on the R9700.
+
+**What one app may hold.** A minted fd goes to a jailed executor running an
+app's work, so it is bounded (`fe/account.rs`): every BO page, queue, VM and
+object made through it, or through a VM made through it, is charged to its
+app's account and refunded when the object is freed (the charge outlives
+the client fd). Every mint for one `jail_id` (> 0) shares one account
+(`FEAT_ACCOUNT_PER_JAIL`), so the limits bound the app, not each
+descriptor; `jail_id` 0 gets an account of its own. The first mint for a
+jail sets its limits; a later one may only lower a field (each non-zero
+field it asks takes the lower of the two); a jail's mints must name one
+`owner_uid` (`EPERM`). The table holds 128 apps, 16 per `owner_uid`
+(`ENOSPC` past either); an entry is freed once no mint is open on it and
+nothing is charged, so a jail id handed out again starts clean (FreeBSD
+hands jail ids out in increasing order, so a reuse within the minute a ban
+lasts needs the id space to wrap). Over a limit the call fails `EDQUOT`.
+With a zero quota the limits are 1 GiB of BO pages, 8 of the 32 queue slots,
+4 of the 15 VMIDs and 4096 objects. A broker may ask other limits in
+`CLIENT_OPEN`'s quota: `system_bytes` + `vram_bytes` (one pool on the APU),
+`max_queues` (at most 32), `max_vms` (at most 15) and `max_syncobjs`, which
+here caps all objects (at most 65536). `va_bytes` and `max_inflight` are
+refused with `EOPNOTSUPP`. `jail_id` is the app's jail; mints for one jail do
+not yet share an account. The client node itself is not charged (only root
+and the compositor's jail open it). Checked on the iGPU
+(docs/igpu-runs/igpu-20261225T080932Z): on the old module one minted fd took
+15 VMs and 15 queues (the 16th hung a queue slot and forced a reset) and 2
+GiB of BOs; on the new one it stops at 4 VMs, 8 queues and 1 GiB with
+`EDQUOT`, an asked quota (8 MiB, 2 queues, 1 VM, 6 objects) holds, a freed
+BO is refunded, and asking 33 queues is refused. `tests/si_quota.c` is the
+standalone form for a gate: on `ATRIUM_GPU_DEVICE_FD` it exits 0 only when
+VMs, queues and 64 MiB BOs all stop at `EDQUOT`. Gate 10/10 and Ludus both
+runs pass on the new module.
+
+**A client IB is unprivileged.** The kernel writes the only
+`INDIRECT_BUFFER` on the ring (`rdna2_pkt_ib`, opcode 0x3F): `VALID`, size
+and VMID, never bit 31 (`PRIV`); the client gives only the IB's VA and size.
+`tests/si_privreg.c` checks it on the GPU: a client IB writes
+`SDMA0_PUB_DUMMY_REG0` (a dummy register, high 16 bits kept) by
+`WRITE_DATA` to a register, then from a nested IB that sets `PRIV` itself.
+The register is read through the root-only sysctl
+`dev.atrium_gpu_amd_rdna2.N.priv_canary` (root's write shows a landed write
+would be seen). On the iGPU, through the client node and a minted fd: both
+IBs ran up to the write, the CP stopped there, the write never landed, and
+the submission failed `EIO`. The CP stalls the queue, so each attempt
+costs a GFX reset; a minted client's is charged to it (next paragraph),
+so after its first it is refused (`EBUSY`) instead of running the
+device into giving up. Resetting only the offending queue
+(`PRIV_REG_INT`/`PRIV_INSTR_INT`) is not done: the stalled HQD will not
+dequeue on gfx10.
+
+**A reset an app causes is charged to it.** Some client work can only be
+cleared by a GFX reset: on gfx10 a CP stalled on a privileged packet will
+not dequeue (amdgpu resets the GPU there too), and a queue that will not
+stop or reset marks its slot bad (`hq_mark_bad`). Each such queue records
+its app's jail and person (`owner_uid`, from `CLIENT_OPEN` with
+`CLIENT_OWNER_UID`). When every queue that stuck belongs to a minted client
+(any number of them: the record has room for every queue slot, and a
+culprit that did not fit would pause minted work at once) and nothing else
+is wrong (no TLB or copy-engine wedge), the reset is charged
+(`FEAT_RESET_CHARGED`): it does not count toward the three-a-minute rule
+that gives the GPU up. Each culprit's jail and uid are banned for 60 s:
+`QUEUE_CREATE`, `CLIENT_OPEN` and `QUEUE_SUBMIT` on the queues they already
+have get `EBUSY`. After four charged resets in a minute, every minted
+client waits a minute: no mint, queue or submission (`EBUSY`); the client
+node is not held. There is no other way to start client work (no
+doorbells or queue mappings are served), so submission is the gate. A
+reset that involves a kernel or client-node queue, or has no one to blame,
+counts as before.
+
+Copy queues are tagged the same way. A copy-engine hang on a minted copy
+queue's work (the hang check, or work left unfinished at close) is
+charged when the engine resets: the app's jail and uid are banned and it
+counts as one charged event. If the engine will not reset it is halted
+and the GFX reset it needs is charged the same way, unless the client
+node's copy work was the cause. Banned apps' copy queues, and all minted
+ones during a pause, get `EBUSY` on submit. A charged event during a pause
+extends it. With every ban entry live (128 of them), the oldest jail ban is
+dropped before any uid ban.
+
+What is left:
+- Minted clients can cost the others at most four resets a minute, plus
+  minted work already in flight when the pause began (at most one reset
+  per minted queue with work pending), never the device.
+- Each reset (about 290 ms) fails every app's work that had not landed,
+  the compositor's included.
+- A copy-engine reset likewise fails every app's copy work still on the
+  engine.
+- During a pause every minted app's drawing stops for up to a minute, and
+  an attacker who can cause four resets can cause that pause.
+- Jail ids are not given a generation: that holds while the kernel picks
+  every jid ([app-jails-via-jaild.md](app-jails-via-jaild.md) §3.2).
+- A queue that would not stop only because another queue wedged the CP is
+  named a culprit too. A queue that has had no work submitted since the
+  last GPU reset (the driver's own record, `ran_gen`, set at submit; never
+  ring or fence state a client writes) can't have hung the CP: when a
+  culprit that did run is among them, the idle ones are let off, so a
+  hostile app can't get its neighbours banned. With no culprit that ran,
+  every one is charged, never an uncounted-for anonymous reset.
+- Left over: a neighbour that has run work since the last reset, and whose
+  queue won't stop only because another queue wedged the CP, is still
+  named a culprit and banned with the real one for the minute.
+- A client's work counts as done only when the end-of-pipe fence after it
+  lands: every graphics and compute submission is the client IB then a
+  `RELEASE_MEM` with `CACHE_FLUSH_AND_INV_TS_EVENT`, event index 5
+  (end of pipe, `rdna2_hq.c` `hq_put`, as in
+  `gfx_v10_0_ring_emit_fence`), which waits for the IB's waves; the fence
+  is in the kernel's GART writeback page, outside every client VM. A copy
+  queue's IB is followed by an SDMA `FENCE` (`rdna2_sdma.c`), which the
+  engine runs only after the IB's copies, in order. No path fences with
+  `WRITE_DATA`.
+
+Checked on the iGPU (`tests/si_contain.c`, logs in
+`docs/igpu-runs/igpu-20261225T083035Z/`): 18/18 on the new module, which
+the old one refuses (no `CLIENT_OWNER_UID`). Every queue is made before
+the first reset. A uid ban stops another of that person's jails on its
+existing queue while another person's runs; nine jails stalled at once are
+all charged; after the fourth charged reset, existing queues of culprits
+and of an innocent app get `EBUSY` (no fifth reset) and mints are refused,
+while the client node runs work. The gate (10/10), Ludus (both runs),
+`si_quota` and `si_privreg` on the client node pass on the same module.
+With the copy queues covered (`docs/igpu-runs/igpu-20261225T085749Z/`):
+19/19, case 6 the copy-engine hang charged to its jail and uid and the
+same person's existing copy queue refused; gate, Ludus, `si_quota` and
+`si_privreg` pass again. That run also showed the over-attribution above:
+a queue just made, with no work yet, whose stop timed out during another
+group's teardown was named beside the real culprit.
+With idle queues let off (`docs/igpu-runs/igpu-20261225T091204Z/`): 24/24,
+an idle neighbour runs work and may mint after the culprit's reset; a
+culprit whose earlier fence retired is still charged; two jail-0 mints
+get separate ban tags (logged as `jail 0 (ban tag -N)`) and share only
+their uid's ban. Gate, Ludus, `si_quota`, `si_privreg` pass on it.
+Case 8 (`igpu-20261225T092834Z`, 27/27): two fds minted for one jail and
+uid; the second's hang gets the first's existing queue EBUSY on
+`QUEUE_SUBMIT`, the only submit call (`rdna2_fe_q_submit`).
+
+**The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
+the RT gate, benches and traces) through the Khronos loader on the iGPU, one
+broker (`exs.sh`, logs in igpu-20261225T073458Z/exs): 35 pass. Refused with
+an error (9): mip or array images (array, cube, lod, mipmap), stencil,
+pixel-shader depth export (fragdepth), `PrimitiveId` in a fragment shader,
+16-bit ALU (half), 4x MSAA (msaa; already withheld, the example doesn't
+check). Wrong output with no error (13) at first; after the fixes below
+47 pass and 10 are refused (stencil_dynamic joins stencil), none draw
+wrong (`docs/igpu-runs/igpu-20261225T092834Z/full-run.txt`; gate 10/10,
+Ludus both runs). Two driver-stack bugs: the gfx10 builder set
+`SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS`, so the front-face VGPR was the
+integer 1, a denormal to the compiler's `V_CMP_LT_F32 0 < f` (now 0, as
+RADV); and the compiler handed FrontFacing's lane mask on as the I32 value
+GIR gives it, so one front-facing lane made the wave front-facing (now
+0/1 per lane; `atrium-rdna4-compiler/tests/graphics_ext.rs`). The rest
+were the examples, written to the old software rasterizer: dynamic state
+set but never declared dynamic (a bound pipeline overrides it), a "back
+facing" triangle that is front-facing by Vulkan's area rule, points and
+lines on pixel edges (the rasterizer's tie-break), a depth bias sized for
+a UNORM target on D32_SFLOAT (r = 2^(e-23)), and shadow samplers on RGBA8
+with the compare reversed or off. The hardware compares on one-channel
+float textures (R32_SFLOAT); on RGBA8 every compare read 0.
+
+Mips, arrays, cubes and storage images (`igpu-20261225T101038Z`, 53 of 59
+pass, 6 refused, none wrong; gate 10/10, Ludus both runs). The gfx10
+image descriptor (`descriptors/gfx10.rs`) takes 2D, 2D-array and cube
+views with mip chains: `BASE_LEVEL`/`LAST_LEVEL`, `MAX_MIP`, `DEPTH` (last
+layer) and `BASE_ARRAY`; the backend lays a linear chain out as addrlib's
+`Gfx10Lib::HwlComputeSurfaceInfoLinear` (levels smallest first, every
+level's rows padded to 256 bytes, the chain repeated per layer), and the
+builder checks the image's bytes against that rule
+(`gfx10_linear_chain_matches_the_descriptors_footprint`). Tiled stays
+depth-only and single-level; a one-channel R32/R16 view of a tiled image
+gets the depth swizzle (`SW_64KB_Z_X`), since on gfx1036 only depth is
+tiled, which is how the D32 upload's retile kernel stores. The gfx1036
+emitter encodes image loads, stores and atomics as MIMG with GFX10.3
+names (`IMAGE_ATOMIC_ADD`, `_SMIN`, ...), GLC/DLC as for global memory
+and GLC on returning atomics (`tests/gfx1036.rs`, LLVM agrees);
+`loader_compute_storage_image` checks every texel of a load, a 2D-array
+store and an atomic add (and passes on host RADV as its control). The
+shadow examples sample D32_SFLOAT (a format with
+`SAMPLED_IMAGE_DEPTH_COMPARISON`), and pass; their texture is a uniform
+0.5; `loader_compute_depth_upload` checks the swizzle itself: a 200x136
+D32 upload (four 64 KiB tiles), a different exact value per texel, reads
+back 27200/27200 both by `texelFetch` and by copy (`igpu-20261225T101917Z`;
+host RADV as its control). lod and mipmap had
+`maxLod = 0`: Vulkan clamps every LOD to `[minLod, maxLod]`, so level 0 was
+right, and the old software renderer, which ignored the clamp, had hidden
+it (it now clamps; `loader_graphics_lod_clamp` keeps a `maxLod = 0` case).
+Under load the SMU reports gfx at 2200 MHz, 100% busy (5 samples; 600 MHz
+idle), so the timings below run at the top clock:
+`rdna4_perf_parity_bench` medians W1 delta ~1238 us, W2 130-131 us
+(~257 GFLOP/s), W5 2054-2075 us, W3 7813-7819 us (guest, 4 vCPUs).
+
+Stencil (`igpu-20261225T102534Z`, 56 of 60 pass: 55 print PASS and `loader_smoke` exits 0 with no output): a D32_SFLOAT_S8_UINT
+target's 8-bit stencil plane is bound as `STENCIL_8` with the depth
+plane's `SW_64KB_Z_X` (only the DB touches it; clears are a DMA fill),
+`DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` take the faces' funcs and ops,
+and GFX10.3's packed `DB_STENCILREFMASK`/`_BF` are rewritten whole from
+the last reference, compare and write masks on every dynamic update.
+Without a stencil plane the test is off (as Vulkan says), and D24S8 is
+refused. `loader_graphics_stencil` and `_stencil_dynamic` tested stencil
+with no stencil attachment; they now render into a D32S8 one and pass. A
+stencil copy through an R8 view of the tiled plane is still refused.
+
+`igpu-20261225T103426Z` (59 of 62 exit 0; `exs.sh` now counts by exit
+status, so `loader_smoke` is in the total): `loader_graphics_stencil_faces`
+checks front and back faces with different ops in one pipeline, a 0x0f
+write mask over 0xff and depth_fail ZERO behind an occluder;
+`loader_graphics_depth_bias_dynamic` sets the bias with
+`vkCmdSetDepthBias` before binding a pipeline whose static constant is 0
+(the host merges dynamic state, set before or after a bind, into the
+pipeline state on every draw). Dynamic depth bias writes the PA_SU poly
+offset registers, at the same addresses on GFX10.3, with D32's encoding
+(-23 bits, float). gl_FragDepth exports MRTZ red (`SPI_SHADER_32_R`,
+`Z_EXPORT_ENABLE`); a sample-mask export is still refused. Samplers:
+infinite LOD bounds clamp to [0, 1000] (the GPU path to [0, 17]); a NaN
+bound, or an empty clamped range, is refused at `OP_GPU_SAMPLER_CREATE`
+with a validation error. Refused: fp16 (`half`), MSAA, PrimitiveId.
+
+`igpu-20261225T104112Z` (60 of 63 exit 0): binding a pipeline re-sends
+every state it does not declare dynamic (the ICD's
+`emit_static_pipeline_dyn_state`), so a static reference wins over a
+dynamic one set before it, and a dynamic pipeline keeps the value set
+for it; `loader_graphics_stencil_rebind` checks that order on the GPU
+and the ICD's `wave22` test checks the op stream. `DB_SHADER_CONTROL.Z_ORDER`
+is `LATE_Z` on both generations when the pixel shader exports depth, or
+writes memory (`spirv_writes_memory`) without `EarlyFragmentTests`.
+`loader_graphics_fragdepth` now has the interpolated depth the other way
+round from `gl_FragDepth` on each half, so it fails if either an early
+test or the interpolated depth decides. The DB plane sizes match addrlib's
+GFX10 64 KiB block (256x256 at 1 byte, 128x128 at 4), checked by a test.
+
+`igpu-20261225T104719Z` (61 of 64 exit 0): `loader_graphics_fs_writes_memory`
+counts fragments with an atomic in a pixel shader whose every fragment
+then fails the depth test: 256 of 256 ran (LATE_Z), and 0 with
+`EarlyFragmentTests`. `spirv_writes_memory` gives every result whose type
+is a pointer that type's storage class (loads, phis, selects, bitcasts,
+`ConvertUToPtr`), counts `CopyMemory`/`CopyMemorySized` as stores, and
+answers true for a store through a pointer of no known class and for
+SPIR-V that does not parse. A pipeline bind now also re-sends static
+depth bounds and blend constants. The guest's ICD (`libatrium_vk_icd.so`)
+must be linked without `Scrt1.o` (`cross-env.sh` adds it for binaries):
+with it every instance creation fails `ERROR_INCOMPATIBLE_DRIVER`. Positive control
+(`igpu-20261225T105248Z`, a scratch broker whose `z_order()` gave
+EARLY_Z_THEN_LATE_Z to a memory-writing shader, not committed): the
+example fails with the late-Z counter at 0 of 256; the committed broker
+on the same boot gives 256. The parse runs under `catch_unwind` and
+answers true on a panic. `DYN_STATE_BITS` in the ICD is the one list of
+dynamic states a bind re-sends; the wave22 test fails for a row whose
+static value is not sent and for an `EXT_DYN*` constant with no row.
+
+**The control node** answers `QUERY_CAPS` (read-only) for its owner as well
+as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
+(`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root
+and as the owning uid; a fd passed to another uid gets EPERM). The R9700
+side is built, not run (that card drives the host's display). The
+FrontFacing compiler fix changes R9700 code too (an I32 FrontFacing was
+the wave's mask there as well): the next R9700 reference run must include
+a front-facing shader (`loader_graphics_frontface`) and the control node's
+`QUERY_CAPS` (`ctlprobe`), neither of which has run on that card. Since
+then it also owes: `loader_graphics_lod`, `_mipmap` and `_lod_clamp`
+(no record of them on the R9700), and the `LATE_Z` change of
+`4492f3953` (GFX12's `DB_SHADER_CONTROL.Z_ORDER` too): `loader_graphics_fragdepth`
+and a pixel shader that writes memory without early tests
+(`loader_graphics_fs_writes_memory`). The answer is a minted device fd (a
+`ClientFile`) that takes exactly the client node's calls. It counts as an
+open object, so the module will not detach under it. This is what the
+broker's `GpuCtl::client_open` hands a jailed executor as
+`ATRIUM_GPU_DEVICE_FD`, and that executor needs no device node in its
+jail. rdna2 keeps no per-jail quotas, scheduler weights, user-mode
+queues or perf counters yet. A `CLIENT_OPEN` that asks for any of them
+is refused with `EOPNOTSUPP`; the broker's defaults (zero quota, weight
+100) pass. The node's other calls (reset, scheduling, quotas, leases,
+eviction) answer `EOPNOTSUPP`. On the iGPU, the gate passed 10/10 and
+Ludus passed both runs on minted fds, with no `client_open` failure in
+the broker log, and an unprivileged user could not open the node
+([docs/igpu-runs/igpu-20261225T070000Z](../igpu-runs/igpu-20261225T070000Z/)).
+
+### Paired timings against RADV
+
+`rdna4_perf_parity_bench --skip-rt`, 3 counted runs per arm after a
+warm-up, gfx clock at 2200 MHz in both (`clk.txt`). Ours:
+`docs/igpu-runs/igpu-20261225T101038Z` (the iGPU passed to the guest,
+our kernel module and broker). RADV: `docs/igpu-runs/radv-20261225T112200Z`
+(the iGPU on host amdgpu, Mesa 26.2.4, `RADV RAPHAEL_MENDOCINO`). GPU
+medians:
+
+| Workload | Ours | RADV | |
+|---|---|---|---|
+| W1 calibration, 1024 | 1685 µs | 1755 µs | ours 4% faster |
+| W2 compute | 130.4 µs (257 GFLOPS) | 116.8 µs (287) | RADV 11% faster |
+| W5 sustained compute | 2059 µs (261 GFLOPS) | 1826 µs (294) | RADV 12% faster |
+| W3 graphics, 512x512, 1024 tris | 7813 µs | 1979 µs | RADV 3.9x faster |
+
+All workloads pass in both arms. W3 is 1024 overlapping triangles (about
+33 M pixels written, no depth, no blending): RADV writes about 17 Gpix/s,
+we write about 4.2. The likely causes, not yet measured: no DCC or RB+
+on our colour target, and our CB/DB setup per draw. That gap is the next
+performance item; the compute gap is the compiler's (as on the R9700
+before its parity work). Ours ran in a Vaahana guest with the iGPU passed through
+(vfio-pci, KVM), RADV on the host: GPU timestamps exclude the submit
+path, but the wall-clock columns are not comparable across the arms.
+
+RADV's W3 split (`BENCH_W3_SIZE`/`BENCH_W3_TRIS`, 3 runs each,
+`radv-20261225T112200Z/w3-split.txt`): time is linear in pixels written
+and nothing else, about 17 Gpix/s (7.7 per clock at 2200 MHz) from 256²
+to 2048² and from 256 to 16384 triangles; 16384 triangles at 64² take
+559 µs, so per-triangle work is under 35 ns. `RADV_DEBUG=nodcc` changes
+nothing (1980 µs), `nobinning` adds 8% (2136), both 2135-2228
+(`w3-radv-debug.txt`): DCC and binning are not the gap. Where radv's
+gfx1036 stream (the drm-shim capture, `~/tools/radv-tri/dumps/ib.clean`)
+differs from ours for an RGBA8 UNORM target: the pixel shader exports
+`SPI_SHADER_FP16_ABGR` (we export `32_ABGR`, twice the export bits),
+`SX_PS_DOWNCONVERT` MRT0 `8_8_8_8` and `SX_BLEND_OPT_EPSILON` 6 (RB+;
+ours 0 and 0). The capture's own target is linear, as ours is, so linear
+colour is not shown to matter either.
+
+Our split (`igpu-20261225T113155Z/w3-split.txt`, same 8 points): also
+linear in pixels and nothing else, 4.3 Gpix/s (1.95 per clock), 3.95x
+radv's time at every point, 64² with 16384 triangles included (2013 vs
+559 µs). The gap is per pixel. Experiments (`igpu-20261225T113814Z`,
+3 runs each at 512², 1024 triangles; scratch builds were not committed):
+
+| Our state | W3 µs |
+|---|---|
+| as before: 32_ABGR export, linear colour | 7814 |
+| FP16_ABGR export (EXP COMPR) + RB+ down-conversion, linear | 7829 |
+| tiled colour (`COLOR_SW_MODE` 24, 25 or 27), 32_ABGR | 7750 |
+| tiled + FP16 + RB+ | 3871 |
+| tiled + FP16 + RB+ + `SX_MRTn_BLEND_OPT` blend-disabled | 2555 |
+| the same + radv's `PA_SC_MODE_CNTL_1` | 2360-2560 |
+| radv | 1979 (2136 without binning) |
+
+Each half alone gains nothing: RB+ needs both a 16-bit export and a
+tiled target, and with them the SX's blend bypass is worth another 1.5x.
+What remains is about binning (radv's own `nobinning` costs 8%).
+Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
+`V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
+them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and
+`SX_MRTn_BLEND_OPT` (`OPT_COMB_BLEND_DISABLED` for a target that does not
+blend) as radv sets them. They change nothing measurable on linear
+targets (7833 µs; sweep 61 of 64, gate 10/10,
+`sweep-sx-opt.txt`) and wait on tiled colour targets, which need the
+gfx10 swizzle in allocation, sampling and copies (and the D32 guard,
+which assumes a tiled gfx10 image is depth, changed with it).
+
+`V_CVT_PKRTZ_F16_F32` rounds toward zero, so an FP16 export to a 10-bit
+UNORM target can land one LSB below a 32-bit export, as radv's does. RB+
+is held to radeonsi's rules: `CB_COLOR_CONTROL.DISABLE_DUAL_QUAD` for
+logic ops and dual-source blending (an `SRC1` factor), and
+`SX_BLEND_OPT_CONTROL` COLOR/ALPHA_OPT_DISABLE for a write mask that
+leaves out RGB or A (a one-channel format's channel counts as alpha):
+`loader_graphics_write_mask` (R|A with and without blending, G only, every
+pixel) passes, sweep 62 of 65 (`igpu-20261225T114935Z`). Alpha-to-coverage
+had no path on either GPU (`DB_ALPHA_TO_MASK` stays 0) and was silently
+ignored; the ICD now refuses a pipeline that enables it, by name, until
+the MSAA work implements it. No example or Ludus shader uses it.
+
+#### Tiled colour images on gfx1036
+
+A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
+render targets) when it is single-sample 2D, one mip and one layer, above
+64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
+colour attachment or transient, and its client marked it
+`ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
+for an optimal-tiling image that is not a swapchain image and whose memory
+requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
+so a client that does not know the bit, a linear-tiling image and a
+presented image all stay linear. Storage and input-attachment images stay
+linear until they are checked tiled; mipped and layered colour images stay
+linear (the mip, array and cube examples cover them). Depth stays
+`SW_64KB_Z_X`.
+
+The swizzle is chosen once, in `compute_image_footprint`, and kept on the
+image (`ComputedImageFootprint::sw_mode`, `DirectTarget::sw_mode`). Every
+descriptor of the image, including the R32/RG32 views the upload, readback
+and copy kernels use, takes it from there (`SW_MODE_GFX10_64KB_R_X` in the
+gfx10 descriptor builder; the GFX12 builder refuses that value), and the
+colour target writes `CB_COLOR0_ATTRIB3.COLOR_SW_MODE` 27 (the host refuses
+a tiled attachment allocated otherwise). `gfx10_tiled_swizzle_ok` refuses a
+footprint whose swizzle does not fit its kind and generation, replacing the
+old "tiled means depth" refusal. A tiled image cannot be shared
+(`share_surface_token` refuses it by name), and gfx1036 colour images get no
+DCC. `ATRIUM_RDNA2_TILED_COLOR=0` keeps every colour image linear, for A/B.
+
+Checked on the iGPU (`igpu-20261225T140056Z`): `loader_graphics_tiled_colour`
+uploads a distinct value into every texel of 300x200 R32_UINT and
+R32G32_UINT images (6 and 12 64 KiB blocks, partial ones included) and
+renders a distinct value into every pixel of another, then reads each back
+by `texelFetch` and by copy: 60000/60000 and 120000/120000 exact in all
+four ways, with the broker logging swizzle 27 for every such image (and 0
+with the switch off). Sweep 64 of 67 (the same three refused), gate 10/10,
+module `a09c7c6b`.
+
+| 3 runs each, 2200 MHz | linear (`=0`) | tiled |
+|---|---|---|
+| W3, 512x512, 1024 tris, GPU µs | 7829 / 7829 / 7827 | 2300 / 2195 / 2236 |
+| Ludus yard, still, frame µs (median) | 24302 / 24281 / 23838 | 24392 / 24754 / 24843 |
+| Ludus yard, pushed, frame µs (median) | 23473 / 24191 / 23796 | 24495 / 24705 / 24789 |
+
+W3 is 3.5x faster and within 13% of radv's 1979 µs. Ludus's yard at 640x360
+does not move: its frame time is not the GPU's pixel rate. Its colour target
+(R32G32_UINT, format 101) is tiled; its R32G32B32A32 target (16 bpp) and its
+textures stay linear. Ludus frames differ from run to run by 13 to 266 of
+230400 pixels within either arm, and by as many across arms, so tiling adds
+no difference of its own.
+
+What a client cannot get past (reviewed 2026-12-25): a view of an image must
+have the image's element bytes and block shape (`DirectImageKind::
+view_fits_image`, checked when the view is made and again when a descriptor
+is built from it), so a larger element never addresses past the footprint
+and a smaller one never misplaces texels in a tiled image; Vulkan's own
+compatibility classes (R32_UINT as R32_SFLOAT, RG32 as RGBA16) still pass.
+Present refuses a tiled image in the host on gfx1036 (the client sets the
+private bit itself, so the ICD's rule binds nothing), as `share_surface_token`
+does. On this backend an image never lives inside the client's
+`VkDeviceMemory`: each image gets its own buffer object sized from the host's
+own footprint plus 64 KiB for alignment, and the alias reuse at the same
+(memory, offset) checks that size and alignment again. No buffer object is
+mapped into a client: a client's mapped memory is its own copy, moved over
+the socket on flush and invalidate. Host image copy is not offered, and no
+CPU path writes a tiled colour image row by row (clears of a tiled image go
+by DMA fill of the whole footprint or by the retile kernel).
+
+`loader_graphics_tiled_colour` now covers R8, R16, R32, RG32 and RGBA32 UINT
+(1, 2, 4, 8, 16 bytes) at 300x200, 65x65 and 513x65 (tiled for 4 and 8
+bytes, the last two ending one texel into the next block) and 65x33 and
+513x7 (linear by size), through upload, render, image copy, blit, clear,
+`texelFetch` and copy back: every value exact in all seven readbacks of all
+25 images (`igpu-20261225T141352Z`), gate 10/10. Render values are masked to
+the channel width in the shader: an integer output the format cannot hold is
+undefined in Vulkan, and the RB clamps it.
+
+`vkCmdBlitImage` converts between any two formats Vulkan lets it join
+(`direct_wave_a::blit_conversion`): one format byte for byte; any two
+normalized or float colour formats through RGBA floats (sRGB encoded and
+decoded, nearest or linear, scaled either way); any two integer formats of
+one signedness through integers, saturating when narrowing. A pair Vulkan
+forbids (integer with non-integer, signed with unsigned, depth or
+block-compressed with another format) is refused. Before this the executor
+refused every blit between pixel sizes ("Blit incompatible pixel bpp") while
+`BLIT_SRC` and `BLIT_DST` were advertised for every colour format, so an app
+blitting RGBA32F to RGBA8 sRGB lost its device; a nearest blit between two
+formats of one size (RGBA8 to BGRA8) copied bytes and swapped channels. The
+blit runs on the CPU in the executor (read the source, convert, write the
+destination), as it did before for one format. `loader_graphics_blit_convert`
+checks RGBA32F to sRGB8 (nearest 1:1 and linear 2:1), RGBA16F to UNORM8
+(nearest 1:2), RGBA8 UINT to RGBA16 UINT, UNORM8 to RGBA32F, and RGBA8
+200x200 to RGBA16F 100x100 linear, both tiled `SW_64KB_R_X` (a tiled image
+is read through the GPU detile and written through the retile path, and
+has one mip and one layer); `BLIT_TIME=1` also times a 1920x1080 RGBA32F
+to sRGB8 blit.
+
+The CPU blit is bounded per submit: `BLIT_TEXEL_BUDGET` = 2^30 texels,
+counting every source texel read (a whole source slice per region and
+layer) and each destination texel written, four times for a linear filter.
+Past it the submit fails. Ordinary work is far below it: a 3840x2160 linear
+blit counts 4 x 10^7, the whole mip chain of an 8192x8192 image built by
+linear blits in one submit 1.8 x 10^8; one 16384x16384 linear 2:1
+downscale counts 2^29. The destination buffer is taken with `try_reserve`,
+so an allocation that fails is an error, not an abort. The blit runs in the
+client's own executor process, under its jail's `memoryuse` (1 GiB) and
+`pcpu` (100) limits from the executor bundle's `[resources]`
+(`require_memory_limit`); it takes no lock shared with another client. A
+refused blit fails that `vkQueueSubmit` with `VK_ERROR_DEVICE_LOST` (the
+ICD's answer to any executor refusal of a checked submit); the device is
+not marked lost for later submits. Depth + stencil formats no longer
+advertise `BLIT_SRC`/`BLIT_DST` (Vulkan requires neither): the blit has no
+aspect and carries the depth plane only.
+
+#### Pages are mapped NC: the depth test was non-deterministic under UC
+
+Redraws of one still Ludus snapshot differed on gfx1036 by 13 to 276 of
+230400 pixels, and not on radv. The pixels were inside one object where two
+of its surfaces lie about 0.2 m apart (never on triangle, tile or block
+edges); the farther surface won at random. Every switch of ours left it
+(linear colour, FP32 export, fast clear, deferred flush, the fast draw path,
+vertex reuse, a full idle between passes, the shadow map kept), and the
+build before tiled colour (`769081f`) had it too. Only `LATE_Z` nearly hid
+it, at a 21% cost in the scene pass. `loader_graphics_depth_order` shows it
+without Ludus: up to 2000 rectangles at distinct depths in one draw, depth
+test `GREATER`, the id of each into R32_UINT, every run compared with the
+CPU's answer and with the first run.
+
+The cause was the leaf PTEs' MTYPE. They were UC; amdgpu maps GTT and APU
+memory NC by default (`gmc_v10_0_get_vm_pte`). With NC GL2 caches the pages
+and the CP's acquire and release around each submission invalidate and
+write back, as for every other client of the pages. Over two alternating
+rounds of each (`igpu-20261225T144642Z`, `mtype-uc-vs-nc.txt`):
+
+| | UC | NC |
+| --- | --- | --- |
+| `loader_graphics_depth_order`, 4 sizes x 32 runs | 127 of 128 runs wrong | 128 of 128 exact |
+| Ludus redraws of v50 and v100 (sun, map kept, no sun; 3 each) | all 36 differ | all 36 identical |
+| Ludus scene pass, GPU | 1.55 / 1.61 ms | 1.44 / 1.43 ms |
+| Ludus shadow pass, GPU | 4.35 ms | 4.35 ms |
+| W3, GPU median of 3 | 2071 / 2065 µs | 1972 / 1968 µs |
+
+The `loader_*` sweep is 65 of 68 under NC (the three refused features), and
+the module's own checks pass on it (si_client_test 32/32, stage 7 SDMA,
+si_contain, cycle, power) with the gate 10/10 (`kmod-checks-nc.txt`). Why
+UC loses depth writes is not known: the DB's reads and writes of the same
+lines bypass GL2 under UC, and something in that path reorders them. NC is
+what amdgpu and radv run with, so nothing chases it further.
+`loader_graphics_depth_order` stays in the sweep as the check that repeated
+draws of a still scene match bit for bit.
+
+#### Cache upkeep under NC
+
+GL2 is physically tagged and shared by every VMID, so under NC a client's
+lines can outlive its queue, and a page's next owner can read them or have
+them written back over its own data. The kernel keeps clients apart:
+
+- Every client IB is preceded by a kernel `ACQUIRE_MEM` that invalidates and
+  writes back GL2 and the caches above it, so host writes are seen.
+- A BO a GPU VM has mapped goes back to the system only after a GL2
+  write-back and invalidate on the KIQ that started after its last unmap
+  and TLB flush (`fe_gl2_sync`). Concurrent frees share one flush, a VM's
+  deferred pages are freed as one batch, and the wait is asleep with no
+  lock held across it.
+- A free never waits for a GPU reset. When no flush can run (a reset is in
+  progress) or one times out on a live KIQ (which asks for a reset, charged
+  to no one), the BO is parked. Parked BOs are freed after the next good
+  flush, which `fe_task` runs after every recovery and every 100 ms. A
+  successful recovery counts as a flush only after its own KIQ flush once
+  the queues are back (`gpu_resets_ok`). That a GFX reset drops GL2 is not
+  assumed. A recovery that fails turns off bus mastering before the device
+  is marked dead, and only then are parked pages freed. While 65536 pages
+  are parked, new BOs are refused.
+- After a VM's page tables go back to the pool, one more flush runs after
+  `vm_sx` is dropped. This is a precaution: a stale PTE line can only name
+  a page whose BO is still waiting on its own flush. If it fails, it is
+  only logged.
+- Copy queues: the SDMA `GCR_REQ` layout (PAYLOAD2 with `BASE_VA_47_32` in
+  15:0 and `GCR_CONTROL_15_0` in 31:16) is **unverified** against
+  `sdma_v5_2_pkt_open.h`. `FEAT_CACHE_ISOLATED` is withheld while copy
+  queues are offered. It stays unverified until a copy-queue case fails
+  under `inject=0x40` and passes without it.
+- `kenv hw.atrium_rdna2.inject=0x40` (`RDNA2_INJECT_NO_CACHE`, set at boot,
+  root-only) drops all of this and withholds `FEAT_CACHE_ISOLATED`. It is
+  the negative control for `tests/si_cache.c`.
+
+`FEAT_CACHE_ISOLATED` means that the kernel does amdgpu's cache upkeep
+(the per-IB acquire, a write-back and invalidate before freed pages are
+reused). It does not mean a stale line has been shown to reach a client
+on this chip without that upkeep. No negative control has failed yet: with
+`inject=0x40` (and on `e0d212cb`, which has no upkeep) checks 1, 2 and 4
+still pass, so the checks show the upkeep breaks nothing, not that it is
+needed. The SDMA `GCR_REQ` layout is matched only to the reviewer's memory
+of the header, not to the header itself.
+
+Built and run on gfx1036 as module `0166eaea`
+([igpu-20261225T151217Z](../igpu-runs/igpu-20261225T151217Z/cache-checks.txt)).
+That run found the KIQ was made only along with the graphics queue, so
+compute-only clients had no flushes; the KIQ is now made with the first
+client queue (`rdna2_hq_kiq_ensure`). si_client_test 28/28 (22 and 23
+skipped: no `gfx=1`), the gate 10/10 and the sweep 65/68 pass, and old
+against new shows no cost (depth order and Ludus redraws exact on both,
+W3 and the Ludus passes within noise).
+
+`si_cache` checks five things:
+
+1. Host writes reach the shader.
+2. Freed pages read zero to their next owner.
+3. The feature bit is reported.
+4. A killed queue's dirty lines never reach the next owner.
+5. A client killed during a reset leaves the GPU up for the others, with
+   nothing left parked.
+
+Under `inject=0x40`, checks 1 to 4 must fail. They do not (see above).
+
+`gl2_selftest` (`rdna2_gl2test.c`, only in a `RDNA2_SELFTEST=yes` build,
+never shipped) moves one page between two VMs inside the kernel, without
+the page allocator. A reads P and is stopped before its fence by a queue
+reset (stale-clean), or fills P and is stopped the same way (dirty); B then
+reads P, with the GL2C request and miss counters around its first read.
+The run is held under `reset_sx` shared with GFX on, one at a time, and
+refused if a GPU reset happened during it. Every fence writes GL2 back and
+invalidates it (`RELEASE_MEM_GCR`, as amdgpu's), so a case that lets A's
+IB finish cannot fail; the first version had that flaw.
+
+On gfx1036 (this firmware), a compute submission that ends at its fence,
+or is stopped by a queue reset, was seen to leave no line of its pages in
+GL2 (gl2_selftest, 3 runs per arm). The kernel's cache upkeep remains
+required, not optional: it is what isolates a page freed while its owner's
+other work still runs, copy-queue work, and host writes between
+submissions, none of which that observation covers.
+([igpu-20261225T162003Z](../igpu-runs/igpu-20261225T162003Z/README.md):
+B read 0/64 and every one of its GL2 requests missed on both arms; the CPU
+saw none of A's dirty fill before the queue reset and all of it after.)
+The next case, the real negative control: A keeps an IB running on a
+second queue that holds lines of P while P is freed and given to B.
 

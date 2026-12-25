@@ -681,6 +681,13 @@ impl ImageCreatePayload {
     /// 2D tiled / 256B-aligned layouts.
     pub const USAGE_TYPE_3D_BIT: u32 = 1 << 31;
 
+    /// Internal `usage` bit set by the Vulkan ICD for an optimal-tiling image
+    /// that is never presented or shared with another process and whose
+    /// memory requirement covers 64 KiB tiling. A backend may tile such an
+    /// image; an image without it keeps a linear layout where the backend
+    /// gives it one.
+    pub const USAGE_DEVICE_PRIVATE_BIT: u32 = 1 << 30;
+
     /// Returns true if this image is a 3D volume (`depth > 1` or [`Self::USAGE_TYPE_3D_BIT`]).
     #[must_use]
     pub const fn is_3d(&self) -> bool {

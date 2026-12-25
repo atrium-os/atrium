@@ -194,10 +194,15 @@ impl BackendProfile {
             GpuVendor::Amd => {
                 let arch_name = if id.generation == 0x1201 || id.generation == 0x4609 {
                     "RDNA4 (GFX1201)".to_string()
+                } else if id.generation == 0x1036 {
+                    "RDNA2 (GFX1036)".to_string()
                 } else {
                     format!("AMD (gen 0x{:x})", id.generation)
                 };
-                let depth_formats = if full_graphics {
+                // gfx1036 has no stencil attachments yet: depth-only formats.
+                let depth_formats = if id.generation == 0x1036 {
+                    DEPTH_FMT_D16_UNORM | DEPTH_FMT_D32_SFLOAT
+                } else if full_graphics {
                     DEPTH_FMT_D16_UNORM | DEPTH_FMT_D32_SFLOAT | DEPTH_FMT_D32_SFLOAT_S8_UINT
                 } else {
                     DEPTH_FMT_D16_UNORM
@@ -326,6 +331,10 @@ mod tests {
         assert_eq!(amd.depth_formats & DEPTH_FMT_D24_UNORM_S8_UINT, 0);
         assert_ne!(amd.depth_formats & DEPTH_FMT_D32_SFLOAT_S8_UINT, 0);
         assert_eq!(amd.arch_name, "RDNA4 (GFX1201)");
+
+        let igpu = BackendProfile::for_backend(BackendId::new(GpuVendor::Amd, 0x1036), true);
+        assert_eq!(igpu.arch_name, "RDNA2 (GFX1036)");
+        assert_eq!(igpu.depth_formats, DEPTH_FMT_D16_UNORM | DEPTH_FMT_D32_SFLOAT);
 
         let intel = BackendProfile::for_backend(BackendId::new(GpuVendor::Intel, 12), true);
         assert_eq!(intel.subgroup_size, 16);

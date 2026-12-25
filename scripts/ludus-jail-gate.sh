@@ -20,6 +20,89 @@ kit=${1:?usage: ludus-jail-gate.sh ABSOLUTE_KIT_DIRECTORY}
 case "$kit" in /*) ;; *) exit 2;; esac
 cd "$kit"
 . ./gate.sh
+# However the gate ends, it stops the daemons it started and says so when
+# it ends before its last line: a command that fails under `set -e` would
+# otherwise leave them running with nothing printed, and timeout(1), which
+# waits for every descendant, would sit on them until its limit.
+started=
+work=
+broker_pid=
+ended=0
+# The GPU broker is run the way the system runs it: the service file, by
+# the service supervisor, in the jail jaild makes for it. Its output is
+# the service's log.
+broker_log=/var/log/atrium/atrium-aqueduct-gpu.log
+broker_jail=atrium-aqueduct-gpu
+broker_file=45-atrium-aqueduct-gpu.toml
+stop_broker() {
+    [ -n "$broker_pid" ] || return 0
+    # The supervisor takes its service's jail down on the way out.
+    kill "$broker_pid" 2>/dev/null || true
+    waited=0
+    while { kill -0 "$broker_pid" 2>/dev/null || jls -j "$broker_jail" jid >/dev/null 2>&1; } && [ "$waited" -lt 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    broker_pid=
+}
+# start_broker SERVICE_FILE KEPT_LOG: the old log is set aside as KEPT_LOG's
+# predecessor would be, and the service is started from SERVICE_FILE alone.
+start_broker() {
+    install -d -o root -g wheel -m 0755 "$work/services"
+    rm -f "$work/services"/*.toml
+    install -o root -g wheel -m 0644 "$1" "$work/services/$broker_file"
+    rm -f "$broker_log" "$gpu_socket"
+    daemon -f -p "$work/supervisor.pid" -o "$output/gpu-supervisor.log" "$kit/bin/atrium-portcullisd-bootstrap" \
+        --services-dir "$work/services" --admin-socket "" </dev/null >/dev/null 2>&1 3>&-
+    tries=0
+    until [ -s "$work/supervisor.pid" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 10 ] || gate_abort "the service supervisor did not start"
+        sleep 1
+    done
+    broker_pid=$(cat "$work/supervisor.pid")
+    tries=0
+    until [ -S "$gpu_socket" ] && grep -Fq 'broker: listening on ' "$broker_log" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 40 ] || ! kill -0 "$broker_pid" 2>/dev/null; then
+            tail -20 "$output/gpu-supervisor.log" "$broker_log" /var/log/atrium/jaild.log 2>/dev/null || true
+            gate_abort "the GPU broker's service did not start"
+        fi
+        sleep 1
+    done
+}
+# What runs in the broker's jail: the uids there, one line.
+broker_uids() {
+    ps -J "$(jls -j "$broker_jail" jid 2>/dev/null)" -o uid= 2>/dev/null | sort -u | tr -d ' ' | tr '\n' ' ' | sed 's/ $//'
+}
+jaild_restarted=0
+finish() {
+    status=$?
+    trap - EXIT
+    stop_broker 2>/dev/null || true
+    # The jaild this gate started is its descendant, and timeout(1) waits
+    # for every descendant: it ends with the gate.
+    [ "$jaild_restarted" = 0 ] || service atrium-jaild stop >/dev/null 2>&1 || true
+    for name in $started; do
+        pkill -x "$name" 2>/dev/null || true
+    done
+    [ -z "$work" ] || rm -rf "$work"
+    if [ "$ended" = 0 ]; then
+        echo "  FAIL the gate stopped early with status $status"
+        echo "ludus-jails: stopped early"
+        exit 1
+    fi
+    exit "$status"
+}
+trap finish EXIT
+# An abort has said why and printed the count; it is not an early stop.
+gate_abort() {
+    bad "$*"
+    GATE_EXPECT=0
+    ended=1
+    gate_end || true
+    exit 1
+}
 show=0
 [ -x bin/frescod ] && [ "${LUDUS_GATE_SHOW:-0}" = 1 ] && show=1
 # With LUDUS_GATE_LAUNCH=1 and bin/limend in the kit, a third game is then
@@ -32,7 +115,38 @@ launch=0
 # reached the device is kept (LYRA_DUMP) for the host to judge.
 sound=0
 [ "$launch" = 1 ] && [ -x bin/lyrad ] && [ -x bin/choragusd ] && [ "${LUDUS_GATE_SOUND:-0}" = 1 ] && sound=1
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound))
+# With LUDUS_GATE_DRIVER=atrium, and lib/libatrium_vk_icd.so,
+# bin/aqueduct-gpu-host and bin/atrium-spv-compile in the kit, the workers
+# draw with Atrium's own Vulkan driver in place of the packaged software
+# one: the driver in the worker's bundle, the GPU broker on the system's
+# socket, and an executor jail of its own for each worker. The executor is
+# the driver's CPU backend, so this needs no GPU; every other check is the
+# same, which is the point.
+own=0
+case ${LUDUS_GATE_DRIVER:-} in atrium | igpu)
+    [ -f lib/libatrium_vk_icd.so ] && [ -x bin/aqueduct-gpu-host ] && [ -x bin/atrium-spv-compile ] && own=1 ;;
+esac
+# With LUDUS_GATE_DRIVER=igpu and a GPU under Atrium's kernel driver in the
+# guest, the launched game's frames are drawn on that GPU, by an executor
+# jail that holds a device descriptor the broker minted for it and has no
+# GPU node of its own. The pair of games of the first stage still draw on
+# the CPU backend, because the iGPU driver gives out one graphics queue at
+# a time.
+igpu=0
+[ "$own" = 1 ] && [ "${LUDUS_GATE_DRIVER:-}" = igpu ] && [ "${LUDUS_GATE_LAUNCH:-0}" = 1 ] && [ -c /dev/atrium-gpu0 ] && igpu=1
+# With the window manager and the Game Mode daemon in the kit too, the
+# launched game is played once more full screen (game-mode.md §2.3).
+mode=0
+[ "$launch" = 1 ] && [ "${LUDUS_GATE_GAMEMODE:-0}" = 1 ] && [ -x bin/forum-wm ] && [ -x bin/forum-ctl ] &&
+    [ -x bin/moderamend ] && [ -f 60-atrium-moderamend.toml ] && mode=1
+# moderamend asks portcullisd which jails run, and portcullisd answers only a
+# service whose manifest in services.d grants that; it is there before
+# portcullisd starts.
+[ "$mode" = 0 ] || {
+    install -d -o root -g wheel -m 0755 /etc/atrium/services.d
+    install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
+}
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -51,6 +165,46 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     install -d -o root -g wheel -m 0755 /var/db/atrium
     install -d -o atriumdev -g "$(id -gn atriumdev)" -m 0700 /var/db/atrium/atriumdev
     [ -e /etc/atrium/policy.toml ] || install -o root -g wheel -m 0644 /dev/null /etc/atrium/policy.toml
+    if [ "$own" = 1 ]; then
+        # The GPU broker's jail is shown the GPU's control node by a devfs
+        # ruleset of its own, and each app jail mounts a door of its own,
+        # which jaild ties to the jail's name. An image older than those
+        # gets the tree's jaild, its policy (keeping this guest's resource
+        # switches) and its devfs rules, as a deploy would give it.
+        for part in bin/atrium-jaild bin/atrium-portcullisd-bootstrap bin/gpu-doors-probe; do
+            [ -x "$kit/$part" ] || gate_abort "the kit lacks $part"
+        done
+        for part in jaild.policy.toml jaild-policy-merge.sh atrium.devfs.rules "$broker_file"; do
+            [ -f "$kit/$part" ] || gate_abort "the kit lacks $part"
+        done
+        jp=/etc/atrium/jaild.policy.toml
+        cp "$jp" "$kit/jaild.policy.before"
+        sh "$kit/jaild-policy-merge.sh" "$kit/jaild.policy.toml" "$kit/jaild.policy.before" >"$kit/jaild.policy.new" 2>"$kit/jaild-policy-merge.log" ||
+            gate_abort "the tree's jaild policy could not be merged with this guest's"
+        grep -q '^own_door_dirs = \[' "$kit/jaild.policy.new" && grep -q "^jail_name = \"$broker_jail\"\$" "$kit/jaild.policy.new" ||
+            gate_abort "the merged jaild policy lacks the doors or the broker's ruleset"
+        install -d -o root -g wheel -m 0755 /usr/local/etc/atrium
+        install -o root -g wheel -m 0644 "$kit/atrium.devfs.rules" /usr/local/etc/atrium/devfs.rules
+        sh -c '. /etc/rc.subr; load_rc_config devfs; devfs_init_rulesets' >"$kit/devfs-rules.log" 2>&1 || true
+        # Asked of the kernel: an unloaded ruleset hides nothing.
+        devfs rule -s 38 show >"$kit/devfs-ruleset-38.txt" 2>&1 || true
+        grep -q 'atrium-gpu0ctl' "$kit/devfs-ruleset-38.txt" ||
+            gate_abort "devfs ruleset 38 is not loaded in the kernel (see devfs-rules.log)"
+        jaild_bin=$(command -v atrium-jaild || echo /usr/local/bin/atrium-jaild)
+        service atrium-jaild stop >"$kit/restart-jaild.log" 2>&1 || true
+        install -S -o root -g wheel -m 0644 "$kit/jaild.policy.new" "$jp"
+        install -S -o root -g wheel -m 0755 "$kit/bin/atrium-jaild" "$jaild_bin"
+        sysrc -q atrium_jaild_enable=YES >/dev/null
+        jaild_restarted=1
+        service atrium-jaild start >>"$kit/restart-jaild.log" 2>&1 || true
+        sleep 2
+        service atrium-jaild status >/dev/null 2>&1 || {
+            tail -20 "$kit/restart-jaild.log" /var/log/atrium/jaild.log 2>/dev/null || true
+            gate_abort "the tree's jaild did not start on the merged policy"
+        }
+        # What this run's jaild is and is held to, kept with the evidence.
+        echo "LUDUS_GATE jaild md5 $(md5 -q "$jaild_bin") policy md5 $(md5 -q "$jp") $(grep '^own_door_dirs' "$jp")"
+    fi
     # Installed but not started at boot: start the stack in its order.
     for service in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do
         [ -x "/usr/local/etc/rc.d/$service" ] || continue
@@ -68,11 +222,15 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         install -d -o root -g wheel -m "$((700 + 11 * launch))" "$display"
         install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/fresco
         rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
+        install -d -o root -g wheel -m 0755 /var/run/atrium/fresco-gamemode
         (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
-            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid \
+            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid FRESCOD_START_TRACE=1 \
+            FRESCOD_GAMEMODE_SOCK=/var/run/atrium/fresco-gamemode/fresco-gamemode.sock FRESCOD_PEER_MODERAMEN_UID=65059 \
+            FRESCOD_SEAT=/atrium/sockets/ostiarius/active-session \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
+        started="$started frescod"
         waited=0
         while [ ! -S /atrium/sockets/fresco/fresco.sock ] && [ "$waited" -lt 60 ]; do
             sleep 1
@@ -92,7 +250,12 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         rm -f /atrium/sockets/portcullis/portcullis.sock
         # Detached from this shell's descriptors, or the session that ran the
         # gate would not end while the broker lives.
-        daemon -f -o /var/log/atrium/portcullisd-ludus.log /usr/local/bin/portcullisd </dev/null >/dev/null 2>&1 3>&-
+        # The kit's own, when it brings one: a guest image older than a
+        # worker rule's descriptors would refuse the executor its device.
+        launch_broker=/usr/local/bin/portcullisd
+        [ ! -x "$kit/bin/portcullisd" ] || launch_broker=$kit/bin/portcullisd
+        daemon -f -o /var/log/atrium/portcullisd-ludus.log "$launch_broker" </dev/null >/dev/null 2>&1 3>&-
+        started="$started portcullisd"
         waited=0
         while [ ! -S /atrium/sockets/portcullis/portcullis.sock ] && [ "$waited" -lt 20 ]; do
             sleep 1
@@ -120,7 +283,7 @@ need policy 'test -f /etc/atrium/policy.toml'
 need publishers 'test -d /etc/atrium/publishers'
 need openssl 'command -v openssl'
 need vulkan-loader 'test -f /usr/local/lib/libvulkan.so.1'
-need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
+[ "$own" = 1 ] || need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
 [ "$show" = 0 ] || need compositor 'test -S /atrium/sockets/fresco/fresco.sock && test -S "$display/activation.sock" && pgrep -x frescod'
 for name in ludus-worker ludus-yard ludus-gate-host; do
     need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
@@ -133,10 +296,13 @@ done
 ok "commissioned guest: Portcullis, jaild, Opifex, RACCT, the users, a software Vulkan and the kit"
 
 output=$(mktemp -d /root/ludus-jail-gate.XXXXXXXX)
+# What the run's jaild was given, kept with the evidence.
+for kept in jaild.policy.new devfs-ruleset-38.txt devfs-rules.log restart-jaild.log jaild-policy-merge.log; do
+    [ ! -f "$kit/$kept" ] || cp "$kit/$kept" "$output/" 2>/dev/null || true
+done
 echo "LUDUS_JAIL_EVIDENCE=$output"
 mkdir -m 700 "$output/install"
 work=$(mktemp -d /root/ludus-jail-install.XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
 umask 022
 
 # A development publisher that exists only on this disposable guest.
@@ -158,6 +324,14 @@ worker=org.atrium.ludus.worker
 game_a=org.atrium.ludus.yard-a
 game_b=org.atrium.ludus.yard-b
 
+# rctl's pcpu limit does not slow a process over its share, it stops it for
+# a second at a time. The packaged software driver draws on every processor
+# inside the worker, so there the worker's share is the whole machine. With
+# Atrium's driver the drawing is the executor's, which sizes its threads to
+# the share its manifest states; the worker then needs one processor.
+draw_cpu=${LUDUS_GATE_DRAW_CPU:-$(( $(sysctl -n hw.ncpu) * 100 ))}
+executor_cpu=${LUDUS_GATE_EXECUTOR_CPU:-200}
+[ "$own" = 0 ] || draw_cpu=${LUDUS_GATE_DRAW_CPU:-100}
 manifest() { # tree id name entry memory [graphics]
     cat >"$1/atrium.toml" <<MANIFEST
 [app]
@@ -168,14 +342,15 @@ entry = "bin/$4"
 
 [resources]
 memory = "$5"
-cpu = 100
+cpu = ${7:-100}
 MANIFEST
     [ -z "${6:-}" ] || printf '\n[capabilities]\ngraphics = "%s"\n' "$6" >>"$1/atrium.toml"
 }
 seal() { # tree id entry kit-binary
     portcullis launch --dry-run "$1" >"$output/install/$2-jail-config.txt"
     opifex pack "$1" --sign "$private_key" >"$output/install/$2-pack.txt" 2>&1
-    opifex install "$1" >"$output/install/$2-install.txt" 2>&1
+    opifex install "$1" >"$output/install/$2-install.txt" 2>&1 ||
+        gate_abort "opifex would not install $2: $(tail -1 "$output/install/$2-install.txt")"
     test -s "/var/lib/atrium/apps/$2/content.index"
     cmp "/var/lib/atrium/apps/$2/bin/$3" "$kit/bin/$4"
 }
@@ -187,20 +362,95 @@ tree=$work/$worker
 install -d -m 0755 "$tree/bin" "$tree/shaders" "$tree/tmp" "$tree/lib" "$tree/usr/local/share/vulkan/icd.d"
 install -m 0755 bin/ludus-worker "$tree/bin/ludus-worker"
 install -m 0644 shaders/*.spv "$tree/shaders/"
-driver_manifest=$(ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json | head -1)
-driver=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$driver_manifest")
-case "$driver" in /*) ;; *) driver=/usr/local/lib/$(basename "$driver");; esac
-test -f "$driver" || gate_abort "the software Vulkan driver $driver is missing"
+if [ "$own" = 1 ]; then
+    driver=$kit/lib/libatrium_vk_icd.so
+    driver_name=atrium_icd.json
+else
+    driver_manifest=$(ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json | head -1)
+    driver=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$driver_manifest")
+    case "$driver" in /*) ;; *) driver=/usr/local/lib/$(basename "$driver");; esac
+    driver_name=lvp_icd.json
+fi
+test -f "$driver" || gate_abort "the Vulkan driver $driver is missing"
+# What the driver needs at run time, kept for a run that cannot load it.
+ldd "$driver" >"$output/install/driver-needs.txt" 2>&1 || true
 install -m 0444 /usr/local/lib/libvulkan.so.1 "$driver" "$tree/lib/"
 for lib in $(ldd -f '%p\n' /usr/local/lib/libvulkan.so.1 "$driver" | grep '^/usr/local/' | sort -u); do
     install -m 0444 "$lib" "$tree/lib/"
 done
-printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/%s", "api_version": "1.4.0"}}\n' \
-    "$(basename "$driver")" >"$tree/usr/local/share/vulkan/icd.d/lvp_icd.json"
+printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/%s", "api_version": "1.3.0"}}\n' \
+    "$(basename "$driver")" >"$tree/usr/local/share/vulkan/icd.d/$driver_name"
 du -sk "$tree" >"$output/install/worker-bundle-size.txt"
 ls -l "$tree/lib" >"$output/install/worker-bundle-libs.txt"
-manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M
+# On our own driver the worker's only way to a GPU is the driver's socket
+# to the broker; with the software one it has no graphics capability at all.
+worker_graphics=
+[ "$own" = 0 ] || worker_graphics=vulkan-socket
+manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M "$worker_graphics" "$draw_cpu"
 seal "$tree" "$worker" ludus-worker ludus-worker
+
+gpu=org.atrium.aqueduct.gpu
+gpu_direct=org.atrium.aqueduct.gpu-direct
+gpu_socket=/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock
+if [ "$own" = 1 ]; then
+    # The executor each client of the broker gets: the driver's host
+    # program under its worker name, with the shader compiler beside it.
+    tree=$work/$gpu
+    install -d -m 0755 "$tree/bin"
+    install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-worker"
+    install -m 0755 bin/atrium-spv-compile "$tree/bin/atrium-spv-compile"
+    manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G "" "$executor_cpu"
+    # Opifex installs no program a manifest does not name.
+    awk '{ print } /^entry = / { print "commands = [\"bin/atrium-spv-compile\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
+        mv "$tree/atrium.toml.new" "$tree/atrium.toml"
+    printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
+    # The CPU executor starts its shader compiler as a child, which the
+    # system call filter's default class refuses. Its own class,
+    # gpu-executor, allows that and nothing else beyond a renderer's; it is
+    # a restricted class, so the bundle needs the system's grant.
+    filtered=0
+    sysctl -n security.jail.sysfil_enabled >/dev/null 2>&1 && filtered=1
+    kldstat -q -m sysfil 2>/dev/null && filtered=1
+    [ "${LUDUS_GATE_DRIVER:-}" != igpu ] || filtered=1
+    [ "$filtered" = 0 ] || grep -q '^\[sysfil\.profiles\.gpu-executor\]' /etc/atrium/jaild.policy.toml ||
+        gate_abort "this guest's jaild policy has no gpu-executor class"
+    [ "$filtered" = 0 ] || printf '\n[capabilities]\nsyscalls = "gpu-executor"\n' >>"$tree/atrium.toml"
+    seal "$tree" "$gpu" aqueduct-gpu-worker aqueduct-gpu-host
+    [ "$filtered" = 0 ] || portcullis policy grant --system "$gpu" </dev/null >"$output/install/$gpu-grant.txt" 2>&1 ||
+        gate_abort "the system grant of $gpu failed: $(tail -1 "$output/install/$gpu-grant.txt")"
+    cmp "/var/lib/atrium/apps/$gpu/bin/atrium-spv-compile" "$kit/bin/atrium-spv-compile" ||
+        gate_abort "the installed shader compiler is not the kit's"
+    if [ "${LUDUS_GATE_DISPOSABLE:-}" = 1 ]; then
+        for entry in _aqueduct-gpu:65014 _aqueduct-gpu-app:65015; do
+            id "${entry%:*}" >/dev/null 2>&1 ||
+                pw useradd "${entry%:*}" -u "${entry#*:}" -d /nonexistent -s /usr/sbin/nologin
+        done
+    fi
+    if [ "$igpu" = 1 ]; then
+        # The executor that drives the GPU: the same host program under the
+        # name that takes its device at fd 3. It asks for no capability.
+        tree=$work/$gpu_direct
+        install -d -m 0755 "$tree/bin"
+        install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-direct-worker"
+        manifest "$tree" "$gpu_direct" "GPU executor on the device (one per app)" aqueduct-gpu-direct-worker 1G "" 100
+        printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
+        # Its system call class: a renderer's, and the GPU client's ioctls.
+        grep -q '^\[sysfil\.profiles\.gpu-device-executor\]' /etc/atrium/jaild.policy.toml ||
+            gate_abort "this guest's jaild policy has no gpu-device-executor class"
+        printf '\n[capabilities]\nsyscalls = "gpu-device-executor"\n' >>"$tree/atrium.toml"
+        seal "$tree" "$gpu_direct" aqueduct-gpu-direct-worker aqueduct-gpu-host
+        # A restricted class: the system's grant, for this bundle alone.
+        portcullis policy grant --system "$gpu_direct" </dev/null >"$output/install/$gpu_direct-grant.txt" 2>&1 ||
+            gate_abort "the system grant of $gpu_direct failed: $(tail -1 "$output/install/$gpu_direct-grant.txt")"
+    fi
+    [ "$(id -u _aqueduct-gpu 2>/dev/null)" = 65014 ] && [ "$(id -u _aqueduct-gpu-app 2>/dev/null)" = 65015 ] ||
+        gate_abort "the guest lacks the GPU broker's users"
+    install -d -m 0755 -o _aqueduct-gpu -g _aqueduct-gpu /atrium/sockets/aqueduct-gpu
+    test ! -e "$gpu_socket" || gate_abort "a GPU broker socket is already there"
+    # The broker is installed outside the kit, which its user cannot read.
+    install -d -m 0755 /usr/local/libexec/ludus-gate
+    install -S -m 0755 bin/aqueduct-gpu-host /usr/local/libexec/ludus-gate/aqueduct-gpu-broker
+fi
 
 # Two games from the same cooked yard. A plays until it is killed; B holds
 # right for a second and a half and stops after 300 frames.
@@ -247,6 +497,59 @@ concurrent = 2
 POLICY
     install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
 fi
+if [ "$own" = 1 ]; then
+    if ! grep -q "^\[workers\.\"$gpu\"\]" "$policy"; then
+        cp "$policy" "$work/policy"
+        cat >>"$work/policy" <<POLICY
+
+[workers."$gpu"]
+callers = ["_aqueduct-gpu"]
+run_as = "_aqueduct-gpu-app"
+concurrent = 64
+POLICY
+        install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+    fi
+    if [ "$igpu" = 1 ] && ! grep -q "^\[workers\.\"$gpu_direct\"\]" "$policy"; then
+        cp "$policy" "$work/policy"
+        cat >>"$work/policy" <<POLICY
+
+[workers."$gpu_direct"]
+callers = ["_aqueduct-gpu"]
+run_as = "_aqueduct-gpu-app"
+concurrent = 64
+descriptors = 1
+POLICY
+        install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+    fi
+    # The broker, installed as the installer does: the program where its
+    # service file names it, its jail's mount points, its socket directory.
+    install -o root -g wheel -m 0755 bin/aqueduct-gpu-host /usr/local/bin/atrium-aqueduct-gpu
+    install -o root -g wheel -m 0755 bin/gpu-doors-probe /usr/local/bin/atrium-gpu-doors-probe
+    bj=/var/lib/atrium/jails/aqueduct-gpu
+    install -d -o root -g wheel -m 0755 "$bj" "$bj/dev" "$bj/libexec" "$bj/lib" "$bj/usr" "$bj/usr/lib" "$bj/usr/local" \
+        "$bj/usr/local/bin" "$bj/atrium" "$bj/atrium/sockets"
+    install -d -o _aqueduct-gpu -g _aqueduct-gpu -m 0755 /atrium/sockets/aqueduct-gpu
+    # The two games of the first stage draw at once, which the GPU's one
+    # graphics queue does not take: for them the service file says the CPU
+    # executor, one argument added to the shipped file. With no GPU in the
+    # guest the shipped file gives the same, and is used as it is.
+    if [ "$igpu" = 1 ]; then
+        sed 's|"--transport", "broker",|"--worker-device", "cpu", "--transport", "broker",|' "$kit/$broker_file" >"$work/$broker_file"
+        grep -q '"--worker-device", "cpu"' "$work/$broker_file" || gate_abort "the service file's arguments are not where the gate expects them"
+    else
+        cp "$kit/$broker_file" "$work/$broker_file"
+    fi
+    start_broker "$work/$broker_file"
+    check "the GPU broker is a service in its own jail, as its own user, and starts executors through Portcullis" \
+        "65014 1 1" "$(broker_uids) $(grep -c "broker: workers are $gpu jails from portcullisd" "$broker_log") $(grep -c '^cpu: ' /atrium/sockets/aqueduct-gpu/drawing 2>/dev/null || true)"
+fi
+if [ "$own" = 1 ]; then
+    # A worker has nobody to prompt, so its one capability, the driver's
+    # socket, is granted by the system, as an installer would for a
+    # headless component.
+    portcullis policy grant --system "$worker" </dev/null >"$output/install/$worker-grant.txt" 2>&1 ||
+        gate_abort "the system grant of $worker failed: $(tail -1 "$output/install/$worker-grant.txt")"
+fi
 check "the worker is authorised once, for the compositor's user" 1 "$(grep -c "^\[workers\.\"$worker\"\]" "$policy")"
 group=$(id -gn atriumdev)
 for app in "$game_a" "$game_b"; do
@@ -280,6 +583,22 @@ check "four distinct jails, the expected users, a memory ceiling each" 1 "$(said
 check "the first game was killed in mid-game" 1 "$(said 'game a killed')"
 check "the second game finished with the right result" 1 "$(said 'game b finished correctly')"
 check "every jail is gone afterwards" 1 "$(said 'all four jails are gone')"
+# A supervisor that stopped early has let go of its four jails without
+# seeing them go. They go when portcullisd reaps them; any still here after
+# a while is emptied, so that nothing of a failed first stage plays on
+# under the stages that follow, and what was left is kept.
+if [ "$(said 'all four jails are gone')" != 1 ]; then
+    waited=0
+    while jls name | grep -Eq 'org[-_.]atrium[-_.]ludus' && [ "$waited" -lt 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    jls jid name | awk '$2 ~ /org[-_.]atrium[-_.]ludus/' >"$output/jails-left.txt" 2>&1 || true
+    while read -r jid name; do
+        echo "  left behind by the first stage, emptied: $name"
+        pkill -9 -j "$jid" || true
+    done <"$output/jails-left.txt"
+fi
 if [ "$show" = 1 ]; then
     check "each scene was bound into its game's window" 1 "$(said 'both scenes bound')"
     check "a key was pressed at the compositor for the second game" 1 "$(said 'a key was pressed')"
@@ -289,6 +608,170 @@ fi
 
 # The ordinary way. No supervisor: limend, as its own user, starts the
 # worker for a game the person launched, and the game asks it for its scene.
+if [ "$igpu" = 1 ]; then
+    # The rule that lets the broker pass the device, as the launch broker
+    # will read it: a policy tool older than the field drops it on a rewrite.
+    if ! awk -v rule="[workers.\"$gpu_direct\"]" '$0 == rule { on = 1; next } /^\[/ { on = 0 } on && /^descriptors = 1$/ { found = 1 } END { exit !found }' "$policy"; then
+        awk -v rule="[workers.\"$gpu_direct\"]" '{ print } $0 == rule { print "descriptors = 1" }' "$policy" >"$work/policy"
+        install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+    fi
+    sed -n "/^\[workers\.\"$gpu_direct\"\]/,/^\$/p" "$policy" >"$output/igpu-rule.txt"
+    grep -q '^descriptors = 1$' "$output/igpu-rule.txt" || gate_abort "the executor's worker rule does not allow the device descriptor"
+    # From here the driver's socket is served for the GPU, by the broker
+    # as a system ships it: the service file unchanged, nothing set. It
+    # finds the GPU itself, at the control node its jail's devfs ruleset
+    # shows it; the host's node stays root's. It still starts every
+    # executor as a jail through Portcullis, mints a device descriptor for
+    # each client and passes it into the jail. No other jail has a GPU
+    # node: not the game's, the worker's or the executor's.
+    [ -c /dev/atrium-gpu0ctl ] || gate_abort "the GPU driver has no control node (/dev/atrium-gpu0ctl)"
+    stop_broker
+    cp "$broker_log" "$output/gpu-broker.log" 2>/dev/null || true
+    igpu_broker_uid=65014
+    start_broker "$kit/$broker_file"
+    {
+        echo "host: $(stat -f '%Su %Sg %Lp' /dev/atrium-gpu0ctl 2>&1)"
+        echo "broker's jail: $(stat -f '%u %Lp' "$bj/dev/atrium-gpu0ctl" 2>&1)"
+        echo "client node in the broker's jail: $(ls "$bj/dev" | grep -c '^atrium-gpu0$')"
+        ls -l "$bj/dev"
+    } >"$output/igpu-nodes.txt" 2>&1 || true
+    check "the shipped service file, with nothing set, put the broker on the GPU: in its jail, as its own user" \
+        "0 65014 1 1 1" "$(if cmp -s "$work/services/$broker_file" "$kit/$broker_file"; then grep -c 'AQUEDUCT_\|worker-device' "$work/services/$broker_file" || true; else echo differs; fi) $(broker_uids) $(grep -c "broker: workers are $gpu_direct jails from portcullisd" "$broker_log") $(grep -c 'each worker gets a minted GPU device descriptor' "$broker_log") $(/usr/local/bin/atrium-aqueduct-gpu --drawing 2>/dev/null | grep -c '^gpu: ')"
+    check "the control node is the broker's in its own jail alone, and root's on the host" \
+        "root wheel 600|65014 600|0" "$(sed -n 's/^host: //p' "$output/igpu-nodes.txt")|$(sed -n "s/^broker's jail: //p" "$output/igpu-nodes.txt")|$(sed -n "s/^client node in the broker's jail: //p" "$output/igpu-nodes.txt")"
+
+    # The doors. An app that has one and never uses it stays while the
+    # gate looks: who may connect, who may have the doors, what a restarted
+    # broker is given, and what is left when the app has gone.
+    stop=org.atrium.ludus.doorstop
+    tree=$work/$stop
+    install -d -m 0755 "$tree/bin"
+    install -m 0755 bin/gpu-doors-probe "$tree/bin/doorstop"
+    manifest "$tree" "$stop" "Ludus door stop" doorstop 64M vulkan-socket
+    seal "$tree" "$stop" doorstop gpu-doors-probe
+    group=$(id -gn atriumdev)
+    /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+        HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+        /usr/local/bin/portcullis policy grant "$stop" </dev/null >"$output/install/$stop-grant.txt" 2>&1 ||
+        gate_abort "the person's grant of $stop failed: $(tail -1 "$output/install/$stop-grant.txt")"
+    /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+        HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+        timeout 280 /usr/local/bin/portcullis launch "$stop" </dev/null >"$output/doorstop.txt" 2>&1 3>&- &
+    stopped=$!
+    doors=/var/run/atrium-doors/aqueduct-gpu
+    waited=0
+    until grep -q '^doorstop: here' "$output/doorstop.txt" 2>/dev/null && grep -q 'broker: door of ' "$broker_log"; do
+        waited=$((waited + 1))
+        if [ "$waited" -ge 60 ] || ! kill -0 "$stopped" 2>/dev/null; then
+            tail -5 "$output/doorstop.txt" "$broker_log" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+    done
+    door=$(ls -d "$doors"/* 2>/dev/null | head -1)
+    djail=$(basename "${door:-none}")
+    dpath=$(jls -j "$djail" path 2>/dev/null || true)
+    {
+        echo "door $door jail $djail path $dpath"
+        ls -ln "$doors" "$door" 2>&1
+        echo "socket: $(stat -f '%u %Lp' "$door/aqueduct-gpu.sock" 2>&1); jail runs as: $(ps -J "$(jls -j "$djail" jid 2>/dev/null)" -o uid= 2>/dev/null | sort -u | tr -d ' ' | tr '\n' ' ')"
+        # Through the jail's own mount: there to connect to, not to change.
+        mounted=$dpath/atrium/sockets/aqueduct-gpu
+        echo "mounted socket: $(ls "$mounted" 2>&1 | tr '\n' ' ')"
+        touch "$mounted/x" 2>&1; echo "create rc $?"
+        rm -f "$mounted/aqueduct-gpu.sock" 2>&1; echo "unlink rc $?"
+        echo "socket after: $(ls "$door" 2>&1 | tr '\n' ' ')"
+        # Which jails' /dev show the control node.
+        jls jid name path | while read -r jid name path; do
+            seen=no
+            [ ! -e "$path/dev/atrium-gpu0ctl" ] || seen=yes
+            echo "ctl $seen $name"
+        done
+    } >"$output/igpu-doors.txt" 2>&1 || true
+    owner=$(sed -n 's/^socket: \([0-9]*\) 600; jail runs as: \([0-9]*\) $/\1 \2/p' "$output/igpu-doors.txt")
+    check "an app's jail got a door of its own: a socket of its uid alone, mounted where the driver looks, not to be changed from there" \
+        "1 1 1 1 1" "$(printf '%s\n' "$owner" | awk 'NF == 2 && $1 == $2 && $1 >= 50000 { n = 1 } END { print n + 0 }') $(grep -c '^mounted socket: aqueduct-gpu.sock $' "$output/igpu-doors.txt") $(grep -c '^create rc [1-9]' "$output/igpu-doors.txt") $(grep -c '^unlink rc [1-9]' "$output/igpu-doors.txt") $(grep -c '^socket after: aqueduct-gpu.sock $' "$output/igpu-doors.txt")"
+    check "only the broker's jail is shown the control node" "1 0" \
+        "$(grep -c "^ctl yes $broker_jail\$" "$output/igpu-doors.txt") $(grep '^ctl yes ' "$output/igpu-doors.txt" | grep -vc " $broker_jail\$" || true)"
+    # Someone at the door who is not the jail's uid: root, from the host.
+    nc -U -w 3 "$door/aqueduct-gpu.sock" </dev/null >/dev/null 2>&1 || true
+    sleep 1
+    check "a caller at a door who is not that jail's uid is refused, and it is said whose door it was" 1 \
+        "$(grep -c "REFUSED uid 0 at the door of $djail " "$broker_log" || true)"
+    # The doors themselves: asked for by the broker's account on the host,
+    # and by a second asker inside the broker's own jail.
+    /usr/sbin/chroot -u _aqueduct-gpu -g _aqueduct-gpu -G _aqueduct-gpu / /usr/local/bin/atrium-gpu-doors-probe \
+        >"$output/igpu-doors-host.txt" 2>&1 || true
+    jexec -u _aqueduct-gpu "$broker_jail" /usr/local/bin/atrium-gpu-doors-probe >"$output/igpu-doors-second.txt" 2>&1 || true
+    check "the doors are given only to the broker in its own jail, and to one asker at a time" "1 1" \
+        "$(grep -c "^refused: .*only in the jail $broker_jail" "$output/igpu-doors-host.txt" || true) $(grep -c '^refused: aqueduct-gpu already has its doors' "$output/igpu-doors-second.txt" || true)"
+    # jaild itself, asked by another caller than Portcullis for a jail
+    # that mounts this door: a service of another name, from the supervisor.
+    tj=/var/lib/atrium/jails/door-thief
+    install -d -o root -g wheel -m 0755 "$tj" "$tj/atrium" "$tj/atrium/sockets" "$tj/atrium/sockets/aqueduct-gpu" "$work/thief"
+    cat >"$work/thief/90-atrium-door-thief.toml" <<THIEF
+enabled       = true
+name          = "atrium-door-thief"
+path          = "$tj"
+children_max  = 0
+devfs_ruleset = 0
+
+[[mounts]]
+source = "$door"
+dest   = "atrium/sockets/aqueduct-gpu"
+kind   = "ro_nullfs"
+
+[exec]
+path = "/usr/local/bin/atrium-gpu-doors-probe"
+argv = ["atrium-gpu-doors-probe"]
+uid  = 65014
+gid  = 65014
+THIEF
+    timeout 60 "$kit/bin/atrium-portcullisd-bootstrap" --services-dir "$work/thief" --admin-socket "" --once \
+        </dev/null >"$output/igpu-doors-thief.txt" 2>&1 3>&- || true
+    check "jaild refuses a jail of another name that mounts this door" "1 0" \
+        "$(grep -c 'mount.source.door' "$output/igpu-doors-thief.txt" || true) $(jls -j atrium-door-thief jid 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$GATE_FAILS" = 0 ] || tail -15 "$output/igpu-doors-thief.txt" 2>/dev/null || true
+    # The broker dies and its service is started again: the new one is
+    # sent the door of the jail that was already there, and serves it.
+    # The first broker had no door when it asked (none existed yet), so a
+    # set of one or more is the new broker's, whether the service's log
+    # was started again or carried on.
+    old_jid=$(jls -j "$broker_jail" jid 2>/dev/null || true)
+    pkill -9 -j "$old_jid" >/dev/null 2>&1 || true
+    waited=0
+    while ! grep -q 'broker: portcullisd sent [1-9][0-9]* door(s)' "$broker_log" 2>/dev/null && [ "$waited" -lt 90 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "the restarted broker had its doors after $waited s; its jail was $old_jid and is $(jls -j "$broker_jail" jid 2>/dev/null || echo gone)" >>"$output/igpu-doors.txt"
+    nc -U -w 3 "$door/aqueduct-gpu.sock" </dev/null >/dev/null 2>&1 || true
+    sleep 1
+    check "a restarted broker is sent the door of a jail that was already there, and serves it" "1 1 65014" \
+        "$(grep -c "broker: door of $djail " "$broker_log" | awk '{ print ($1 >= 1) }') $(awk -v jail="$djail" '/broker: listening on / { n = 0 } index($0, "REFUSED uid 0 at the door of " jail " ") { n = 1 } END { print n + 0 }' "$broker_log") $(broker_uids)"
+    # The app goes: its door goes with it, on the host and at the broker.
+    # Its program is ended in the jail: the launch command going away
+    # does not end an app. The launch broker then removes the jail and,
+    # before that, the door.
+    pkill -9 -j "$(jls -j "$djail" jid 2>/dev/null || echo none)" >/dev/null 2>&1 || true
+    waited=0
+    echo "right after the kill: jail $(jls -j "$djail" jid 2>/dev/null || echo gone), processes in it $(pgrep -j "$djail" 2>/dev/null | wc -l | tr -d ' '), doors $(ls "$doors" 2>/dev/null | tr '\n' ' ')" >>"$output/igpu-doors.txt"
+    while { [ -e "$door" ] || jls -j "$djail" jid >/dev/null 2>&1; } && [ "$waited" -lt 60 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill "$stopped" 2>/dev/null || true
+    wait "$stopped" 2>/dev/null || true
+    echo "after $waited s: jail $(jls -j "$djail" jid 2>/dev/null || echo gone), doors $(ls "$doors" 2>/dev/null | tr '\n' ' ')" >>"$output/igpu-doors.txt"
+    ! jls -j "$djail" jid >/dev/null 2>&1 || echo "  the app's jail did not end within $waited s of its program being killed" 
+    sleep 1
+    nc -U -w 3 "$door/aqueduct-gpu.sock" </dev/null >/dev/null 2>&1 && echo "connected after the jail went" >>"$output/igpu-doors.txt"
+    check "when the app's jail has gone its door is gone, and the broker has closed it" "gone 0 1 0" \
+        "$(jls -j "$djail" jid 2>/dev/null || echo gone) $(ls -d "$door" 2>/dev/null | wc -l | tr -d ' ') $(grep -c "broker: $djail (jail [0-9]*) is gone: door closed" "$broker_log" || true) $(grep -c 'connected after the jail went' "$output/igpu-doors.txt" || true)"
+    [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-doors.txt" "$output/igpu-doors-host.txt" "$output/igpu-doors-second.txt"; tail -30 "$broker_log"; tail -20 /var/log/atrium/portcullisd-ludus.log; } 2>/dev/null || true
+    # What the broker refused in these controls is not counted against the plays.
+    refused_before=$(grep -c 'REFUSED' "$broker_log" || true)
+fi
 if [ "$launch" = 1 ]; then
     game_c=org.atrium.ludus.yard-c
     tree=$work/$game_c
@@ -302,12 +785,45 @@ if [ "$launch" = 1 ]; then
     printf '60 press right\n150 release right\n299 pause 8000\n300 end\n' >"$tree/autoplay"
     manifest "$tree" "$game_c" "Ludus yard c" yard 256M fresco-socket
     printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+    # The launched game says it is one: the hint Game Mode reads. It grants
+    # nothing by itself (game-mode.md §2.3).
+    awk '{ print } $0 == "version = \"1\"" { print "category = \"game\"" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
+        mv "$tree/atrium.toml.new" "$tree/atrium.toml"
+    grep -q '^category = "game"$' "$tree/atrium.toml" || gate_abort "the game hint did not reach $game_c's manifest"
     [ "$sound" = 0 ] || printf 'audio = true\n' >>"$tree/atrium.toml"
     seal "$tree" "$game_c" yard ludus-yard
     /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
         HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
         /usr/local/bin/portcullis policy grant "$game_c" </dev/null >"$output/install/$game_c-grant.txt" 2>&1 ||
         gate_abort "the person's grant of $game_c failed: $(tail -1 "$output/install/$game_c-grant.txt")"
+
+    if [ "$igpu" = 1 ]; then
+        # The same game once more as a long play that never stands still:
+        # the one a reset is caused under, so that it is still drawing
+        # when the driver's five-second watchdog has fired and for the
+        # minute after.
+        game_r=org.atrium.ludus.yard-r
+        tree=$work/$game_r
+        install -d -m 0755 "$tree/bin"
+        install -m 0755 bin/ludus-yard "$tree/bin/yard"
+        cp -R bundle/assets "$tree/assets"
+        install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+        printf '320 180 40 320\n' >"$tree/window"
+        # The game commits a frame only when something moved, and plays as
+        # fast as its frames are drawn: the ball is kept rolling to and
+        # fro for all 2400 frames, about half a minute of drawing.
+        awk 'BEGIN { for (f = 60; f + 240 <= 2400; f += 240) {
+                 print f, "press right"; print f + 120, "release right"
+                 print f + 120, "press left"; print f + 240, "release left" }
+             print 2400, "end" }' >"$tree/autoplay"
+        manifest "$tree" "$game_r" "Ludus yard r" yard 256M fresco-socket
+        printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+        seal "$tree" "$game_r" yard ludus-yard
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            /usr/local/bin/portcullis policy grant "$game_r" </dev/null >"$output/install/$game_r-grant.txt" 2>&1 ||
+            gate_abort "the person's grant of $game_r failed: $(tail -1 "$output/install/$game_r-grant.txt")"
+    fi
 
     # The worker's rule becomes the one a seat has: limend starts it, as a
     # user of the game instance it serves.
@@ -330,6 +846,7 @@ POLICY
     install -o root -g wheel -m 0755 bin/limend /usr/local/libexec/ludus-gate/limend
     install -d -o _limen -g _limen -m 0755 /atrium/sockets/limen
     rm -f /atrium/sockets/limen/limend.sock
+    started="$started limend"
     daemon -f -u _limen -o "$display/limend.log" /usr/bin/env \
         LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION="$display/activation.sock" \
         /usr/local/libexec/ludus-gate/limend </dev/null >/dev/null 2>&1 3>&-
@@ -362,8 +879,16 @@ POLICY
         chmod 644 "$display/audio-grants"
         rm -f "$mix" /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock
         install -o _lyra -g _lyra -m 0644 /dev/null "$mix"
+        started="$started lyrad"
         daemon -f -u _lyra -o "$display/lyrad.log" /usr/bin/env LYRA_DUMP="$mix" \
             /usr/local/libexec/ludus-gate/lyrad --serve </dev/null >/dev/null 2>&1 3>&-
+        # choragusd connects to lyrad as it starts, so lyrad's socket first.
+        waited=0
+        while [ ! -S /atrium/sockets/lyrad/lyrad.sock ] && [ "$waited" -lt 15 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        started="$started choragusd"
         daemon -f -u _choragus -o "$display/choragusd.log" /usr/local/libexec/ludus-gate/choragusd \
             --daemon /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock \
             --grants "$display/audio-grants" --app-registry /var/run/atrium/app-registry \
@@ -394,6 +919,13 @@ POLICY
     # While the game stands still: who is running, where, and the screen.
     ps -axo jid,uid,ucomm >"$output/processes-launch.txt"
     jls jid name >"$output/jails-launch.txt" 2>&1 || true
+    if [ "$igpu" = 1 ]; then
+        # What the executor's jail has under /dev while it draws.
+        jls name path | awk '$1 ~ /aqueduct-gpu-direct/ { print $2 }' | while read -r root; do
+            echo "jail $root"
+            ls "$root/dev" 2>&1
+        done >"$output/igpu-executor-dev.txt"
+    fi
     rctl >"$output/rctl-launch.txt" 2>&1 || true
     LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" launch >"$output/keep-launch.txt" 2>&1 || true
     launch_rc=0
@@ -409,6 +941,199 @@ POLICY
         sleep 1
         waited=$((waited + 1))
     done
+    if [ "$mode" = 1 ]; then
+        # Game Mode, switched on the way a person's desktop does it: the
+        # window manager sees the game it trusts go full screen and asks
+        # the Game Mode daemon for the lease. The game only carries a hint.
+        pw groupshow _moderamen >/dev/null 2>&1 || pw groupadd _moderamen -g 65059
+        pw usershow _moderamen >/dev/null 2>&1 ||
+            pw useradd _moderamen -u 65059 -g 65059 -d /nonexistent -s /usr/sbin/nologin
+        install -d -o _moderamen -g _moderamen -m 0755 /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status
+        # moderamend takes a lease only from the person's window manager: a
+        # session component in the launch registry under its own uid. A seat
+        # gets that line from portcullisd when the session starts; this
+        # guest has no session, so the gate stands in for that one step.
+        [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] || gate_abort "the Game Mode stage writes a registry line: disposable guests only"
+        pw groupshow ludus-wm >/dev/null 2>&1 || pw groupadd ludus-wm -g 49990
+        pw usershow ludus-wm >/dev/null 2>&1 ||
+            pw useradd ludus-wm -u 49990 -g 49990 -d /nonexistent -s /usr/sbin/nologin
+        grep -q '^49990 ' /var/run/atrium/app-registry 2>/dev/null ||
+            printf '49990 atriumdev org.atrium.forum-wm session\n' >>/var/run/atrium/app-registry
+        install -d -o ludus-wm -g ludus-wm -m 0755 /atrium/sockets/forum-ctl "$display/wm-state"
+        install -o root -g wheel -m 0755 bin/moderamend bin/forum-wm bin/forum-ctl /usr/local/libexec/ludus-gate/
+        : >/atrium/sockets/ostiarius/session-locked
+        chmod 0644 /atrium/sockets/ostiarius/session-locked
+        mode_wm=/var/run/atrium/moderamen-wm/moderamend-wm.sock
+        mode_status=/var/run/atrium/moderamen-status/moderamend-status.sock
+        ctl=/atrium/sockets/forum-ctl/forum-ctl.sock
+        forum=$display/wm-state/forum.toml
+        printf 'game_mode_auto_detect = true\ngame_mode_consented_hints = ["%s"]\n' "$game_c" >"$forum"
+        chown ludus-wm:ludus-wm "$forum"
+        chmod 0666 "$display/wm.sock" 2>/dev/null || true
+        rm -f "$mode_wm" "$mode_status" "$ctl"
+        started="$started moderamend forum-wm"
+        daemon -f -u _moderamen -o "$display/moderamend.log" /usr/bin/env \
+            MODERAMEN_WM_SOCKET="$mode_wm" MODERAMEN_STATUS_SOCKET="$mode_status" \
+            MODERAMEN_FRESCOD_SOCK=/var/run/atrium/fresco-gamemode/fresco-gamemode.sock \
+            MODERAMEN_LAMINAR_CTL="$work/no-laminar" \
+            /usr/local/libexec/ludus-gate/moderamend </dev/null >/dev/null 2>&1 3>&-
+        waited=0
+        while [ ! -S "$mode_wm" ] && [ "$waited" -lt 15 ]; do sleep 1; waited=$((waited + 1)); done
+        daemon -f -u ludus-wm -o "$display/forum-wm.log" /usr/bin/env USER=atriumdev \
+            FRESCO_SOCKET=/atrium/sockets/fresco/fresco.sock FRESCO_WM_SOCKET="$display/wm.sock" \
+            FORUM_CTL_SOCKET="$ctl" DISPLAY_SETTINGS_SOCKET="$display/wm-state/display-settings.sock" \
+            FORUM_STATUS_SOCKET="$display/wm-state/forum-status.sock" MODERAMEN_WM_SOCK="$mode_wm" \
+            FORUM_WM_SEAT=/atrium/sockets/ostiarius/active-session FORUM_CONFIG="$forum" \
+            FORUM_STATE="$display/wm-state/forum-spaces.state" \
+            FORUM_DISPLAYS="$display/wm-state/forum-displays.state" \
+            /usr/local/libexec/ludus-gate/forum-wm </dev/null >/dev/null 2>&1 3>&-
+        ask() { FORUM_CTL_SOCKET=$ctl /usr/local/libexec/ludus-gate/forum-ctl "$@" 2>&1 || true; }
+        waited=0
+        while [ "$(ask game-mode status)" != "game-mode inactive" ] && [ "$waited" -lt 20 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "Game Mode is off with no game on the screen" "game-mode inactive" "$(ask game-mode status)"
+
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 200 /usr/local/bin/portcullis launch "$game_c" </dev/null >"$output/launch-mode.txt" 2>&1 3>&- &
+        played=$!
+        # The game's window is the only one, so the window manager gives it
+        # the focus; then it is made full screen as Super+F does.
+        waited=0
+        while ! grep -q '^scene [0-9][0-9]* on ' "$output/launch-mode.txt" && kill -0 "$played" 2>/dev/null &&
+            [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        ask surfaces >"$output/mode-surfaces.txt"
+        # What the window manager can know of the game: the launch registry
+        # as its user reads it.
+        { ls -l /var/run/atrium/app-registry
+          /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /bin/cat /var/run/atrium/app-registry
+          ps -axo jid,uid,ucomm | grep -E 'yard|forum-wm|moderamend'
+          grep -n 'forum-wm' /var/run/atrium/app-registry
+          cat /atrium/sockets/ostiarius/active-session; ls -l /atrium/sockets/ostiarius/
+        } >"$output/mode-registry.txt" 2>&1 || true
+        check "the window manager did not switch Game Mode on for a game in a window" "game-mode inactive" \
+            "$(ask game-mode status)"
+        ask zoom >"$output/mode-zoom.txt"
+        said=
+        waited=0
+        while [ "$waited" -lt 20 ]; do
+            said=$(ask game-mode status)
+            case $said in "game-mode active (auto) "*) break ;; esac
+            sleep 1
+            waited=$((waited + 1))
+        done
+        printf '%s\n' "$said" >"$output/mode-on.txt"
+        ask surfaces >"$output/mode-surfaces-full.txt"
+        check "the game full screen switched Game Mode on by itself" "game-mode active (auto)" \
+            "$(printf '%s\n' "$said" | cut -d' ' -f1-3)"
+        wait "$played" || true
+        said=
+        waited=0
+        while [ "$waited" -lt 20 ]; do
+            said=$(ask game-mode status)
+            [ "$said" != "game-mode inactive" ] || break
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "Game Mode went off when the game ended" "game-mode inactive" "$said"
+        pkill -x forum-wm || true
+        pkill -x moderamend || true
+        cp "$display/moderamend.log" "$display/forum-wm.log" "$output/" 2>/dev/null || true
+        grep -c 'uid=65059' /var/log/atrium/portcullisd-ludus.log >"$output/mode-asked-portcullisd.txt" 2>/dev/null || true
+        [ "$GATE_FAILS" = 0 ] || {
+            tail -20 "$output/forum-wm.log"
+            tail -20 "$output/moderamend.log"
+            cat "$output/mode-surfaces.txt" "$output/mode-surfaces-full.txt"
+            tail -8 "$output/launch-mode.txt"
+        } 2>/dev/null || true
+    fi
+    if [ "$igpu" = 1 ]; then
+        # One more play, and in the middle of it a reset charged to the
+        # game: a probe on a descriptor minted for the same jail and
+        # person makes the driver reset the graphics engine. The driver
+        # then holds that person back for a minute; the executor waits
+        # that out and the play ends as a play does.
+        minted_before=$(grep -c 'device minted for jail' "$broker_log" || true)
+        reset_rc=0
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 300 /usr/local/bin/portcullis launch "$game_r" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
+        played=$!
+        waited=0
+        while [ "$(grep -c 'device minted for jail' "$broker_log" || true)" -le "$minted_before" ] &&
+            kill -0 "$played" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        # The probe starts only once the game has its scene and is
+        # committing frames to it.
+        waited=0
+        while ! grep -q '^scene [0-9][0-9]* on ' "$output/launch-reset.txt" && kill -0 "$played" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        account=$(sed -n 's/.*broker: uid \([0-9][0-9]*\): device minted for jail \([0-9][0-9]*\) .*/\2:\1/p' "$broker_log" | tail -1)
+        echo "account $account (mint lines before: $minted_before)" >"$output/igpu-reset.txt"
+        # While the game, its worker and its executor are all there:
+        # which jails' /dev show the GPU's control node.
+        jls jid name path | while read -r jid name path; do
+            seen=no
+            [ ! -e "$path/dev/atrium-gpu0ctl" ] || seen=yes
+            echo "ctl $seen $name"
+        done >"$output/igpu-ctl-play.txt" 2>&1 || true
+        # When the reset came, to the second: the kernel's log has no
+        # clock of the wall, so its count of finished recoveries is watched.
+        resets_before=$(dmesg | grep -c 'recover: done' || true)
+        (
+            waited=0
+            while [ "$(dmesg | grep -c 'recover: done' || true)" -le "$resets_before" ] && [ "$waited" -lt 240 ]; do
+                sleep 0.5
+                waited=$((waited + 1))
+            done
+            # Was the game still playing, and its executor still there?
+            alive=0
+            ! kill -0 "$played" 2>/dev/null || alive=1
+            echo "reset seen $(date -u +%T) (recoveries before: $resets_before); play alive $alive; executors $(pgrep -f aqueduct-gpu-direct-worker | wc -l | tr -d ' ')" >"$output/igpu-reset-time.txt"
+        ) &
+        watcher=$!
+        echo "probe started $(date -u +%T)" >>"$output/igpu-reset.txt"
+        case "$account" in
+            [1-9]*:[1-9]*) timeout 120 bin/gpu-mint-exec "$account" "$kit/bin/si-privreg" >>"$output/igpu-reset.txt" 2>&1 || true ;;
+        esac
+        echo "probe ended $(date -u +%T)" >>"$output/igpu-reset.txt"
+        # Evidence only: what the driver logged, and what a new client of
+        # the same person and of another person is told right after.
+        dmesg | grep -E 'recover|charged' >"$output/igpu-reset-dmesg.txt" 2>&1 || true
+        case "$account" in
+            [1-9]*:[1-9]*)
+                { timeout 60 bin/gpu-mint-exec "$account" /usr/bin/true; echo "same person: rc $?"
+                  timeout 60 bin/gpu-mint-exec "5:49991" /usr/bin/true; echo "another person, another jail: rc $?"; } >"$output/igpu-reset-mints.txt" 2>&1 || true ;;
+        esac
+        wait "$played" || reset_rc=$?
+        echo "play ended $(date -u +%T) rc $reset_rc" >>"$output/igpu-reset.txt"
+        # An executor whose game gave up is still in its bounded wait for
+        # the driver: it ends by itself, and is given the time to.
+        waited=0
+        while pgrep -f aqueduct-gpu-direct-worker >/dev/null 2>&1 && [ "$waited" -lt 90 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        echo "executors gone after $waited s more" >>"$output/igpu-reset.txt"
+        kill "$watcher" 2>/dev/null || true
+        wait "$watcher" 2>/dev/null || true
+        cat "$output/igpu-reset-time.txt" >>"$output/igpu-reset.txt" 2>/dev/null || echo "reset not seen" >>"$output/igpu-reset.txt"
+        dmesg | grep -E 'recover|charged' >"$output/igpu-reset-dmesg-end.txt" 2>&1 || true
+        waited=0
+        while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
     pkill -x limend || true
     if [ "$sound" = 1 ]; then
         sleep 1
@@ -465,7 +1190,79 @@ POLICY
         cat "$output/keep-launch.txt" 2>/dev/null || true
     }
 fi
+if [ "$own" = 1 ]; then
+    # Every worker said which adapter it drew with: ours, and nothing else.
+    # The supervised pair say it to the supervisor, the launched one to its
+    # game, which prints it.
+    said=$(cat "$output/run/adapters.txt" 2>/dev/null | awk '{ $1 = ""; print }')
+    [ "$launch" = 0 ] || said="$said
+$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null)"
+    printf '%s\n' "$said" >"$output/adapters-said.txt"
+    cpu_drawn=$((2 + (2 * launch + mode) * (1 - igpu)))
+    if [ "$igpu" = 1 ]; then
+        check "every worker of the launched game drew on the GPU" "$((2 + mode))" \
+            "$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null |
+                grep -c 'atrium-vk-icd (amd:' || true)"
+        check "each GPU executor was a jail from the broker (uid $igpu_broker_uid), on a descriptor minted for the client's jail with limits" \
+            "$igpu_broker_uid 1 $((3 + mode)) $((3 + mode)) 0" \
+            "$(broker_uids) $(grep -c 'each worker gets a minted GPU device descriptor' "$broker_log" | awk '{ print ($1 >= 1) }') $(grep -c -E 'broker: uid [1-9][0-9]* in [^ ]+ \(jail [1-9][0-9]*\) -> worker gpu[0-9]+ \(jail\)' "$broker_log" || true) $(grep -c -E 'broker: uid [1-9][0-9]*: device minted for jail [1-9][0-9]* \(1073741824 bytes, 4 queues, 2 address spaces, 4096 objects\)$' "$broker_log" || true) $(($(grep -c 'REFUSED' "$broker_log" || true) - refused_before))"
+        check "the executor's jail had no GPU node while it drew" "1 0" \
+            "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
+        check "during a play, of the game's, the worker's, the executor's and the broker's jails only the broker's was shown the control node" "1 0 1" \
+            "$(grep -c "^ctl yes $broker_jail\$" "$output/igpu-ctl-play.txt" 2>/dev/null || true) $(grep '^ctl yes ' "$output/igpu-ctl-play.txt" 2>/dev/null | grep -vc " $broker_jail\$" || true) $(grep -c '^ctl no ' "$output/igpu-ctl-play.txt" 2>/dev/null | awk '{ print ($1 >= 3) }')"
+        [ "$GATE_FAILS" = 0 ] || tail -30 "$broker_log" 2>/dev/null || true
+        # The reset in the middle of the fourth play: it was caused on the
+        # game's own account, the executor was held back and said so, and
+        # the play still ended with every frame it committed on the screen.
+        grep -q 'play alive 1' "$output/igpu-reset.txt" ||
+            echo "  the play had ended before the reset came: the step below proves nothing about the executor"
+        check "a reset charged to the game came while it was playing, and the executor was held back" "1 1 1 1" \
+            "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'play alive 1' "$output/igpu-reset.txt" || true) $(grep -c "charged to jail ${account%%:*} .*uid ${account##*:}:" "$output/igpu-reset-dmesg-end.txt" || true) $(grep -c 'holding this client back' "$broker_log" | awk '{ print ($1 >= 1) }')"
+        check "the executor waited the hold out, drew again, and the play ended with every frame shown" "0 1 1 1" \
+            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk '$1 == "commits" { print ($2 >= 2400) }' "$output/launch-reset.txt")"
+        [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-reset.txt" "$output/igpu-reset-mints.txt" "$output/igpu-reset-dmesg.txt"; tail -12 "$output/launch-reset.txt"; } 2>/dev/null || true
+        # A descriptor minted with the broker's limits is held to them:
+        # address spaces, queues and buffers each stop at the limit.
+        quota_rc=0
+        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-quota" >"$output/igpu-quota.txt" 2>&1 || quota_rc=$?
+        check "a minted descriptor stops at the broker's limits" "0 1 1 1" \
+            "$quota_rc $(grep -c '^PASS: VMs: 2, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: queues: 4, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: 64 MiB BOs: 16, then EDQUOT' "$output/igpu-quota.txt")"
+        # Last, because it costs a reset of the graphics engine: a client's
+        # command buffer cannot write a privileged register. The driver
+        # charges that reset to the client, so the probe's second case
+        # (a nested buffer claiming privilege) finds itself held back at
+        # its next queue, which is the other thing checked here; that case
+        # runs in the driver's own check, on the client node.
+        priv_rc=0
+        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-privreg" >"$output/igpu-privreg.txt" 2>&1 || priv_rc=$?
+        check "a client's commands cannot write a privileged register, and the reset is charged to it" "2 1 0 1" \
+            "$priv_rc $(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-privreg.txt") $(grep -c '^FAIL' "$output/igpu-privreg.txt") $(grep -c '^QUEUE_CREATE: Device busy' "$output/igpu-privreg.txt")"
+        [ "$GATE_FAILS" = 0 ] || cat "$output/igpu-quota.txt" "$output/igpu-privreg.txt" 2>/dev/null || true
+    fi
+    check "every worker drew with Atrium's own driver" "$((2 + 2 * launch + mode)) 0" \
+        "$(printf '%s\n' "$said" | grep -c 'atrium-vk-icd' || true) $(printf '%s\n' "$said" | grep -v '^ *$' | grep -vc 'atrium-vk-icd' || true)"
+    # The CPU broker's log: set aside when the GPU's broker took over, or
+    # still the service's own.
+    [ "$igpu" = 1 ] || cp "$broker_log" "$output/gpu-broker.log" 2>/dev/null || true
+    [ "$igpu" = 0 ] || cp "$broker_log" "$output/gpu-broker-igpu.log" 2>/dev/null || true
+    # And each had an executor jail of its own from the broker.
+    check "each worker on the CPU backend had an executor jail of its own" "$cpu_drawn" \
+        "$(grep -c -E 'broker: uid [1-9][0-9]* in [^ ]+ \(jail [1-9][0-9]*\) -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker.log" || true)"
+    # Each executor read its share from its own manifest and drew within it.
+    check "every executor sized its threads to its share" "$cpu_drawn" \
+        "$(grep -c "cpu share ${executor_cpu}%: drawing with $((executor_cpu / 100)) thread(s)" "$output/gpu-broker.log" || true)"
+    # A process stopped by its limit shows as a frame of a second or more.
+    if [ "$launch" = 1 ]; then
+        longest=$(cat "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null |
+            awk '$1 == "frame-us" { n++; if ($6 + 0 > m) m = $6 + 0 } END { print n + 0, (m < 1000000) ? "under-1s" : m }')
+        check "no frame of the launched game stood still" "2 under-1s" "$longest"
+    fi
+    stop_broker
+    cp "$output/gpu-supervisor.log" "$output/gpu-supervisor-end.log" 2>/dev/null || true
+    [ "$GATE_FAILS" = 0 ] || tail -40 "$output/gpu-broker.log"
+fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
-check "no scene worker or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
+check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard" || $4 == "aqueduct-gpu-worker" || $4 ~ /^aqueduct-gpu-direct/' "$output/processes-after.txt" | wc -l | tr -d ' ')"
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true
+ended=1
 gate_end

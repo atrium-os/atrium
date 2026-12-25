@@ -113,6 +113,7 @@ fn texture_sample_centre_rgbw() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
 
     // Build the uniforms buffer per the v1 ABI: helper
@@ -217,6 +218,7 @@ fn texture_sample_rgba32f_exact_roundtrip() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -290,6 +292,7 @@ fn texture_sample_r8unorm_replicates_red_alpha_one() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -361,6 +364,7 @@ fn texture_sample_rgba8srgb_exact_roundtrip() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -444,6 +448,7 @@ fn texture_sample_rgba16f_exact_roundtrip() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -606,6 +611,7 @@ fn texture_sample_tinted() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -750,6 +756,7 @@ fn run_dref_shader(dref_val: f32, expected: f32) {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -885,6 +892,7 @@ fn run_proj_dref_shader(dref_val: f32, expected: f32) {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -1027,6 +1035,7 @@ fn texture_dref_gather_counts_match() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -1186,6 +1195,7 @@ fn texture_sample_proj_explicit_lod() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -1318,6 +1328,7 @@ fn texture_query_lod_returns_zero_vec2() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -1453,6 +1464,7 @@ fn texture_sample_proj_implicit_lod() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -1592,6 +1604,7 @@ fn texture_sample_implicit_lod_with_bias() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {

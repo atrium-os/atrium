@@ -5,7 +5,9 @@
 //! API for full offscreen graphics (up to 4096x4096, 4 MRTs, depth/stencil,
 //! blending, rasterizer state, all primitive topologies, indexed/indirect draws,
 //! full 16 user SGPRs per stage, and up to 16 varyings).
+mod gfx10;
 mod regs;
+mod regs10;
 use crate::{op, Blob};
 use regs::*;
 
@@ -1018,6 +1020,20 @@ pub enum CompareOp {
     Always = 7,
 }
 
+impl GraphicsPipelineState {
+    /// `DB_SHADER_CONTROL.Z_ORDER`: `LATE_Z` (0) when the pixel shader
+    /// exports depth, or writes memory without asking for early tests
+    /// (the test must see the shader's depth, and a fragment that fails
+    /// must still have run); `EARLY_Z_THEN_LATE_Z` (1) otherwise.
+    pub const fn z_order(&self) -> u32 {
+        if self.ps_writes_depth || (self.ps_writes_memory && !self.ps_early_fragment_tests) {
+            0
+        } else {
+            1
+        }
+    }
+}
+
 /// Stencil buffer update operation (`StencilOp` in `gfx12.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
@@ -1436,6 +1452,9 @@ pub struct GraphicsPipelineState {
     pub ps_writes_sample_mask: bool,
     /// True if PS declares `OpExecutionMode EarlyFragmentTests` (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`).
     pub ps_early_fragment_tests: bool,
+    /// True if PS writes memory (storage buffers or images, atomics): its
+    /// depth test runs late unless `ps_early_fragment_tests`.
+    pub ps_writes_memory: bool,
     /// True if PS uses `discard` / `OpKill` / `OpDemoteToHelperInvocation`.
     pub ps_uses_kill: bool,
     /// True if PS reads `BuiltIn::PrimitiveId` via GFX12 per-primitive attribute export
@@ -1513,6 +1532,7 @@ impl Default for GraphicsPipelineState {
             varyings: Vec::new(),
             ps_input_ena: 1 << 1, // PERSP_CENTER
             ps_writes_depth: false,
+            ps_writes_memory: false,
             ps_writes_sample_mask: false,
             ps_early_fragment_tests: false,
             ps_uses_kill: false,
@@ -1669,6 +1689,11 @@ pub struct RenderPassBuilder {
     last_negative_one_to_one: bool,
     last_z_clamp_viewport: bool,
     last_depth_clamp_zero_one: bool,
+    gfx10: bool,
+    /// GFX10.3 packs each face's reference, compare mask and write mask
+    /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
+    /// dynamic update of one field rewrites the others unchanged.
+    gfx10_stencil: [[u8; 3]; 2],
 }
 
 impl Default for RenderPassBuilder {
@@ -1720,6 +1745,8 @@ impl RenderPassBuilder {
             last_negative_one_to_one: false,
             last_z_clamp_viewport: true,
             last_depth_clamp_zero_one: false,
+            gfx10: false,
+            gfx10_stencil: [[0; 3]; 2],
         }
     }
 
@@ -1814,7 +1841,9 @@ impl RenderPassBuilder {
         if !valid_va(rings_va, RING_ALIGN, RING_BYTES) {
             return Err("invalid NGG ring GPU address or range");
         }
-        if !self.preamble_emitted {
+        if self.gfx10 {
+            self.gfx10_preamble();
+        } else if !self.preamble_emitted {
             self.g.preamble();
             self.g.rings(rings_va);
             self.preamble_emitted = true;
@@ -1994,6 +2023,9 @@ impl RenderPassBuilder {
             }
         }
 
+        if self.gfx10 {
+            return self.gfx10_begin(desc);
+        }
         if !self.preamble_emitted {
             self.g.preamble();
             self.g.rings(desc.rings_va);
@@ -2487,6 +2519,9 @@ impl RenderPassBuilder {
                 return Err("ps_view_index_sgpr_offset exceeds 15");
             }
         }
+        if self.gfx10 {
+            return self.gfx10_set_pipeline(s);
+        }
         // Flush prior DB depth/stencil writes before changing DB pipeline state.
         // On GFX12 depth-only passes without stencil, DB cache writes stay coherent across
         // consecutive draws on the same Z attachment.
@@ -2805,7 +2840,7 @@ impl RenderPassBuilder {
         self.g.reg(
             DB_SHADER_CONTROL,
             (u32::from(s.ps_writes_depth))
-                | (1 << 4) // EARLY_Z_THEN_LATE_Z
+                | (s.z_order() << 4)
                 | (u32::from(s.ps_uses_kill) << 6)
                 | (u32::from(s.ps_writes_sample_mask) << 8) // MASK_EXPORT_ENABLE
                 | (u32::from(exec_on_noop) << 10)
@@ -2867,7 +2902,11 @@ impl RenderPassBuilder {
         if scissor.x > 65535 || scissor.y > 65535 {
             return Err("scissor origin exceeds 16-bit hardware limit");
         }
-        self.emit_viewport_scissor_raw(viewport, scissor);
+        if self.gfx10 {
+            self.gfx10_viewport_scissor(viewport, scissor);
+        } else {
+            self.emit_viewport_scissor_raw(viewport, scissor);
+        }
         Ok(self)
     }
 
@@ -2927,6 +2966,29 @@ impl RenderPassBuilder {
         if dyn_state.depth_bias.is_some() {
             self.emit_depth_bias(dyn_state.depth_bias, self.depth_format);
         }
+        if self.gfx10 {
+            let st = &mut self.gfx10_stencil;
+            for (field, v) in [
+                (0, dyn_state.stencil_reference),
+                (1, dyn_state.stencil_compare_mask),
+                (2, dyn_state.stencil_write_mask),
+            ] {
+                if let Some((front, back)) = v {
+                    st[0][field] = front;
+                    st[1][field] = back;
+                }
+            }
+            if dyn_state.stencil_reference.is_some()
+                || dyn_state.stencil_compare_mask.is_some()
+                || dyn_state.stencil_write_mask.is_some()
+            {
+                self.gfx10_emit_stencil_refmask();
+            }
+            if let Some((min_z, max_z)) = dyn_state.depth_bounds {
+                self.gfx10_depth_bounds(min_z, max_z);
+            }
+            return Ok(self);
+        }
         if let Some((front, back)) = dyn_state.stencil_reference {
             self.g
                 .reg(DB_STENCIL_REF, u32::from(front) | (u32::from(back) << 8));
@@ -2962,8 +3024,8 @@ impl RenderPassBuilder {
         if (start_idx as usize).saturating_add(values.len()) > MAX_USER_SGPRS {
             return Err("VS user SGPR range exceeds 16");
         }
-        self.g
-            .regs(SPI_SHADER_USER_DATA_GS_0 + start_idx * 4, values);
+        let base = self.user_data_gs_0();
+        self.g.regs(base + start_idx * 4, values);
         let end_idx = start_idx + values.len() as u32;
         if let Some(base) = self.vs_base_vertex_sgpr_offset {
             let b = u32::from(base);
@@ -2995,8 +3057,8 @@ impl RenderPassBuilder {
         if (start_idx as usize).saturating_add(values.len()) > MAX_USER_SGPRS {
             return Err("PS user SGPR range exceeds 16");
         }
-        self.g
-            .regs(SPI_SHADER_USER_DATA_PS_0 + start_idx * 4, values);
+        let base = self.user_data_ps_0();
+        self.g.regs(base + start_idx * 4, values);
         Ok(self)
     }
 
@@ -3252,6 +3314,7 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect requires an active render pass and bound pipeline");
         }
@@ -3329,6 +3392,7 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
         }
@@ -3516,6 +3580,7 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect_count requires an active render pass and bound pipeline");
         }
@@ -3550,6 +3615,7 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err(
                 "draw_indexed_indirect_count requires an active render pass and bound pipeline",
@@ -3625,6 +3691,7 @@ impl RenderPassBuilder {
         slot_va: u64,
         precise: bool,
     ) -> Result<&mut Self, &'static str> {
+        self.gfx10_refuse("occlusion queries are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass {
             return Err("begin_occlusion_query requires an active render pass");
         }

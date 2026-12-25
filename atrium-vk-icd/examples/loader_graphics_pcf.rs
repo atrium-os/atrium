@@ -276,7 +276,7 @@ fn main() -> std::process::ExitCode {
     // ── 2×2 texture image + view. ────────────────────────
     let tex_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(vk::Format::R8G8B8A8_UNORM)
+        .format(vk::Format::D32_SFLOAT)
         .extent(vk::Extent3D { width: TEX_W, height: TEX_H, depth: 1 })
         .mip_levels(1).array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -295,9 +295,9 @@ fn main() -> std::process::ExitCode {
     let tex_view = unsafe { device.create_image_view(
         &vk::ImageViewCreateInfo::default()
             .image(tex_img).view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(vk::Format::D32_SFLOAT)
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
                 base_mip_level: 0, level_count: 1,
                 base_array_layer: 0, layer_count: 1,
             }),
@@ -320,19 +320,14 @@ fn main() -> std::process::ExitCode {
     let sm = unsafe { device.map_memory(smem, 0, sreq.size, vk::MemoryMapFlags::empty()).expect("map stage") };
     unsafe {
         let p = sm as *mut u8;
-        // 2x2 depth texture, row-major.  Top row (y=0) =
-        // 0.25 (64) -> fails LESS (dref 0.5 < 0.25 = false).
-        // Bottom row (y=1) = 0.75 (191) -> passes
-        // (0.5 < 0.75 = true).  PCF at the centre blends
-        // 0/0/1/1 -> 0.5.
-        let texels: [[u8; 4]; 4] = [
-            [64,  0, 0, 255], // (0,0)
-            [64,  0, 0, 255], // (1,0)
-            [191, 0, 0, 255], // (0,1)
-            [191, 0, 0, 255], // (1,1)
-        ];
+        // 2x2 depth texture, D32_SFLOAT (Vulkan's depth
+        // compare needs SAMPLED_IMAGE_DEPTH_COMPARISON, a depth format's), row-major.
+        // Top row (y=0) = 0.25 -> fails LESS (dref 0.5 < 0.25 =
+        // false).  Bottom row (y=1) = 0.75 -> passes (0.5 <
+        // 0.75 = true).  PCF at the centre blends 0/0/1/1 -> 0.5.
+        let texels: [f32; 4] = [0.25, 0.25, 0.75, 0.75];
         for (i, t) in texels.iter().enumerate() {
-            for k in 0..4 { *p.add(i * 4 + k) = t[k]; }
+            for (k, byte) in t.to_le_bytes().iter().enumerate() { *p.add(i * 4 + k) = *byte; }
         }
     }
     unsafe { device.unmap_memory(smem); }
@@ -505,7 +500,7 @@ fn main() -> std::process::ExitCode {
     let tex_copy = vk::BufferImageCopy::default()
         .buffer_offset(0).buffer_row_length(0).buffer_image_height(0)
         .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+            aspect_mask: vk::ImageAspectFlags::DEPTH,
             mip_level: 0, base_array_layer: 0, layer_count: 1,
         })
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })

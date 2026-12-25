@@ -1629,6 +1629,16 @@ run_as     = "_fresco-render"
 concurrent = 255
 ```
 
+- `descriptors = N` lets a caller of the rule hand the worker up to N descriptors past
+  its stdio, which the worker finds at fd 3, 4, ... (at most jaild's eight). Without it a
+  system worker takes exactly three. The GPU broker's rule for an executor that drives
+  the device says 1: the device descriptor the broker minted for that client.
+  portcullisd does not look at what the descriptor is, so a rule that says `descriptors`
+  must name system services as its callers, never an app: a system policy whose rule has
+  both `descriptors` and `caller_apps` is refused when it loads. It counts only for the rule's
+  named callers on `ExecInstance`: a decoder or fetcher that any entitled app may ask for
+  (`SystemWorker`, `OpenFetcher`) takes three whatever its rule says. One descriptor too
+  many fails the launch at the handoff.
 - Only a caller named in `callers` gets the rule; anyone else's worker runs as itself.
   A user's own policy file cannot delegate a uid: portcullisd reads `workers` from the
   system policy alone.
@@ -2885,9 +2895,12 @@ jaild with its tests; no VM run yet). Every process jaild starts in a jail,
 by CreateWithExec (apps, workers, one-shots) or ExecInJail, gets
 `RLIMIT_CORE = 0`, soft and hard, before it joins the jail; if setrlimit
 fails the child exits 105 and nothing runs. Its children inherit it and
-cannot raise it back. The only exception is a debug class (an app launched
-under the debugger, a workspace), which already exposes its memory, and
-never a filtered jail (jail-sysfil.md §2). `server::cores_allowed` is the
+cannot raise it back. The only exceptions are a debug class (an app launched
+under the debugger, a workspace), which already exposes its memory, and a
+dev build of the jail's own owner (an App class whose id is
+`dev.<owner>.…`, which only the dev publisher signs), whose crash core
+dev-tools.md §7.2 moves into the owner's workspace; never a filtered jail
+(jail-sysfil.md §2). `server::cores_allowed` is the
 rule. ExecInJail reads both from jaild's jail record (`class`, `filtered`,
 kept at create); a record from before `filtered` reads as unfiltered.
 

@@ -509,7 +509,7 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
         sysfil: None,
     };
     let jc = match build(&manifest, &opts) {
-        Ok(jc) => jc,
+        Ok(mut jc) => { jc.name_doors(&jail_name); jc }
         Err(e) => return OneShot::Failed(format!("build: {e}")),
     };
     // ★★ What this lane cannot express is REFUSED, never dropped. jaild's
@@ -599,6 +599,13 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
         return OneShot::Failed(e);
     }
 
+    // The jail's own doors to jailed services (the GPU broker), made before
+    // the jail: their directories are among its mounts. `teardown` closes them.
+    if let Err(e) = doors().open_all(&jail_name, pw.uid, &jc.doors) {
+        teardown(&jail_path, &jail_name);
+        return OneShot::Refused(format!("door: {e}"));
+    }
+
     // ★ Limits are resolved here and APPLIED BY JAILD at CreateJail, before
     // the jail exists, so the worker is capped from its first instruction —
     // and jaild removes them with the jail (§6.5.2e). Resolved before
@@ -666,10 +673,12 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
     });
     tm.mark("prepare");
     if engine { start_trace("oneshot", "jaild-call", &jail_name) }
-    let outcome = run_via_jaild(&req, stdio, extra);
+    let outcome = run_via_jaild(&req, stdio, extra, &jail_name);
     if engine { start_trace("oneshot", "jaild-returned", &jail_name) }
     tm.mark("jaild-run");
 
+    // Revoked before the jail is removed: the service ends what it served it.
+    doors().close(&jail_name);
     jaild_remove(&jail_name);
     tm.mark("jaild-remove");
     if detached {
@@ -883,8 +892,13 @@ fn jaild_network(spec: Option<&portcullis_toml::NetworkSpec>, app_id: &str,
 /// request is sent. The worker holds its own now; if this process kept the
 /// stdout write end, the broker reading it would never see EOF when the worker
 /// exits — it would wait on us instead.
+/// This process's doors (`portcullis-doors`), shared with the application path.
+pub fn doors() -> &'static portcullis_doors::Doors {
+    portcullis_doors::system(jaild::ffi::jail_id_by_name)
+}
+
 fn run_via_jaild(req: &jaild::protocol::Request, stdio: Option<[std::os::fd::OwnedFd; 3]>,
-                 extra: Vec<std::os::fd::OwnedFd>) -> OneShot {
+                 extra: Vec<std::os::fd::OwnedFd>, jail_name: &str) -> OneShot {
     use jaild::protocol::Response;
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     let mut client = match jaild::client::Client::connect(JAILD_SOCK) {
@@ -919,6 +933,8 @@ fn run_via_jaild(req: &jaild::protocol::Request, stdio: Option<[std::os::fd::Own
             let Some(pd) = got.pop() else {
                 return OneShot::Failed("jaild said a procdesc was attached; none arrived".into());
             };
+            // The jail has its id: its doors go to the services behind them.
+            doors().bound(jail_name, r.jid);
             match wait_procdesc(&pd) {
                 Ok(status) => {
                     let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
@@ -1131,6 +1147,8 @@ fn leftovers(jail_path: &Path, jail_name: &str) -> bool {
 /// nothing should hold these mounts, so forcing costs nothing and guarantees
 /// the next run does not stack on a survivor.
 fn teardown(jail_path: &Path, jail_name: &str) {
+    // Nothing to do unless a failed start left the jail's doors open.
+    doors().close(jail_name);
     portcullis_mounts::sys::jail_remove_by_name(jail_name);
     // ★★ A dying jail pins its root: unmounting before it is gone stacks the
     // pile (portcullis_mounts::wait_jail_gone).
@@ -1267,12 +1285,27 @@ mod display_tests {
             let translated = jaild_mounts(&jail, &opts.root_path);
             if matches!(profile, "fresco-socket" | "vulkan-socket") {
                 let path = if profile == "vulkan-socket" { "/atrium/sockets/aqueduct-gpu" } else { "/atrium/sockets/fresco" };
+                // The GPU broker is reached through this jail's own door.
+                let source = if profile == "vulkan-socket" {
+                    format!("/var/run/atrium-doors/aqueduct-gpu/{}", jail.name)
+                } else {
+                    path.to_string()
+                };
                 let mounts = translated.unwrap();
                 let [mount] = mounts.as_slice() else { panic!("expected only the client socket directory"); };
-                assert_eq!(mount.source, path);
+                assert_eq!(mount.source, source);
                 assert_eq!(mount.dest, path);
                 assert_eq!(mount.kind, jaild::protocol::MountKind::RoNullfs);
-                jaild::validator::validate_mount_for_runtime(&policy, mount).unwrap();
+                let at_run_time = jaild::validator::validate_mount_for_runtime(&policy, mount);
+                if profile == "vulkan-socket" {
+                    // A door is its own jail's, at creation and never after.
+                    assert!(at_run_time.is_err(), "a door was mountable at run time");
+                    assert!(jaild::validator::own_door_of(&jail.name, mount, &policy), "the jail's own door is refused");
+                    assert!(!jaild::validator::own_door_of(&format!("{}-other", jail.name), mount, &policy),
+                            "another jail may mount this door");
+                } else {
+                    at_run_time.unwrap();
+                }
             } else {
                 assert!(translated.unwrap_err().contains("device capabilities"));
             }

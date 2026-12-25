@@ -14,14 +14,69 @@
 
 use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
+use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
-use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
-use columen_core::{
-    Accept, Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
+use columen_abi::{
+    buffer, fault, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
+    Transfer, Trap, FAULT_REPORT,
 };
+use columen_core::{
+    Accept, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach, SlotName,
+    Stop, Trapped,
+};
+use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
+use columen_hal::registers::{self, USER_END};
 use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
 use columen_hal::{apic, legacy, syscall};
+
+/// What an entry asks of the hardware of the core it came on, beyond
+/// what the kernel proper asks of it ([`Hardware`]): the time, the
+/// registers of the thread that entered, the interrupt controller's
+/// end of an interrupt, and two things read for the calls about
+/// devices. A core's [`Machine`] is one; a test may put a hardware of
+/// its own under the same entries.
+pub trait Enters: Hardware {
+    /// The kernel's count of time now ([`Machine::time`]).
+    fn time(&self) -> u64;
+    /// The registers of the thread that entered, while they are
+    /// nowhere else ([`Machine::registers_mut`]).
+    fn registers_mut(&mut self) -> Option<&mut Registers>;
+    /// The interrupt this core took was handled
+    /// ([`Machine::handled`]).
+    fn handled(&mut self);
+    /// Whether what stands between the devices of `group` and the
+    /// others reads as it did at boot ([`Machine::path_stands`]).
+    fn path_stands(&mut self, group: u16) -> bool;
+    /// The newest record number every IOMMU has answered
+    /// ([`Machine::answered`]).
+    fn answered(&self) -> u64;
+    /// How many steps one entry gives a message call or a fault's
+    /// report before it answers `Preempted`. A machine gives the
+    /// kernel's own count; a test's hardware may give fewer, so that
+    /// small worlds reach the bound.
+    fn steps(&self) -> u32 {
+        STEPS
+    }
+}
+
+impl<C: Cpu> Enters for Machine<C> {
+    fn time(&self) -> u64 {
+        Machine::time(self)
+    }
+    fn registers_mut(&mut self) -> Option<&mut Registers> {
+        Machine::registers_mut(self)
+    }
+    fn handled(&mut self) {
+        Machine::handled(self);
+    }
+    fn path_stands(&mut self, group: u16) -> bool {
+        Machine::path_stands(self, group)
+    }
+    fn answered(&self) -> u64 {
+        Machine::answered(self)
+    }
+}
 
 /// Why a thread cannot go on as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,8 +104,9 @@ pub enum Went {
     Back,
     /// The core runs no thread any more.
     Idle,
-    /// The thread's fault. Nothing was changed; who hears of it is
-    /// the caller's to say, until faults are messages.
+    /// The thread's fault. Nothing was changed: the caller reports
+    /// it with [`faulted`], unless it knows better (a test image's
+    /// program that said it would make it).
     Fault(Why),
     /// Something this kernel does not do yet, and must not pretend
     /// to: the machine stops.
@@ -60,6 +116,136 @@ pub enum Went {
     /// the kernel's lock. The caller lets the lock go, takes it
     /// again and asks with [`waited`].
     Waiting(Pending),
+}
+
+/// The words of a thread's registers as a call reads and writes
+/// them.
+const IMAGE: usize = 20;
+const _: () = assert!(columen_abi::x86_64::REGISTER_IMAGE == 20 && registers::WORDS == 20);
+
+/// What became of a fault ([`faulted`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reported {
+    /// What the core does next.
+    pub went: Went,
+    /// The thread, if nobody could be told and it was stopped.
+    pub unheard: Option<Header>,
+}
+
+/// The kind of fault the processor's exception `vector` is.
+fn kind(vector: u64) -> columen_abi::Fault {
+    use columen_abi::Fault as F;
+    match vector {
+        0 | 4 | 5 => F::Arithmetic,
+        1 | 3 => F::Breakpoint,
+        6 => F::UndefinedInstruction,
+        10..=13 => F::Protection,
+        14 => F::Page,
+        16 | 19 => F::FloatingPoint,
+        17 => F::Alignment,
+        21 => F::Cfi,
+        _ => F::Other,
+    }
+}
+
+/// The message that reports the fault `why` of a thread whose
+/// instruction is at `at` (kernel spec §4.3a), but for the count,
+/// which the kernel proper writes.
+fn report(why: Why, at: u64) -> columen_core::Message {
+    let (label, address, error, cause) = match why {
+        // An address above every program's: the processor's error
+        // code would say whether the kernel has a page there
+        // (review finding C-F-1).
+        Why::Processor {
+            vector, address, ..
+        } if vector == u64::from(vector::PAGE_FAULT) && address >= USER_END => {
+            (kind(vector), address, OUTSIDE_ERROR, vector)
+        }
+        // Only a page fault is about an address: nothing left over
+        // from an earlier one is told with another fault.
+        Why::Processor {
+            vector,
+            error,
+            address,
+        } => {
+            let paged = vector == u64::from(vector::PAGE_FAULT);
+            (kind(vector), if paged { address } else { 0 }, error, vector)
+        }
+        Why::TrapOutsideTrapPage => (columen_abi::Fault::TrapOutsideTrapPage, 0, 0, 0),
+        Why::NoSuchTrap(number) => (columen_abi::Fault::UnknownTrap, number, 0, 0),
+    };
+    let mut words = [0; columen_core::MESSAGE_WORDS];
+    let said = [
+        (fault::INSTRUCTION, at),
+        (fault::ADDRESS, address),
+        (fault::ERROR, error),
+        (fault::CAUSE, cause),
+    ];
+    for (place, value) in said {
+        if let Some(word) = words.get_mut(place) {
+            *word = value;
+        }
+    }
+    let info = MessageInfo::new(label.raw(), fault::WORDS, 0).map_or(0, MessageInfo::raw);
+    columen_core::Message {
+        info: info | FAULT_REPORT,
+        words,
+    }
+}
+
+/// The thread `core` runs has faulted, as [`entered`] or [`waited`]
+/// said with [`Went::Fault`], and its registers are still the
+/// machine's: the fault is reported at the thread's fault endpoint,
+/// where it waits until a handler answers, or the thread is stopped
+/// when there is nowhere to report it (kernel spec §4.3a). Either way
+/// it runs the same instruction again if it runs again: a trap that
+/// was none is made again.
+///
+/// # Errors
+/// A fault of the kernel's own: the machine stops.
+pub fn faulted<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    why: Why,
+) -> Result<Reported, Fault> {
+    let unbuilt = |what| Reported {
+        went: Went::Unbuilt(what),
+        unheard: None,
+    };
+    let Some(r) = hw.registers_mut() else {
+        return Ok(unbuilt("a fault with no registers of the thread"));
+    };
+    // The processor saved the address after a trap's instruction,
+    // and the instruction's own for everything it refused.
+    if matches!(why, Why::TrapOutsideTrapPage | Why::NoSuchTrap(_)) {
+        r.instruction = r.instruction.wrapping_sub(CALL_LENGTH);
+    }
+    let message = report(why, r.instruction);
+    let mut who = None;
+    let ran = k.run_unsettled(core, hw, |k, hw| {
+        let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+        who = Some(thread);
+        k.faulted(thread, hw.steps(), message)
+    });
+    let unheard = match ran {
+        Err(Stop::Fault(fault)) => return Err(fault),
+        // Only a thread that cannot run is refused, and the core
+        // ran this one.
+        Err(Stop::Refused(_)) => return Ok(unbuilt("a fault of a thread that cannot run")),
+        Ok(Ran::Waiting) => return Ok(unbuilt("a record nobody answers")),
+        // Stopped before it was looked at, or as it was: it faults
+        // again if it runs again.
+        Ok(Ran::Stopped | Ran::Preempted) => None,
+        Ok(Ran::Done) => match who {
+            Some(thread) if !k.fault_wait(thread)? => Some(thread),
+            _ => None,
+        },
+    };
+    Ok(Reported {
+        went: settled(k, hw, core, false)?,
+        unheard,
+    })
 }
 
 /// A call that waits for other cores, kept between the looks.
@@ -74,6 +260,11 @@ pub struct Pending {
     /// The call was `ReplyRecv` and its answer was delivered: an
     /// error after that is the receive half's.
     replied: bool,
+    /// What the receive half of such a `ReplyRecv` was refused for.
+    /// The call itself is not refused: the answer went, and what it
+    /// took from threads on other cores is told to them like any
+    /// call's work.
+    late: Option<Error>,
     /// The word the call answers with, for one that does.
     word: Option<u64>,
 }
@@ -284,8 +475,66 @@ fn invoke<M: Mem, H: Hardware>(
             k.map_table(table, on, m.value(1)?, m.small(2)?).map(done)
         }
         Method::ThreadSetSpace => k.set_space(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadSetIpcBuffer => k.set_buffer(on, m.slot(k, root, 0)?).map(done),
+        // The registers are in the caller's message buffer, read
+        // once or written once the call has passed; a caller with no
+        // buffer makes neither call.
+        Method::ThreadReadRegisters => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            if k.thread_buffer(caller)?.is_none() {
+                return Err(Error::NotConfigured.into());
+            }
+            let mut words = [0u64; IMAGE];
+            k.read_registers(hw, on, &mut words)?;
+            for (n, word) in (buffer::MESSAGE..).zip(words) {
+                k.buffer_store(caller, n, word)?;
+            }
+            Ok(Progress::Done)
+        }
+        Method::ThreadWriteRegisters => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let mut words = [0u64; IMAGE];
+            for (n, word) in (buffer::MESSAGE..).zip(words.iter_mut()) {
+                *word = k.buffer_word(caller, n)?.ok_or(Error::NotConfigured)?;
+            }
+            let given = registers::from_words(&words).ok_or(MISREAD)?;
+            match crate::first::write_registers(k, hw, on, &given)? {
+                Ok(()) => Ok(Progress::Done),
+                Err(_) => Err(Error::BadArgument.into()),
+            }
+        }
+        // Two words in the caller's message buffer: the count, and
+        // the address the faults are reported through (all ones for
+        // none).
+        Method::ThreadReadFaults => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            if k.thread_buffer(caller)?.is_none() {
+                return Err(Error::NotConfigured.into());
+            }
+            let (at, count) = k.read_faults(on)?;
+            let words = [u64::from(count), at.map_or(NO_SLOT, SlotAddr::raw)];
+            for (n, word) in (buffer::MESSAGE..).zip(words) {
+                k.buffer_store(caller, n, word)?;
+            }
+            Ok(Progress::Done)
+        }
+        Method::ThreadSetFaultEndpoint => {
+            let at = match m.value(0)? {
+                NO_SLOT => None,
+                word => Some(SlotAddr::from_raw(word)),
+            };
+            k.set_fault_endpoint(on, at).map(done)
+        }
+        Method::ThreadBindNotification => {
+            let at = match m.value(0)? {
+                NO_SLOT => None,
+                word => Some(SlotAddr::from_raw(word)),
+            };
+            k.bind_notification(on, at).map(done)
+        }
         Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadSetReserve => k.set_reserve(on, Some(m.slot(k, root, 0)?)).map(done),
         Method::ThreadResume => k.resume(on).map(done),
         Method::ThreadSuspend => k.suspend(on).map(done),
         Method::SchedContextUnbind => k.unbind_sched(on).map(done),
@@ -380,20 +629,26 @@ fn invoke<M: Mem, H: Hardware>(
             *word = Some(k.interrupt_time(on, m.small(0)?)?);
             Ok(Progress::Done)
         }
+        // What a Reply object says of its caller, a word each.
+        Method::ReplyMeeting => {
+            *word = Some(k.reply_meeting(on)?);
+            Ok(Progress::Done)
+        }
+        Method::ReplyLost => {
+            *word = Some(k.reply_lost(on)?);
+            Ok(Progress::Done)
+        }
         // A row in the table and no call here.
         _ => Err(MISREAD),
     }
 }
 
-/// The message a trap sends, from the registers of the thread that
-/// makes it: its header and the words in registers. Checked before
-/// anything is kept: no more words than the registers hold (a
-/// thread has no buffer for more yet) and no capabilities (the traps
-/// name none yet); both are `Unsupported` until they are built.
-fn carried(info: MessageInfo, r: &Registers) -> Result<columen_core::Message, Stop> {
-    if !info.in_registers() || info.caps() != 0 {
-        return Err(Error::Unsupported.into());
-    }
+/// The message a thread sends by a trap, as the kernel is handed it
+/// to keep: its header and the words in registers. The words beyond
+/// them stay in the thread's message buffer until the message is
+/// delivered, and the kernel proper refuses a header that counts any
+/// for a thread that has no buffer.
+fn carried(info: MessageInfo, r: &Registers) -> columen_core::Message {
     let mut words = [0; columen_core::MESSAGE_WORDS];
     for (word, from) in words.iter_mut().zip(WORDS) {
         *word = register(r, from);
@@ -403,10 +658,92 @@ fn carried(info: MessageInfo, r: &Registers) -> Result<columen_core::Message, St
     for word in words.iter_mut().skip(usize::from(info.words())) {
         *word = 0;
     }
-    Ok(columen_core::Message {
+    columen_core::Message {
         info: info.raw(),
         words,
-    })
+    }
+}
+
+/// The most capabilities a message carries, as a count of slots.
+const CAPS: usize = 3;
+const _: () =
+    assert!(columen_abi::MAX_TRANSFER_CAPS == 3 && columen_core::MAX_MESSAGE_CAPS == CAPS);
+
+/// The capabilities a message carries, as the sender's message
+/// buffer names them (kernel spec §6.1.3): as many as the header
+/// counts, each word read once, here, and checked in the kernel's own
+/// copy. Returns them with their number.
+fn given<M: Mem>(
+    k: &Kernel<M>,
+    thread: Header,
+    info: MessageInfo,
+) -> Result<([(SlotAddr, Give); CAPS], usize), Stop> {
+    let mut items = [(SlotAddr::root(0), Give::Move); CAPS];
+    let count = usize::from(info.caps());
+    for (place, item) in (0u16..).zip(items.iter_mut()).take(count) {
+        let at = buffer::GIVEN.saturating_add(place.saturating_mul(2));
+        // A thread with no buffer names no capability.
+        let slot = k.buffer_word(thread, at)?.ok_or(Error::NotConfigured)?;
+        let how = k
+            .buffer_word(thread, at.saturating_add(1))?
+            .ok_or(Error::NotConfigured)?;
+        let give = match Transfer::from_raw(how).ok_or(Error::BadArgument)? {
+            Transfer::Give => Give::Move,
+            Transfer::Copy(rights) => Give::Copy(rights),
+        };
+        *item = (SlotAddr::from_raw(slot), give);
+    }
+    Ok((items, count))
+}
+
+/// Where a thread takes the capabilities of a message it receives,
+/// and what it accepts of them, as its message buffer says: each
+/// word read once, here. A thread with no buffer names no slot, so
+/// it is handed no capability whatever it would accept.
+fn taken<M: Mem>(k: &Kernel<M>, thread: Header) -> Result<([SlotAddr; CAPS], usize, Accept), Stop> {
+    let mut slots = [SlotAddr::root(0); CAPS];
+    let Some(word) = k.buffer_word(thread, buffer::TAKING)? else {
+        return Ok((slots, 0, Accept::ANY));
+    };
+    let taking = Taking::from_raw(word).ok_or(Error::BadArgument)?;
+    let count = usize::from(taking.slots());
+    for (place, slot) in (0u16..).zip(slots.iter_mut()).take(count) {
+        let at = buffer::TAKEN.saturating_add(place);
+        let word = k.buffer_word(thread, at)?.ok_or(Error::NotConfigured)?;
+        *slot = SlotAddr::from_raw(word);
+    }
+    let mut kinds = Kinds::NONE;
+    for kind in (0..=u8::MAX).filter_map(ObjectType::from_raw) {
+        if taking.kind(kind) {
+            kinds = kinds.with(kind);
+        }
+    }
+    let accept = Accept {
+        moved: taking.given(),
+        owner: taking.owner(),
+        kinds,
+    };
+    Ok((slots, count, accept))
+}
+
+/// [`given`], with each slot looked up from the thread's root CNode
+/// now: for the traps that do not keep the addresses.
+fn sent_by<M: Mem>(
+    k: &Kernel<M>,
+    thread: Header,
+    root: Header,
+    info: MessageInfo,
+) -> Result<([(SlotName, Give); CAPS], usize), Stop> {
+    let (named, count) = given(k, thread, info)?;
+    let nowhere = SlotName {
+        cnode: root,
+        index: 0,
+    };
+    let mut items = [(nowhere, Give::Move); CAPS];
+    for (item, (addr, give)) in items.iter_mut().zip(named).take(count) {
+        *item = (k.resolve_item(root, addr, give)?, give);
+    }
+    Ok((items, count))
 }
 
 /// The two lowest bits of the address word of `Frame.Map`: the access.
@@ -415,12 +752,12 @@ const ACCESS_BITS: u64 = 3;
 /// What a call that was judged one is, made on the kernel: the trap
 /// number, the capability and the message header are read from the
 /// registers once, here.
-fn make<M: Mem, H: Hardware>(
+fn make<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
-    (unknown, yields, replied): (&mut Option<u64>, &mut bool, &mut bool),
+    (unknown, yields, replied, late): (&mut Option<u64>, &mut bool, &mut bool, &mut Option<Error>),
     stands: impl FnOnce(&mut H, u16) -> bool,
     word: &mut Option<u64>,
 ) -> Result<Progress, Stop> {
@@ -440,8 +777,10 @@ fn make<M: Mem, H: Hardware>(
         }
         Trap::Call => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            // A thread with no root CNode names nothing.
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            // A thread with no root CNode names nothing: its own
+            // state is judged before anything it names (kernel spec
+            // §6.1.2, the order of errors).
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
             let name = k.resolve(
                 root,
@@ -455,14 +794,16 @@ fn make<M: Mem, H: Hardware>(
             // its answer, until the count in the timeout register
             // at the latest (kernel spec §6.1, §8.1).
             if cap.kind == ObjectType::Endpoint {
-                let message = carried(info, r)?;
+                let message = carried(info, r);
                 let via = SlotAddr::from_raw(register(r, CAPABILITY));
+                let (items, sent) = given(k, thread, info)?;
+                let (slots, named, accept) = taken(k, thread)?;
                 return k.call_until(
                     thread,
                     via,
-                    &[],
-                    (&[], Accept::ANY),
-                    STEPS,
+                    items.get(..sent).ok_or(MISREAD)?,
+                    (slots.get(..named).ok_or(MISREAD)?, accept),
+                    hw.steps(),
                     (register(r, TIMEOUT), Some(message)),
                 );
             }
@@ -482,7 +823,7 @@ fn make<M: Mem, H: Hardware>(
         }
         Trap::Signal => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let at = SlotAddr::from_raw(register(r, CAPABILITY));
             let name = k.resolve(root, at, Reach::Use)?;
             // The thread that waited there, if one did, is ready:
@@ -505,15 +846,17 @@ fn make<M: Mem, H: Hardware>(
         // Only to a receiver that waits; the sender goes on.
         Trap::Send => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
-            let message = carried(info, r)?;
+            let message = carried(info, r);
             let via = k.resolve(
                 root,
                 SlotAddr::from_raw(register(r, CAPABILITY)),
                 Reach::Use,
             )?;
-            k.send_now(via, &[], STEPS, Some(message))
+            let (items, sent) = sent_by(k, thread, root, info)?;
+            let items = items.get(..sent).ok_or(MISREAD)?;
+            k.send_now(via, items, hw.steps(), (Some(message), Some(thread)))
         }
         // A message that waits is taken now; otherwise the thread
         // waits for one, as the timeout register says. The answer,
@@ -523,36 +866,65 @@ fn make<M: Mem, H: Hardware>(
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
             let at = SlotAddr::from_raw(register(r, CAPABILITY));
             let reply = SlotAddr::from_raw(register(r, SECOND));
+            let (slots, named, accept) = taken(k, thread)?;
             k.recv_until(
                 thread,
                 (at, reply),
-                (&[], Accept::ANY),
-                STEPS,
+                (slots.get(..named).ok_or(MISREAD)?, accept),
+                hw.steps(),
                 register(r, TIMEOUT),
             )
         }
         // The answer through the Reply capability, then a receive at
         // the endpoint with the same Reply object. An error of the
-        // first half has changed nothing. After it the answer is out
+        // first half has changed nothing, and but for `ReplyUsed`
+        // ends the trap. After an answer that went, it is out
         // whatever the second half comes to, and the status says so
         // ([`columen_abi::REPLIED`]).
         Trap::ReplyRecv => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
-            let message = carried(info, r)?;
+            let message = carried(info, r);
             let by = SlotAddr::from_raw(register(r, CAPABILITY));
             let at = SlotAddr::from_raw(register(r, SECOND));
             let reply = k.resolve(root, by, Reach::Use)?;
-            k.reply(reply, &[], Some(message))?;
-            *replied = true;
-            k.recv_until(
+            // Everything the buffer says is read before the answer
+            // goes: what the receive half is made with is what the
+            // thread had written when it made the trap.
+            let (items, sent) = sent_by(k, thread, root, info)?;
+            let (slots, named, accept) = taken(k, thread)?;
+            let items = items.get(..sent).ok_or(MISREAD)?;
+            // An answer that finds nobody (the caller's call ended
+            // first) is the old caller's matter, not this thread's:
+            // the receive is made all the same, so a server whose
+            // request died does not have to notice (C-L-6). Any
+            // other error is the thread's own and refuses the whole.
+            match k.reply(reply, items, Some(message), Some(thread)) {
+                Ok(_) => *replied = true,
+                Err(Stop::Refused(Error::ReplyUsed)) => {}
+                Err(e) => return Err(e),
+            }
+            let received = k.recv_until(
                 thread,
                 (at, by),
-                (&[], Accept::ANY),
-                STEPS,
+                (slots.get(..named).ok_or(MISREAD)?, accept),
+                hw.steps(),
                 register(r, TIMEOUT),
-            )
+            );
+            // A receive refused after an answer that went does not
+            // refuse the call: the answer may have taken lent time
+            // from a thread that another core runs, and only after
+            // a call that was made are the other cores told to stop
+            // what they can no longer run. The status still says
+            // what the receive was refused for (C-L-10).
+            match received {
+                Err(Stop::Refused(e)) if *replied => {
+                    *late = Some(e);
+                    Ok(Progress::Done)
+                }
+                other => other,
+            }
         }
     }
 }
@@ -568,9 +940,9 @@ fn make<M: Mem, H: Hardware>(
 ///
 /// # Errors
 /// A fault of the kernel's own: the machine stops.
-pub fn entered<M: Mem, C: Cpu>(
+pub fn entered<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     cores: u32,
     entry: Entry,
@@ -659,7 +1031,7 @@ pub fn entered<M: Mem, C: Cpu>(
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
     let mut judged = Trapped::Call;
-    let (mut unknown, mut yields, mut replied) = (None, false, false);
+    let (mut unknown, mut yields, mut replied, mut late) = (None, false, false, None);
     let mut word = None;
     // Unsettled: the answer is written below while the registers of
     // the thread that called are still on the core, and only then
@@ -672,8 +1044,8 @@ pub fn entered<M: Mem, C: Cpu>(
                 hw,
                 &registers,
                 &mut other,
-                (&mut unknown, &mut yields, &mut replied),
-                |hw: &mut Machine<C>, group| hw.path_stands(group),
+                (&mut unknown, &mut yields, &mut replied, &mut late),
+                |hw: &mut H, group| hw.path_stands(group),
                 &mut word,
             ),
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
@@ -690,6 +1062,7 @@ pub fn entered<M: Mem, C: Cpu>(
         unknown,
         yields,
         replied,
+        late,
         word,
     };
     match ran {
@@ -703,9 +1076,9 @@ pub fn entered<M: Mem, C: Cpu>(
 /// core goes back to (kernel spec §8.2): the interrupt was a device's,
 /// another core's or the clock's, and a thread that is interrupted
 /// often would otherwise pay for its neighbours.
-fn interrupted<M: Mem, C: Cpu>(
+fn interrupted<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     began: u64,
     vector: Option<u8>,
@@ -737,9 +1110,9 @@ enum Looked {
 /// A call that took something away has returned when every core has
 /// forgotten it. This core answers the records for those that have
 /// not started, for as long as that alone can end the wait.
-fn look<M: Mem, C: Cpu>(
+fn look<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     cores: u32,
 ) -> Result<Looked, Fault> {
@@ -770,9 +1143,9 @@ fn look<M: Mem, C: Cpu>(
 ///
 /// # Errors
 /// A fault of the kernel's own: the machine stops.
-pub fn waited<M: Mem, C: Cpu>(
+pub fn waited<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     cores: u32,
     pending: Pending,
@@ -790,9 +1163,9 @@ pub fn waited<M: Mem, C: Cpu>(
 }
 
 /// Where a call that has returned leaves the thread and the core.
-fn answer<M: Mem, C: Cpu>(
+fn answer<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     ran: Result<Ran, Error>,
     pending: Pending,
@@ -803,6 +1176,7 @@ fn answer<M: Mem, C: Cpu>(
         unknown,
         yields,
         replied,
+        late,
         word,
     } = pending;
     let status = match ran {
@@ -818,7 +1192,7 @@ fn answer<M: Mem, C: Cpu>(
         Ok(Ran::Done) => match judged {
             Trapped::Call => match unknown {
                 Some(number) => return Ok(Went::Fault(Why::NoSuchTrap(number))),
-                None => 0,
+                None => late.map_or(0, |e| u64::from(e.raw())),
             },
             Trapped::Fault => return Ok(Went::Fault(Why::TrapOutsideTrapPage)),
             Trapped::Dispatch(_) => return Ok(Went::Unbuilt("trap dispatch")),
@@ -875,9 +1249,9 @@ fn answer<M: Mem, C: Cpu>(
 /// if it runs nothing, a thread that is put on the core gets the
 /// answer it waited for, and the cores with something new to run
 /// are told. What the core runs then need not be what called.
-fn settled<M: Mem, C: Cpu>(
+fn settled<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     yields: bool,
 ) -> Result<Went, Fault> {

@@ -193,7 +193,21 @@ waitscreen "hello from scratch" 90 && ok "cc hello.c && ./a.out" || bad "build: 
 check "what it made is in work, the files group's" "files-alice" "$(V "stat -f %Sg $W/scratch/work/a.out" 2>&1)"
 typ "touch /usr/bin/x; ls /home
 "
-waitscreen "Read-only" 20 && ok "the base system is read-only" || bad "base write: $(screen)"
+# The workspace's uid gets EACCES from the directory's own mode before UFS
+# under nullfs looks at the mount (ZFS said EROFS first), so the refusal is
+# either; that it is the read-only mount is asserted from the kernel's mount
+# table and from the jail's root, whom only the mount stops.
+waitscreen "/usr/bin/x: " 20
+case "$(screen)" in
+    *"/usr/bin/x: Read-only"*|*"/usr/bin/x: Permission denied"*) ok "the base system refuses the workspace's write" ;;
+    *) bad "base write: $(screen)" ;;
+esac
+JP=$(V "jls -j ws_alice_scratch path")
+check "/usr/bin is a read-only nullfs in Scratch" "nullfs ro" "$(V "mount -p" | awk -v d="$JP/usr/bin" '$2 == d { print $3, $4 }')"
+case "$(V "jexec ws_alice_scratch touch /usr/bin/x 2>&1")" in
+    *"Read-only file system"*) ok "the base system is read-only even to the jail's root" ;;
+    *) bad "root in Scratch wrote /usr/bin: $(V "jexec ws_alice_scratch ls -l /usr/bin/x 2>&1")" ;;
+esac
 screen | grep -q "alice" && bad "a person's home is in reach" || ok "no person's home"
 shot workspace-2
 check "Scratch is routed (outbound)" "1" "$(V "jexec ws_alice_scratch ifconfig -l | grep -c epair" | tr -d ' ')"

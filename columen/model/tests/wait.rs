@@ -8,8 +8,8 @@
 )]
 
 use columen_model::{
-    Accept, Answered, Error, Give, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
-    FOREVER,
+    Accept, Answered, Error, Give, Kind, ObjId, Progress, Rights, Signalled, SlotAddr, SlotRef,
+    State, Wait, Waited, FOREVER,
 };
 
 const CN: usize = 16;
@@ -1518,4 +1518,849 @@ fn a_call_with_a_deadline_ends_wherever_it_stands() {
     w.s.check().unwrap();
     assert_eq!((w.s.answer(a), w.s.deadline_of(a)), (Some(Ok(0)), None));
     assert_eq!(w.s.timer_of(core), None);
+}
+
+/// Kernel spec §6.1.3: a message with more words than registers hold
+/// goes from a buffer into a buffer. A sender without one is refused;
+/// a receiver without one is not handed the message, the sender has
+/// the error and the receiver waits on; a caller that lost its buffer
+/// in the queue is sent away when it is met; an answer the caller has
+/// no buffer for is the caller's loss, never the server's.
+#[test]
+fn a_long_message_needs_a_buffer_at_both_ends() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let take = (&[][..], Accept::ANY);
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        w.s.retype(U, Kind::Frame, 0, &FREE.map(root)).unwrap();
+        w
+    };
+    let long = |s: &mut S, who: ObjId| s.call_with(who, own(EP), &[], take, BIG, (FOREVER, true));
+    let recv = |s: &mut S, who: ObjId| s.recv_at(who, own(EP), own(REPLY), &[], Accept::ANY, BIG);
+    let receiving = |s: &S, who: ObjId| matches!(s.wait_of(who), Some(Wait::Receiving { .. }));
+    let refused = |mut s: S, call: &dyn Fn(&mut S) -> Result<Progress, Error>, want: Error| {
+        let before = s.clone();
+        assert_eq!(call(&mut s), Err(want));
+        assert!(s == before, "a refused call changed something");
+    };
+
+    // The sender's end, for a call and for a send.
+    let w = start();
+    let (a, b) = (w.a, w.b);
+    refused(w.s.clone(), &|s| long(s, a), Error::NotConfigured);
+    refused(
+        w.s.clone(),
+        &|s| s.send_from(Some(a), root(EP), &[], BIG),
+        Error::NotConfigured,
+    );
+
+    // A receiver that waits without a buffer is not handed it.
+    let mut w = start();
+    w.s.set_buffer(root(A), root(FREE[0])).unwrap();
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    refused(w.s.clone(), &|s| long(s, a), Error::NotAccepted);
+    refused(
+        w.s.clone(),
+        &|s| s.send_from(Some(a), root(EP), &[], BIG),
+        Error::NotAccepted,
+    );
+    assert!(receiving(&w.s, b));
+    // A short one it takes.
+    let mut short = w.s.clone();
+    assert_eq!(
+        short.send_from(None, root(EP), &[], BIG),
+        Ok(Progress::Done)
+    );
+    // With a buffer it takes the long one: setting it ended its wait.
+    w.s.set_buffer(root(B), root(FREE[1])).unwrap();
+    assert_eq!(w.s.answer(b), Some(Err(Error::Cancelled)));
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    assert_eq!(long(&mut w.s, a), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Ok(0)));
+    assert_eq!(w.s.held_by(w.reply), Some(a));
+
+    // The answer. A server without a buffer has no long answer to
+    // give, and the caller is still held.
+    let mut gone = w.s.clone();
+    assert_eq!(gone.revoke(root(FREE[1]), BIG), Ok(Progress::Done));
+    refused(
+        gone,
+        &|s| {
+            s.reply_from(Some(b), root(REPLY), &[])
+                .map(|_| Progress::Done)
+        },
+        Error::NotConfigured,
+    );
+    // A caller without one is let go with the error, and takes no
+    // capability either.
+    let mut lost = w.s.clone();
+    assert_eq!(lost.revoke(root(FREE[0]), BIG), Ok(Progress::Done));
+    assert!(matches!(lost.wait_of(a), Some(Wait::Answering { .. })));
+    assert_eq!(
+        lost.reply_from(
+            Some(b),
+            root(REPLY),
+            &[(root(SPACE), Give::Copy(Rights::READ))]
+        ),
+        Ok(Answered::WithoutCapabilities)
+    );
+    lost.check().unwrap();
+    assert_eq!(lost.answer(a), Some(Err(Error::NotAccepted)));
+    assert_eq!(lost.held_by(w.reply), None);
+    // With both it is whole.
+    assert_eq!(
+        w.s.reply_from(Some(b), root(REPLY), &[]),
+        Ok(Answered::Whole)
+    );
+    assert_eq!(w.s.answer(a), Some(Ok(0)));
+    w.s.check().unwrap();
+
+    // In the queue. The caller keeps its place when its buffer goes,
+    // and is sent away when a receiver meets it.
+    let mut w = start();
+    w.s.set_buffer(root(A), root(FREE[0])).unwrap();
+    w.s.set_buffer(root(B), root(FREE[1])).unwrap();
+    assert_eq!(long(&mut w.s, a), Ok(Progress::Done));
+    let mut lost = w.s.clone();
+    assert_eq!(lost.revoke(root(FREE[0]), BIG), Ok(Progress::Done));
+    assert!(matches!(
+        lost.wait_of(a),
+        Some(Wait::Calling { long: true, .. })
+    ));
+    assert_eq!(recv(&mut lost, b), Ok(Progress::Done));
+    lost.check().unwrap();
+    assert_eq!(lost.answer(a), Some(Err(Error::NotConfigured)));
+    assert!(receiving(&lost, b));
+    // A receiver without a buffer sends it away too, and waits.
+    let mut none = w.s.clone();
+    assert_eq!(none.revoke(root(FREE[1]), BIG), Ok(Progress::Done));
+    assert_eq!(recv(&mut none, b), Ok(Progress::Done));
+    none.check().unwrap();
+    assert_eq!(none.answer(a), Some(Err(Error::NotAccepted)));
+    assert!(receiving(&none, b));
+    // Each caller sent away is a unit of the receiver's budget.
+    let mut none = w.s.clone();
+    assert_eq!(none.revoke(root(FREE[1]), BIG), Ok(Progress::Done));
+    assert_eq!(
+        none.recv_at(b, own(EP), own(REPLY), &[], Accept::ANY, 0),
+        Ok(Progress::Preempted)
+    );
+    assert!(matches!(none.wait_of(a), Some(Wait::Calling { .. })));
+    // With both, it is met.
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Ok(0)));
+    assert_eq!(w.s.held_by(w.reply), Some(a));
+}
+
+/// A fault is reported as a call the kernel makes for the thread
+/// (kernel spec §4.3a): through the capability its fault address
+/// names, with that capability's badge; no end of the wait leaves
+/// the thread an answer; with nobody to hear, the thread stops.
+#[test]
+fn a_fault_waits_like_a_call_and_ends_without_an_answer() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        // Capabilities to send with and no more, badged 9 and 3.
+        w.s.mint(root(EP), root(FREE[0]), Rights::WRITE, 9).unwrap();
+        w.s.mint(root(EP), root(FREE[1]), Rights::WRITE, 3).unwrap();
+        w
+    };
+    let recv = |s: &mut S, who: ObjId| s.recv_at(who, own(EP), own(REPLY), &[], Accept::ANY, BIG);
+    let fault_wait = |s: &S, who: ObjId| match s.wait_of(who) {
+        Some(Wait::Calling { fault, .. }) => Some((false, fault)),
+        Some(Wait::Answering { fault, .. }) => Some((true, fault)),
+        _ => None,
+    };
+    // Ready to run again, with nothing to be told.
+    let goes_on = |s: &S, who: ObjId| {
+        s.check().unwrap();
+        s.wait_of(who).is_none() && s.answer(who).is_none() && s.can_run(who)
+    };
+
+    // Nowhere to report it: the thread stops and the fault is counted.
+    let mut w = start();
+    let (a, b, c) = (w.a, w.b, w.c);
+    // A slot of the root CNode with nothing in it.
+    let new = (2..16u16)
+        .find(|i| w.s.cap(root(*i)).unwrap().is_none())
+        .unwrap();
+    assert_eq!(w.s.faulted(a, BIG), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert!(!w.s.can_run(a) && w.s.wait_of(a).is_none() && w.s.answer(a).is_none());
+    assert_eq!(w.s.faults_of(a), Some((None, 1)));
+    // A thread that cannot run has no fault.
+    let before = w.s.clone();
+    assert_eq!(w.s.faulted(a, BIG), Err(Error::NotConfigured));
+    assert!(w.s == before);
+    w.s.resume(root(A)).unwrap();
+
+    // What the address names is not there, is no endpoint, or may not
+    // be sent through: the same.
+    for (at, make) in [(new, None), (SPACE, None), (new, Some(Rights::READ))] {
+        let mut s = w.s.clone();
+        if let Some(rights) = make {
+            s.copy(root(EP), root(new), rights).unwrap();
+        }
+        s.set_fault_endpoint(root(A), Some(own(at))).unwrap();
+        assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
+        s.check().unwrap();
+        assert!(!s.can_run(a) && s.wait_of(a).is_none(), "{at}");
+        assert_eq!(s.faults_of(a).unwrap().1, 2);
+    }
+    // Setting it needs the write right on the thread.
+    w.s.copy(root(A), root(new), Rights::READ).unwrap();
+    assert_eq!(
+        w.s.set_fault_endpoint(root(new), Some(own(FREE[0]))),
+        Err(Error::NoRights)
+    );
+    w.s.delete(root(new), BIG).unwrap();
+
+    // With an endpoint and nobody receiving, the thread waits in the
+    // queue; the handler that comes has the badge of the capability
+    // the address named, and holds the thread.
+    w.s.set_fault_endpoint(root(A), Some(own(FREE[0]))).unwrap();
+    assert_eq!(w.s.faulted(a, BIG), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(fault_wait(&w.s, a), Some((false, true)));
+    assert_eq!(w.s.answer(a), None);
+    assert_eq!(w.s.faults_of(a).unwrap().1, 2);
+    let queued = w.s.clone();
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Ok(9)));
+    assert_eq!(w.s.held_by(w.reply), Some(a));
+    assert_eq!(fault_wait(&w.s, a), Some((true, true)));
+    let held = w.s.clone();
+    // The answer lets it go on and gives it nothing: a capability
+    // sent with it stays where it was, and the handler is told.
+    let gift = slot(w.bx, GIFT);
+    assert_eq!(
+        w.s.reply(root(REPLY), &[(gift, COPY)]),
+        Ok(Answered::WithoutCapabilities)
+    );
+    assert!(goes_on(&w.s, a));
+    assert_eq!(w.s.held_by(w.reply), None);
+    assert!(BACK.iter().all(|i| !w.has(*i)));
+    let mut plain = held.clone();
+    assert_eq!(plain.reply(root(REPLY), &[]), Ok(Answered::Whole));
+    assert!(goes_on(&plain, a));
+
+    // The handler first: the fault meets it at once. Another thread's
+    // fault through another capability has that one's badge, whoever
+    // serves the endpoint.
+    let mut s = start().s;
+    s.set_fault_endpoint(root(C), Some(own(FREE[1]))).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert_eq!(s.faulted(c, BIG), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Ok(3)));
+    assert_eq!(fault_wait(&s, c), Some((true, true)));
+
+    // Everything else that ends the wait lets the thread go on with
+    // nothing told to it, from the queue and from the Reply object.
+    type End = fn(&mut S) -> Result<(), Error>;
+    let ends: [End; 4] = [
+        |s| s.set_root(root(A), S::ROOT_CNODE_SLOT, BIG).map(|_| ()),
+        |s| s.set_space(root(A), root(SPACE)),
+        |s| s.revoke(root(MEMORY), BIG).map(|_| ()),
+        |s| s.revoke(root(EP), BIG).map(|_| ()),
+    ];
+    for (n, end) in ends.iter().enumerate() {
+        for from in [&queued, &held] {
+            let mut s = from.clone();
+            end(&mut s).unwrap();
+            // A revoke of the endpoint's own copies takes the
+            // capability the address names and leaves the endpoint:
+            // the thread waits on until it is met.
+            if n == 3 {
+                s.check().unwrap();
+                assert!(fault_wait(&s, a).is_some());
+                continue;
+            }
+            assert!(goes_on(&s, a), "end {n}");
+        }
+    }
+    // Queued, with the capability gone by the time a handler comes:
+    // the thread is sent on its way with nothing told, the handler
+    // waits, and the fault that comes again stops the thread.
+    let mut s = queued.clone();
+    s.delete(root(FREE[0]), BIG).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert!(goes_on(&s, a));
+    assert!(matches!(s.wait_of(b), Some(Wait::Receiving { .. })));
+    assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
+    assert!(!s.can_run(a) && s.wait_of(a).is_none());
+    assert_eq!(s.faults_of(a).unwrap().1, 3);
+    // A new root CNode, with an endpoint capability at the very
+    // address the thread's faults went to in the old one: the
+    // address is forgotten, and the next fault stops the thread
+    // instead of going where nobody chose (C-F-2).
+    let mut s = queued.clone();
+    while s.set_root(root(A), S::ROOT_CNODE_SLOT, BIG) != Ok(Progress::Done) {}
+    assert!(goes_on(&s, a));
+    assert_eq!(s.faults_of(a).unwrap().0, None);
+    assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
+    assert!(!s.can_run(a) && s.wait_of(a).is_none());
+    // Suspended while it waits: it waits no more and does not run.
+    for from in [&queued, &held] {
+        let mut s = from.clone();
+        s.suspend(root(A)).unwrap();
+        s.check().unwrap();
+        assert!(s.wait_of(a).is_none() && s.answer(a).is_none() && !s.can_run(a));
+    }
+}
+
+/// A thread that receives also listens to its bound notification
+/// (kernel spec §6.3a): bits there are its answer before any caller;
+/// while it waits it has the notification's one place, and a signal
+/// ends the receive with the bits and frees its Reply object; every
+/// other end of the receive frees the place; unbinding while it waits
+/// is one step and leaves it receiving.
+#[test]
+fn a_receiver_listens_to_its_bound_notification() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let (bell, ring) = (FREE[0], FREE[1]);
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        w.s.retype(root(MEMORY), Kind::Notification, 0, &[root(bell)])
+            .unwrap();
+        // To signal with: bit 2.
+        w.s.mint(root(bell), root(ring), Rights::WRITE, 4).unwrap();
+        w.s.bind_notification(root(B), Some(own(bell))).unwrap();
+        w.s.check().unwrap();
+        w
+    };
+    let recv = |s: &mut S, who: ObjId| s.recv_at(who, own(EP), own(REPLY), &[], Accept::ANY, BIG);
+    let listens = |s: &S, who: ObjId| match s.wait_of(who) {
+        Some(Wait::Receiving { also, .. }) => Some(also.map(|(n, _)| n.0)),
+        _ => None,
+    };
+    let w = start();
+    let (a, b) = (w.a, w.b);
+    let n = w.s.cap(root(bell)).unwrap().unwrap().obj;
+    assert_eq!(w.s.bound_of(b), Some(own(bell)));
+
+    // Bits that are there are the answer, though a caller waits: the
+    // caller still waits, the Reply object is free.
+    let mut s = w.s.clone();
+    s.call_at(a, own(EP), &[], &[], Accept::ANY, BIG).unwrap();
+    s.signal(root(ring)).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Ok(4)));
+    assert!(s.wait_of(b).is_none() && s.bits_of(n) == 0 && s.held_by(w.reply).is_none());
+    assert!(matches!(s.wait_of(a), Some(Wait::Calling { .. })));
+    // The next receive meets the caller, though a bit was set again
+    // meanwhile: whoever signals before every receive does not keep
+    // the callers out (review finding C-N-3). The bit waits.
+    assert!(s.heard_last(b));
+    let again = s.clone();
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+    assert_eq!(s.bound_bits(b), 4);
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.held_by(w.reply), Some(a));
+    assert!(s.bits_of(n) == 4 && !s.heard_last(b));
+    // With nobody to meet the bits answer, as often as they come.
+    let mut s = again;
+    s.suspend(root(A)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+        assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+        s.check().unwrap();
+        assert_eq!(s.answer(b), Some(Ok(4)));
+        assert!(s.bits_of(n) == 0 && s.heard_last(b) && s.wait_of(b).is_none());
+    }
+    // And a receive that comes to wait has no turn to give.
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert!(!s.heard_last(b) && s.waiter_of(n) == Some(b));
+
+    // It waits: the notification holds it, and a signal ends the
+    // receive with the bits and nothing of a message.
+    let mut s = w.s.clone();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(listens(&s, b), Some(Some(n)));
+    assert_eq!(s.waiter_of(n), Some(b));
+    let waiting = s.clone();
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Woke(b)));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Ok(4)));
+    assert!(s.wait_of(b).is_none() && s.waiter_of(n).is_none() && s.bits_of(n) == 0);
+    assert!(s.held_by(w.reply).is_none() && s.waiters(w.ep) == 0 && s.can_run(b));
+
+    // A caller meets it instead: the place is free, and a signal then
+    // is kept for the next receive.
+    let mut s = waiting.clone();
+    s.call_at(a, own(EP), &[], &[], Accept::ANY, BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.held_by(w.reply) == Some(a));
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+    assert_eq!(s.bits_of(n), 4);
+
+    // A message sent without a call: the same.
+    let mut s = waiting.clone();
+    s.send_now(w.at(VIA_A), &[], BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.wait_of(b).is_none());
+
+    // Unbound while it waits: one step, it still receives, and a
+    // signal is not its business.
+    let mut s = waiting.clone();
+    s.bind_notification(root(B), None).unwrap();
+    s.check().unwrap();
+    assert_eq!(listens(&s, b), Some(None));
+    assert!(s.waiter_of(n).is_none() && s.bound_of(b).is_none());
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+    assert_eq!(listens(&s, b), Some(None));
+
+    // Suspended, or its root set again: the place is free, and the
+    // second forgets the address.
+    let mut s = waiting.clone();
+    s.suspend(root(B)).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.bound_of(b).is_some());
+    let mut s = waiting.clone();
+    s.set_root(root(B), S::ROOT_CNODE_SLOT, BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.bound_of(b).is_none());
+
+    // The capability it listens by goes while it waits: the signal
+    // sends it away with the error and keeps the bits.
+    let mut s = waiting.clone();
+    s.mint(root(bell), w.at(SPARE), Rights::WRITE, 8).unwrap();
+    s.delete(root(ring), BIG).unwrap();
+    s.move_cap(root(bell), root(ring)).unwrap();
+    assert_eq!(s.signal(w.at(SPARE)), Ok(Signalled::SentAway(b)));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::EmptySlot)));
+    assert!(s.wait_of(b).is_none() && s.held_by(w.reply).is_none() && s.bits_of(n) == 8);
+
+    // The notification's last capability goes: the receive ends.
+    let mut s = waiting.clone();
+    s.delete(root(ring), BIG).unwrap();
+    s.delete(root(bell), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::PeerGone)));
+    assert!(s.wait_of(b).is_none() && s.held_by(w.reply).is_none());
+
+    // What the address leads to is judged when the receive is made,
+    // and a refused receive has changed nothing: nothing there, no
+    // notification, no right to wait, another thread in the place.
+    for case in 0..4 {
+        let mut s = w.s.clone();
+        let want = match case {
+            0 => {
+                let empty = (12..16u16)
+                    .find(|i| s.cap(root(*i)).unwrap().is_none())
+                    .unwrap();
+                s.bind_notification(root(B), Some(own(empty))).unwrap();
+                Error::EmptySlot
+            }
+            1 => {
+                s.bind_notification(root(B), Some(own(SPACE))).unwrap();
+                Error::WrongKind
+            }
+            2 => {
+                s.bind_notification(root(B), Some(own(ring))).unwrap();
+                Error::NoRights
+            }
+            _ => {
+                s.wait_at(a, own(bell)).unwrap();
+                Error::AlreadyBound
+            }
+        };
+        let before = s.clone();
+        assert_eq!(recv(&mut s, b), Err(want), "{case}");
+        assert!(s == before, "{case}");
+    }
+    // A waiter there that can no longer be served does not keep the
+    // place from the receiver.
+    let mut s = w.s.clone();
+    s.copy(root(bell), w.at(SPARE), Rights::READ).unwrap();
+    s.wait_on(a, w.at(SPARE)).unwrap();
+    s.delete(w.at(SPARE), BIG).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.waiter_of(n), Some(b));
+    assert_eq!(s.answer(a), Some(Err(Error::EmptySlot)));
+    // And the other way: the receiver lost its capability, and a
+    // thread that comes to wait sends it away.
+    let mut s = waiting.clone();
+    s.copy(root(bell), w.at(SPARE), Rights::READ).unwrap();
+    s.delete(root(ring), BIG).unwrap();
+    s.move_cap(root(bell), root(ring)).unwrap();
+    assert_eq!(s.wait_on(a, w.at(SPARE)), Ok(Waited::Waits));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::EmptySlot)));
+    assert!(s.wait_of(b).is_none() && s.waiter_of(n) == Some(a));
+}
+
+/// A server with no SchedContext runs on its caller's (kernel spec
+/// §6.2): lent at the meeting, back when the Reply object lets the
+/// caller go, however that comes about.
+#[test]
+fn a_passive_server_runs_on_its_callers_time() {
+    let time = |w: &W, i: u16| w.s.cap(w.at(i)).unwrap().unwrap().obj;
+    let start = || {
+        let mut w = world();
+        // B waits to receive, and then has its time taken: passive.
+        w.recv(w.b).unwrap();
+        w.s.unbind_sched(w.at(1)).unwrap();
+        w.s.check().unwrap();
+        w
+    };
+    let w = start();
+    let (a, b, c) = (w.a, w.b, w.c);
+    let (ta, tb, tc) = (time(&w, 0), time(&w, 1), time(&w, 2));
+    assert!(w.s.sched_of(b).is_none() && w.s.sched_of(a) == Some(ta));
+
+    // The call meets it: the caller's time is the server's, which can
+    // run; the caller has none and waits.
+    let mut met = start();
+    met.call(a, VIA_A, &[]).unwrap();
+    met.s.check().unwrap();
+    assert_eq!((met.s.sched_of(a), met.s.sched_of(b)), (None, Some(ta)));
+    assert_eq!(met.s.lent_of(ta), Some((1, w.reply)));
+    assert_eq!(met.s.lent_through(w.reply), Some((ta, None)));
+    assert!(met.s.can_run(b) && !met.s.can_run(a));
+
+    // The lender's deadline is kept on the core the lent time was on
+    // at the lending, and stays when the time is moved: the thread
+    // that has it runs on where it ran, and the timer that ends the
+    // call must fire there. It follows only when another core takes
+    // that thread (the joined model; review finding C-L-1).
+    let mut s = met.s.clone();
+    assert_eq!(s.timer_core(a), Some(0));
+    s.configure_sched_on(S::sched_control_slot(), w.at(0), true, 2)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!((s.home_of(b), s.timer_core(a)), (Some(2), Some(0)));
+
+    // The answer brings it back.
+    let mut s = met.s.clone();
+    s.reply(root(REPLY), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(ta), None));
+    assert!(s.lent_of(ta).is_none() && s.lent_through(w.reply).is_none());
+    assert!(s.can_run(a) && !s.can_run(b));
+
+    // So does every other end of the call: the caller suspended, the
+    // Reply object's last capability gone, the caller's deadline.
+    let mut s = met.s.clone();
+    s.suspend(root(A)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(ta), None));
+    let mut s = met.s.clone();
+    s.delete(root(REPLY), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(ta), None));
+    assert_eq!(s.answer(a), Some(Err(Error::PeerGone)));
+
+    // The server answers and receives again, as `ReplyRecv` does: a
+    // caller that waits meanwhile is met, and lends in its turn.
+    // A thread that lacks only time may make that receive.
+    let mut q = met.s.clone();
+    q.call(c, slot(w.bx, VIA_C), &[], &[], Accept::ANY, BIG)
+        .unwrap();
+    q.reply(root(REPLY), &[]).unwrap();
+    assert_eq!((q.sched_of(a), q.sched_of(b)), (Some(ta), None));
+    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG)
+        .unwrap();
+    q.check().unwrap();
+    assert_eq!((q.sched_of(c), q.sched_of(b)), (None, Some(tc)));
+    assert_eq!(q.lent_of(tc), Some((1, w.reply)));
+    // With nobody to meet it waits, passive as before.
+    let mut q = met.s.clone();
+    q.reply(root(REPLY), &[]).unwrap();
+    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG)
+        .unwrap();
+    q.check().unwrap();
+    assert!(q.sched_of(b).is_none() && q.waiters(w.ep) == 1);
+
+    // A server with time of its own keeps to it.
+    let mut own = world();
+    own.recv(b).unwrap();
+    own.call(a, VIA_A, &[]).unwrap();
+    assert_eq!((own.s.sched_of(a), own.s.sched_of(b)), (Some(ta), Some(tb)));
+    assert!(own.s.lent_of(ta).is_none());
+
+    // A message sent without a call lends nothing.
+    let mut s = start().s;
+    s.send_now(w.at(VIA_A), &[], BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.sched_of(b).is_none() && s.sched_of(a) == Some(ta));
+
+    // Unbinding the lent SchedContext ends the lender's call, and
+    // takes it from the lender too: nobody has it.
+    let mut s = met.s.clone();
+    s.unbind_sched(w.at(0)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (None, None));
+    assert_eq!(s.answer(a), Some(Err(Error::Cancelled)));
+    assert!(s.lent_of(ta).is_none() && s.held_by(w.reply).is_none());
+    // And so does its last capability going.
+    let mut s = met.s.clone();
+    s.delete(w.at(0), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.answer(a), Some(Err(Error::Cancelled)));
+    assert!(s.sched_of(b).is_none());
+
+    // While it is lent it is bound to nobody else, and the caller
+    // that lent it is given no other.
+    let mut s = met.s.clone();
+    assert_eq!(s.unbind_sched(w.at(2)), Ok(()));
+    assert_eq!(s.bind_sched(root(A), w.at(2)), Err(Error::AlreadyMapped));
+    assert_eq!(s.bind_sched(root(C), w.at(0)), Err(Error::AlreadyMapped));
+    s.check().unwrap();
+
+    // The server gone with the time: it is bound to nobody, and the
+    // caller's own end of the call still brings it back.
+    let mut s = met.s.clone();
+    s.delete(root(B), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.lent_of(ta), Some((1, w.reply)));
+    s.unbind_sched(w.at(2)).unwrap();
+    assert_eq!(s.bind_sched(root(C), w.at(0)), Err(Error::AlreadyMapped));
+    assert_eq!(s.bind_sched(root(C), w.at(2)), Ok(()));
+    s.suspend(root(A)).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.sched_of(a), Some(ta));
+}
+
+/// A passive server that calls another lends the time on: the chain
+/// is a stack through the Reply objects, and any of them letting its
+/// caller go brings the time back to that caller at once.
+#[test]
+fn lent_time_goes_down_a_chain_of_servers_and_comes_back() {
+    let (door, card) = (FREE[0], FREE[1]);
+    let mut w = world();
+    let (a, b, c) = (w.a, w.b, w.c);
+    w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(door)])
+        .unwrap();
+    w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
+        .unwrap();
+    let inner = w.s.cap(root(card)).unwrap().unwrap().obj;
+    let tc = w.s.cap(w.at(2)).unwrap().unwrap().obj;
+    // B receives at the first endpoint and A at the second; both
+    // are then passive. C calls B, and B calls A.
+    w.recv(b).unwrap();
+    w.s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
+    w.s.unbind_sched(w.at(0)).unwrap();
+    w.s.unbind_sched(w.at(1)).unwrap();
+    w.call(c, VIA_C, &[]).unwrap();
+    assert_eq!(w.s.sched_of(b), Some(tc));
+    w.s.call(b, root(door), &[], &[], Accept::ANY, BIG).unwrap();
+    w.s.check().unwrap();
+    let has = |s: &S| [a, b, c].map(|t| s.sched_of(t).is_some());
+    assert_eq!(has(&w.s), [true, false, false]);
+    assert_eq!(w.s.lent_of(tc), Some((2, inner)));
+    assert_eq!(w.s.lent_through(w.reply), Some((tc, None)));
+    assert_eq!(w.s.lent_through(inner), Some((tc, Some(w.reply))));
+
+    // Answered in order, it goes back a step at a time.
+    let mut s = w.s.clone();
+    s.reply(root(card), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, true, false]);
+    assert_eq!(s.lent_of(tc), Some((1, w.reply)));
+    s.reply(root(REPLY), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, true]);
+    assert!(s.lent_of(tc).is_none());
+
+    // The first caller's call ends while the second server has it:
+    // it is the caller's again in that step, and both Reply objects
+    // have forgotten it. The servers have no time; the inner answer,
+    // when it comes, moves none.
+    let mut s = w.s.clone();
+    s.suspend(root(C)).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, true]);
+    assert!(s.lent_of(tc).is_none());
+    assert!(s.lent_through(inner).is_none() && s.lent_through(w.reply).is_none());
+    assert_eq!(s.held_by(inner), Some(b));
+    s.reply(root(card), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, true]);
+
+    // The middle caller's call ends: the time is its own caller's
+    // lending still, so the middle server has it back.
+    let mut s = w.s.clone();
+    s.suspend(root(B)).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, true, false]);
+    assert_eq!(s.lent_of(tc), Some((1, w.reply)));
+
+    // Unbound while two deep: the first lender's call ends, and
+    // nobody has it.
+    let mut s = w.s.clone();
+    s.unbind_sched(w.at(2)).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, false]);
+    assert_eq!(s.answer(c), Some(Err(Error::Cancelled)));
+    assert!(s.held_by(w.reply).is_none() && s.held_by(inner) == Some(b));
+
+    // The Reply object goes and another is made in its place: the
+    // SchedContext does not take the new one for the old (review
+    // finding C-L-2).
+    let mut s = w.s.clone();
+    s.delete(root(card), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, true, false]);
+    s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!(s.lent_of(tc), Some((1, w.reply)));
+}
+
+/// A passive server with a reserve (kernel spec §6.2b): left with
+/// work and no time, it goes on on its reserve; the reserve comes
+/// off when it waits to receive or meets a caller with time; and it
+/// is never lent.
+#[test]
+fn a_server_left_without_time_goes_on_on_its_reserve() {
+    let (door, card) = (FREE[0], FREE[1]);
+    let mut w = world();
+    let (a, b, c) = (w.a, w.b, w.c);
+    w.s.retype(U, Kind::SchedContext, 0, &[w.at(SPARE)])
+        .unwrap();
+    w.s.configure_sched(S::sched_control_slot(), w.at(SPARE), true)
+        .unwrap();
+    w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(door)])
+        .unwrap();
+    w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
+        .unwrap();
+    let obj = |s: &S, at: SlotRef| s.cap(at).unwrap().unwrap().obj;
+    let (ta, tc, rs) = (
+        obj(&w.s, w.at(0)),
+        obj(&w.s, w.at(2)),
+        obj(&w.s, w.at(SPARE)),
+    );
+    // It waits to receive and its own time is taken: the reserve,
+    // set now, is not bound to a thread that waits.
+    w.recv(b).unwrap();
+    w.s.unbind_sched(w.at(1)).unwrap();
+    w.s.set_reserve(root(B), Some(w.at(SPARE))).unwrap();
+    w.s.check().unwrap();
+    assert_eq!((w.s.reserve_of(b), w.s.sched_of(b)), (Some(rs), None));
+    // What a reserve is refused.
+    assert_eq!(
+        w.s.set_reserve(root(B), Some(w.at(SPARE))),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(
+        w.s.set_reserve(root(A), Some(w.at(SPARE))),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(
+        w.s.bind_sched(root(B), w.at(SPARE)),
+        Err(Error::AlreadyMapped)
+    );
+    // A call lends it the caller's time, as without a reserve.
+    w.call(c, VIA_C, &[]).unwrap();
+    assert_eq!(w.s.sched_of(b), Some(tc));
+    // The caller's call ends in the middle of the request: the time
+    // goes back, and the server goes on on its reserve.
+    w.s.suspend(root(C)).unwrap();
+    w.s.check().unwrap();
+    assert_eq!((w.s.sched_of(c), w.s.sched_of(b)), (Some(tc), Some(rs)));
+    assert!(w.s.can_run(b));
+    let dead = w.s.clone();
+
+    // Its answer finds nobody; it receives again and waits: the
+    // reserve is off, and the next caller's time is lent.
+    let mut s = dead.clone();
+    assert_eq!(s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+    let out = OUT.map(|i| slot(w.bx, i));
+    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!(s.sched_of(b), None);
+    assert!(matches!(s.wait_of(b), Some(Wait::Receiving { .. })));
+    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(ta), None));
+
+    // The next caller waits already when it comes to receive: the
+    // reserve comes off at the meeting and that caller's time is on.
+    let mut s = dead.clone();
+    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG)
+        .unwrap();
+    assert_eq!(s.sched_of(b), Some(rs));
+    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(ta), None));
+    assert_eq!(s.lent_of(ta), Some((1, w.reply)));
+
+    // A reserve is not lent. A, passive and with no reserve, waits
+    // at another endpoint: the server's call from its reserve is
+    // refused and changes nothing.
+    let mut s = dead.clone();
+    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
+    s.unbind_sched(w.at(0)).unwrap();
+    s.check().unwrap();
+    let before = s.clone();
+    assert_eq!(
+        s.call(b, root(door), &[], &[], Accept::ANY, BIG),
+        Err(Error::NotConfigured)
+    );
+    assert!(s == before);
+    // The same when it waits in the queue and the receiver comes.
+    let mut s = dead.clone();
+    s.unbind_sched(w.at(0)).unwrap();
+    s.call(b, root(door), &[], &[], Accept::ANY, BIG).unwrap();
+    assert_eq!(s.sched_of(b), Some(rs));
+    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::NotConfigured)));
+    assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(rs), None));
+    assert!(matches!(s.wait_of(a), Some(Wait::Receiving { .. })));
+
+    // Cleared while it runs on it: it has no time. And the reserve
+    // deleted likewise.
+    let mut s = dead.clone();
+    s.set_reserve(root(B), None).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    assert_eq!(s.set_reserve(root(B), None), Err(Error::NotMapped));
+    s.bind_sched(root(B), w.at(SPARE)).unwrap();
+    let mut s = dead.clone();
+    s.delete(w.at(SPARE), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    // `SchedContext.Unbind` on the reserve clears it too.
+    let mut s = dead.clone();
+    s.unbind_sched(w.at(SPARE)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    assert_eq!(s.unbind_sched(w.at(SPARE)), Err(Error::NotMapped));
+
+    // Its own time unbound while it runs: the reserve takes over.
+    let mut s = dead;
+    s.resume(root(C)).unwrap();
+    s.set_reserve(root(C), None).unwrap_err();
+    s.set_reserve(root(B), None).unwrap();
+    s.set_reserve(root(C), Some(w.at(SPARE))).unwrap();
+    assert_eq!(s.sched_of(c), Some(tc));
+    s.unbind_sched(w.at(2)).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.sched_of(c), Some(rs));
 }

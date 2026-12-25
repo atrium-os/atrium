@@ -1,0 +1,13 @@
+bootstrap                          -> OK
+vbuf write 3 verts (pos+u)         -> OK
+--- 8x8 framebuffer R channel (dFdx(u*u)) ---
+y=0:  32  32  96  96 159 159 223 223 
+y=1:  32  32  96  96 159 159 223 223 
+y=2:  32  32  96  96 159 159 223 223 
+y=3:  32  32  96  96 159 159 223 223 
+y=4:  32  32  96  96 159 159 223 223 
+y=5:  32  32  96  96 159 159 223 223 
+y=6:  32  32  96  96 159 159 223 223 
+y=7:  32  32  96  96 159 159 223 223 
+R(1,4) = 32   R(6,4) = 223  (want 0 < left < right -- derivative grows with x)
+PASS: dFdx(u*u) produced a position-dependent derivative via 2x2-quad lockstep

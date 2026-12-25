@@ -26,6 +26,18 @@ const MAX_CHECKED_RESOURCES: usize = 16384;
 const MAX_QUERY_POOLS_PER_SESSION: usize = 64;
 const MAX_QUERIES_PER_SESSION: u64 = 8192;
 
+/// The LOD bounds every backend clamps a sampler's LOD to: `[0, 1000]`
+/// (`VK_LOD_CLAMP_NONE` is 1000). Infinities clamp; NaN does not.
+pub(crate) fn clamp_sampler_lod(v: f32) -> f32 {
+    v.max(0.0).min(1000.0)
+}
+
+/// A sampler's LOD range is usable when neither bound is NaN and the
+/// clamped range is not empty.
+pub(crate) fn sampler_lod_range_ok(min_lod: f32, max_lod: f32) -> bool {
+    !min_lod.is_nan() && !max_lod.is_nan() && clamp_sampler_lod(min_lod) <= clamp_sampler_lod(max_lod)
+}
+
 fn validate_frame_caps(caps: u64, command_buf: &[u8]) -> Result<(), String> {
     if (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0 {
         return Ok(());
@@ -224,6 +236,9 @@ impl Session {
             match m.op {
                 OP_GPU_IMAGE_CREATE | OP_GPU_IMAGE_VIEW_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
                     let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
+                    if let Err(why) = &outcome {
+                        log::warn!("refused op {:#06x}: {why}", m.op);
+                    }
                     if m.flags & flag::RESPONSE_EXPECTED != 0 {
                         return self.send_response(m.op, &outcome);
                     }
@@ -822,6 +837,12 @@ impl Session {
             )?;
             return Ok(());
         }
+        // Vulkan allows infinite LOD bounds (the backends clamp them);
+        // a NaN one, or a range that is empty once clamped, is refused.
+        if !sampler_lod_range_ok(req.min_lod, req.max_lod) {
+            self.send_validation_err(OP_GPU_SAMPLER_CREATE, Some(req.sampler_id), "sampler LOD range is NaN or empty")?;
+            return Ok(());
+        }
         if let Err(diag) = self.backend.sampler_create_checked(req.sampler_id, &req) {
             self.send_validation_err(OP_GPU_SAMPLER_CREATE, Some(req.sampler_id), &diag)?;
             return Ok(());
@@ -876,6 +897,7 @@ impl Session {
                             self.table.insert_shader(id, ShaderRecord {
                                 bytecode_hash: req.bytecode_hash,
                                 tier2_id: None,
+                                tier2_error: None,
                                 spirv: Vec::new(),
                             });
                             (ShaderResolveStatus::Hit, Some(id))
@@ -1059,19 +1081,19 @@ impl Session {
         // capable shaders with shaders we can't AOT compile yet
         // (vec3 perf paths, uncommon opcodes, etc.) without
         // breaking the upload contract.
-        let tier2_id = if matches!(req.kind, ShaderKind::SpirV) {
+        let (tier2_id, tier2_error) = if matches!(req.kind, ShaderKind::SpirV) {
             match &self.tier2_registry {
                 Some(reg) => match reg.register(&req.bytecode) {
-                    Ok(id) => Some(id),
+                    Ok(id) => (Some(id), None),
                     Err(e) => {
                         log::warn!("Tier-2 compile failed (shader still accepted): {e}");
-                        None
+                        (None, Some(format!("{e}")))
                     }
                 },
-                None => None,
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let local = ((req.bytecode_hash[0] as u32) << 20)
@@ -1095,6 +1117,7 @@ impl Session {
         self.table.insert_shader(shader_id, ShaderRecord {
             bytecode_hash: req.bytecode_hash,
             tier2_id,
+            tier2_error,
             spirv: retained_spirv,
         });
         let resp = ShaderUploadResponse {
@@ -1110,6 +1133,20 @@ impl Session {
         if let Err(why) = ResourceTable::validate_namespace(req.pipeline_id) {
             self.send_validation_err(OP_GPU_PIPELINE_CREATE, Some(req.pipeline_id), why)?;
             return Ok(());
+        }
+
+        if self.backend.executes_tier2_shaders() {
+            let failed = req.shaders.iter().find_map(|sid| {
+                self.table.get_shader(*sid).and_then(|r| r.tier2_error.clone())
+            });
+            if let Some(why) = failed {
+                self.send_validation_err(
+                    OP_GPU_PIPELINE_CREATE,
+                    Some(req.pipeline_id),
+                    &format!("a shader of this pipeline did not compile for the CPU executor: {why}"),
+                )?;
+                return Ok(());
+            }
         }
 
         use aqueduct_gpu::payloads::PipelineKind;
@@ -1777,6 +1814,18 @@ pub(crate) const _PIN_FENCE_RECORD: Option<FenceRecord> = None;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sampler_lod_ranges_clamp_infinities_and_refuse_nan() {
+        assert!(sampler_lod_range_ok(0.0, f32::INFINITY));
+        assert!(sampler_lod_range_ok(f32::NEG_INFINITY, 0.0));
+        assert!(sampler_lod_range_ok(f32::NEG_INFINITY, f32::INFINITY));
+        assert_eq!(clamp_sampler_lod(f32::INFINITY), 1000.0);
+        assert_eq!(clamp_sampler_lod(f32::NEG_INFINITY), 0.0);
+        for (lo, hi) in [(f32::NAN, 1.0), (0.0, f32::NAN), (2.0, 1.0), (f32::INFINITY, 0.0)] {
+            assert!(!sampler_lod_range_ok(lo, hi), "[{lo}, {hi}]");
+        }
+    }
+
     use super::*;
     use crate::StubBackend;
     use std::os::unix::net::UnixStream;

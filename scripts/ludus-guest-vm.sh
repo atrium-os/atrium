@@ -124,6 +124,32 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     (cd "$root/ludus-gate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
         >"$evidence/build-ludus-gate.log" 2>&1 || gate_abort "ludus-gate did not cross-build"
     mkdir "$stage/jail" "$stage/jail/bin"
+    # The system call classes of the GPU executors, for a guest whose
+    # image is older than they are.
+    awk '/^\[sysfil\.profiles\.(gpu-executor|gpu-client|gpu-device-executor)\]/ { on = 1; print "" } on && /^$/ { on = 0 } on' \
+        "$root/etc/jaild.policy.toml" >"$stage/jail/gpu-executor.profile"
+    [ "$(grep -c '^\[sysfil' "$stage/jail/gpu-executor.profile")" = 3 ]
+    test -s "$stage/jail/gpu-executor.profile"
+    # With the GPU in the guest, the tree's launch broker too: the image's
+    # may be older than a worker rule's descriptors.
+    if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
+        (cd "$root/portcullis/portcullisd" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin portcullisd) \
+            >"$evidence/build-portcullisd.log" 2>&1 || gate_abort "portcullisd did not cross-build"
+        cp "$root/portcullis/target/$target/release/portcullisd" "$stage/jail/bin/"
+        # What a minted client is held to: the driver's two probes, and a
+        # tool that mints for them as the broker does.
+        (cd "$root/aqueduct-gpu-host" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --example gpu_mint_exec) \
+            >"$evidence/build-gpu-mint-exec.log" 2>&1 || gate_abort "gpu_mint_exec did not cross-build"
+        cp "$root/aqueduct-gpu-host/target/$target/release/examples/gpu_mint_exec" "$stage/jail/bin/gpu-mint-exec"
+        probe_cc=${CC:-$(command -v clang-19 || command -v clang || true)}
+        [ -n "$probe_cc" ] || gate_abort "no clang to cross-build the driver's probes"
+        for probe in si_quota si_privreg; do
+            "$probe_cc" --target=x86_64-unknown-freebsd16.0 --sysroot="$S" -fuse-ld=lld -static -O2 -Wall \
+                -I"$root/atrium-gpu-amd" -o "$stage/jail/bin/$(printf %s "$probe" | tr _ -)" \
+                "$root/atrium-gpu-amd/tests/$probe.c" >"$evidence/build-$probe.log" 2>&1 ||
+                gate_abort "$probe did not cross-build"
+        done
+    fi
     show=${LUDUS_GUEST_SHOW:-0}
     if [ "$show" = 1 ]; then
         (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin frescod) \
@@ -150,6 +176,64 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             >"$evidence/build-choragusd.log" 2>&1 || gate_abort "choragusd did not cross-build"
         cp "$root/lyra/target/$target/release/lyrad" "$root/choragus/target/$target/release/choragusd" "$stage/jail/bin/"
     fi
+    # With LUDUS_GUEST_DRIVER=atrium, the workers draw with Atrium's own
+    # Vulkan driver: its library for the worker's bundle, its host program
+    # (broker and executor) and the shader compiler. The executor is the
+    # driver's CPU backend, so frames are slow and the gate is given longer.
+    own=0
+    gate_seconds=700
+    if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ] || [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
+        own=1
+        gate_seconds=2400
+        for crate in aqueduct-gpu-host atrium-spv-compile; do
+            (cd "$root/$crate" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target") \
+                >"$evidence/build-$crate.log" 2>&1 || gate_abort "$crate did not cross-build"
+        done
+        # The driver is a library the Vulkan loader opens: it is linked
+        # without a program's start-up object and interpreter, or the
+        # loader cannot open it and reports no driver at all.
+        shared="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
+        (cd "$root/atrium-vk-icd" && RUSTFLAGS="$shared" nice -n 19 cargo build --release -j "$jobs" --target "$target" --lib) \
+            >"$evidence/build-atrium-vk-icd.log" 2>&1 || gate_abort "atrium-vk-icd did not cross-build"
+        icd="$root/atrium-vk-icd/target/$target/release/libatrium_vk_icd.so"
+        readelf -lW --dyn-syms "$icd" >"$evidence/icd-elf.txt" 2>&1 || gate_abort "the driver library cannot be read"
+        if grep -q -E 'INTERP|UND (main|__libc_start1)(@|$)' "$evidence/icd-elf.txt" ||
+            ! grep -q -E ' vk_icdNegotiateLoaderICDInterfaceVersion$' "$evidence/icd-elf.txt"; then
+            gate_abort "the driver library was linked as a program, or lacks the loader's entry (see icd-elf.txt)"
+        fi
+        # The broker is run as the system runs it: its service file, by
+        # the service supervisor, in a jail whose devfs ruleset and whose
+        # clients' doors need the tree's jaild, its policy and its rules,
+        # and the tree's launch broker.
+        for build in "portcullis/jaild atrium-jaild" "portcullis/portcullisd portcullisd" "portcullis/portcullisd atrium-portcullisd-bootstrap"; do
+            set -- $build
+            (cd "$root/$1" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin "$2") \
+                >"$evidence/build-$2.log" 2>&1 || { tail -20 "$evidence/build-$2.log"; gate_abort "$2 did not cross-build"; }
+            cp "$root/portcullis/target/$target/release/$2" "$stage/jail/bin/"
+        done
+        (cd "$root/aqueduct-gpu-host" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --example gpu_doors_probe) \
+            >"$evidence/build-gpu-doors-probe.log" 2>&1 || gate_abort "gpu_doors_probe did not cross-build"
+        cp "$root/aqueduct-gpu-host/target/$target/release/examples/gpu_doors_probe" "$stage/jail/bin/gpu-doors-probe"
+        cp "$root/etc/jaild.policy.toml" "$root/etc/atrium.devfs.rules" "$root/scripts/jaild-policy-merge.sh" \
+            "$root/aqueduct-gpu-host/etc/services.d/45-atrium-aqueduct-gpu.toml" "$stage/jail/"
+        mkdir "$stage/jail/lib"
+        cp "$root/atrium-vk-icd/target/$target/release/libatrium_vk_icd.so" "$stage/jail/lib/"
+        cp "$root/aqueduct-gpu-host/target/$target/release/aqueduct-gpu-host" \
+            "$root/atrium-spv-compile/target/$target/release/atrium-spv-compile" "$stage/jail/bin/"
+    fi
+    # With LUDUS_GUEST_GAMEMODE=1 too, the window manager, its control
+    # tool and the Game Mode daemon, for a play full screen.
+    mode=0
+    [ "$launch" = 1 ] && [ "${LUDUS_GUEST_GAMEMODE:-0}" = 1 ] && mode=1
+    if [ "$mode" = 1 ]; then
+        for build in "forum-wm forum-wm" "forum-ctl forum-ctl" "moderamen moderamend"; do
+            set -- $build
+            (cd "$root/$1" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin "$2") \
+                >"$evidence/build-$2.log" 2>&1 || { tail -20 "$evidence/build-$2.log"; gate_abort "$2 did not cross-build"; }
+            cp "$root/$1/target/$target/release/$2" "$stage/jail/bin/"
+        done
+        cp "$root/moderamen/etc/services.d/60-atrium-moderamend.toml" "$stage/jail/"
+    fi
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
     cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/jail/"
@@ -159,14 +243,104 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     vssh 'cat >/root/ludus-guest/jail.tar' <"$stage/jail.tar"
     got=$(vssh 'sha256 -q /root/ludus-guest/jail.tar && cd /root/ludus-guest && tar -xf jail.tar' | head -1)
     [ "$want" = "$got" ] || gate_abort "the jail kit did not arrive whole"
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound timeout 700 sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    # With LUDUS_GUEST_DRIVER=igpu the guest was given a GPU (vfio) and is
+    # rebooted once into Atrium's kernel, where Atrium's own kernel driver
+    # takes it. The kernel, its modules, the driver module and the GPU's
+    # firmware are named by the caller (defaults: where girivs-ubuntu
+    # keeps them, docs/igpu-runs/igpu-20261225T055200Z/RECIPE.md).
+    igpu=0
+    if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ] && [ "$launch" = 1 ]; then
+        kernel=${LUDUS_IGPU_KERNEL:-$HOME/obj-amd64/home/user/freebsd-src/amd64.amd64/sys/ATRIUM-NODEBUG/kernel}
+        modules=${LUDUS_IGPU_MODULES:-$(dirname "$kernel")/modules}
+        kmod=${LUDUS_IGPU_KMOD:-$HOME/atrium/atrium-gpu-amd/out/amd64-ATRIUM-NODEBUG/atrium_gpu_amd_rdna2.ko}
+        firmware=${LUDUS_IGPU_FIRMWARE:-$HOME/atrium-vm-amd64/igpu-tools/fw}
+        [ -f "$kernel" ] && [ -f "$kmod" ] && [ -d "$firmware" ] ||
+            gate_abort "LUDUS_IGPU_KERNEL, LUDUS_IGPU_KMOD and LUDUS_IGPU_FIRMWARE must name the kernel, the driver module and the firmware"
+        mkdir "$stage/igpu" "$stage/igpu/kernel" "$stage/igpu/fw"
+        cp "$kernel" "$stage/igpu/kernel/"
+        # Every module built with that kernel: the jail stack mounts with
+        # some of them (nullfs is not in this kernel).
+        # The kernel's own modules, but no GPU driver from that build
+        # tree: it holds whatever was last built there, finished or not.
+        # The one driver module is the file named, copied last, and the
+        # guest says which bytes it got.
+        [ ! -d "$modules" ] || find "$modules" -name '*.ko' ! -name 'atrium_gpu_*' -exec cp {} "$stage/igpu/kernel/" \;
+        cp "$kmod" "$stage/igpu/kernel/atrium_gpu_amd_rdna2.ko"
+        kmod_md5=$(md5sum "$kmod" | awk '{ print $1 }')
+        [ -z "${LUDUS_IGPU_KMOD_MD5:-}" ] || [ "$kmod_md5" = "$LUDUS_IGPU_KMOD_MD5" ] ||
+            gate_abort "the driver module is $kmod_md5, not the $LUDUS_IGPU_KMOD_MD5 asked for"
+        cp "$firmware"/*.bin "$stage/igpu/fw/"
+        ls "$stage/igpu/kernel" | wc -l >"$evidence/igpu-kernel-files.txt"
+        tar -C "$stage/igpu" -cf - kernel fw | vssh 'mkdir -p /boot/kernel.atrium /boot/firmware/amdgpu /root/igpu &&
+            tar -C /root/igpu -xf - && cp /root/igpu/kernel/* /boot/kernel.atrium/ && cp /root/igpu/fw/* /boot/firmware/amdgpu/ &&
+            chmod 555 /boot/kernel.atrium/* && rm -rf /root/igpu && echo staged &&
+            md5 -q /boot/kernel.atrium/atrium_gpu_amd_rdna2.ko' >"$evidence/igpu-stage.txt" 2>&1 ||
+            gate_abort "the kernel did not reach the guest (see $evidence/igpu-stage.txt)"
+        grep -qx "$kmod_md5" "$evidence/igpu-stage.txt" ||
+            gate_abort "the driver module in the guest is not the one named ($kmod_md5; see $evidence/igpu-stage.txt)"
+        echo "driver module $kmod $kmod_md5" >>"$evidence/igpu-stage.txt"
+        # Optionally an older driver module too, one that does not charge
+        # resets or keep per-jail accounts: loaded after the gate, to see
+        # the broker's mint refuse it.
+        old_kmod=${LUDUS_IGPU_OLD_KMOD:-}
+        if [ -n "$old_kmod" ]; then
+            [ -f "$old_kmod" ] || gate_abort "LUDUS_IGPU_OLD_KMOD names no file"
+            old_md5=$(md5sum "$old_kmod" | awk '{ print $1 }')
+            [ -z "${LUDUS_IGPU_OLD_KMOD_MD5:-}" ] || [ "$old_md5" = "$LUDUS_IGPU_OLD_KMOD_MD5" ] ||
+                gate_abort "the older driver module is $old_md5, not the $LUDUS_IGPU_OLD_KMOD_MD5 asked for"
+            [ "$old_md5" != "$kmod_md5" ] || gate_abort "the older driver module is the same file as the driver under test"
+            vssh 'mkdir -p /root/igpu-old && cat >/root/igpu-old/atrium_gpu_amd_rdna2.ko && md5 -q /root/igpu-old/atrium_gpu_amd_rdna2.ko' \
+                <"$old_kmod" >"$evidence/igpu-old-stage.txt" 2>&1 || gate_abort "the older driver module did not reach the guest"
+            grep -qx "$old_md5" "$evidence/igpu-old-stage.txt" || gate_abort "the older driver module in the guest is not the one named"
+        fi
+        vssh 'pciconf -lv | grep -B1 -A3 -i "display\|vga"' >"$evidence/igpu-pci.txt" 2>&1 || true
+        # An image older than the CPU executor's system call class gets it
+        # from the tree; jaild reads it when the guest comes back.
+        vssh 'grep -q "^\[sysfil\.profiles\.gpu-" /etc/atrium/jaild.policy.toml || cat >>/etc/atrium/jaild.policy.toml' \
+            <"$stage/jail/gpu-executor.profile" || gate_abort "the guest's jaild policy could not be given the GPU executors' classes"
+        vssh 'nextboot -k kernel.atrium >/dev/null && (sleep 1; reboot) >/dev/null 2>&1 &' >/dev/null 2>&1 || true
+        sleep 20
+        tries=0
+        until VSSH_CONNECT_TIMEOUT=5 vssh 'uname -v' 2>/dev/null | grep -q ATRIUM; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 40 ] || gate_abort "the guest did not come back on Atrium's kernel"
+            sleep 3
+        done
+        vssh 'uname -v; kenv hw.atrium_rdna2.psp=4; kenv hw.atrium_rdna2.gmc=1; kenv hw.atrium_rdna2.gfx=1; kenv hw.atrium_rdna2.client=1
+            kldload /boot/kernel.atrium/atrium_gpu_amd_rdna2.ko; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED
+            sleep 2; ls -l /dev/atrium-gpu0; kldstat; dmesg | tail -40' >"$evidence/igpu-attach.txt" 2>&1 || true
+        vssh 'test -c /dev/atrium-gpu0' || { tail -30 "$evidence/igpu-attach.txt"; gate_abort "Atrium's driver did not take the GPU"; }
+        # The services of the jail stack come back with the boot.
+        tries=0
+        until vssh 'service atrium-jaild status >/dev/null 2>&1 && service atrium-portcullisd-daemon status >/dev/null 2>&1'; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 20 ] || break
+            sleep 3
+        done
+        igpu=1
+    fi
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
+    [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
+        >"$evidence/igpu-detach.txt" 2>&1 || true
+    old_driver=0
+    if [ "$igpu" = 1 ] && [ -n "${old_kmod:-}" ]; then
+        # The driver under test is unloaded; the older one takes the GPU
+        # and is asked for a client the way the broker asks.
+        VSSH_CONNECT_TIMEOUT=30 vssh 'kldstat -q -n atrium_gpu_amd_rdna2 && echo STILL-LOADED
+            kldload /root/igpu-old/atrium_gpu_amd_rdna2.ko; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED
+            sleep 2; ls /dev/atrium-gpu0ctl
+            cd /root/ludus-guest/jail && rc=0; timeout 60 bin/gpu-mint-exec 5:2000 /usr/bin/true || rc=$?; echo "mint-rc $rc"
+            devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg | tail -30' \
+            >"$evidence/igpu-old-driver.txt" 2>&1 || true
+        old_driver=1
+    fi
     vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
     where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -189,6 +363,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             check "what reached the sound device is silence before the game and its knock after" "sound ok" "$verdict"
             GATE_EXPECT=12
         fi
+    fi
+    if [ "$old_driver" = 1 ]; then
+        # Refused for the right reason: the node was there to ask, the
+        # mint tool said why, and nothing was minted.
+        check "a driver that does not isolate its clients gives no minted device" "1 2 1 0 0" \
+            "$(grep -c '^/dev/atrium-gpu0ctl$' "$evidence/igpu-old-driver.txt") $(sed -n 's/^mint-rc //p' "$evidence/igpu-old-driver.txt") $(grep -c -E '^gpu_mint_exec: .*(lacks charged resets, per-jail accounts or isolated caches|does not say what it isolates)' "$evidence/igpu-old-driver.txt") $(grep -c '^minted for jail' "$evidence/igpu-old-driver.txt") $(grep -c -E 'STILL-LOADED|ATTACH-FAILED' "$evidence/igpu-old-driver.txt")"
+        grep -E '^gpu_mint_exec|mint-rc' "$evidence/igpu-old-driver.txt" || true
+        GATE_EXPECT=$((GATE_EXPECT + 1))
     fi
 fi
 gate_end

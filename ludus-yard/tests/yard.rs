@@ -90,6 +90,12 @@ fn play_with(dir: &Path, bundle: &Path, tag: &str, input: &str, more: &[&str]) -
                     counts.insert(name.to_string(), value.parse().unwrap());
                 }
             }
+            [part @ ("draw-us" | "show-us"), frames, median, _, _, longest] => {
+                let part = part.trim_end_matches("-us");
+                for (name, value) in [("timed", frames), ("median-us", median), ("longest-us", longest)] {
+                    counts.insert(format!("{part}-{name}"), value.parse().unwrap());
+                }
+            }
             other => panic!("unexpected line {other:?}"),
         }
     }
@@ -161,7 +167,7 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         // The channel carried placements and commits and nothing else: 64
         // bytes a placement, 42 a commit, after the commit that opened.
         assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
-        assert!(count("level-bytes") < 1024, "{tag}: six models are named in {} bytes", count("level-bytes"));
+        assert!(count("level-bytes") < 1024, "{tag}: eight models are named in {} bytes", count("level-bytes"));
         // The last commit was drawn, and frames in which nothing moved
         // were not committed. A worker that falls behind may skip to the
         // newest version, but never more than one at a time.
@@ -174,6 +180,12 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         assert!(count("median-us") > 0, "{tag}");
         assert!(count("median-us") <= count("p95-us") && count("p95-us") <= count("p99-us"), "{tag}");
         assert!(count("p99-us") <= count("longest-us"), "{tag}");
+        // A frame's time is its drawing and its handing over, and no more.
+        for part in ["draw", "show"] {
+            assert_eq!(count(&format!("{part}-timed")), count("timed"), "{tag}");
+            assert!(count(&format!("{part}-longest-us")) <= count("longest-us"), "{tag}");
+        }
+        assert!(count("draw-median-us") > 0, "{tag}");
         assert!(count("commits") > 60 && count("commits") < 300, "{tag}: {} commits", count("commits"));
         // Physics: everything dynamic came to rest on what is under it. The
         // ball's radius is 0.5; crate-a is 1 tall and crate-b 0.75.
@@ -399,8 +411,16 @@ fn the_course_is_timed_to_its_goal_and_only_a_better_time_replaces_the_best() {
     let cooked = bundle(&dir.0);
     let saves = dir.0.join("saves");
     let (to_goal, away) = (dir.0.join("goal.input"), dir.0.join("away.input"));
-    // The goal is down and to the left of where the ball lands.
-    std::fs::write(&to_goal, "60 press left\n60 press down\n").unwrap();
+    // The goal is down and to the left of where the ball lands, with a
+    // wall across the straight line to it. The way round: left past the
+    // wall's end, stopped by an equal push back, then down over the ramp.
+    let straight = dir.0.join("straight.input");
+    std::fs::write(&straight, "60 press left\n60 press down\n").unwrap();
+    std::fs::write(
+        &to_goal,
+        "60 press left\n128 release left\n128 press right\n196 release right\n196 press down\n",
+    )
+    .unwrap();
     std::fs::write(&away, "60 press right\n150 release right\n").unwrap();
     let number = |lines: &[Vec<String>], name: &str| -> Option<u64> {
         lines.iter().find(|l| l[0] == name).map(|l| l[1].parse().unwrap())
@@ -416,14 +436,37 @@ fn the_course_is_timed_to_its_goal_and_only_a_better_time_replaces_the_best() {
     assert_eq!((number(&missed, "goal"), number(&missed, "goal-missed"), number(&missed, "best")), (None, Some(1), None));
     assert_eq!(kept(), None);
 
+    // Nor does the straight line get there: the wall turns the ball away.
+    afresh();
+    let blocked = play_saving(&cooked, &saves, "400", &straight);
+    assert_eq!((number(&blocked, "goal"), number(&blocked, "goal-missed")), (None, Some(1)));
+    assert_eq!(kept(), None);
+
     afresh();
     let first = play_saving(&cooked, &saves, "400", &to_goal);
     let steps = number(&first, "goal").expect("the ball reached the goal");
-    // Seven metres from rest under the push: seconds, not a step or two,
-    // and before the play ended.
+    // Ten metres with a stop on the way: seconds, not a step or two, and
+    // before the play ended.
     assert!(steps > 60 && steps < 340, "{steps} steps");
     assert_eq!(number(&first, "best"), Some(steps));
     assert_eq!(kept(), Some(format!("steps {steps}\n")));
+
+    // The action button starts the course again: after a false start it
+    // is pressed, and the same route, begun as long after the restart as
+    // it was after the level opened, takes exactly as long. Held on, it
+    // restarts once.
+    let restarted = dir.0.join("restart.input");
+    std::fs::write(
+        &restarted,
+        "60 press left\n100 release left\n150 press action\n170 release action\n\
+         210 press left\n278 release left\n278 press right\n346 release right\n346 press down\n",
+    )
+    .unwrap();
+    afresh();
+    let again = play_saving(&cooked, &saves, "550", &restarted);
+    assert_eq!(number(&again, "restarts"), Some(1));
+    assert_eq!(number(&again, "goal"), Some(steps));
+    assert_eq!(number(&first, "restarts"), None);
 
     // The same play again ties: the best stands. A better time on record
     // is not replaced by a worse play, and a worse one is.

@@ -217,21 +217,31 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::AddressSpaceFlush),
     not_yet(Method::ThreadConfigure),
     row(Method::ThreadSetSpace, Use, &[Slot(Use)]),
-    not_yet(Method::ThreadSetIpcBuffer),
-    not_yet(Method::ThreadSetFaultEndpoint),
+    row(Method::ThreadSetIpcBuffer, Use, &[Slot(Use)]),
+    // The address, from the thread's own root CNode, of the endpoint
+    // capability its faults are reported through, or all ones for
+    // none. It is kept as a number and looked up at each fault.
+    row(Method::ThreadSetFaultEndpoint, Use, &[Value]),
     not_yet(Method::ThreadSetTimeoutEndpoint),
     not_yet(Method::ThreadSetPriority),
     row(Method::ThreadBindSchedContext, Use, &[Slot(Use)]),
-    not_yet(Method::ThreadBindNotification),
+    row(Method::ThreadBindNotification, Use, &[Value]),
     row(Method::ThreadResume, Use, &[]),
     row(Method::ThreadSuspend, Use, &[]),
-    not_yet(Method::ThreadReadRegisters),
-    not_yet(Method::ThreadWriteRegisters),
+    // No words: the registers are the first words of the caller's
+    // message buffer, as many as the architecture's image has, read
+    // from there by the one call and written there by the other.
+    row(Method::ThreadReadRegisters, Use, &[]),
+    row(Method::ThreadWriteRegisters, Use, &[]),
     row(Method::ThreadSetRoot, Use, &[Slot(Use)]),
+    row(Method::ThreadReadFaults, Use, &[]),
+    row(Method::ThreadSetReserve, Use, &[Slot(Use)]),
     not_yet(Method::SchedContextConsumed),
     not_yet(Method::SchedContextYieldTo),
     row(Method::SchedContextUnbind, Use, &[]),
     // From, to, the rights to keep.
+    row(Method::ReplyMeeting, Use, &[]),
+    row(Method::ReplyLost, Use, &[]),
     row(Method::CNodeCopy, Use, &[Slot(Use), Index(Place), Mask]),
     row(
         Method::CNodeCopyOwner,

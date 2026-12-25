@@ -1,0 +1,52 @@
+si_cache (tests/si_cache.c, gfx1036 shaders) and the module checks, 2026-12-25.
+Old = e0d212cbc94c46dfd94758dfe4ef0740 (NC, no cache upkeep).
+New = 0166eaea854c96304b1d0c004cfaa237 (branch claude/rdna2-cache-isolation-unbuilt, c68eb3ca2).
+cache.sh KO INJECT runs si-cache on one attach.
+
+== old, inject 0
+PASS: 1 host writes reach the shader (1000 rounds run of 1000, 0 with stale words, first -1)
+PASS: 2 freed pages come back clean (300 rounds of 300 x 16 pages, 0 pages read not 0, first round -1)
+FAIL: 3 FEATURES_V1 has CACHE_ISOLATED (features 0x60)
+PASS: 4 a killed queue's dirty lines stay away (20 rounds of 20 x 16 pages, 0 pages read not 0, first round -1)
+FAIL: 5 a client killed in a reset leaves the GPU up (no gpu_resets_ok sysctl (old module?))
+
+== new (first build 4ad0fbba, without the KIQ fix), inject 0x40
+1, 2, 4 PASS; 3 FAIL (0x60)
+FAIL: 5 ... the device was given up
+recover: the GL2 flush after the reset failed  -> no KIQ: it was made only
+with the graphics queue. Fixed in c68eb3ca2 (rdna2_hq_kiq_ensure).
+
+== new 0166eaea, inject 0
+PASS: 1 host writes reach the shader (1000 rounds run of 1000, 0 with stale words, first -1)
+PASS: 2 freed pages come back clean (300 rounds of 300 x 16 pages, 0 pages read not 0, first round -1)
+PASS: 3 FEATURES_V1 has CACHE_ISOLATED (features 0xe0)
+PASS: 4 a killed queue's dirty lines stay away (20 rounds of 20 x 16 pages, 0 pages read not 0, first round -1)
+PASS: 5 a client killed in a reset leaves the GPU up (3 rounds of 3, parked 0)
+gpu_resets 3, gpu_resets_ok 3, gpu_dead 0, gl2_parked_pages 0
+recover: done in 282 / 284 / 285 ms
+
+== new 0166eaea, inject 0x40 (negative control)
+1, 2, 4, 5 PASS; 3 FAIL (features 0x60)
+The negative control does not fail 1, 2 and 4: on this APU these patterns
+show no stale or dirty line with the upkeep off, as on the old module.
+The checks show the upkeep breaks nothing; they do not show it is needed.
+
+== kchk.sh on new 0166eaea
+si_client_test 28 passed, 0 failed; cycle 4; SDMA stage 7 passed;
+si_contain exit 0 (copy=1, inject 16); power OK; gate RDNA4_DIRECT_GATE 10/10;
+sweep: all PASS except the three refused (half, msaa, primid) and
+tiled_colour, a stale binary in the kit: restaged, PASS.
+loader_graphics_depth_order 640x360:400, 8 runs: PASS.
+
+== old against new, alternating, 2 rounds each (cmp.sh, old-vs-new.txt)
+(invalid-all-old-module.txt: an earlier try in which the old module, copied
+under another name, never unloaded, so every round ran on it. Kept as
+evidence and not used.)
+depth order, 4 sizes x 8 runs: all 16 exact on both
+Ludus redraws (v50/v100, sun/no sun, 3 each): all 48 identical on both
+W3 small/medium/large, GPU median us (3 runs a round):
+  old r1  130/2066/2589   new r2  126/1974/2422
+  old r3  126/1981/2515   new r4  125/1975/2293
+Ludus scene pass:  old 1451 / 1498 us, new 1437 / 1460 us
+Ludus shadow pass: old 4394 / 4405 us, new 4499 / 4338 us
+The kernel ACQUIRE_MEM per IB costs nothing measurable.

@@ -462,8 +462,9 @@ impl SlotAt {
                 .checked_sub(SLOT_BITS)
                 .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
                 .ok_or(corrupt)?,
-            // A thread's body begins like a CNode of three slots: the
-            // kernel's own, its address space, its root CNode.
+            // A thread's body begins like a CNode of four slots: the
+            // kernel's own, its address space, its root CNode, its
+            // message buffer.
             ObjectType::Thread => u64::from(thread::SLOTS),
             // An endpoint's body begins with the kernel's own slot and
             // has no other.
@@ -487,8 +488,8 @@ impl SlotAt {
             .ok_or(corrupt)
     }
 
-    /// One of a thread's own two slots: `thread::SPACE` or
-    /// `thread::ROOT`. The index is the kernel's, never a user's.
+    /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`
+    /// or `thread::BUFFER`. The index is the kernel's, never a user's.
     ///
     /// # Errors
     /// `Corrupt` if `thread` is not a thread's header or has no such
@@ -994,24 +995,38 @@ impl SlotAt {
         let cap = word(m, self.0, slot::CAP)?;
         let kind = slot::KIND.get(cap);
         let is = |k: ObjectType| kind == u64::from(k.raw());
-        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode);
+        let raw = word(m, self.0, slot::HELD_BY)?;
+        // A frame capability keeps the record of its mapping in the
+        // same word. One that is a thread's message buffer says so
+        // with a bit of its own; without the bit the word is a
+        // mapping's or nothing, whatever else it holds.
+        let buffer = is(ObjectType::Frame) && slot::HELD_BUFFER.get(raw) != 0;
+        if is(ObjectType::Frame) && !buffer {
+            return Ok(None);
+        }
+        let raw = if buffer {
+            crate::layout::ADDRESS.get(raw)
+        } else {
+            raw
+        };
+        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode) || buffer;
         let of_handler = is(ObjectType::Device) || is(ObjectType::Notification);
         if cap == 0 || !(of_thread || of_handler) {
             return Ok(None);
         }
-        let raw = word(m, self.0, slot::HELD_BY)?;
         if raw == 0 {
             return Ok(None);
         }
         let t = Header::from_link(m, keys, raw)?;
-        let (first, second) = match t.kind(m)? {
-            ObjectType::Thread if of_thread => (thread::SPACE, thread::ROOT),
-            ObjectType::IrqHandler if of_handler => (handler::DEVICE, handler::NOTIFICATION),
+        let own = match t.kind(m)? {
+            ObjectType::Thread if buffer => thread::BUFFER,
+            ObjectType::Thread if is(ObjectType::AddressSpace) => thread::SPACE,
+            ObjectType::Thread if is(ObjectType::CNode) => thread::ROOT,
+            ObjectType::IrqHandler if is(ObjectType::Device) => handler::DEVICE,
+            ObjectType::IrqHandler if is(ObjectType::Notification) => handler::NOTIFICATION,
             _ => return Err(corrupt),
         };
-        let first = Self::holding(m, t, first)?.ok_or(corrupt)?;
-        let second = Self::holding(m, t, second)?.ok_or(corrupt)?;
-        if self != first && self != second {
+        if self != Self::holding(m, t, own)?.ok_or(corrupt)? {
             return Err(corrupt);
         }
         Ok(Some(t))
@@ -1024,7 +1039,15 @@ impl SlotAt {
         if self.is_empty(m)? || Self::is_grant(m, self.0)? {
             return Err(Fault::Corrupt(self.0));
         }
-        set_word(m, self.0, slot::HELD_BY, thread.map_or(0, |t| t.at().raw()))
+        let kind = slot::KIND.get(word(m, self.0, slot::CAP)?);
+        let buffer = kind == u64::from(ObjectType::Frame.raw());
+        let link = match thread {
+            None => 0,
+            Some(t) => slot::HELD_BUFFER
+                .set(t.at().raw(), u64::from(buffer))
+                .ok_or(Fault::Corrupt(self.0))?,
+        };
+        set_word(m, self.0, slot::HELD_BY, link)
     }
 
     /// The thread whose revoke is in progress on the capability in this
@@ -1310,6 +1333,62 @@ mod tests {
 
     /// Review finding C-K3: a link that may dangle carries the birth
     /// stamp it was made for. Memory is used again; the stamp is not.
+    /// Review finding C-IPC-3: a frame capability in a CNode is no
+    /// thread's buffer whatever its mapping word holds. Only the bit
+    /// that says "a thread's buffer" has the word read as a thread's
+    /// link; without it no value of the word is a fault, and with it
+    /// a word that names no thread's own slot is one.
+    #[test]
+    fn only_the_buffer_bit_makes_a_frame_slot_a_threads() {
+        let (mut m, cnode) = world();
+        let s = SlotAt::in_cnode(&m, cnode, 2).unwrap().unwrap();
+        let frame = Header::create(
+            &mut m,
+            KEYS,
+            at(0x1f40),
+            NewHeader {
+                kind: ObjectType::Frame,
+                body: at(0x1000),
+                bits: 12,
+                parent: None,
+                born: 9,
+                device: false,
+                zeroed: true,
+            },
+        )
+        .unwrap();
+        let cap = CapWord {
+            object: frame,
+            kind: ObjectType::Frame,
+            rights: Rights::ALL,
+            zombie: false,
+            revoking: false,
+            device: None,
+        };
+        s.fill(&mut m, KEYS, cap, 0, 50).unwrap();
+        let word9 = s.at().word(slot::HELD_BY).unwrap();
+        let link = cnode.at().raw();
+        // Not mapped, with a table named and no access; with an
+        // index; with every access; with all of it at once.
+        for held in [
+            0,
+            link,
+            link | 1 << 55,
+            link | 1 << 52,
+            link | 2 << 52,
+            link | 3 << 52,
+            !(1 << 54),
+            0x1000,
+        ] {
+            m.store(word9, held).unwrap();
+            assert_eq!(s.holder(&m, KEYS), Ok(None), "{held:#x}");
+        }
+        // With the bit, the word must name a thread, and this slot
+        // must be that thread's.
+        m.store(word9, link | 1 << 54).unwrap();
+        assert_eq!(s.holder(&m, KEYS), Err(Fault::Corrupt(s.at())));
+    }
+
     #[test]
     fn a_link_that_may_dangle_finds_only_what_it_was_made_for() {
         let (mut m, cnode) = world();

@@ -1241,6 +1241,24 @@ impl<M: Mem> Kernel<M> {
     /// has loaded, is named in the caller's record, unless that core
     /// has been told already. So a call waits only for the threads it
     /// stopped itself (review finding C-K5b-4).
+    /// The core's own thread leaves it, with no record, if it can no
+    /// longer run there: at the end of a timer's interrupt that
+    /// ended a call, when the time that call had lent was the time
+    /// this thread ran on. The lender's deadline is kept on the core
+    /// the lent time is on, so this is the core that runs it (kernel
+    /// spec §6.2, review finding C-L-1).
+    pub(crate) fn own_stops<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        if let Some(r) = self.run_of(block)? {
+            if !self.still_runs(core, r)? {
+                self.set_run(block, None)?;
+                hw.load_root(&self.mem, core, None);
+                self.left_core(r.thread)?;
+            }
+        }
+        Ok(())
+    }
+
     fn stop_others(&mut self, caller: u32) -> Result<(), Fault> {
         for core in self.telling() {
             if core == caller {
@@ -1341,6 +1359,10 @@ impl<M: Mem> Kernel<M> {
             root: self.stamped(root)?,
         };
         self.set_run(block, Some(run))?;
+        // Lenders' deadlines follow the thread that has their time.
+        if let Some(s) = thread.sched(&self.mem, self.keys)? {
+            self.lenders_follow(s, core)?;
+        }
         // The registers of whatever ran here before are saved to its
         // thread, and this thread's are loaded.
         match self.registers_of(block)? {
@@ -1615,13 +1637,15 @@ impl<M: Mem> Kernel<M> {
         self.step_from = 0;
         let result = call(self, hw);
         // Threads that other cores run and that this call leaves
-        // unable to run there are told to stop.
-        let result = match result {
-            Ok(progress) => self
-                .stop_others(core)
-                .map(|()| progress)
-                .map_err(Stop::from),
-            refused => refused,
+        // unable to run there are told to stop. They are looked for
+        // after a refused call as well: a refused call has changed
+        // nothing, so it finds none, and one that did find some is
+        // the kernel's own fault, caught below ("no refusal follows
+        // a removal") and not left as a thread that runs on untold
+        // (review findings C-L-10, C-L-11).
+        let result = match (result, self.stop_others(core)) {
+            (Err(Stop::Fault(fault)), _) | (_, Err(fault)) => Err(Stop::Fault(fault)),
+            (result, Ok(())) => result,
         };
         self.caller = None;
         if matches!(result, Err(Stop::Fault(_))) {

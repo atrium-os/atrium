@@ -182,8 +182,10 @@ fn main() -> std::process::ExitCode {
         let p = map as *mut f32;
         // pos.x, pos.y, r, g, b
         let verts: [[f32; 5]; 2] = [
-            [-0.9, 0.0,  1.0, 0.0, 0.0], // left, red
-            [ 0.9, 0.0,  0.0, 0.0, 1.0], // right, blue
+            // On pixel-centre rows and columns: a line along a pixel edge
+            // lights whichever side the diamond-exit rule picks.
+            [-1.0, 0.125, 1.0, 0.0, 0.0], // left, red
+            [ 1.0, 0.125, 0.0, 0.0, 1.0], // right, blue
         ];
         let mut i = 0;
         for v in verts { for f in v { p.add(i).write_unaligned(f); i += 1; } }

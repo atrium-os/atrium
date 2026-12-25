@@ -1111,6 +1111,14 @@ pub struct MountSources {
     /// plugin's jail (`/home/*/.atrium/workspaces/*/work`, dev-tools.md §3.8).
     #[serde(default)]
     pub ro_patterns: Vec<String>,
+    /// ★ Directories of per-jail doors (`portcullis-doors`): a jail may mount,
+    /// read-only and when it is created, exactly `<dir>/<its own name>`, the
+    /// directory holding the socket made for it alone. Nothing below one of
+    /// these is a mount source in any other way, for any other jail or at
+    /// run time, whatever the lists above say: the service behind a door
+    /// takes whoever connects through it to be that jail.
+    #[serde(default)]
+    pub own_door_dirs: Vec<String>,
     /// ★ The largest tmpfs any jail may mount, in MiB, and the size given to
     /// one that does not ask. tmpfs is RAM-backed and was mounted with no
     /// options at all, so every tmpfs jaild created could grow until the
@@ -1539,6 +1547,11 @@ pub struct AppsPolicy {
     /// the owner's app folders (Sheets).
     #[serde(default)]
     pub recovery_writers:          Vec<String>,
+    /// The IDEs (apps with `workspace-exec`, by id) whose jail may mount a
+    /// workspace's `work` (`~/.atrium/workspaces/<name>/work`) read-write:
+    /// portcullisd mounts the one the person picked (homes.md §5.3).
+    #[serde(default)]
+    pub workspace_writers:         Vec<String>,
 }
 
 
@@ -1659,6 +1672,19 @@ mod tests {
         for need in ["fork", "wait4", "execve", "ptrace", "ktrace", "procctl"] {
             assert!(dev.split(',').any(|s| s == need), "develop lacks {need}");
         }
+        // The GPU executor starts its bundled compiler and nothing more: no
+        // tty control, no network families beyond unix.
+        let gx = p.sysfil.resolve("gpu-executor").unwrap();
+        let gxs = gx.syscalls.unwrap();
+        for need in ["rfork", "wait4", "execve", "cap_enter"] {
+            assert!(gxs.split(',').any(|s| s == need), "gpu-executor lacks {need}");
+        }
+        for never in ["ptrace", "ktrace", "procctl", "setsid"] {
+            assert!(!gxs.split(',').any(|s| s == never), "gpu-executor allows {never}");
+        }
+        assert_eq!(gx.families.as_deref(), Some("unix"));
+        let renderer = p.sysfil.resolve("renderer").unwrap().syscalls.unwrap();
+        assert!(!renderer.split(',').any(|s| s == "rfork"), "renderer may fork");
         let term = p.sysfil.resolve("terminal").unwrap().syscalls.unwrap();
         for need in ["fork", "vfork", "wait4"] {
             assert!(term.split(',').any(|s| s == need), "terminal lacks {need}");
@@ -2509,6 +2535,7 @@ mod kani_proofs {
                 rw_owned_patterns: vec![],
                 ro_subtrees: vec![],
                 ro_patterns: vec![],
+                own_door_dirs: vec![],
                 max_tmpfs_mb: 256,
             },
             devfs_rulesets: DevfsRulesets {
@@ -2552,6 +2579,7 @@ mod kani_proofs {
                 class_rw_subtrees: vec![],
                 files_writers: vec![],
                 recovery_writers: vec![],
+                workspace_writers: vec![],
             },
             resource_control: ResourceControl::default(),
             mlock: MlockPolicy::default(),

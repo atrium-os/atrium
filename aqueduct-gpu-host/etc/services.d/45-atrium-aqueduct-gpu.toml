@@ -20,7 +20,7 @@ enabled       = true
 name          = "atrium-aqueduct-gpu"
 path          = "/var/lib/atrium/jails/aqueduct-gpu"
 children_max  = 0
-devfs_ruleset = 0
+devfs_ruleset = 38   # atrium_gpu_broker: basics + the GPU's control node (uid 65014, 0600)
 
 [[mounts]]
 source = "/libexec"

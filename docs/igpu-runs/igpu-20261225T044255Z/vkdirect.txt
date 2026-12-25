@@ -1,0 +1,46 @@
+connected to /tmp/rdna4-broker.sock (backend=BackendId { vendor: Amd, generation: 4609 }, caps=0x3fff0ee)
+PASS W1: vector add (16384 f32s, 256x64 threads, bit-exact)
+PASS W2: cross-submit residency + push constants + NumWorkgroups
+PASS W3: GPU FillBuffer + LDS reduction + OpControlBarrier + OpAtomicIAdd (sum=36856)
+PASS W4: UBO StorageClass::Uniform + OpMatrixTimesVector (256 mat4*vec4)
+PASS W5: descriptor-table ABI with 10 SSBOs (9 inputs + 1 output)
+Error: validation error on op 0x0200 (resource None): sync.wait failed (device lost): Input/output error (os error 5)
+gate exit 1
+--- broker log (tail)
+[2026-12-25T04:46:23Z WARN  aqueduct_gpu_host::broker] broker: workers are NOT confined (AQUEDUCT_GPU_WORKER_LAUNCHER=unconfined)
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host::broker] broker: listening on /tmp/rdna4-broker.sock
+[2026-12-25T04:46:23Z WARN  aqueduct_gpu_host::broker] broker: GpuCtl client_open(uid=0) failed (No such file or directory (os error 2)); worker will open device directly before Capsicum
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu1 (pid 1414)
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4609
+[2026-12-25T04:46:23Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T04:46:24Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+--- dmesg
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its VM faulted; 1 job(s) failed (60)
+recover: the graphics queue would not stop or reset; resetting GFX under 3 open compute queue(s)
+psp: DESTROY_TMR: done, status 0
+psp: rings destroyed (C2PMSG_64 0x80030000)
+smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+psp: rings destroyed (C2PMSG_64 0x80030000)
+psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+psp: 12 images loaded
+psp: AUTOLOAD_RLC: done, status 0
+hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+recover: done in 306 ms (reset 1); unlanded work fails with EIO, queues run on
+unloaded

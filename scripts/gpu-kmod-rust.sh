@@ -25,7 +25,7 @@ LLVM="${LLVM:-$LLVM_DEF}"
 KERNCONF="${KERNCONF:-ATRIUM-NODEBUG}"
 TOOLCHAIN="${TOOLCHAIN:-nightly-2025-07-23}"
 DRV="$ROOT/atrium-gpu-amd"
-OUT="$DRV/out/$TARGET-$KERNCONF"
+OUT="${OUT:-$DRV/out/$TARGET-$KERNCONF}"
 NM=/usr/lib/llvm-$LLVM/bin/llvm-nm
 L=/usr/lib/llvm-$LLVM/bin
 
@@ -47,10 +47,15 @@ build() {
     # -DKERNFAST does not notice changed make variables; start the gpu
     # module's objdir afresh (the Rust objects are the slow part anyway).
     [ -d "$mdir/gpu" ] && rm -rf "$mdir/gpu"
+    # RDNA2_SELFTEST=yes builds rdna2 with its GL2 self-test (never ship
+    # it); its objdir goes too, so the flag never carries into the next
+    # build.
+    [ -d "$mdir/rdna2" ] && rm -rf "$mdir/rdna2"
     make_py -j"$(nproc)" buildkernel KERNCONF="$KERNCONF" -DKERNFAST -DWITHOUT_CLEAN \
         LOCAL_MODULES_DIR="$DRV" LOCAL_MODULES="base gpu display rdna2" \
         MODULES_OVERRIDE= WITHOUT_CTF=yes \
-        ATRIUM_BUILD_ID="$(sh "$DRV/build-id.sh")"
+        ATRIUM_BUILD_ID="$(sh "$DRV/build-id.sh")" \
+        RDNA2_SELFTEST="${RDNA2_SELFTEST:-no}"
     mkdir -p "$OUT"
     for m in base/atrium_gpu_amd_pci gpu/atrium_gpu_amd display/atrium_gpu_amd_display rdna2/atrium_gpu_amd_rdna2; do
         [ -f "$mdir/$m.ko" ] || { echo "no $mdir/$m.ko" >&2; exit 1; }
@@ -67,6 +72,24 @@ build() {
         "$NM" "$OUT/atrium_gpu_amd_rdna2.ko" | grep -q " [tT] $s\$" \
             || { echo "atrium_gpu_amd_rdna2.ko: $s missing" >&2; exit 1; }
     done
+    if "$NM" "$OUT/atrium_gpu_amd_rdna2.ko" | grep -q " [tT] rdna2_gl2_selftest\$"; then
+        [ "${RDNA2_SELFTEST:-no}" = yes ] \
+            || { echo "atrium_gpu_amd_rdna2.ko: the self-test is in a shipped build" >&2; exit 1; }
+        echo "atrium_gpu_amd_rdna2.ko: SELF-TEST BUILD, never ship it"
+    elif [ "${RDNA2_SELFTEST:-no}" = yes ]; then
+        echo "atrium_gpu_amd_rdna2.ko: the self-test is missing" >&2; exit 1
+    fi
+    # A kmod links as a relocatable object, so a symbol it should define
+    # (a deleted function) is refused only at kldload. The kernel exports
+    # no amd_/rdna2_/atrium_ names: each one a module leaves undefined must
+    # be defined by one of these modules (atrium_gpu_amd uses the pci one's).
+    defs=$(for k in "$OUT"/*.ko; do "$NM" --defined-only "$k" | awk '$2 ~ /^[TtDdBbRr]$/ {print $3}'; done | sort -u)
+    for k in "$OUT"/*.ko; do
+        u=$("$NM" -u "$k" | awk '{print $2}' | grep -E '^(amd_|rdna2_|atrium_)' | sort -u \
+            | comm -23 - "$(printf '%s\n' "$defs" > "$OUT/.defs"; echo "$OUT/.defs")" || true)
+        [ -z "$u" ] || { echo "$(basename "$k"): undefined: $u" >&2; rm -f "$OUT/.defs"; exit 1; }
+    done
+    rm -f "$OUT/.defs"
     ls -l "$OUT"
 }
 

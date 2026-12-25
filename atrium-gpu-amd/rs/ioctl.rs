@@ -93,6 +93,11 @@ static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct BrokerPriv {
     dev: Dev,
     lease_id: u64,
+    /// Who opened the node, and whether for writing. Opening it is devfs's
+    /// own owner/mode check, so the opener is the node's owner (or root):
+    /// that uid may mint clients through this fd (ABI §4.1, minted profile).
+    opener_ruid: u32,
+    opened_rw: bool,
 }
 
 unsafe impl Send for BrokerPriv {}
@@ -669,13 +674,22 @@ fn broker_sched_dispatch(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amd_rs_ctl_open(
     dev: *mut cdev,
-    _oflags: c_int,
+    oflags: c_int,
     _devtype: c_int,
     _td: *mut thread,
 ) -> c_int {
     let dev = unsafe { Dev::from_cdev(dev) };
     let lease_id = NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed);
-    errno(set_cdevpriv(Box::new(BrokerPriv { dev, lease_id }, M_WAITOK)))
+    let opener_ruid = dev.cur_ruid();
+    let opened_rw = oflags & bindings::FWRITE as c_int != 0;
+    errno(set_cdevpriv(Box::new(BrokerPriv { dev, lease_id, opener_ruid, opened_rw }, M_WAITOK)))
+}
+
+/// May the caller mint a client through this control fd? With `PRIV_DRIVER`,
+/// yes. Otherwise only the uid that opened the node for writing (its owner
+/// by devfs's check): a ctl fd passed to another uid carries nothing.
+fn may_mint(dev: Dev, bp: &BrokerPriv, priv_err: c_int) -> bool {
+    priv_err == 0 || (bp.opened_rw && bp.opener_ruid == dev.cur_ruid())
 }
 
 #[unsafe(no_mangle)]
@@ -687,7 +701,9 @@ pub unsafe extern "C" fn amd_rs_sched_open(
 ) -> c_int {
     let dev = unsafe { Dev::from_cdev(dev) };
     let lease_id = NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed);
-    errno(set_cdevpriv(Box::new(BrokerPriv { dev, lease_id }, M_WAITOK)))
+    // The sched node never mints (amd_rs_sched_ioctl refuses CLIENT_OPEN).
+    let bp = BrokerPriv { dev, lease_id, opener_ruid: u32::MAX, opened_rw: false };
+    errno(set_cdevpriv(Box::new(bp, M_WAITOK)))
 }
 
 /// The scoped compositor/display-broker scheduler & responsiveness control node
@@ -730,21 +746,33 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
     _td: *mut thread,
 ) -> c_int {
     let dev = unsafe { Dev::from_cdev(dev) };
-    // The node is root 0600, but an open fd can be passed on: every call checks the caller's
-    // privilege, so a ctl fd handed to an unprivileged process carries nothing (ABI 2.3 §4.1).
+    // An open fd can be passed on: every call checks the caller, so a ctl fd handed to
+    // another process carries nothing (ABI §4.1). Minting a client (CLIENT_OPEN) is the
+    // broker's, the node's owner (`may_mint`); everything else needs PRIV_DRIVER.
+    // SAFETY: plain call on curthread.
     let priv_err = unsafe { sys::amd_rs_priv_driver() };
-    if priv_err != 0 {
-        return priv_err;
-    }
     // SAFETY: the kernel's argument buffer for this command.
     let mut data = unsafe { IoctlData::from_raw(cmd, data) };
-    match with_cdevpriv(|bp: &BrokerPriv| match broker_sched_dispatch(dev, bp, cmd, &mut data) {
+    match with_cdevpriv(|bp: &BrokerPriv| {
+        // QUERY_CAPS is read-only: the minting owner reads the feature bits
+        // (CLIENT_OWNER_UID, RESET_CHARGED, ...) before it asks for a descriptor.
+        if cmd == sys::ATRIUM_RS_IOC_CLIENT_OPEN || cmd == sys::ATRIUM_RS_IOC_QUERY_CAPS {
+            if !may_mint(dev, bp, priv_err) {
+                return if priv_err != 0 { priv_err } else { EPERM.as_c_type() };
+            }
+        } else if priv_err != 0 {
+            return priv_err;
+        }
+        match broker_sched_dispatch(dev, bp, cmd, &mut data) {
         Some(rc) => rc,
         None => match cmd {
             // Recover a wedged engine: the reset's prepare hook stops every queue, which fails
             // the completions they owed (waiters get EIO, not a timeout); GPUVM page tables
             // survive, so open VMs and BOs stay valid.
             sys::ATRIUM_RS_IOC_GPU_RESET => errno(dev.gpu_reset()),
+            sys::ATRIUM_RS_IOC_QUERY_CAPS => with_arg(&mut data, |a: &mut sys::atrium_gpu_caps_query| {
+                errno(query_caps(dev, a))
+            }),
             sys::ATRIUM_RS_IOC_POWERGATE => {
                 with_arg(&mut data, |a: &mut sys::atrium_gpu_powergate| errno(dev.powergate(a)))
             }
@@ -771,6 +799,7 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
             }
             _ => ENOTTY.as_c_type(),
         },
+        }
     }) {
         Ok(e) => e,
         Err(e) => e.as_c_type(),
@@ -778,11 +807,14 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
 }
 
 fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
-    let allow_mask = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF) as u32;
+    // OWNER_UID is accepted and not used yet here (accounts are per jail).
+    let allow_mask = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES
+        | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF
+        | sys::ATRIUM_GPU_CLIENT_OWNER_UID) as u32;
     if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>()
         || a.flags & !allow_mask != 0
         || a.jail_id < 0
-        || a._pad != 0
+        || (a.flags & sys::ATRIUM_GPU_CLIENT_OWNER_UID as u32 == 0 && a.owner_uid != 0)
     {
         return Err(EINVAL);
     }

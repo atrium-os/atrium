@@ -140,8 +140,10 @@ struct cdevsw atrium_amd_cdevsw = {
 /*
  * /dev/atrium-gpuNctl — device-wide control (isolation break 5, review §A2.4).
  * Reset, scheduler weights and power gating affect every client, so they are
- * not on the client node at all: the control node is root-only and no jail's
- * devfs ruleset unhides it. Only the compositor's broker holds it.
+ * not on the client node at all: the control node is root-only (or the GPU
+ * broker's user's, by a devfs rule) and no app jail's devfs ruleset unhides
+ * it. Only the broker holds it; its opener may CLIENT_OPEN, the rest needs
+ * PRIV_DRIVER (ABI §4.1).
  */
 struct cdevsw atrium_amd_ctl_cdevsw = {
 	.d_version =	D_VERSION,

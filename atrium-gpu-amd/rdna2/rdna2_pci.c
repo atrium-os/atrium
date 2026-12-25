@@ -17,6 +17,8 @@
  * KM ring, TMR, microcode and RLC autoload (rdna2_psp.c).
  */
 #include "rdna2.h"
+#include "rdna2_fe.h"
+#include "rdna2_gc.h"
 
 #include <sys/sysctl.h>
 
@@ -337,6 +339,23 @@ power_sample_sysctl(SYSCTL_HANDLER_ARGS)
  * sysctl dev.atrium_gpu_amd_rdna2.N.recover: write 1, and the client
  * node's service task resets GFX under the open clients (rdna2_recover.c).
  */
+#ifdef RDNA2_SELFTEST
+/* gl2_selftest: write 1 to run rdna2_gl2test.c (root; client node on). */
+static int
+gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v = 0, err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL || v == 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	return (rdna2_gl2_selftest(sc));
+}
+#endif
+
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -353,6 +372,56 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/*
+ * priv_canary: SDMA0_PUB_DUMMY_REG0, a dummy register outside every range a
+ * client IB may write. Read it; root may write it, to show a landed write
+ * would be seen. The client-privilege check (si_privreg) has an IB write it
+ * and reads it back here: the value must not change.
+ */
+#define PRIV_CANARY	0x0051		/* GC segment 0 */
+
+static int
+priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = gc_r(sc, PRIV_CANARY);
+	rdna2_gfx_put(sc);
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	rdna2_gfx_get(sc);
+	gc_w(sc, PRIV_CANARY, v);
+	rdna2_gfx_put(sc);
+	return (0);
+}
+
+static int
+priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = sc->ip.gc.base[0] + PRIV_CANARY;	/* absolute dword */
+
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
+static int
+gfxoff_probe_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v = 0, err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL || v == 0)
+		return (err);
+	return (rdna2_gfxoff_probe(sc));
+}
+
 static int
 rdna2_detach(device_t dev)
 {
@@ -367,10 +436,13 @@ rdna2_detach(device_t dev)
 	if (sc->regs != NULL)
 		rdna2_sdma_stop(sc);
 	if (sc->regs != NULL)
+		rdna2_gq_stop(sc);
+	if (sc->regs != NULL)
 		rdna2_cp_stop(sc);
 	if (sc->regs != NULL)
 		rdna2_gmc_stop(sc);
 	rdna2_cp_free(sc);
+	rdna2_gq_free(sc);
 	rdna2_sdma_free(sc);
 	if (sc->regs != NULL)
 		rdna2_psp_stop(sc);
@@ -395,6 +467,10 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->inv_mtx);
 	if (mtx_initialized(&sc->sdma_mtx))
 		mtx_destroy(&sc->sdma_mtx);
+	if (mtx_initialized(&sc->gl2_mtx))
+		mtx_destroy(&sc->gl2_mtx);
+	if (lock_initialized(&sc->kiq_sx.lock_object))
+		sx_destroy(&sc->kiq_sx);
 	if (lock_initialized(&sc->smu_sx.lock_object))
 		sx_destroy(&sc->smu_sx);
 	return (0);
@@ -411,6 +487,8 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
 	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);
 	mtx_init(&sc->sdma_mtx, "rdna2 sdma", NULL, MTX_DEF);
+	mtx_init(&sc->gl2_mtx, "rdna2 gl2", NULL, MTX_DEF);
+	sx_init(&sc->kiq_sx, "rdna2 kiq");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
@@ -448,6 +526,7 @@ rdna2_attach(device_t dev)
 	rdna2_ip_print(sc, "GC", &sc->ip.gc);
 	rdna2_ip_print(sc, "PSP", &sc->ip.mp0);
 	rdna2_ip_print(sc, "SMU", &sc->ip.mp1);
+	rdna2_ip_print(sc, "SMUIO", &sc->ip.smuio);
 	rdna2_ip_print(sc, "SDMA", &sc->ip.sdma0);
 	rdna2_ip_print(sc, "MMHUB", &sc->ip.mmhub);
 	rdna2_ip_print(sc, "OSSSYS", &sc->ip.osssys);
@@ -465,10 +544,51 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
+#ifdef RDNA2_SELFTEST
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gl2_selftest", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    gl2_selftest_sysctl, "I", "write 1: move a written page between "
+	    "two VMs and count what GL2 kept (EIO: something was)");
+#endif
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_probe", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    gfxoff_probe_sysctl, "I", "write 1: read a GC register with GFXOFF "
+	    "allowed (bring-up probe; may hang an APU)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_allows", CTLFLAG_RD, &sc->gfxoff_allows, 0,
+	    "times GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
+	    "times GFX was held on again after GFXOFF was allowed");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    priv_canary_sysctl, "IU", "a dummy register no client IB may "
+	    "write (root may)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
+	    0, priv_canary_reg_sysctl, "IU", "its absolute dword offset");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_resets_ok", CTLFLAG_RD, &sc->gpu_resets_ok, 0,
+	    "of those, recoveries that succeeded (each with a GL2 flush)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_dead", CTLFLAG_RD, &sc->gpu_dead, 0,
+	    "the device was given up: client work fails until detach");
+	SYSCTL_ADD_ULONG(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gl2_parked_pages", CTLFLAG_RD, &sc->gl2_parked_pages,
+	    "freed client pages waiting for a GL2 flush");
 
 	/*
 	 * Stage 1 (kenv hw.atrium_rdna2.psp=N): 1 KM ring on the platform PSP
@@ -507,13 +627,41 @@ rdna2_attach(device_t dev)
 					device_printf(dev, "stage 3 GMC/IH: "
 					    "%s (%d)\n", err == 0 ? "done" :
 					    "failed", err);
+					/*
+					 * kenv hw.atrium_rdna2.gfx=1: the
+					 * graphics queue check (stage 9b).
+					 */
+					int gfx = 0;
+
+					TUNABLE_INT_FETCH("hw.atrium_rdna2.gfx",
+					    &gfx);
+					if (err == 0 && gfx) {
+						err = rdna2_gq_test(sc, gfx);
+						device_printf(dev, "gfx queue "
+						    "check (stage 9b): %s (%d)"
+						    "%s\n", err == 0 ? "passed" :
+						    "FAILED", err, err == 0 ?
+						    "; offered to clients" : "");
+						/* Clients get one if it ran. */
+						sc->gfx_offer = err == 0;
+						err = 0;
+					}
 					/* kenv hw.atrium_rdna2.client=1. */
 					TUNABLE_INT_FETCH(
 					    "hw.atrium_rdna2.client", &client);
 					if (err == 0 && client) {
 						copy_detect(sc);
+						int gfxoff = 0;
+
 						err = rdna2_fe_start(sc);
 						gmc = 1;	/* no self-tests */
+						/* kenv hw.atrium_rdna2.gfxoff=1. */
+						TUNABLE_INT_FETCH(
+						    "hw.atrium_rdna2.gfxoff",
+						    &gfxoff);
+						if (err == 0 && gfxoff)
+							(void)rdna2_gfxoff_start(
+							    sc);
 					}
 					if (err == 0 && gmc >= 2) {
 						err = rdna2_cp_test(sc,

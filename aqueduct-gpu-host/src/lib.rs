@@ -84,6 +84,7 @@ pub mod residency;
 pub mod resources;
 pub mod routing_backend;
 pub mod session;
+pub mod share;
 pub mod shader_annotate;
 pub mod shader_cache;
 pub mod shader_inspect;

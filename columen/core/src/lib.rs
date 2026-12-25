@@ -35,6 +35,7 @@ mod handle;
 mod irq;
 mod kernel;
 mod layout;
+mod lend;
 mod mem;
 mod notify;
 mod object;
@@ -65,6 +66,7 @@ pub use kernel::{
 pub use layout::{
     HEADER_BYTES, HEADER_WORDS, MAX_CORES, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS,
 };
+pub use lend::MAX_LEND_DEPTH;
 pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
 pub use notify::{Signalled, Waited};
 pub use object::{Irq, IrqState, Place, TrapPage, Waiting};

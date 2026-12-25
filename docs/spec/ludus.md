@@ -1035,10 +1035,367 @@ play is timed in simulation steps from the first step a direction is held
 until the ball's middle is within a metre of the goal's over the ground. The
 game prints `goal N` or `goal-missed 1`, plays a chime, and keeps the fewest
 steps in a second save, `best`, which only a better play replaces.
-`scripts/ludus-m2-check.sh` covers it (15 checks). Still to come: ramps and
-walls in the level, the timer and best time on the heads-up line, a restart
-key, and the goal pad in the guest gates' pictures (not yet rerun on a
-guest with the new level).
+The level also has a low `wall` across the straight line to the goal and a
+tilted `ramp` on the way round it, both fixed boxes; the straight push is
+checked to miss and the route round to arrive. The action button (space)
+starts the course again: the ball goes back where the level put it, at rest,
+and the clock is unstarted; a held button restarts once. With a window, the
+heads-up line adds the clock (`time 3.2 s`, then `done 3.7 s`) and the best
+time. A play that restarts keeps the best of its attempts.
+`scripts/ludus-m2-check.sh` covers all of it (15 checks). The launched
+game's manifest carries the Game Mode hint (`[app] category = "game"`).
+
+Guest run on 2026-12-24 at `fd92d53` (`cloud-vm.sh test ludus-sound`, a
+disposable amd64 guest on girivs-ubuntu, software adapter): 12 host checks
+and 26 in the guest, all ok, with `screen ok`, `launch ok` and `sound ok`.
+The wall and the ramp are in the launched window's picture and the heading
+read `Ludus yard  ball +2.2 m  time 3.5 s`. The worker's frame times in the
+three plays had medians of 16.4, 16.7 and 16.7 ms and a longest frame of
+about 2 s each (its first frame, or the scripted pause; not yet told apart).
+Those are a software adapter's times in a 4-processor guest on a busy host.
+The scripted guest play does not go to the goal, so no guest check covers
+reaching it yet; Game Mode itself was not switched on (it needs a window
+manager, a full-screen window and the person's consent).
+
+### 9.10 M4: the worker jails on Atrium's own driver
+
+`sh scripts/cloud-vm.sh test ludus-driver` is the guest gate of §9.8 with one
+thing changed: the workers draw with Atrium's own Vulkan driver, not the
+packaged software one. It needs no GPU, because the executor behind the
+driver is its CPU backend (§9.4a); what it proves is the path, not a speed.
+
+- **The worker's bundle** carries the Vulkan loader, `libatrium_vk_icd.so`
+  and its manifest file: 3.8 MB, against about 136 MB with the software
+  driver and what it loads. The driver needs only the base system's C,
+  thread and maths libraries.
+- **The worker's manifest** asks for `graphics = "vulkan-socket"`, which
+  mounts the driver's socket directory read-only and nothing else. A worker
+  has nobody to prompt, so the system grants it
+  (`portcullis policy grant --system`).
+- **The GPU broker** (`aqueduct-gpu-host --transport broker`) runs as
+  `_aqueduct-gpu` and reads nothing from a client: each connection gets an
+  executor of its own, a one-shot jail of `org.atrium.aqueduct.gpu` from
+  portcullisd running as `_aqueduct-gpu-app`, with the shader compiler
+  beside it and no disk cache. So a game's renderer and another game's
+  renderer never share an executor.
+
+Run on 2026-12-24 at `4d54d4a`, a disposable amd64 guest on girivs-ubuntu:
+12 host checks and 29 in the guest, all ok. All four workers (the supervised
+pair and the two that limend started for the launched game) reported the
+adapter `atrium-vk-icd (software:2)`; the broker started four executors, two
+for uid 65011 and two for the per-instance uid 50014, and each ended cleanly
+with its worker. The pictures and the sound verdict are as with the software
+driver (`screen ok`, `launch ok`, `sound ok`).
+
+Frame times were a median of about 165 ms and a 95th percentile of about
+2.2 s in each play: one run, CPU drawing, a loaded host, so not a
+measurement. The 2 s figure is too regular to be load: the software driver
+showed the same 2 s once a play (§9.9), and here it is one frame in twenty.
+It was the jail's CPU limit. The gate gave every jail `cpu = 100`, one
+processor's worth, and the CPU backend draws a frame on every processor.
+rctl's `pcpu` limit does not slow a process that is over its share: once a
+second the kernel stops it until its average falls back under the limit.
+So the executor drew a frame or two and then stood still for a second or
+two. The same run without jails on the host had a median of 112 ms and a
+longest frame of 134 ms. The gate now gives the jails that draw (the worker
+and the executor) the machine's whole share, and games keep `cpu = 100`.
+
+Run again on 2026-12-24 at `7ed0c16`, 12 and 29 checks ok, host load 2.5 to
+5.1. To see where a frame's time goes, the worker keeps it in two parts,
+the drawing and the handing over to whoever shows it, and a play prints
+them as `draw-us` and `show-us` beside `frame-us` (microseconds; frames,
+median, 95th, 99th, longest):
+
+| Play | whole | drawing | showing |
+|---|---|---|---|
+| launched game | 179: 108 285, 116 377, 125 136, 220 559 | 103 507 median | 4 729 median, 6 475 longest |
+| launched again | 179: 108 829, 115 699, 122 845, 241 102 | 104 119 median | 4 720 median, 6 640 longest |
+| game B beside game A | 221: 108 007, 197 730, 248 277, 260 134 | 103 338 median | 4 700 median, 7 333 longest |
+
+One run on a CPU, so still not a product number. Game B's tail is two
+executors sharing four processors.
+
+Lifting the limit is not the answer for a shipped executor, whose manifest
+says `cpu = 100` so that one app's drawing cannot take the machine. So the
+executor keeps to its share instead (`aqueduct-gpu-host/src/share.rs`): a
+jailed worker reads `[resources] cpu` from its own bundle's manifest, which
+is its root, and the CPU backend draws with one thread for each whole
+processor the share covers, at least one. `--cpu-share PERCENT` states it by
+hand. The gate gives the executor `cpu = 200` and the worker `cpu = 100`
+again, and checks that every executor said two threads and that no frame of
+the launched game took a second.
+
+Run on 2026-12-24 at `fd3948b`: 12 host and 31 guest checks ok, host load
+1.1 to 2.9. Every executor said `cpu share 200%: drawing with 2 thread(s)`
+under `pcpu:deny=200`; workers and games ran under `pcpu:deny=100`. Frame
+medians were 180 ms (two threads, against 108 ms with four), 95th
+percentiles 185 to 207 ms, and the longest frame of any play 437 ms. Game B
+beside game A no longer has a tail (95th 187 ms): two executors of two
+threads fit four processors.
+
+Three things the first runs found, which any bundle of this kind will meet:
+Opifex installs no program a manifest does not name (the executor names its
+compiler in `[app].commands`); a capability on a one-shot worker needs a
+system grant; and a driver cross-linked with a program's start-up object
+cannot be opened by the loader, which then reports no driver at all (the
+host script now checks the library's shape).
+
+### 9.11 M4: Game Mode switched on for the game
+
+`sh scripts/cloud-vm.sh test ludus-gamemode` is the gate of §9.10 with one
+more play of the launched game, this time under the window manager
+(`forum-wm`) and the Game Mode daemon (`moderamend`). The game does nothing
+for it: its manifest says `category = "game"`, and that is a hint only
+([game-mode.md](game-mode.md) §2.3).
+
+The four checks, in order: Game Mode is off with no game on the screen; it
+stays off while the game plays in a window; it comes on by itself
+(`game-mode active (auto)`) when the game's window is made full screen as
+Super+F does; and it goes off when the game ends. The person's consent is
+the game's id in `game_mode_consented_hints` in their `forum.toml`.
+
+Run on 2026-12-24 at `7785aae`: 12 host and 35 guest checks ok.
+`moderamend` gave the lease to the game's jail and to its scene worker's
+jail, the one limend started for it. The play full screen is 1280x720 and
+ran at a median of 183 ms a frame on the CPU driver, longest 367 ms.
+
+What the run does not show is the lease doing anything. The guest runs the
+stock kernel, so there is no Laminar to take the weights (the gate points
+`moderamend` at a path that is not there), and memfed and praecod are not
+running; `moderamend` logged each of those as skipped or refused. Frame
+times with the lease are the same as without. That part belongs to a
+machine with our kernel, with the card run.
+
+Three things a session has that the gate had to supply, each found by a
+refused lease: `moderamend` takes a lease only from a peer that the launch
+registry lists as the session component `org.atrium.forum-wm` (the gate
+writes that line for an account of its own, standing in for portcullisd's
+session start); `moderamend` may ask portcullisd which jails run only with
+its `services.d` manifest installed; and neither refusal was logged by
+anyone. `forum-wm` now says once why a lease was refused.
+
+### 9.12 M4: the game in its jails on a GPU, through our own driver
+
+`sh scripts/cloud-vm.sh test ludus-igpu` is the gate of §9.11 with a GPU in
+the guest: the machine's integrated GPU (RDNA2, gfx1036), passed through
+with vfio. The guest is the same jail-stack image; after the unjailed
+checks it is rebooted once into Atrium's kernel (`ATRIUM-NODEBUG`, with its
+modules), Atrium's own kernel driver (`atrium_gpu_amd_rdna2.ko`) takes the
+GPU, and the gate runs. There is no Mesa on the path: the worker's Vulkan
+calls go through `atrium-vk-icd` to `aqueduct-gpu-host --backend
+rdna4-direct`, which compiles the three shaders with our compiler and
+draws on the GPU's graphics queue.
+
+Run on 2026-12-25 at `769081f` (the second of two runs): 12 host and 36
+guest checks ok. The launched game, in its jail, with its scene worker in a
+jail of its own, was drawn on the GPU in all three of its plays (adapter
+`atrium-vk-icd (amd:4609)`); the picture, the sound and the save are as on
+the CPU backend, and Game Mode came on full screen. Frame times in
+microseconds (frames; median, 95th, 99th, longest), host load about 2:
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched, 320x180 scene | 175: 13 533, 15 887, 17 322, 23 094 | 8 893 | 4 557 |
+| full screen, 1280x720 | 170: 13 408, 17 123, 18 222, 21 597 | 8 846 | 4 569 |
+| launched again | 178: 14 426, 17 028, 20 157, 23 697 | 9 670 | 4 636 |
+
+The first run's three plays had medians of 13 091, 13 192 and 13 062. So
+six plays in two guests agree on about 13 to 14 ms a frame, with no frame
+over 26 ms, against a median of about 180 ms on the CPU backend. The
+drawing part includes reading the frame back to the worker, and the
+showing part is the copy to the compositor, which composes on the CPU in
+this guest; neither is how a shipped frame will travel, so these are not
+product numbers either. Game Mode's lease still changes nothing here:
+the guest has our kernel now, but the gate does not yet point `moderamend`
+at Laminar.
+
+**The executor jailed (run of 2026-12-25 at `df6b9c8`, 12 host and 38 guest
+checks ok).** The two stand-ins of the first runs are gone:
+
+- **The GPU executor is a jail.** The iGPU driver has a control node
+  (`/dev/atrium-gpu0ctl`), which the broker's own user (`_aqueduct-gpu`)
+  owns; the gate gives it with `chown`, where a shipped system has a devfs
+  rule. With `AQUEDUCT_GPU_WORKER_DEVICE=minted` the broker mints a device
+  descriptor there for each client, accounted to the client's jail (read
+  from the socket's peer; a client in no jail gets none), and passes it
+  into the executor's jail at fd 3. The executor is the bundle
+  `org.atrium.aqueduct.gpu-direct` (entry `aqueduct-gpu-direct-worker`),
+  started through Portcullis as `_aqueduct-gpu-app`; it refuses to start
+  without the descriptor. Its jail's `/dev` has no GPU node, which the gate
+  lists while the game draws. Two generic pieces carry this: a system
+  worker rule may say `descriptors = N` (portcullis.md; named system
+  callers only, refused together with `caller_apps`), and the system call
+  class `gpu-device-executor` (a renderer plus `gpu-client`, the 19 driver
+  calls a client makes; both restricted, so the bundle has the system's
+  grant).
+- **The CPU executor has its own class.** `gpu-executor` (a renderer that
+  may start a child) replaces `terminal`; the pair of the first stage draws
+  under it with no denial.
+
+Frame times of that run, microseconds (frames; median, 95th, 99th,
+longest), with the host loaded by other work (load 3 to 9), so one run and
+not a measurement:
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched | 175: 18 032, 18 860, 19 531, 27 696 | 11 207 | 6 759 |
+| full screen, Game Mode | 166: 18 795, 39 481, 47 698, 52 744 | 11 898 | 6 701 |
+| launched again | 175: 13 646, 15 315, 16 600, 21 635 | 9 004 | 4 580 |
+
+**Which driver module those runs loaded is not known exactly.** Until
+`b47404b` the guest script also copied every module of the kernel's build
+tree into the guest, and that tree holds a GPU driver module of its own,
+whatever was last built there; it replaced the module the run named. So
+the runs of this section up to here drew on our driver, with a control
+node from the third on, but none is tied to one build of it. From
+`b47404b` the named module is the only GPU driver staged, the guest
+reports its checksum, and `LUDUS_IGPU_KMOD_MD5` pins it.
+
+**A run tied to one driver build (2026-12-25 at `36db2a4`, 12 host and 40
+guest checks ok).** The rdna2 module was pinned (`LUDUS_IGPU_KMOD_MD5`),
+and the guest read back md5 `5c89b79a45cfec9f5c27e541e87cfdbc`, the build
+of main's `41593ae4f`. Every mint asked for the broker's limits and was
+accounted to the client's jail (jails 8, 11 and 14). After the plays,
+`si_quota` on a descriptor minted the same way stopped at 2 address
+spaces, 4 queues and 16 buffers of 64 MiB with EDQUOT, and `si_privreg`
+passed both its cases: neither the client's own register write nor the
+one from a nested buffer claiming privilege landed. Frame times, host
+load about 3 (frames; median, 95th, 99th, longest, in microseconds):
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched | 176: 13 754, 14 709, 14 916, 22 764 | 9 073 | 4 662 |
+| full screen, Game Mode | 167: 13 829, 14 843, 17 266, 22 711 | 9 111 | 4 664 |
+| launched again | 174: 13 730, 14 554, 15 742, 22 156 | 9 102 | 4 604 |
+
+So the jailed executor costs nothing measurable against the first runs
+(about 13 to 14 ms a frame), in one run.
+
+What is still not as it will ship:
+
+- **Minted mode is for the gate only, for now.** Each minted descriptor
+  has limits the broker states (1 GiB of buffers, 4 queues, 2 address
+  spaces, 4096 objects). The broker mints for the client's jail and uid
+  together, and refuses to mint unless the driver reports that it charges
+  a reset to the client that caused it and keeps one account per client
+  jail (`FEAT_RESET_CHARGED`, `FEAT_ACCOUNT_PER_JAIL`). An executor whose
+  submission the driver holds back (`EBUSY`) waits and tries again for up
+  to 70 s; a mint that is held back is refused with that reason. The gate
+  checks that the driver stops at the limits (`si_quota`), that a client's
+  command buffer cannot write a privileged register, and that the reset
+  this costs is charged to that client, whose next queue is refused
+  (`si_privreg` on a minted descriptor: one pass, then `Device busy`).
+  The broker asks the control node for the driver's features before it
+  mints, so a driver that lacks them, or does not answer, is never asked
+  for a client; a client that is root, or whose uid cannot be read, gets
+  none either. Run at `c9dd578` on the driver of `6c2585ee0` (module md5
+  `a09c7c6b…`, read inside the guest): 13 host checks, 42 in the guest.
+  In that run a reset was caused on a playing game's own account
+  (`gpu-mint-exec JAIL:UID si-privreg` during a play that keeps the ball
+  rolling): the driver charged the game's jail and person, the executor
+  said it was held back, the game stood still for 60.02 s and then drew
+  to its end with all 2401 frames shown; a new client for that person was
+  refused meanwhile and another person's was not. After the gate an older
+  module (md5 `5c89b79a…`) was loaded and refused a mint by name. At
+  that time no shipped service used the minted device; the next item is
+  how it became the default.
+- **A game outlasts the driver's hold.** After a reset charged to a
+  game, the driver answers its executor's `QUEUE_SUBMIT` with `EBUSY`
+  for up to 60 s. Every limit on the way from the game to that call is
+  either longer than the hold or does not run during it:
+
+  | Where | Limit | During a hold |
+  |---|---|---|
+  | Game, waiting for its worker (`ludus-scene` `STALL`) | 90 s | waits; was 30 s, and the game ended (guest run igpu-13) |
+  | Worker, reading the game (`ludus-render` worker `STALL`) | 10 s per record begun | not running: the worker is in a draw |
+  | Worker, one pass (`PASS_TIMEOUT_NS`) | 30 s | not counted: the fence is asked for after the submit returns, and the executor answers at once |
+  | Vulkan client to executor (`aqueduct-gpu-client`) | none on the socket | blocks until the executor answers |
+  | Executor, a held submission (`wait_out_busy`) | 70 s, tries every 0.5 s | waits, then submits |
+  | Executor, a submission's fence (`WAIT_TIMEOUT_MS`) | 5 s | starts only once the submission is taken |
+  | Worker to compositor (`display` `WAIT`) | 10 s per exchange | no exchange in progress |
+  | limend, its scene worker | no heartbeat | nothing to miss |
+
+  The Vulkan client's 5 s waits are for binary semaphores and presenting,
+  which the worker does not use. A worker or executor that has really
+  gone closes its socket, and that ends the game at once whatever the
+  limit: on a build host the game ended 28 ms after its worker was killed.
+  A hold that a further charged reset lengthens past the executor's 70 s
+  ends the submission with the driver's refusal, and one that outlasts
+  the game's 90 s ends the play: accepted, since by then the game has
+  cost two resets within a minute and a half.
+- **The GPU by default, where it is proven.** The broker decides once,
+  at start, and no service file sets anything. It asks the control node
+  what the card is; a card in its list of proven ones (`PROVEN_GPUS`: the
+  Ryzen iGPU, family 4 device `0x1036`, alone) whose driver has both
+  isolation features gets device executors, and every other card, or no
+  card, gets the CPU executor with the reason logged. The R9700 is not in
+  the list: its `QUERY_CAPS` and reset accounting have never run. The
+  choice and its reason are in the file `drawing` beside the socket and
+  printed by `aqueduct-gpu-host --drawing`. `--worker-device minted|cpu`
+  (or `AQUEDUCT_GPU_WORKER_DEVICE`) overrides for a check; `minted` on an
+  unproven card is still refused by the feature test.
+- **Who is shown the control node.** devfs ruleset 38
+  (`atrium_gpu_broker`) shows `atrium-gpu0ctl`, mode 0600 owned by
+  `_aqueduct-gpu`, and nothing else of the GPU. jaild's policy pins it to
+  the jail `atrium-aqueduct-gpu`, its program and uid 65014; no other
+  ruleset reaches the node, and nothing in that jail runs as root.
+- **Doors: whose jail a client is.** A jailed broker cannot read a
+  client's jail from its pid, so it is not asked to. When Portcullis makes
+  a jail whose manifest has `graphics = "vulkan-socket"` or `"vulkan"`,
+  it makes a listening socket of that jail's own first, at
+  `/var/run/atrium-doors/aqueduct-gpu/<jail name>/aqueduct-gpu.sock`
+  (0600, the jail's exec uid; directories root's, checked to be real and
+  not writable by others), and the jail mounts that directory read-only at
+  `/atrium/sockets/aqueduct-gpu`. jaild accepts such a mount only for the
+  jail of that name (`own_door_dirs`; refusal `mount.source.door`), and
+  no other allowed source contains the doors. The broker dials
+  Portcullis (`Request::Doors`), which serves only `_aqueduct-gpu` from
+  the jail jaild reports as `atrium-aqueduct-gpu`, one subscriber at a
+  time, never the host; it is sent each door's listener with the jail's
+  id and uid, and later each new door and each revocation. A client's
+  jail and person are those of the door it connected through, and its
+  peer uid must equal the door's; a device is minted only for a door,
+  never for jail 0 or uid 0. The broker's shared socket is 0600 and gives
+  no device. A door closes before its jail is removed, and its executors
+  end with it.
+  Limits: a new subscription replaces the old set, so after Portcullis
+  restarts, jails started before it lose their GPU sessions; the broker
+  is written to under the doors' lock with a 2 s limit, so a stalled
+  broker can delay a launch by 2 s; a restarted broker is sent every
+  door again.
+  A door not yet bound to a jail holds its name for at most 60 s, so a
+  launch that failed without closing it cannot block the app for good.
+  jaild answers jail id 0 for a jail it starts a program in, so the door
+  is bound to the kernel's id for the jail's name; once jaild answers the
+  real id the two must agree (owed).
+- **Caches.** The broker also requires `FEAT_CACHE_ISOLATED` (bit 7, the
+  required set is `0xe0`): the driver lets no data cross between clients
+  through the GPU's caches. Only the rdna2 module with the cache upkeep
+  sets it. The driver's own checks have no negative control that fails
+  on a module without the upkeep; the broker's refusal of such a module
+  by its feature bits is what the gate shows.
+- **As run, the shipped configuration** (2026-12-25, `65764e0`, guest
+  run igpu-17 on rdna2 md5 `0166eaea…`, read in the guest): 13 host
+  checks, 52 in the guest. The broker was started by the service
+  supervisor from the shipped service file with nothing set, in its jail
+  as uid 65014, and said it draws on the GPU. Only its jail was shown
+  the control node, also during a play. An app's door was its uid's
+  alone and read-only in its jail; root at that door was refused with
+  the owner named; a host asker and a second asker were refused the
+  doors; a restarted broker was sent the door again within 2 s and
+  served it; jaild refused a jail of another name that mounted the door
+  (`mount.source.door`); the door went with its jail and the broker
+  closed it. Four plays each got an executor on a device minted for the
+  worker's jail through its door, and each door closed with its jail.
+  The reset charged to a playing game held it 60.4 s and it drew to its
+  end. The previous module (md5 `e0d212cb…`, features `0x60`) was
+  refused for lacking isolated caches. Frame medians 13.5 to 13.9 ms
+  (one run; not a measurement). Evidence on girivs-ubuntu:
+  `~/atrium-vm/evidence/ludus-2026-12-25/igpu-17/`; the two runs before
+  it (igpu-15, igpu-16) found the door faults fixed here.
+- **One graphics queue.** The iGPU driver gives out one at a time, so the
+  first stage's two games still draw on the CPU backend, and the launched
+  game's plays follow one another on the GPU.
 
 ## 10. Where it will not work
 

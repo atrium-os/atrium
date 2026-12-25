@@ -54,7 +54,7 @@ pub fn validate_create(
     for m in &req.mounts {
         if is_owned_mount(m, policy) {
             validate_owned_mount(m, req.exec.as_ref())?;
-        } else if !is_app_socket_mount(req, m, policy) && !is_class_mount(req, m, policy) {
+        } else if !is_own_door(req, m, policy) && !is_app_socket_mount(req, m, policy) && !is_class_mount(req, m, policy) {
             validate_mount(m, policy)?;
         }
         validate_tmpfs_owner(m, req.exec.as_ref())?;
@@ -622,10 +622,11 @@ fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(
             Err(_) => return refuse(),
         };
         let recovery = policy.apps.recovery_writers.iter().any(|a| a == app_id);
+        let ide = policy.apps.workspace_writers.iter().any(|a| a == app_id);
         for home in [format!("/home/{owner}"), format!("/usr/home/{owner}")] {
             let home = std::path::Path::new(&home);
             // In the home, or above it: only this app's own folders.
-            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) && !workspace_work(home, &src) {
+            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) && !(ide && workspace_work(home, &src)) {
                 return refuse();
             }
         }
@@ -634,8 +635,9 @@ fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(
 }
 
 /// `src` is exactly a workspace's `work` (`.atrium/workspaces/<name>/work`),
-/// which portcullisd mounts read-write into an IDE (`workspace-exec`) only
-/// after the person picked that workspace in it (homes.md §5.3). It is the
+/// which portcullisd mounts read-write into an IDE (`workspace-exec`, listed
+/// in `apps.workspace_writers`) only after the person picked that workspace
+/// in it (homes.md §5.3). It is the
 /// workspace's own tree, never one of the person's folders, and nothing above
 /// or beside it qualifies.
 fn workspace_work(home: &std::path::Path, src: &std::path::Path) -> bool {
@@ -1111,7 +1113,39 @@ fn is_app_socket_mount(req: &CreateJailRequest, m: &MountSpec, policy: &Policy) 
             .is_some_and(|n| policy.apps.sockets.iter().any(|s| s == n))
 }
 
+/// The directory of doors `source` is in or below, if any.
+fn door_dir<'p>(source: &str, policy: &'p Policy) -> Option<&'p str> {
+    policy.mount_sources.own_door_dirs.iter().map(|d| d.trim_end_matches('/')).find(|dir| {
+        !dir.is_empty() && (source == *dir || source.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
+/// This jail's own door: `<a doors directory>/<this jail's name>`,
+/// read-only. The name has passed `validate_name`, so it is one segment.
+fn is_own_door(req: &CreateJailRequest, m: &MountSpec, policy: &Policy) -> bool {
+    own_door_of(&req.name, m, policy)
+}
+
+/// Whether `m` is the door of the jail named `jail`.
+pub fn own_door_of(jail: &str, m: &MountSpec, policy: &Policy) -> bool {
+    m.kind == MountKind::RoNullfs
+        && !m.dest.is_empty()
+        && !m.dest.split('/').any(|seg| seg == "..")
+        && door_dir(&m.source, policy)
+            .and_then(|dir| m.source.strip_prefix(dir))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| !jail.is_empty() && name == jail)
+}
+
 fn validate_mount(m: &MountSpec, policy: &Policy) -> Result<(), JaildError> {
+    /* A door is its own jail's, mounted when that jail is made
+     * (`is_own_door`); no list or pattern lets anyone else have it. */
+    if door_dir(&m.source, policy).is_some() {
+        return Err(JaildError::PolicyViolation {
+            rule:   "mount.source.door",
+            detail: format!("{:?} is a jail's door: mounted only by the jail of that name, read-only, when it is created", m.source),
+        });
+    }
     /* dest is a path inside the jail's chroot. Reject `..` and
      * empty (we don't enforce absolute — relative is fine and
      * common). */
@@ -2511,6 +2545,37 @@ mod tests {
     }
 
     #[test]
+    fn a_door_is_mounted_only_by_the_jail_of_its_name() {
+        let mut p = load_sample_policy();
+        p.mount_sources.own_door_dirs = vec!["/var/run/atrium-doors/aqueduct-gpu".into()];
+        // Even a list that names the doors gives them to nobody else.
+        p.mount_sources.ro_patterns.push("/var/run/atrium-doors/aqueduct-gpu/*".into());
+        p.mount_sources.ro_paths.push("/var/run/atrium-doors/aqueduct-gpu".into());
+        p.mount_sources.rw_paths.push("/var/run/atrium-doors/aqueduct-gpu/other".into());
+        let mount = |src: &str, kind| MountSpec { noexec: true, source: src.into(), dest: "atrium/sockets/aqueduct-gpu".into(), kind, size_mb: None, owner: None };
+        let with = |src: &str, kind| {
+            let mut r = req_default();
+            r.mounts.push(mount(src, kind));
+            (r.name.clone(), validate_create(&r, &p))
+        };
+        let own = format!("/var/run/atrium-doors/aqueduct-gpu/{}", req_default().name);
+        with(&own, MountKind::RoNullfs).1.expect("a jail mounts its own door");
+        for (src, kind) in [
+            ("/var/run/atrium-doors/aqueduct-gpu/other".to_string(), MountKind::RoNullfs),
+            ("/var/run/atrium-doors/aqueduct-gpu/other".to_string(), MountKind::RwNullfs),
+            (own.clone(), MountKind::RwNullfs),
+            ("/var/run/atrium-doors/aqueduct-gpu".to_string(), MountKind::RoNullfs),
+            (format!("{own}/x"), MountKind::RoNullfs),
+            (format!("{own}/../other"), MountKind::RoNullfs),
+        ] {
+            let (name, got) = with(&src, kind);
+            assert!(matches!(got, Err(JaildError::PolicyViolation { rule: "mount.source.door", .. })), "{name} got {src} ({kind:?}): {got:?}");
+        }
+        // And never at run time, not even its own.
+        assert!(validate_mount_for_runtime(&p, &mount(&own, MountKind::RoNullfs)).is_err());
+    }
+
+    #[test]
     fn mount_ro_pattern_is_one_workspaces_work() {
         let mut p = load_sample_policy();
         p.mount_sources.ro_patterns = vec!["/home/*/.atrium/workspaces/*/work".into()];
@@ -3389,8 +3454,8 @@ mod tests {
             ("/home/alice/.atrium/apps", MountKind::RwNullfs, false),
             ("/home/alice/Projects", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps/../../Projects", MountKind::RwNullfs, false),
-            // A picked workspace's work (an IDE), and nothing near it.
-            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, true),
+            // A workspace's work: only for a listed IDE (below).
+            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/workspaces/w/work/sub", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/workspaces/w", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/workspaces", MountKind::RwNullfs, false),
@@ -3407,8 +3472,20 @@ mod tests {
         r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.scrinium".into(), debug: false });
         r.mounts = vec![mount("/home/alice/Documents", MountKind::RwNullfs)];
         assert!(validate_person_folders(&r, &p).is_ok(), "Files");
-        // Sheets' recovery stores: Sheets only.
+        // A picked workspace's work: a listed IDE only, and nothing near it.
         let mut p = p;
+        p.apps.workspace_writers = vec!["org.example.ide".into()];
+        r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.example.ide".into(), debug: false });
+        for (src, ok) in [("/home/alice/.atrium/workspaces/w/work", true),
+                          ("/home/alice/.atrium/workspaces/w/work/sub", false),
+                          ("/home/alice/.atrium/workspaces/w", false),
+                          ("/home/alice/.atrium/workspaces", false),
+                          ("/home/alice/.atrium/workspaces/.x/work", false),
+                          ("/home/alice/Documents", false)] {
+            r.mounts = vec![mount(src, MountKind::RwNullfs)];
+            assert_eq!(validate_person_folders(&r, &p).is_ok(), ok, "IDE {src}");
+        }
+        // Sheets' recovery stores: Sheets only.
         p.apps.recovery_writers = vec!["org.atrium.sheets".into()];
         r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.sheets".into(), debug: false });
         for (src, ok) in [("/home/alice/.atrium/apps/.sheets-recovery-ab/0/autosave", true),
@@ -3848,6 +3925,7 @@ mod kani_proofs {
                 rw_owned_patterns: Vec::new(),
                 ro_subtrees: Vec::new(),
                 ro_patterns: Vec::new(),
+                own_door_dirs: Vec::new(),
                 max_tmpfs_mb: 256,
             },
             devfs_rulesets: DevfsRulesets {
@@ -3892,6 +3970,8 @@ mod kani_proofs {
                 class_ro_subtrees: Vec::new(),
                 class_rw_subtrees: Vec::new(),
                 files_writers: Vec::new(),
+                recovery_writers: Vec::new(),
+                workspace_writers: Vec::new(),
             },
             resource_control: Default::default(),
             mlock: Default::default(),

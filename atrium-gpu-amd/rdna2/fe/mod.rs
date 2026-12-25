@@ -16,6 +16,7 @@
  * it touches memory.
  */
 
+pub mod account;
 pub mod ioctl;
 pub mod queue;
 pub mod syncobj;
@@ -80,9 +81,15 @@ impl Drop for ObjCount {
 /// Queue slots on MEC1 the front-end can hand out (4 pipes x 8, less pipe 0 queue 0).
 pub const MAX_QUEUES: usize = 32;
 
+/// Apps with a minted client at once (one account each, by jail id).
+pub const MAX_ACCOUNTS: usize = 128;
+
 pub struct Fe {
     /// The live queues, for the service task. A queue's drop takes itself out first.
     pub queues: SxLock<[Option<NonNull<queue::Queue>>; MAX_QUEUES]>,
+    /// The accounts of jails with a minted client (jail id > 0), shared by
+    /// every mint for that jail. An entry is reused once its account is idle.
+    pub accounts: SxLock<[Option<(i32, kpi::sync::arc::Arc<account::Account>)>; MAX_ACCOUNTS]>,
 }
 
 // SAFETY: the pointers are reached only under the lock, while the queues are live.
@@ -91,9 +98,15 @@ unsafe impl Sync for Fe {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rdna2_rs_fe_new(_sc: *mut sys::rdna2_softc) -> *mut c_void {
-    let fe: Box<Fe> = Box::new(Fe { queues: SxLock::new([None; MAX_QUEUES]) }, M_WAITOK);
+    let fe: Box<Fe> = Box::new(
+        Fe { queues: SxLock::new([None; MAX_QUEUES]), accounts: SxLock::new([const { None }; MAX_ACCOUNTS]) },
+        M_WAITOK,
+    );
     // SAFETY: boxed, never moves again.
-    unsafe { sx_init(Pin::new_unchecked(&fe.queues), c"rdna2fe") };
+    unsafe {
+        sx_init(Pin::new_unchecked(&fe.queues), c"rdna2fe");
+        sx_init(Pin::new_unchecked(&fe.accounts), c"rdna2acct");
+    }
     Box::into_raw(fe).cast()
 }
 

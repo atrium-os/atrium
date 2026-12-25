@@ -119,6 +119,11 @@ waitscreen() { # pattern [secs]
 }
 
 echo "=== jaild"
+# The stand-in IDE mounts a picked workspace's work read-write: jaild lets
+# only the IDEs it lists do that (apps.workspace_writers).
+V "J=/etc/atrium/jaild.policy.toml; grep -q '^workspace_writers = .*\"$IDE\"' \$J || { if grep -q '^workspace_writers = \\[' \$J; then sed -i '' 's/^workspace_writers = \\[/workspace_writers = [\"$IDE\", /' \$J; else sed -i '' '/^\\[apps\\]/a\\
+workspace_writers = [\"org.atrium.artifex\", \"$IDE\"]
+' \$J; fi; service atrium-jaild restart >/dev/null 2>&1; sleep 2; }"
 V "service atrium-jaild status >/dev/null 2>&1 || service atrium-jaild start >/dev/null 2>&1; sleep 1; test -S /var/run/atrium/jaild.sock" && ok "jaild is up" || bad "no jaild"
 W=/home/alice/.atrium/workspaces
 for w in scratch web lib orig copy first viaapp proj other; do V "su -m alice -c 'portcullis workspace stop $w'" >/dev/null 2>&1; done
@@ -188,7 +193,7 @@ press 130 192            # proj (Scratch, other, proj)
 shot ide-2
 press 377 402            # Delete workspace… (under two uses rows)
 shot ide-3
-press 347 424            # Delete (a press)
+press 362 210            # Delete, in the card over Uses (a press)
 i=0; while [ $i -lt 30 ] && V "test -d $W/proj"; do sleep 2; i=$((i+2)); done
 shot ide-4
 check "proj is gone" "" "$(V "ls -d $W/proj 2>/dev/null")"

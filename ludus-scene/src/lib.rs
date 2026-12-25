@@ -27,7 +27,10 @@ use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS
 const STATS: u16 = 8;
 const TIMES: u16 = 9;
 /// How long the worker may take to answer, or to read what it is sent.
-const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longer than the minute a GPU driver may hold a game's drawing back
+/// after a reset the game caused: the game stands still for that time and
+/// then goes on, it does not end.
+const STALL: std::time::Duration = std::time::Duration::from_secs(90);
 /// The most frame events read while waiting for one reply.
 const MAX_EVENTS_PER_REPLY: u32 = 4096;
 
@@ -84,8 +87,7 @@ pub struct Stats {
     pub device_bytes: u64,
 }
 
-/// How long the worker's recent frames took to draw and hand over, in
-/// microseconds.
+/// How long the worker's recent frames took, in microseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameTimes {
     pub frames: u64,
@@ -93,6 +95,15 @@ pub struct FrameTimes {
     pub p95: u64,
     pub p99: u64,
     pub longest: u64,
+}
+
+/// A frame's time whole, and its two parts: the drawing, and the handing
+/// over to whoever shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSplit {
+    pub whole: FrameTimes,
+    pub drawing: FrameTimes,
+    pub showing: FrameTimes,
 }
 
 pub struct Scene {
@@ -311,14 +322,25 @@ impl Scene {
     }
 
     pub fn frame_times(&mut self) -> Result<FrameTimes> {
+        Ok(self.frame_split()?.whole)
+    }
+
+    pub fn frame_split(&mut self) -> Result<FrameSplit> {
         let reply = self.ask(TIMES, &[])?;
         let word = |at: usize| -> Option<u64> {
-            Some(u64::from_le_bytes(reply.get(at..at + 8)?.try_into().ok()?))
+            Some(u64::from_le_bytes(reply.get(at..at.checked_add(8)?)?.try_into().ok()?))
         };
-        match (word(0), word(8), word(16), word(24), word(32)) {
-            (Some(frames), Some(median), Some(p95), Some(p99), Some(longest)) => {
-                Ok(FrameTimes { frames, median, p95, p99, longest })
-            }
+        let group = |at: usize| -> Option<FrameTimes> {
+            Some(FrameTimes {
+                frames: word(at)?,
+                median: word(at + 8)?,
+                p95: word(at + 16)?,
+                p99: word(at + 24)?,
+                longest: word(at + 32)?,
+            })
+        };
+        match (reply.len(), group(0), group(40), group(80)) {
+            (120, Some(whole), Some(drawing), Some(showing)) => Ok(FrameSplit { whole, drawing, showing }),
             _ => Err(Error::Protocol("frame times reply")),
         }
     }

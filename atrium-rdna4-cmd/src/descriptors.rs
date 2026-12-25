@@ -24,6 +24,11 @@ pub const GFX12_LINEAR_ROW_ALIGN_BYTES: u64 = 128;
 pub const SW_MODE_LINEAR: u32 = 0;
 /// GFX12 64 KiB 2D tiled swizzle mode (`ADDR3_64KB_2D = 3`).
 pub const SW_MODE_64KB_2D: u32 = 3;
+/// gfx10.3 only: `SW_64KB_R_X`, the 64 KiB colour swizzle radv picks for
+/// gfx1036 render targets. An image allocated with it keeps it: its
+/// descriptors, colour target, copies and readback all use this value, never
+/// one derived from a view's format. The GFX12 builders refuse it.
+pub const SW_MODE_GFX10_64KB_R_X: u32 = 27;
 /// Required GPU virtual address alignment (64 KiB) for `SW_MODE_64KB_2D` tiled images.
 pub const TILED_64KB_ALIGN_BYTES: u64 = 1 << 16;
 /// Required base VA alignment in bytes for GFX12 BVH8 buffers.
@@ -1363,6 +1368,12 @@ impl DescriptorTableBuilder {
         self.bytes
     }
 }
+
+mod gfx10;
+pub use gfx10::{
+    build_image_descriptor_gfx10, build_sampler_descriptor_gfx10, linear_chain_bytes as gfx10_linear_chain_bytes,
+    GFX10_SW_MODE_64KB_R_X, GFX10_SW_MODE_64KB_Z_X,
+};
 
 #[cfg(test)]
 mod tests {
