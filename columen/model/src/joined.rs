@@ -516,6 +516,19 @@ impl KernelCall {
         }
     }
 
+    /// Whether the call looks through those that wait at an endpoint,
+    /// and sends away each it cannot meet.
+    fn sends_away(self) -> bool {
+        matches!(
+            self,
+            KernelCall::Call { .. }
+                | KernelCall::CallUntil { .. }
+                | KernelCall::Recv { .. }
+                | KernelCall::RecvUntil { .. }
+                | KernelCall::SendNow { .. }
+        )
+    }
+
     /// The table, if the call installs one.
     fn installs(self) -> Option<SlotRef> {
         match self {
@@ -2997,6 +3010,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // Memory that only held frames take up is about to be free:
             // "busy", not "full" (review finding C24-1).
             Err(Error::NoMemory) if self.held_in(call) => return Ok(JoinOutcome::Busy),
+            // A call or a receive that is refused in the end has all
+            // the same sent away those it could not meet on its way
+            // (kernel spec §6.1.2): they stay sent away. Such a
+            // thread waited, so no core ran it and no record is owed.
+            Err(e) if call.sends_away() => {
+                if Self::apply(&mut self.caps, call, by) != Err(e) {
+                    return Err(JoinError::Internal);
+                }
+                return Ok(JoinOutcome::Refused(e));
+            }
             Err(e) => return Ok(JoinOutcome::Refused(e)),
         };
         let outcome = match progress {

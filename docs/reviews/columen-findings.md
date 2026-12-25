@@ -4372,8 +4372,7 @@ Review of 2de36fe (no High). Asked for and built:
     the boot cases follow; the line taken out fails three host
     tests. **Reviewed 2026-12-25 (of c6f2fb5f): C-L-6 closed,
     the two tests closed.**
-    **C-L-4, step 3 (built 2026-12-25; the design reviewed, the
-    build not):** `Reply.Meeting` and `Reply.Lost`, kernel spec
+    **C-L-4, step 3 (built 2026-12-25):** `Reply.Meeting` and `Reply.Lost`, kernel spec
     §6.2c. A server asks whether its caller is still there and
     drops a dead request; the bound becomes the work between
     two questions. **C-L-7 (Low, the reviewer's; built):** the
@@ -4384,7 +4383,30 @@ Review of 2de36fe (no High). Asked for and built:
     receive (no register is free in an answer); the count of
     dead requests is `Reply.Lost`, not a status flag (a receive
     that succeeds answers 0, at once or later from the hardware
-    layer). 15 planted faults, all found.
+    layer). 15 planted faults, all found. **Reviewed 2026-12-25
+    (of 2a9e94b7): C-L-4 closed as a kernel finding, C-L-7
+    closed, both departures accepted.** The gate now reads as a
+    rule for the server (kernel spec §6.2b): a passive server
+    may serve app cells when it has a reserve sized for the
+    Sends and Signals it accepts, and it asks `Reply.Meeting`
+    at its cheap give-up points. The root task's design keeps
+    it. At the reviewer's ask the two questions are steps of
+    the lockstep walks (asked with a caller there, with one
+    lost, and refused).
+    **C-L-8 (Medium, mine, in the model only; fixed
+    2026-12-25, not reviewed):** the new steps changed the
+    walks' order and a walk of three cores then failed. A
+    receive or call that is refused in the end (`NotReady`,
+    `TimedOut`) has all the same sent away those it could not
+    meet on its way; the kernel and the plain model keep that,
+    but the joined model of several cores ran every call on a
+    copy and threw the copy away on a refusal, so there the
+    callers waited on. The kernel was right and is unchanged;
+    `joined.rs` now keeps the send-aways of `Call`, `Recv`,
+    their deadline forms and `SendNow`. Test
+    `a_refused_receive_has_all_the_same_sent_away_whom_it_could_not_meet`
+    fails on the old model. Weak point: the walks reached this
+    state once in 90 worlds, by luck of the order.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the

@@ -174,6 +174,8 @@ enum Op {
     /// The thread and the SchedContext.
     BindSched(SlotRef, SlotRef),
     SetReserve(SlotRef, Option<SlotRef>),
+    /// What the Reply object says of its caller: both questions.
+    ReplyAsks(SlotRef),
     UnbindSched(SlotRef),
     /// By the control capability, time into the SchedContext or out.
     Configure(SlotRef, SlotRef, bool),
@@ -363,6 +365,10 @@ struct Seen {
     lent_deep: u64,
     lent_unheld: u64,
     lent_away: u64,
+    asked: u64,
+    asked_there: u64,
+    asked_lost: u64,
+    asked_refused: u64,
     lent_behind: u64,
     /// Threads seen to run on their reserve; and, of calls made by a
     /// thread on its reserve: a receive that waited (the reserve
@@ -1812,6 +1818,26 @@ impl World {
                     |()| true,
                 ),
             ),
+            Op::ReplyAsks(r) => {
+                let name = self.name(*r);
+                let m = self
+                    .model
+                    .reply_meeting(*r)
+                    .and_then(|met| self.model.reply_lost(*r).map(|lost| (met, lost)));
+                let k = self
+                    .kernel
+                    .reply_meeting(name)
+                    .and_then(|met| self.kernel.reply_lost(name).map(|lost| (met, lost)));
+                if let (Ok(m), Ok(k)) = (&m, &k) {
+                    assert_eq!(m, k, "what {r:?} says of its caller");
+                    self.seen.asked += 1;
+                    self.seen.asked_there += u64::from(m.0 != 0);
+                    self.seen.asked_lost += u64::from(m.1 != 0);
+                } else if m.is_err() {
+                    self.seen.asked_refused += 1;
+                }
+                (from_model(m, |_| true), from_kernel(k, |_| true))
+            }
             Op::UnbindSched(sc) => (
                 from_model(self.model.unbind_sched(*sc), |()| true),
                 from_kernel(self.kernel.unbind_sched(self.name(*sc)), |()| true),
@@ -6512,6 +6538,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::ReplyAsks(..)
             | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
@@ -6568,6 +6595,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::SetReserve(..)
+        | Op::ReplyAsks(..)
         | Op::UnbindSched(..)
         | Op::Configure(..)
         | Op::ConfigureBudget(..)
@@ -7107,6 +7135,11 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
                 Some(slot) => slot,
                 None => slot_of(w, rng, Kind::Reply),
             };
+            // What the Reply object says of its caller, asked now
+            // and then in place of the answer.
+            if roll == 79 {
+                return Op::ReplyAsks(by);
+            }
             Op::Reply(
                 by,
                 offered(rng)
@@ -9246,6 +9279,10 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.callers_queued += s.callers_queued;
         total.receivers_queued += s.receivers_queued;
         total.held_for_answer += s.held_for_answer;
+        total.asked += s.asked;
+        total.asked_there += s.asked_there;
+        total.asked_lost += s.asked_lost;
+        total.asked_refused += s.asked_refused;
         total.notified += s.notified;
         total.signals_woke += s.signals_woke;
         total.waits_begun += s.waits_begun;
@@ -9297,6 +9334,17 @@ fn threads_wait_meet_and_answer_alike_in_both() {
     }
     assert!(total.callers_queued > worlds && total.receivers_queued > worlds);
     assert!(total.held_for_answer > worlds, "few calls were delivered");
+    // What a Reply object says of its caller was asked of one that
+    // held a caller, of one that had lost one, and of what would not
+    // say.
+    assert!(
+        total.asked_there > 0 && total.asked_lost > 0 && total.asked_refused > 0,
+        "Reply objects asked {}: {} with a caller, {} that lost one, {} refused",
+        total.asked,
+        total.asked_there,
+        total.asked_lost,
+        total.asked_refused
+    );
     assert!(
         total.notified > worlds / 4
             && total.waits_begun > worlds / 8

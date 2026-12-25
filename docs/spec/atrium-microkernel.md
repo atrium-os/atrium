@@ -2300,8 +2300,16 @@ both, and it needs no message.
   29 faults planted in the model and the kernel proper were each found.
 - **Gate C-L-3** is closed for servers with a reserve (reviewed 2026-12-25,
   no High). It stands for servers without one.
+- **The rule for a server, as the gate now reads** (reviewed 2026-12-25).
+  A passive server may serve app cells when (1) it has a reserve, sized for
+  the Sends and Signals it accepts, since those lend it no time and are paid
+  from the reserve, and (2) it asks the Reply object for its meeting (§6.2c)
+  at its cheap give-up points, and drops a request whose caller has gone.
+  This is a rule for the server, not something the kernel enforces: the
+  root task's design, which starts the system's servers and hands out their
+  endpoints, is where it is kept.
 
-#### 6.2c A server asks whether its caller is still there (as built 2026-12-25; step 3, the design reviewed, the build not)
+#### 6.2c A server asks whether its caller is still there (as built 2026-12-25; step 3, reviewed)
 
 Finding C-L-4: with the reserve, a server whose caller has gone finishes the
 dead request at the reserve's rate, because nothing tells it. A client that
@@ -2360,8 +2368,12 @@ rate.
   there (2, none lost), after the caller's deadline (0, one lost), and after
   the same Reply object has met the next caller (3, not the 2 it had kept).
   15 planted faults, all found. No boot case: kernel logic only.
-- **C-L-4** closes for servers that ask when this build is reviewed. It
-  stays, as a statement of cost, for servers that do not.
+- The two questions are steps of the model-and-kernel walks too: asked of a
+  Reply object that holds a caller, of one that has lost one, and of what
+  will not say, with the same answer from both each time.
+- **C-L-4** is closed as a kernel finding (reviewed 2026-12-25, of
+  2a9e94b7), and C-L-7 with it. What is left is the rule for the server in
+  §6.2b, and the cost for a server that does not ask.
 
 ### 6.3 Notifications
 

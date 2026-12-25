@@ -274,6 +274,39 @@ fn a_receiver_that_waits_is_woken_by_the_call_and_dispatched_later() {
     sound(&m, &[a, b]).unwrap();
 }
 
+/// A receive that only looks and finds nobody it can meet is refused,
+/// and the caller it could not meet on its way stays sent away: the
+/// refusal takes nothing back.
+#[test]
+fn a_refused_receive_has_all_the_same_sent_away_whom_it_could_not_meet() {
+    let mut m = J::<2>::new(world(), JoinRules::SPEC);
+    let [a, b] = ids(m.caps());
+    step(&mut m, dispatch(0, A));
+    step(&mut m, dispatch(1, B));
+    assert_eq!(call(&mut m, 0, calls(None)), JoinOutcome::Done);
+    assert!(matches!(m.caps().wait_of(a), Some(Wait::Calling { .. })));
+    // The capability the caller called through goes: it waits on, and
+    // can be met no more.
+    let via = slot(home(m.caps()), VIA);
+    assert_eq!(call(&mut m, 1, delete(via, BIG)), JoinOutcome::Done);
+    assert!(matches!(m.caps().wait_of(a), Some(Wait::Calling { .. })));
+    let looks = Call::RecvUntil {
+        at: own(EP),
+        reply: own(REPLY),
+        deadline: 0,
+        budget: BIG,
+    };
+    assert_eq!(
+        call(&mut m, 1, looks),
+        JoinOutcome::Refused(Error::NotReady)
+    );
+    assert!(m.caps().wait_of(a).is_none() && m.caps().can_run(a));
+    assert!(matches!(m.caps().answer(a), Some(Err(_))));
+    assert_eq!(m.running(1), Some(b));
+    m.check().unwrap();
+    sound(&m, &[a, b]).unwrap();
+}
+
 /// A thread that waits at a notification leaves its core in the same
 /// step and no core is told anything. A signal from another core wakes
 /// it and does not stop the signaller: woken, it runs when a core
