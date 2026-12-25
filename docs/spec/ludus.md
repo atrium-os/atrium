@@ -1283,13 +1283,19 @@ What is still not as it will ship:
   command buffer cannot write a privileged register, and that the reset
   this costs is charged to that client, whose next queue is refused
   (`si_privreg` on a minted descriptor: one pass, then `Device busy`).
-  Run at `bba8a86` on the driver of `1356df7cf` (module md5 `0b99997f…`,
-  read inside the guest): 12 host checks, 40 in the guest. That run did
-  not exercise the executor's wait (the driver held nothing back during a
-  play) or the broker's refusal (no older driver was loaded); host tests
-  beside the broker cover both. No shipped
-  service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: the driver should
-  first stop banning an idle neighbour's queue after a reset, and turning
+  The broker asks the control node for the driver's features before it
+  mints, so a driver that lacks them, or does not answer, is never asked
+  for a client; a client that is root, or whose uid cannot be read, gets
+  none either. Run at `c9dd578` on the driver of `6c2585ee0` (module md5
+  `a09c7c6b…`, read inside the guest): 13 host checks, 42 in the guest.
+  In that run a reset was caused on a playing game's own account
+  (`gpu-mint-exec JAIL:UID si-privreg` during a play that keeps the ball
+  rolling): the driver charged the game's jail and person, the executor
+  said it was held back, the game stood still for 60.02 s and then drew
+  to its end with all 2401 frames shown; a new client for that person was
+  refused meanwhile and another person's was not. After the gate an older
+  module (md5 `5c89b79a…`) was loaded and refused a mint by name. No
+  shipped service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: turning
   it on is the owner's decision.
 - **A game outlasts the driver's hold.** After a reset charged to a
   game, the driver answers its executor's `QUEUE_SUBMIT` with `EBUSY`
