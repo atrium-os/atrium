@@ -5769,6 +5769,14 @@ mod tests {
     #[test]
     fn wedged_queue_is_bounded_and_recoverable() {
         use aqueduct_gpu::ids::IdNamespace;
+        // The wedge is a wait on a binary semaphore nothing will signal,
+        // which only MoltenVK accepts and then stalls on. Mesa's drivers
+        // block inside vkQueueSubmit until a signal is pending (an untimed
+        // syncobj wait), so elsewhere the test would hang, not time out.
+        if !cfg!(target_os = "macos") {
+            eprintln!("wedged-queue test skipped: it needs MoltenVK's wait-before-signal");
+            return;
+        }
         let Some(be) = try_init() else { return; };
         std::env::set_var("AQUEDUCT_GPU_WAIT_MS", "300");
         let dev = &be.device;

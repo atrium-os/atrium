@@ -1,21 +1,25 @@
-//! `examples/loader_graphics_tiled_colour`: colour images large enough to be
-//! 64 KiB tiled keep a distinct value in every texel through uploads,
-//! render-target writes, shader reads and copies.
+//! `examples/loader_graphics_tiled_colour`: colour images keep a distinct
+//! value in every texel through uploads, render-target writes, image copies,
+//! blits, clears, shader reads and copies back, at every element size and at
+//! sizes that end mid-block.
 //!
-//! For each element size the backend tiles (4 bytes: R32_UINT, 8 bytes:
-//! R32G32_UINT) a 300x200 image spans 3x2 (4 bpp, 128x128 texel blocks) or
-//! 3x4 (8 bpp, 128x64) blocks, partial ones included, so a wrong swizzle
-//! anywhere moves texels:
+//! Formats R8_UINT, R16_UINT, R32_UINT, R32G32_UINT and R32G32B32A32_UINT
+//! (1, 2, 4, 8 and 16 bytes a texel; gfx1036 tiles the 4 and 8 byte ones
+//! above 64x64, `SW_64KB_R_X`, the rest stay linear) at 300x200 (several
+//! 64 KiB blocks), 65x65 and 513x65 (one texel into the next block), 65x33
+//! and 513x7 (linear by size). For each:
 //!
 //! 1. Upload: `vkCmdCopyBufferToImage` writes `up(x, y)` into image U; a
 //!    compute shader `texelFetch`es every texel into a buffer and
-//!    `vkCmdCopyImageToBuffer` reads U back. Both must equal the upload.
+//!    `vkCmdCopyImageToBuffer` reads U back.
 //! 2. Render: a full-screen triangle writes `rt(x, y)` (from `gl_FragCoord`)
-//!    into colour attachment R; R is read back by `texelFetch` and by copy.
+//!    into colour attachment R; read back by `texelFetch` and by copy.
+//! 3. `vkCmdCopyImage` U -> C and `vkCmdBlitImage` (nearest, 1:1) U -> B,
+//!    each read back by copy; then `vkCmdClearColorImage` of C, read back.
 //!
-//! Every texel of every readback is compared exactly; on a mismatch the
-//! first few are printed with the place their value belongs, which names a
-//! swizzle error.
+//! Every value of every readback is compared exactly (values are masked to
+//! the channel width); on a mismatch the first few are printed with the
+//! place their value belongs, which names a swizzle error.
 
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -25,20 +29,19 @@ use rspirv::spirv::{
     FunctionControl, ImageFormat, MemoryModel, StorageClass,
 };
 
-const W: u32 = 300;
-const H: u32 = 200;
-
 fn up(x: u32, y: u32, c: u32) -> u32 {
-    (x | y << 12 | c << 24) ^ 0x1357_0000
+    (x | y << 12 | c << 24) ^ 0x1357_0000 ^ (y.wrapping_mul(7) & 0xff)
 }
 
-fn rt(x: u32, y: u32, c: u32) -> u32 {
-    (x + y * W) * 3 + 11 + c * 0x0100_0000
+fn rt(w: u32, x: u32, y: u32, c: u32) -> u32 {
+    (x + y * w) * 3 + 11 + c * 0x0100_0000
 }
+
+const CLEAR: [u32; 4] = [0x1234_5678, 0x0bad_f00d, 0x7e57_ab1e, 0x0c0f_fee0];
 
 /// Compute: texelFetch(usampler2D/utexture2D binding 0) -> buffer binding 1,
 /// `comps` u32s per texel.
-fn fetch_cs(comps: u32) -> Vec<u32> {
+fn fetch_cs(comps: u32, w: u32) -> Vec<u32> {
     let mut b = rspirv::dr::Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
@@ -69,7 +72,7 @@ fn fetch_cs(comps: u32) -> Vec<u32> {
     let gid = b.variable(p_in, None, StorageClass::Input, None);
     b.decorate(gid, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
     let c0i = b.constant_bit32(i32_ty, 0);
-    let cw = b.constant_bit32(u32_ty, W * comps);
+    let cw = b.constant_bit32(u32_ty, w * comps);
     let ccomps = b.constant_bit32(u32_ty, comps);
     let c1u = b.constant_bit32(u32_ty, 1);
     let main = b.begin_function(void, None, FunctionControl::NONE, fn_ty).unwrap();
@@ -89,14 +92,19 @@ fn fetch_cs(comps: u32) -> Vec<u32> {
     let idx = b.i_add(u32_ty, None, row, col).unwrap();
     for c in 0..comps {
         let v = b.composite_extract(u32_ty, None, texel, vec![c]).unwrap();
-        let i = if c == 0 { idx } else { b.i_add(u32_ty, None, idx, c1u).unwrap() };
+        let i = if c == 0 {
+            idx
+        } else {
+            let cc = b.constant_bit32(u32_ty, c);
+            b.i_add(u32_ty, None, idx, cc).unwrap()
+        };
         let dst = b.access_chain(p_u, None, out, vec![c0i, i]).unwrap();
         b.store(dst, v, None, vec![]).unwrap();
     }
     b.ret().unwrap();
     b.end_function().unwrap();
     b.entry_point(ExecutionModel::GLCompute, main, "main", vec![gid]);
-    b.execution_mode(main, ExecutionMode::LocalSize, [4, 4, 1]);
+    b.execution_mode(main, ExecutionMode::LocalSize, [1, 1, 1]);
     b.module().assemble()
 }
 
@@ -149,8 +157,10 @@ fn fullscreen_vs() -> Vec<u32> {
     b.module().assemble()
 }
 
-/// FS: out uvec4(rt(x, y, 0), rt(x, y, 1), 0, 0) from gl_FragCoord.
-fn rt_fs() -> Vec<u32> {
+/// FS: out uvec4(rt(x, y, 0..4)) & mask from gl_FragCoord. The mask keeps
+/// each value inside the channel: an integer output the format cannot hold is
+/// undefined in Vulkan (the RB clamps it).
+fn rt_fs(w: u32, mask: u32) -> Vec<u32> {
     let mut b = rspirv::dr::Builder::new();
     b.set_version(1, 0);
     b.capability(Capability::Shader);
@@ -167,7 +177,7 @@ fn rt_fs() -> Vec<u32> {
     b.decorate(fc, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
     let out = b.variable(p_out, None, StorageClass::Output, None);
     b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
-    let cw = b.constant_bit32(u32_ty, W);
+    let cw = b.constant_bit32(u32_ty, w);
     let c3 = b.constant_bit32(u32_ty, 3);
     let c11 = b.constant_bit32(u32_ty, 11);
     let c1m = b.constant_bit32(u32_ty, 0x0100_0000);
@@ -185,7 +195,14 @@ fn rt_fs() -> Vec<u32> {
     let i3 = b.i_mul(u32_ty, None, i, c3).unwrap();
     let r = b.i_add(u32_ty, None, i3, c11).unwrap();
     let g = b.i_add(u32_ty, None, r, c1m).unwrap();
-    let v = b.composite_construct(v4u, None, vec![r, g, c0u, c0u]).unwrap();
+    let c2m = b.constant_bit32(u32_ty, 0x0200_0000);
+    let c3m = b.constant_bit32(u32_ty, 0x0300_0000);
+    let bl = b.i_add(u32_ty, None, r, c2m).unwrap();
+    let al = b.i_add(u32_ty, None, r, c3m).unwrap();
+    let _ = c0u;
+    let cm = b.constant_bit32(u32_ty, mask);
+    let [r, g, bl, al] = [r, g, bl, al].map(|v| b.bitwise_and(u32_ty, None, v, cm).unwrap());
+    let v = b.composite_construct(v4u, None, vec![r, g, bl, al]).unwrap();
     b.store(out, v, None, vec![]).unwrap();
     b.ret().unwrap();
     b.end_function().unwrap();
@@ -240,7 +257,7 @@ impl Ctx {
         }
     }
 
-    fn image(&self, format: vk::Format, usage: vk::ImageUsageFlags) -> (vk::Image, vk::DeviceMemory, vk::ImageView) {
+    fn image(&self, format: vk::Format, usage: vk::ImageUsageFlags, (w, h): (u32, u32)) -> (vk::Image, vk::DeviceMemory, vk::ImageView) {
         // SAFETY: image creation on a live device with valid create infos.
         unsafe {
             let img = self
@@ -249,7 +266,7 @@ impl Ctx {
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
                         .format(format)
-                        .extent(vk::Extent3D { width: W, height: H, depth: 1 })
+                        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                         .mip_levels(1)
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
@@ -295,16 +312,25 @@ fn colour_range() -> vk::ImageSubresourceRange {
     }
 }
 
-fn check(name: &str, got: &[u32], comps: u32, want: impl Fn(u32, u32, u32) -> u32) -> usize {
+/// `got` holds `comps` channels a texel, each `cbytes` wide, packed.
+fn check(name: &str, got: &[u8], (w, h): (u32, u32), comps: u32, cbytes: u32, want: impl Fn(u32, u32, u32) -> u32) -> usize {
     let mut bad = 0;
-    let n = (W * H) as usize;
-    let at = |i: usize| (i as u32 % W, i as u32 / W);
+    let n = (w * h) as usize;
+    let at = |i: usize| (i as u32 % w, i as u32 / w);
+    let mask = if cbytes == 4 { u32::MAX } else { (1u32 << (8 * cbytes)) - 1 };
+    let want = |x, y, c| want(x, y, c) & mask;
+    let read = |i: usize, c: u32| {
+        let o = (i * comps as usize + c as usize) * cbytes as usize;
+        let mut v = [0u8; 4];
+        v[..cbytes as usize].copy_from_slice(&got[o..o + cbytes as usize]);
+        u32::from_le_bytes(v)
+    };
     for i in 0..n {
         for c in 0..comps {
-            let g = got[i * comps as usize + c as usize];
+            let g = read(i, c);
             let (x, y) = at(i);
             if g != want(x, y, c) {
-                if bad < 6 {
+                if bad < 4 {
                     let found = (0..n).find(|&j| {
                         let (jx, jy) = at(j);
                         (0..comps).any(|k| want(jx, jy, k) == g)
@@ -319,39 +345,51 @@ fn check(name: &str, got: &[u32], comps: u32, want: impl Fn(u32, u32, u32) -> u3
             }
         }
     }
-    println!("{name}: {} of {} values exact", n * comps as usize - bad, n * comps as usize);
+    if bad != 0 {
+        println!("{name}: {} of {} values exact", n * comps as usize - bad, n * comps as usize);
+    }
     bad
 }
 
-/// One element size: upload + render, each read back by shader and by copy.
-fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
+/// One format and size: upload, render, copy, blit and clear, each read back.
+fn run(ctx: &Ctx, format: vk::Format, comps: u32, cbytes: u32, (w, h): (u32, u32)) -> usize {
     let dev = &ctx.dev;
-    let n = (W * H) as usize;
-    let bytes = (n * comps as usize * 4) as u64;
+    let n = (w * h) as usize;
+    let texel = (comps * cbytes) as usize;
+    let bytes = (n * texel) as u64;
+    // The fetch shader writes 4 bytes a channel.
+    let fetch_bytes = (n * comps as usize * 4) as u64;
     let tex_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
-    let u_img = ctx.image(format, tex_usage | vk::ImageUsageFlags::TRANSFER_DST);
-    let r_img = ctx.image(format, tex_usage | vk::ImageUsageFlags::COLOR_ATTACHMENT);
+    let xfer = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    let u_img = ctx.image(format, tex_usage | vk::ImageUsageFlags::TRANSFER_DST, (w, h));
+    let r_img = ctx.image(format, tex_usage | vk::ImageUsageFlags::COLOR_ATTACHMENT, (w, h));
+    let c_img = ctx.image(format, xfer | vk::ImageUsageFlags::SAMPLED, (w, h));
+    let b_img = ctx.image(format, xfer | vk::ImageUsageFlags::SAMPLED, (w, h));
     let upb = ctx.host_buf(bytes, vk::BufferUsageFlags::TRANSFER_SRC);
-    let outs: Vec<HostBuf> = (0..4)
+    // 0: fetch U, 1: copy U, 2: fetch R, 3: copy R, 4: copy C, 5: copy B, 6: copy C after clear.
+    let outs: Vec<HostBuf> = (0..7)
         .map(|i| {
-            ctx.host_buf(
-                bytes,
-                if i % 2 == 0 { vk::BufferUsageFlags::STORAGE_BUFFER } else { vk::BufferUsageFlags::TRANSFER_DST },
-            )
+            if i == 0 || i == 2 {
+                ctx.host_buf(fetch_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+            } else {
+                ctx.host_buf(bytes, vk::BufferUsageFlags::TRANSFER_DST)
+            }
         })
         .collect();
-    // SAFETY: the upload mapping is `n * comps` u32s, not yet given to the GPU.
+    // SAFETY: the upload mapping is `bytes` long, not yet given to the GPU.
     unsafe {
-        let u = std::slice::from_raw_parts_mut(upb.map, n * comps as usize);
+        let u = std::slice::from_raw_parts_mut(upb.map.cast::<u8>(), bytes as usize);
         for i in 0..n {
             for c in 0..comps {
-                u[i * comps as usize + c as usize] = up(i as u32 % W, i as u32 / W, c);
+                let v = up(i as u32 % w, i as u32 / w, c).to_le_bytes();
+                let o = i * texel + (c * cbytes) as usize;
+                u[o..o + cbytes as usize].copy_from_slice(&v[..cbytes as usize]);
             }
         }
     }
 
     // Compute fetch pipeline.
-    let cs = fetch_cs(comps);
+    let cs = fetch_cs(comps, w);
     let cs_mod = unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&cs), None) }.expect("cs");
     let binds = [
         vk::DescriptorSetLayoutBinding::default()
@@ -409,13 +447,13 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
     let views = [r_img.2];
     let fb = unsafe {
         dev.create_framebuffer(
-            &vk::FramebufferCreateInfo::default().render_pass(rp).attachments(&views).width(W).height(H).layers(1),
+            &vk::FramebufferCreateInfo::default().render_pass(rp).attachments(&views).width(w).height(h).layers(1),
             None,
         )
     }
     .expect("framebuffer");
     let vs = fullscreen_vs();
-    let fs = rt_fs();
+    let fs = rt_fs(w, mask(cbytes));
     let vs_mod = unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs), None) }.expect("vs");
     let fs_mod = unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs), None) }.expect("fs");
     let gpl = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.expect("gpl");
@@ -425,8 +463,8 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
     ];
     let vi = vk::PipelineVertexInputStateCreateInfo::default();
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let vp = [vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: 0.0, max_depth: 1.0 }];
-    let sc = [vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: W, height: H } }];
+    let vp = [vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }];
+    let sc = [vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } }];
     let vps = vk::PipelineViewportStateCreateInfo::default().viewports(&vp).scissors(&sc);
     let rs = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -451,18 +489,19 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         .expect("command pool");
     let cb = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cp).command_buffer_count(1)) }
         .expect("command buffer")[0];
+    let layers = vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
     let region = [vk::BufferImageCopy {
         buffer_offset: 0,
         buffer_row_length: 0,
         buffer_image_height: 0,
-        image_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
+        image_subresource: layers,
         image_offset: vk::Offset3D::default(),
-        image_extent: vk::Extent3D { width: W, height: H, depth: 1 },
+        image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
     }];
     let barrier = |img: vk::Image, from, to, sa, da, ss, ds| unsafe {
         let b = [vk::ImageMemoryBarrier::default()
@@ -477,6 +516,8 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         dev.cmd_pipeline_barrier(cb, ss, ds, vk::DependencyFlags::empty(), &[], &[], &b);
     };
     use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
+    let (gx, gy) = (w, h);
+    let clear = vk::ClearColorValue { uint32: CLEAR };
     unsafe {
         dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
         // 1. Upload U, fetch it, copy it back.
@@ -485,7 +526,7 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         barrier(u_img.0, L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, A::TRANSFER_WRITE, A::SHADER_READ, S::TRANSFER, S::COMPUTE_SHADER);
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
         dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, cpl, 0, &[sets[0]], &[]);
-        dev.cmd_dispatch(cb, W / 4, H / 4, 1);
+        dev.cmd_dispatch(cb, gx, gy, 1);
         barrier(u_img.0, L::SHADER_READ_ONLY_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, A::SHADER_READ, A::TRANSFER_READ, S::COMPUTE_SHADER, S::TRANSFER);
         dev.cmd_copy_image_to_buffer(cb, u_img.0, L::TRANSFER_SRC_OPTIMAL, outs[1].buf, &region);
         // 2. Render R, fetch it, copy it back.
@@ -508,9 +549,41 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         );
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
         dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, cpl, 0, &[sets[1]], &[]);
-        dev.cmd_dispatch(cb, W / 4, H / 4, 1);
+        dev.cmd_dispatch(cb, gx, gy, 1);
         barrier(r_img.0, L::SHADER_READ_ONLY_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, A::SHADER_READ, A::TRANSFER_READ, S::COMPUTE_SHADER, S::TRANSFER);
         dev.cmd_copy_image_to_buffer(cb, r_img.0, L::TRANSFER_SRC_OPTIMAL, outs[3].buf, &region);
+        // 3. Copy U -> C, blit U -> B, read both back; clear C, read it back.
+        for img in [c_img.0, b_img.0] {
+            barrier(img, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, A::empty(), A::TRANSFER_WRITE, S::TOP_OF_PIPE, S::TRANSFER);
+        }
+        let ext = vk::Extent3D { width: w, height: h, depth: 1 };
+        dev.cmd_copy_image(
+            cb,
+            u_img.0,
+            L::TRANSFER_SRC_OPTIMAL,
+            c_img.0,
+            L::TRANSFER_DST_OPTIMAL,
+            &[vk::ImageCopy { src_subresource: layers, src_offset: vk::Offset3D::default(), dst_subresource: layers, dst_offset: vk::Offset3D::default(), extent: ext }],
+        );
+        let corner = [vk::Offset3D::default(), vk::Offset3D { x: w as i32, y: h as i32, z: 1 }];
+        dev.cmd_blit_image(
+            cb,
+            u_img.0,
+            L::TRANSFER_SRC_OPTIMAL,
+            b_img.0,
+            L::TRANSFER_DST_OPTIMAL,
+            &[vk::ImageBlit { src_subresource: layers, src_offsets: corner, dst_subresource: layers, dst_offsets: corner }],
+            vk::Filter::NEAREST,
+        );
+        for img in [c_img.0, b_img.0] {
+            barrier(img, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, A::TRANSFER_WRITE, A::TRANSFER_READ, S::TRANSFER, S::TRANSFER);
+        }
+        dev.cmd_copy_image_to_buffer(cb, c_img.0, L::TRANSFER_SRC_OPTIMAL, outs[4].buf, &region);
+        dev.cmd_copy_image_to_buffer(cb, b_img.0, L::TRANSFER_SRC_OPTIMAL, outs[5].buf, &region);
+        barrier(c_img.0, L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL, A::TRANSFER_READ, A::TRANSFER_WRITE, S::TRANSFER, S::TRANSFER);
+        dev.cmd_clear_color_image(cb, c_img.0, L::TRANSFER_DST_OPTIMAL, &clear, &[colour_range()]);
+        barrier(c_img.0, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, A::TRANSFER_WRITE, A::TRANSFER_READ, S::TRANSFER, S::TRANSFER);
+        dev.cmd_copy_image_to_buffer(cb, c_img.0, L::TRANSFER_SRC_OPTIMAL, outs[6].buf, &region);
         let host = [vk::MemoryBarrier::default().src_access_mask(A::TRANSFER_WRITE | A::SHADER_WRITE).dst_access_mask(A::HOST_READ)];
         dev.cmd_pipeline_barrier(cb, S::TRANSFER | S::COMPUTE_SHADER, S::HOST, vk::DependencyFlags::empty(), &host, &[], &[]);
         dev.end_command_buffer(cb).expect("end");
@@ -518,14 +591,26 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         dev.queue_submit(ctx.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).expect("submit");
         dev.queue_wait_idle(ctx.queue).expect("wait idle");
     }
-    let len = n * comps as usize;
     // SAFETY: the queue is idle, so the GPU no longer writes the mappings.
-    let got: Vec<&[u32]> = outs.iter().map(|o| unsafe { std::slice::from_raw_parts(o.map, len) }).collect();
-    let tag = format!("{format:?}");
-    let bad = check(&format!("{tag} upload, texelFetch"), got[0], comps, up)
-        + check(&format!("{tag} upload, copy"), got[1], comps, up)
-        + check(&format!("{tag} render, texelFetch"), got[2], comps, rt)
-        + check(&format!("{tag} render, copy"), got[3], comps, rt);
+    let got: Vec<&[u8]> = outs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| unsafe {
+            std::slice::from_raw_parts(o.map.cast::<u8>(), if i == 0 || i == 2 { fetch_bytes } else { bytes } as usize)
+        })
+        .collect();
+    let tag = format!("{format:?} {w}x{h}");
+    let rt = |x, y, c| rt(w, x, y, c);
+    let cleared = |_, _, c: u32| CLEAR[c as usize];
+    let s = (w, h);
+    let bad = check(&format!("{tag} upload, texelFetch"), got[0], s, comps, 4, |x, y, c| up(x, y, c) & mask(cbytes))
+        + check(&format!("{tag} upload, copy"), got[1], s, comps, cbytes, up)
+        + check(&format!("{tag} render, texelFetch"), got[2], s, comps, 4, |x, y, c| rt(x, y, c) & mask(cbytes))
+        + check(&format!("{tag} render, copy"), got[3], s, comps, cbytes, rt)
+        + check(&format!("{tag} copy image, copy"), got[4], s, comps, cbytes, up)
+        + check(&format!("{tag} blit, copy"), got[5], s, comps, cbytes, up)
+        + check(&format!("{tag} clear, copy"), got[6], s, comps, cbytes, cleared);
+    println!("{tag}: {}", if bad == 0 { "every value exact in all 7 readbacks" } else { "WRONG" });
 
     unsafe {
         dev.destroy_command_pool(cp, None);
@@ -540,7 +625,7 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         dev.destroy_render_pass(rp, None);
         dev.destroy_descriptor_pool(pool, None);
         dev.destroy_descriptor_set_layout(dsl, None);
-        for (img, mem, view) in [u_img, r_img] {
+        for (img, mem, view) in [u_img, r_img, c_img, b_img] {
             dev.destroy_image_view(view, None);
             dev.destroy_image(img, None);
             dev.free_memory(mem, None);
@@ -552,6 +637,10 @@ fn run(ctx: &Ctx, format: vk::Format, comps: u32) -> usize {
         }
     }
     bad
+}
+
+fn mask(cbytes: u32) -> u32 {
+    if cbytes == 4 { u32::MAX } else { (1u32 << (8 * cbytes)) - 1 }
 }
 
 fn main() -> std::process::ExitCode {
@@ -570,13 +659,26 @@ fn main() -> std::process::ExitCode {
         .expect("device");
     let queue = unsafe { dev.get_device_queue(qf, 0) };
     let ctx = Ctx { inst, pd, dev, queue, qf };
-    let bad = run(&ctx, vk::Format::R32_UINT, 1) + run(&ctx, vk::Format::R32G32_UINT, 2);
+    let formats = [
+        (vk::Format::R8_UINT, 1, 1),
+        (vk::Format::R16_UINT, 1, 2),
+        (vk::Format::R32_UINT, 1, 4),
+        (vk::Format::R32G32_UINT, 2, 4),
+        (vk::Format::R32G32B32A32_UINT, 4, 4),
+    ];
+    let sizes = [(300, 200), (65, 65), (513, 65), (65, 33), (513, 7)];
+    let mut bad = 0;
+    for (format, comps, cbytes) in formats {
+        for size in sizes {
+            bad += run(&ctx, format, comps, cbytes, size);
+        }
+    }
     unsafe {
         ctx.dev.destroy_device(None);
         ctx.inst.destroy_instance(None);
     }
     if bad == 0 {
-        println!("PASS: {W}x{H} 4 and 8 bpp colour images keep every texel through upload, render, texelFetch and copy");
+        println!("PASS: 1, 2, 4, 8 and 16 bpp colour images at 5 sizes keep every value through upload, render, copy, blit, clear, texelFetch and copy back");
         0.into()
     } else {
         eprintln!("FAIL: {bad} values wrong");

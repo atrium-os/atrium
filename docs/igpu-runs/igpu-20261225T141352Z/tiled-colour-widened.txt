@@ -1,0 +1,26 @@
+R8_UINT 300x200: every value exact in all 7 readbacks
+R8_UINT 65x65: every value exact in all 7 readbacks
+R8_UINT 513x65: every value exact in all 7 readbacks
+R8_UINT 65x33: every value exact in all 7 readbacks
+R8_UINT 513x7: every value exact in all 7 readbacks
+R16_UINT 300x200: every value exact in all 7 readbacks
+R16_UINT 65x65: every value exact in all 7 readbacks
+R16_UINT 513x65: every value exact in all 7 readbacks
+R16_UINT 65x33: every value exact in all 7 readbacks
+R16_UINT 513x7: every value exact in all 7 readbacks
+R32_UINT 300x200: every value exact in all 7 readbacks
+R32_UINT 65x65: every value exact in all 7 readbacks
+R32_UINT 513x65: every value exact in all 7 readbacks
+R32_UINT 65x33: every value exact in all 7 readbacks
+R32_UINT 513x7: every value exact in all 7 readbacks
+R32G32_UINT 300x200: every value exact in all 7 readbacks
+R32G32_UINT 65x65: every value exact in all 7 readbacks
+R32G32_UINT 513x65: every value exact in all 7 readbacks
+R32G32_UINT 65x33: every value exact in all 7 readbacks
+R32G32_UINT 513x7: every value exact in all 7 readbacks
+R32G32B32A32_UINT 300x200: every value exact in all 7 readbacks
+R32G32B32A32_UINT 65x65: every value exact in all 7 readbacks
+R32G32B32A32_UINT 513x65: every value exact in all 7 readbacks
+R32G32B32A32_UINT 65x33: every value exact in all 7 readbacks
+R32G32B32A32_UINT 513x7: every value exact in all 7 readbacks
+PASS: 1, 2, 4, 8 and 16 bpp colour images at 5 sizes keep every value through upload, render, copy, blit, clear, texelFetch and copy back

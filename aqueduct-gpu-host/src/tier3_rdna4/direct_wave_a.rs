@@ -315,6 +315,18 @@ impl DirectImageKind {
         }
     }
 
+    /// Whether a view of this kind may stand for an image of kind `image`.
+    /// A descriptor addresses the image's memory with the view's element
+    /// size and the image's swizzle and footprint, so the two must agree on
+    /// element bytes and block shape: a larger element would address past
+    /// the footprint, a smaller one would misplace texels in a tiled image.
+    pub const fn view_fits_image(self, image: Self) -> bool {
+        self.is_bc() == image.is_bc()
+            && self.block_extent().0 == image.block_extent().0
+            && self.block_extent().1 == image.block_extent().1
+            && self.block_bytes() == image.block_bytes()
+    }
+
     pub fn color_format(self) -> Option<ColorFormat> {
         match self {
             Self::Color { cb_format, .. } => Some(cb_format),
@@ -5998,6 +6010,30 @@ impl SlabFreeList {
 mod tests {
     use super::*;
     use atrium_gir::{Inst, Scalar, Space, Ty};
+
+    #[test]
+    fn a_view_must_match_the_image_element_size() {
+        let k = |f: u32| vk_format_to_image_kind(f).expect("format");
+        // R8_UINT 13, R16_UINT 74, R32_UINT 98, R32_SFLOAT 100,
+        // R16G16B16A16_UINT 95, R32G32_UINT 101, R32G32B32A32_UINT 107,
+        // BC1_RGBA_UNORM 133.
+        let (r8, r16, r32, r32f, rgba16, rg32, rgba32, bc1) =
+            (k(13), k(74), k(98), k(100), k(95), k(101), k(107), k(133));
+        // The reviewer's case: an R8 image seen as RGBA32, and the other way.
+        assert!(!rgba32.view_fits_image(r8));
+        assert!(!r8.view_fits_image(rgba32));
+        // Tiled colour images (4 and 8 bytes a texel) keep their element size.
+        for (view, image) in [(r8, r32), (r16, r32), (rg32, r32), (rgba32, rg32), (r32, rg32)] {
+            assert!(!view.view_fits_image(image), "{view:?} on {image:?}");
+        }
+        // Vulkan's compatible classes stay allowed.
+        for (view, image) in [(r32f, r32), (r32, r32f), (rgba16, rg32), (rg32, rgba16), (r32, r32)] {
+            assert!(view.view_fits_image(image), "{view:?} on {image:?}");
+        }
+        // A block-compressed image is viewed only by a block format.
+        assert!(!rg32.view_fits_image(bc1));
+        assert!(bc1.view_fits_image(bc1));
+    }
 
     #[test]
     fn gfx10_tiles_only_private_colour_images_and_keeps_their_swizzle() {

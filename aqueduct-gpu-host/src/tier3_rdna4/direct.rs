@@ -3902,7 +3902,7 @@ mod hw {
                 } else {
                     t.kind
                 };
-                if kind.bytes_per_pixel() != t.kind.bytes_per_pixel() {
+                if !kind.view_fits_image(t.kind) {
                     return Err(format!(
                         "image view {id} format bpp mismatches backing image {}",
                         view.image_id.raw()
@@ -11798,10 +11798,7 @@ mod hw {
             }
             if req.format != 0 {
                 let vk = vk_format_to_image_kind(req.format)?;
-                if vk.is_bc() != t.kind.is_bc()
-                    || vk.block_extent() != t.kind.block_extent()
-                    || vk.block_bytes() != t.kind.block_bytes()
-                {
+                if !vk.view_fits_image(t.kind) {
                     return Err("image view format bpp or block extent incompatible with backing image".into());
                 }
                 if vk.desc_format().is_none() && vk.depth_format().is_none() {
@@ -12330,6 +12327,17 @@ mod hw {
         fn present(&self, image_id: ResourceId, surface_id: u64, frame_id: u64) {
             if let Ok(mut st) = self.state() {
                 if let Some(t) = st.targets.get_mut(&image_id) {
+                    // A presented image goes to another process, which
+                    // takes it for linear: a tiled one is not presented,
+                    // whatever bits its client set.
+                    if target::is_gfx10() && t.sw_mode != SW_MODE_LINEAR {
+                        log::warn!(
+                            "present of image {} refused: it is tiled (swizzle {})",
+                            image_id.raw(),
+                            t.sw_mode
+                        );
+                        return;
+                    }
                     t.present_count = t.present_count.saturating_add(1);
                 }
             }

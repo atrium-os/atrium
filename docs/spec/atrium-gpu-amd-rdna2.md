@@ -1656,3 +1656,29 @@ textures stay linear. Ludus frames differ from run to run by 13 to 266 of
 230400 pixels within either arm, and by as many across arms, so tiling adds
 no difference of its own.
 
+What a client cannot get past (reviewed 2026-12-25): a view of an image must
+have the image's element bytes and block shape (`DirectImageKind::
+view_fits_image`, checked when the view is made and again when a descriptor
+is built from it), so a larger element never addresses past the footprint
+and a smaller one never misplaces texels in a tiled image; Vulkan's own
+compatibility classes (R32_UINT as R32_SFLOAT, RG32 as RGBA16) still pass.
+Present refuses a tiled image in the host on gfx1036 (the client sets the
+private bit itself, so the ICD's rule binds nothing), as `share_surface_token`
+does. On this backend an image never lives inside the client's
+`VkDeviceMemory`: each image gets its own buffer object sized from the host's
+own footprint plus 64 KiB for alignment, and the alias reuse at the same
+(memory, offset) checks that size and alignment again. No buffer object is
+mapped into a client: a client's mapped memory is its own copy, moved over
+the socket on flush and invalidate. Host image copy is not offered, and no
+CPU path writes a tiled colour image row by row (clears of a tiled image go
+by DMA fill of the whole footprint or by the retile kernel).
+
+`loader_graphics_tiled_colour` now covers R8, R16, R32, RG32 and RGBA32 UINT
+(1, 2, 4, 8, 16 bytes) at 300x200, 65x65 and 513x65 (tiled for 4 and 8
+bytes, the last two ending one texel into the next block) and 65x33 and
+513x7 (linear by size), through upload, render, image copy, blit, clear,
+`texelFetch` and copy back: every value exact in all seven readbacks of all
+25 images (`igpu-20261225T141352Z`), gate 10/10. Render values are masked to
+the channel width in the shader: an integer output the format cannot hold is
+undefined in Vulkan, and the RB clamps it.
+
