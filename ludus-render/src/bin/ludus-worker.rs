@@ -368,6 +368,10 @@ fn main() -> io::Result<()> {
     if hand_over {
         let (drawn, kept) = renderer.shadow_passes();
         eprintln!("ludus-worker: shadow-map side {shadow_side} drawn {drawn} kept {kept}");
+        eprintln!(
+            "ludus-worker: shown-frame R8G8B8A8_UNORM (sRGB-encoded by the shader) {width}x{height}, {} bytes read a frame",
+            u64::from(width) * u64::from(height) * 4
+        );
     }
     if let Some([(shadows, shadow), (scenes, scene), (copies, copy), (reads, read)]) = renderer.parts() {
         let [shadow, scene, copy, read] =

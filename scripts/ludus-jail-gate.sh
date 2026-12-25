@@ -1348,10 +1348,10 @@ check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker"
 if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     # Count and median microseconds of a frame's drawing, read back for a
     # check and as shown, one line a worker. Not a counted check.
-    grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
+    grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ ! -s "$output/limend-big.log" ] ||
-        grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
+        grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true
