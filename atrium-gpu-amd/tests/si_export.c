@@ -13,11 +13,19 @@
  *   - its import is read-only: BOQ_IMPORTED, a writable VM_BIND and
  *     BO_WRITE are refused (a read-only bind works), its mmap is read-only,
  *     and it exports nothing;
- *   - a mapping outlives every fd of the BO and still holds its bytes.
+ *   - a mapping outlives every fd of the BO and still holds its bytes;
+ *   - with SI_EXPORT_LIFETIME=1 (root, the control node, the last check of a
+ *     boot: it unloads the module): on a minted client whose account holds
+ *     three BOs' bytes, a mapping left after every fd is closed keeps its
+ *     BO's charge (a third BO gets EDQUOT) and munmap returns it (three
+ *     fit); a second such mapping makes kldunload fail with EBUSY, and after
+ *     its munmap kldunload succeeds.
  *
  * Exit 0 when every check passes, 1 when one fails, 2 when it could not run.
  */
 #include <sys/types.h>
+#include <sys/param.h>
+#include <sys/linker.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -90,6 +98,117 @@ maps(int fd, int prot)
 		return (0);
 	munmap(p, BO_BYTES);
 	return (1);
+}
+
+/* A minted client on jail `jail`, its bytes capped at `bytes`. */
+static int
+mint(int ctl, int jail, uint64_t bytes)
+{
+	struct atrium_gpu_client_open c;
+
+	memset(&c, 0, sizeof(c));
+	c.struct_size = sizeof(c);
+	c.jail_id = jail;
+	c.quota.system_bytes = bytes;
+	if (ioctl(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &c) != 0)
+		return (-1);
+	return (c.out_device_fd);
+}
+
+/* An exportable BO's mapping through its map fd, with every fd closed. */
+static uint8_t *
+orphan_mapping(int dev)
+{
+	int bo, map, err;
+	uint8_t *p;
+
+	bo = bo_alloc(dev, ATRIUM_GPU_BO_EXPORTABLE);
+	if (bo < 0)
+		return (NULL);
+	map = export_map(bo, &err);
+	p = map >= 0 ? mmap(NULL, BO_BYTES, PROT_READ | PROT_WRITE,
+	    MAP_SHARED, map, 0) : MAP_FAILED;
+	if (map >= 0)
+		close(map);
+	close(bo);
+	if (p == MAP_FAILED)
+		return (NULL);
+	memset(p, 0x77, BO_BYTES);
+	return (p);
+}
+
+/* How many of `n` BOs fit on a fresh mint of the account (all freed after). */
+static int
+fits(int ctl, int jail, int n)
+{
+	int dev, fds[8], i, got = 0;
+
+	dev = mint(ctl, jail, 3 * BO_BYTES);
+	if (dev < 0)
+		return (-1);
+	for (i = 0; i < n && i < 8; i++) {
+		fds[i] = bo_alloc(dev, 0);
+		if (fds[i] < 0)
+			break;
+		got++;
+	}
+	while (i-- > 0)
+		close(fds[i]);
+	close(dev);
+	return (got);
+}
+
+static void
+lifetime(void)
+{
+	const int jail = 4242;
+	int ctl, dev, fid, n;
+	uint8_t *p;
+
+	ctl = open("/dev/atrium-gpu0ctl", O_RDWR);
+	if (ctl < 0) {
+		printf("FAIL: lifetime: no control node: %s\n", strerror(errno));
+		bad++;
+		return;
+	}
+	check(fits(ctl, jail, 3) == 3, "lifetime: the account holds three BOs");
+
+	/* 1. The charge stays with the mapping, and munmap returns it. */
+	dev = mint(ctl, jail, 3 * BO_BYTES);
+	p = dev >= 0 ? orphan_mapping(dev) : NULL;
+	if (dev >= 0)
+		close(dev);
+	check(p != NULL, "lifetime: a mapping with every fd closed");
+	if (p == NULL) {
+		close(ctl);
+		return;
+	}
+	n = fits(ctl, jail, 3);
+	check(n == 2, "lifetime: the mapping keeps its BO's charge (a third BO gets EDQUOT)");
+	printf("  fits with the mapping: %d of 3\n", n);
+	check(p[0] == 0x77 && p[BO_BYTES - 1] == 0x77,
+	    "lifetime: the mapping still holds its bytes");
+	munmap(p, BO_BYTES);
+	n = fits(ctl, jail, 3);
+	check(n == 3, "lifetime: munmap returns the charge (three BOs fit again)");
+	printf("  fits after munmap: %d of 3\n", n);
+
+	/* 2. The module stays while a mapping does. */
+	dev = mint(ctl, jail, 3 * BO_BYTES);
+	p = dev >= 0 ? orphan_mapping(dev) : NULL;
+	if (dev >= 0)
+		close(dev);
+	close(ctl);
+	check(p != NULL, "lifetime: a second mapping with every fd closed");
+	if (p == NULL)
+		return;
+	fid = kldfind("atrium_gpu_amd_rdna2.ko");
+	check(fid >= 0 && kldunload(fid) != 0 && errno == EBUSY,
+	    "lifetime: kldunload gets EBUSY while the mapping lives");
+	check(p[100] == 0x77, "lifetime: the mapping reads its bytes after the refused unload");
+	munmap(p, BO_BYTES);
+	check(fid >= 0 && kldunload(fid) == 0,
+	    "lifetime: kldunload succeeds after munmap");
 }
 
 int
@@ -233,6 +352,10 @@ main(void)
 		check(keep[7] == 0x3c, "and stays writable");
 		munmap(keep, BO_BYTES);
 	}
+
+	e = getenv("SI_EXPORT_LIFETIME");
+	if (e != NULL && strcmp(e, "1") == 0)
+		lifetime();
 
 	if (bad == 0)
 		printf("PASS: %d checks\n", checks);
