@@ -892,6 +892,14 @@ POLICY
         esac
         wait "$played" || reset_rc=$?
         echo "play ended $(date -u +%T) rc $reset_rc" >>"$output/igpu-reset.txt"
+        # An executor whose game gave up is still in its bounded wait for
+        # the driver: it ends by itself, and is given the time to.
+        waited=0
+        while pgrep -f aqueduct-gpu-direct-worker >/dev/null 2>&1 && [ "$waited" -lt 90 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        echo "executors gone after $waited s more" >>"$output/igpu-reset.txt"
         kill "$watcher" 2>/dev/null || true
         wait "$watcher" 2>/dev/null || true
         cat "$output/igpu-reset-time.txt" >>"$output/igpu-reset.txt" 2>/dev/null || echo "reset not seen" >>"$output/igpu-reset.txt"
