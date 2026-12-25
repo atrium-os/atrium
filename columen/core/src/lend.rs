@@ -195,15 +195,7 @@ impl<M: Mem> Kernel<M> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         let has = t.reserve(&self.mem, self.keys)?;
         let Some(sched) = sched else {
-            let r = has.ok_or(Stop::Refused(Error::NotMapped))?;
-            if self.on_reserve(t)? {
-                self.give_up(t)?;
-                self.reserve_rests(t)?;
-            }
-            r.set_reserve(&mut self.mem, None)?;
-            t.set_reserve(&mut self.mem, None)?;
-            self.requeue(t)?;
-            return Ok(());
+            return self.clear_reserve(t);
         };
         let s = self.written(sched, ObjectType::SchedContext)?.object;
         if has.is_some()
@@ -215,6 +207,22 @@ impl<M: Mem> Kernel<M> {
         }
         t.set_reserve(&mut self.mem, Some(s))?;
         s.set_reserve(&mut self.mem, Some(t))?;
+        self.requeue(t)?;
+        Ok(())
+    }
+
+    /// The thread has a reserve no longer; if it runs on it, it has
+    /// no time (and gives up its revoke, as at an unbinding).
+    pub(crate) fn clear_reserve(&mut self, t: Header) -> Result<(), Stop> {
+        let r = t
+            .reserve(&self.mem, self.keys)?
+            .ok_or(Stop::Refused(Error::NotMapped))?;
+        if self.on_reserve(t)? {
+            self.give_up(t)?;
+            self.reserve_rests(t)?;
+        }
+        r.set_reserve(&mut self.mem, None)?;
+        t.set_reserve(&mut self.mem, None)?;
         self.requeue(t)?;
         Ok(())
     }

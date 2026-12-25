@@ -2270,7 +2270,6 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
         w.s.bind_sched(root(B), w.at(SPARE)),
         Err(Error::AlreadyMapped)
     );
-    assert_eq!(w.s.unbind_sched(w.at(SPARE)), Err(Error::NotMapped));
     // A call lends it the caller's time, as without a reserve.
     w.call(c, VIA_C, &[]).unwrap();
     assert_eq!(w.s.sched_of(b), Some(tc));
@@ -2280,7 +2279,6 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     w.s.check().unwrap();
     assert_eq!((w.s.sched_of(c), w.s.sched_of(b)), (Some(tc), Some(rs)));
     assert!(w.s.can_run(b));
-    assert_eq!(w.s.unbind_sched(w.at(SPARE)), Err(Error::AlreadyMapped));
     let dead = w.s.clone();
 
     // Its answer finds nobody; it receives again and waits: the
@@ -2348,6 +2346,12 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     s.delete(w.at(SPARE), BIG).unwrap();
     s.check().unwrap();
     assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    // `SchedContext.Unbind` on the reserve clears it too.
+    let mut s = dead.clone();
+    s.unbind_sched(w.at(SPARE)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    assert_eq!(s.unbind_sched(w.at(SPARE)), Err(Error::NotMapped));
 
     // Its own time unbound while it runs: the reserve takes over.
     let mut s = dead;

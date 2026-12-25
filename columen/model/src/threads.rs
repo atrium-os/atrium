@@ -445,12 +445,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     pub fn unbind_sched(&mut self, sched: SlotRef) -> Result<(), Error> {
         let scap = self.written(sched, Kind::SchedContext)?;
         let s = self.obj(scap.obj)?;
+        // A reserve stops being one, and is taken from its thread if
+        // the thread runs on it.
+        if let Some((thread, _)) = s.reserve {
+            return self.clear_reserve(thread);
+        }
         if s.sched.is_none() && s.lent.is_none() {
             return Err(Error::NotMapped);
-        }
-        // A reserve is taken off by clearing it, not by this call.
-        if s.reserve.is_some() {
-            return Err(Error::AlreadyMapped);
         }
         self.detach_thread(scap.obj)
     }

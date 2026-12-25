@@ -6452,6 +6452,195 @@ mod first_cell {
         );
     }
 
+    /// A passive server with a reserve (kernel spec §6.2b), through
+    /// the traps. Its caller's deadline passes in the middle of the
+    /// request: the time goes back to the caller and the server goes
+    /// on on its reserve. Its answer finds nobody, it receives and
+    /// waits, and the reserve is off. The next caller lends as ever.
+    /// And when the next caller waits already, the reserve comes off
+    /// at the meeting and that caller's time takes over.
+    #[test]
+    fn a_server_left_without_time_finishes_on_its_reserve() {
+        use columen_abi::x86_64::{SECOND, WORDS};
+        use columen_abi::{ObjectType, Rights};
+        use columen_kernel::given;
+        let mut w = runs();
+        let client = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(6);
+        let (thread, sched, door, reply, nine, spare) =
+            (slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::SchedContext, spare),
+            (ObjectType::Endpoint, door),
+            (ObjectType::Reply, reply),
+        ] {
+            let made = w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            );
+            assert_eq!(made, 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let send = u64::from(Rights::WRITE.raw());
+        let endless = |at: u32| vec![root(at), columen_abi::ENDLESS, 0, 0];
+        for (on, method, words) in [
+            (control, Method::SchedControlConfigure, endless(sched)),
+            (control, Method::SchedControlConfigure, endless(spare)),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            (
+                cnode,
+                Method::CNodeMint,
+                vec![root(door), u64::from(nine), send, 9],
+            ),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+        }
+        let server = cap(&w.b, thread).unwrap().object;
+        let reserve = cap(&w.b, spare).unwrap().object;
+        let time = |w: &Runs, t: Header| w.b.kernel.sched_of(t).unwrap();
+        let lent = time(&w, client).unwrap();
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let trap = |w: &mut Runs, trap: Trap, at: (u32, u32), until: u64| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(at.0)),
+                (SECOND, root(at.1)),
+                (TIMEOUT, until),
+                (HEADER, MessageInfo::new(0x77, 0, 0).unwrap().raw()),
+            ];
+            for register in WORDS {
+                set.push((register, 0));
+            }
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+        };
+        let status = |w: &mut Runs, thread: Header| {
+            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
+            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
+            let r = w.hw.registers_mut().copied().unwrap();
+            r.general[usize::from(TRAP.raw())]
+        };
+        let fires = |w: &mut Runs, at: u64| {
+            NOW.with(|now| now.set(at));
+            let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+            assert_eq!(went, Went::Back);
+        };
+
+        // One call on its own time; then that time is taken as it
+        // waits, and it is given a reserve, which a thread that
+        // waits to receive is not bound to.
+        trap(&mut w, Trap::Call, (nine, 0), u64::MAX);
+        assert_eq!(status(&mut w, server), 0);
+        trap(&mut w, Trap::Recv, (door, reply), u64::MAX);
+        assert_eq!(status(&mut w, server), 0);
+        trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
+        assert_eq!(status(&mut w, client), 0);
+        assert_eq!(w.call(sched, Method::SchedContextUnbind, &[]), 0);
+        assert_eq!(w.call(thread, Method::ThreadSetReserve, &[root(spare)]), 0);
+        assert_eq!(
+            w.call(thread, Method::ThreadSetReserve, &[root(sched)]),
+            error(Error::AlreadyMapped)
+        );
+        assert_eq!(
+            w.call(thread, Method::ThreadBindSchedContext, &[root(spare)]),
+            error(Error::AlreadyMapped)
+        );
+        assert_eq!(w.b.kernel.reserve_of(server), Ok(Some(reserve)));
+        assert_eq!((time(&w, server), time(&w, reserve)), (None, None));
+
+        // A call with a deadline lends; the deadline passes while
+        // the server works.
+        NOW.with(|now| now.set(1000));
+        trap(&mut w, Trap::Call, (nine, 0), 5000);
+        assert_eq!(status(&mut w, server), 0);
+        assert_eq!((time(&w, server), time(&w, client)), (Some(lent), None));
+        fires(&mut w, 5000);
+        assert_eq!(
+            (time(&w, server), time(&w, client)),
+            (Some(reserve), Some(lent))
+        );
+        assert_eq!(w.b.kernel.lent_of(lent), Ok(None));
+        assert_eq!(w.b.kernel.can_run(server), Ok(true));
+        // Whichever of the two the core has now, the client is told
+        // that its call timed out when it runs.
+        if on(&w) == Some(server) {
+            w.hw.depart(w.b.kernel.mem(), server).unwrap();
+            trap(&mut w, Trap::Yield, (0, 0), 0);
+        }
+        assert_eq!(status(&mut w, client), error(Error::TimedOut));
+        // It calls again and waits in the queue: the server, still
+        // at its dead request, has the core on its reserve.
+        trap(&mut w, Trap::Call, (nine, 0), u64::MAX);
+        assert_eq!(on(&w), Some(server));
+        assert_eq!(time(&w, server), Some(reserve));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // Its answer finds nobody, and the call that answers and
+        // receives is refused whole. It receives, and meets the
+        // caller that waits: the reserve is off, and the caller's
+        // time is the server's.
+        trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
+        assert_eq!(status(&mut w, server), error(Error::ReplyUsed));
+        assert_eq!(time(&w, server), Some(reserve));
+        trap(&mut w, Trap::Recv, (door, reply), u64::MAX);
+        assert_eq!(status(&mut w, server), 0);
+        assert_eq!(
+            (time(&w, server), time(&w, client), time(&w, reserve)),
+            (Some(lent), None, None)
+        );
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // Answered: the time goes back, and the server waits
+        // without any.
+        trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
+        assert_eq!(status(&mut w, client), 0);
+        assert_eq!(
+            (time(&w, server), time(&w, client), time(&w, reserve)),
+            (None, Some(lent), None)
+        );
+
+        // Again a deadline passes mid-request; this time nobody
+        // waits when the server comes to receive: it waits, and the
+        // reserve is off.
+        NOW.with(|now| now.set(6000));
+        trap(&mut w, Trap::Call, (nine, 0), 7000);
+        assert_eq!(status(&mut w, server), 0);
+        fires(&mut w, 7000);
+        assert_eq!(time(&w, server), Some(reserve));
+        if on(&w) == Some(client) {
+            w.hw.depart(w.b.kernel.mem(), client).unwrap();
+            trap(&mut w, Trap::Yield, (0, 0), 0);
+        }
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
+        assert_eq!(status(&mut w, server), error(Error::ReplyUsed));
+        trap(&mut w, Trap::Recv, (door, reply), u64::MAX);
+        assert_eq!(status(&mut w, client), error(Error::TimedOut));
+        assert_eq!((time(&w, server), time(&w, reserve)), (None, None));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        // `SchedContext.Unbind` on the reserve takes it away.
+        assert_eq!(w.call(spare, Method::SchedContextUnbind, &[]), 0);
+        assert_eq!(w.b.kernel.reserve_of(server), Ok(None));
+        assert_eq!(
+            w.call(spare, Method::SchedContextUnbind, &[]),
+            error(Error::NotMapped)
+        );
+    }
+
     /// `Thread.ReadRegisters` and `Thread.WriteRegisters` by the trap
     /// (kernel spec §4.3b): the registers are in the caller's message
     /// buffer. A thread that may run is not read or written, but for

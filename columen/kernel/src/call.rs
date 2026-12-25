@@ -481,6 +481,7 @@ fn invoke<M: Mem, H: Hardware>(
         }
         Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadSetReserve => k.set_reserve(on, Some(m.slot(k, root, 0)?)).map(done),
         Method::ThreadResume => k.resume(on).map(done),
         Method::ThreadSuspend => k.suspend(on).map(done),
         Method::SchedContextUnbind => k.unbind_sched(on).map(done),

@@ -420,12 +420,13 @@ impl<M: Mem> Kernel<M> {
     /// if it is bound to no thread.
     pub fn unbind_sched(&mut self, sched: SlotName) -> Result<(), Stop> {
         let s = self.written(sched, ObjectType::SchedContext)?.object;
+        // A reserve stops being one, and is taken from its thread if
+        // the thread runs on it.
+        if let Some(t) = s.reserve(&self.mem, self.keys)? {
+            return self.clear_reserve(t);
+        }
         if s.sched(&self.mem, self.keys)?.is_none() && s.lent(&self.mem, self.keys)?.is_none() {
             return Err(Error::NotMapped.into());
-        }
-        // A reserve is taken off by clearing it, not by this call.
-        if s.reserve(&self.mem, self.keys)?.is_some() {
-            return Err(Error::AlreadyMapped.into());
         }
         self.detach_thread(s, LEAF_ROUNDS)?;
         Ok(())

@@ -238,14 +238,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let tcap = self.written(thread, Kind::Thread)?;
         let t = *self.obj(tcap.obj)?;
         let Some(sched) = sched else {
-            let (reserve, _) = t.reserve.ok_or(Error::NotMapped)?;
-            if self.on_reserve(tcap.obj)? {
-                self.give_up(tcap.obj)?;
-                self.reserve_rests(tcap.obj)?;
-            }
-            self.obj_mut(reserve)?.reserve = None;
-            self.obj_mut(tcap.obj)?.reserve = None;
-            return Ok(());
+            return self.clear_reserve(tcap.obj);
         };
         let scap = self.written(sched, Kind::SchedContext)?;
         let s = *self.obj(scap.obj)?;
@@ -255,6 +248,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.obj_mut(tcap.obj)?.reserve = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.reserve = Some((tcap.obj, t.born));
         self.reserve_fits(tcap.obj)
+    }
+
+    /// The thread has a reserve no longer; if it runs on it, it has
+    /// no time (and gives up its revoke, as at an unbinding).
+    pub(crate) fn clear_reserve(&mut self, thread: ObjId) -> Result<(), Error> {
+        let (reserve, _) = self.obj(thread)?.reserve.ok_or(Error::NotMapped)?;
+        if self.on_reserve(thread)? {
+            self.give_up(thread)?;
+            self.reserve_rests(thread)?;
+        }
+        self.obj_mut(reserve)?.reserve = None;
+        self.obj_mut(thread)?.reserve = None;
+        Ok(())
     }
 
     /// The thread's reserve, for checkers.
