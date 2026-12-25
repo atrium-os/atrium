@@ -8311,8 +8311,11 @@ mod first_cell {
         use columen_hal::x86_64::SERVE_VECTOR;
         // (records waited for, answers with a refused receive, of
         // those after a wait, traps made, lent time seen)
-        // then: answers and calls whose words were checked.
-        let mut seen = [0u64; 7];
+        // then: answers and calls whose words were checked, and
+        // answers that went to the call the walk's own record said
+        // the Reply object held.
+        let mut seen = [0u64; 8];
+        let info = MessageInfo::new(0x79, 2, 0).unwrap().raw();
         for world in 1..=120u64 {
             let Pair {
                 mut w,
@@ -8338,6 +8341,13 @@ mod first_cell {
             let mut calls: BTreeMap<u64, bool> = BTreeMap::new();
             let mut answers: BTreeMap<u64, u64> = BTreeMap::new();
             let mut tags = 0x1000u64;
+            // The walk's own record of the call the Reply object
+            // holds, from the receive that showed its tag; and the
+            // calls an answer went to. The record is behind the
+            // kernel while a receive that met a caller has not been
+            // looked at, and after a caller's own deadline.
+            let mut holding: Option<u64> = None;
+            let mut done: Vec<u64> = Vec::new();
             let mut now = 0u64;
             for step in 0..250 {
                 let core = below(2) as usize;
@@ -8386,6 +8396,7 @@ mod first_cell {
                             let a = a.unwrap_or_else(|| {
                                 panic!("{ctx}: call {c:#x} has an answer nobody sent")
                             });
+                            assert_eq!(g(HEADER), info, "{ctx}: the answer's header");
                             assert_eq!(
                                 (words[0], words[1]),
                                 (a, !a),
@@ -8405,6 +8416,10 @@ mod first_cell {
                         (Some(None), 0) => {
                             let c = words[0];
                             assert_eq!((g(CAPABILITY), words[1]), (9, !c), "{ctx}: received");
+                            assert_eq!(g(HEADER), info, "{ctx}: the header received");
+                            if !done.contains(&c) {
+                                holding = Some(c);
+                            }
                             let had = calls.get_mut(&c);
                             let had = had.unwrap_or_else(|| {
                                 panic!("{ctx}: received {c:#x}, which nobody sent")
@@ -8515,12 +8530,38 @@ mod first_cell {
                 // The Reply object let its caller go in a `ReplyRecv`:
                 // the answer went, with this trap's tag, to the call
                 // that caller waits in.
-                if let Some(caller) = answering.filter(|c| k.held_by(held).expect(&ctx) != Some(*c))
-                {
+                let holds = k.held_by(held).expect(&ctx);
+                let let_go = answering.filter(|c| holds != Some(*c));
+                let answered = let_go.map(|caller| {
                     let Some(Some(c)) = made.get(&caller.at().raw()) else {
                         panic!("{ctx}: a caller that made no call was answered");
                     };
-                    answers.insert(*c, tags);
+                    *c
+                });
+                if let Some(c) = answered {
+                    answers.insert(c, tags);
+                    done.push(c);
+                }
+                // The kernel against the walk's own record: an answer
+                // goes to the call whose tag the receive showed.
+                if entry == Entry::Call && asked == Trap::ReplyRecv.raw() {
+                    let me = running.map(|t| t.at().raw());
+                    let behind = made
+                        .iter()
+                        .any(|(t, what)| what.is_none() && Some(*t) != me);
+                    match (answered, holding) {
+                        (Some(k), Some(h)) if k == h => seen[7] += 1,
+                        (Some(k), h) => assert!(
+                            behind,
+                            "{ctx}: the answer went to call {k:#x}; the Reply object held {h:x?}"
+                        ),
+                        (None, _) => {}
+                    }
+                    // Made or not: a trap that was not made leaves
+                    // the Reply object holding whom it held.
+                    if answering.is_none() || answered.is_some() {
+                        holding = None;
+                    }
                 }
                 match went {
                     Went::Waiting(p) => {

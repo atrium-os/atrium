@@ -4481,6 +4481,19 @@ Review of 2de36fe (no High). Asked for and built:
     deliveries planted in the kernel proper (no words from the
     queue, badge nought, an answer without words, no words at
     a waiting receiver) are each found in the first world.
+    **Reviewed 2026-12-25 (of 21f4a2af): half (b) closed with
+    one change, built the same day and not reviewed:** the walk
+    keeps its own record of the call the Reply object holds,
+    from the tag the receive showed, and an answer must go to
+    that call (315 of 330 answers; the other 15 went while a
+    receive that had met a caller was not yet looked at, where
+    the record is behind and the check is waived). What the
+    kernel says of the Reply object stays as the second
+    source. The record cannot say that a caller was dropped
+    unanswered: a caller's own deadline does the same, and
+    only the model (half a) knows the time. The label and the
+    length of every message received and every answer are
+    checked too; neither check has a plant of its own.
     Owed: (a) the kernel's memory read back into a model state
     and compared with the model's run of the same trap, as the
     lockstep does; and the walk grown in this order: Signal
