@@ -339,6 +339,7 @@ power_sample_sysctl(SYSCTL_HANDLER_ARGS)
  * sysctl dev.atrium_gpu_amd_rdna2.N.recover: write 1, and the client
  * node's service task resets GFX under the open clients (rdna2_recover.c).
  */
+#ifdef RDNA2_SELFTEST
 /* gl2_selftest: write 1 to run rdna2_gl2test.c (root; client node on). */
 static int
 gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
@@ -353,6 +354,7 @@ gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
 		return (ENXIO);
 	return (rdna2_gl2_selftest(sc));
 }
+#endif
 
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
@@ -542,11 +544,13 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
+#ifdef RDNA2_SELFTEST
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gl2_selftest", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    gl2_selftest_sysctl, "I", "write 1: move a written page between "
 	    "two VMs and count what GL2 kept (EIO: something was)");
+#endif
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_probe", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,

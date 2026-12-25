@@ -3,8 +3,15 @@
 # softc and bring-up; it shares only leaf parsers (../rs/) with the RDNA4
 # modules (atrium-gpu-amd-design.md §3.3). Loads on its own.
 KMOD=	atrium_gpu_amd_rdna2
-SRCS=	rdna2_pci.c rdna2_psp.c rdna2_smu.c rdna2_gmc.c rdna2_cp.c rdna2_vm.c rdna2_hq.c rdna2_fe.c rdna2_sdma.c rdna2_recover.c rdna2_gfxoff.c rdna2_gq.c rdna2_gl2test.c
+SRCS=	rdna2_pci.c rdna2_psp.c rdna2_smu.c rdna2_gmc.c rdna2_cp.c rdna2_vm.c rdna2_hq.c rdna2_fe.c rdna2_sdma.c rdna2_recover.c rdna2_gfxoff.c rdna2_gq.c
 SRCS+=	device_if.h bus_if.h pci_if.h
+# RDNA2_SELFTEST=yes (scripts/gpu-kmod-rust.sh): the GL2 self-test
+# (rdna2_gl2test.c). Never in a shipped module: it takes two VMIDs and
+# 8 MiB, evicts clients' lines and resets a queue under them.
+.if defined(RDNA2_SELFTEST) && ${RDNA2_SELFTEST} == "yes"
+SRCS+=	rdna2_gl2test.c
+CFLAGS+= -DRDNA2_SELFTEST
+.endif
 
 .PATH:	${.CURDIR}
 CFLAGS+= -I${.CURDIR}
