@@ -1420,8 +1420,18 @@ What is still not as it will ship:
   So a shown frame's drawing is about 3.8 ms shorter in every play, well
   outside the spread. One guest, one run, on a host at load 16 from
   other work: a difference under equal load, not product numbers.
-  Handing the frame to the compositor stays about 5.5 ms a frame and is
-  now the larger part.
+  The 5.5 ms a frame that "showing" cost until then was not the
+  hand-over: it was the host's sRGB encoding of the float colour, which
+  the shader now does. With frames read back as shown only (guest run
+  igpu-20, `0320e1c`, `LUDUS_READBACK_COMPARE=2`, 13 host and 52 guest
+  checks, host at load 16), the hand-over of a 320 by 180 frame is, as
+  medians over the four GPU plays: copies 12 to 23 µs, the write to the
+  compositor 108 to 145 µs, the wait for it to have taken the frame 246
+  to 381 µs; showing as a whole 0.6 to 0.8 ms in three plays (2.6 ms in
+  the first, run while the host was busiest), and whole frames 7.6 to
+  8.3 ms in those three against 13.5 to 13.9 ms before the change
+  (igpu-17). The copies and the write grow with the frame's size; these
+  are for 57,600 pixels.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
