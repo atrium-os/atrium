@@ -1218,6 +1218,27 @@ mod hw {
         })
     }
 
+    /// `ATRIUM_VK_PULL_PROF=1`: one `host-read-prof` line per buffer read, the
+    /// time from the request to the bytes being ready to send. With the ICD's
+    /// `pull-prof` it splits a read's round trip into this and the socket.
+    struct HostReadProf(Option<(std::time::Instant, u64)>);
+
+    impl HostReadProf {
+        fn start(bytes: u64) -> Self {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *ON.get_or_init(|| std::env::var("ATRIUM_VK_PULL_PROF").is_ok_and(|v| v == "1"));
+            HostReadProf(on.then(|| (std::time::Instant::now(), bytes)))
+        }
+    }
+
+    impl Drop for HostReadProf {
+        fn drop(&mut self) {
+            if let Some((t, bytes)) = self.0 {
+                eprintln!("host-read-prof: {bytes} B in {} us", t.elapsed().as_micros());
+            }
+        }
+    }
+
     const FAST_CLEAR_PUSH_SLOTS: usize = 256;
     const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 96;
     const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
@@ -2889,6 +2910,7 @@ mod hw {
         }
 
         fn read_buffer_range(&mut self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
+            let _prof = HostReadProf::start(size);
             let len = usize::try_from(size).map_err(|_| "buffer read length overflow")?;
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
             let need_dirty_flush = {

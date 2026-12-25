@@ -1890,6 +1890,26 @@ The next case, the real negative control: A keeps an IB running on a
 second queue that holds lines of P while P is freed and given to B.
 
 
+#### Memory types and reading back (2026-12-25)
+
+- **What backs memory.** Every gfx1036 BO is system pages (`rdna2_fe.c`,
+  one contigmalloc page each), whatever its flags say. The CPU maps them
+  write-back, since the pager takes each page's own memattr. The GPU maps
+  them `SYSTEM | SNOOPED`, MTYPE NC. For the CPU to see a GPU write, GL2's
+  NC lines must be written back. The end-of-IB release does that, and
+  `submit_ib` waits on the fence.
+- **Types.** The ICD shows the RDNA4 layout, and on gfx1036 Types 0 and 2
+  are also `HOST_CACHED`. An app's mapping is still the ICD's private copy:
+  `vkInvalidateMappedMemoryRanges` (`pull_mapped_ranges`) reads the range
+  from the host over the socket, copies it into that copy and hashes it.
+  So the flag helps an app pick the type to read back from, but reading
+  still costs a round trip and two copies.
+- **Measuring it.** `ATRIUM_VK_PULL_PROF=1` (off by default) prints one
+  `pull-prof` line per pull. It has the time of the plan, the buffer reads,
+  each step of an image pull, the store into the private copy and the hash.
+  The broker with the same switch prints `host-read-prof` for each read,
+  so the socket's share is the read's time minus the host's.
+
 #### HTILE for depth images (2026-12-25, behind `ATRIUM_RDNA2_HTILE=1`)
 
 A depth image may get a TC-compatible HTILE, the layout radv uses on gfx1036.
