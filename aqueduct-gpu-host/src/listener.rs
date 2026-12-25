@@ -1,10 +1,17 @@
 //! Unix-domain-socket listener for incoming guest connections.
 //!
 //! Each accepted connection becomes a [`Session`] running on its
-//! own OS thread. The listener owns the backend Arc and clones it
-//! per session — backends are designed to be `Send + Sync` so the
-//! shared MoltenVK device (or stub state) is safely accessible
-//! across sessions.
+//! own OS thread.
+//!
+//! Backends key their objects by the client's resource ids, and every
+//! client numbers its ids from 1, so two sessions on one backend would
+//! name each other's objects (in direct ops, in frames and descriptors,
+//! and at teardown). Each session therefore gets a backend of its own:
+//! [`Listener::bind_per_session`] builds one per connection, so an id
+//! from another session resolves to nothing. [`Listener::bind`] wraps a
+//! single backend the caller keeps (tests that read its storage); it
+//! serves one session at a time, and a second connection waits for the
+//! first to end (at most [`SHARED_SESSION_WAIT`]) or is refused.
 //!
 //! All sessions share one executor (and, with Tier-2, run app shader
 //! code in this process), so this listener serves only its own user:
@@ -14,8 +21,9 @@
 
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -26,11 +34,54 @@ use crate::session::Session;
 use crate::shader_cache::ShaderCache;
 use crate::tier2_registry::Tier2Registry;
 
+/// Builds the backend for one session.
+pub type BackendFactory =
+    Arc<dyn Fn() -> std::result::Result<Arc<dyn Backend>, String> + Send + Sync>;
+
+/// How long a connection to a [`Listener::bind`] listener waits for the
+/// session before it to end.
+pub const SHARED_SESSION_WAIT: Duration = Duration::from_secs(5);
+
+/// Where sessions get their backend.
+enum BackendSource {
+    /// A fresh backend per session.
+    PerSession(BackendFactory),
+    /// One backend, held by at most one session at a time (`busy`).
+    Shared { backend: Arc<dyn Backend>, busy: Arc<(Mutex<bool>, Condvar)> },
+}
+
+/// Releases a shared backend when its session ends, however it ends.
+struct SharedTurn(Arc<(Mutex<bool>, Condvar)>);
+
+impl SharedTurn {
+    /// Waits until no other session holds the backend, at most `wait`.
+    fn take(busy: &Arc<(Mutex<bool>, Condvar)>, wait: Duration) -> Option<Self> {
+        let (lock, cv) = &**busy;
+        let deadline = Instant::now() + wait;
+        let mut held = lock.lock().ok()?;
+        while *held {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let (next, _) = cv.wait_timeout(held, left).ok()?;
+            held = next;
+        }
+        *held = true;
+        Some(Self(Arc::clone(busy)))
+    }
+}
+
+impl Drop for SharedTurn {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        if let Ok(mut held) = lock.lock() { *held = false; }
+        cv.notify_one();
+    }
+}
+
 /// The host endpoint's accept loop.
 pub struct Listener {
     socket_path: PathBuf,
     listener: UnixListener,
-    backend: Arc<dyn Backend>,
+    source: BackendSource,
     /// Process-wide shader cache shared across sessions. `None` means
     /// resolves always miss and uploads aren't cached (legacy
     /// behaviour kept for tests that don't need warm-path).
@@ -49,10 +100,22 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Bind a fresh listener at `socket_path`. Removes any existing
-    /// socket file at that path (the daemon owns the path
-    /// exclusively per its lifetime).
+    /// Bind a listener at `socket_path` whose sessions each get a backend
+    /// from `factory`. A session whose backend can't be built is closed.
+    /// Removes any existing socket file at that path (the daemon owns the
+    /// path exclusively per its lifetime).
+    pub fn bind_per_session(socket_path: impl AsRef<Path>, factory: BackendFactory) -> Result<Self> {
+        Self::bind_source(socket_path, BackendSource::PerSession(factory))
+    }
+
+    /// Bind a listener at `socket_path` that serves `backend` to one
+    /// session at a time (see the module docs).
     pub fn bind(socket_path: impl AsRef<Path>, backend: Arc<dyn Backend>) -> Result<Self> {
+        let busy = Arc::new((Mutex::new(false), Condvar::new()));
+        Self::bind_source(socket_path, BackendSource::Shared { backend, busy })
+    }
+
+    fn bind_source(socket_path: impl AsRef<Path>, source: BackendSource) -> Result<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)
@@ -64,7 +127,7 @@ impl Listener {
         }
         log::info!("listening on {} (own uid only)", socket_path.display());
         Ok(Self {
-            socket_path, listener, backend,
+            socket_path, listener, source,
             shader_cache: None,
             tier2_registry: None,
             spirv_opt_binary: None,
@@ -125,7 +188,12 @@ impl Listener {
                     }
                     let conn = Connection::wrap(stream)
                         .context("wrap accepted stream")?;
-                    let backend = Arc::clone(&self.backend);
+                    let source = match &self.source {
+                        BackendSource::PerSession(f) => BackendSource::PerSession(Arc::clone(f)),
+                        BackendSource::Shared { backend, busy } => BackendSource::Shared {
+                            backend: Arc::clone(backend), busy: Arc::clone(busy),
+                        },
+                    };
                     let cache = self.shader_cache.clone();
                     let tier2 = self.tier2_registry.clone();
                     let spirv_opt = self.spirv_opt_binary.clone();
@@ -133,6 +201,25 @@ impl Listener {
                     thread::Builder::new()
                         .name("aqueduct-gpu-session".to_string())
                         .spawn(move || {
+                            let (backend, _turn) = match source {
+                                BackendSource::PerSession(make) => match make() {
+                                    Ok(b) => (b, None),
+                                    Err(e) => {
+                                        log::warn!("REFUSED client: no backend for its session: {e}");
+                                        return;
+                                    }
+                                },
+                                BackendSource::Shared { backend, busy } => {
+                                    match SharedTurn::take(&busy, SHARED_SESSION_WAIT) {
+                                        Some(turn) => (backend, Some(turn)),
+                                        None => {
+                                            log::warn!("REFUSED client: this listener's one \
+                                                        backend is serving another session");
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
                             let mut sess = Session::new(conn, backend);
                             if let Some(c) = cache { sess.set_shader_cache(c); }
                             if let Some(r) = tier2 { sess.set_tier2_registry(r); }
