@@ -25,6 +25,29 @@ Ludus will convert colour to RGBA8 on the GPU and stop reading visibility
 back. That cuts the readback to 0.92 MB a frame, about 2.9 ms at today's
 rate. Both options below go further than that.
 
+## Which GPU frescod composites on
+
+A is zero-copy only when the game renders on the GPU that frescod
+composites on.
+
+- **By default frescod composites on no GPU.** `FRESCOD_RENDERER`
+  defaults to `compute`, which runs the Tier-2 kernels on the CPU, and
+  every guest gate sets it.
+- **With `FRESCOD_RENDERER=gpu`,** frescod opens `/dev/atrium-gpu0`
+  (`atrium-gpu-rs` `amd.rs`). The broker opens the same node unless it is
+  handed a minted fd.
+- **The test guest** has only the iGPU, so both are on rdna2.
+- **A two-GPU machine** (R9700 plus iGPU): the RDNA4 module takes
+  `atrium-gpu0` from its device unit, rdna2 takes the first free number
+  (normally `atrium-gpu1`), and the display is the R9700's. frescod and,
+  by default, every game are then on the R9700.
+
+The rule for A: when frescod uses the gpu renderer, the broker places a
+game on frescod's device. A game on the iGPU with frescod on the R9700
+gets `EXDEV` on import, so it keeps the readback. Sampling the iGPU's
+system-memory pages from the R9700 would need a new cross-device import
+in both kernels, and is not planned.
+
 ## Option A: give frescod the finished frame as a shared GPU surface (games)
 
 The worker renders into an RGBA8 image that frescod samples directly. No
@@ -105,6 +128,31 @@ sampling a 0.9 MB texture, which takes microseconds.
 - A stall in frescod costs the client frames, never the reverse. frescod
   never waits on a client fence in this design.
 
+**From the review (2026-12-25), also binding:**
+- **The share token is a name, not an authority.** frescod keys a surface
+  by (the broker connection for that client, token), and takes the fd only
+  from the broker that serves the window's owner. A client that sends
+  another client's token gets nothing.
+- **A hang during frescod's composite is charged to the client** whose
+  surface it was sampling, by the `ran_gen` rule, not to frescod.
+- **Freeing and death are safe by refcount.** The pages live until the
+  last reference drops, whoever holds it. A write during a read tears only
+  that client's own window.
+- **No cache flush between the two GPU users.** GL2 is physically tagged
+  and shared across VMIDs, so GPU-to-GPU sharing needs none from either
+  side. The kernel's ACQUIRE_MEM before every IB drops stale GL0, GL1 and
+  GLV lines (`FEAT_CACHE_ISOLATED`). The flush that matters at free is the
+  kernel's, when the last reference drops.
+- **More checks:**
+  - no write bit in frescod's page-table entries for an import;
+  - no writable CPU map of an import through `BO_MMAP_INFO`;
+  - no re-export from a read-only import;
+  - offset 0 and linear only, and never DCC on an import;
+  - a cap on windows per client, because three surfaces per window are
+    bounded only through it.
+- **A's import comes after the cache fixes,** which make
+  `FEAT_CACHE_ISOLATED` true.
+
 ## Option B: shared memory behind `vkMapMemory` (ordinary Vulkan apps)
 
 This is lower priority. It is for apps that map host-visible memory and
@@ -125,6 +173,21 @@ host reads the shm as bytes and parses nothing in it, so nothing is read
 twice. If the client unmaps or closes its fd, the host keeps its own
 mapping until the allocation is freed. The seals make shrinking
 impossible, so there is no `SIGBUS` window.
+
+**From the review, also binding:**
+- Create the memory with `memfd_create(..., MFD_ALLOW_SEALING)`, seal it
+  before it is sent, and check the seals with `F_GET_SEALS`.
+- Charge each allocation's size to the client's GPU account, or a client
+  can grow host memory without limit.
+- **The cost of HOST_COHERENT.** For coherent memory, Vulkan lets the
+  client skip flush and invalidate, so the ICD must copy every mapped
+  range at every submit (host to GPU) and at every fence wait (GPU to
+  host), at about 5 to 10 GB/s on this box. Ludus's 0.9 MB frame costs
+  0.1 to 0.2 ms each way. An app that keeps 256 MB mapped coherent pays
+  25 to 50 ms a submit, unless the ICD tracks which ranges the client
+  wrote. It can't do that without page protection (write-protect the
+  mapping and catch the fault per page), so offer coherent memory only
+  for small heaps, or advertise non-coherent host-visible memory first.
 
 **Expected saving.** The socket round trip and its two copies go. What
 remains is one host `memcpy` at several GB/s: about 0.4 to 0.7 ms for
