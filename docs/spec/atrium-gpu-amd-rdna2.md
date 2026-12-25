@@ -1350,9 +1350,19 @@ What is left:
   ring or fence state a client writes) can't have hung the CP: when a
   culprit that did run is among them, the idle ones are let off, so a
   hostile app can't get its neighbours banned. With no culprit that ran,
-  every one is charged, never an uncounted-for anonymous reset. A
-  neighbour that ran work recently and stalled behind the culprit is
-  still banned with it.
+  every one is charged, never an uncounted-for anonymous reset.
+- Left over: a neighbour that has run work since the last reset, and whose
+  queue won't stop only because another queue wedged the CP, is still
+  named a culprit and banned with the real one for the minute.
+- A client's work counts as done only when the end-of-pipe fence after it
+  lands: every graphics and compute submission is the client IB then a
+  `RELEASE_MEM` with `CACHE_FLUSH_AND_INV_TS_EVENT`, event index 5
+  (end of pipe, `rdna2_hq.c` `hq_put`, as in
+  `gfx_v10_0_ring_emit_fence`), which waits for the IB's waves; the fence
+  is in the kernel's GART writeback page, outside every client VM. A copy
+  queue's IB is followed by an SDMA `FENCE` (`rdna2_sdma.c`), which the
+  engine runs only after the IB's copies, in order. No path fences with
+  `WRITE_DATA`.
 
 Checked on the iGPU (`tests/si_contain.c`, logs in
 `docs/igpu-runs/igpu-20261225T083035Z/`): 18/18 on the new module, which
