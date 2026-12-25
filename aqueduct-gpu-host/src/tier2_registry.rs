@@ -4316,6 +4316,7 @@ mod srgb_tests {
             wrap_t: 0,
             compare_enable: 0,
             compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         let mut uniforms = atrium_spv_runtime::descriptor_table_buffer(1);
         // SAFETY: `tex` and `samp` live on stack for the duration of `rasterize_textured_rect`.

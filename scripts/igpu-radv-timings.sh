@@ -15,10 +15,21 @@ drv=$(basename "$(readlink $P/driver)")
 B=atrium-vk-icd/target/release/examples/rdna4_perf_parity_bench
 (cd atrium-vk-icd && cargo build -q --release --example rdna4_perf_parity_bench && git checkout -q Cargo.lock)
 mkdir -p "$OUT"
+# The gfx clock amdgpu picked, every half second, so a clock difference is
+# not read as a driver or compiler one (pp_dpm_sclk marks the current level).
+card=$(ls -d $P/drm/card* 2>/dev/null | head -1)
+[ -n "$card" ] || { echo "no drm card for $D"; exit 1; }
+cat $P/power_dpm_force_performance_level > "$OUT/clk.txt" 2>&1 || true
+(while :; do echo "$(date +%T) $(grep '\*' $P/pp_dpm_sclk | tr -s ' ') busy $(cat $P/gpu_busy_percent 2>/dev/null)%"; sleep 0.5; done) >> "$OUT/clk.txt" 2>&1 &
+SP=$!
+trap 'kill $SP 2>/dev/null' EXIT
 vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverInfo' > "$OUT/vulkaninfo.txt" || true
 for i in $(seq 0 "$RUNS"); do	# run 0 is the warm-up, kept but not counted
-	BENCH_DEVICE_ID=0x13c0 timeout 900 "$B" --run-id "$i" --skip-rt > "$OUT/radv-run$i.txt" 2>&1 \
+	echo "run $i started $(date +%T)" > "$OUT/radv-run$i.txt"
+	BENCH_DEVICE_ID=0x13c0 timeout 900 "$B" --run-id "$i" --skip-rt >> "$OUT/radv-run$i.txt" 2>&1 \
 	    || echo "run $i exited $?" >> "$OUT/radv-run$i.txt"
+	echo "run $i ended $(date +%T)" >> "$OUT/radv-run$i.txt"
 	grep -E '^W[0-9]+_[A-Z_0-9]+ ' "$OUT/radv-run$i.txt" | cut -c1-120
 done
+echo "gfx clock levels seen:"; awk '{print $3}' "$OUT/clk.txt" | sort | uniq -c
 echo "logs in $OUT"

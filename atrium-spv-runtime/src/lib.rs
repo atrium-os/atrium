@@ -261,6 +261,22 @@ pub struct SamplerDesc {
     /// 0=NEVER, 1=LESS, 2=EQUAL, 3=LEQUAL, 4=GREATER,
     /// 5=NOT_EQUAL, 6=GEQUAL, 7=ALWAYS).
     pub compare_op: u32,
+    /// `VkSamplerCreateInfo::minLod`: every sampled LOD, explicit or
+    /// implicit, is clamped to `[min_lod, max_lod]` before a level is
+    /// picked.
+    pub min_lod: f32,
+    /// `VkSamplerCreateInfo::maxLod` (`VK_LOD_CLAMP_NONE` is 1000.0).
+    pub max_lod: f32,
+}
+
+/// The sampler's LOD clamp (Vulkan "LOD operation": `clamp(lambda, minLod,
+/// maxLod)`), applied before a sampled mip is chosen.
+#[inline]
+fn clamp_lod(s: &SamplerDesc, lod: f32) -> f32 {
+    if s.max_lod < s.min_lod || lod.is_nan() {
+        return s.min_lod.max(0.0);
+    }
+    lod.clamp(s.min_lod, s.max_lod)
 }
 
 // ── Uniforms-buffer layout (v1) ───────────────────────────
@@ -1039,7 +1055,7 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_array_lod(
     u: f32, v: f32, layer: f32, lod: f32,
     out_rgba: *mut f32,
 ) {
-    let mip = pick_tex_mip(&*tex, lod.round() as i32);
+    let mip = pick_tex_mip(&*tex, clamp_lod(&*samp, lod).round() as i32);
     let layers = mip.depth.max(1);
     let l_idx = (layer.round() as i32)
         .clamp(0, (layers as i32) - 1) as u32;
@@ -1066,7 +1082,7 @@ pub unsafe extern "C" fn atrium_tex_sample_cube_lod(
     x: f32, y: f32, z: f32, lod: f32,
     out_rgba: *mut f32,
 ) {
-    let mip = pick_tex_mip(&*tex, lod.round() as i32);
+    let mip = pick_tex_mip(&*tex, clamp_lod(&*samp, lod).round() as i32);
     let ax = x.abs(); let ay = y.abs(); let az = z.abs();
     let (face, sc, tc, ma) = if ax >= ay && ax >= az {
         if x >= 0.0 { (0u32, -z, -y, ax) } else { (1u32, z, -y, ax) }
@@ -1186,7 +1202,7 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_lod(
 ) {
     // Round-to-nearest int LOD for mip selection (single-
     // level fallback when out of range).
-    let lod_i = lod.round() as i32;
+    let lod_i = clamp_lod(&*samp, lod).round() as i32;
     let t = pick_tex_mip(&*tex, lod_i);
     let s = &*samp;
     let rgba = sample_2d_impl(t, s, u, v);
@@ -1992,6 +2008,7 @@ mod tests {
             wrap_s: WrapMode::ClampToEdge as u32,
             wrap_t: WrapMode::ClampToEdge as u32,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         // Centre of texel (0,0) sits at u=0.25, v=0.25
         // (texel size 0.5 in normalised coords on a 2x2).
@@ -2011,6 +2028,7 @@ compare_enable: 0, compare_op: 0,
             wrap_s: WrapMode::ClampToEdge as u32,
             wrap_t: WrapMode::ClampToEdge as u32,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         // u=v=0.5 lands exactly at the four-texel meeting
         // point: x = 0.5*2 - 0.5 = 0.5 → fx=0.5, x0=0,x1=1.
@@ -2124,6 +2142,7 @@ compare_enable: 0, compare_op: 0,
             wrap_s: WrapMode::ClampToEdge as u32,
             wrap_t: WrapMode::ClampToEdge as u32,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         let cases: &[(i32, [f32; 4])] = &[
             (0, [0.0, 1.0, 0.0, 1.0]),  // R
@@ -2171,6 +2190,7 @@ compare_enable: 0, compare_op: 0,
             wrap_s: WrapMode::ClampToEdge as u32,
             wrap_t: WrapMode::ClampToEdge as u32,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         // Direction vectors pointing along each principal axis.
         let cases: &[([f32; 3], [f32; 4])] = &[
@@ -2232,6 +2252,7 @@ compare_enable: 0, compare_op: 0,
             wrap_s: WrapMode::ClampToEdge as u32,
             wrap_t: WrapMode::ClampToEdge as u32,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         let mut out_mip0 = [0.0f32; 4];
         let mut out_mip1 = [0.0f32; 4];
@@ -2254,6 +2275,24 @@ compare_enable: 0, compare_op: 0,
         }
         assert_eq!(out_oob, [1.0, 0.0, 0.0, 1.0],
             "out-of-range LOD falls back to base (red)");
+        // The sampler clamps the LOD first, as Vulkan does: max_lod 0
+        // pins an explicit LOD 1 to level 0.
+        let pinned = SamplerDesc { max_lod: 0.0, ..samp };
+        let mut out_pinned = [0.0f32; 4];
+        unsafe {
+            atrium_tex_sample_2d_lod(
+                &base as *const _, &pinned as *const _,
+                0.5, 0.5, 1.0, out_pinned.as_mut_ptr());
+        }
+        assert_eq!(out_pinned, [1.0, 0.0, 0.0, 1.0], "max_lod 0 -> level 0 (red)");
+        let floored = SamplerDesc { min_lod: 1.0, ..samp };
+        let mut out_floored = [0.0f32; 4];
+        unsafe {
+            atrium_tex_sample_2d_lod(
+                &base as *const _, &floored as *const _,
+                0.5, 0.5, 0.0, out_floored.as_mut_ptr());
+        }
+        assert_eq!(out_floored, [0.0, 0.0, 1.0, 1.0], "min_lod 1 -> level 1 (blue)");
     }
 
     #[test]
@@ -2274,6 +2313,7 @@ compare_enable: 0, compare_op: 0,
             wrap_s: WrapMode::ClampToEdge as u32,
             wrap_t: WrapMode::ClampToEdge as u32,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         let mut samp_b = samp_a;
         samp_b.mag_filter = FilterMode::Linear as u32;
@@ -2970,6 +3010,7 @@ compare_enable: 0, compare_op: 0,
         let samp = SamplerDesc {
             mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         let mut rgba = [0f32; 4];
         unsafe { atrium_tex_sample_2d_array_lod(
@@ -3022,6 +3063,7 @@ compare_enable: 0, compare_op: 0,
         let samp = SamplerDesc {
             mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
 compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         };
         let mut rgba = [0f32; 4];
         // +X face (idx 0), mip 1 -> 0

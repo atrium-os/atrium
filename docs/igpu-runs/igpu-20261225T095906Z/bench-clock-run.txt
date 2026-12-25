@@ -1,0 +1,8 @@
+16:clk before; (while :; do sysctl dev.atrium_gpu_amd_rdna2.0.power_sample=1 >/dev/null 2>&1; sleep 2; done) & SP=$!
+19:kill $SP; kill $BP; sleep 1; kill -9 $BP 2>/dev/null; pkill -9 -f aqueduct-gpu-host; sleep 1
+W1_CALIBRATION gpu_256_us=448.90 gpu_1024_us=1690.54 scaling_ratio=3.77x wall_256_us=559.2 wall_1024_us=1797.4 PASS
+W2_COMPUTE cold_compile_us=250.5 warm_compile_us=3.0 gpu_med_us=132.08 gpu_p95_us=143.04 wall_med_us=216.4 wall_p95_us=230.1 gflops=254.05 max_err=0.000003 PASS
+W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2124.12 gpu_p95_us=2189.88 wall_med_us=2274.9 gflops=252.75 PASS
+W3_GRAPHICS cold_compile_us=282.9 warm_compile_us=6.0 gpu_med_us=7830.10 gpu_p95_us=7831.84 wall_med_us=7995.8 wall_p95_us=8043.1 corner=[16, 24, 32, 255] center=[109, 61, 200, 255] PASS
+W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+atrium_gpu_amd_rdna20: smu: metrics (sysctl): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1345 mV 50000 mA 1714 mW, SOC 1015 mV 12250 mA 12433 mW; gfx 43.75 C, soc 47.00 C; socket 95 mW; throttle 0x800; GRBM_STATUS 0x3028 CPC_BUSY 0; SMUIO_GFX_MISC 0x17

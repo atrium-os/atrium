@@ -325,7 +325,9 @@ fn main() -> std::process::ExitCode {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .max_anisotropy(1.0)
-            .min_lod(0.0).max_lod(0.0),
+            // Vulkan clamps every LOD, explicit too, to [minLod, maxLod]:
+            // a max_lod of 0 would pin the sample to level 0.
+            .min_lod(0.0).max_lod(vk::LOD_CLAMP_NONE),
         None).expect("sampler") };
 
     // ── Descriptor set with one COMBINED_IMAGE_SAMPLER. ──

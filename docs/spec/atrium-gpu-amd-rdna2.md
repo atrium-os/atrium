@@ -1411,6 +1411,34 @@ a UNORM target on D32_SFLOAT (r = 2^(e-23)), and shadow samplers on RGBA8
 with the compare reversed or off. The hardware compares on one-channel
 float textures (R32_SFLOAT); on RGBA8 every compare read 0.
 
+Mips, arrays, cubes and storage images (`igpu-20261225T101038Z`, 53 of 59
+pass, 6 refused, none wrong; gate 10/10, Ludus both runs). The gfx10
+image descriptor (`descriptors/gfx10.rs`) takes 2D, 2D-array and cube
+views with mip chains: `BASE_LEVEL`/`LAST_LEVEL`, `MAX_MIP`, `DEPTH` (last
+layer) and `BASE_ARRAY`; the backend lays a linear chain out as addrlib's
+`Gfx10Lib::HwlComputeSurfaceInfoLinear` (levels smallest first, every
+level's rows padded to 256 bytes, the chain repeated per layer), and the
+builder checks the image's bytes against that rule
+(`gfx10_linear_chain_matches_the_descriptors_footprint`). Tiled stays
+depth-only and single-level; a one-channel R32/R16 view of a tiled image
+gets the depth swizzle (`SW_64KB_Z_X`), since on gfx1036 only depth is
+tiled, which is how the D32 upload's retile kernel stores. The gfx1036
+emitter encodes image loads, stores and atomics as MIMG with GFX10.3
+names (`IMAGE_ATOMIC_ADD`, `_SMIN`, ...), GLC/DLC as for global memory
+and GLC on returning atomics (`tests/gfx1036.rs`, LLVM agrees);
+`loader_compute_storage_image` checks every texel of a load, a 2D-array
+store and an atomic add (and passes on host RADV as its control). The
+shadow examples sample D32_SFLOAT (a format with
+`SAMPLED_IMAGE_DEPTH_COMPARISON`), and pass; their texture is a uniform
+0.5, so a per-texel D32 upload check is still owed. lod and mipmap had
+`maxLod = 0`: Vulkan clamps every LOD to `[minLod, maxLod]`, so level 0 was
+right, and the old software renderer, which ignored the clamp, had hidden
+it (it now clamps; `loader_graphics_lod_clamp` keeps a `maxLod = 0` case).
+Under load the SMU reports gfx at 2200 MHz, 100% busy (5 samples; 600 MHz
+idle), so the timings below run at the top clock:
+`rdna4_perf_parity_bench` medians W1 delta ~1238 us, W2 130-131 us
+(~257 GFLOP/s), W5 2054-2075 us, W3 7813-7819 us (guest, 4 vCPUs).
+
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root

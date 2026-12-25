@@ -1,0 +1,31 @@
+== run 0 10:12:09
+10:12:09 W1_CALIBRATION gpu_256_us=446.82 gpu_1024_us=1684.54 scaling_ratio=3.77x wall_256_us=569.2 wall_1024_us=1842.3 PASS
+10:12:09 W2_COMPUTE cold_compile_us=1470.6 warm_compile_us=3.1 gpu_med_us=129.88 gpu_p95_us=131.68 wall_med_us=216.2 wall_p95_us=236.8 gflops=258.35 max_err=0.000002 PASS
+10:12:09 W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2054.84 gpu_p95_us=2069.76 wall_med_us=2246.3 gflops=261.27 PASS
+10:12:10 W3_GRAPHICS cold_compile_us=1521.9 warm_compile_us=9.7 gpu_med_us=7812.80 gpu_p95_us=7815.32 wall_med_us=8042.1 wall_p95_us=8160.4 corner=[16, 24, 32, 255] center=[96, 96, 200, 255] PASS
+10:12:10 W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+== run 1 10:12:10
+10:12:10 W1_CALIBRATION gpu_256_us=447.24 gpu_1024_us=1685.38 scaling_ratio=3.77x wall_256_us=1065.5 wall_1024_us=2301.5 PASS
+10:12:10 W2_COMPUTE cold_compile_us=1611.4 warm_compile_us=28.9 gpu_med_us=131.06 gpu_p95_us=133.00 wall_med_us=187.8 wall_p95_us=773.6 gflops=256.02 max_err=0.000002 PASS
+10:12:10 W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2074.90 gpu_p95_us=2090.24 wall_med_us=2232.9 gflops=258.75 PASS
+10:12:11 W3_GRAPHICS cold_compile_us=332.7 warm_compile_us=7.1 gpu_med_us=7814.24 gpu_p95_us=7819.04 wall_med_us=7992.3 wall_p95_us=8107.5 corner=[16, 24, 32, 255] center=[69, 117, 200, 255] PASS
+10:12:11 W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+== run 2 10:12:11
+10:12:11 W1_CALIBRATION gpu_256_us=446.60 gpu_1024_us=1684.32 scaling_ratio=3.77x wall_256_us=539.0 wall_1024_us=1798.1 PASS
+10:12:11 W2_COMPUTE cold_compile_us=484.0 warm_compile_us=3.0 gpu_med_us=130.36 gpu_p95_us=133.20 wall_med_us=501.1 wall_p95_us=817.1 gflops=257.40 max_err=0.000003 PASS
+10:12:11 W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2059.44 gpu_p95_us=2090.20 wall_med_us=2237.8 gflops=260.69 PASS
+10:12:11 W3_GRAPHICS cold_compile_us=246.0 warm_compile_us=8.0 gpu_med_us=7813.04 gpu_p95_us=7819.60 wall_med_us=8015.8 wall_p95_us=8102.2 corner=[16, 24, 32, 255] center=[106, 170, 200, 255] PASS
+10:12:11 W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+== run 3 10:12:11
+10:12:12 W1_CALIBRATION gpu_256_us=447.04 gpu_1024_us=1685.40 scaling_ratio=3.77x wall_256_us=925.9 wall_1024_us=2331.6 PASS
+10:12:12 W2_COMPUTE cold_compile_us=2292.0 warm_compile_us=71.2 gpu_med_us=130.46 gpu_p95_us=132.56 wall_med_us=235.2 wall_p95_us=808.2 gflops=257.20 max_err=0.000003 PASS
+10:12:12 W5_SUSTAINED_COMPUTE dispatches=16 gpu_med_us=2054.20 gpu_p95_us=2073.32 wall_med_us=2205.1 gflops=261.35 PASS
+10:12:12 W3_GRAPHICS cold_compile_us=292.2 warm_compile_us=6.2 gpu_med_us=7818.60 gpu_p95_us=7838.32 wall_med_us=8037.3 wall_p95_us=8098.7 corner=[16, 24, 32, 255] center=[207, 255, 200, 255] PASS
+10:12:12 W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)
+== clock samples: 6 ok, 0 failed
+   1 600
+   5 2200
+unloaded
+10:12:09 atrium_gpu_amd_rdna20: smu: metrics (sysctl): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1069 mV 18500 mA 19794 mW, SOC 1015 mV 10500 mA 10657 mW; gfx 41.00 C, soc 44.00 C; socket 41 mW; throttle 0; GRBM_STATUS 0x3028 CPC_BUSY 0; SMUIO_GFX_MISC 0x17
+10:12:10 atrium_gpu_amd_rdna20: smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, soc 1200 MHz, mem 2400 MHz; VDD 1079 mV 17000 mA 18359 mW, SOC 1015 mV 10500 mA 10657 mW; gfx 46.50 C, soc 46.50 C; socket 40 mW; throttle 0; GRBM_STATUS 0xe7f10028 CPC_BUSY 0; SMUIO_GFX_MISC 0x17
+10:12:10 atrium_gpu_amd_rdna20: smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, soc 1200 MHz, mem 2400 MHz; VDD 1090 mV 20000 mA 21800 mW, SOC 1015 mV 12250 mA 12433 mW; gfx 45.75 C, soc 46.75 C; socket 49 mW; throttle 0; GRBM_STATUS 0xe7f10028 CPC_BUSY 0; SMUIO_GFX_MISC 0x17

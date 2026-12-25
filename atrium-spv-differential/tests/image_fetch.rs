@@ -162,6 +162,7 @@ fn image_fetch_const_offset_at_one_zero() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     unsafe {
@@ -234,6 +235,7 @@ fn image_fetch_at_one_zero() {
         wrap_s: WrapMode::ClampToEdge as u32,
         wrap_t: WrapMode::ClampToEdge as u32,
         compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
     };
     let mut uniforms = descriptor_table_buffer(1);
     assert_eq!(uniforms.len(), UNIFORMS_DESC_BASE + DESC_SLOT_BYTES);
