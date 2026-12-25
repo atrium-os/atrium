@@ -709,6 +709,25 @@ pub(crate) const fn is_tiled_64kb_1x_color(
 pub(crate) fn compute_image_footprint(
     req: &ImageCreatePayload,
 ) -> Result<ComputedImageFootprint, String> {
+    let fp = compute_image_footprint_for_target(req)?;
+    gfx10_tiled_is_depth(&fp, super::target::is_gfx10())?;
+    Ok(fp)
+}
+
+/// On GFX10.3 only depth/stencil images are tiled (`SW_64KB_Z_X`): the
+/// gfx10 descriptor builder gives any tiled view, including the R32/R16
+/// views copy and retile kernels store through, the depth swizzle, so a
+/// tiled colour image there would be addressed wrongly. Refuse one.
+pub(crate) fn gfx10_tiled_is_depth(fp: &ComputedImageFootprint, gfx10: bool) -> Result<(), String> {
+    if gfx10 && fp.tiled_64kb && !matches!(fp.kind, DirectImageKind::DepthStencil { .. }) {
+        return Err("RDNA2 (gfx1036) tiles depth images only; a tiled colour image would take the depth swizzle".into());
+    }
+    Ok(())
+}
+
+fn compute_image_footprint_for_target(
+    req: &ImageCreatePayload,
+) -> Result<ComputedImageFootprint, String> {
     if !(1..=MAX_ARRAY_LAYERS).contains(&req.depth)
         || !(1..=MAX_MIP_LEVELS).contains(&req.mip_levels)
         || !(1..=MAX_ARRAY_LAYERS).contains(&req.array_layers)
@@ -5931,6 +5950,32 @@ impl SlabFreeList {
 mod tests {
     use super::*;
     use atrium_gir::{Inst, Scalar, Space, Ty};
+
+    #[test]
+    fn gfx10_refuses_a_tiled_colour_image() {
+        let req = |format: u32, usage: u32| ImageCreatePayload {
+            image_id: aqueduct_gpu::ResourceId(1),
+            backing_region: aqueduct_gpu::ResourceId(1),
+            region_offset: 0,
+            format,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage,
+        };
+        // On the default (GFX12) target a 512x512 RGBA8 target is tiled.
+        let colour = compute_image_footprint_for_target(&req(37, 0x11)).unwrap();
+        assert!(colour.tiled_64kb);
+        assert!(gfx10_tiled_is_depth(&colour, false).is_ok());
+        assert!(gfx10_tiled_is_depth(&colour, true).is_err());
+        // A D32 depth target is tiled on both.
+        let depth = compute_image_footprint_for_target(&req(126, 0x20)).unwrap();
+        assert!(depth.tiled_64kb);
+        assert!(gfx10_tiled_is_depth(&depth, true).is_ok());
+    }
 
     #[test]
     fn gfx10_linear_chain_matches_the_descriptors_footprint() {

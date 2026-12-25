@@ -36,6 +36,12 @@ pub fn linear_chain_bytes(
     mip_levels: u32,
     layers: u32,
 ) -> Result<u64, &'static str> {
+    if !(1..=MAX_IMAGE_DIM).contains(&width) || !(1..=MAX_IMAGE_DIM).contains(&height) {
+        return Err("image dimensions must be within 1..=16384");
+    }
+    if !(1..=MAX_MIP_LEVELS_GFX10).contains(&mip_levels) || !(1..=MAX_LAYERS_GFX10).contains(&layers) || bpe == 0 {
+        return Err("image mip levels, layers or element size out of range");
+    }
     let mut chain = 0u64;
     for level in 0..mip_levels {
         let w = ((width - 1) >> level) + 1;
@@ -372,6 +378,9 @@ mod tests {
         assert_eq!(linear_chain_bytes(16, 16, 4, 4, 6), Ok(256 * 30 * 6));
         // Odd sizes round up per level (ShiftCeil): 5x5 -> 3x3 -> 2x2 -> 1x1.
         assert_eq!(linear_chain_bytes(5, 5, 4, 4, 1), Ok(256 * (5 + 3 + 2 + 1)));
+        for (w, h, l, n) in [(0, 4, 1, 1), (4, 0, 1, 1), (4, 4, 0, 1), (4, 4, 16, 1), (4, 4, 1, 0), (16385, 1, 1, 1)] {
+            assert!(linear_chain_bytes(w, h, 4, l, n).is_err(), "{w}x{h} {l} levels {n} layers");
+        }
         let small = ImageDescParams {
             va: 0x10_0000, width: 16, height: 16, mip_levels: 4, last_level: 3,
             byte_size: Some(256 * 29), ..ImageDescParams::default()

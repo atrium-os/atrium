@@ -271,12 +271,14 @@ pub struct SamplerDesc {
 
 /// The sampler's LOD clamp (Vulkan "LOD operation": `clamp(lambda, minLod,
 /// maxLod)`), applied before a sampled mip is chosen.
+/// Never panics: a NaN bound or LOD, or `max_lod < min_lod` (which the
+/// backend refuses when the sampler is made), falls back to level 0's LOD.
 #[inline]
 fn clamp_lod(s: &SamplerDesc, lod: f32) -> f32 {
-    if s.max_lod < s.min_lod || lod.is_nan() {
-        return s.min_lod.max(0.0);
+    if lod.is_nan() || s.min_lod.is_nan() || s.max_lod.is_nan() || s.max_lod < s.min_lod {
+        return 0.0;
     }
-    lod.clamp(s.min_lod, s.max_lod)
+    lod.max(s.min_lod).min(s.max_lod)
 }
 
 // ── Uniforms-buffer layout (v1) ───────────────────────────
@@ -2293,6 +2295,17 @@ compare_enable: 0, compare_op: 0,
                 0.5, 0.5, 0.0, out_floored.as_mut_ptr());
         }
         assert_eq!(out_floored, [0.0, 0.0, 1.0, 1.0], "min_lod 1 -> level 1 (blue)");
+        // A NaN on either side, or an inverted range, must not panic in
+        // an extern "C" helper: level 0.
+        for (lo, hi) in [(f32::NAN, 1000.0), (0.0, f32::NAN), (f32::NAN, f32::NAN), (2.0, 1.0)] {
+            let odd = SamplerDesc { min_lod: lo, max_lod: hi, ..samp };
+            let mut o = [0.0f32; 4];
+            unsafe {
+                atrium_tex_sample_2d_lod(&base as *const _, &odd as *const _, 0.5, 0.5, 1.0, o.as_mut_ptr());
+            }
+            assert_eq!(o, [1.0, 0.0, 0.0, 1.0], "min {lo} max {hi} -> level 0");
+        }
+        assert_eq!(clamp_lod(&samp, f32::NAN), 0.0);
     }
 
     #[test]

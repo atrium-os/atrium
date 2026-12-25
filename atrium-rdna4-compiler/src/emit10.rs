@@ -70,6 +70,16 @@ fn unsup<T>(m: impl Into<String>) -> Result<T, Error> {
     Err(Error::Unsupported(format!("gfx1036: {}", m.into())))
 }
 
+/// 32-bit image atomics only: one data dword (CMPSWAP: data and compare)
+/// and one returned. A 64-bit one has a wider dmask and is refused.
+fn image_atomic_is_32bit(name: &str, dmask: u8) -> Result<(), Error> {
+    let want = if name == "IMAGE_ATOMIC_CMPSWAP" { 0x3 } else { 0x1 };
+    if dmask != want {
+        return unsup(format!("{name} with dmask {dmask:#x} (64-bit image atomics)"));
+    }
+    Ok(())
+}
+
 /// The GFX10.3 name of a GFX12 image load, store or atomic.
 fn image_name10(n: &str) -> Option<&'static str> {
     let g10 = match n {
@@ -764,6 +774,9 @@ impl<'a> E<'a> {
                 }
                 let op = image_name10(name).map_or_else(|| unsup(format!("{name} has no GFX10.3 form")), Ok)?;
                 let atomic = name.starts_with("IMAGE_ATOMIC");
+                if atomic {
+                    image_atomic_is_32bit(name, *dmask)?;
+                }
                 // A data group is dmask wide (CMPSWAP: data, compare); an
                 // atomic returns its first dword.
                 let sw = (*dmask).count_ones().clamp(1, 4) as u16;
@@ -949,6 +962,15 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment, compute: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_image_atomics_are_refused() {
+        assert!(image_atomic_is_32bit("IMAGE_ATOMIC_ADD_UINT", 0x1).is_ok());
+        assert!(image_atomic_is_32bit("IMAGE_ATOMIC_CMPSWAP", 0x3).is_ok());
+        for (n, m) in [("IMAGE_ATOMIC_ADD_UINT", 0x3), ("IMAGE_ATOMIC_CMPSWAP", 0xf), ("IMAGE_ATOMIC_SWAP", 0x3)] {
+            assert!(matches!(image_atomic_is_32bit(n, m), Err(Error::Unsupported(s)) if s.contains("64-bit")), "{n} {m:#x}");
+        }
+    }
 
     #[test]
     fn names_map_to_gfx10_3() {

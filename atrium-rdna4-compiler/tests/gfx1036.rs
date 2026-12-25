@@ -166,3 +166,4 @@ fn storage_images_compile_for_gfx1036() {
         assert!(text.contains("image_atomic_cmpswap") && text.contains("dim:SQ_RSRC_IMG_2D_ARRAY"), "\n{text}");
     }
 }
+

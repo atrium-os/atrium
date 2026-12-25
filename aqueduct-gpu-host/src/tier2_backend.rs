@@ -4663,6 +4663,13 @@ impl Backend for Tier2Backend {
         compare_enable: u8,
         compare_op:    u32,
     ) {
+        // The LOD range is the client's: a NaN or inverted one is refused
+        // here, so the runtime's clamp never sees it.
+        if !(min_lod.is_finite() && max_lod.is_finite() && min_lod <= max_lod) {
+            log::warn!("Tier2Backend::sampler_created: sampler {sampler_id} \
+                        LOD range [{min_lod}, {max_lod}] refused");
+            return;
+        }
         // VkFilter -> runtime FilterMode.  Same wire form
         // (0=Nearest, 1=Linear) so the cast is direct.
         let to_filter = |f: u8| -> u32 { f as u32 };
