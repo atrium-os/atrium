@@ -5647,9 +5647,18 @@ impl World {
                 assert!(self.cored().hw.interrupts > before.1, "asked and not told");
             }
             registers_seen(3);
+            let mut in_a_call = false;
             for k in now {
+                in_a_call |= self.cored().joined.is_waiting(k);
                 assert!(self.serve(k), "core {k} was asked and had nothing to serve");
                 assert!(!self.kernel.asked(k as u32).unwrap());
+            }
+            // A core that waits in a call of its own keeps what it
+            // has loaded until that call is over: everyone answers,
+            // and it is asked again.
+            if in_a_call {
+                registers_seen(8);
+                self.settle();
             }
             before = (asked(self), self.cored().hw.interrupts);
             answer = self.call_on(core, op);
@@ -13538,6 +13547,107 @@ fn registers_loaded_on_another_core_come_home_when_that_core_serves() {
     assert!(!w.kernel.asked(1).unwrap());
     let other = w.headers[&object(&w, other).0].at().raw();
     assert_eq!(registers(&w, 1), Some(other));
+
+    // Review finding C-R-3. A core that waits in a call of its own
+    // keeps what it has loaded until the call is over: asked then, it
+    // only says so, and is asked again.
+    let (mut w, a, ..) = run_world();
+    let (t, other) = (slot(a, 0), slot(a, 1));
+    let header = w.headers[&object(&w, t).0].at().raw();
+    assert!(w.dispatch(0, t));
+    assert!(w.yield_core(0));
+    assert!(w.dispatch(2, other));
+    // Core 0's call stops what core 2 runs, and waits for it.
+    assert_eq!(by(&mut w, 0, Op::Suspend(other)), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 1, Op::Suspend(t)), JoinOutcome::Done);
+    let told = interrupts(&w);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert!(w.serve(0));
+    assert!(!w.kernel.asked(0).unwrap());
+    assert_eq!(registers(&w, 0), Some(header));
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert_eq!(interrupts(&w), told + 2);
+    assert!(w.serve(2) && w.serve(1));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(registers(&w, 0), Some(header));
+    assert!(!w.serve(0));
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert!(w.serve(0));
+    assert_eq!(registers(&w, 0), None);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Done);
+    assert_eq!(interrupts(&w), told + 3);
+}
+
+/// Review finding C-R-4. With queues, a core that has stood down as
+/// many threads as one look may stays as it is: it runs nothing, has
+/// not set its idle word and still has the registers of the thread
+/// it ran last, with a ready thread at the head of its queue. Asked
+/// for those registers there, it saves them and looks at its queue
+/// in the same serve: the ready thread runs with no interrupt more.
+#[test]
+fn a_core_asked_for_registers_between_two_looks_takes_its_next_thread() {
+    let (mut w, a, b, c, d) = run_world();
+    let control = S::sched_control_slot();
+    // Two threads with time and nowhere to run.
+    let (lost, time) = ([slot(d, 4), slot(d, 5)], [slot(d, 6), slot(b, 6)]);
+    for (kind, dsts) in [(Kind::Thread, lost), (Kind::SchedContext, time)] {
+        let op = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: dsts.to_vec(),
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    for (thread, sched) in lost.into_iter().zip(time) {
+        for op in [
+            Op::BindSched(thread, sched),
+            Op::Configure(control, sched, true),
+            Op::Resume(thread),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+    }
+    let header = |w: &World, s: SlotRef| w.headers[&object(w, s).0].at().raw();
+    let runs = |w: &World, core: u32| w.kernel.running(core).unwrap().thread;
+    let (first, second, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    w.keep_queues();
+    assert_eq!(runs(&w, 0), Some(header(&w, first)));
+    // The third thread's time goes to core 1, which takes it.
+    w.cored_mut().on = Some(1);
+    assert_eq!(
+        by(&mut w, 0, Op::Configure(control, slot(c, 4), true)),
+        JoinOutcome::Done
+    );
+    assert!(w.take(1) || (w.halt(1) && w.serve(1)));
+    assert_eq!(runs(&w, 1), Some(header(&w, third)));
+    // The first gives up the core to the second; the second gives it
+    // up, and the look stands the two down and stops there, with the
+    // first at the head of the queue.
+    assert!(w.yield_core(0));
+    assert_eq!(runs(&w, 0), Some(header(&w, second)));
+    assert!(w.yield_core(0));
+    let on = w.kernel.running(0).unwrap();
+    assert_eq!((on.thread, on.registers), (None, Some(header(&w, second))));
+    assert!(!w.kernel.is_idle(0).unwrap());
+    assert_eq!(
+        w.kernel.ready_head(0).unwrap().map(|t| t.at().raw()),
+        Some(header(&w, first))
+    );
+    // The second is stopped from core 1 and its registers asked for.
+    assert_eq!(by(&mut w, 1, Op::Suspend(second)), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(second)), JoinOutcome::Busy);
+    assert!(w.kernel.asked(0).unwrap());
+    let (interrupts, wakes) = (w.cored().hw.interrupts, w.cored().hw.wakes);
+    assert!(w.serve(0));
+    let on = w.kernel.running(0).unwrap();
+    let first = Some(header(&w, first));
+    assert_eq!((on.thread, on.registers), (first, first));
+    assert_eq!(
+        (w.cored().hw.interrupts, w.cored().hw.wakes),
+        (interrupts, wakes)
+    );
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(second)), JoinOutcome::Done);
 }
 
 /// Review finding C41-1. A thread stopped by a call on another core
@@ -15837,9 +15947,9 @@ thread_local! {
     /// What the calls for threads' registers came to: read, written
     /// (and what was stored compared), refused for the words, `Busy`
     /// with a core asked, made after that core served, the faults
-    /// read, written with flags that had to be cut, and with flags
-    /// that had not.
-    static REGISTERS_SEEN: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+    /// read, written with flags that had to be cut, with flags that
+    /// had not, and an asked core that was in a call of its own.
+    static REGISTERS_SEEN: std::cell::Cell<[u64; 9]> = const { std::cell::Cell::new([0; 9]) };
 }
 
 fn registers_seen(which: usize) {

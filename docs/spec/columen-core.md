@@ -1240,8 +1240,10 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   `bring_home` no longer answers `Busy` alone. It sets the core block's new
   word `ASKED` (34; the entries start at 35) on the core that has the
   registers and interrupts it, once; `serve_saying` clears the word and, if
-  the core runs no thread, unloads the registers into their thread, then
-  settles. `Kernel::asked` is for checkers. A write also clears the thread's
+  the core runs no thread and has no record of its own open (C-R-3), unloads
+  the registers into their thread, then settles: the settle is what has a
+  core that stood down as many threads as one look may take its next thread
+  (C-R-4). `Kernel::asked` is for checkers. A write also clears the thread's
   `KEPT` flag (C-IPC-6).
 
 ## 4k. A receiver bound to a notification (2026-12-25)

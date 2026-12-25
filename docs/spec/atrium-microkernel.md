@@ -1236,9 +1236,13 @@ A caller with no buffer is answered `NotConfigured`.
   core is that core's to save: the call has it asked, by an interrupt and once
   however many calls come, and answers `Busy`; the core saves them when it
   serves that interrupt, if it runs no thread by then (a thread it runs has
-  them in use, and is no stopped thread). So a caller that tries again after
-  `Busy` is held up by one interrupt's round trip, plus the records that core
-  had to answer first. With queues an idle core holds no registers, so this
+  them in use, and is no stopped thread) and is not in the middle of a call
+  of its own: such a call's answer goes where the registers are, so they stay
+  until it is over, and the caller that is `Busy` again asks again (review
+  finding C-R-3). So a caller that tries again after `Busy` is held up by one
+  interrupt's round trip, plus the records that core had to answer first or
+  the call it was in. Each `Busy` costs the other core at most one interrupt,
+  and the caller needs the owner's right on the stopped thread to cause it. With queues an idle core holds no registers, so this
   is seldom met; the rule does not rest on that.
 - **What may be written.** An instruction address, a stack pointer or a base that
   is not a program's is `BadArgument` and nothing is kept. Of the flags only

@@ -4806,8 +4806,31 @@ Review of 2de36fe (no High). Asked for and built:
     set and clear, which the reviewer asked for, is in
     `the_answer_of_a_call_that_waited_is_written_where_the_registers_are`
     (the plant that leaves the bit out fails it).
-    **The registers' calls held to the model (2026-12-25,
-    not reviewed).** `Thread.ReadRegisters`,
+    **The registers' calls held to the model (2026-12-25;
+    reviewed of 5c4b29c5: both conditions closed, C-IPC-6
+    accepted; C-R-3 and C-R-4 below built the same day, not
+    reviewed).** **C-R-3 (Medium if true, the reviewer's):**
+    a serve unloaded asked-for registers whenever the core
+    ran nothing, also in the middle of the core's own call.
+    The trap layer writes a call's status only where the
+    registers still are (`answer` in `kernel/src/call.rs`
+    asks `registers_mut` and writes nothing when they have
+    left), so nothing was written to a core as if they were
+    loaded; but the status of that call would have been
+    lost. Now a core with a record of its own open keeps
+    what it has loaded; the ask is cleared and the caller
+    asks again. Model the same; in the walk an asked core
+    was in its own call 4 times; third part of the directed
+    lockstep test; plant "gives them up in its own call"
+    found. **C-R-4 (Low, the reviewer's):** the world for
+    the escaped plant is built:
+    `a_core_asked_for_registers_between_two_looks_takes_its_next_thread`
+    (queues; two threads with nowhere to run stood down in
+    one look, a ready thread behind them, the ask arrives;
+    the serve saves and takes the ready thread with no
+    interrupt or wake more). The plant is found by it: 13 of
+    13 now. (What follows is the entry as first written.)
+     `Thread.ReadRegisters`,
     `WriteRegisters` and `ReadFaults` are in the model
     (`State::read_registers`, `write_registers`,
     `read_faults`; joined calls of the same names) and in the

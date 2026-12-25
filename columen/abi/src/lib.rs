@@ -1433,7 +1433,8 @@ pub mod x86_64 {
     /// or a base) is refused with `BadArgument`; of the flags only
     /// those a program can set itself are kept. `Busy` means that
     /// another core still has the thread's registers loaded and has
-    /// been asked to save them: try again.
+    /// been asked to save them: try again. Each such answer costs
+    /// that core at most one interrupt.
     pub const REGISTER_IMAGE: u16 = 20;
     /// The error code reported for a page fault at an address above
     /// every program's ([`crate::fault::ERROR`]): a protection fault

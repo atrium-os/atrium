@@ -2695,10 +2695,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
                 // Asked for the registers it has loaded: if it runs
                 // no thread they are in no thread's use, and go home.
+                // Not while it waits in a call of its own, whose
+                // answer goes where the registers are (review finding
+                // C-R-3): whoever asked asks again.
+                let waits = self.records.get(core).is_some_and(Option::is_some);
                 let asked = self.asked.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 if core::mem::take(asked) {
                     any = true;
-                    if run.is_none() {
+                    if run.is_none() && !waits {
                         *fpu = None;
                     }
                 }

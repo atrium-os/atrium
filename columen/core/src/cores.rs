@@ -1930,11 +1930,15 @@ impl<M: Mem> Kernel<M> {
         let any = self.answer(core, hw)?;
         // Another core's call asked for the registers this one has
         // loaded: if it runs no thread they are no thread's in use,
-        // and they go home.
+        // and they go home. Not from a core that is in a call of its
+        // own and waits there: what that call has yet to write for
+        // the thread it was made by goes where the registers are, and
+        // they stay where they were when it began (review finding
+        // C-R-3). Whoever asked asks again.
         let asked = self.block_word(own, cb::ASKED)? != 0;
         if asked {
             self.set_block_word(own, cb::ASKED, 0)?;
-            if self.run_of(own)?.is_none() {
+            if self.run_of(own)?.is_none() && !self.has_record(own)? {
                 if let Some((t, born)) = self.registers_of(own)? {
                     self.set_registers(own, None)?;
                     hw.unload_registers(&self.mem, core, self.thread_named(t, born)?);
