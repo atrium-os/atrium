@@ -166,6 +166,12 @@ impl Proc {
                     let jail = portcullis_ipc::peer_jid(&client).ok_or_else(|| {
                         io::Error::other(format!("uid {uid}: the client's jail could not be read"))
                     })?;
+                    // Jail 0 is the host and the broker's own account:
+                    // a client there would draw outside every per-jail
+                    // limit, and a reused pid reads as the host too.
+                    if jail == 0 {
+                        return Err(io::Error::other(format!("uid {uid}: the client is not in a jail")));
+                    }
                     Some(mint(uid, jail)?)
                 } else {
                     None

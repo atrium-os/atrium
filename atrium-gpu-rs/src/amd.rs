@@ -2611,8 +2611,10 @@ mod tests {
     fn the_gpu_device_class_is_the_client_ioctls() {
         let policy = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../etc/jaild.policy.toml")).unwrap();
         let class = policy.split("[sysfil.profiles.gpu-client]").nth(1).expect("the class is in the policy");
-        let list = class.split("ioctls = [").nth(1).and_then(|l| l.split(']').next()).expect("its ioctls");
+        let list = class.split("ioctls = [").nth(1).and_then(|l| l.split("\n]").next()).expect("its ioctls");
+        // Entries only: a comment may hold any character but ends its line.
         let mut listed: Vec<u64> = list.lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
             .filter_map(|l| l.trim().strip_prefix("\"0x"))
             .map(|l| u64::from_str_radix(l.split('"').next().unwrap(), 16).unwrap())
             .collect();

@@ -344,6 +344,9 @@ if [ "$own" = 1 ]; then
             gate_abort "this guest's jaild policy has no gpu-device-executor class"
         printf '\n[capabilities]\nsyscalls = "gpu-device-executor"\n' >>"$tree/atrium.toml"
         seal "$tree" "$gpu_direct" aqueduct-gpu-direct-worker aqueduct-gpu-host
+        # A restricted class: the system's grant, for this bundle alone.
+        portcullis policy grant --system "$gpu_direct" </dev/null >"$output/install/$gpu_direct-grant.txt" 2>&1 ||
+            gate_abort "the system grant of $gpu_direct failed: $(tail -1 "$output/install/$gpu_direct-grant.txt")"
     fi
     [ "$(id -u _aqueduct-gpu 2>/dev/null)" = 65014 ] && [ "$(id -u _aqueduct-gpu-app 2>/dev/null)" = 65015 ] ||
         gate_abort "the guest lacks the GPU broker's users"

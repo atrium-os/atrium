@@ -1245,8 +1245,10 @@ syscalls = ["fork", "vfork", "pdfork", "rfork", "wait4", "wait6"]
 # What a client of the GPU driver does with a device descriptor minted for
 # it (atrium-gpu-abi-v2.md): buffers, syncobjs, its VMs, and work on a
 # kernel-mode queue. Meant to be included; it includes base itself so that
-# it is never a class with every system call allowed. The calls do nothing
-# without the descriptor, which only the GPU broker hands out. Left out on purpose:
+# it is never a class with every system call allowed. A restricted class
+# (portcullis-toml `restricted()`): the buffer, syncobj and queue calls
+# act on any such descriptor a jail is passed, a shared surface included,
+# so only a system bundle the policy names may hold it. Left out on purpose:
 # user-mode queues (QUEUE_MAP, QUEUE_MAP2), GET_IRQS, and every control
 # call (CLIENT_OPEN, SET_QUOTA, QUERY_USAGE, GPU_RESET, SCHED, SCHED_V2,
 # POWERGATE, RESP_LEASE, VRAM_EVICT). atrium-gpu-rs has a test that this
@@ -1277,7 +1279,8 @@ ioctls = [
 
 # The per-app GPU executor that drives the device itself
 # (org.atrium.aqueduct.gpu-direct): a renderer that is also a GPU client.
-# It compiles in its own process, so it starts no child.
+# It compiles in its own process, so it starts no child. Restricted, as
+# gpu-client is.
 [sysfil.profiles.gpu-device-executor]
 include = ["renderer", "gpu-client"]
 
