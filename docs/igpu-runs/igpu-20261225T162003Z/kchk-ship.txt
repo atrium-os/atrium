@@ -1,0 +1,38 @@
+MD5 (/boot/atrium/atrium_gpu_amd_rdna2.ko) = 8f1222a4f6a25f1d7c837a2aa11858e7
+### client
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+si_client_test: 32 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+### cycle
+cycle 4 unloaded
+### sdma
+atrium_gpu_amd_rdna20: sdma: after: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46deed57 RB_CNTL 0x80941015 rptr 0x1800 wptr 0x1800 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+unloaded
+### contain
+### power
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1310 mV 34964 mA 583 mW, SOC 1015 mV 12625 mA 12814 mW; gfx 46.25 C, soc 50.00 C; socket 160 mW; throttle 0x800; GRBM_STATUS 0x3028 CPC_BUSY 0; SMUIO_GFX_MISC 0x17
+unloaded
+### gpucheck
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+unloaded
+### gate
+PASS W9: depth target sampled as a texture (D32 SW_64KB_Z_X, 0.25 under the triangle, 1.0 elsewhere)
+PASS W10: two colour targets (R32G32B32A32_SFLOAT + R32G32_UINT, every pixel of both)
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+gate exit 0
+### sweep
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compile
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render pass sample_count 1
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compi
+loader_smoke | exit 0 | 
+rdna4_perf_parity_bench | exit 0 | HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+SWEEP: 65 of 68 exit 0, 3 do not
+unloaded
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000

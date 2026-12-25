@@ -7,9 +7,10 @@
  * driver's cache upkeep between (a GL2 flush, and the ACQUIRE_MEM before
  * every client IB), or without it under kenv hw.atrium_rdna2.inject=0x40.
  *
- *  stale-clean: A fills P (its RELEASE_MEM writes GL2 back), the CPU
- *	zeroes P, P is mapped into B, B copies P out: any word not 0 is a
- *	line GL2 kept from A.
+ *  stale-clean: the CPU writes P, A reads it and then waits forever, so
+ *	its fence (which invalidates GL2) never runs; the queue is reset,
+ *	the CPU zeroes P, P is mapped into B, B copies P out: any word not 0
+ *	is a clean line GL2 kept from A.
  *  dirty: A fills P and then waits forever, so its RELEASE_MEM never
  *	runs; the queue is reset (waves killed, no GL2 write-back), the CPU
  *	zeroes P, P goes to B. B copies P out, reads RDNA2_GL2T_EVICT bytes
@@ -173,6 +174,19 @@ gl2t_dispatch(uint32_t *ib, u_int *n, uint32_t code_off, uint64_t src,
 	*n += SIOPS10_IB_DW - SIOPS10_ACQ_DW;
 }
 
+/* A WAIT_REG_MEM on P + 4092 for a value nothing writes: the IB never ends. */
+static void
+gl2t_hang(uint32_t *ib, u_int *n)
+{
+	ib[(*n)++] = PACKET3(GL2T_WAIT_REG_MEM, 5);
+	ib[(*n)++] = 3u | (1u << 4);		/* equal, memory */
+	ib[(*n)++] = (uint32_t)(GL2T_P_VA + 4092);
+	ib[(*n)++] = (uint32_t)((GL2T_P_VA + 4092) >> 32);
+	ib[(*n)++] = 0xdeadbeefu;
+	ib[(*n)++] = 0xffffffffu;
+	ib[(*n)++] = 4;
+}
+
 static int
 gl2t_run(struct rdna2_softc *sc, struct gl2t_vm *v, u_int dw, bool wait)
 {
@@ -312,7 +326,7 @@ gl2t_body(struct rdna2_softc *sc)
 	void *p = NULL, *qr = NULL, *e = NULL;
 	uint32_t *pk, *ib, *q;
 	u_int n, stale = 0, landed = 0, first = 0, mem = 0, second = 0,
-	    killed_seen = 0, epages = RDNA2_GL2T_EVICT / PAGE_SIZE;
+	    killed_seen = 0, early_seen = 0, epages = RDNA2_GL2T_EVICT / PAGE_SIZE;
 	const uint32_t m1 = 0x5a1e0001, m2 = 0xd1e70002;
 	bool off = (sc->inject & RDNA2_INJECT_NO_CACHE) != 0;
 	int err;
@@ -337,14 +351,27 @@ gl2t_body(struct rdna2_softc *sc)
 	pk = rdna2_fe_bo_kva(p, 0);
 	q = rdna2_fe_bo_kva(qr, 0);
 
-	/* stale-clean */
+	/*
+	 * stale-clean: the CPU writes m1 to P; A reads it (into P + 2048, so
+	 * its lines are clean in GL2) and then waits forever, so its fence,
+	 * which would write back and invalidate GL2, never runs; its queue
+	 * is reset. A completed IB can leave no lines behind: every fence
+	 * invalidates GL2 (RELEASE_MEM_GCR, as amdgpu's).
+	 */
+	for (n = 0; n < PAGE_SIZE / 4; n++)
+		pk[n] = m1;
+	wmb();
 	ib = rdna2_fe_bo_kva(a.ib, 0);
 	n = 0;
-	gl2t_dispatch(ib, &n, GL2T_FILL, 0, GL2T_P_VA, m1, 1);
+	gl2t_dispatch(ib, &n, GL2T_COPY, GL2T_P_VA, GL2T_P_VA + 2048, 0, 1);
+	gl2t_hang(ib, &n);
 	wmb();
-	if ((err = gl2t_run(sc, &a, n, true)) != 0)
+	if ((err = gl2t_run(sc, &a, n, false)) != 0)
 		goto out;
-	landed = gl2t_equal(pk, m1);
+	pause("rdna2gt", MAX(1, hz / 20));
+	landed = gl2t_equal(pk + 512, m1);
+	if ((err = rdna2_fe_q_reset(sc, a.q)) != 0)
+		goto out;
 	memset(pk, 0, PAGE_SIZE);
 	wmb();
 	if ((err = gl2t_move(sc, &a, &b, p, RDNA2_VM_R)) != 0)
@@ -368,17 +395,12 @@ gl2t_body(struct rdna2_softc *sc)
 	ib = rdna2_fe_bo_kva(a.ib, 0);
 	n = 0;
 	gl2t_dispatch(ib, &n, GL2T_FILL, 0, GL2T_P_VA, m2, 1);
-	ib[n++] = PACKET3(GL2T_WAIT_REG_MEM, 5);
-	ib[n++] = 3u | (1u << 4);		/* equal, memory */
-	ib[n++] = (uint32_t)(GL2T_P_VA + 4092);
-	ib[n++] = (uint32_t)((GL2T_P_VA + 4092) >> 32);
-	ib[n++] = 0xdeadbeefu;
-	ib[n++] = 0xffffffffu;
-	ib[n++] = 4;
+	gl2t_hang(ib, &n);
 	wmb();
 	if ((err = gl2t_run(sc, &a, n, false)) != 0)
 		goto out;
 	pause("rdna2gt", MAX(1, hz / 20));
+	early_seen = gl2t_equal(pk, m2);
 	if ((err = rdna2_fe_q_reset(sc, a.q)) != 0)
 		goto out;
 	killed_seen = gl2t_equal(pk, m2);
@@ -413,12 +435,13 @@ gl2t_body(struct rdna2_softc *sc)
 		goto out;
 	second = gl2t_nonzero(q);
 out:
-	device_printf(sc->dev, "gl2 selftest (upkeep %s): error %d; A's fill "
-	    "landed %u/64; stale-clean: B read %u/64 not 0; dirty: the CPU saw "
-	    "%u/64 of the killed fill (dirty case exercised: %s), B's first "
-	    "read %u/64 not 0, after %u MiB of eviction memory %u/64 and B's "
-	    "read %u/64\n", off ? "OFF (inject 0x40)" : "on", err, landed,
-	    stale, killed_seen, killed_seen == 0 ? "yes" : "NO, written back",
+	device_printf(sc->dev, "gl2 selftest (upkeep %s): error %d; "
+	    "stale-clean: A's read copied %u/64, B read %u/64 not 0; dirty: "
+	    "the CPU saw %u/64 of the fill before the queue reset and %u/64 "
+	    "after (dirty case exercised: %s), B's first read %u/64 not 0, "
+	    "after %u MiB of eviction memory %u/64 and B's read %u/64\n",
+	    off ? "OFF (inject 0x40)" : "on", err, landed, stale, early_seen,
+	    killed_seen, killed_seen == 0 ? "yes" : "NO, written back",
 	    first, RDNA2_GL2T_EVICT >> 20, mem, second);
 	if (a.vm != NULL)
 		(void)rdna2_fe_vm_map_bo(sc, a.vm, GL2T_P_VA, NULL, 1, 0);
