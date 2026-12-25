@@ -36,6 +36,9 @@ void	rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta);
 void	*rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages);
 void	rdna2_fe_bo_free(void *bo);
 void	*rdna2_fe_bo_kva(void *bo, size_t i);
+/* fo_mmap's arguments (vm_map_t, vm_offset_t *, ..., struct thread *). */
+int	rdna2_fe_bo_mmap(void *bo, void *map, void *addr, size_t size,
+	    int prot, int cap_maxprot, int flags, int64_t foff, void *td);
 
 void	*rdna2_fe_vm_new(struct rdna2_softc *sc, int *err);
 void	rdna2_fe_vm_free(struct rdna2_softc *sc, void *vm);

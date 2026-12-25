@@ -1093,12 +1093,22 @@ bits in the test switch on bring-up variants (radv's remaining draw
 registers, readbacks, no draw) for the next difference hunt. Log:
 [docs/igpu-runs/igpu-20261225T043010Z](../igpu-runs/igpu-20261225T043010Z/).
 
-**Vulkan backend on the iGPU, first run.** The native backend now takes
-its target from `QUERY_CAPS` (gfx1036 shaders and dispatches; render
-passes, indirect dispatch, image and sampler descriptors refused by name
-on gfx10). Its direct gate (`rdna4-direct-gate` through an unconfined
-broker, `vkdirect.sh`) stops at device open: `alloc_exec` (an
-executable BO for the command and shader slabs) returns `EOPNOTSUPP`
-from the RDNA2 front end. Next: executable BOs in `rdna2/fe`, then the
-gate's compute workloads, then the GFX10.3 draw builder in
-atrium-rdna4-cmd from `tri10_build` and the radv capture.
+**Vulkan backend on the iGPU.** The native backend takes its target
+from `QUERY_CAPS` (gfx1036 shaders and dispatches; render passes,
+indirect dispatch, image and sampler descriptors refused by name on
+gfx10). For it the front end now serves the BO fd's own ioctls
+(`BO_MMAP_INFO`, `BO_QUERY`) and `mmap` of a BO fd: a device pager whose
+faults hand out fake pages for the BO's system pages
+(`rdna2_fe_bo_mmap`), each pager object holding a reference on the
+pages so they outlive every mapping. `BO_ALLOC` takes `BO_VRAM` and
+`BO_CPU_ACCESS` and gives system pages (device memory is system memory
+on this APU); `BO_DCC` stays `EINVAL`. Its direct gate
+(`rdna4-direct-gate` through an unconfined broker, `vkdirect.sh`)
+passes W1-W5 on the iGPU: vector add, cross-submit, LDS reduction, UBO
+matrices, a 10-SSBO table. W3 first summed garbage: `emit10` let a VALU
+read an LDS load's result before `LGKMCNT` reached 0 (it waited only
+before the next LDS op); it now tracks LDS destinations and waits on
+any instruction that touches one. W6 (the triangle) faults its VM
+instead of being refused: next, the GFX10.3 draw builder in
+atrium-rdna4-cmd from `tri10_build` and the radv capture. Logs:
+[docs/igpu-runs/igpu-20261225T044255Z](../igpu-runs/igpu-20261225T044255Z/).

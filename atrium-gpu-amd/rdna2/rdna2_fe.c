@@ -21,8 +21,17 @@
 #include <sys/sx.h>
 #include <sys/taskqueue.h>
 
+#include <sys/lock.h>
+#include <sys/mman.h>
+#include <sys/proc.h>
+#include <sys/rwlock.h>
+#include <sys/refcount.h>
 #include <vm/vm.h>
 #include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
 
 MALLOC_DEFINE(M_RDNA2FE, "rdna2fe", "RDNA2 client node");
 
@@ -61,9 +70,14 @@ rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta)
 		atomic_add_int(&sc->fe_objs[kind], delta);
 }
 
-/* A BO's backing: `npages` system pages, each its own contigmalloc page. */
+/*
+ * A BO's backing: `npages` system pages, each its own contigmalloc page.
+ * `refs` is one for the Rust owner plus one per live CPU-mapping pager
+ * object, so the pages outlive every mapping of them.
+ */
 struct rdna2_fe_bo {
 	size_t	npages;
+	u_int	refs;
 	void	*kva[];
 };
 
@@ -78,6 +92,7 @@ rdna2_fe_bo_new(struct rdna2_softc *sc __unused, size_t npages)
 	bo = malloc(sizeof(*bo) + npages * sizeof(void *), M_RDNA2FE,
 	    M_WAITOK | M_ZERO);
 	bo->npages = npages;
+	refcount_init(&bo->refs, 1);
 	for (i = 0; i < npages; i++) {
 		bo->kva[i] = contigmalloc(PAGE_SIZE, M_RDNA2FE,
 		    M_NOWAIT | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
@@ -89,16 +104,112 @@ rdna2_fe_bo_new(struct rdna2_softc *sc __unused, size_t npages)
 	return (bo);
 }
 
-void
-rdna2_fe_bo_free(void *p)
+static void
+fe_bo_destroy(struct rdna2_fe_bo *bo)
 {
-	struct rdna2_fe_bo *bo = p;
 	size_t i;
 
 	for (i = 0; i < bo->npages; i++)
 		if (bo->kva[i] != NULL)
 			contigfree(bo->kva[i], PAGE_SIZE, M_RDNA2FE);
 	free(bo, M_RDNA2FE);
+}
+
+/* The Rust owner's reference; a mapping may hold the pages a while longer. */
+void
+rdna2_fe_bo_free(void *p)
+{
+	struct rdna2_fe_bo *bo = p;
+
+	if (refcount_release(&bo->refs))
+		fe_bo_destroy(bo);
+}
+
+/*
+ * CPU mappings of a BO: a device pager whose faults hand out fake pages
+ * for the BO's physical pages (as old_dev_pager_fault does), with the
+ * memory attribute the pages already have.
+ */
+static int
+fe_bo_pg_ctor(void *handle, vm_ooffset_t size __unused,
+    vm_prot_t prot __unused, vm_ooffset_t foff __unused,
+    struct ucred *cred __unused, u_short *color)
+{
+	struct rdna2_fe_bo *bo = handle;
+
+	refcount_acquire(&bo->refs);
+	*color = 0;
+	return (0);
+}
+
+static void
+fe_bo_pg_dtor(void *handle)
+{
+	rdna2_fe_bo_free(handle);
+}
+
+static int
+fe_bo_pg_fault(vm_object_t obj, vm_ooffset_t offset, int prot __unused,
+    vm_page_t *mres)
+{
+	struct rdna2_fe_bo *bo = obj->handle;
+	vm_pindex_t pidx = OFF_TO_IDX(offset);
+	vm_paddr_t pa;
+	vm_memattr_t ma;
+	vm_page_t m, page;
+
+	if (offset < 0 || pidx >= (vm_pindex_t)bo->npages)
+		return (VM_PAGER_FAIL);
+	pa = vtophys(bo->kva[pidx]);
+	m = PHYS_TO_VM_PAGE(pa);
+	ma = m != NULL ? pmap_page_get_memattr(m) : VM_MEMATTR_DEFAULT;
+	if (((*mres)->flags & PG_FICTITIOUS) != 0) {
+		page = *mres;
+		vm_page_updatefake(page, pa, ma);
+	} else {
+		VM_OBJECT_WUNLOCK(obj);
+		page = vm_page_getfake(pa, ma);
+		VM_OBJECT_WLOCK(obj);
+		vm_page_replace(page, obj, (*mres)->pindex, *mres);
+		*mres = page;
+	}
+	vm_page_valid(page);
+	return (VM_PAGER_OK);
+}
+
+static struct cdev_pager_ops fe_bo_pager_ops = {
+	.cdev_pg_ctor =	fe_bo_pg_ctor,
+	.cdev_pg_dtor =	fe_bo_pg_dtor,
+	.cdev_pg_fault = fe_bo_pg_fault,
+};
+
+/* fo_mmap of a BO fd: shared, page-aligned, within the BO. */
+int
+rdna2_fe_bo_mmap(void *p, void *map, void *addr, size_t size, int prot,
+    int cap_maxprot, int flags, int64_t foff, void *td)
+{
+	struct rdna2_fe_bo *bo = p;
+	struct thread *t = td;
+	vm_prot_t maxprot = (VM_PROT_READ | VM_PROT_WRITE) & cap_maxprot;
+	uint64_t bytes = (uint64_t)bo->npages * PAGE_SIZE;
+	vm_object_t obj;
+	int err;
+
+	if ((flags & MAP_SHARED) == 0 || (prot & ~maxprot) != 0)
+		return (EACCES);
+	if (foff < 0 || size == 0 || (foff & PAGE_MASK) != 0 ||
+	    (size & PAGE_MASK) != 0 || (uint64_t)foff > bytes ||
+	    (uint64_t)size > bytes - (uint64_t)foff)
+		return (EINVAL);
+	obj = cdev_pager_allocate(bo, OBJT_DEVICE, &fe_bo_pager_ops, bytes,
+	    maxprot, 0, t->td_ucred);
+	if (obj == NULL)
+		return (ENOMEM);
+	err = vm_mmap_object(map, addr, size, prot, maxprot, flags, obj, foff,
+	    FALSE, t);
+	if (err != 0)
+		vm_object_deallocate(obj);
+	return (err);
 }
 
 void *

@@ -28,6 +28,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use kpi::bindings;
 use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
+use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
 use kpi::sync::sx::{SxLock, sx_init, sx_xlock};
@@ -209,7 +210,76 @@ pub struct BoFile {
 unsafe impl Send for BoFile {}
 unsafe impl Sync for BoFile {}
 
-kpi::file_ops!(BoFile);
+kpi::file_ops!(BoFile, |ops| {
+    ops.fo_ioctl = Some(bo_ioctl);
+    ops.fo_mmap = Some(bo_mmap);
+});
+
+/// The BO fd's own ioctls: where to mmap it, and what it is.
+unsafe extern "C" fn bo_ioctl(
+    fp: *mut bindings::file,
+    com: bindings::u_long,
+    data: *mut c_void,
+    _cred: *mut bindings::ucred,
+    _td: *mut bindings::thread,
+) -> c_int {
+    // SAFETY: the file is a held BoFile, its f_data the boxed BoFile.
+    let bf = unsafe { &*(*fp).f_data.cast::<BoFile>() };
+    match com {
+        sys::RDNA2_RS_IOC_BO_MMAP_INFO => {
+            // SAFETY: the ioctl layer copied in a buffer of this command's size.
+            let a = unsafe { &mut *data.cast::<sys::atrium_gpu_bo_mmap_info>() };
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_mmap_info>() || a._reserved != 0 {
+                return EINVAL.as_c_type();
+            }
+            a.out_offset = 0;
+            a.out_size = bf.size;
+            0
+        }
+        sys::RDNA2_RS_IOC_BO_QUERY => {
+            // SAFETY: as above.
+            let a = unsafe { &mut *data.cast::<sys::atrium_gpu_bo_query>() };
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_query>() || a._reserved != 0 {
+                return EINVAL.as_c_type();
+            }
+            a.out_size = bf.size;
+            a.out_heap_index = sys::ATRIUM_GPU_HEAP_SYSTEM as u32;
+            a.out_flags = sys::ATRIUM_GPU_BOQ_CPU_ACCESS as u32;
+            0
+        }
+        _ => ENOTTY.as_c_type(),
+    }
+}
+
+/// mmap of a BO fd: its system pages, shared (rdna2_fe_bo_mmap checks the range).
+unsafe extern "C" fn bo_mmap(
+    fp: *mut bindings::file,
+    map: bindings::vm_map_t,
+    addr: *mut bindings::vm_offset_t,
+    size: bindings::vm_size_t,
+    prot: bindings::vm_prot_t,
+    cap_maxprot: bindings::vm_prot_t,
+    flags: c_int,
+    foff: bindings::vm_ooffset_t,
+    td: *mut bindings::thread,
+) -> c_int {
+    // SAFETY: the file is a held BoFile; the C object lives while it does, and the
+    // pager object it makes takes its own reference on the pages.
+    unsafe {
+        let bf = &*(*fp).f_data.cast::<BoFile>();
+        sys::rdna2_fe_bo_mmap(
+            bf.pages.hw.as_ptr(),
+            map.cast(),
+            addr.cast(),
+            size as usize,
+            prot as c_int,
+            cap_maxprot as c_int,
+            flags,
+            foff as i64,
+            td.cast(),
+        )
+    }
+}
 
 impl Drop for BoFile {
     fn drop(&mut self) {
@@ -336,12 +406,12 @@ impl BoFile {
     }
 }
 
-/// BO_ALLOC: System pages only (the iGPU's carve-out is the kernel's).
+/// BO_ALLOC: system pages, always CPU-mappable (the iGPU's carve-out is the
+/// kernel's). On this APU device memory is system memory, so `BO_VRAM` and
+/// `BO_CPU_ACCESS` are accepted and give the same pages; `BO_DCC` is not.
 pub fn bo_create_fd(dev: Dev, size: u64, flags: u32) -> Result<c_int> {
-    if flags & sys::ATRIUM_GPU_BO_VRAM as u32 != 0 {
-        return Err(EOPNOTSUPP);
-    }
-    if flags != 0 {
+    const OK: u32 = (sys::ATRIUM_GPU_BO_VRAM | sys::ATRIUM_GPU_BO_CPU_ACCESS) as u32;
+    if flags & !OK != 0 {
         return Err(EINVAL);
     }
     let max = sys::RDNA2_FE_BO_MAX_PAGES as u64 * PAGE_SIZE;

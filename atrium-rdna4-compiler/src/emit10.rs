@@ -177,6 +177,9 @@ struct E<'a> {
     smem: HashSet<u16>,
     /// An LDS op is outstanding (LGKMCNT).
     ds: bool,
+    /// VGPRs an outstanding LDS load will write: an instruction touching
+    /// one waits for LGKMCNT 0 first.
+    ds_dst: HashSet<u16>,
     /// An unwaited VMEM store (VSCNT).
     has_store: bool,
     /// SGPRs (and EXEC) read by a VMEM/DS op since the last VALU or wait.
@@ -304,6 +307,12 @@ impl<'a> E<'a> {
 
     /// Wait for the loads that write or read any of `regs`.
     fn wait_for(&mut self, regs: &[u16]) -> Result<(), Error> {
+        if regs.iter().any(|r| self.ds_dst.contains(r)) {
+            self.waitcnt(None, Some(0))?;
+            self.smem.clear();
+            self.ds = false;
+            self.ds_dst.clear();
+        }
         if let Some(i) = self.loads.iter().rposition(|l| l.iter().any(|r| regs.contains(r))) {
             let left = self.loads.len() - 1 - i;
             self.waitcnt(Some(left as u16), None)?;
@@ -318,6 +327,7 @@ impl<'a> E<'a> {
             self.waitcnt(None, Some(0))?;
             self.smem.clear();
             self.ds = false;
+            self.ds_dst.clear();
         }
         Ok(())
     }
@@ -327,6 +337,7 @@ impl<'a> E<'a> {
             self.waitcnt(None, Some(0))?;
             self.smem.clear();
             self.ds = false;
+            self.ds_dst.clear();
         }
         Ok(())
     }
@@ -340,6 +351,7 @@ impl<'a> E<'a> {
         self.loads.clear();
         self.smem.clear();
         self.ds = false;
+        self.ds_dst.clear();
         if self.has_store {
             self.vscnt0()?;
         }
@@ -587,6 +599,7 @@ impl<'a> E<'a> {
                 self.enc(op, "ENC_DS", &f)?;
                 self.vmem_reads(&[]);
                 self.ds = true;
+                self.ds_dst.extend(dregs.iter().copied());
             }
             MI::Barrier => {
                 self.wait_ds()?;
@@ -606,6 +619,7 @@ impl<'a> E<'a> {
                 self.loads.clear();
                 self.smem.clear();
                 self.ds = false;
+                self.ds_dst.clear();
                 self.vscnt0()?;
                 self.enc("BUFFER_GL1_INV", "ENC_MUBUF", &[])?;
                 self.enc("BUFFER_GL0_INV", "ENC_MUBUF", &[])?;
@@ -835,6 +849,7 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment, compute: bool) -> R
         vregs,
         loads: VecDeque::new(),
         smem: HashSet::new(),
+        ds_dst: HashSet::new(),
         ds: false,
         has_store: false,
         vmem_read_s: HashSet::new(),
