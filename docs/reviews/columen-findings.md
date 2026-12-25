@@ -4426,7 +4426,23 @@ Review of 2de36fe (no High). Asked for and built:
     not a counted case of the passive walk: that world has
     three threads and no slot for a third Reply object, which
     the case needs. It is without cores, so it does not show
-    the lender's deadline following (C-L-5). A fault report
+    the lender's deadline following (C-L-5). **That case
+    among cores, built 2026-12-25 (not reviewed):**
+    `a_server_on_lent_time_sent_away_among_cores_takes_its_lenders_deadline_along`,
+    with queues, a thread on each of three cores, directly
+    and by traps. The client's call has a deadline; the lent
+    time is then put on core 1 while the server runs on
+    core 0; the server calls on through a copy that goes and
+    is sent away by the third thread's receive. It is then
+    in core 1's queue with the lender's deadline still on
+    core 0 (the state C-L-5 was about); core 1 takes it and
+    the deadline comes along and is armed there; at the time
+    core 0's timer fires for nothing and core 1's ends the
+    call, the client has its time back and core 1 runs it,
+    the server has none. Plants: the kernel leaves the
+    deadline behind at the take, the model does, both do:
+    all found (the third by the test's own assertions).
+    A fault report
     never answers an error after send-aways: `Preempted`
     passes through it.
     **C-L-11 (Medium, the reviewer's, on C-L-10; part one
@@ -4784,7 +4800,14 @@ Review of 2de36fe (no High). Asked for and built:
     named slots timed out. Plants: the trap's call with
     capabilities without its deadline, its receive without,
     and the model's call without: all found by this walk
-    alone.
+    alone. **Reviewed 2026-12-25 (of 359e10d6): closed,**
+    with one ask, done: the rule a program needs is in the
+    ABI at `Transfer` (a capability given in a call is the
+    server's from the meeting; `TimedOut`, `Cancelled` or
+    `PeerGone` after it does not bring it back) and pinned
+    in the boot test of long messages: a gift met, the
+    deadline passes, the caller has `TimedOut`, the gift is
+    in the slot the server named.
     Limit: an answer carries one capability, copied, never
     a gift.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed

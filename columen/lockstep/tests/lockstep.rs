@@ -10341,6 +10341,147 @@ fn a_server_on_lent_time_sent_away_from_its_own_call_goes_on_alike_in_both() {
     assert!(w.model.lent_of(lent).is_none());
 }
 
+/// The same among cores that take their threads from queues, with a
+/// deadline on the lender's call and the lent time moved to another
+/// core meanwhile (review findings C-L-5 and C-L-8). The server, sent
+/// away from its own call, joins the queue of the core its lent time
+/// is on now; the lender's deadline stays on the core the server last
+/// ran on until the new core takes the server, and goes there with
+/// it. The old core's timer then fires for nothing, and the new
+/// core's ends the lender's call and takes the time from the server
+/// it runs. Directly and with the threads' calls as traps.
+#[test]
+fn a_server_on_lent_time_sent_away_among_cores_takes_its_lenders_deadline_along() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        let (mut w, a, b, c, d) = run_world();
+        if traps {
+            trap_page(&mut w, a, d, Some(false));
+            w.cored_mut().traps = true;
+        }
+        let (client, server, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+        let (t1, t2, t3) = (object(&w, client), object(&w, server), object(&w, third));
+        let spare = (0..8)
+            .map(|i| slot(b, i))
+            .rfind(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .expect("an empty slot in the root");
+        let control = S::sched_control_slot();
+        // The slot of the capability to a thread's SchedContext.
+        let time_of = |w: &World, t: ObjId| {
+            let time = w.model.sched_of(t).expect("a thread with time");
+            let holds = |s: &SlotRef| {
+                w.model
+                    .cap(*s)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.obj == time)
+            };
+            let all = [a, b, c]
+                .into_iter()
+                .flat_map(|n| (0..8).map(move |i| slot(n, i)));
+            all.into_iter().find(holds).expect("its capability")
+        };
+        let (time1, time2, time3) = (time_of(&w, t1), time_of(&w, t2), time_of(&w, t3));
+        let lent = w.model.sched_of(t1).unwrap();
+        let put = |w: &mut World, by_core: usize, time: SlotRef, on: u8| {
+            w.cored_mut().on = Some(on);
+            assert_eq!(
+                by(w, by_core, Op::Configure(control, time, true)),
+                JoinOutcome::Done
+            );
+            w.cored_mut().on = None;
+        };
+        let runs = |w: &World| [0, 1, 2].map(|core| w.cored().joined.running(core));
+        let armed = |w: &World| [0, 1, 2].map(|core| w.cored().joined.armed(core));
+        // A core each: the client on 0, the server on 1, the third
+        // thread on 2.
+        w.keep_queues();
+        put(&mut w, 0, time2, 1);
+        put(&mut w, 0, time3, 2);
+        assert!(w.take(1) && w.take(2));
+        assert_eq!(runs(&w), [Some(t1), Some(t2), Some(t3)]);
+        // The server waits and has its time taken; the client's call,
+        // with a deadline, lends it the client's, whose core takes it.
+        let forever = u64::MAX;
+        assert_eq!(
+            by(&mut w, 1, Op::RecvUntil(here(0), here(1), forever)),
+            JoinOutcome::Done
+        );
+        assert_eq!(by(&mut w, 0, Op::UnbindSched(time2)), JoinOutcome::Done);
+        let until = w.model.now() + 50;
+        assert_eq!(
+            by(&mut w, 0, Op::CallUntil(here(0), until)),
+            JoinOutcome::Done
+        );
+        assert_eq!(runs(&w), [Some(t2), None, Some(t3)]);
+        assert_eq!(w.model.sched_of(t2), Some(lent));
+        assert_eq!(w.model.timer_core(t1), Some(0));
+        assert_eq!(armed(&w), [Some(until), None, None]);
+        // The lent time is put on core 1. The server runs on where
+        // it runs, and the lender's deadline stays with it.
+        put(&mut w, 2, time1, 1);
+        assert_eq!(w.model.home_of(t2), Some(1));
+        assert_eq!(runs(&w), [Some(t2), None, Some(t3)]);
+        assert_eq!(w.model.timer_core(t1), Some(0));
+        // Its own call, through a copy that then goes; the third
+        // thread's receive sends it away and waits.
+        assert_eq!(
+            by(&mut w, 2, Op::Copy(slot(b, 0), spare, Rights::ALL)),
+            JoinOutcome::Done
+        );
+        assert_eq!(
+            by(&mut w, 0, Op::CallUntil(here(spare.index), forever)),
+            JoinOutcome::Done
+        );
+        assert!(matches!(w.model.wait_of(t2), Some(Wait::Calling { .. })));
+        assert_eq!(by(&mut w, 2, Op::Delete(spare, 5)), JoinOutcome::Done);
+        assert_eq!(
+            by(&mut w, 2, Op::RecvUntil(here(0), here(2), forever)),
+            JoinOutcome::Done
+        );
+        assert!(matches!(w.model.wait_of(t3), Some(Wait::Receiving { .. })));
+        assert_eq!(w.model.wait_of(t2), None);
+        assert_eq!(w.model.answer(t2), Some(Err(Error::EmptySlot)));
+        // It is in the queue of the core its time is on now, and no
+        // core runs it: the deadline is where it last ran.
+        assert_eq!(w.model.queued_on(t2), Some(1));
+        assert_eq!(runs(&w), [None, None, None]);
+        assert!(w.model.lent_of(lent).is_some());
+        assert_eq!(w.model.timer_core(t1), Some(0));
+        assert_eq!(armed(&w), [Some(until), None, None]);
+        // Core 1 is woken and takes it: the deadline comes along,
+        // and the core's timer is set for it.
+        w.halt(1);
+        assert!(w.serve(1));
+        assert_eq!(runs(&w), [None, Some(t2), None]);
+        assert_eq!(w.model.answer(t2), None);
+        assert_eq!(w.model.timer_core(t1), Some(1));
+        assert_eq!(armed(&w), [Some(until), Some(until), None]);
+        // The time comes. The old core's timer fires for nothing.
+        w.advance(50);
+        let seen = |w: &World| (w.cored().seen.timed_out, w.cored().seen.expired_for_nothing);
+        let before = seen(&w);
+        assert!(w.halt(0) && w.expire(0));
+        assert_eq!(seen(&w), (before.0, before.1 + 1));
+        assert!(matches!(w.model.wait_of(t1), Some(Wait::Answering { .. })));
+        assert_eq!(runs(&w), [None, Some(t2), None]);
+        // The new core's ends the call: the client has its time back
+        // and the core, the server has none and waits for nothing.
+        assert!(w.expire(1));
+        assert_eq!(seen(&w), (before.0 + 1, before.1 + 1));
+        assert_eq!(w.model.wait_of(t1), None);
+        assert_eq!(
+            (w.model.sched_of(t1), w.model.sched_of(t2)),
+            (Some(lent), None)
+        );
+        assert!(w.model.lent_of(lent).is_none());
+        assert_eq!(runs(&w), [None, Some(t1), None]);
+        assert!(!w.model.can_run(t2) && w.model.wait_of(t2).is_none());
+        assert_eq!(armed(&w), [None, None, None]);
+        w.settle();
+    }
+}
+
 /// An endpoint with threads waiting, whose last capability lies in a
 /// CNode made from other memory. Destroying that CNode does not wake
 /// the threads, which would have whoever destroys the CNode pay for

@@ -1021,6 +1021,15 @@ pub mod buffer {
 /// and leaves the sender's slot. Bit 0 clear: the sender keeps it and
 /// a copy travels with at most the rights in bits 8 to 11, never the
 /// owner's right. Any other bit set is refused.
+///
+/// When it moves: at the meeting, when the receiver takes the
+/// message, and all of a message's capabilities or none. Until then
+/// a caller that waits in the queue has them in its own slots, and
+/// whatever ends its wait there (its deadline, a cancelled wait, the
+/// endpoint going) leaves them there. After the meeting a capability
+/// that was given away is the receiver's: a call that then ends with
+/// `TimedOut`, `Cancelled` or `PeerGone` does not bring it back, and
+/// a caller that wants it back asks the server for it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Transfer {
     /// Given away.

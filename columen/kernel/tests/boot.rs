@@ -5607,6 +5607,49 @@ mod first_cell {
             0
         );
 
+        // What a call gives away is the server's from the meeting.
+        // The deadline that ends the call afterwards does not bring
+        // it back: the caller has `TimedOut` and the gift is in the
+        // slot the server named (the two threads share a CNode).
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(into)]), 0);
+        let gifts = Taking::new(1, true, true, kinds).unwrap().raw();
+        write(&w, theirs, buffer::TAKING, &[gifts]);
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
+        assert_eq!(has(&mut w, server), (0, header(6, 0), six));
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
+        assert_eq!(has(&mut w, client).0, 0);
+        write(
+            &w,
+            mine,
+            buffer::GIVEN,
+            &[root(spare), Transfer::Give.raw()],
+        );
+        let (went, _) = w.enter(
+            Entry::Call,
+            CALL_FROM,
+            &[
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, root(door)),
+                (TIMEOUT, 1500),
+                (HEADER, header(0, 1)),
+            ],
+            |_| panic!(),
+        );
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server).0, 0);
+        assert!(cap(&w.b, spare).is_none());
+        assert_eq!(cap(&w.b, into).map(|c| c.object), Some(gift.object));
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        // The server's late answer finds nobody; it names no slot
+        // for its next receive, the one it has being full.
+        write(&w, theirs, buffer::TAKING, &[none]);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
+        assert_eq!(has(&mut w, client).0, error(Error::TimedOut));
+        assert!(cap(&w.b, spare).is_none());
+        assert_eq!(cap(&w.b, into).map(|c| c.object), Some(gift.object));
+
         // A long send to the server that waits.
         write(&w, mine, buffer::MESSAGE, &[71]);
         assert_eq!(trap(&mut w, Trap::Send, (door, 0), &six, (7, 0)), Some(0));
