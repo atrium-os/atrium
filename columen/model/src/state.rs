@@ -617,6 +617,10 @@ pub(crate) struct Obj {
     pub(crate) lent: Option<(ObjId, u64)>,
     /// Reply: what the SchedContext lent through it named before.
     pub(crate) outer: Option<(ObjId, u64)>,
+    /// Reply: how many callers it has come to hold, and how many of
+    /// them were answered (kernel spec §6.2c).
+    pub(crate) met: u64,
+    pub(crate) answered: u64,
     /// SchedContext: through how many Reply objects it is lent.
     pub(crate) depth: u8,
     /// A thread: the SchedContext that is its reserve. A
@@ -701,6 +705,8 @@ impl Obj {
         holds: None,
         lent: None,
         outer: None,
+        met: 0,
+        answered: 0,
         depth: 0,
         reserve: None,
         signalled: 0,

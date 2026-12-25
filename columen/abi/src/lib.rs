@@ -361,6 +361,18 @@ numbered! {
         /// Take the context from the thread it is bound or lent to.
         SchedContextUnbind = 0x0502, "Unbind";
 
+        /// Whether the Reply object holds a caller, as one word: the
+        /// number of the meeting that caller came by (kernel-set,
+        /// counted for each Reply object from 1, never 0), or 0 if
+        /// it holds none. A server keeps the number it reads for a
+        /// request and asks again later: any other answer means
+        /// that request's caller has gone. Needs the read right.
+        ReplyMeeting = 0x0800, "Meeting";
+        /// How many callers the Reply object has held and let go
+        /// without an answer (a deadline, a cancellation, the
+        /// caller's end), as one word. Needs the read right.
+        ReplyLost = 0x0801, "Lost";
+
         /// Copy a capability, never with the owner's right.
         CNodeCopy = 0x0900, "Copy";
         /// Copy a capability and keep the owner's right.
@@ -492,6 +504,7 @@ impl Method {
             Method::SchedContextConsumed
             | Method::SchedContextYieldTo
             | Method::SchedContextUnbind => ObjectType::SchedContext,
+            Method::ReplyMeeting | Method::ReplyLost => ObjectType::Reply,
             Method::CNodeCopy
             | Method::CNodeCopyOwner
             | Method::CNodeMint

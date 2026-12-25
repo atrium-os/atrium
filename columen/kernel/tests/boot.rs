@@ -6644,10 +6644,10 @@ mod first_cell {
         let mut w = runs();
         let client = w.cell.thread;
         let block = w.cell.from;
-        let slots = w.free(7);
+        let slots = w.free(8);
         let (thread, sched, door, reply, nine, spare) =
             (slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
-        let second = slots[6];
+        let (second, weak) = (slots[6], slots[7]);
         for (kind, to) in [
             (ObjectType::Thread, thread),
             (ObjectType::SchedContext, sched),
@@ -6715,6 +6715,24 @@ mod first_cell {
             let r = w.hw.registers_mut().copied().unwrap();
             r.general[usize::from(TRAP.raw())]
         };
+        // What the Reply object says of its caller (kernel spec
+        // §6.2c): the number of the meeting, and how many callers
+        // it let go unanswered.
+        let asks = |w: &mut Runs| {
+            [Method::ReplyMeeting, Method::ReplyLost].map(|method| {
+                let info = MessageInfo::new(method.raw(), 0, 0).unwrap();
+                let set = [
+                    (TRAP, Trap::Call.raw()),
+                    (CAPABILITY, root(reply)),
+                    (HEADER, info.raw()),
+                ];
+                let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+                assert_eq!(went, Went::Back);
+                let r = r.unwrap();
+                assert_eq!(r.general[usize::from(TRAP.raw())], 0, "{method:?}");
+                r.general[usize::from(WORDS[0].raw())]
+            })
+        };
         let fires = |w: &mut Runs, at: u64| {
             NOW.with(|now| now.set(at));
             let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
@@ -6749,6 +6767,9 @@ mod first_cell {
         trap(&mut w, Trap::Call, (nine, 0), 5000);
         assert_eq!(status(&mut w, server), 0);
         assert_eq!((time(&w, server), time(&w, client)), (Some(lent), None));
+        // The server asks: its caller is there, by the Reply
+        // object's second meeting, and none was lost.
+        assert_eq!(asks(&mut w), [2, 0]);
         fires(&mut w, 5000);
         assert_eq!(
             (time(&w, server), time(&w, client)),
@@ -6769,6 +6790,9 @@ mod first_cell {
         assert_eq!(on(&w), Some(server));
         assert_eq!(time(&w, server), Some(reserve));
         w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // Asked now, the Reply object holds nobody and has lost one:
+        // the server need not finish the request.
+        assert_eq!(asks(&mut w), [0, 1]);
         // Its answer finds nobody, and the receive half is made all
         // the same (C-L-6): in the one trap it meets the caller that
         // waits. The reserve is off, and the caller's time is the
@@ -6779,6 +6803,10 @@ mod first_cell {
             (time(&w, server), time(&w, client), time(&w, reserve)),
             (Some(lent), None, None)
         );
+        // The same Reply object holds the next caller, under another
+        // number: a server that kept the 2 of the request that died
+        // is not told that its caller lives.
+        assert_eq!(asks(&mut w), [3, 1]);
         w.hw.depart(w.b.kernel.mem(), server).unwrap();
         // Answered: the time goes back, and the server waits
         // without any.
@@ -6807,6 +6835,20 @@ mod first_cell {
         assert_eq!(status(&mut w, client), error(Error::TimedOut));
         assert_eq!((time(&w, server), time(&w, reserve)), (None, None));
         assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        // A receiver that waits with the Reply object is no caller:
+        // asked by anyone who may read it, it holds none, and has
+        // lost two by now. Without the read right it says nothing.
+        assert_eq!(asks(&mut w), [0, 2]);
+        let write = u64::from(Rights::WRITE.raw());
+        let copied = w.call(
+            cnode,
+            Method::CNodeCopy,
+            &[root(reply), u64::from(weak), write],
+        );
+        assert_eq!(copied, 0);
+        for method in [Method::ReplyMeeting, Method::ReplyLost] {
+            assert_eq!(w.call(weak, method, &[]), error(Error::NoRights));
+        }
 
         // The client is given a reserve too and lets go of its own
         // time: it goes on on the reserve, which is never lent. Its

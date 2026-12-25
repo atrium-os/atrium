@@ -838,13 +838,14 @@ Every blocking trap takes a timeout.
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
 | SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
+| Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
 | PageTable | `Unmap` (only when empty) |
 | Core | `SetOnline`, `SetIdleLimit`, `SetPerf`, `ReadCounters` |
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 60 methods: 67 operations in all. The list is the `columen-abi` crate
+7 traps and 62 methods: 69 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -973,6 +974,8 @@ grow, and wrap.
 | `SchedContext.Consumed` | | not laid out yet |
 | `SchedContext.YieldTo` | | not laid out yet |
 | `SchedContext.Unbind` | `use` | none |
+| `Reply.Meeting` | `use` | none |
+| `Reply.Lost` | `use` | none |
 | `CNode.Copy` | `use` | `slot use` from, `index place` to, `rights` the rights to keep |
 | `CNode.CopyOwner` | `use` | `slot own` from, `index place` to, `rights` the rights to keep |
 | `CNode.Mint` | `use` | `slot use` from, `index place` to, `rights` the rights to keep, `value` the badge |
@@ -2298,7 +2301,7 @@ both, and it needs no message.
 - **Gate C-L-3** is closed for servers with a reserve (reviewed 2026-12-25,
   no High). It stands for servers without one.
 
-#### 6.2c A server asks whether its caller is still there (design note of 2026-12-25, step 3; not reviewed, not built)
+#### 6.2c A server asks whether its caller is still there (as built 2026-12-25; step 3, the design reviewed, the build not)
 
 Finding C-L-4: with the reserve, a server whose caller has gone finishes the
 dead request at the reserve's rate, because nothing tells it. A client that
@@ -2307,43 +2310,57 @@ rate.
 
 - **What the kernel already knows.** A Reply object holds its caller from the
   meeting until the caller is let go, by the answer or by anything else (a
-  deadline, a cancellation, the caller's end). "Is my caller still there" is
-  that one word.
-- **The call.** A method of the Reply object, needing the read right, that
-  answers with one word: 1 if the object holds a caller, 0 if not. It changes
-  nothing and takes a fixed number of steps. A server asks at the points of
-  its work where giving up is cheap (before each expensive step, and whenever
-  it likes), and drops a request whose caller has gone.
+  deadline, a cancellation, the caller's end).
+- **`Reply.Meeting`.** Needs the read right and answers one word: the number
+  of the meeting by which the Reply object came to hold its caller, or 0 if
+  it holds none (a receiver that waits with it is no caller). The kernel
+  counts the meetings of each Reply object from 1. A server asks at the
+  points of its work where giving up is cheap, and drops a request whose
+  caller has gone. It changes nothing and takes a fixed number of steps.
+- **Why a number and not yes or no** (review finding C-L-7). A Reply object
+  that lost its caller can be used in a later receive and hold another. A
+  server with several requests in hand that asks about the first would be
+  told "there" for the second. A server that reuses Reply objects so keeps
+  the number it read when it took the request, and any other answer later
+  means that request's caller has gone. The number is not delivered with the
+  receive: every register of an answer has a job, so a server that needs it
+  asks once at the start of the request. One that uses a Reply object for
+  one request at a time needs only "not 0".
+- **`Reply.Lost`.** Needs the read right and answers one word: how many
+  callers the Reply object held and let go without an answer. That is what
+  sizing a reserve needs. The review asked for a flag in the status of a
+  `ReplyRecv` whose answer found nobody; a count is built instead, because a
+  receive that succeeds answers 0 at once or is answered later by the
+  hardware layer when a caller comes, and neither has room for a flag
+  without changing what success looks like.
 - **Why a question and not a message.** It is authoritative and per request:
-  it names the Reply object of the request, so a server with several requests
-  in hand knows which one died, and nobody can forge it. A timeout message
-  (§6.2) needs an endpoint, a thread to hear it and a way to interrupt the
-  one that works; a bit signalled on the server's bound notification can be
-  forged by whoever may signal it, does not say which request, and is not
-  heard by a thread that works or waits in a call of its own. Either can be
-  added later as a hint that says "ask now"; neither replaces the question.
+  it names the Reply object of the request and nobody can forge it. A timeout
+  message (§6.2) needs an endpoint, a thread to hear it and a way to
+  interrupt the one that works; a bit signalled on the server's bound
+  notification can be forged by whoever may signal it, does not say which
+  request, and is not heard by a thread that works or waits in a call of its
+  own. Either can be added later as a hint that says "ask now".
 - **What it costs, and the bound.** One trap for each question. A dead
-  request then costs the server at most its work up to the next question, at
-  the reserve's rate, and C-L-4's bound becomes: per call cut short, at most
-  the longest stretch of work the server does between two questions. A
-  server that never asks is where it is today.
+  request costs the server at most its work up to the next question, at the
+  reserve's rate, and C-L-4's bound becomes: per call cut short, at most the
+  longest stretch of work the server does between two questions. A server
+  that never asks is where it was.
 - **What it does not do.** A server waiting in a call of its own (to a
   server further down) cannot ask until that call ends; its own deadline on
-  that call is the remedy, as for any caller. A server whose lent time is
-  merely out of budget is not running and asks nothing; that is the caller's
-  to end, by its deadline.
-- **The count of dead requests.** When the reply half of `ReplyRecv` finds
-  its caller gone and the receive half is made all the same (finding C-L-6),
-  the status carries a flag set by the kernel, `CALLER_GONE` (bit 33, beside
-  `REPLIED` at bit 32), with the receive's result. A server can count the
-  requests that died on it, which is what sizing a reserve needs.
-- **Tests to write.** Model and kernel in lockstep on the new call (held, let
-  go by the answer, by a deadline, by the caller's deletion; a Reply object
-  that waits in a receive holds nobody). Through the traps: a server on its
-  reserve asks, is told the caller has gone, goes straight to `ReplyRecv`,
-  gets the flag, and meets the next caller; a caller still there answers 1
-  and the status of its answer has no flag.
-- **C-L-4** closes for servers that ask when this is built and reviewed. It
+  that call is the remedy, as for any caller. That call runs on the time its
+  caller lent, so its deadline should not be later than the caller's. A
+  server whose lent time is merely out of budget is not running and asks
+  nothing; that is the caller's to end, by its deadline.
+- **Evidence.** The model and the kernel keep the two counts alike (compared
+  for every Reply object after every step of the lockstep runs). Model test
+  `a_reply_object_says_whether_its_caller_is_there` (a waiting receiver, a
+  caller met either way round, answered, cancelled, deleted, the next caller
+  under another number, the rights, a Reply object made anew). Through the
+  traps, in the reserve's host test: the server asks while its caller is
+  there (2, none lost), after the caller's deadline (0, one lost), and after
+  the same Reply object has met the next caller (3, not the 2 it had kept).
+  15 planted faults, all found. No boot case: kernel logic only.
+- **C-L-4** closes for servers that ask when this build is reviewed. It
   stays, as a statement of cost, for servers that do not.
 
 ### 6.3 Notifications

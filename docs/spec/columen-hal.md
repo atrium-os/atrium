@@ -4764,6 +4764,14 @@ Kernel spec §4.3a, core spec §4j.
   `committed-b3b18ba4/`): both cases pass in each of the six boots of every
   run that go through the test program.
 
+### 10zi. As built (a Reply object's two questions, 2026-12-25)
+
+- Kernel spec §6.2c, core spec §4n. Two entries in `kernel/src/call.rs`,
+  `Reply.Meeting` and `Reply.Lost`, each answering with a word in the first
+  message register as `IRQHandler.Ack` does. Nothing in the hardware layer
+  changed. Host test: within
+  `a_server_left_without_time_finishes_on_its_reserve`. No boot case.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

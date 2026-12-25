@@ -749,7 +749,11 @@ pub(crate) mod reply {
     /// §6.2).
     pub(crate) const LENT: u64 = 1;
     pub(crate) const OUTER: u64 = 2;
-    const _: () = assert!((OUTER + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
+    /// How many callers it has come to hold, and how many of them
+    /// were answered (kernel spec §6.2c).
+    pub(crate) const MET: u64 = 3;
+    pub(crate) const ANSWERED: u64 = 4;
+    const _: () = assert!((ANSWERED + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
 }
 
 #[cfg(test)]

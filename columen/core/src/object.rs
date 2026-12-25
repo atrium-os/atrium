@@ -1101,6 +1101,32 @@ impl Header {
         m.store(at, other.map_or(0, |o| o.at().raw()))
     }
 
+    /// Reply: its count of meetings (`answered` false) or of
+    /// answers.
+    ///
+    /// # Errors
+    /// `Corrupt` for a header that is no Reply object's.
+    pub fn counted<M: Mem>(self, m: &M, answered: bool) -> Result<u64, Fault> {
+        m.load(self.count_word(m, answered)?)
+    }
+
+    /// Reply: one more meeting, or one more answer.
+    pub(crate) fn count_one<M: Mem>(self, m: &mut M, answered: bool) -> Result<(), Fault> {
+        let at = self.count_word(m, answered)?;
+        let n = m.load(at)?;
+        m.store(at, n.checked_add(1).ok_or(Fault::Corrupt(self.at()))?)
+    }
+
+    fn count_word<M: Mem>(self, m: &M, answered: bool) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let n = if answered {
+            reply::ANSWERED
+        } else {
+            reply::MET
+        };
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
     fn lend_word<M: Mem>(self, m: &M, outer: bool) -> Result<Phys, Fault> {
         let n = match (self.kind(m)?, outer) {
             (ObjectType::SchedContext, false) => sched::LENT,

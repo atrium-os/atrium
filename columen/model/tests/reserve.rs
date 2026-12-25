@@ -312,3 +312,81 @@ fn a_reserve_out_of_budget_goes_on_next_period_from_the_head_of_the_queue() {
         Some(Wait::Answering { .. })
     ));
 }
+
+/// What a Reply object says of its caller (kernel spec §6.2c): the
+/// number of the meeting while it holds one, nought when it holds
+/// none (also while a receiver waits with it), another number for
+/// the next caller; and how many it let go without an answer, by a
+/// cancellation or the caller's deletion. Both need the read right.
+#[test]
+fn a_reply_object_says_whether_its_caller_is_there() {
+    let mut s = S::boot_with_sched(24).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let obj = |s: &S, at: u16| -> ObjId { s.cap(root(at)).unwrap().unwrap().obj };
+    s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
+    for i in 0..4 {
+        s.retype(u, Kind::Thread, 0, &[root(thread(i))]).unwrap();
+        s.retype(u, Kind::SchedContext, 0, &[root(time(i))])
+            .unwrap();
+        s.set_space(root(thread(i)), root(SPACE)).unwrap();
+        s.bind_sched(root(thread(i)), root(time(i))).unwrap();
+        s.configure_sched(S::sched_control_slot(), root(time(i)), true)
+            .unwrap();
+        s.resume(root(thread(i))).unwrap();
+    }
+    s.retype(u, Kind::Endpoint, 0, &[root(DOOR)]).unwrap();
+    s.retype(u, Kind::Reply, 0, &[root(CARD)]).unwrap();
+    let recv = |s: &mut S| {
+        s.recv(
+            obj(s, thread(0)),
+            root(DOOR),
+            root(CARD),
+            &[],
+            Accept::ANY,
+            BIG,
+        )
+    };
+    let call =
+        |s: &mut S, i: u16| s.call(obj(s, thread(i)), root(DOOR), &[], &[], Accept::ANY, BIG);
+    let says = |s: &S| (s.reply_meeting(root(CARD)), s.reply_lost(root(CARD)));
+
+    // New, and while a receiver waits with it: nobody.
+    assert_eq!(says(&s), (Ok(0), Ok(0)));
+    recv(&mut s).unwrap();
+    assert_eq!(says(&s), (Ok(0), Ok(0)));
+    // A caller met by a waiting receiver; answered.
+    call(&mut s, 1).unwrap();
+    assert_eq!(says(&s), (Ok(1), Ok(0)));
+    s.reply(root(CARD), &[]).unwrap();
+    assert_eq!(says(&s), (Ok(0), Ok(0)));
+    // A caller that waited first; its call is cancelled.
+    call(&mut s, 2).unwrap();
+    assert_eq!(says(&s), (Ok(0), Ok(0)));
+    recv(&mut s).unwrap();
+    assert_eq!(says(&s), (Ok(2), Ok(0)));
+    s.suspend(root(thread(2))).unwrap();
+    assert_eq!(says(&s), (Ok(0), Ok(1)));
+    assert_eq!(s.reply(root(CARD), &[]), Err(Error::ReplyUsed));
+    assert_eq!(says(&s), (Ok(0), Ok(1)));
+    // The next caller comes by another number; it is deleted.
+    recv(&mut s).unwrap();
+    call(&mut s, 3).unwrap();
+    assert_eq!(says(&s), (Ok(3), Ok(1)));
+    s.delete(root(thread(3)), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(says(&s), (Ok(0), Ok(2)));
+    // The questions change nothing, and need the read right.
+    let before = s.clone();
+    let _ = says(&s);
+    assert!(s == before);
+    s.copy(root(CARD), root(GIFT), Rights::WRITE).unwrap();
+    assert_eq!(s.reply_meeting(root(GIFT)), Err(Error::NoRights));
+    assert_eq!(s.reply_lost(root(GIFT)), Err(Error::NoRights));
+    assert_eq!(s.reply_meeting(root(DOOR)), Err(Error::WrongKind));
+    assert_eq!(s.reply_lost(root(SPARE)), Err(Error::EmptySlot));
+    // A Reply object made anew counts from the start.
+    s.delete(root(GIFT), BIG).unwrap();
+    s.delete(root(CARD), BIG).unwrap();
+    s.retype(u, Kind::Reply, 0, &[root(CARD)]).unwrap();
+    assert_eq!(says(&s), (Ok(0), Ok(0)));
+}

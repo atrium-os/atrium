@@ -83,8 +83,10 @@ fn a_method_number_holds_its_object_type() {
         let expected: Vec<u8> = (0..u8::try_from(lows.len()).unwrap()).collect();
         assert_eq!(lows, expected, "object {object}");
     }
-    // Endpoints, notifications and replies have no methods: a Call on an
-    // endpoint is a message, and the others are used by their own traps.
+    // Endpoints and notifications have no methods: a Call on an
+    // endpoint is a message, and a notification is used by its own
+    // traps. (A Reply object is used by its traps too, and answers
+    // two questions about its caller.)
     let with_methods: HashSet<_> = Method::ALL.iter().map(|m| m.object()).collect();
     let without: Vec<_> = ObjectType::ALL
         .iter()
@@ -95,7 +97,6 @@ fn a_method_number_holds_its_object_type() {
         [
             &ObjectType::Endpoint,
             &ObjectType::Notification,
-            &ObjectType::Reply,
             // A device is named in a DMA domain's methods.
             &ObjectType::Device
         ]

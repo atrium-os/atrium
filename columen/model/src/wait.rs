@@ -197,6 +197,67 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .map(|(t, _)| t)
     }
 
+    /// The Reply object has come to hold a caller: its meetings are
+    /// one more.
+    fn met(&mut self, reply: ObjId) -> Result<(), Error> {
+        let r = self.obj_mut(reply)?;
+        r.met = r.met.checked_add(1).ok_or(Error::Internal)?;
+        Ok(())
+    }
+
+    /// The Reply object's count of meetings, of answers, and whether
+    /// it holds a caller now.
+    fn meetings(&self, reply: ObjId) -> Result<(u64, u64, bool), Error> {
+        let r = self.obj(reply)?;
+        let holds = match r.holds {
+            Some((t, _)) => matches!(self.obj(t)?.wait, Some(Wait::Answering { .. })),
+            None => false,
+        };
+        Ok((r.met, r.answered, holds))
+    }
+
+    /// The call that asks a Reply object whether it holds a caller
+    /// (kernel spec §6.2c): the number of the meeting that caller
+    /// came by, counted from 1 for each Reply object, or 0 if it
+    /// holds none. Needs READ.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn reply_meeting(&self, reply: SlotRef) -> Result<u64, Error> {
+        let (met, _, holds) = self.meetings(self.read_reply(reply)?)?;
+        Ok(if holds { met } else { 0 })
+    }
+
+    /// The call that asks a Reply object how many callers it held
+    /// and let go without an answer. Needs READ.
+    ///
+    /// # Errors
+    /// As [`State::reply_meeting`].
+    pub fn reply_lost(&self, reply: SlotRef) -> Result<u64, Error> {
+        let (met, answered, holds) = self.meetings(self.read_reply(reply)?)?;
+        met.checked_sub(answered)
+            .and_then(|n| n.checked_sub(u64::from(holds)))
+            .ok_or(Error::Internal)
+    }
+
+    fn read_reply(&self, reply: SlotRef) -> Result<ObjId, Error> {
+        let cap = self.cap(reply)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::Reply {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        Ok(cap.obj)
+    }
+
+    /// A Reply object's meetings and answers. For checkers.
+    #[must_use]
+    pub fn met_of(&self, reply: ObjId) -> Option<(u64, u64)> {
+        let r = self.objs.get(usize::from(reply.0))?;
+        (r.kind == Some(Kind::Reply)).then_some((r.met, r.answered))
+    }
+
     /// How many threads wait at the endpoint, callers and receivers.
     #[must_use]
     pub fn waiters(&self, endpoint: ObjId) -> usize {
@@ -746,6 +807,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 r.until = None;
                 r.answer = Some(Ok(badge));
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
+                self.met(reply.0)?;
                 // A receiver with no time of its own runs on the
                 // caller's (kernel spec §6.2).
                 self.lend(caller, receiver, reply)?;
@@ -1057,6 +1119,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         fault,
                     });
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
+                    self.met(reply.0)?;
                     self.lend(caller, receiver, reply)?;
                     let r = self.obj_mut(receiver)?;
                     r.answer = Some(Ok(badge));
@@ -1222,7 +1285,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 Err(e) => answer = Err(e),
             }
         }
-        self.obj_mut(pcap.obj)?.holds = None;
+        let p = self.obj_mut(pcap.obj)?;
+        p.holds = None;
+        p.answered = p.answered.checked_add(1).ok_or(Error::Internal)?;
         let c = self.obj_mut(caller)?;
         c.wait = None;
         c.until = None;

@@ -240,6 +240,8 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::SchedContextYieldTo),
     row(Method::SchedContextUnbind, Use, &[]),
     // From, to, the rights to keep.
+    row(Method::ReplyMeeting, Use, &[]),
+    row(Method::ReplyLost, Use, &[]),
     row(Method::CNodeCopy, Use, &[Slot(Use), Index(Place), Mask]),
     row(
         Method::CNodeCopyOwner,

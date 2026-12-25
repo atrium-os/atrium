@@ -552,6 +552,48 @@ impl<M: Mem> Kernel<M> {
         reply.held(&self.mem, self.keys)
     }
 
+    /// The Reply object's meetings, its answers, and whether it
+    /// holds a caller now.
+    fn meetings(&self, reply: Header) -> Result<(u64, u64, bool), Fault> {
+        let holds = match reply.held(&self.mem, self.keys)? {
+            Some(t) => matches!(t.wait(&self.mem, self.keys)?, Some(Waiting::Answering(_))),
+            None => false,
+        };
+        Ok((
+            reply.counted(&self.mem, false)?,
+            reply.counted(&self.mem, true)?,
+            holds,
+        ))
+    }
+
+    /// The call that asks a Reply object whether it holds a caller
+    /// (kernel spec §6.2c): the number of the meeting that caller
+    /// came by, counted from 1 for each Reply object, or 0 if it
+    /// holds none. Needs the read right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn reply_meeting(&self, reply: SlotName) -> Result<u64, Stop> {
+        let r = self.held(reply, ObjectType::Reply, Rights::READ)?.object;
+        let (met, _, holds) = self.meetings(r)?;
+        Ok(if holds { met } else { 0 })
+    }
+
+    /// The call that asks a Reply object how many callers it held
+    /// and let go without an answer. Needs the read right.
+    ///
+    /// # Errors
+    /// As [`Kernel::reply_meeting`].
+    pub fn reply_lost(&self, reply: SlotName) -> Result<u64, Stop> {
+        let r = self.held(reply, ObjectType::Reply, Rights::READ)?.object;
+        let (met, answered, holds) = self.meetings(r)?;
+        let lost = met
+            .checked_sub(answered)
+            .and_then(|n| n.checked_sub(u64::from(holds)))
+            .ok_or(Fault::Corrupt(r.at()))?;
+        Ok(lost)
+    }
+
     /// The address of the notification the thread is bound to
     /// (kernel spec §6.3a).
     ///
@@ -1259,6 +1301,7 @@ impl<M: Mem> Kernel<M> {
         accept: Accept,
     ) -> Result<(), Stop> {
         reply.set_held(&mut self.mem, Some(caller))?;
+        reply.count_one(&mut self.mem, false)?;
         caller.set_wait(&mut self.mem, Some(Waiting::Answering(reply)))?;
         self.set_names(
             caller,
@@ -1544,6 +1587,7 @@ impl<M: Mem> Kernel<M> {
             self.copy_words(server, caller, beyond)?;
         }
         self.leave(caller, Waiting::Answering(held))?;
+        held.count_one(&mut self.mem, true)?;
         caller.set_answer(&mut self.mem, (!fault).then_some(answer))?;
         // The answer's words go with an answer that is whole: a
         // caller let go with an error has the error and no more.

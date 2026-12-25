@@ -1378,6 +1378,18 @@ Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
 - **Not built.** The timeout message or a signal a server can poll (finding
   C-L-4); `ReplyRecv` as one step of the joined model.
 
+## 4n. What a Reply object says of its caller (2026-12-25)
+
+Kernel spec §6.2c. Two words of the Reply object, `reply::MET` and
+`reply::ANSWERED`: one more meeting where the object comes to hold a caller
+(`held_for_answer`, the one place), one more answer where `reply` lets the
+caller go. `Kernel::reply_meeting` answers the count of meetings if the
+thread the object holds waits for an answer, else 0; `Kernel::reply_lost`
+answers meetings less answers, less one if a caller is held now. Both read
+through a capability with the read right and write nothing. A new Reply
+object is zeroed memory, so it counts from the start. The lockstep runs
+compare both words of every Reply object with the model's after every step.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

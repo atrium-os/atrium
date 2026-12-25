@@ -576,6 +576,15 @@ fn invoke<M: Mem, H: Hardware>(
             *word = Some(k.interrupt_time(on, m.small(0)?)?);
             Ok(Progress::Done)
         }
+        // What a Reply object says of its caller, a word each.
+        Method::ReplyMeeting => {
+            *word = Some(k.reply_meeting(on)?);
+            Ok(Progress::Done)
+        }
+        Method::ReplyLost => {
+            *word = Some(k.reply_lost(on)?);
+            Ok(Progress::Done)
+        }
         // A row in the table and no call here.
         _ => Err(MISREAD),
     }

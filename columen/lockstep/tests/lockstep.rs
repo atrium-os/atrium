@@ -2706,6 +2706,15 @@ impl World {
                             .map(|r| self.headers[&r.0]),
                         "lent before: {ctx}"
                     );
+                    // Its meetings and its answers.
+                    assert_eq!(
+                        (h.counted(mem, false).ok(), h.counted(mem, true).ok()),
+                        match self.model.met_of(ObjId(id)) {
+                            Some((met, answered)) => (Some(met), Some(answered)),
+                            None => (None, None),
+                        },
+                        "meetings: {ctx}"
+                    );
                 }
                 Kind::Notification => {
                     let bits = self.model.bits_of(ObjId(id));
