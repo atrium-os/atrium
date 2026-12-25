@@ -1442,7 +1442,7 @@ idle), so the timings below run at the top clock:
 `rdna4_perf_parity_bench` medians W1 delta ~1238 us, W2 130-131 us
 (~257 GFLOP/s), W5 2054-2075 us, W3 7813-7819 us (guest, 4 vCPUs).
 
-Stencil (`igpu-20261225T102534Z`, 55 of 60 pass): a D32_SFLOAT_S8_UINT
+Stencil (`igpu-20261225T102534Z`, 56 of 60 pass: 55 print PASS and `loader_smoke` exits 0 with no output): a D32_SFLOAT_S8_UINT
 target's 8-bit stencil plane is bound as `STENCIL_8` with the depth
 plane's `SW_64KB_Z_X` (only the DB touches it; clears are a DMA fill),
 `DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` take the faces' funcs and ops,
