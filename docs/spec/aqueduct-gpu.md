@@ -565,6 +565,26 @@ source stage, destination stage, memory barrier count of one, source access,
 and destination access. Acknowledgement follows device completion and copy.
 The client reads the resulting bytes through the bound session buffer.
 
+**Attachments through views of some layers (direct executor).** An
+attachment id in `BeginRenderPass`, `BindColorAttachments` or
+`BindDepthAttachment` is an image's id, or an image view's id. The ICD sends
+the view's id only when the view starts past layer 0 or mip 0, so a pass
+through a whole-image view reads as before. The executor takes the image and
+the view's base layer from its own record of the view. It draws, clears and
+stores at that layer plus the view index (multiview), without changing
+`gl_ViewIndex`. It refuses a view of a mip other than 0, a view that is not
+2D, 2D-array or cube, and attachments of one pass that start at different
+layers. A 48-byte `BeginRenderPass` (the 44-byte form plus a u32 layer
+count in 1..=2048) gives the pass's own layer count; the ICD sends it when a
+framebuffer has fewer layers than its attachments have from their base. A
+load-op clear covers base..base+count (the view's remaining layers without
+it), refused past the image. ClearAttachments rects still name image layers:
+the ICD adds the view's base. An executor without views refuses a view id
+(unknown target) and a 48-byte body (bad length); a new executor reads an old
+ICD's image ids and 8/12/44-byte bodies as before. `loader_layer_clear`
+checks it: clears and draws through a view of layer 2, or of layers 1-2, of
+a 4-layer RGBA8 or D32 image, by render pass and by dynamic rendering.
+
 `CAPS_VERTEX_COLOR` (bit 7) adds a second checked graphics pipeline. The
 application binds one 28-byte interleaved vertex, with float3 position at
 location 0, offset 0 and float4 color at location 1, offset 12. Its vertex
