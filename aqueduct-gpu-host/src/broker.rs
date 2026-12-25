@@ -241,6 +241,12 @@ impl Proc {
                     if jail == 0 {
                         return Err(io::Error::other(format!("uid {uid}: the client is not in a jail")));
                     }
+                    // The driver holds a person back by uid, so a mint
+                    // names the client's own: never root's, whose account
+                    // the host's own mints share, and never an unread one.
+                    if uid == 0 || uid == u32::MAX {
+                        return Err(io::Error::other(format!("uid {uid}: no minted device for root or an unread uid")));
+                    }
                     Some(mint_device(uid, jail, *limits)?)
                 } else {
                     None
