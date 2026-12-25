@@ -1198,3 +1198,20 @@ failed". This run reached `atrium-vk-icd` through `vkshim.c`, a
 bring-up `libvulkan.so.1` that forwards to the ICD; the Khronos-loader
 run is phase 0's. Logs and frames:
 [docs/igpu-runs/igpu-20261225T055200Z](../igpu-runs/igpu-20261225T055200Z/).
+
+**Phase 0 through the Khronos loader on the iGPU.** With the Khronos
+loader (Vulkan-Loader `vulkan-sdk-1.4.341.0`, the sha256 pinned in
+`scripts/vaahana-amd64-dev/vulkan/build.sh`) and an `icd.json` naming
+`libatrium_vk_icd.so`, the compute round trip, the solid triangle and the
+smooth (vertex-colour) triangle each pass 3 runs out of 3 on gfx1036.
+Every 8x8 RGBA8 readback matches the Mac reference sha256, and the Ludus
+yard passes its still and pushed runs through the same loader. The
+first try hung the GPU on the second smooth-triangle process; the driver
+recovered each time with a mode-2 reset. The cause was the ISA disk
+cache, which did not keep `Abi::gfx10`. A cached gfx10 vertex shader with
+varyings came back with the RDNA4 user-SGPR layout (four
+attribute-ring SGPRs that gfx10 does not have), so its descriptors were
+loaded into the wrong SGPRs. The record now carries the flag (cache tag
+`w39-v4`), and `gfx10_abi_survives_the_record` fails without the fix.
+Logs: [docs/igpu-runs/igpu-20261225T062000Z](../igpu-runs/igpu-20261225T062000Z/)
+(`phase0-before-fix.txt` is the hung run).
