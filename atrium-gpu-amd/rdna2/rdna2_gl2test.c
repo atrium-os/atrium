@@ -44,7 +44,7 @@
 #include "rdna2.h"
 #include "rdna2_gc.h"
 #include "rdna2_fe.h"
-#include "tests/si_ops_gfx1036.h"
+#include "../tests/si_ops_gfx1036.h"
 
 /* Bytes of scratch B reads to evict A's lines: GL2 is at most 4 MiB here. */
 #define RDNA2_GL2T_EVICT	(8u << 20)
