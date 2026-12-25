@@ -4718,9 +4718,12 @@ Review of 2de36fe (no High). Asked for and built:
     (found, once the installed table was among the gifts:
     it had escaped before), one source named twice allowed
     (found), what each copy adds to an object's count not
-    added up (escaped, and no test can find it: the count
-    is 32 bits wide and no world comes near its end, so
-    that line is held by reading only).
+    added up (escaped in the walk, where no object comes
+    near the end of its 32-bit count; I wrote here that only
+    reading held that line, which was wrong: the core's unit
+    test `copies_of_one_object_in_one_message_are_counted_together`
+    sets the count to one below its end and finds the plant,
+    checked 2026-12-25).
     An answer that carries a capability (not reviewed). The
     joined model's `ReplyRecv` takes one, copied whole,
     named by an address looked up after the Reply
@@ -4734,11 +4737,27 @@ Review of 2de36fe (no High). Asked for and built:
     answer's capabilities (found); the caller that cannot
     take is told all is well (found); the answer does not
     ask what the caller accepts (found).
-    Seen while building it, for the reviewer to rule on: the
-    `ReplyRecv` trap does not tell the server that its
-    answer went without its capabilities; the core says so
-    (`Answered::WithoutCapabilities`) and the trap drops it,
-    its status being the receive's.
+    **Reviewed 2026-12-25 (of 64fcd0d7): closed,** with
+    one finding from what was seen while building it:
+    **C-IPC-4 (Low, fixed, not reviewed).** The `ReplyRecv`
+    trap dropped `Answered::WithoutCapabilities`: a server
+    whose answer gave a capability away to a caller that
+    could not take it was not told that it still had it.
+    Now the status is `REPLIED | CAPS_KEPT` (bit 33, the
+    kernel's alone) with no error, and the receive half is
+    not made (a receive that waits has no status word to
+    carry the bit; the reviewer's note assumed `REPLIED`
+    was there in every case, which it is only with this
+    choice). The joined model's `ReplyRecv` asks a copy how
+    the answer goes and leaves the receive out the same
+    way; the lockstep run holds the bit of every trap to
+    that. Boot test: a caller that takes nothing, an answer
+    with a gift, both bits, the gift in the server's slot,
+    the caller has `NotAccepted`. Plants: the bit never
+    said, the receive made all the same, the bit said of
+    every answer: all found. Not checked: the bit after a
+    `ReplyRecv` that waited for other cores (its status is
+    read later; the state is compared).
     Limits: the calls that carry capabilities wait for ever
     (no deadline with capabilities, so a queued caller with
     capabilities that times out is not walked); an answer

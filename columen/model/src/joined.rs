@@ -2990,9 +2990,26 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     Err(e) => return Ok(JoinOutcome::Refused(e)),
                 };
                 let answer = KernelCall::Reply { reply, item, long };
+                // How the answer goes, asked of a copy: whole, or
+                // without what it carries.
+                let from = if long { self.running(core) } else { None };
+                let carried = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
+                let kept = self
+                    .caps
+                    .clone()
+                    .reply_from(from, reply, carried.as_slice())
+                    == Ok(crate::wait::Answered::WithoutCapabilities);
                 let first = self.call_as_made(core, answer)?;
                 let went = matches!(first, JoinOutcome::Done | JoinOutcome::Waiting);
                 if !went && first != JoinOutcome::Refused(Error::ReplyUsed) {
+                    return Ok(first);
+                }
+                // A caller that could not take the answer as sent was
+                // let go with the reason: the server is told, and
+                // its receive is not made (C-IPC-4).
+
+                if went && kept {
+                    self.bind_slots()?;
                     return Ok(first);
                 }
                 let receive = KernelCall::RecvUntil {

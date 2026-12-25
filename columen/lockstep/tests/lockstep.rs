@@ -981,6 +981,7 @@ impl World {
                 traps: false,
                 trapped: [None; CORES],
                 by_trap: 0,
+                kept_said: false,
                 unfound: 0,
             }));
             // Every core of these worlds runs.
@@ -4449,6 +4450,9 @@ struct Cored {
     /// of it, the thread that made it and where.
     trapped: [Option<(columen_kernel::call::Pending, Header, u64)>; CORES],
     by_trap: u64,
+    /// Whether the last trap's status said that what the answer
+    /// carried was kept.
+    kept_said: bool,
     /// `Call` traps on a capability that was not found.
     unfound: u64,
 }
@@ -4899,7 +4903,10 @@ impl World {
                         .transpose()?;
                     let items = item.as_slice();
                     let went = match k.reply(reply, items, Some(tag), Some(thread)) {
-                        Ok(_) => true,
+                        Ok(columen_core::Answered::Whole) => true,
+                        // The server is told, and receives when it
+                        // has dealt with what it kept (C-IPC-4).
+                        Ok(columen_core::Answered::WithoutCapabilities) => return Ok(CP::Done),
                         Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
                         Err(e) => return Err(e),
                     };
@@ -5306,6 +5313,7 @@ impl World {
         cored.hw.now = self.kernel.now();
         cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
         cored.by_trap += 1;
+        cored.kept_said = false;
         trap_seen(0);
         let went = columen_kernel::call::entered(
             &mut self.kernel,
@@ -5430,8 +5438,16 @@ impl World {
         }
         assert_eq!(r.instruction, base + 2, "core {core}");
         let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
+        // What an answer carried is the server's still: said with
+        // no error and beside `REPLIED` only.
+        let kept = status & columen_abi::CAPS_KEPT != 0;
+        if kept {
+            assert_eq!(status, columen_abi::REPLIED | columen_abi::CAPS_KEPT);
+            trap_seen(27);
+        }
+        cored.kept_said = kept;
         let (status, replied) = (
-            status & !columen_abi::REPLIED,
+            status & !(columen_abi::REPLIED | columen_abi::CAPS_KEPT),
             status & columen_abi::REPLIED != 0,
         );
         let error = u16::try_from(status)
@@ -5555,6 +5571,29 @@ impl World {
         let model_before = self.model.clone();
         let held_before = self.slots_where(|c| c.is_some());
         let empty_before = self.slots_where(|c| c.is_none());
+        // Whether a `ReplyRecv`'s answer goes without what it
+        // carries, asked of a copy of the model.
+        let answer_kept = match (op, self.actor) {
+            (Op::ReplyRecv(by, _, _, item), Some(t)) => {
+                let found = |a: A| {
+                    let root = self.model.thread_root(t)?;
+                    self.model.resolve(root, a, columen_model::Reach::Use).ok()
+                };
+                let whole = Give::Copy(Rights::ALL);
+                let items: Option<Vec<_>> =
+                    item.iter().map(|a| Some((found(*a)?, whole))).collect();
+                match (found(*by), items) {
+                    (Some(reply), Some(items)) => {
+                        self.model
+                            .clone()
+                            .reply_from(long.then_some(t), reply, &items)
+                            == Ok(columen_model::Answered::WithoutCapabilities)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -5647,6 +5686,14 @@ impl World {
             m_answer, k_answer,
             "model and kernel answer differently to {op:?} by core {core}"
         );
+        // A `ReplyRecv` by trap says that what its answer carried
+        // was kept exactly when the model let the caller go with an
+        // error (C-IPC-4). (Read where the trap's status is there
+        // already: not after a call that waited for other cores.)
+        if by_trap && matches!(op, Op::ReplyRecv(..)) && m == JoinOutcome::Done {
+            let kept = answer_kept;
+            assert_eq!(cored.kept_said, kept, "kept, after {op:?} by core {core}");
+        }
         // Capabilities that a trap moved or copied: the slots that
         // hold one are others after it.
         if by_trap && caps_by_trap {
@@ -15066,7 +15113,7 @@ fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
     assert!(
-        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
             .iter()
             .all(|n| seen[*n] > 0),
         "{seen:?}"
@@ -15128,7 +15175,7 @@ std::thread_local! {
     /// calls refused because what they carry is not accepted; traps
     /// after which two more slots hold a capability, and three; and
     /// calls with two capabilities or more that were refused.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 27]> = const { std::cell::Cell::new([0; 27]) };
+    static TRAPS_SEEN: std::cell::Cell<[u64; 28]> = const { std::cell::Cell::new([0; 28]) };
 }
 
 std::thread_local! {
