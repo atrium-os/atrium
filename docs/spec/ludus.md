@@ -1242,14 +1242,16 @@ not a measurement:
 
 What is still not as it will ship:
 
-- **No limit on a minted descriptor yet.** The broker asks for no quota
-  and the driver kept none when this ran, so a hostile command stream
-  could exhaust buffers, VMs or queue slots. The driver's per-client
-  limits and the broker asking for them come next, with a gate check that
-  going over is refused. Until then this stage is not on main.
-- **The class rests on the command processor refusing privileged work in
-  a client's buffer.** The driver's probe for that (`si_privreg`) joins
-  the gate when it has run.
+- **Minted mode is for the gate only, for now.** Each minted descriptor
+  has limits the broker states (1 GiB of buffers, 4 queues, 2 address
+  spaces, 4096 objects), and the gate checks that the driver stops there
+  (`si_quota`) and that a client's command buffer cannot write a
+  privileged register (`si_privreg`). Two things are missing in the
+  driver before a shipped service may set
+  `AQUEDUCT_GPU_WORKER_DEVICE=minted`: one account per client jail (the
+  limits are per descriptor, and one app may hold several), and a reset
+  of only the queue at fault (three faulting command buffers in a minute
+  cost every client the GPU).
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

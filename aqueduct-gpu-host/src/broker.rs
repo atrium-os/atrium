@@ -22,6 +22,12 @@
 //! address spaces and objects ([`ClientLimits`], or
 //! `AQUEDUCT_GPU_CLIENT_LIMITS=BYTES,QUEUES,VMS,OBJECTS`).
 //!
+//! Minted mode must not be enabled in a shipped service until the driver
+//! resets only the queue at fault (today three faulting command buffers
+//! in a minute cost every client the GPU) and keeps one account per
+//! client jail (today the limits are per descriptor, and an app may hold
+//! [`MAX_WORKERS_PER_UID`] of them). Only check scripts set it.
+//!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
 
@@ -232,7 +238,7 @@ impl Proc {
                     if jail == 0 {
                         return Err(io::Error::other(format!("uid {uid}: the client is not in a jail")));
                     }
-                    Some(mint(uid, jail, *limits)?)
+                    Some(mint_device(uid, jail, *limits)?)
                 } else {
                     None
                 };
@@ -263,12 +269,12 @@ impl Proc {
 }
 
 /// A minted GPU device descriptor, closed here once it is passed on.
-type Minted = Box<dyn AsRawFd>;
+pub type Minted = Box<dyn AsRawFd>;
 
 /// A GPU device descriptor for one client, from the control node,
 /// accounted to the jail the client runs in (0: the host).
 #[cfg(target_os = "freebsd")]
-fn mint(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
+pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
     let gpu = atrium_gpu::amd::GpuCtl::open()
         .and_then(|ctl| ctl.client_open(jail, 0, 100, atrium_gpu::amd::Quota {
             system_bytes: limits.bytes,
@@ -283,7 +289,8 @@ fn mint(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
 }
 
 #[cfg(not(target_os = "freebsd"))]
-fn mint(_uid: u32, _jail: i32, _limits: ClientLimits) -> io::Result<Minted> {
+/// A GPU device descriptor for one client: FreeBSD's driver only.
+pub fn mint_device(_uid: u32, _jail: i32, _limits: ClientLimits) -> io::Result<Minted> {
     Err(io::Error::other("minting a GPU device descriptor needs the FreeBSD GPU driver"))
 }
 

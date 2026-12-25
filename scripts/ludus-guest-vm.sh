@@ -136,6 +136,19 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         (cd "$root/portcullis/portcullisd" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin portcullisd) \
             >"$evidence/build-portcullisd.log" 2>&1 || gate_abort "portcullisd did not cross-build"
         cp "$root/portcullis/target/$target/release/portcullisd" "$stage/jail/bin/"
+        # What a minted client is held to: the driver's two probes, and a
+        # tool that mints for them as the broker does.
+        (cd "$root/aqueduct-gpu-host" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --example gpu_mint_exec) \
+            >"$evidence/build-gpu-mint-exec.log" 2>&1 || gate_abort "gpu_mint_exec did not cross-build"
+        cp "$root/aqueduct-gpu-host/target/$target/release/examples/gpu_mint_exec" "$stage/jail/bin/gpu-mint-exec"
+        probe_cc=${CC:-$(command -v clang-19 || command -v clang || true)}
+        [ -n "$probe_cc" ] || gate_abort "no clang to cross-build the driver's probes"
+        for probe in si_quota si_privreg; do
+            "$probe_cc" --target=x86_64-unknown-freebsd16.0 --sysroot="$S" -fuse-ld=lld -static -O2 -Wall \
+                -I"$root/atrium-gpu-amd" -o "$stage/jail/bin/$(printf %s "$probe" | tr _ -)" \
+                "$root/atrium-gpu-amd/tests/$probe.c" >"$evidence/build-$probe.log" 2>&1 ||
+                gate_abort "$probe did not cross-build"
+        done
     fi
     show=${LUDUS_GUEST_SHOW:-0}
     if [ "$show" = 1 ]; then
@@ -274,7 +287,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 3 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 5 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"

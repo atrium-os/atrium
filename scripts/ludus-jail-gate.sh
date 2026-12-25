@@ -95,7 +95,7 @@ mode=0
     install -d -o root -g wheel -m 0755 /etc/atrium/services.d
     install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
 }
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 3 * igpu + 4 * mode))
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 5 * igpu + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -866,6 +866,20 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         check "the executor's jail had no GPU node while it drew" "1 0" \
             "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
         [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
+        # A descriptor minted with the broker's limits is held to them:
+        # address spaces, queues and buffers each stop at the limit.
+        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-quota" >"$output/igpu-quota.txt" 2>&1
+        quota_rc=$?
+        check "a minted descriptor stops at the broker's limits" "0 1 1 1" \
+            "$quota_rc $(grep -c '^PASS: VMs: 2, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: queues: 4, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: 64 MiB BOs: 16, then EDQUOT' "$output/igpu-quota.txt")"
+        # Last, because each attempt resets the graphics engine: a client's
+        # command buffer cannot write a privileged register, also not from
+        # a nested buffer that claims privilege.
+        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-privreg" >"$output/igpu-privreg.txt" 2>&1
+        priv_rc=$?
+        check "a client's commands cannot write a privileged register" "0 2 0" \
+            "$priv_rc $(grep -c '^PASS: ' "$output/igpu-privreg.txt") $(grep -c '^FAIL' "$output/igpu-privreg.txt")"
+        [ "$GATE_FAILS" = 0 ] || cat "$output/igpu-quota.txt" "$output/igpu-privreg.txt" 2>/dev/null || true
     fi
     check "every worker drew with Atrium's own driver" "$((2 + 2 * launch + mode)) 0" \
         "$(printf '%s\n' "$said" | grep -c 'atrium-vk-icd' || true) $(printf '%s\n' "$said" | grep -v '^ *$' | grep -vc 'atrium-vk-icd' || true)"
