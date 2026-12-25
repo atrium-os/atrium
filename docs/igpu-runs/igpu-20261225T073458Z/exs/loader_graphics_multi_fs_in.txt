@@ -1,0 +1,4 @@
+bootstrap                          -> OK
+pixel(2,2) = [181, 14, 28, 255]  (V0 corner, expect bright red-dominant)
+pixel(5,2) = [2, 26, 4, 255]  (V1 corner, expect dim because modulator->0)
+PASS: FS read 2 varyings at distinct offsets + modulated correctly

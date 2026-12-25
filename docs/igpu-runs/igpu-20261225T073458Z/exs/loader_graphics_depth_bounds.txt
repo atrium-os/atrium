@@ -1,0 +1,4 @@
+bootstrap                          -> OK
+color + depth attachments          -> OK
+pixel(3,3) = [0, 0, 0, 0]  (want clear [0, 0, 0, 0], NOT green [51, 255, 51, 255])
+PASS: depth bounds test rejected every fragment (existing=1.0 vs [0.0, 0.5])

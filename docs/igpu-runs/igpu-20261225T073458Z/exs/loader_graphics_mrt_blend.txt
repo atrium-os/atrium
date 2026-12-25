@@ -1,0 +1,14 @@
+ash::Entry::load                  -> OK
+vkCreateInstance                  -> OK
+vkEnumeratePhysicalDevices        -> OK, picked device[0]
+vkCreateDevice / GetDeviceQueue   -> OK
+vkCreateShaderModule x2           -> OK
+vbuf write 3 NDC verts            -> OK
+2 color_img + views (8x8 R8G8B8A8) -> OK
+vkCreateRenderPass + Framebuffer (MRT x2) -> OK
+vkCreateGraphicsPipelines         -> OK
+2 readback buffers + 0xCD seed   -> OK
+render + copy + WaitIdle          -> OK
+attachment0 pixel(3,3) = [255, 255, 255, 255] (want white   [255, 255, 255, 255])
+attachment1 pixel(3,3) = [255, 0, 0, 0] (want R-only  [255, 0, 0, 0])
+PASS: per-attachment write masks honoured (RGBA vs R-only)

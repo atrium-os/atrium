@@ -1,0 +1,7 @@
+bootstrap                          -> OK
+vbuf write 6 verts (2 tris)        -> OK
+atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compiler error: Unsupported("PrimitiveId in a fragment shader on gfx1036")
+
+thread 'main' (100277) panicked at examples/loader_graphics_primid.rs:296:72:
+pipelines: ERROR_INITIALIZATION_FAILED
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

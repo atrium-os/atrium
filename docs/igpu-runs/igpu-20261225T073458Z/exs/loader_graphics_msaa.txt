@@ -1,0 +1,15 @@
+ash::Entry::load                  -> OK
+vkCreateInstance                  -> OK
+vkEnumeratePhysicalDevices        -> OK, picked device[0]
+vkCreateDevice / GetDeviceQueue   -> OK
+vkCreateShaderModule x2           -> OK
+vbuf write 3 NDC verts            -> OK
+color_img + view (8x8 R8G8B8A8)   -> OK
+vkCreateRenderPass + Framebuffer  -> OK
+vkCreateGraphicsPipelines         -> OK
+readback buffer (256B) + 0xCD seed -> OK
+atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render pass sample_count 1
+
+thread 'main' (100312) panicked at examples/loader_graphics_msaa.rs:411:71:
+submit: ERROR_DEVICE_LOST
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

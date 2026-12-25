@@ -1,0 +1,14 @@
+ash::Entry::load                  -> OK
+vkCreateInstance                  -> OK
+vkEnumeratePhysicalDevices        -> OK, picked device[0]
+vkCreateDevice / GetDeviceQueue   -> OK
+vkCreateShaderModule x3 (vs + 2 FS) -> OK
+vbuf write 3 NDC verts            -> OK
+color_img + view (8x8 R8G8B8A8)   -> OK
+vkCreateRenderPass + Framebuffer  -> OK
+vkCreateGraphicsPipelines x2     -> OK
+readback buffer (256B) + 0xCD seed -> OK
+render + copy + WaitIdle          -> OK
+pixel(3,3) inside  stencil mask -> [0, 0, 255, 255] (want blue [0, 0, 255, 255])
+pixel(0,0) outside stencil mask -> [0, 0, 255, 255] (want clear [0, 0, 0, 0])
+FAIL: dynamic stencil state ignored -- pipeline-disabled stencil leaked

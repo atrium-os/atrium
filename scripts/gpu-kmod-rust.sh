@@ -25,7 +25,7 @@ LLVM="${LLVM:-$LLVM_DEF}"
 KERNCONF="${KERNCONF:-ATRIUM-NODEBUG}"
 TOOLCHAIN="${TOOLCHAIN:-nightly-2025-07-23}"
 DRV="$ROOT/atrium-gpu-amd"
-OUT="$DRV/out/$TARGET-$KERNCONF"
+OUT="${OUT:-$DRV/out/$TARGET-$KERNCONF}"
 NM=/usr/lib/llvm-$LLVM/bin/llvm-nm
 L=/usr/lib/llvm-$LLVM/bin
 

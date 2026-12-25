@@ -1,0 +1,6 @@
+bootstrap                          -> OK
+atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compiler error: Unsupported("gfx1036: V_CVT_F32_F16: 16-bit operands")
+
+thread 'main' (100278) panicked at examples/loader_graphics_half.rs:306:72:
+pipelines: ERROR_INITIALIZATION_FAILED
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

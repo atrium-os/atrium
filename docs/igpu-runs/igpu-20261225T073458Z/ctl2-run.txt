@@ -1,0 +1,34 @@
+##### OLD MODULE
+module /boot/atrium/atrium_gpu_amd_rdna2.ko
+crw-------  1 root wheel 0x42 Dec 25 07:36 /dev/atrium-gpu0ctl
+== root
+mint: ok fd 4
+reset: Operation not supported
+== nobody, not owner
+open: Permission denied
+crw-------  1 nobody wheel 0x42 Dec 25 07:36 /dev/atrium-gpu0ctl
+== nobody, owner
+mint: Operation not permitted
+reset: Operation not permitted
+== root-opened fd, then uid 65533
+dropped to uid 65533
+mint: Operation not permitted
+reset: Operation not permitted
+unloaded
+##### NEW MODULE
+module /boot/atrium/rdna2-mint.ko
+crw-------  1 root wheel 0x42 Dec 25 07:36 /dev/atrium-gpu0ctl
+== root
+mint: ok fd 4
+reset: Operation not supported
+== nobody, not owner
+open: Permission denied
+crw-------  1 nobody wheel 0x42 Dec 25 07:36 /dev/atrium-gpu0ctl
+== nobody, owner
+mint: ok fd 4
+reset: Operation not permitted
+== root-opened fd, then uid 65533
+dropped to uid 65533
+mint: Operation not permitted
+reset: Operation not permitted
+kldunload: can't find file atrium_gpu_amd_rdna2

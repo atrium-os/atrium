@@ -1,0 +1,6 @@
+bootstrap                          -> OK
+atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): RDNA2 (gfx1036) image descriptors are single-mip, single-layer 2D only so far
+
+thread 'main' (100178) panicked at examples/loader_graphics_array.rs:550:71:
+submit: ERROR_DEVICE_LOST
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
