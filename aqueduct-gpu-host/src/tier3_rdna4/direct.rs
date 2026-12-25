@@ -6192,9 +6192,11 @@ mod hw {
             let mut vs_push = [0u8; MAX_PUSH_BYTES];
             vs_push[16..20].copy_from_slice(&depth.clamp(0.0, 1.0).to_le_bytes());
             let ps_push = [0u8; MAX_PUSH_BYTES];
-            // The slot this takes is free again once the clear has landed;
-            // earlier ones may belong to work not yet submitted.
-            let slot_before = st.fast_clear_slot;
+            // Both callers have submitted everything before this, so no
+            // unsubmitted work holds a fast-clear slot: start at 0, and the
+            // slots are free again once the clear has landed. However many
+            // clears a frame makes, none runs out of slots.
+            st.fast_clear_slot = 0;
             let push_va = if vs_abi.inline_push_dwords == 0 || ps_abi.inline_push_dwords == 0 {
                 Some(st.write_fast_clear_push_slot_bytes(&ps_push, depth.clamp(0.0, 1.0), false)?)
             } else {
@@ -6240,7 +6242,7 @@ mod hw {
             blob.dw = b.into_dwords().map_err(|e| format!("HTILE clear: {e}"))?;
             blob.pad(8);
             st.submit_ib(&blob.dw, ENGINE_GFX, true)?;
-            st.fast_clear_slot = slot_before;
+            st.fast_clear_slot = 0;
             log::debug!("depth image {}: HTILE clear of {cw}x{ch} at ({x}, {y}) to {depth} through the DB", did.raw());
             Ok(())
         }

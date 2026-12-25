@@ -236,6 +236,9 @@ struct Case {
     /// Before that pass, a dispatch reads the whole image: it must see the
     /// depth before the clear.
     fetch_before_area: bool,
+    /// This many small `vkCmdClearAttachments` rects (more than the
+    /// executor's 256 fast-clear push slots) before the draw.
+    many_rects: u32,
     op: vk::CompareOp,
 }
 
@@ -248,6 +251,7 @@ impl Default for Case {
             clear_rect: None,
             clear_area: None,
             fetch_before_area: false,
+            many_rects: 0,
             op: vk::CompareOp::LESS,
         }
     }
@@ -304,7 +308,13 @@ fn main() -> std::process::ExitCode {
             fetch_before_area: w % 8 == 0 && h % 8 == 0,
             ..Case::default()
         },
+        Case { name: "clear 1.0, 300 ClearAttachments rects, LESS", many_rects: 300, ..Case::default() },
     ];
+    // Small rects, each starting and ending inside 8x8 tiles.
+    let small_rect = |k: u32| -> (u32, u32, u32, u32, f32) {
+        let (rw, rh) = (13u32.min(w), 9u32.min(h));
+        ((k * 37) % (w - rw + 1), (k * 23) % (h - rh + 1), rw, rh, (k % 7 + 1) as f32 / 10.0)
+    };
 
     let mut rng = Lcg(0x4854_494c);
     let mut order: Vec<u32> = (0..nquads).collect();
@@ -778,6 +788,9 @@ fn main() -> std::process::ExitCode {
             draw(&mut best, &quads[..quads.len() / 2]);
             fill(&mut best, r);
         }
+        for k in 0..case.many_rects {
+            fill(&mut best, small_rect(k));
+        }
         draw(&mut best, &quads);
         let want_fetch: Vec<u32> = best.iter().map(|d| d.to_bits()).collect();
         if let Some(a) = case.clear_area {
@@ -830,6 +843,25 @@ fn main() -> std::process::ExitCode {
                         rect: vk::Rect2D {
                             offset: vk::Offset2D { x: x as i32, y: y as i32 },
                             extent: vk::Extent2D { width: rw.min(w - x), height: rh.min(h - y) },
+                        },
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }];
+                    dev.cmd_clear_attachments(cb, &att, &rect);
+                }
+                for k in 0..case.many_rects {
+                    let (x, y, rw, rh, d) = small_rect(k);
+                    let att = [vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        color_attachment: 0,
+                        clear_value: vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 },
+                        },
+                    }];
+                    let rect = [vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: x as i32, y: y as i32 },
+                            extent: vk::Extent2D { width: rw, height: rh },
                         },
                         base_array_layer: 0,
                         layer_count: 1,
