@@ -982,6 +982,7 @@ impl World {
                 trapped: [None; CORES],
                 by_trap: 0,
                 kept_said: false,
+                until: u64::MAX,
                 unfound: 0,
             }));
             // Every core of these worlds runs.
@@ -4461,6 +4462,9 @@ struct Cored {
     /// Whether the last trap's status said that what the answer
     /// carried was kept.
     kept_said: bool,
+    /// The deadline of the next `Op::Call` or `Op::Recv` by the
+    /// thread a core runs: all ones for none.
+    until: u64,
     /// `Call` traps on a capability that was not found.
     unfound: u64,
 }
@@ -4738,6 +4742,7 @@ impl World {
             // model has: capabilities given away or copied with every
             // right a copy may have, anything accepted.
             Op::Call(_, via, items, into, accept, budget) => {
+                let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
                 let [into] = into[..] else { return None };
                 let plain = |g: &Give| matches!(g, Give::Move | Give::Copy(Rights::ALL));
                 if items.len() > 3 || !items.iter().all(|(_, g)| plain(g)) {
@@ -4752,6 +4757,7 @@ impl World {
                         more: [nth(1), nth(2)],
                         into,
                         accept,
+                        deadline: until,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
@@ -4762,13 +4768,14 @@ impl World {
                             &given,
                             (&[addr(into)], accepts(accept)),
                             budget,
-                            (columen_core::FOREVER, Some(tag)),
+                            (until, Some(tag)),
                         )
                     }),
                     Note::Nothing,
                 )
             }
             Op::Recv(_, at, reply, slots, accept, budget) => {
+                let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
                 let into = slots.first().copied()?;
                 if slots.len() > 3 {
                     return None;
@@ -4781,17 +4788,17 @@ impl World {
                         into,
                         more: [slots.get(1).copied(), slots.get(2).copied()],
                         accept,
+                        deadline: until,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
                         let receiver = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
-                        k.recv(
+                        k.recv_until(
                             receiver,
-                            addr(at),
-                            addr(reply),
-                            &taking,
-                            accepts(accept),
+                            (addr(at), addr(reply)),
+                            (&taking, accepts(accept)),
                             budget,
+                            until,
                         )
                     }),
                     Note::Nothing,
@@ -5192,6 +5199,7 @@ impl World {
             Some(thread.at().raw())
         );
         let base = self.trap_base(core);
+        let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
         let mut r = columen_hal::registers::Registers {
             general: [0; 16],
             instruction: base + 2,
@@ -5252,7 +5260,7 @@ impl World {
             Op::Call(_, via, ref items, ref into, accept, budget) => {
                 set(TRAP, Trap::Call.raw());
                 set(CAPABILITY, addr(via).raw());
-                set(TIMEOUT, columen_abi::FOREVER);
+                set(TIMEOUT, until);
                 message(&mut set);
                 named = Some((items.clone(), into.clone(), accept, budget));
             }
@@ -5260,7 +5268,7 @@ impl World {
                 set(TRAP, Trap::Recv.raw());
                 set(CAPABILITY, addr(at).raw());
                 set(SECOND, addr(reply).raw());
-                set(TIMEOUT, columen_abi::FOREVER);
+                set(TIMEOUT, until);
                 named = Some((Vec::new(), into.clone(), accept, budget));
             }
             Op::SendAt(via) => {
@@ -15146,7 +15154,7 @@ fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
     assert!(
-        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
             .iter()
             .all(|n| seen[*n] > 0),
         "{seen:?}"
@@ -15208,7 +15216,7 @@ std::thread_local! {
     /// calls refused because what they carry is not accepted; traps
     /// after which two more slots hold a capability, and three; and
     /// calls with two capabilities or more that were refused.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 29]> = const { std::cell::Cell::new([0; 29]) };
+    static TRAPS_SEEN: std::cell::Cell<[u64; 33]> = const { std::cell::Cell::new([0; 33]) };
 }
 
 std::thread_local! {
@@ -15776,6 +15784,21 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     }
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                // A deadline on the call or the receive: none as
+                // often as not, soon, and now and then nought, which
+                // no call may have and with which a receive only
+                // looks.
+                let soon = w.model.now() + rng.below(6) as u64;
+                w.cored_mut().until = [
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    soon,
+                    soon,
+                    0,
+                ][rng.below(8)];
                 // Whom an answer with a capability is for, and what
                 // slots hold one.
                 let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
@@ -15784,6 +15807,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     caller.filter(|c| matches!(w.model.wait_of(*c), Some(Wait::Answering { .. })));
                 let had = rooms.map(|s| full(&w, s));
                 let went = w.call_on(core, &op);
+                w.cored_mut().until = u64::MAX;
                 if let (Op::ReplyRecv(.., Some(_)), Some(c), Some(_)) = (&op, caller, went) {
                     if w.model.wait_of(c).is_none() {
                         answered_with[0] += 1;
@@ -15930,6 +15954,33 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     (None, Some(Err(Error::TimedOut))) => heard.5 += 1,
                     // The notification went, with its last capability.
                     (None, _) if rang && !there(&w) => heard.4 += 1,
+                    _ => {}
+                }
+            }
+            // Deadlines that ended a wait with capabilities in it: a
+            // caller in the queue with what it offered, which is in
+            // its slots still (the slots are compared after every
+            // step); a caller a server had met; a receiver that
+            // named slots.
+            for (t, was, _) in waits_before.iter().filter(|_| caps) {
+                let timed = w.model.wait_of(*t).is_none()
+                    && w.model.answer(*t) == Some(Err(Error::TimedOut));
+                match was {
+                    Some(Wait::Calling { items, fault, .. }) if timed && !fault => {
+                        trap_seen(if items.iter().any(Option::is_some) {
+                            29
+                        } else {
+                            32
+                        });
+                    }
+                    Some(Wait::Answering { fault, .. }) if timed && !fault => trap_seen(30),
+                    Some(Wait::Receiving { into, .. }) if timed => {
+                        trap_seen(if into.iter().any(Option::is_some) {
+                            31
+                        } else {
+                            32
+                        });
+                    }
                     _ => {}
                 }
             }

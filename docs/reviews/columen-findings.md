@@ -4746,7 +4746,7 @@ Review of 2de36fe (no High). Asked for and built:
     (c5ac76c2): status `REPLIED | CAPS_KEPT` (bit 33, the
     kernel's alone) and no receive made.
     **C-IPC-5 (Medium, the reviewer's, of c5ac76c2; fixed,
-    not reviewed).** Leaving the receive out broke what
+    reviewed 2026-12-25 of 4a3b2ae0: closed).** Leaving the receive out broke what
     C-L-6 secured: a passive server's answer gives the
     caller's time back, and the trap then returned it to
     user mode with no time. Without a reserve it stopped
@@ -4767,11 +4767,26 @@ Review of 2de36fe (no High). Asked for and built:
     reserve, a caller that takes nothing, an answer with a
     gift; the server waits, the gift is in its slot, the
     caller has `NotAccepted`, and the next call reaches the
-    server with both bits and its message, once.
-    Limits: the calls that carry capabilities wait for ever
-    (no deadline with capabilities, so a queued caller with
-    capabilities that times out is not walked); an answer
-    carries one capability, copied, never a gift.
+    server with both bits and its message, once. The
+    hardware layer's own test of `deliver` with the flag
+    set and clear, which the reviewer asked for, is in
+    `the_answer_of_a_call_that_waited_is_written_where_the_registers_are`
+    (the plant that leaves the bit out fails it).
+    **Deadlines with capabilities (not reviewed).** The
+    joined model's `Call` and `Recv` take a deadline, and
+    the walk gives one to three in eight of the calls and
+    receives that carry or take capabilities: soon, or
+    nought (refused for a call, a look for a receive). In
+    one run: 14 callers timed out in the queue with what
+    they offered, which the comparison of every slot after
+    every step finds in their slots still; 78 callers timed
+    out after a server had met them; 15 receivers that
+    named slots timed out. Plants: the trap's call with
+    capabilities without its deadline, its receive without,
+    and the model's call without: all found by this walk
+    alone.
+    Limit: an answer carries one capability, copied, never
+    a gift.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one

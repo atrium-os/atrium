@@ -372,6 +372,10 @@ pub enum KernelCall {
         into: SlotAddr,
         /// What it accepts of the capabilities in the answer.
         accept: Accept,
+        /// The deadline of the whole call (kernel spec §8.1): all
+        /// ones for none. A caller it ends in the queue has what it
+        /// offered in its own slots still.
+        deadline: u64,
         budget: u32,
     },
     /// The `Recv` trap, by the thread the core runs: capabilities
@@ -383,6 +387,9 @@ pub enum KernelCall {
         more: [Option<SlotAddr>; 2],
         /// What it accepts of the capabilities in a message.
         accept: Accept,
+        /// The deadline of the wait: nought only looks, all ones is
+        /// none.
+        deadline: u64,
         budget: u32,
     },
     /// The answer through a Reply object, with at most one capability,
@@ -1859,6 +1866,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 more: [second, third],
                 into,
                 accept,
+                deadline,
                 budget,
             } => {
                 // Only a thread calls: a core of which the model does
@@ -1879,7 +1887,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let items = items.get(..count).ok_or(Error::Internal)?;
-                caps.call_at(caller, via, items, &[into], accept, budget)
+                let taking: (&[SlotAddr], Accept) = (&[into], accept);
+                caps.call_with(caller, via, items, taking, budget, (deadline, false))
             }
             KernelCall::Recv {
                 at,
@@ -1887,6 +1896,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 into,
                 more: [second, third],
                 accept,
+                deadline,
                 budget,
             } => {
                 let receiver = by.ok_or(Error::NotConfigured)?;
@@ -1898,7 +1908,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let slots = slots.get(..count).ok_or(Error::Internal)?;
-                caps.recv_at(receiver, at, reply, slots, accept, budget)
+                caps.recv_until(receiver, (at, reply), (slots, accept), budget, deadline)
             }
             KernelCall::Reply { reply, item, long } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
