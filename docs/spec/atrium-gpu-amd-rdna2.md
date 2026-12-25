@@ -1548,5 +1548,14 @@ All workloads pass in both arms. W3 is 1024 overlapping triangles (about
 we write about 4.2. The likely causes, not yet measured: no DCC or RB+
 on our colour target, and our CB/DB setup per draw. That gap is the next
 performance item; the compute gap is the compiler's (as on the R9700
-before its parity work).
+before its parity work). Ours ran in a Vaahana guest with the iGPU passed through
+(vfio-pci, KVM), RADV on the host: GPU timestamps exclude the submit
+path, but the wall-clock columns are not comparable across the arms.
+
+RADV's W3 split (`BENCH_W3_SIZE`/`BENCH_W3_TRIS`, 3 runs each,
+`radv-20261225T112200Z/w3-split.txt`): time is linear in pixels written
+and nothing else, about 17 Gpix/s (7.7 per clock at 2200 MHz) from 256²
+to 2048² and from 256 to 16384 triangles; 16384 triangles at 64² take
+559 µs, so per-triangle work is under 35 ns. Our split waits for the
+next guest boot.
 
