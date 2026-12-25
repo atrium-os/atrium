@@ -122,6 +122,15 @@ pub trait Device {
     /// What the scene passes from now on leave to read. A device that keeps
     /// everything whatever it is told need not override this.
     fn set_readback(&mut self, _readback: Readback) {}
+    /// For a measurement: from now on time each shadow pass, each scene
+    /// pass, each scene pass's copies (submitted by themselves, which a
+    /// device does only while it is timing) and each read of shown bytes.
+    fn time_parts(&mut self) {}
+    /// The count and the median, in microseconds, of the shadow passes,
+    /// scene passes, copies and reads timed; `None` if nothing is timed.
+    fn parts(&self) -> Option<[(usize, u64); 4]> {
+        None
+    }
     /// The last scene pass as it is shown: four bytes a pixel, rows top to
     /// bottom, sRGB-encoded red, green and blue clamped to 0..=1, then 255.
     /// A device with no target of its own for it encodes its colour here.

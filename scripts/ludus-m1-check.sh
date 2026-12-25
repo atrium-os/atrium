@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 10
+gate_begin ludus-m1 11
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -60,6 +60,8 @@ ran "what the scene holds reaches the device once" "
     held_geometry_is_not_sent_again_when_only_placements_change"
 ran "a frame read back only to be shown is the drawn colour, encoded" "
     a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else"
+ran "a frame timed in its parts is the same frame" "
+    a_timed_frame_is_the_same_frame_and_each_part_is_counted"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

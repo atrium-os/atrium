@@ -330,6 +330,16 @@ impl<D: Device> Renderer<D> {
         self.device.set_readback(readback);
     }
 
+    /// See [`Device::time_parts`].
+    pub fn time_parts(&mut self) {
+        self.device.time_parts();
+    }
+
+    /// See [`Device::parts`].
+    pub fn parts(&self) -> Option<[(usize, u64); 4]> {
+        self.device.parts()
+    }
+
     pub fn device(&self) -> &D {
         &self.device
     }

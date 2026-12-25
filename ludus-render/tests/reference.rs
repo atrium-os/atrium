@@ -513,3 +513,27 @@ fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
     assert_eq!(again.visibility, drawn.visibility);
     assert!(again.shown.is_empty());
 }
+
+/// A measurement submits the copies apart from their pass; the frame read
+/// is the same frame, and every part of every frame is counted.
+#[test]
+fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
+    use ludus_render::device::Readback;
+    let mut renderer = renderer();
+    let (_, snapshot) = scenes().remove(1);
+    assert!(renderer.parts().is_none());
+    renderer.set_readback(Readback::Shown);
+    let plain = renderer.render(&snapshot).unwrap();
+    renderer.time_parts();
+    let timed = [renderer.render(&snapshot).unwrap(), renderer.render(&snapshot).unwrap()];
+    assert!(timed.iter().all(|frame| frame.shown == plain.shown));
+    let [shadow, scene, copy, read] = renderer.parts().unwrap();
+    // The sun did not move, so the shadow map is not drawn again.
+    assert!(shadow.0 <= 2, "{shadow:?}");
+    assert_eq!([scene.0, copy.0, read.0], [2, 2, 2]);
+    // A check read with the timers on still has its colour and visibility.
+    renderer.set_readback(Readback::Check);
+    let check = renderer.render(&snapshot).unwrap();
+    assert!(!check.colour.is_empty() && check.shown.is_empty());
+    assert_eq!(check.visibility.len(), check.colour.len());
+}

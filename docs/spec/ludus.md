@@ -1432,6 +1432,18 @@ What is still not as it will ship:
   8.3 ms in those three against 13.5 to 13.9 ms before the change
   (igpu-17). The copies and the write grow with the frame's size; these
   are for 57,600 pixels.
+  For a larger frame the same run can play the game once more in a
+  window of a given size (`LUDUS_BIG_PLAY=1920x1080`, after every counted
+  play; not a check), and with the measurement on the worker also times
+  the shadow pass, the scene pass, the scene pass's copies and the read
+  of the shown bytes (`parts-us`). To time the copies it submits them
+  apart from their pass, which it does only while measuring, so a timed
+  frame carries one submission more than a frame that ships. The
+  compositor in these runs is headless and composes on the CPU, so the
+  wait says nothing about a real display. A frame goes to the compositor
+  as one region update, and one message holds at most 16 MiB: frames up
+  to 2560 by 1440 fit, and 3840 by 2160 would have to go in bands or by
+  shared memory.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

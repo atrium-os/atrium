@@ -831,6 +831,36 @@ if [ "$launch" = 1 ]; then
             gate_abort "the person's grant of $game_r failed: $(tail -1 "$output/install/$game_r-grant.txt")"
     fi
 
+    # For a measurement only (LUDUS_GATE_BIG_PLAY=WIDTHxHEIGHT): the same
+    # game in a window of that size, moving for 600 frames. Not a counted
+    # check, and nothing looks at its picture.
+    big=${LUDUS_GATE_BIG_PLAY:-}
+    if [ -n "$big" ]; then
+        case $big in
+        *[!0-9x]* | x* | *x | *x*x*) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT, not $big" ;;
+        *x*) ;;
+        *) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT, not $big" ;;
+        esac
+        game_b=org.atrium.ludus.yard-big
+        tree=$work/$game_b
+        install -d -m 0755 "$tree/bin"
+        install -m 0755 bin/ludus-yard "$tree/bin/yard"
+        cp -R bundle/assets "$tree/assets"
+        install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+        printf '%s %s 0 0\n' "${big%x*}" "${big#*x}" >"$tree/window"
+        awk 'BEGIN { for (f = 60; f + 240 <= 600; f += 240) {
+                 print f, "press right"; print f + 120, "release right"
+                 print f + 120, "press left"; print f + 240, "release left" }
+             print 600, "end" }' >"$tree/autoplay"
+        manifest "$tree" "$game_b" "Ludus yard big" yard 256M fresco-socket
+        printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+        seal "$tree" "$game_b" yard ludus-yard
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            /usr/local/bin/portcullis policy grant "$game_b" </dev/null >"$output/install/$game_b-grant.txt" 2>&1 ||
+            gate_abort "the person's grant of $game_b failed: $(tail -1 "$output/install/$game_b-grant.txt")"
+    fi
+
     # The worker's rule becomes the one a seat has: limend starts it, as a
     # user of the game instance it serves.
     awk -v head="[workers.\"$worker\"]" '
@@ -1263,6 +1293,20 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             awk '$1 == "frame-us" { n++; if ($6 + 0 > m) m = $6 + 0 } END { print n + 0, (m < 1000000) ? "under-1s" : m }')
         check "no frame of the launched game stood still" "2 under-1s" "$longest"
     fi
+    if [ -n "${big:-}" ]; then
+        # After every counted play, so that none of them shares the screen
+        # or the driver with it.
+        big_rc=0
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
+        echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
+        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        # Its worker says its timings as it ends, in limend's log.
+        sleep 2
+        sed "1,$(grep -c '' "$output/limend.log" 2>/dev/null || echo 0)d" "$display/limend.log" >"$output/limend-big.log" 2>/dev/null || true
+        [ "$big_rc" = 0 ] || tail -5 "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play said: /'
+    fi
     stop_broker
     cp "$output/gpu-supervisor.log" "$output/gpu-supervisor-end.log" 2>/dev/null || true
     [ "$GATE_FAILS" = 0 ] || tail -40 "$output/gpu-broker.log"
@@ -1272,8 +1316,10 @@ check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker"
 if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     # Count and median microseconds of a frame's drawing, read back for a
     # check and as shown, one line a worker. Not a counted check.
-    grep -h -E 'readback-us|hand-over-us' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
+    grep -h -E 'readback-us|hand-over-us|parts-us' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
+    [ ! -s "$output/limend-big.log" ] ||
+        grep -h -E 'readback-us|hand-over-us|parts-us' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

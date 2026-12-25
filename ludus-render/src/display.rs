@@ -198,7 +198,7 @@ impl Display {
             return Err(invalid("a frame is not the display's extent"));
         }
         self.events()?;
-        let mut bytes = std::mem::take(&mut self.bytes);
+        let bytes = std::mem::take(&mut self.bytes);
         let update = self.installed;
         let began = std::time::Instant::now();
         let mut copy = std::mem::take(&mut self.copied);

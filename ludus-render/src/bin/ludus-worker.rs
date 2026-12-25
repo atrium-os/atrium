@@ -344,6 +344,9 @@ fn main() -> io::Result<()> {
     if measure.is_some() && !hand_over && display.is_some() && !keep {
         renderer.compare_readbacks(30);
     }
+    if hand_over {
+        renderer.time_parts();
+    }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
@@ -357,6 +360,11 @@ fn main() -> io::Result<()> {
     if let (true, Some(display)) = (hand_over, display.as_ref()) {
         let (frames, [copy, write, wait]) = display.hand_over();
         eprintln!("ludus-worker: hand-over-us frames {frames} copy {copy} write {write} wait {wait}");
+    }
+    if let Some([(shadows, shadow), (scenes, scene), (copies, copy), (reads, read)]) = renderer.parts() {
+        eprintln!(
+            "ludus-worker: parts-us shadow {shadows} median {shadow} scene {scenes} median {scene} copy {copies} median {copy} read {reads} median {read}"
+        );
     }
     if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
         eprintln!(
