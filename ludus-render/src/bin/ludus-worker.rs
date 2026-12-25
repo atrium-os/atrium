@@ -2,7 +2,7 @@
 //! input is the owner's private channel, a connected Unix stream socket.
 //!
 //!   ludus-worker --token HEX32 --generation N --scene-limit BYTES
-//!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N]
+//!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N] [--shadow-distance METRES|none]
 //!       [--dump-last FILE]
 //!   ludus-worker --supervised stdout --shaders DIR [--extent WxH] ...
 //!
@@ -212,6 +212,7 @@ fn main() -> io::Result<()> {
                 | "--assets"
                 | "--extent"
                 | "--shadow-side"
+                | "--shadow-distance"
                 | "--dump-last"
                 | "--supervised"
         );
@@ -264,9 +265,18 @@ fn main() -> io::Result<()> {
             (w.parse().map_err(|_| err("bad extent"))?, h.parse().map_err(|_| err("bad extent"))?)
         }
     };
-    let shadow_side: u32 = match opts.get("--shadow-side") {
+    // A bundle made for a measurement holds the file `readback-compare`:
+    // empty, both readbacks by turns, timed; holding `hand-over`, the
+    // shown readback alone with the parts of its hand-over timed; with a
+    // number after that, a shadow map of that side instead of the usual.
+    let measure = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
+        .and_then(|mark| std::fs::read(mark).ok());
+    let measured_side = measure.as_deref().and_then(|m| std::str::from_utf8(m).ok())
+        .and_then(|m| m.strip_prefix("hand-over ")).map(str::trim);
+    let shadow_side: u32 = match opts.get("--shadow-side").copied().or(measured_side) {
         None => 4096,
-        Some(side) => side.parse().map_err(|_| err("bad shadow side"))?,
+        Some(side) => side.parse().ok().filter(|n| (64..=8192).contains(n)).ok_or(err("bad shadow side"))?,
     };
     let assets = match assets {
         None => None,
@@ -334,12 +344,19 @@ fn main() -> io::Result<()> {
     if display.is_some() && !keep {
         renderer.set_readback(ludus_render::device::Readback::Shown);
     }
-    // A bundle made for a measurement: both readbacks by turns, timed.
-    let compare = std::env::current_exe().ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
-        .is_some_and(|mark| mark.exists());
-    if compare && display.is_some() && !keep {
+    let hand_over = measure.as_deref().is_some_and(|m| m.starts_with(b"hand-over"));
+    if measure.is_some() && !hand_over && display.is_some() && !keep {
         renderer.compare_readbacks(30);
+    }
+    match opts.get("--shadow-distance").copied() {
+        None => {}
+        Some("none") => renderer.set_shadow_distance(None),
+        Some(metres) => renderer.set_shadow_distance(Some(
+            metres.parse().ok().filter(|m: &f32| (1.0..=10_000.0).contains(m)).ok_or(err("bad shadow distance"))?,
+        )),
+    }
+    if hand_over {
+        renderer.time_parts();
     }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
@@ -351,6 +368,26 @@ fn main() -> io::Result<()> {
             None => Ok(()),
         }
     })?;
+    if let (true, Some(display)) = (hand_over, display.as_ref()) {
+        let (frames, [copy, write, wait]) = display.hand_over();
+        let [c, w, t] = [copy, write, wait].map(|[low, median, high]| format!("{median} p10 {low} p90 {high}"));
+        eprintln!("ludus-worker: hand-over-us frames {frames} copy {c} write {w} wait {t}");
+    }
+    if hand_over {
+        let (drawn, kept) = renderer.shadow_passes();
+        eprintln!("ludus-worker: shadow-map side {shadow_side} drawn {drawn} kept {kept}");
+        eprintln!(
+            "ludus-worker: shown-frame R8G8B8A8_UNORM (sRGB-encoded by the shader) {width}x{height}, {} bytes read a frame",
+            u64::from(width) * u64::from(height) * 4
+        );
+    }
+    if let Some([(shadows, shadow), (scenes, scene), (copies, copy), (reads, read)]) = renderer.parts() {
+        let [shadow, scene, copy, read] =
+            [shadow, scene, copy, read].map(|[low, median, high]| format!("median {median} p10 {low} p90 {high}"));
+        eprintln!(
+            "ludus-worker: parts-us shadow {shadows} {shadow} scene {scenes} {scene} copy {copies} {copy} read {reads} {read}"
+        );
+    }
     if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
         eprintln!(
             "ludus-worker: readback-us check {checks} p10 {c10} median {c50} p90 {c90} shown {showns} p10 {s10} median {s50} p90 {s90}"

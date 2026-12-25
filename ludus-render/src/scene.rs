@@ -68,6 +68,19 @@ pub struct Renderer<D: Device> {
     shadow_side: u32,
     /// Whether the shadow target holds a completed pass.
     shadow_drawn: bool,
+    /// Everything the pass that filled the shadow target read: each draw's
+    /// buffers, index count, constants and texture, in order. A device
+    /// never rewrites a buffer or reuses an id (`Device::create_buffer`),
+    /// and the renderer keeps its one device and shadow target for life,
+    /// so equal draws leave the same map.
+    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>, Option<TextureId>)>,
+    /// Shadow passes drawn, and frames that kept the map they had.
+    shadow_passes: (u64, u64),
+    /// How far from the eye shadows reach when everything placed is wider
+    /// than the eye can see that far; `None` keeps everything in the map.
+    shadow_distance: Option<f64>,
+    /// The radius the fitted map was last sized by (`settled_radius`).
+    shadow_radius: Option<f64>,
     held: HashMap<usize, Held>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
@@ -98,9 +111,78 @@ struct SunView {
     rows: [[f64; 4]; 4],
     texel: f64,
     depth: f64,
+    /// Where shadows fade out, for a map fitted to what is near the eye:
+    /// one over the fade's length, and the distance from the eye at which
+    /// it begins. Zeros for a map that holds everything placed.
+    fade: [f64; 2],
+    /// For each box, whether it can cast into the map.
+    casts: Vec<bool>,
 }
 
-fn sun_view(sun: &SunParams, boxes: &[([[f32; 3]; 2], Rows)], side: u32) -> Option<SunView> {
+/// How far shadows reach unless the renderer is told otherwise, in metres.
+pub const SHADOW_DISTANCE: f64 = 20.0;
+/// Shadows fade out over this last part of the shadow distance.
+const SHADOW_FADE: f64 = 0.1;
+/// Texels kept free at each edge of a map fitted near the eye, for the
+/// lookup's step along the normal and its four-texel blend.
+const SHADOW_BORDER: f64 = 8.0;
+
+/// The smallest sphere that holds everything the eye can see within
+/// `distance` of it: its centre and radius. It depends on the lens and the
+/// distance alone, so the map fitted to it keeps its size as the eye turns.
+fn seen_sphere(camera: &PhysicalCameraParams, distance: f64) -> Option<([f64; 3], f64)> {
+    let v = |a: [f32; 3]| a.map(f64::from);
+    let (o, ll, h, up) = (v(camera.origin), v(camera.lower_left), v(camera.horizontal), v(camera.vertical));
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let unit = |p: [f64; 3]| {
+        let n = dot(p, p).sqrt();
+        (n.is_finite() && n > 1e-12).then(|| p.map(|x| x / n))
+    };
+    let towards = |a: f64, b: f64| unit(std::array::from_fn(|i| ll[i] + a * h[i] + b * up[i] - o[i]));
+    let axis = towards(0.5, 0.5)?;
+    let mut cosine = 1.0f64;
+    for (a, b) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+        cosine = cosine.min(dot(axis, towards(a, b)?));
+    }
+    if !(distance.is_finite() && distance > 0.0 && cosine > 1e-3) {
+        return None;
+    }
+    // The eye and the rim at `distance` lie on the sphere of a narrow lens;
+    // for a wide one the rim's own circle is the larger.
+    let (along, radius) = if cosine * cosine >= 0.5 {
+        (distance / (2.0 * cosine), distance / (2.0 * cosine))
+    } else {
+        (distance * cosine, distance * (1.0 - cosine * cosine).sqrt())
+    };
+    Some((std::array::from_fn(|i| o[i] + axis[i] * along), radius))
+}
+
+/// The radius the map is sized by, for a sphere of radius `raw`: the next
+/// step up on a ladder of sixteen steps to each doubling, or the radius
+/// `held` before while that still holds the sphere and is less than a step
+/// and a half above it. A lens is given in 32-bit floats relative to an eye
+/// that may be far from the origin, so `raw` wavers as the eye moves; held
+/// like this, the map's size changes only when the lens does.
+fn settled_radius(raw: f64, held: Option<f64>) -> f64 {
+    let step = |r: f64| 2f64.powi(r.log2().floor() as i32) / 16.0;
+    match held {
+        Some(held) if raw <= held && raw > held - 1.5 * step(held) => held,
+        _ => (raw / step(raw)).ceil() * step(raw),
+    }
+}
+
+/// `near` is the sphere of what the eye can see within the shadow distance,
+/// and that distance. When everything placed is no wider than the sphere
+/// the map holds everything; otherwise it holds the sphere, in a window of
+/// a fixed size that moves by whole texels (and whole steps in depth), so
+/// that edges do not crawl as the eye moves or turns. A turning sun moves
+/// the map's axes, and nothing keeps its edges still then.
+fn sun_view(
+    sun: &SunParams,
+    boxes: &[([[f32; 3]; 2], Rows)],
+    side: u32,
+    near: Option<(([f64; 3], f64), f64)>,
+) -> Option<SunView> {
     let l = sun.direction.map(f64::from);
     let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
     let cross = |p: [f64; 3], q: [f64; 3]| {
@@ -113,24 +195,68 @@ fn sun_view(sun: &SunParams, boxes: &[([[f32; 3]; 2], Rows)], side: u32) -> Opti
     let t = cross(l, s);
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
+    let mut ranges = Vec::with_capacity(boxes.len());
     for (bounds, world_from_mesh) in boxes {
+        let mut range = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for corner in 0..8 {
             let p: [f64; 3] =
                 std::array::from_fn(|a| f64::from(bounds[(corner >> a) & 1][a]));
             let world = world_from_mesh.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]);
             for (i, basis) in [s, t, l].into_iter().enumerate() {
                 let along = dot(basis, world);
-                low[i] = low[i].min(along);
-                high[i] = high[i].max(along);
+                range.0[i] = range.0[i].min(along);
+                range.1[i] = range.1[i].max(along);
             }
         }
+        for i in 0..3 {
+            low[i] = low[i].min(range.0[i]);
+            high[i] = high[i].max(range.1[i]);
+        }
+        ranges.push(range);
     }
     if !low.iter().chain(&high).all(|x| x.is_finite()) {
         return None;
     }
+    let side = f64::from(side);
+    if let Some(((centre, radius), distance)) = near.filter(|((_, r), _)| (high[0] - low[0]).max(high[1] - low[1]) > 2.0 * r) {
+        let texel = 2.0 * radius / (side - 2.0 * SHADOW_BORDER).max(1.0);
+        let width = texel * side;
+        for (i, basis) in [s, t].into_iter().enumerate() {
+            low[i] = ((dot(basis, centre) - width / 2.0) / texel).floor() * texel;
+            high[i] = low[i] + width;
+        }
+        // In depth the window moves by eighths of the radius, with one
+        // such step free at each end, and its near end goes out, in the
+        // same steps, to the nearest the sun of what casts into it: a
+        // triangle that runs from far towards the sun into the window
+        // keeps its true depth all along. Depth is a 32-bit float across
+        // the span, so a caster a kilometre off still leaves steps of
+        // well under a millimetre.
+        let step = radius / 8.0;
+        low[2] = ((dot(l, centre) - radius) / step).floor() * step - step;
+        high[2] = low[2] + 2.0 * radius + 3.0 * step;
+        let casts: Vec<bool> = ranges
+            .iter()
+            .map(|(least, most)| {
+                most[0] >= low[0] && least[0] <= high[0] && most[1] >= low[1] && least[1] <= high[1] && most[2] >= low[2]
+            })
+            .collect();
+        for ((_, most), _) in ranges.iter().zip(&casts).filter(|(_, casts)| **casts) {
+            if most[2] > high[2] {
+                high[2] += ((most[2] - high[2]) / step).ceil() * step;
+            }
+        }
+        let span = [width, width, high[2] - low[2]];
+        return Some(SunView {
+            rows: sun_rows(s, t, l, low, high, span),
+            texel,
+            depth: span[2],
+            fade: [1.0 / (SHADOW_FADE * distance), (1.0 - SHADOW_FADE) * distance],
+            casts,
+        });
+    }
     // A margin of a few texels, so that a lookup stepped along a normal at
     // the edge of the scene still lands inside the map.
-    let side = f64::from(side);
     let mut span = [0.; 3];
     for i in 0..3 {
         let margin = (high[i] - low[i]).max(1e-6) * (8.0 / side).max(0.01);
@@ -138,6 +264,18 @@ fn sun_view(sun: &SunParams, boxes: &[([[f32; 3]; 2], Rows)], side: u32) -> Opti
         high[i] += margin;
         span[i] = high[i] - low[i];
     }
+    Some(SunView {
+        rows: sun_rows(s, t, l, low, high, span),
+        texel: span[0].max(span[1]) / side,
+        depth: span[2],
+        fade: [0.0; 2],
+        casts: vec![true; boxes.len()],
+    })
+}
+
+/// Rows from a world position to the map's clip space, for a window from
+/// `low` to `high` along the sun's axes `s`, `t` and `l` (towards the sun).
+fn sun_rows(s: [f64; 3], t: [f64; 3], l: [f64; 3], low: [f64; 3], high: [f64; 3], span: [f64; 3]) -> [[f64; 4]; 4] {
     let across = |basis: [f64; 3], i: usize| {
         [
             2. * basis[0] / span[i],
@@ -147,11 +285,7 @@ fn sun_view(sun: &SunParams, boxes: &[([[f32; 3]; 2], Rows)], side: u32) -> Opti
         ]
     };
     let depth = [-l[0] / span[2], -l[1] / span[2], -l[2] / span[2], high[2] / span[2]];
-    Some(SunView {
-        rows: [across(s, 0), across(t, 1), depth, [0., 0., 0., 1.]],
-        texel: span[0].max(span[1]) / side,
-        depth: span[2],
-    })
+    [across(s, 0), across(t, 1), depth, [0., 0., 0., 1.]]
 }
 
 /// `rows` times `world_from_mesh`, as a column-major mat4.
@@ -257,7 +391,7 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>) -> Vec<u8> {
             let [r, g, b] = sun.irradiance.map(|e| e / std::f32::consts::PI);
             vec4(&mut out, [r, g, b, 0.]);
             let step = SHADOW_BIAS_TEXELS * view.texel;
-            vec4(&mut out, [step as f32, (step / view.depth) as f32, 0., 0.]);
+            vec4(&mut out, [step as f32, (step / view.depth) as f32, view.fade[0] as f32, view.fade[1] as f32]);
         }
         _ => {
             out.resize(64, 0);
@@ -294,6 +428,10 @@ impl<D: Device> Renderer<D> {
             shadow,
             shadow_side,
             shadow_drawn: false,
+            shadow_holds: Vec::new(),
+            shadow_passes: (0, 0),
+            shadow_distance: Some(SHADOW_DISTANCE),
+            shadow_radius: None,
             held: HashMap::new(),
             textures: HashMap::new(),
             frame: 0,
@@ -328,6 +466,30 @@ impl<D: Device> Renderer<D> {
     pub fn set_readback(&mut self, readback: Readback) {
         self.readback = readback;
         self.device.set_readback(readback);
+    }
+
+    /// See [`Device::time_parts`].
+    pub fn time_parts(&mut self) {
+        self.device.time_parts();
+    }
+
+    /// How far from the eye shadows reach in a scene too wide for one map
+    /// to hold it finely (they fade out over the last tenth); `None` puts
+    /// everything placed in the map whatever its size.
+    pub fn set_shadow_distance(&mut self, metres: Option<f32>) {
+        self.shadow_distance = metres.map(f64::from).filter(|d| d.is_finite() && *d > 0.0);
+        self.shadow_radius = None;
+    }
+
+    /// How many shadow passes were drawn, and how many frames with a sun
+    /// kept the map they had because the pass would have read the same.
+    pub fn shadow_passes(&self) -> (u64, u64) {
+        self.shadow_passes
+    }
+
+    /// See [`Device::parts`].
+    pub fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
+        self.device.parts()
     }
 
     pub fn device(&self) -> &D {
@@ -449,14 +611,24 @@ impl<D: Device> Renderer<D> {
             let view = snapshot
                 .sun
                 .as_ref()
-                .and_then(|sun| sun_view(sun, &boxes, self.shadow_side));
+                .and_then(|sun| {
+                    let near = self.shadow_distance.and_then(|d| {
+                        let (centre, raw) = seen_sphere(&snapshot.camera, d)?;
+                        let radius = settled_radius(raw, self.shadow_radius);
+                        self.shadow_radius = Some(radius);
+                        Some(((centre, radius), d))
+                    });
+                    sun_view(sun, &boxes, self.shadow_side, near)
+                });
             // Without a sun the map is never read, but a scene pass may only
             // name a target that has been drawn once.
             if view.is_some() || !self.shadow_drawn {
                 let draws: Vec<Draw> = match &view {
                     Some(view) => placed
                         .iter()
-                        .map(|(vertices, indices, index_count, rows, _, _)| {
+                        .zip(&view.casts)
+                        .filter(|(_, casts)| **casts)
+                        .map(|((vertices, indices, index_count, rows, _, _), _)| {
                             let mut constants = Vec::with_capacity(SHADOW_CONSTANTS as usize);
                             matrix(&view.rows, rows, &mut constants);
                             Draw {
@@ -470,15 +642,23 @@ impl<D: Device> Renderer<D> {
                         .collect(),
                     None => Vec::new(),
                 };
-                self.shadow_drawn = false;
-                self.device.render(&Pass {
-                    pipeline: self.shadow_pipeline,
-                    shadow: self.shadow,
-                    clear: [0.; 4],
-                    frame_constants: &[],
-                    draws: &draws,
-                })?;
-                self.shadow_drawn = true;
+                let reads: Vec<_> =
+                    draws.iter().map(|d| (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture)).collect();
+                if self.shadow_drawn && reads == self.shadow_holds {
+                    self.shadow_passes.1 += 1;
+                } else {
+                    self.shadow_drawn = false;
+                    self.device.render(&Pass {
+                        pipeline: self.shadow_pipeline,
+                        shadow: self.shadow,
+                        clear: [0.; 4],
+                        frame_constants: &[],
+                        draws: &draws,
+                    })?;
+                    self.shadow_holds = reads;
+                    self.shadow_drawn = true;
+                    self.shadow_passes.0 += 1;
+                }
             }
 
             let mut draws = Vec::with_capacity(placed.len());
@@ -636,5 +816,173 @@ mod tests {
         assert_eq!([f(96), f(100), f(104), f(108)], [0., 0., 1., -1.]);
         assert_eq!([f(112), f(116), f(120)], [0.25, 0.5, 0.75]);
         assert_eq!(block[124..], 7u32.to_le_bytes());
+    }
+
+    fn lens(towards: [f32; 3]) -> PhysicalCameraParams {
+        // Sixteen by nine, two units ahead of the eye, turned about z.
+        let (x, y) = (towards[0], towards[1]);
+        let right = [y, -x, 0.0];
+        let origin = [0.3, 0.2, 1.5];
+        let centre: [f32; 3] = std::array::from_fn(|i| origin[i] + 2.0 * towards[i]);
+        PhysicalCameraParams {
+            origin,
+            lower_left: std::array::from_fn(|i| centre[i] - 1.6 * right[i] - if i == 2 { 0.9 } else { 0.0 }),
+            horizontal: right.map(|r| 3.2 * r),
+            vertical: [0.0, 0.0, 1.8],
+        }
+    }
+
+    fn ground(half: f32) -> ([[f32; 3]; 2], Rows) {
+        ([[-half, -half, -0.1], [half, half, 0.0]], [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]])
+    }
+
+    /// The sphere of a lens, sized as a renderer that has seen only this lens sizes it.
+    fn settled(camera: &PhysicalCameraParams) -> ([f64; 3], f64) {
+        let (centre, raw) = seen_sphere(camera, 20.0).unwrap();
+        let held = settled_radius(seen_sphere(&lens([1.0, 0.0, 0.0]), 20.0).unwrap().1, None);
+        (centre, settled_radius(raw, Some(held)))
+    }
+
+    #[test]
+    fn the_maps_radius_holds_through_noise_and_follows_a_real_change() {
+        // Sixteen steps to a doubling: between 8 and 16 a step is a half.
+        assert_eq!(settled_radius(12.26, None), 12.5);
+        // On a step exactly, and wavering about it by far more than a lens does.
+        let held = settled_radius(12.5, None);
+        assert_eq!(held, 12.5);
+        for noise in [-3e-5, 3e-5, -1e-3, 0.0] {
+            let raw = 12.5 * (1.0 + noise);
+            let next = settled_radius(raw, Some(held));
+            assert!(next >= raw);
+            // Above the step it must grow, once; then it holds there.
+            assert_eq!(next, if raw > held { 13.0 } else { 12.5 });
+            assert_eq!(settled_radius(12.5 * (1.0 - 3e-5), Some(next)), next);
+        }
+        // A lens that really changed is followed, wider or narrower.
+        assert_eq!(settled_radius(14.2, Some(12.5)), 14.5);
+        assert_eq!(settled_radius(9.1, Some(12.5)), 9.5);
+    }
+
+    #[test]
+    fn a_caster_that_runs_out_of_the_window_towards_the_sun_keeps_its_depth() {
+        let camera = lens([1.0, 0.0, 0.0]);
+        let near = (settled(&camera), 20.0);
+        let ((centre, radius), _) = near;
+        let l = SUN.direction.map(f64::from);
+        let unit: Rows = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        // A box from the middle of the window to ten radii towards the sun.
+        let far: [f64; 3] = std::array::from_fn(|i| centre[i] + 10.0 * radius * l[i]);
+        let pillar = (
+            [std::array::from_fn(|i| centre[i].min(far[i]) as f32), std::array::from_fn(|i| centre[i].max(far[i]) as f32)],
+            unit,
+        );
+        let view = sun_view(&SUN, &[ground(50.0), pillar], 4096, Some(near)).unwrap();
+        assert_eq!(view.casts, [true, true]);
+        for p in [centre, far] {
+            let z = project(&view.rows, p)[2];
+            assert!((0.0..=1.0).contains(&z), "a corner of the pillar is at depth {z}, outside the map");
+        }
+        // The far end is nearer the sun in the map by its true distance.
+        let depth = |p| project(&view.rows, p)[2] * view.depth;
+        assert!((depth(centre) - depth(far) - 10.0 * radius).abs() < 1e-6 * radius);
+    }
+
+    const SUN: SunParams = SunParams { direction: [0.5, 0.5, 0.707_106_77], irradiance: [1.0; 3] };
+
+    /// The window's least corner in texels, from its rows.
+    fn window(view: &SunView, side: f64) -> [f64; 2] {
+        // Row i is 2 b / span, -(high + low) / span; span is texel * side.
+        let span = view.texel * side;
+        [0, 1].map(|i| (-view.rows[i][3] * span - span) / 2.0 / view.texel)
+    }
+
+    #[test]
+    fn a_slow_full_turn_never_changes_the_maps_size_and_moves_it_by_whole_texels() {
+        let boxes = [ground(50.0)];
+        let mut texels = Vec::new();
+        let mut moved = 0;
+        let mut last = None;
+        for step in 0..720 {
+            let a = (step as f32) * std::f32::consts::TAU / 720.0;
+            let camera = lens([a.cos(), a.sin(), 0.0]);
+            let near = (settled(&camera), 20.0);
+            let view = sun_view(&SUN, &boxes, 4096, Some(near)).unwrap();
+            assert_ne!(view.fade, [0.0; 2]);
+            let at = window(&view, 4096.0);
+            for x in at {
+                assert!((x - x.round()).abs() < 1e-6, "the window sits {x} texels along, not a whole number");
+            }
+            moved += usize::from(last.is_some_and(|l: [f64; 2]| l != at.map(f64::round)));
+            last = Some(at.map(f64::round));
+            texels.push(view.texel.to_bits());
+        }
+        texels.dedup();
+        assert_eq!(texels.len(), 1, "the map changed size {} times in one turn", texels.len() - 1);
+        // It does follow the eye round.
+        assert!(moved > 100);
+    }
+
+    #[test]
+    fn the_map_stays_where_it_is_while_the_eye_moves_less_than_a_texel() {
+        let boxes = [ground(50.0)];
+        let mut camera = lens([1.0, 0.0, 0.0]);
+        let view = |camera: &PhysicalCameraParams| {
+            let near = (settled(camera), 20.0);
+            sun_view(&SUN, &boxes, 4096, Some(near)).unwrap()
+        };
+        let texel = view(&camera).texel as f32;
+        // Twenty steps of a fortieth of a texel: half a texel in all, which
+        // crosses a texel's edge at most once on each axis.
+        let mut rows = Vec::new();
+        for _ in 0..20 {
+            for p in [&mut camera.origin, &mut camera.lower_left] {
+                p[0] += texel / 40.0;
+            }
+            rows.push(view(&camera).rows.map(|r| r.map(f64::to_bits)));
+        }
+        rows.dedup();
+        assert!(rows.len() <= 3, "the map moved {} times", rows.len() - 1);
+        // And a move of some metres does move it.
+        for p in [&mut camera.origin, &mut camera.lower_left] {
+            p[0] += 3.0;
+        }
+        assert_ne!(view(&camera).rows.map(|r| r.map(f64::to_bits)), rows[rows.len() - 1]);
+    }
+
+    #[test]
+    fn what_can_cast_into_the_map_is_drawn_and_nothing_else() {
+        let camera = lens([1.0, 0.0, 0.0]);
+        let near = (settled(&camera), 20.0);
+        let ((centre, radius), _) = near;
+        let unit: Rows = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let cube = |at: [f64; 3]| {
+            let at = at.map(|x| x as f32);
+            ([[at[0] - 0.5, at[1] - 0.5, at[2] - 0.5], [at[0] + 0.5, at[1] + 0.5, at[2] + 0.5]], unit)
+        };
+        let l = SUN.direction.map(f64::from);
+        let along = |k: f64| std::array::from_fn(|i| centre[i] + k * l[i]);
+        let boxes = [
+            ground(50.0),
+            // In the middle of what the eye sees.
+            cube(centre),
+            // Far towards the sun, out of the window's depth: it still casts.
+            cube(along(4.0 * radius)),
+            // Far away from the sun: under everything the map holds.
+            cube(along(-4.0 * radius)),
+            // Off to the side of the window.
+            cube([centre[0] - l[1] * 4.0 * radius, centre[1] + l[0] * 4.0 * radius, centre[2]]),
+        ];
+        let view = sun_view(&SUN, &boxes, 4096, Some(near)).unwrap();
+        assert_eq!(view.casts, [true, true, true, false, false]);
+        // Everything the eye can see within the distance is inside the map,
+        // clear of its border.
+        for p in [centre, along(radius), along(-radius), [centre[0] + radius, centre[1], centre[2]]] {
+            let [x, y, z] = project(&view.rows, p);
+            let inside = 1.0 - 2.0 * (SHADOW_BORDER - 1.0) / 4096.0;
+            assert!(x.abs() <= inside && y.abs() <= inside && (0.0..=1.0).contains(&z), "{p:?} is at {x} {y} {z}");
+        }
+        // A level no wider than that sphere goes into the map whole, as before.
+        let small = sun_view(&SUN, &[ground(2.0), cube(along(4.0 * radius))], 4096, Some(near)).unwrap();
+        assert_eq!((small.fade, small.casts), ([0.0; 2], vec![true, true]));
     }
 }
