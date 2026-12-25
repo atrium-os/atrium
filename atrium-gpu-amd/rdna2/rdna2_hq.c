@@ -975,9 +975,13 @@ rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
 
 	rdna2_pkt_acquire_all(p);
 	mtx_lock(&sc->hq_mtx);
-	k = sc->kiq;
+	k = (struct rdna2_hq *)atomic_load_acq_ptr((volatile uintptr_t *)&sc->kiq);
 	if ((sc->recovering && !in_recovery) || sc->gpu_dead || k == NULL ||
 	    !k->live) {
+		/* hq_restore brings the KIQ back with the other live queues. */
+		if (in_recovery)
+			device_printf(sc->dev, "hq: no live KIQ after the reset "
+			    "for its GL2 flush\n");
 		mtx_unlock(&sc->hq_mtx);
 		return (ENXIO);
 	}
@@ -1228,8 +1232,9 @@ rdna2_hq_kiq_ensure(struct rdna2_softc *sc)
 	if (sc->kiq == NULL) {
 		if ((err = hq_create(sc, &hq_kiq, 0, 0, 1)) != 0)
 			device_printf(sc->dev, "hq: KIQ: %d\n", err);
-		else
-			sc->kiq = &hq_kiq;
+		else	/* read without kiq_sx (rdna2_gl2_flush_once) */
+			atomic_store_rel_ptr((volatile uintptr_t *)&sc->kiq,
+			    (uintptr_t)&hq_kiq);
 	}
 	sx_xunlock(&sc->kiq_sx);
 	return (err);

@@ -42,6 +42,8 @@ void	*rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages);
 void	rdna2_fe_bo_free(void *bo);
 int	rdna2_fe_free_batch(struct rdna2_softc *sc, int begin);
 bool	rdna2_fe_cache_isolated(struct rdna2_softc *sc);
+int	rdna2_fe_gl2_sync(struct rdna2_softc *sc);
+int	rdna2_gl2_selftest(struct rdna2_softc *sc);
 void	*rdna2_fe_bo_kva(void *bo, size_t i);
 /* fo_mmap's arguments (vm_map_t, vm_offset_t *, ..., struct thread *). */
 int	rdna2_fe_bo_mmap(void *bo, void *map, void *addr, size_t size,

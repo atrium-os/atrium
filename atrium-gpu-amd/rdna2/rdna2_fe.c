@@ -217,6 +217,13 @@ fe_gl2_sync(struct rdna2_softc *sc)
 	}
 }
 
+/* For rdna2_gl2test.c: as a free does. */
+int
+rdna2_fe_gl2_sync(struct rdna2_softc *sc)
+{
+	return (fe_gl2_sync(sc));
+}
+
 /*
  * BOs that could not be flushed now wait, still out of the system and
  * still counted as client objects, for the next good flush: fe_task's
