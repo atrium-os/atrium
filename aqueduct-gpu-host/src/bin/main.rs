@@ -669,6 +669,21 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .init();
 
+    // `--drawing [SOCKET]`: what the running broker's workers draw with,
+    // as it wrote it beside its socket.
+    let mut asked = std::env::args().skip(1);
+    if asked.next().as_deref() == Some("--drawing") {
+        let socket = asked.next().unwrap_or_else(|| "/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock".into());
+        let file = std::path::Path::new(&socket)
+            .parent()
+            .map(|dir| dir.join(aqueduct_gpu_host::broker::DRAWING_FILE))
+            .ok_or_else(|| anyhow::anyhow!("{socket}: no directory"))?;
+        let said = std::fs::read_to_string(&file)
+            .map_err(|e| anyhow::anyhow!("no GPU broker has said what it draws with ({}: {e})", file.display()))?;
+        print!("{said}");
+        return Ok(());
+    }
+
     let args = parse_args()?;
     // The broker builds no backend and parses no client data.
     if args.transport == Transport::Broker {

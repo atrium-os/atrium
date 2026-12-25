@@ -137,6 +137,8 @@ pub enum WorkerLaunch {
         device: bool,
         /// What a minted descriptor may hold.
         limits: ClientLimits,
+        /// Why workers get no device, when they get none.
+        why_not: Option<String>,
     },
     /// This binary with these arguments (unconfined; development only).
     Unconfined {
@@ -207,20 +209,26 @@ impl WorkerLaunch {
                 Ok(WorkerLaunch::Unconfined { exe, args: worker_args })
             }
             Some("") | None => {
-                let asked = std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok();
-                let device = match choose_device(asked.as_deref(), probe_device) {
-                    Ok(Chosen::Device) => true,
-                    Ok(Chosen::Cpu(why)) => {
+                let asked = std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok().filter(|s| !s.is_empty());
+                let named = std::env::var("AQUEDUCT_GPU_WORKER_APP").ok().filter(|s| !s.is_empty());
+                let chosen = match (asked.as_deref(), &named) {
+                    // A worker bundle named without a word about a device
+                    // takes none: the broker does not guess that a bundle
+                    // it did not choose wants a descriptor at fd 3.
+                    (None, Some(app)) => Chosen::Cpu(format!(
+                        "AQUEDUCT_GPU_WORKER_APP={app} is set and AQUEDUCT_GPU_WORKER_DEVICE is not")),
+                    (asked, _) => choose_device(asked, probe_device).map_err(anyhow::Error::msg)?,
+                };
+                let (device, why_not) = match chosen {
+                    Chosen::Device => (true, None),
+                    Chosen::Cpu(why) => {
                         // Said aloud: a seat that draws on the CPU when it
                         // has a GPU should be able to find out why.
-                        log::warn!("broker: workers draw on the CPU executor: {why}");
-                        false
+                        log::warn!("broker: workers get no GPU device: {why}");
+                        (false, Some(why))
                     }
-                    Err(why) => anyhow::bail!("{why}"),
                 };
-                let app = std::env::var("AQUEDUCT_GPU_WORKER_APP").ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| if device { DEVICE_WORKER_APP } else { WORKER_APP }.to_string());
+                let app = named.unwrap_or_else(|| if device { DEVICE_WORKER_APP } else { WORKER_APP }.to_string());
                 match portcullis_ipc::resolve_socket_path() {
                     Some(p) => log::info!("broker: workers are {app} jails from portcullisd ({p})"),
                     None => log::warn!("broker: portcullisd's socket is missing; \
@@ -237,12 +245,47 @@ impl WorkerLaunch {
                 if device {
                     log::info!("broker: a minted descriptor may hold {limits}");
                 }
-                Ok(WorkerLaunch::Portcullisd { app, device, limits })
+                Ok(WorkerLaunch::Portcullisd { app, device, limits, why_not })
             }
             Some(other) => anyhow::bail!(
                 "AQUEDUCT_GPU_WORKER_LAUNCHER={other}: expected unconfined or unset"),
         }
     }
+}
+
+/// The file beside the broker's socket that says, in one line, what its
+/// workers draw with: a person, or a settings page, reads it there.
+pub const DRAWING_FILE: &str = "drawing";
+
+impl WorkerLaunch {
+    /// One line on what this broker's workers draw with, and why not the
+    /// GPU when they do not.
+    pub fn drawing(&self) -> String {
+        match self {
+            WorkerLaunch::Portcullisd { app, device: true, limits, .. } => {
+                format!("gpu: each app's executor is a jail of {app} on its own device descriptor ({limits})")
+            }
+            WorkerLaunch::Portcullisd { app, why_not, .. } => format!(
+                "cpu: each app's executor is a jail of {app} with no GPU device: {}",
+                why_not.as_deref().unwrap_or("none was asked for")
+            ),
+            WorkerLaunch::Unconfined { .. } => "unconfined: workers are plain processes (development only)".into(),
+        }
+    }
+}
+
+/// Write `line` as the broker's [`DRAWING_FILE`] beside `socket`: a fresh
+/// file moved into place, so a reader never sees half of one. The
+/// directory is the broker's own.
+fn say_drawing(socket: &Path, line: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = socket.parent().ok_or_else(|| io::Error::other("the socket has no directory"))?;
+    let fresh = dir.join(format!(".{DRAWING_FILE}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&fresh);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&fresh)?;
+    writeln!(file, "{line}")?;
+    std::fs::rename(&fresh, dir.join(DRAWING_FILE))
 }
 
 /// A running worker.
@@ -305,7 +348,7 @@ impl Proc {
                 drop(minted_gpu);
                 Ok(Proc::Child(child))
             }
-            WorkerLaunch::Portcullisd { app, device, limits } => {
+            WorkerLaunch::Portcullisd { app, device, limits, .. } => {
                 let minted = if *device {
                     // The device is accounted to the client's jail (GPU
                     // ABI: the accounting jail), which the client cannot
@@ -546,6 +589,10 @@ pub fn run(socket: &Path, launch: WorkerLaunch) -> Result<()> {
             .with_context(|| format!("chmod {}", socket.display()))?;
     }
     log::info!("broker: listening on {}", socket.display());
+    // Not what decides anything: a broker that cannot say it still serves.
+    if let Err(e) = say_drawing(socket, &launch.drawing()) {
+        log::warn!("broker: could not write {DRAWING_FILE} beside the socket: {e}");
+    }
     let live: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut next: u64 = 1;
     for incoming in listener.incoming() {
@@ -603,6 +650,34 @@ fn release(live: &Mutex<HashMap<u32, usize>>, uid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_broker_says_what_it_draws_with_beside_its_socket() {
+        let dir = std::env::temp_dir().join(format!("aq-gpu-drawing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("aqueduct-gpu.sock");
+        let cpu = WorkerLaunch::Portcullisd {
+            app: WORKER_APP.into(),
+            device: false,
+            limits: ClientLimits::default(),
+            why_not: Some("the GPU control node does not open (No such file or directory)".into()),
+        };
+        say_drawing(&socket, &cpu.drawing()).unwrap();
+        let said = std::fs::read_to_string(dir.join(DRAWING_FILE)).unwrap();
+        assert!(said.starts_with("cpu: ") && said.contains("does not open") && said.ends_with('\n'), "{said}");
+        let gpu = WorkerLaunch::Portcullisd {
+            app: DEVICE_WORKER_APP.into(),
+            device: true,
+            limits: ClientLimits::default(),
+            why_not: None,
+        };
+        // Said again over the old line, and nothing else is left behind.
+        say_drawing(&socket, &gpu.drawing()).unwrap();
+        let said = std::fs::read_to_string(dir.join(DRAWING_FILE)).unwrap();
+        assert!(said.starts_with("gpu: ") && said.contains(DEVICE_WORKER_APP) && said.contains("4 queues"), "{said}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_gpu_is_the_default_only_where_it_is_proven_and_never_a_silent_fallback() {
