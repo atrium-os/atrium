@@ -158,6 +158,8 @@ struct rdna2_softc {
 	bool			gpu_dead;
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
+	/* Client pages kept from the system: their GL2 flush failed. */
+	u_long			gl2_kept_pages;
 	/*
 	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
 	 * gfx_holds is 0 the SMU may power GFX down; every path that touches
@@ -321,6 +323,8 @@ int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
 int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
+int	rdna2_gl2_flush(struct rdna2_softc *sc);
+void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq);
 bool	rdna2_hq_done(struct rdna2_hq *q, uint32_t seq);
@@ -377,6 +381,11 @@ struct rdna2_vm {
 #define RDNA2_VM_X	(1ull << 4)
 #define RDNA2_VM_R	(1ull << 5)
 #define RDNA2_VM_W	(1ull << 6)
+/*
+ * Map the page MTYPE UC, not NC: for pages the kernel writes from the CPU
+ * and the GPU reads with no invalidate between (copy queues' IB slots).
+ */
+#define RDNA2_VM_UC	(1ull << 62)
 int	rdna2_vm_init(struct rdna2_softc *sc);
 void	rdna2_vm_fini(struct rdna2_softc *sc);
 int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);

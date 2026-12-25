@@ -941,6 +941,44 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	return (ETIMEDOUT);
 }
 
+/*
+ * ACQUIRE_MEM over all memory with ACQUIRE_MEM_GCR_ALL
+ * (gfx_v10_0_emit_mem_sync): ACQUIRE_MEM_DW dwords at p.
+ */
+void
+rdna2_pkt_acquire_all(uint32_t *p)
+{
+	p[0] = PACKET3(PACKET3_ACQUIRE_MEM, 6);
+	p[1] = 0;		/* CP_COHER_CNTL */
+	p[2] = 0xffffffffu;	/* CP_COHER_SIZE */
+	p[3] = 0x00ffffffu;	/* CP_COHER_SIZE_HI */
+	p[4] = 0;		/* CP_COHER_BASE */
+	p[5] = 0;		/* CP_COHER_BASE_HI */
+	p[6] = 0x0000000au;	/* POLL_INTERVAL */
+	p[7] = ACQUIRE_MEM_GCR_ALL;
+}
+
+/*
+ * Write GL2 back and invalidate it (and the caches above it), and wait:
+ * an ACQUIRE_MEM on the KIQ, then its fence. After it no line of a page
+ * can be written to memory later, so the page may go back to the system.
+ * ENXIO when the KIQ is not running (a GPU reset in progress, or the
+ * module stopping); ETIMEDOUT when the fence did not land. A GFX reset
+ * drops GL2 with the rest of GFX, so lines from before one never land.
+ */
+int
+rdna2_gl2_flush(struct rdna2_softc *sc)
+{
+	uint32_t p[ACQUIRE_MEM_DW];
+	int err;
+
+	rdna2_pkt_acquire_all(p);
+	mtx_lock(&sc->hq_mtx);
+	err = kiq_send(sc, p, nitems(p));
+	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
 /* gfx_v10_0_gfx_mqd_init, HQD reset values where amdgpu reads them. */
 static void
 gq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)

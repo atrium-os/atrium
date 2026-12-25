@@ -126,6 +126,14 @@ struct atrium_gpu_queue_family_info {
  * the app, not each descriptor.
  */
 #define ATRIUM_GPU_FEAT_ACCOUNT_PER_JAIL (1u << 6)
+/*
+ * GPU caches cannot carry data between clients, or between the CPU and a
+ * client: the kernel invalidates the shared caches before every client IB
+ * on every queue (copy queues included) and writes them back and
+ * invalidates them before a client page goes back to the system, and pages
+ * the kernel writes for the GPU to read are mapped uncached.
+ */
+#define ATRIUM_GPU_FEAT_CACHE_ISOLATED	(1u << 7)
 
 /* Create a per-process GPU address space; the kernel returns it as an fd. */
 struct atrium_gpu_vm_create {

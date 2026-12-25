@@ -93,6 +93,15 @@
 #define SDMA_OP_FENCE			5
 #define SDMA_OP_TRAP			6
 #define SDMA_OP_CONST_FILL		11
+#define SDMA_OP_GCR_REQ			17
+/*
+ * sdma_v5_2_ring_emit_mem_sync's GCR control (SDMA_GCR_*, the same bits as
+ * ACQUIRE_MEM's): GLI, GLK, GLV and GL1 invalidated, GLM invalidated, GL2
+ * written back and invalidated. SDMA_GCR_WB: GLM and GL2 written back.
+ */
+#define SDMA_GCR_ALL	((1u << 0) | (1u << 5) | (1u << 7) | (1u << 8) | \
+			    (1u << 9) | (1u << 14) | (1u << 15))
+#define SDMA_GCR_WB	((1u << 4) | (1u << 15))
 #define SDMA_SUBOP_COPY_LINEAR		0
 #define SDMA_HDR(op, sub)		((uint32_t)(op) | ((uint32_t)(sub) << 8))
 #define SDMA_FENCE_MTYPE_UC		(3u << 16)
@@ -279,6 +288,20 @@ ring_put(uint32_t v)
 
 	ring[sdma_wptr % SDMA_RING_DW] = v;
 	sdma_wptr++;
+}
+
+/*
+ * GCR_REQ over all memory (sdma_v5_2_ring_emit_mem_sync's packet: base and
+ * limit 0, VMID 0), with control bits `gcr`.
+ */
+static void
+emit_gcr(uint32_t gcr)
+{
+	ring_put(SDMA_HDR(SDMA_OP_GCR_REQ, 0));
+	ring_put(0);				/* BASE_VA_31_7 */
+	ring_put(gcr & 0xffffu);		/* GCR_CONTROL_15_0, BASE_VA_47_32 */
+	ring_put((gcr >> 16) & 0x7u);		/* GCR_CONTROL_18_16, LIMIT_VA_31_7 */
+	ring_put(0);				/* LIMIT_VA_47_32, VMID */
 }
 
 /* Pad to 8 dwords with NOPs, then hand the ring to the engine. */
@@ -490,7 +513,7 @@ rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 	/* rptr writeback counts bytes (64 bits); what is not read yet. */
 	used = sdma_wptr - (uint32_t)((wb[WB_RPTR / 4] |
 	    (uint64_t)wb[WB_RPTR / 4 + 1] << 32) >> 2);
-	if (used > SDMA_RING_DW || used + 32 > SDMA_RING_DW) {
+	if (used > SDMA_RING_DW || used + 48 > SDMA_RING_DW) {
 		mtx_unlock(&sc->sdma_mtx);
 		return (EAGAIN);
 	}
@@ -504,6 +527,12 @@ rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 		ring_put(0xffffffffu);
 		ring_put(SDMA_POLL_FOREVER);
 	}
+	/*
+	 * The client's copies see nothing stale (GL2 is shared by all VMIDs
+	 * and physically tagged), and what they write reaches memory before
+	 * the fence: GCR_REQs before and after the IB.
+	 */
+	emit_gcr(SDMA_GCR_ALL);
 	/* The IB packet (6 dwords) ends on an 8-dword boundary. */
 	while ((sdma_wptr + 6) % 8 != 0)
 		ring_put(SDMA_HDR(SDMA_OP_NOP, 0));
@@ -513,6 +542,7 @@ rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 	ring_put(dw);
 	ring_put(0);			/* no CSA: no mid-IB preemption */
 	ring_put(0);
+	emit_gcr(SDMA_GCR_WB);
 	*seq = ++sdma_seq;
 	emit_fence_trap(SDMA_WB_GART + WB_FENCE, *seq);
 	ring_commit(sc);

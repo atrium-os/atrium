@@ -16,6 +16,16 @@
 #define PACKET3_WRITE_DATA	0x37
 #define PACKET3_INDIRECT_BUFFER	0x3f
 #define PACKET3_RELEASE_MEM	0x49
+#define PACKET3_ACQUIRE_MEM	0x58
+/*
+ * gfx_v10_0_emit_mem_sync's GCR_CNTL (nvd.h PACKET3_ACQUIRE_MEM_GCR_CNTL_*):
+ * GLI, GLK, GLV and GL1 invalidated, GLM and GL2 written back and
+ * invalidated, over the whole address range.
+ */
+#define ACQUIRE_MEM_GCR_ALL	((1u << 0) | (1u << 4) | (1u << 5) | \
+				    (1u << 7) | (1u << 8) | (1u << 9) | \
+				    (1u << 14) | (1u << 15))
+#define ACQUIRE_MEM_DW		8
 #define PACKET3_SET_SH_REG	0x76
 #define SET_SH_REG_START	0x2c00		/* absolute dword offset */
 #define WRITE_DATA_DST_MEM	(5u << 8)

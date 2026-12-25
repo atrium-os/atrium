@@ -115,13 +115,15 @@ rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta)
  * object, so the pages outlive every mapping of them.
  */
 struct rdna2_fe_bo {
+	struct rdna2_softc *sc;
+	u_int	gpu;		/* 1 once a GPU VM has mapped its pages */
 	size_t	npages;
 	u_int	refs;
 	void	*kva[];
 };
 
 void *
-rdna2_fe_bo_new(struct rdna2_softc *sc __unused, size_t npages)
+rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages)
 {
 	struct rdna2_fe_bo *bo;
 	size_t i;
@@ -130,6 +132,7 @@ rdna2_fe_bo_new(struct rdna2_softc *sc __unused, size_t npages)
 		return (NULL);
 	bo = malloc(sizeof(*bo) + npages * sizeof(void *), M_RDNA2FE,
 	    M_WAITOK | M_ZERO);
+	bo->sc = sc;
 	bo->npages = npages;
 	refcount_init(&bo->refs, 1);
 	for (i = 0; i < npages; i++) {
@@ -143,11 +146,32 @@ rdna2_fe_bo_new(struct rdna2_softc *sc __unused, size_t npages)
 	return (bo);
 }
 
+/*
+ * The pages go back to the system only after a GL2 write-back and
+ * invalidate (rdna2_gl2_flush): a queue stopped by a ban, a reset or an
+ * exit never ran its closing RELEASE_MEM, and a line of it left in GL2
+ * could otherwise be written into the page after its next owner has it.
+ * If the flush fails the pages are kept from the system for good
+ * (gl2_kept_pages): a lost page is better than a page another client or
+ * the kernel can find written.
+ */
 static void
 fe_bo_destroy(struct rdna2_fe_bo *bo)
 {
-	size_t i;
+	struct rdna2_softc *sc = bo->sc;
+	size_t i, n = 0;
+	int err;
 
+	for (i = 0; i < bo->npages; i++)
+		n += bo->kva[i] != NULL;
+	if (n != 0 && atomic_load_acq_int(&bo->gpu) && (err = rdna2_gl2_flush(sc)) != 0) {
+		atomic_add_long(&sc->gl2_kept_pages, n);
+		device_printf(sc->dev, "fe: GL2 flush failed (%d): %zu pages "
+		    "kept from the system (%lu so far)\n", err, n,
+		    sc->gl2_kept_pages);
+		free(bo, M_RDNA2FE);
+		return;
+	}
 	for (i = 0; i < bo->npages; i++)
 		if (bo->kva[i] != NULL)
 			contigfree(bo->kva[i], PAGE_SIZE, M_RDNA2FE);
@@ -309,6 +333,8 @@ fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 	size_t i;
 	int err = 0;
 
+	if (bo != NULL)
+		atomic_store_rel_int(&((struct rdna2_fe_bo *)bo)->gpu, 1);
 	sx_xlock(&sc->vm_sx);
 	for (i = 0; i < n && err == 0; i++) {
 		if (bo != NULL)
@@ -416,22 +442,29 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 	free(q, M_RDNA2FE);
 }
 
-/* One IB of `dw` dwords at `va` under `vmid`, then a fence. */
+/*
+ * One IB of `dw` dwords at `va` under `vmid`, then a fence. Before it the
+ * kernel's ACQUIRE_MEM drops every cached line, whatever the IB asks for:
+ * GL2 is shared by all VMIDs and tagged by physical address, so without it
+ * the IB could read another client's data from a page since given to this
+ * one, or miss what the CPU wrote since the last IB.
+ */
 static int
 fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
     u_int vmid, uint32_t *seq)
 {
-	uint32_t ib[4];
+	uint32_t ib[ACQUIRE_MEM_DW + 4];
 
-	rdna2_pkt_ib(ib, va, dw, vmid);
+	rdna2_pkt_acquire_all(ib);
+	rdna2_pkt_ib(ib + ACQUIRE_MEM_DW, va, dw, vmid);
 	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
 	if (((struct rdna2_hq *)q)->gfx)
-		ib[3] &= ~INDIRECT_BUFFER_VALID;
+		ib[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
 	((struct rdna2_hq *)q)->vmid = vmid;
 	mtx_lock(&sc->hq_mtx);
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
 	mtx_unlock(&sc->hq_mtx);
-	return (rdna2_hq_submit(sc, q, ib, 4, seq));
+	return (rdna2_hq_submit(sc, q, ib, nitems(ib), seq));
 }
 
 static int
@@ -544,7 +577,7 @@ fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame, uint32_t uid,
 	sx_xlock(&sc->vm_sx);
 	for (i = 0; i < RDNA2_FE_CQ_PAGES && *err == 0; i++)
 		*err = rdna2_vm_map(sc, q->vm, q->va + (uint64_t)i * PAGE_SIZE,
-		    vtophys(q->page[i]), RDNA2_VM_R);
+		    vtophys(q->page[i]), RDNA2_VM_R | RDNA2_VM_UC);
 	if (*err == 0 && rdna2_vm_flush(sc, q->vm) != 0)
 		*err = EIO;
 	sx_xunlock(&sc->vm_sx);
