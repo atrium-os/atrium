@@ -35,6 +35,15 @@
 //! moved from one to the other: where the GPU was chosen, a failed mint
 //! refuses the client.
 //!
+//! Who a client is comes from the socket it connected to, never from its
+//! pid: the broker runs in a jail and cannot see other jails' processes.
+//! Each app jail has a door of its own (`portcullis-doors`), a listening
+//! socket portcullisd makes when the jail starts and hands to this broker
+//! with the jail's id and uid ([`Came::Door`]). Only a client that came in
+//! through a door gets a device, minted for that door's jail and uid; one
+//! whose uid is not the door's is refused. The broker's own socket
+//! ([`Came::Shared`]) is for a development host and gets no device.
+//!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
 
@@ -288,6 +297,60 @@ fn say_drawing(socket: &Path, line: &str) -> io::Result<()> {
     std::fs::rename(&fresh, dir.join(DRAWING_FILE))
 }
 
+/// Where a client came in, which is all the broker knows of who it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Came {
+    /// On the broker's own socket: a development host. No jail is known.
+    Shared,
+    /// Through the door portcullisd made for one jail.
+    Door {
+        /// The jail's id, from jaild when it made the jail.
+        jid: i32,
+        /// The uid the jail's program runs as.
+        uid: u32,
+        /// The jail's name, for the log.
+        jail: String,
+    },
+}
+
+/// The jail a device is minted for when `came` is a client of `uid`:
+/// `None` where workers get no device at all. Where they do, only a door
+/// gives one. The broker's own socket gives none, whatever is set: nothing
+/// says which jail such a client is in. Jail 0 is the host and the
+/// broker's own account, and the driver's hold on root is shared by
+/// every root, so neither is minted for.
+pub fn device_for(device: bool, came: &Came, uid: u32) -> std::result::Result<Option<i32>, String> {
+    if !device {
+        return Ok(None);
+    }
+    let Came::Door { jid, .. } = came else {
+        return Err(format!("uid {uid}: came in on the broker's own socket, not a jail's door: no device"));
+    };
+    if *jid <= 0 {
+        return Err(format!("uid {uid}: jail {jid} is not an app's jail"));
+    }
+    if uid == 0 {
+        return Err("uid 0: no minted device for root".into());
+    }
+    Ok(Some(*jid))
+}
+
+/// Ends a worker: hanging up on portcullisd removes a jail.
+enum Stopper {
+    Pid(u32),
+    Hangup(UnixStream),
+}
+
+impl Stopper {
+    fn stop(&self) {
+        match self {
+            // SAFETY: kill takes a pid and a signal; a pid that is gone is an error it reports.
+            Stopper::Pid(pid) => { let _ = unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) }; }
+            Stopper::Hangup(sock) => { let _ = sock.shutdown(std::net::Shutdown::Both); }
+        }
+    }
+}
+
 /// A running worker.
 enum Proc {
     Child(Child),
@@ -297,7 +360,7 @@ enum Proc {
 }
 
 impl Proc {
-    fn spawn(launch: &WorkerLaunch, instance: &str, uid: u32, client: UnixStream) -> io::Result<Proc> {
+    fn spawn(launch: &WorkerLaunch, instance: &str, uid: u32, came: &Came, client: UnixStream) -> io::Result<Proc> {
         match launch {
             WorkerLaunch::Unconfined { exe, args } => {
                 let mut cmd = Command::new(exe);
@@ -349,32 +412,24 @@ impl Proc {
                 Ok(Proc::Child(child))
             }
             WorkerLaunch::Portcullisd { app, device, limits, .. } => {
-                let minted = if *device {
-                    // The device is accounted to the client's jail (GPU
-                    // ABI: the accounting jail), which the client cannot
-                    // choose. A client whose jail can't be read gets none.
-                    let jail = portcullis_ipc::peer_jid(&client).ok_or_else(|| {
-                        io::Error::other(format!("uid {uid}: the client's jail could not be read"))
-                    })?;
-                    // Jail 0 is the host and the broker's own account:
-                    // a client there would draw outside every per-jail
-                    // limit, and a reused pid reads as the host too.
-                    if jail == 0 {
-                        return Err(io::Error::other(format!("uid {uid}: the client is not in a jail")));
-                    }
-                    // The driver holds a person back by uid, so a mint
-                    // names the client's own: never root's, whose account
-                    // the host's own mints share.
-                    if uid == 0 {
-                        return Err(io::Error::other("uid 0: no minted device for root"));
-                    }
-                    Some(mint_device(uid, jail, *limits)?)
-                } else {
-                    None
+                // The device is accounted to the client's jail (GPU ABI:
+                // the accounting jail) and held back by its uid, neither
+                // of which the client can choose: both are its door's.
+                let minted = match device_for(*device, came, uid).map_err(io::Error::other)? {
+                    Some(jail) => Some(mint_device(uid, jail, *limits)?),
+                    None => None,
                 };
                 jail(app, instance, client.into(), minted)
             }
         }
+    }
+
+    /// What ends this worker from another thread.
+    fn stopper(&self) -> io::Result<Stopper> {
+        Ok(match self {
+            Proc::Child(c) => Stopper::Pid(c.id()),
+            Proc::Jail { sock, .. } => Stopper::Hangup(sock.try_clone()?),
+        })
     }
 
     fn describe(&self) -> String {
@@ -575,17 +630,305 @@ pub(crate) fn peer_uid(s: &UnixStream) -> Option<u32> {
     }
 }
 
-/// Accept on `socket` forever, one worker per connection.
+/// The service whose doors this broker serves (`portcullis_doors::SERVICES`).
+pub const DOOR_SERVICE: &str = "aqueduct-gpu";
+
+/// Doors held at once; portcullisd holds no more either.
+pub const MAX_DOORS: usize = 1024;
+
+/// The longest frame read from portcullisd on the doors' connection.
+const MAX_DOOR_FRAME: usize = 512;
+
+/// How long portcullisd may take over the request and each of the doors it
+/// says it is sending at once.
+const DOORS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One jail's door, served by a thread of its own until `stop` is set.
+struct Door {
+    uid: u32,
+    jail: String,
+    stop: Arc<AtomicBool>,
+    /// Not sent again by the connection that is replacing the set.
+    stale: bool,
+}
+
+#[derive(Default)]
+struct Served {
+    /// Workers by uid, and by jail for those that came through a door.
+    by_uid: HashMap<u32, usize>,
+    by_jail: HashMap<i32, HashMap<String, Stopper>>,
+    doors: HashMap<i32, Door>,
+}
+
+/// The broker: what it starts for a client, and what it serves now.
+pub struct Broker {
+    launch: WorkerLaunch,
+    served: Mutex<Served>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Broker {
+    /// A broker that starts workers as `launch` says.
+    pub fn new(launch: WorkerLaunch) -> Arc<Broker> {
+        Arc::new(Broker { launch, served: Mutex::default(), next: std::sync::atomic::AtomicU64::new(1) })
+    }
+
+    fn served(&self) -> std::sync::MutexGuard<'_, Served> {
+        self.served.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Start a worker for `client`, or drop it with the reason logged.
+    pub fn serve(self: &Arc<Self>, client: UnixStream, came: Came) {
+        // Every cap and every mint is per uid: a client whose uid cannot
+        // be read is dropped.
+        let Some(uid) = peer_uid(&client) else {
+            log::warn!("broker: REFUSED, the client's uid could not be read");
+            return;
+        };
+        let jid = match &came {
+            Came::Door { jid, uid: owner, jail } => {
+                // The door's socket is its owner's alone; anyone else
+                // there got a descriptor handed to them.
+                if uid != *owner {
+                    log::error!("broker: REFUSED uid {uid} at the door of {jail} (jail {jid}), which is uid {owner}'s");
+                    return;
+                }
+                Some(*jid)
+            }
+            Came::Shared => None,
+        };
+        {
+            let mut s = self.served();
+            let total: usize = s.by_uid.values().sum();
+            let mine = s.by_uid.get(&uid).copied().unwrap_or(0);
+            let jails = jid.and_then(|j| s.by_jail.get(&j)).map_or(0, HashMap::len);
+            if total >= MAX_WORKERS || mine >= MAX_WORKERS_PER_UID || jails >= MAX_WORKERS_PER_UID {
+                log::warn!("broker: uid {uid}: REFUSED, at the worker cap \
+                            ({mine} of {MAX_WORKERS_PER_UID} for the uid, {jails} for the jail, {total} of {MAX_WORKERS})");
+                return; // drops the client
+            }
+            *s.by_uid.entry(uid).or_insert(0) += 1;
+        }
+        // Named by a counter that never repeats, so a slow-to-go jail
+        // can't block the next client.
+        let instance = format!("gpu{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let started = Proc::spawn(&self.launch, &instance, uid, &came, client)
+            .and_then(|p| p.stopper().map(|stopper| (p, stopper)));
+        let (mut proc_, stopper) = match started {
+            Ok(x) => x,
+            Err(e) => {
+                log::error!("broker: uid {uid}: REFUSED, no worker: {e}");
+                self.release(uid, None, &instance);
+                return;
+            }
+        };
+        match &came {
+            Came::Door { jid, jail, .. } => {
+                log::info!("broker: uid {uid} in {jail} (jail {jid}) -> worker {instance} ({})", proc_.describe());
+                let mut s = self.served();
+                // Its door went while the worker started: it goes too.
+                if !s.doors.contains_key(jid) {
+                    stopper.stop();
+                }
+                s.by_jail.entry(*jid).or_default().insert(instance.clone(), stopper);
+            }
+            Came::Shared => log::info!("broker: uid {uid} -> worker {instance} ({})", proc_.describe()),
+        }
+        let me = self.clone();
+        let name = instance.clone();
+        let spawned = std::thread::Builder::new().name(format!("gpu-worker-{instance}")).spawn(move || {
+            proc_.wait();
+            me.release(uid, jid, &name);
+        });
+        if let Err(e) = spawned {
+            // The worker's handle went with the closure: it ends by itself.
+            log::error!("broker: worker {instance}: no thread to wait for it: {e}");
+            self.release(uid, jid, &instance);
+        }
+    }
+
+    fn release(&self, uid: u32, jid: Option<i32>, instance: &str) {
+        let mut s = self.served();
+        if let Some(n) = s.by_uid.get_mut(&uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                s.by_uid.remove(&uid);
+            }
+        }
+        if let Some(jid) = jid {
+            if let Some(workers) = s.by_jail.get_mut(&jid) {
+                workers.remove(instance);
+                if workers.is_empty() {
+                    s.by_jail.remove(&jid);
+                }
+            }
+        }
+    }
+
+    /// Serve `listener` as the door of jail `jid`, whose program runs as
+    /// `uid`. Refused for the host, for root, past [`MAX_DOORS`], and for
+    /// a jail that has a door unless a new set is replacing it.
+    pub fn add_door(self: &Arc<Self>, jid: i32, uid: u32, jail: &str, listener: UnixListener) -> std::result::Result<(), String> {
+        if jid <= 0 || uid == 0 {
+            return Err(format!("a door for jail {jid}, uid {uid}: never the host's or root's"));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut s = self.served();
+            match s.doors.get(&jid) {
+                Some(old) if !old.stale => return Err(format!("jail {jid} has its door already ({})", old.jail)),
+                Some(old) if old.uid != uid => {
+                    return Err(format!("jail {jid}'s door was uid {}'s and is sent again as uid {uid}'s", old.uid));
+                }
+                // The same door, sent again: its new copy replaces the old.
+                Some(old) => old.stop.store(true, Ordering::Release),
+                None if s.doors.len() >= MAX_DOORS => return Err(format!("{MAX_DOORS} doors are held already")),
+                None => {}
+            }
+            s.doors.insert(jid, Door { uid, jail: jail.to_string(), stop: stop.clone(), stale: false });
+        }
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let (me, came) = (self.clone(), Came::Door { jid, uid, jail: jail.to_string() });
+        std::thread::Builder::new().name(format!("gpu-door-{jid}")).spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        // Inherited by an accepted socket on some systems.
+                        if let Err(e) = client.set_nonblocking(false) {
+                            log::warn!("broker: door of jail {jid}: {e}");
+                            continue;
+                        }
+                        me.serve(client, came.clone());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // Woken by a client, or twice a second to see `stop`.
+                        let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        // SAFETY: one valid pollfd for the count given; the listener outlives the call.
+                        unsafe { libc::poll(&mut fd, 1, 500) };
+                    }
+                    Err(e) => {
+                        log::error!("broker: the door of jail {jid} is not a listening socket: {e}");
+                        break;
+                    }
+                }
+            }
+        }).map_err(|e| e.to_string())?;
+        log::info!("broker: door of {jail} (jail {jid}, uid {uid})");
+        Ok(())
+    }
+
+    /// The jail is going: its door is closed and its workers are ended.
+    /// `false` for a jail that has no door here.
+    pub fn revoke(&self, jid: i32) -> bool {
+        let mut s = self.served();
+        let Some(door) = s.doors.remove(&jid) else { return false };
+        door.stop.store(true, Ordering::Release);
+        let workers = s.by_jail.get(&jid).map_or(0, HashMap::len);
+        for stopper in s.by_jail.get(&jid).into_iter().flat_map(HashMap::values) {
+            stopper.stop();
+        }
+        log::info!("broker: {} (jail {jid}) is gone: door closed, {workers} worker(s) ended", door.jail);
+        true
+    }
+
+    /// A new set of doors begins: every door held is closed by
+    /// [`Broker::set_complete`] unless it is sent again before that.
+    pub fn begin_set(&self) {
+        for door in self.served().doors.values_mut() {
+            door.stale = true;
+        }
+    }
+
+    /// The new set has been sent: doors that were not in it are closed.
+    pub fn set_complete(&self) -> usize {
+        let gone: Vec<i32> = self.served().doors.iter().filter(|(_, d)| d.stale).map(|(jid, _)| *jid).collect();
+        for jid in &gone {
+            log::warn!("broker: jail {jid}'s door was not sent again: closing it");
+            self.revoke(*jid);
+        }
+        gone.len()
+    }
+
+    /// The doors held now: jail id and uid.
+    pub fn doors(&self) -> Vec<(i32, u32)> {
+        let mut held: Vec<(i32, u32)> = self.served().doors.iter().map(|(jid, d)| (*jid, d.uid)).collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// Ask portcullisd for the doors and serve them until that connection
+    /// ends. The doors held stay served after it; the next connection's
+    /// set replaces them.
+    fn doors_session(self: &Arc<Self>) -> io::Result<()> {
+        use portcullis_ipc::{round_trip, write_request, Request, Response};
+        let path = portcullis_ipc::resolve_socket_path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "portcullisd's socket is not there"))?;
+        let mut s = UnixStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+        s.set_read_timeout(Some(DOORS_WAIT))?;
+        match round_trip(&mut s, &Request::Hello { version: portcullis_ipc::PROTO_VERSION })? {
+            Response::Hello { .. } => {}
+            other => return Err(io::Error::other(format!("hello: {other:?}"))),
+        }
+        write_request(&mut s, &Request::Doors { service: DOOR_SERVICE.into() })?;
+        self.doors_frames(s)
+    }
+
+    /// Read portcullisd's answer to the doors request on `s`, and then the
+    /// doors, until the connection ends.
+    fn doors_frames(self: &Arc<Self>, mut s: UnixStream) -> io::Result<()> {
+        use portcullis_ipc::{read_response_bounded, recv_fds, Response};
+        s.set_read_timeout(Some(DOORS_WAIT))?;
+        let count = match read_response_bounded(&mut s, MAX_DOOR_FRAME)? {
+            Response::Doors { count } => usize::try_from(count).map_err(io::Error::other)?,
+            Response::Error { message } => return Err(io::Error::other(format!("portcullisd refused: {message}"))),
+            other => return Err(io::Error::other(format!("unexpected reply: {other:?}"))),
+        };
+        if count > MAX_DOORS {
+            return Err(io::Error::other(format!("{count} doors announced; at most {MAX_DOORS}")));
+        }
+        self.begin_set();
+        let mut left = count;
+        loop {
+            if left == 0 && s.read_timeout()?.is_some() {
+                // The set is whole. From here portcullisd speaks when a jail starts or goes.
+                let closed = self.set_complete();
+                log::info!("broker: portcullisd sent {count} door(s); {closed} from before closed");
+                s.set_read_timeout(None)?;
+            }
+            match read_response_bounded(&mut s, MAX_DOOR_FRAME)? {
+                Response::Door { jid, uid, jail } => {
+                    // The descriptor is taken whatever the frame says, so the stream stays in step.
+                    let fd = recv_fds(&s, 1)?.pop().ok_or_else(|| io::Error::other("a door came without its socket"))?;
+                    if let Err(why) = self.add_door(jid, uid, &jail, UnixListener::from(fd)) {
+                        log::error!("broker: REFUSED a door: {why}");
+                    }
+                    left = left.saturating_sub(1);
+                }
+                Response::DoorRevoked { jid } if left == 0 => {
+                    if !self.revoke(jid) {
+                        log::error!("broker: REFUSED a revoke for jail {jid}, which has no door here");
+                    }
+                }
+                other => return Err(io::Error::other(format!("unexpected frame: {other:?}"))),
+            }
+        }
+    }
+}
+
+/// Accept on `socket` forever, one worker per connection, and serve the
+/// doors portcullisd hands over.
 pub fn run(socket: &Path, launch: WorkerLaunch) -> Result<()> {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)
         .with_context(|| format!("bind {}", socket.display()))?;
-    // Any local process may connect: who can reach the socket is
-    // decided by which jails mount its directory, and a connection
-    // only gets a worker jail of its own.
+    // An app jail reaches the broker through its own door, never here.
+    // With jails for workers this socket is the broker's account's alone;
+    // a development broker's is open to the host's users.
+    let jailed = matches!(launch, WorkerLaunch::Portcullisd { .. });
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o666))
+        let mode = if jailed { 0o600 } else { 0o666 };
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("chmod {}", socket.display()))?;
     }
     log::info!("broker: listening on {}", socket.display());
@@ -593,63 +936,196 @@ pub fn run(socket: &Path, launch: WorkerLaunch) -> Result<()> {
     if let Err(e) = say_drawing(socket, &launch.drawing()) {
         log::warn!("broker: could not write {DRAWING_FILE} beside the socket: {e}");
     }
-    let live: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut next: u64 = 1;
-    for incoming in listener.incoming() {
-        let client = match incoming {
-            Ok(c) => c,
-            Err(e) => { log::warn!("broker: accept: {e}"); continue; }
-        };
-        // Every cap and every mint is per uid: a client whose uid cannot
-        // be read is dropped.
-        let Some(uid) = peer_uid(&client) else {
-            log::warn!("broker: REFUSED, the client's uid could not be read");
-            continue;
-        };
-        {
-            let mut l = live.lock().unwrap();
-            let total: usize = l.values().sum();
-            let mine = l.get(&uid).copied().unwrap_or(0);
-            if total >= MAX_WORKERS || mine >= MAX_WORKERS_PER_UID {
-                log::warn!("broker: uid {uid}: REFUSED, at the worker cap \
-                            ({mine} of {MAX_WORKERS_PER_UID}, {total} of {MAX_WORKERS})");
-                continue; // drops the client
+    let broker = Broker::new(launch);
+    if jailed {
+        let broker = broker.clone();
+        std::thread::Builder::new().name("gpu-doors".into()).spawn(move || {
+            let mut said = String::new();
+            loop {
+                let why = match broker.doors_session() {
+                    Ok(()) => "portcullisd closed the doors' connection".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                // Said once per cause, not once a second.
+                if why != said {
+                    log::warn!("broker: no word from portcullisd on the doors ({why}); \
+                                those held stay served, asking again every second");
+                    said = why;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            *l.entry(uid).or_insert(0) += 1;
-        }
-        // Named by a counter that never repeats, so a slow-to-go jail
-        // can't block the next client.
-        let instance = format!("gpu{next}");
-        next += 1;
-        let mut proc_ = match Proc::spawn(&launch, &instance, uid, client) {
-            Ok(p) => p,
-            Err(e) => {
-                log::error!("broker: uid {uid}: REFUSED, no worker: {e}");
-                release(&live, uid);
-                continue;
-            }
-        };
-        log::info!("broker: uid {uid} -> worker {instance} ({})", proc_.describe());
-        let live = live.clone();
-        std::thread::Builder::new().name(format!("gpu-worker-{instance}")).spawn(move || {
-            proc_.wait();
-            release(&live, uid);
         })?;
     }
-    Ok(())
-}
-
-fn release(live: &Mutex<HashMap<u32, usize>>, uid: u32) {
-    let mut l = live.lock().unwrap();
-    if let Some(n) = l.get_mut(&uid) {
-        *n -= 1;
-        if *n == 0 { l.remove(&uid); }
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(client) => broker.serve(client, Came::Shared),
+            Err(e) => log::warn!("broker: accept: {e}"),
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_door_gives_a_device_and_never_to_the_host_or_root() {
+        let door = |jid| Came::Door { jid, uid: 50014, jail: "app".into() };
+        assert_eq!(device_for(true, &door(17), 50014), Ok(Some(17)));
+        // The broker's own socket, with the device on: none.
+        assert!(device_for(true, &Came::Shared, 50014).is_err(), "the shared socket gave a device");
+        assert!(device_for(true, &door(0), 50014).is_err(), "the host got a device");
+        assert!(device_for(true, &door(-1), 50014).is_err());
+        assert!(device_for(true, &door(17), 0).is_err(), "root got a device");
+        // Where workers get no device, nobody does and nobody is refused for it.
+        assert_eq!(device_for(false, &Came::Shared, 0), Ok(None));
+        assert_eq!(device_for(false, &door(17), 50014), Ok(None));
+    }
+
+    /// A broker whose workers are `sleep`: a served client's socket stays
+    /// open, a refused one's is closed at once.
+    fn sleeper() -> Arc<Broker> {
+        Broker::new(WorkerLaunch::Unconfined { exe: "/bin/sleep".into(), args: vec!["30".into()] })
+    }
+
+    fn door_at(name: &str) -> (PathBuf, UnixListener) {
+        let dir = std::env::temp_dir().join(format!("gpu-door-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("door.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
+
+    /// Whether the broker still holds `client` after a moment: served.
+    fn served(client: &UnixStream) -> bool {
+        use std::io::Read;
+        client.set_read_timeout(Some(std::time::Duration::from_millis(1500))).unwrap();
+        let mut byte = [0u8; 1];
+        match (&*client).read(&mut byte) {
+            Ok(0) => false,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => true,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn my_uid() -> u32 {
+        // SAFETY: getuid has no failure mode.
+        unsafe { libc::getuid() }
+    }
+
+    #[test]
+    fn a_client_is_served_through_its_jails_door_until_the_jail_goes() {
+        let broker = sleeper();
+        // A door is never root's; under root this test has no uid to be.
+        if my_uid() == 0 {
+            assert!(broker.add_door(5, 0, "app", door_at("root").1).is_err());
+            return;
+        }
+        let (path, listener) = door_at("served");
+        broker.add_door(5, my_uid(), "app", listener).unwrap();
+        assert_eq!(broker.doors(), [(5, my_uid())]);
+        let client = UnixStream::connect(&path).unwrap();
+        assert!(served(&client), "a client at its own jail's door was refused");
+        assert!(broker.revoke(5));
+        // Its worker is ended with the jail, and the door no longer answers.
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        assert_eq!(std::io::Read::read(&mut &client, &mut [0u8; 1]).unwrap(), 0, "the worker outlived its jail");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let late = UnixStream::connect(&path);
+        assert!(late.is_err() || !served(&late.unwrap()), "a door answered after its jail went");
+        assert!(!broker.revoke(5), "a jail without a door was revoked");
+        assert!(broker.doors().is_empty());
+    }
+
+    /// The launcher's half and the broker's half, joined: what
+    /// `portcullis_doors` sends is what the broker serves.
+    #[test]
+    fn the_launchers_doors_reach_the_broker_and_a_new_connection_replaces_the_set() {
+        use portcullis_doors::Doors;
+        // This test's kernel: the jails that run, by name.
+        static JAILS: Mutex<Vec<(&str, i32)>> = Mutex::new(Vec::new());
+        fn running(name: &str) -> Option<i32> {
+            JAILS.lock().unwrap().iter().find(|(n, _)| *n == name).map(|(_, jid)| *jid)
+        }
+        let root = std::env::temp_dir().join(format!("gpu-doors-{}-joined", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let uid = if my_uid() == 0 { 4242 } else { my_uid() };
+        let doors: &'static Doors = Box::leak(Box::new(Doors::at(&root, running)));
+        // A door is made before its jail; then jaild makes the jail.
+        let start = |name: &'static str, jid: i32| {
+            doors.open(DOOR_SERVICE, name, uid).unwrap();
+            JAILS.lock().unwrap().push((name, jid));
+            doors.bound(name, jid);
+        };
+        let broker = sleeper();
+        let until = |want: &[(i32, u32)]| {
+            for _ in 0..200 {
+                if broker.doors() == want { return; }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("the broker holds {:?}, not {want:?}", broker.doors());
+        };
+        let connect = |broker: &Arc<Broker>| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let serving = std::thread::spawn(move || doors.subscribe(DOOR_SERVICE, theirs));
+            let (b, mine) = (broker.clone(), ours.try_clone().unwrap());
+            let reading = std::thread::spawn(move || b.doors_frames(mine));
+            (ours, serving, reading)
+        };
+        start("stays", 21);
+        start("goes", 22);
+        let (first, serving, reading) = connect(&broker);
+        until(&[(21, uid), (22, uid)]);
+        // A jail that starts later arrives by itself; one that ends is revoked.
+        start("later", 23);
+        until(&[(21, uid), (22, uid), (23, uid)]);
+        if my_uid() != 0 {
+            let client = UnixStream::connect(root.join(DOOR_SERVICE).join("later").join("aqueduct-gpu.sock")).unwrap();
+            assert!(served(&client), "a client at a door the launcher made was refused");
+        }
+        doors.close("later");
+        until(&[(21, uid), (22, uid)]);
+        // The connection drops (the launcher restarts): the doors stay served.
+        first.shutdown(std::net::Shutdown::Both).unwrap();
+        serving.join().unwrap().unwrap();
+        assert!(reading.join().unwrap().is_err());
+        assert_eq!(broker.doors(), [(21, uid), (22, uid)]);
+        // "goes" ended meanwhile and nobody said so: the next set is without it.
+        JAILS.lock().unwrap().retain(|(n, _)| *n != "goes");
+        let (_second, _serving, _reading) = connect(&broker);
+        until(&[(21, uid)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_client_at_another_uids_door_is_refused() {
+        let broker = sleeper();
+        let (path, listener) = door_at("other");
+        // The door of a jail whose program runs as someone else.
+        broker.add_door(6, my_uid() + 1, "theirs", listener).unwrap();
+        let client = UnixStream::connect(&path).unwrap();
+        assert!(!served(&client), "a client was served at a door that is another uid's");
+    }
+
+    #[test]
+    fn doors_are_refused_for_the_host_for_root_and_twice_and_a_new_set_replaces_the_old() {
+        let broker = sleeper();
+        assert!(broker.add_door(0, 1000, "host", door_at("host").1).is_err());
+        assert!(broker.add_door(7, 0, "root", door_at("root0").1).is_err());
+        broker.add_door(7, 1000, "a", door_at("a").1).unwrap();
+        broker.add_door(8, 1000, "b", door_at("b").1).unwrap();
+        assert!(broker.add_door(7, 1000, "a", door_at("a2").1).is_err(), "a jail got a second door");
+        // A new connection sends its set: 7 again, 8 not.
+        broker.begin_set();
+        assert!(broker.add_door(7, 1001, "a", door_at("a3").1).is_err(), "a door came back as another uid's");
+        broker.add_door(7, 1000, "a", door_at("a4").1).unwrap();
+        assert_eq!(broker.set_complete(), 1);
+        assert_eq!(broker.doors(), [(7, 1000)]);
+        assert_eq!(broker.set_complete(), 0);
+    }
 
     #[test]
     fn the_broker_says_what_it_draws_with_beside_its_socket() {
