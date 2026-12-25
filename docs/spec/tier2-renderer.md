@@ -706,12 +706,23 @@ texture or takes a derivative (`Function::fs_uniforms_is_descriptor_table`).
 Its uniform block then sits at `FS_UNIFORMS_UBO_BASE` = 1104, after room
 for 64 slots (`FS_TABLE_MAX_SLOTS_WITH_UBO`); all three backends
 (bespoke x86-64, bespoke arm64, Cranelift) address it there, and the
-daemon copies the block's bytes to that offset. The table always runs a
-whole `maxUniformBufferRange` (16 KiB) past the base, zero beyond the
-bound bytes, since constant-offset uniform loads are not bounded against
-the buffer. A table with more slots than 64 keeps no uniform block (a
-warning), rather than overlapping it. Without the table the block stays
-at offset 0.
+daemon copies the block's bytes to that offset. Without the table the
+block stays at offset 0. A table with more than 64 slots and a uniform
+block bound skips the draw (a warning); a fragment shader reading an image
+binding at or past 1,024 is refused when it is registered.
+
+**Uniform and push-constant reads are bounded at compile time.** Loads
+from either block carry no runtime check. Instead the frontend works out,
+for every access chain into one, the largest byte it can reach (constant
+offsets plus each dynamic index at its clamped maximum, through chained
+access chains) and refuses the module if that passes
+`UNIFORM_BLOCK_RANGE` (16 KiB, the ICD's `maxUniformBufferRange`) or
+`PUSH_CONSTANT_RANGE` (128 bytes, `maxPushConstantsSize`), or if it
+indexes an unsized array. The host always passes that many bytes: the
+bound uniform buffer is padded with zeros (or cut) to 16 KiB for vertex
+and fragment shaders alike, the fragment table runs 16 KiB past the
+base, and a pass's push constants are padded to 128 bytes from its
+start.
 
 ## 8. The rasterizer
 

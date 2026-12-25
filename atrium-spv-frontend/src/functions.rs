@@ -47,6 +47,10 @@ struct IndexedState {
     indexed_buf_ptrs: HashMap<Word, IndexedBufPtr>,
     indexed_image_handles: HashMap<Word, (u32, u32, Value, bool)>,
     used_descriptor_arrays: Vec<DescriptorArrayBinding>,
+    /// For each pointer into a uniform or push-constant block: the largest
+    /// byte offset from the block's start it can point at (dynamic indices
+    /// at their clamped maximum), and whether it is the push block.
+    uniform_ptr_max: HashMap<Word, (u64, bool)>,
 }
 
 impl IndexedState {
@@ -3871,6 +3875,40 @@ fn translate_inst(
                 }
             }
 
+            // Uniform and push-constant blocks are read without a bounds
+            // check, from host buffers of `UNIFORM_BLOCK_RANGE` and
+            // `PUSH_CONSTANT_RANGE` bytes: every pointer into one must stay
+            // inside its range at its largest dynamic index.
+            let uniform_start = if iface.uniform_buffer_vars.contains(&base_id)
+                || iface.push_constant_var == Some(base_id)
+            {
+                Some((0, iface.push_constant_var == Some(base_id)))
+            } else {
+                idx_state.uniform_ptr_max.get(&base_id).copied()
+            };
+            if let Some((start, is_push)) = uniform_start {
+                let range = if is_push {
+                    atrium_spv_ir::PUSH_CONSTANT_RANGE
+                } else {
+                    atrium_spv_ir::UNIFORM_BLOCK_RANGE
+                };
+                let mut max = start + u64::from(byte_offset);
+                for (_, stride, len) in &dynamic_steps {
+                    let len = len.ok_or_else(|| FrontendError::Unsupported(
+                        "dynamic index into an unsized array in a uniform block".into()))?;
+                    max += u64::from(len.saturating_sub(1)) * u64::from(*stride);
+                }
+                let leaf = local_type_size(types, constants, current_pointee_id)
+                    .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(
+                        &types.types, current_pointee_id));
+                if max + u64::from(leaf) > u64::from(range) {
+                    return Err(FrontendError::Unsupported(format!(
+                        "{} access reaching byte {} is past the {range}-byte range",
+                        if is_push { "push-constant" } else { "uniform block" },
+                        max + u64::from(leaf))));
+                }
+                idx_state.uniform_ptr_max.insert(result_id, (max, is_push));
+            }
             let result = alloc_or_get_result(result_id, result_ty.clone(),
                 id_map, next_value_id);
             if !dynamic_steps.is_empty() {

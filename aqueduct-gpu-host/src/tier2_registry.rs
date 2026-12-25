@@ -91,6 +91,37 @@ pub struct Tier2Registry {
     next_id: Mutex<u64>,
 }
 
+/// Most descriptor-table slots (highest image binding + 1) a fragment
+/// shader may read.
+pub(crate) const FS_TABLE_MAX_SLOTS: u32 = 1024;
+
+/// [`Tier2Registry::fs_table_use`] for a module: `None` when its fragment
+/// `uniforms` argument is a plain uniform block. A module that does not
+/// translate counts as taking derivatives with no slots, which still gets
+/// it a table of valid helper pointers (it would not compile either).
+fn fs_table_use_of(spirv: &[u8]) -> Option<FsTableUse> {
+    let Ok(m) = atrium_spv_frontend::translate(spirv) else {
+        return Some(FsTableUse { derivatives: true, slots: 0 });
+    };
+    let mut table = false;
+    let mut derivatives = false;
+    let mut slots = 0u32;
+    for f in &m.functions {
+        table |= f.fs_uniforms_is_descriptor_table();
+        for i in f.blocks.values().flat_map(|b| &b.insts) {
+            match i.op {
+                atrium_spv_ir::Op::Derivative { .. } => derivatives = true,
+                atrium_spv_ir::Op::ImageHandle { binding, .. }
+                | atrium_spv_ir::Op::ImageHandleIndexed { binding, .. } => {
+                    slots = slots.max(binding.saturating_add(1));
+                }
+                _ => {}
+            }
+        }
+    }
+    table.then_some(FsTableUse { derivatives, slots })
+}
+
 /// What a fragment shader reads through its descriptor table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsTableUse {
@@ -146,6 +177,14 @@ impl Tier2Registry {
         if let Some(id) = self.by_hash.lock().unwrap().get(&hash).copied() {
             return Ok(id);
         }
+        // The daemon builds a descriptor table of this many slots for each
+        // draw: a module asking for more is refused here, before any draw.
+        let table = fs_table_use_of(spirv);
+        if let Some(u) = table.filter(|u| u.slots > FS_TABLE_MAX_SLOTS) {
+            return Err(LoadError::Unsupported(format!(
+                "fragment shader reads image binding {} (at most {} slots)",
+                u.slots - 1, FS_TABLE_MAX_SLOTS)));
+        }
         let loaded = self.cache
             .load_or_compile_with_spec_overrides(spirv, overrides)?;
         let id = {
@@ -158,6 +197,7 @@ impl Tier2Registry {
         self.by_id.lock().unwrap().insert(id, loaded);
         self.spirv_by_id.lock().unwrap()
             .insert(id, Arc::new(spirv.to_vec()));
+        self.fs_table_by_id.lock().unwrap().insert(id, table);
         Ok(id)
     }
 
@@ -230,30 +270,9 @@ impl Tier2Registry {
         if let Some(&u) = self.fs_table_by_id.lock().unwrap().get(&id) {
             return u;
         }
-        let fallback = Some(FsTableUse { derivatives: true, slots: 0 });
-        let usage = match self.get_spirv(id)
-            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
-        {
-            Some(m) => {
-                let mut table = false;
-                let mut derivatives = false;
-                let mut slots = 0u32;
-                for f in &m.functions {
-                    table |= f.fs_uniforms_is_descriptor_table();
-                    for i in f.blocks.values().flat_map(|b| &b.insts) {
-                        match i.op {
-                            atrium_spv_ir::Op::Derivative { .. } => derivatives = true,
-                            atrium_spv_ir::Op::ImageHandle { binding, .. }
-                            | atrium_spv_ir::Op::ImageHandleIndexed { binding, .. } => {
-                                slots = slots.max(binding.saturating_add(1));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                table.then_some(FsTableUse { derivatives, slots })
-            }
-            None => fallback,
+        let usage = match self.get_spirv(id) {
+            Some(spirv) => fs_table_use_of(&spirv),
+            None => Some(FsTableUse { derivatives: true, slots: 0 }),
         };
         self.fs_table_by_id.lock().unwrap().insert(id, usage);
         usage

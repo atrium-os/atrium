@@ -2732,3 +2732,174 @@ fn tier2_backend_outputs_land_by_location_not_by_packing() {
     assert_eq!(w(&px[0], 20), 3, "location 0, one uint");
     assert_near_bytes(&px[2][20..24], [64, 128, 191, 255], "RGBA8 at location 2 after a vec2");
 }
+
+/// `out = tex(binding) sampled at (0.5, 0.5)`: a fragment shader whose
+/// descriptor table must hold `binding + 1` slots.
+fn build_sample_binding_fs(binding: u32) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let v2 = b.type_vector(f32t, 2);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let simg = b.type_sampled_image(img);
+    let ptr_simg = b.type_pointer(None, StorageClass::UniformConstant, simg);
+    let tex = b.variable(ptr_simg, None, StorageClass::UniformConstant, None);
+    b.decorate(tex, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(tex, Decoration::Binding, vec![Operand::LiteralBit32(binding)]);
+    let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
+    let out = b.variable(ptr_out, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let uv = b.constant_composite(v2, vec![half, half]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let si = b.load(simg, None, tex, None, vec![]).unwrap();
+    let c = b.image_sample_implicit_lod(v4, None, si, uv, None, vec![]).unwrap();
+    b.store(out, c, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![tex, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// `out = block.arr[i]` with `block` a uniform block (or the push-constant
+/// block when `push`) holding `vec4 arr[len]`, and `i` the fragment's
+/// window x as an integer: a dynamic index.
+fn build_block_dynamic_index_fs(len: u32, push: bool) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let sc = if push { StorageClass::PushConstant } else { StorageClass::Uniform };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let len_c = b.constant_bit32(u32t, len);
+    let arr = b.type_array(v4, len_c);
+    b.decorate(arr, Decoration::ArrayStride, vec![Operand::LiteralBit32(16)]);
+    let block = b.type_struct(vec![arr]);
+    b.decorate(block, Decoration::Block, vec![]);
+    b.member_decorate(block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_block = b.type_pointer(None, sc, block);
+    let ptr_v4 = b.type_pointer(None, sc, v4);
+    let ptr_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
+    let var = b.variable(ptr_block, None, sc, None);
+    if !push {
+        b.decorate(var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+        b.decorate(var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+    }
+    let coord = b.variable(ptr_in_v4, None, StorageClass::Input, None);
+    b.decorate(coord, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
+    let out = b.variable(ptr_out, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let c0 = b.constant_bit32(i32t, 0);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let fc = b.load(v4, None, coord, None, vec![]).unwrap();
+    let x = b.composite_extract(f32t, None, fc, vec![0]).unwrap();
+    let i = b.convert_f_to_u(u32t, None, x).unwrap();
+    let p = b.access_chain(ptr_v4, None, var, vec![c0, i]).unwrap();
+    let v = b.load(v4, None, p, None, vec![]).unwrap();
+    b.store(out, v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![var, coord, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A fragment shader reading an image binding past the descriptor table's
+/// limit is refused when it is registered, before any draw builds a table.
+#[test]
+fn tier2_registry_refuses_a_fragment_table_past_its_limit() {
+    let (_cache, registry) = tier2_registry();
+    assert!(registry.register(&build_sample_binding_fs(3)).is_ok(), "binding 3 is fine");
+    let err = registry.register(&build_sample_binding_fs(0xFFFF_FFFE))
+        .expect_err("binding 0xFFFFFFFE must be refused");
+    assert!(err.to_string().contains("image binding"), "refused for the wrong reason: {err}");
+    assert!(registry.register(&build_sample_binding_fs(1024)).is_err(), "binding 1024 is past it");
+}
+
+/// A uniform or push-constant access that can reach past its range (16
+/// KiB, 128 bytes) at its largest dynamic index is refused; one that stays
+/// inside compiles.
+#[test]
+fn tier2_uniform_and_push_access_is_bounded_by_its_range() {
+    let (_cache, registry) = tier2_registry();
+    // 1,024 vec4s = exactly 16 KiB: allowed. 1,025 reach past it.
+    assert!(registry.register(&build_block_dynamic_index_fs(1024, false)).is_ok());
+    let err = registry.register(&build_block_dynamic_index_fs(1025, false))
+        .expect_err("a uniform block reaching past 16 KiB must be refused");
+    assert!(err.to_string().contains("uniform"), "refused for the wrong reason: {err}");
+    assert!(registry.register(&build_block_dynamic_index_fs(1 << 20, false)).is_err());
+    // 8 vec4s = 128 bytes of push constants: allowed; 9 are not.
+    assert!(registry.register(&build_block_dynamic_index_fs(8, true)).is_ok());
+    let err = registry.register(&build_block_dynamic_index_fs(9, true))
+        .expect_err("a push block reaching past 128 bytes must be refused");
+    assert!(err.to_string().contains("push"), "refused for the wrong reason: {err}");
+}
+
+/// A fragment input at a location no output uses does not count as a
+/// written colour attachment.
+#[test]
+fn tier2_backend_a_fragment_input_does_not_mark_an_attachment_written() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let ptr_in = b.type_pointer(None, StorageClass::Input, v4);
+    let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
+    let input = b.variable(ptr_in, None, StorageClass::Input, None);
+    b.decorate(input, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    let out = b.variable(ptr_out, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let white = b.constant_composite(v4, vec![one, one, one, one]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let _ = b.load(v4, None, input, None, vec![]).unwrap();
+    b.store(out, white, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![input, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let fs: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let px = draw_into_targets(&fs, &[R8G8B8A8_UNORM, R32G32_UINT], [5, 6, 0, 0], None);
+    assert_eq!(&px[0][20..24], &[255, 255, 255, 255], "location 0 written");
+    let w = |p: &[u8], i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+    assert_eq!((w(&px[1], 40), w(&px[1], 44)), (5, 6), "attachment 1 keeps its clear");
+}

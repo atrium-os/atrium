@@ -2761,6 +2761,18 @@ pub fn validate_function_blocks(
     Ok(())
 }
 
+/// Bytes of a uniform block a shader may reach (Vulkan's
+/// `maxUniformBufferRange`, as the ICD advertises it). Uniform loads are
+/// not bounds-checked: the frontend refuses an access chain that can reach
+/// past this many bytes of its block, and the host always passes at least
+/// this many bytes (zero past the bound buffer).
+pub const UNIFORM_BLOCK_RANGE: u32 = 16384;
+
+/// Bytes of the push-constant block a shader may reach (Vulkan's
+/// `maxPushConstantsSize`, as the ICD advertises it); bounded the same way
+/// as [`UNIFORM_BLOCK_RANGE`].
+pub const PUSH_CONSTANT_RANGE: u32 = 128;
+
 /// Colour attachments a fragment shader can write: its `out_color`
 /// argument holds this many slots of four 32-bit lanes, Location L at
 /// byte `L * 16`. Every caller passes a buffer of

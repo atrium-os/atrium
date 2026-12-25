@@ -1464,6 +1464,7 @@ impl Tier2Backend {
         let pipeline_blend_extra = self.pipeline_blend_extra.lock().unwrap().clone();
         let pipeline_compute    = self.pipeline_compute.lock().unwrap().clone();
         let mut state = PassState::default();
+        pad_push_constants(&mut state.push_constants);
         // D.6: depth buffer is per-pass, allocated lazily on
         // first draw with depth-test enabled. Cleared to +inf
         // so any in-range fragment wins the first LESS test.
@@ -1885,6 +1886,7 @@ impl Tier2Backend {
                     } else {
                         state.push_constants.clear();
                         state.push_constants.extend_from_slice(&body[4..]);
+                        pad_push_constants(&mut state.push_constants);
                     }
                 }
                 FrameOp::Draw => match DrawCmd::from_bytes(body) {
@@ -2082,12 +2084,26 @@ impl Tier2Backend {
                 log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
                             not registered or empty; binding {lowest_binding}");
             }
-            ubo_bytes
+            // Shaders read up to the whole range without a bounds check:
+            // a shorter buffer reads zeros past its end.
+            let mut b = ubo_bytes;
+            b.resize(FS_UNIFORM_BLOCK_RANGE, 0);
+            b
         } else {
             Vec::new()
         };
         let uniforms_buf: Vec<u8>;
         let table_slots = table.map_or(0, |u| u.slots);
+        // Registration refuses more; a shader that got past it is refused
+        // here before any per-slot work.
+        if table_slots > crate::tier2_registry::FS_TABLE_MAX_SLOTS
+            || (table_slots > atrium_spv_ir::FS_TABLE_MAX_SLOTS_WITH_UBO
+                && !state.bound_uniforms.is_empty())
+        {
+            log::warn!("Draw target={target_id}: {table_slots} descriptor slots do not \
+                        fit the fragment table; draw skipped");
+            return None;
+        }
         if table.is_some() && (!state.bound_textures.is_empty() || table_slots > 0) {
             // Sort the snapshot by binding so per-binding
             // slot indices line up with the FS's `Binding`
@@ -3748,6 +3764,7 @@ impl Tier2Backend {
     fn execute_compute_ops(&self, frame_buf: &[u8], readback_only: bool) {
         let pipeline_compute = self.pipeline_compute.lock().unwrap().clone();
         let mut state = PassState::default();
+        pad_push_constants(&mut state.push_constants);
         let mut rp_depth: u32 = 0;
         let mut decoder = FrameDecoder::new(frame_buf);
         while let Ok(Some((op, body))) = decoder.next() {
@@ -3802,6 +3819,7 @@ impl Tier2Backend {
                     } else {
                         state.push_constants.clear();
                         state.push_constants.extend_from_slice(&body[4..]);
+                        pad_push_constants(&mut state.push_constants);
                     }
                 }
                 FrameOp::BindDescriptors => {
@@ -5092,10 +5110,20 @@ struct FragmentBindings {
     mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>,
 }
 
+/// Push constants padded with zeros to the whole range a shader may read
+/// without a bounds check (`PUSH_CONSTANT_RANGE`), so a pass that set none,
+/// or fewer, reads zeros.
+fn pad_push_constants(push: &mut Vec<u8>) {
+    let range = atrium_spv_ir::PUSH_CONSTANT_RANGE as usize;
+    if push.len() < range {
+        push.resize(range, 0);
+    }
+}
+
 /// The uniform block range the ICD advertises
-/// (`maxUniformBufferRange`): the most a shader's constant-offset
-/// uniform loads can reach past the block's base.
-const FS_UNIFORM_BLOCK_RANGE: usize = 16384;
+/// (`maxUniformBufferRange`): the frontend refuses any uniform access
+/// that can reach past it, dynamic indices at their clamped maximum.
+const FS_UNIFORM_BLOCK_RANGE: usize = atrium_spv_ir::UNIFORM_BLOCK_RANGE as usize;
 
 /// Put a fragment shader's uniform block after its descriptor table, at
 /// `FS_UNIFORMS_UBO_BASE`, where a shader that samples or takes
@@ -5167,7 +5195,18 @@ fn unorm8_clear_texel(tex_format: u32, words: [u32; 4]) -> [u8; 4] {
 /// image whose texels are `texel.len()` bytes, set to `texel`.
 fn fill_rect(pixels: &mut [u8], width: u32, height: u32, rect: &aqueduct_gpu::ClearRect, texel: &[u8]) {
     let bpt = texel.len();
-    if bpt == 0 || rect.base_array_layer != 0 {
+    if rect.base_array_layer != 0 || rect.layer_count > 1 {
+        // Colour and depth images here hold one layer.
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            log::warn!("ClearAttachments: layers {}+{} of a one-layer image; \
+                        only layer 0 is cleared", rect.base_array_layer, rect.layer_count);
+        }
+        if rect.base_array_layer != 0 {
+            return;
+        }
+    }
+    if bpt == 0 {
         return;
     }
     let x0 = rect.x.max(0) as u32;
