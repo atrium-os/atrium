@@ -853,6 +853,13 @@ POLICY
             sleep 1
             waited=$((waited + 1))
         done
+        # The probe starts only once the game has its scene and is
+        # committing frames to it.
+        waited=0
+        while ! grep -q '^scene [0-9][0-9]* on ' "$output/launch-reset.txt" && kill -0 "$played" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
         account=$(sed -n 's/.*broker: uid \([0-9][0-9]*\): device minted for jail \([0-9][0-9]*\) .*/\2:\1/p' "$output/gpu-broker-igpu.log" | tail -1)
         echo "account $account (mint lines before: $minted_before)" >"$output/igpu-reset.txt"
         # When the reset came, to the second: the kernel's log has no
@@ -864,7 +871,10 @@ POLICY
                 sleep 0.5
                 waited=$((waited + 1))
             done
-            echo "reset seen $(date -u +%T) (recoveries before: $resets_before)" >"$output/igpu-reset-time.txt"
+            # Was the game still playing, and its executor still there?
+            alive=0
+            ! kill -0 "$played" 2>/dev/null || alive=1
+            echo "reset seen $(date -u +%T) (recoveries before: $resets_before); play alive $alive; executors $(pgrep -f aqueduct-gpu-direct-worker | wc -l | tr -d ' ')" >"$output/igpu-reset-time.txt"
         ) &
         watcher=$!
         echo "probe started $(date -u +%T)" >>"$output/igpu-reset.txt"
@@ -970,10 +980,12 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         # The reset in the middle of the fourth play: it was caused on the
         # game's own account, the executor was held back and said so, and
         # the play still ended with every frame it committed on the screen.
-        check "a reset charged to the game in the middle of a play was caused and the executor was held back" "1 1" \
-            "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'holding this client back' "$output/gpu-broker-igpu.log" | awk '{ print ($1 >= 1) }')"
-        check "the executor waited the hold out and the play ended drawn" "0 1 1" \
-            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt")"
+        grep -q 'play alive 1' "$output/igpu-reset.txt" ||
+            echo "  the play had ended before the reset came: the step below proves nothing about the executor"
+        check "a reset charged to the game came while it was playing, and the executor was held back" "1 1 1 1" \
+            "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'play alive 1' "$output/igpu-reset.txt" || true) $(grep -c "charged to jail ${account%%:*} .*uid ${account##*:}:" "$output/igpu-reset-dmesg-end.txt" || true) $(grep -c 'holding this client back' "$output/gpu-broker-igpu.log" | awk '{ print ($1 >= 1) }')"
+        check "the executor waited the hold out, drew again, and the play ended with every frame shown" "0 1 1 1" \
+            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk '$1 == "commits" { print ($2 >= 2400) }' "$output/launch-reset.txt")"
         [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-reset.txt" "$output/igpu-reset-mints.txt" "$output/igpu-reset-dmesg.txt"; tail -12 "$output/launch-reset.txt"; } 2>/dev/null || true
         # A descriptor minted with the broker's limits is held to them:
         # address spaces, queues and buffers each stop at the limit.
