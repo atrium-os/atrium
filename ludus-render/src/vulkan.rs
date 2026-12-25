@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use ash::vk;
 
 use crate::device::{
-    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result, TargetId,
+    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
     TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS,
 };
 
@@ -15,6 +15,17 @@ const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const VISIBILITY: vk::Format = vk::Format::R32G32_UINT;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const TEXTURE: vk::Format = vk::Format::R8G8B8A8_SRGB;
+/// A frame as it is shown: the colour, clamped and sRGB-encoded by the
+/// scene's fragment shader, which writes it to a third target of this
+/// format. The encoding is the shader's so that it does not depend on how
+/// a driver stores to an sRGB target.
+const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// One channel as the fragment shader encodes it for `SHOWN`.
+fn shown_channel(linear: f32) -> f32 {
+    let c = if linear.is_finite() { linear.clamp(0.0, 1.0) } else { 0.0 };
+    if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
 /// The longest side of a texture, matching the scene contract.
 const MAX_TEXTURE_SIDE: u32 = 4096;
 /// How many textures may exist at once.
@@ -95,6 +106,11 @@ pub struct Vulkan {
     white: u32,
     colour_out: Buffer,
     visibility_out: Buffer,
+    /// What a pass leaves for the host to read.
+    readback: Readback,
+    /// The scene pass's third target, and its copy for the host.
+    shown: Image,
+    shown_out: Buffer,
     pool: vk::CommandPool,
     commands: vk::CommandBuffer,
     fence: vk::Fence,
@@ -103,6 +119,8 @@ pub struct Vulkan {
     next_id: u32,
     /// Whether a pass has completed, so that there is something to read.
     rendered: bool,
+    /// What the last completed scene pass left to read.
+    read_as: Option<Readback>,
 }
 
 impl Vulkan {
@@ -180,6 +198,9 @@ impl Vulkan {
             white: 0,
             colour_out: Buffer::default(),
             visibility_out: Buffer::default(),
+            readback: Readback::Check,
+            shown: Image::default(),
+            shown_out: Buffer::default(),
             pool: vk::CommandPool::null(),
             commands: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -187,6 +208,7 @@ impl Vulkan {
             pipelines: HashMap::new(),
             next_id: 1,
             rendered: false,
+            read_as: None,
         };
         this.build_target(family)?;
         Ok(this)
@@ -217,6 +239,7 @@ impl Vulkan {
             for (format, feature, what) in [
                 (COLOUR, vk::FormatFeatureFlags::COLOR_ATTACHMENT, "32-bit float colour target"),
                 (VISIBILITY, vk::FormatFeatureFlags::COLOR_ATTACHMENT, "32-bit integer target"),
+                (SHOWN, vk::FormatFeatureFlags::COLOR_ATTACHMENT, "8-bit colour target"),
                 (DEPTH, vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT, "32-bit float depth"),
                 (DEPTH, vk::FormatFeatureFlags::SAMPLED_IMAGE, "sampled 32-bit float depth"),
                 (
@@ -354,6 +377,11 @@ impl Vulkan {
         self.visibility = image;
         made?;
         let mut image = Image::default();
+        let made =
+            self.image(self.extent, SHOWN, attachment, vk::ImageAspectFlags::COLOR, &mut image);
+        self.shown = image;
+        made?;
+        let mut image = Image::default();
         let made = self.image(
             self.extent,
             DEPTH,
@@ -377,6 +405,7 @@ impl Vulkan {
         };
         let attachments = [
             colour(COLOUR),
+            colour(SHOWN),
             colour(VISIBILITY),
             vk::AttachmentDescription::default()
                 .format(DEPTH)
@@ -397,22 +426,37 @@ impl Vulkan {
                 attachment: 1,
                 layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             },
+            vk::AttachmentReference {
+                attachment: 2,
+                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            },
         ];
         let depth = vk::AttachmentReference {
-            attachment: 2,
+            attachment: 3,
             layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         };
         let subpasses = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&colours)
             .depth_stencil_attachment(&depth)];
-        let info =
-            vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses);
+        // What the pass wrote to its colour targets is there for the copies
+        // that follow it in the same command buffer.
+        let after = [vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+        let info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&after);
         // SAFETY: the device is live; `info` and its arrays outlive the call.
         self.render_pass = unsafe { self.device.create_render_pass(&info, None) }
             .map_err(failed("create render pass"))?;
 
-        let views = [self.colour.view, self.visibility.view, self.depth.view];
+        let views = [self.colour.view, self.shown.view, self.visibility.view, self.depth.view];
         let info = vk::FramebufferCreateInfo::default()
             .render_pass(self.render_pass)
             .attachments(&views)
@@ -431,6 +475,10 @@ impl Vulkan {
         let mut buffer = Buffer::default();
         let made = self.host_buffer(pixels * 8, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
         self.visibility_out = buffer;
+        made?;
+        let mut buffer = Buffer::default();
+        let made = self.host_buffer(pixels * 4, vk::BufferUsageFlags::TRANSFER_DST, &mut buffer);
+        self.shown_out = buffer;
         made?;
 
         let info = vk::CommandPoolCreateInfo::default()
@@ -779,6 +827,17 @@ impl Vulkan {
         };
         let scene_clears = [
             vk::ClearValue { color: vk::ClearColorValue { float32: pass.clear } },
+            // The environment as the shader would have encoded it.
+            vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [
+                        shown_channel(pass.clear[0]),
+                        shown_channel(pass.clear[1]),
+                        shown_channel(pass.clear[2]),
+                        1.0,
+                    ],
+                },
+            },
             vk::ClearValue { color: vk::ClearColorValue { uint32: [0; 4] } },
             vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } },
         ];
@@ -909,10 +968,16 @@ impl Vulkan {
             }
             device.cmd_end_render_pass(commands);
             if !pipeline.shadow {
-                for (image, out) in [
-                    (self.colour.image, self.colour_out.buffer),
-                    (self.visibility.image, self.visibility_out.buffer),
-                ] {
+                // A frame for a check is read as drawn, with its
+                // visibility; one only shown, as its 8-bit target alone.
+                let kept: &[(vk::Image, vk::Buffer)] = match self.readback {
+                    Readback::Check => &[
+                        (self.colour.image, self.colour_out.buffer),
+                        (self.visibility.image, self.visibility_out.buffer),
+                    ],
+                    Readback::Shown => &[(self.shown.image, self.shown_out.buffer)],
+                };
+                for &(image, out) in kept {
                     device.cmd_copy_image_to_buffer(
                         commands,
                         image,
@@ -922,6 +987,21 @@ impl Vulkan {
                     );
                 }
             }
+            if !pipeline.shadow {
+                // The copies are there for the host's read after the fence.
+                let to_host = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[to_host],
+                    &[],
+                    &[],
+                );
+            }
             device.end_command_buffer(commands).map_err(failed("end commands"))?;
             let buffers = [commands];
             let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
@@ -930,6 +1010,28 @@ impl Vulkan {
             device
                 .wait_for_fences(&[self.fence], true, PASS_TIMEOUT_NS)
                 .map_err(failed("wait for the pass"))?;
+        }
+        Ok(())
+    }
+
+    /// Copy a readback buffer out as it is: bytes in the image's order.
+    fn read_bytes(&self, from: Buffer, out: &mut Vec<u8>) -> Result<()> {
+        if !self.rendered {
+            return Err(Error::Invalid("nothing rendered"));
+        }
+        let bytes = usize::try_from(from.bytes).map_err(|_| Error::Invalid("readback size"))?;
+        out.clear();
+        out.resize(bytes, 0);
+        // SAFETY: the memory is host-visible, `from.bytes` long and not
+        // mapped elsewhere; the pass that wrote it has completed. The copy
+        // stays inside both the mapping and `out`.
+        unsafe {
+            let mapped = self
+                .device
+                .map_memory(from.memory, 0, from.bytes, vk::MemoryMapFlags::empty())
+                .map_err(failed("map readback"))?;
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), bytes);
+            self.device.unmap_memory(from.memory);
         }
         Ok(())
     }
@@ -1109,7 +1211,7 @@ impl Device for Vulkan {
                         });
                     let written = vk::PipelineColorBlendAttachmentState::default()
                         .color_write_mask(vk::ColorComponentFlags::RGBA);
-                    let targets = [written, written];
+                    let targets = [written, written, written];
                     let blend = vk::PipelineColorBlendStateCreateInfo::default()
                         .attachments(if shadow { &targets[..0] } else { &targets[..] });
                     let info = vk::GraphicsPipelineCreateInfo::default()
@@ -1233,12 +1335,20 @@ impl Device for Vulkan {
             }
         } else {
             self.rendered = result.is_ok();
+            self.read_as = result.is_ok().then_some(self.readback);
         }
         self.pipelines.insert(pass.pipeline.0, pipeline);
         result
     }
 
     fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
+        match self.read_as {
+            None => return Err(Error::Invalid("the last pass left nothing to read")),
+            Some(Readback::Shown) => {
+                return Err(Error::Invalid("the last pass kept its colour as shown bytes only"));
+            }
+            Some(_) => {}
+        }
         let words = self.read(self.colour_out)?;
         Ok(words
             .chunks_exact(4)
@@ -1247,8 +1357,23 @@ impl Device for Vulkan {
     }
 
     fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>> {
+        if self.read_as != Some(Readback::Check) {
+            return Err(Error::Invalid("the last pass kept no visibility"));
+        }
         let words = self.read(self.visibility_out)?;
         Ok(words.chunks_exact(2).map(|px| [px[0], px[1]]).collect())
+    }
+
+    fn set_readback(&mut self, readback: Readback) {
+        self.readback = readback;
+    }
+
+    fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        if self.read_as == Some(Readback::Shown) {
+            return self.read_bytes(self.shown_out, out);
+        }
+        let colour = self.read_colour()?;
+        crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))
     }
 }
 
@@ -1312,13 +1437,13 @@ impl Drop for Vulkan {
             self.device.free_memory(self.frame_constants.memory, None);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
-            for buffer in [self.colour_out, self.visibility_out] {
+            for buffer in [self.colour_out, self.visibility_out, self.shown_out] {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
             }
             self.device.destroy_framebuffer(self.framebuffer, None);
             self.device.destroy_render_pass(self.render_pass, None);
-            for image in [self.colour, self.visibility, self.depth] {
+            for image in [self.colour, self.visibility, self.depth, self.shown] {
                 self.device.destroy_image_view(image.view, None);
                 self.device.destroy_image(image.image, None);
                 self.device.free_memory(image.memory, None);

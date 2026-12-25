@@ -9,8 +9,8 @@ use std::sync::Arc;
 use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams, Texture};
 
 use crate::device::{
-    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result, TargetId,
-    TextureId,
+    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
+    TargetId, TextureId,
 };
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
@@ -34,11 +34,16 @@ const SHADOW_CONSTANTS: u32 = 64;
 const SHADOW_BIAS_TEXELS: f64 = 1.5;
 
 pub struct Frame {
-    /// Rows top to bottom. Where nothing is drawn, the environment.
+    /// Rows top to bottom. Where nothing is drawn, the environment. Empty
+    /// when the renderer reads back only what is shown.
     pub colour: Vec<[f32; 4]>,
     /// For each pixel, the placement seen (small-mesh surfaces in snapshot
     /// order, then geometry placements) and the distance to it from the eye.
+    /// Empty when the renderer reads back only what is shown.
     pub visibility: Vec<Option<(u32, f32)>>,
+    /// The frame as it is shown (`Device::read_shown`). Empty unless the
+    /// renderer reads back only that.
+    pub shown: Vec<u8>,
     /// Vertex, index and texel bytes sent to the device for this frame. A
     /// frame that only moves things sends none for what it already holds.
     pub uploaded_bytes: u64,
@@ -68,6 +73,10 @@ pub struct Renderer<D: Device> {
     /// entry keeps alive so that the address cannot be reused.
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
     frame: u64,
+    readback: Readback,
+    /// For a measurement: frames in a block, and how long each `render`
+    /// took in microseconds, by what it read back (check, then shown).
+    compare: Option<(u64, [Vec<u64>; 2])>,
 }
 
 fn bounds_of<'a>(positions: impl Iterator<Item = &'a [f32; 3]>) -> [[f32; 3]; 2] {
@@ -288,7 +297,37 @@ impl<D: Device> Renderer<D> {
             held: HashMap::new(),
             textures: HashMap::new(),
             frame: 0,
+            readback: Readback::Check,
+            compare: None,
         })
+    }
+
+    /// For a measurement of the two readbacks under the same load: read
+    /// back `block` frames one way, then `block` the other, and so on,
+    /// timing each `render`. A frame says which it was by what it holds.
+    pub fn compare_readbacks(&mut self, block: u64) {
+        self.compare = Some((block.max(1), [Vec::new(), Vec::new()]));
+    }
+
+    /// The count of the compared frames and the 10th percentile, median
+    /// and 90th percentile of their `render` times in microseconds, read
+    /// back for a check and as shown. The first three frames of each
+    /// block are left out: a change of mode changes what is mapped.
+    pub fn compared(&self) -> Option<[(usize, [u64; 3]); 2]> {
+        let (_, times) = self.compare.as_ref()?;
+        Some([0, 1].map(|i| {
+            let mut t = times[i].clone();
+            t.sort_unstable();
+            let at = |tenths: usize| t.get(t.len() * tenths / 10).copied().unwrap_or(0);
+            (t.len(), [at(1), at(5), at(9)])
+        }))
+    }
+
+    /// What `render` reads back from now on. A renderer starts with
+    /// `Readback::Check`: colour as drawn and visibility.
+    pub fn set_readback(&mut self, readback: Readback) {
+        self.readback = readback;
+        self.device.set_readback(readback);
     }
 
     pub fn device(&self) -> &D {
@@ -296,6 +335,25 @@ impl<D: Device> Renderer<D> {
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        let Some(block) = self.compare.as_ref().map(|(block, _)| *block) else {
+            return self.draw(snapshot);
+        };
+        let shown = (self.frame / block) % 2 == 1;
+        let first = self.frame % block < 3;
+        self.set_readback(if shown { Readback::Shown } else { Readback::Check });
+        let began = std::time::Instant::now();
+        let frame = self.draw(snapshot)?;
+        let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if let (false, Some((_, times))) = (first, self.compare.as_mut()) {
+            // A measurement of a few thousand frames, not a history.
+            if times[usize::from(shown)].len() < 1 << 16 {
+                times[usize::from(shown)].push(took);
+            }
+        }
+        Ok(frame)
+    }
+
+    fn draw(&mut self, snapshot: &Snapshot) -> Result<Frame> {
         self.frame += 1;
         let clip = clip_from_world(&snapshot.camera)?;
         let eye = snapshot.camera.origin;
@@ -465,6 +523,11 @@ impl<D: Device> Renderer<D> {
             keep
         });
         result?;
+        if self.readback == Readback::Shown {
+            let mut shown = Vec::new();
+            self.device.read_shown(&mut shown)?;
+            return Ok(Frame { colour: Vec::new(), visibility: Vec::new(), shown, uploaded_bytes: uploaded });
+        }
         let colour = self.device.read_colour()?;
         let visibility = self
             .device
@@ -472,7 +535,7 @@ impl<D: Device> Renderer<D> {
             .into_iter()
             .map(|[id, distance]| id.checked_sub(1).map(|i| (i, f32::from_bits(distance))))
             .collect();
-        Ok(Frame { colour, visibility, uploaded_bytes: uploaded })
+        Ok(Frame { colour, visibility, shown: Vec::new(), uploaded_bytes: uploaded })
     }
 }
 

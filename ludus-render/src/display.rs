@@ -153,13 +153,29 @@ impl Display {
 
     /// Show one frame of linear colour, `width * height` pixels by rows.
     pub fn present(&mut self, pixels: &[[f32; 4]]) -> io::Result<()> {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        let encoded = encode(pixels, &mut bytes);
+        self.bytes = bytes;
+        encoded?;
+        self.show()
+    }
+
+    /// Show one frame already encoded as `encode` does it (a device's
+    /// `read_shown`): four bytes a pixel, by rows.
+    pub fn present_shown(&mut self, shown: &[u8]) -> io::Result<()> {
+        self.bytes.clear();
+        self.bytes.extend_from_slice(shown);
+        self.show()
+    }
+
+    /// Hand `self.bytes` to the compositor as the frame.
+    fn show(&mut self) -> io::Result<()> {
         let (w, h) = self.frame;
-        if u64::try_from(pixels.len()).ok() != Some(u64::from(w) * u64::from(h)) {
+        if u64::try_from(self.bytes.len()).ok() != Some(u64::from(w) * u64::from(h) * 4) {
             return Err(invalid("a frame is not the display's extent"));
         }
         self.events()?;
         let mut bytes = std::mem::take(&mut self.bytes);
-        encode(pixels, &mut bytes)?;
         if self.installed {
             self.conn.scene_frame_begin()?;
             self.conn.slot_update_region(SLOT, 0, 0, w, h, bytes.clone())?;

@@ -479,3 +479,37 @@ fn held_geometry_is_not_sent_again_when_only_placements_change() {
     snapshot.geometry = kept;
     assert_eq!(renderer.render(&snapshot).unwrap().uploaded_bytes, once);
 }
+
+#[test]
+fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
+    use ludus_render::device::Readback;
+    let mut renderer = renderer();
+    let (_, snapshot) = scenes().remove(1);
+    let drawn = renderer.render(&snapshot).unwrap();
+    assert!(drawn.shown.is_empty());
+    let mut expected = Vec::new();
+    ludus_render::display::encode(&drawn.colour, &mut expected).unwrap();
+    // Not one flat colour: a conversion that did nothing would pass otherwise.
+    assert!(expected.chunks_exact(4).any(|px| px != &expected[..4]));
+
+    renderer.set_readback(Readback::Shown);
+    let shown = renderer.render(&snapshot).unwrap();
+    assert!(shown.colour.is_empty() && shown.visibility.is_empty());
+    assert_eq!(shown.shown.len(), expected.len());
+    // The device's rounding of the sRGB curve may differ from the host's
+    // by one step, never more; alpha is opaque.
+    let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    // What a failure looks like, for the log: how many bytes are off and a few of them.
+    let off: Vec<(usize, u8, u8)> = shown.shown.iter().zip(&expected).enumerate()
+        .filter(|(_, (a, b))| a.abs_diff(**b) > 1).map(|(i, (a, b))| (i, *a, *b)).collect();
+    println!("shown-diff: worst {worst}, {} of {} bytes off by more than one; first (index, shown, expected): {:?}",
+             off.len(), expected.len(), &off[..off.len().min(8)]);
+    assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
+    assert!(shown.shown.chunks_exact(4).all(|px| px[3] == 255));
+
+    // And back: a check after shown frames reads everything again.
+    renderer.set_readback(Readback::Check);
+    let again = renderer.render(&snapshot).unwrap();
+    assert_eq!(again.visibility, drawn.visibility);
+    assert!(again.shown.is_empty());
+}

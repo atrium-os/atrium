@@ -329,15 +329,33 @@ fn main() -> io::Result<()> {
     };
     let mut last: Option<Vec<[f32; 4]>> = None;
     let keep = opts.contains_key("--dump-last");
+    // A frame that is only shown is read back as it is shown; one that is
+    // kept for a check or a dump, as drawn and with its visibility.
+    if display.is_some() && !keep {
+        renderer.set_readback(ludus_render::device::Readback::Shown);
+    }
+    // A bundle made for a measurement: both readbacks by turns, timed.
+    let compare = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
+        .is_some_and(|mark| mark.exists());
+    if compare && display.is_some() && !keep {
+        renderer.compare_readbacks(30);
+    }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
         }
         match display.as_mut() {
-            Some(display) => display.present(&frame.colour),
+            Some(display) if frame.shown.is_empty() => display.present(&frame.colour),
+            Some(display) => display.present_shown(&frame.shown),
             None => Ok(()),
         }
     })?;
+    if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
+        eprintln!(
+            "ludus-worker: readback-us check {checks} p10 {c10} median {c50} p90 {c90} shown {showns} p10 {s10} median {s50} p90 {s90}"
+        );
+    }
     if let (Some(path), Some(colour)) = (opts.get("--dump-last"), last) {
         let mut out = io::BufWriter::new(File::create(path)?);
         out.write_all(&width.to_le_bytes())?;
