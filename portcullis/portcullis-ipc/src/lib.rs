@@ -160,6 +160,14 @@ pub enum Request {
     Hello { version: u32 },
     /// Cheap liveness probe.
     Ping,
+    /// A service that serves each jail through that jail's own door
+    /// (`portcullis-doors`) asks for its doors. Only the service's own uid in
+    /// its own jail is answered: with [`Response::Doors`], then one
+    /// [`Response::Door`] for each jail that has one, each followed by its
+    /// listening socket (SCM_RIGHTS), and from then on a `Door` when a jail
+    /// starts and a [`Response::DoorRevoked`] before one is removed. The
+    /// connection is the subscription; the service writes nothing more on it.
+    Doors { service: String },
     /// On the connection that holds an `ExecInstance` (and only there,
     /// after `ReadyForFds`): how much memory that instance's jail uses now.
     /// Holding the connection is the authority, since only the launcher
@@ -1410,6 +1418,16 @@ pub enum Response {
     /// Handshake reply; daemon advertises its proto version.
     Hello { version: u32 },
     Pong,
+    /// [`Request::Doors`] accepted: a new set begins, and `count` doors
+    /// follow at once. Doors the service held from an earlier connection
+    /// are not in it unless sent again.
+    Doors { count: u32 },
+    /// One jail's door: the listening socket follows as one descriptor.
+    /// Whoever connects through it is in jail `jid` (named `jail`) and runs
+    /// as `uid`.
+    Door { jid: i32, uid: u32, jail: String },
+    /// The jail is going: close its door and end what was served through it.
+    DoorRevoked { jid: i32 },
     /// [`Request::InstanceUsage`]: the jail's resident memory and its
     /// smallest memory cap, in bytes; `None` where racct can't say.
     InstanceUsage { seq: u32, memory: Option<u64>, memory_cap: Option<u64> },
@@ -1754,6 +1772,12 @@ pub fn read_request<R: BufRead>(r: &mut R) -> io::Result<Request> {
 /// newline, so data (and descriptors) sent after the answer stay on the
 /// socket for [`recv_fds`].
 pub fn read_response_unbuffered<R: Read>(r: &mut R) -> io::Result<Response> {
+    read_response_bounded(r, 1 << 20)
+}
+
+/// [`read_response_unbuffered`] for a reader that expects only short
+/// answers: a line past `max` bytes is an error.
+pub fn read_response_bounded<R: Read>(r: &mut R, max: usize) -> io::Result<Response> {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {
@@ -1764,7 +1788,7 @@ pub fn read_response_unbuffered<R: Read>(r: &mut R) -> io::Result<Response> {
             break;
         }
         line.push(b[0]);
-        if line.len() > 1 << 20 {
+        if line.len() > max {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "response frame too long"));
         }
     }

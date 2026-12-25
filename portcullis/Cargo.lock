@@ -1353,6 +1353,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "portcullis-doors"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "portcullis-ipc",
+]
+
+[[package]]
 name = "portcullis-identity"
 version = "0.1.0"
 dependencies = [
