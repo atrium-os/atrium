@@ -860,9 +860,9 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         check "every worker of the launched game drew on the GPU" "$((2 + mode))" \
             "$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null |
                 grep -c 'atrium-vk-icd (amd:' || true)"
-        check "each GPU executor was a jail from the broker (uid $igpu_broker_uid), on a descriptor minted for the client's jail" \
+        check "each GPU executor was a jail from the broker (uid $igpu_broker_uid), on a descriptor minted for the client's jail with limits" \
             "$igpu_broker_uid 1 $((2 + mode)) $((2 + mode)) 0" \
-            "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c 'each worker gets a minted GPU device descriptor' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]*: device minted for jail [1-9][0-9]*$' "$output/gpu-broker-igpu.log" || true) $(grep -c 'REFUSED' "$output/gpu-broker-igpu.log" || true)"
+            "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c 'each worker gets a minted GPU device descriptor' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]*: device minted for jail [1-9][0-9]* \(1073741824 bytes, 4 queues, 2 address spaces, 4096 objects\)$' "$output/gpu-broker-igpu.log" || true) $(grep -c 'REFUSED' "$output/gpu-broker-igpu.log" || true)"
         check "the executor's jail had no GPU node while it drew" "1 0" \
             "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
         [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
