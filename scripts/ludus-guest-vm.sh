@@ -238,6 +238,10 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             chmod 555 /boot/kernel.atrium/* && rm -rf /root/igpu && echo staged' >"$evidence/igpu-stage.txt" 2>&1 ||
             gate_abort "the kernel did not reach the guest (see $evidence/igpu-stage.txt)"
         vssh 'pciconf -lv | grep -B1 -A3 -i "display\|vga"' >"$evidence/igpu-pci.txt" 2>&1 || true
+        # An image older than the CPU executor's system call class gets it
+        # from the tree; jaild reads it when the guest comes back.
+        vssh 'grep -q "^\[sysfil\.profiles\.gpu-executor\]" /etc/atrium/jaild.policy.toml || { echo; cat; } >>/etc/atrium/jaild.policy.toml' \
+            <"$stage/jail/gpu-executor.profile" || gate_abort "the guest's jaild policy could not be given the gpu-executor class"
         vssh 'nextboot -k kernel.atrium >/dev/null && (sleep 1; reboot) >/dev/null 2>&1 &' >/dev/null 2>&1 || true
         sleep 20
         tries=0

@@ -114,14 +114,6 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     install -d -o root -g wheel -m 0755 /var/db/atrium
     install -d -o atriumdev -g "$(id -gn atriumdev)" -m 0700 /var/db/atrium/atriumdev
     [ -e /etc/atrium/policy.toml ] || install -o root -g wheel -m 0644 /dev/null /etc/atrium/policy.toml
-    # A guest image older than the CPU executor's system call class gets it
-    # from the tree, before jaild reads its policy.
-    if [ -s gpu-executor.profile ] && [ -f /etc/atrium/jaild.policy.toml ] &&
-        ! grep -q '^\[sysfil\.profiles\.gpu-executor\]' /etc/atrium/jaild.policy.toml; then
-        { echo; cat gpu-executor.profile; } >>/etc/atrium/jaild.policy.toml
-        service atrium-jaild status >/dev/null 2>&1 && service atrium-jaild restart </dev/null >"$kit/restart-atrium-jaild.log" 2>&1 3>&-
-        sleep 2
-    fi
     # Installed but not started at boot: start the stack in its order.
     for service in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do
         [ -x "/usr/local/etc/rc.d/$service" ] || continue
@@ -325,6 +317,8 @@ if [ "$own" = 1 ]; then
     sysctl -n security.jail.sysfil_enabled >/dev/null 2>&1 && filtered=1
     kldstat -q -m sysfil 2>/dev/null && filtered=1
     [ "${LUDUS_GATE_DRIVER:-}" != igpu ] || filtered=1
+    [ "$filtered" = 0 ] || grep -q '^\[sysfil\.profiles\.gpu-executor\]' /etc/atrium/jaild.policy.toml ||
+        gate_abort "this guest's jaild policy has no gpu-executor class"
     [ "$filtered" = 0 ] || printf '\n[capabilities]\nsyscalls = "gpu-executor"\n' >>"$tree/atrium.toml"
     seal "$tree" "$gpu" aqueduct-gpu-worker aqueduct-gpu-host
     [ "$filtered" = 0 ] || portcullis policy grant --system "$gpu" </dev/null >"$output/install/$gpu-grant.txt" 2>&1 ||
@@ -491,6 +485,14 @@ fi
 # The ordinary way. No supervisor: limend, as its own user, starts the
 # worker for a game the person launched, and the game asks it for its scene.
 if [ "$igpu" = 1 ]; then
+    # The rule that lets the broker pass the device, as the launch broker
+    # will read it: a policy tool older than the field drops it on a rewrite.
+    if ! awk -v rule="[workers.\"$gpu_direct\"]" '$0 == rule { on = 1; next } /^\[/ { on = 0 } on && /^descriptors = 1$/ { found = 1 } END { exit !found }' "$policy"; then
+        awk -v rule="[workers.\"$gpu_direct\"]" '{ print } $0 == rule { print "descriptors = 1" }' "$policy" >"$work/policy"
+        install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+    fi
+    sed -n "/^\[workers\.\"$gpu_direct\"\]/,/^\$/p" "$policy" >"$output/igpu-rule.txt"
+    grep -q '^descriptors = 1$' "$output/igpu-rule.txt" || gate_abort "the executor's worker rule does not allow the device descriptor"
     # From here the driver's socket is served for the GPU. The broker still
     # starts every executor as a jail through Portcullis; it mints a device
     # descriptor for each client at the control node and passes it into
