@@ -20,6 +20,7 @@
  * after every queue that could reach it has stopped.
  */
 
+use super::account::{Account, Charge, Cost};
 use super::{Dev, ObjCount, check, sys};
 use core::ffi::{c_int, c_void};
 use core::pin::Pin;
@@ -83,6 +84,7 @@ impl Drop for Deferred {
 pub struct Backing {
     hw: NonNull<c_void>,
     npages: usize,
+    _charge: Charge,
     _count: ObjCount,
 }
 
@@ -107,6 +109,8 @@ pub struct Vm {
     pub busy: AtomicU32,
     /// Pages unbound while `busy`; freed once it is 0.
     deferred: SxLock<Deferred>,
+    /// On the minting client's account, if any; queues made on this VM charge it too.
+    charge: Charge,
     _count: ObjCount,
 }
 
@@ -138,6 +142,11 @@ impl Vm {
         self.vmid
     }
 
+    /// The account this VM's queues are charged to (None: made through the client node).
+    pub fn account(&self) -> Option<&Arc<Account>> {
+        self.charge.account()
+    }
+
     /// The C VM, for a copy queue's IB window (rdna2_fe_cq_new).
     pub fn hw(&self) -> *mut c_void {
         self.hw.as_ptr()
@@ -162,7 +171,8 @@ impl Vm {
 }
 
 /// VM_CREATE: a new VM fd.
-pub fn create_fd(dev: Dev) -> Result<c_int> {
+pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
+    let charge = Charge::take(acct, Cost { bytes: 0, queues: 0, vms: 1, objs: 1 })?;
     let mut err: c_int = 0;
     // SAFETY: plain call; NULL with err set on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_vm_new(dev.raw(), &mut err) })
@@ -185,6 +195,7 @@ pub fn create_fd(dev: Dev) -> Result<c_int> {
             arena,
             busy: AtomicU32::new(0),
             deferred: SxLock::new(Deferred::new()),
+            charge,
             _count: ObjCount::new(dev, sys::RDNA2_FE_VM as u32),
         },
         M_WAITOK,
@@ -409,7 +420,7 @@ impl BoFile {
 /// BO_ALLOC: system pages, always CPU-mappable (the iGPU's carve-out is the
 /// kernel's). On this APU device memory is system memory, so `BO_VRAM` and
 /// `BO_CPU_ACCESS` are accepted and give the same pages; `BO_DCC` is not.
-pub fn bo_create_fd(dev: Dev, size: u64, flags: u32) -> Result<c_int> {
+pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32) -> Result<c_int> {
     const OK: u32 = (sys::ATRIUM_GPU_BO_VRAM | sys::ATRIUM_GPU_BO_CPU_ACCESS) as u32;
     if flags & !OK != 0 {
         return Err(EINVAL);
@@ -419,9 +430,12 @@ pub fn bo_create_fd(dev: Dev, size: u64, flags: u32) -> Result<c_int> {
         return Err(EINVAL);
     }
     let npages = size.div_ceil(PAGE_SIZE) as usize;
+    // Charged before the pages are wired; the pages carry the charge, so it
+    // lasts as long as any VM still holds them.
+    let charge = Charge::take(acct, Cost { bytes: npages as u64 * PAGE_SIZE, queues: 0, vms: 0, objs: 1 })?;
     // SAFETY: plain call; NULL on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_bo_new(dev.raw(), npages) }).ok_or(ENOMEM)?;
-    let pages = Arc::new(Backing { hw, npages, _count: ObjCount::new(dev, sys::RDNA2_FE_BO as u32) }, M_WAITOK);
+    let pages = Arc::new(Backing { hw, npages, _charge: charge, _count: ObjCount::new(dev, sys::RDNA2_FE_BO as u32) }, M_WAITOK);
     let bo = Box::new(
         BoFile {
             dev,

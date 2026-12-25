@@ -30,6 +30,47 @@ use columen_hal::registers::{self, USER_END};
 use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
 use columen_hal::{apic, legacy, syscall};
 
+/// What an entry asks of the hardware of the core it came on, beyond
+/// what the kernel proper asks of it ([`Hardware`]): the time, the
+/// registers of the thread that entered, the interrupt controller's
+/// end of an interrupt, and two things read for the calls about
+/// devices. A core's [`Machine`] is one; a test may put a hardware of
+/// its own under the same entries.
+pub trait Enters: Hardware {
+    /// The kernel's count of time now ([`Machine::time`]).
+    fn time(&self) -> u64;
+    /// The registers of the thread that entered, while they are
+    /// nowhere else ([`Machine::registers_mut`]).
+    fn registers_mut(&mut self) -> Option<&mut Registers>;
+    /// The interrupt this core took was handled
+    /// ([`Machine::handled`]).
+    fn handled(&mut self);
+    /// Whether what stands between the devices of `group` and the
+    /// others reads as it did at boot ([`Machine::path_stands`]).
+    fn path_stands(&mut self, group: u16) -> bool;
+    /// The newest record number every IOMMU has answered
+    /// ([`Machine::answered`]).
+    fn answered(&self) -> u64;
+}
+
+impl<C: Cpu> Enters for Machine<C> {
+    fn time(&self) -> u64 {
+        Machine::time(self)
+    }
+    fn registers_mut(&mut self) -> Option<&mut Registers> {
+        Machine::registers_mut(self)
+    }
+    fn handled(&mut self) {
+        Machine::handled(self);
+    }
+    fn path_stands(&mut self, group: u16) -> bool {
+        Machine::path_stands(self, group)
+    }
+    fn answered(&self) -> u64 {
+        Machine::answered(self)
+    }
+}
+
 /// Why a thread cannot go on as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
@@ -155,9 +196,9 @@ fn report(why: Why, at: u64) -> columen_core::Message {
 ///
 /// # Errors
 /// A fault of the kernel's own: the machine stops.
-pub fn faulted<M: Mem, C: Cpu>(
+pub fn faulted<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     why: Why,
 ) -> Result<Reported, Fault> {
@@ -890,9 +931,9 @@ fn make<M: Mem, H: Hardware>(
 ///
 /// # Errors
 /// A fault of the kernel's own: the machine stops.
-pub fn entered<M: Mem, C: Cpu>(
+pub fn entered<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     cores: u32,
     entry: Entry,
@@ -995,7 +1036,7 @@ pub fn entered<M: Mem, C: Cpu>(
                 &registers,
                 &mut other,
                 (&mut unknown, &mut yields, &mut replied, &mut late),
-                |hw: &mut Machine<C>, group| hw.path_stands(group),
+                |hw: &mut H, group| hw.path_stands(group),
                 &mut word,
             ),
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
@@ -1026,9 +1067,9 @@ pub fn entered<M: Mem, C: Cpu>(
 /// core goes back to (kernel spec §8.2): the interrupt was a device's,
 /// another core's or the clock's, and a thread that is interrupted
 /// often would otherwise pay for its neighbours.
-fn interrupted<M: Mem, C: Cpu>(
+fn interrupted<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     began: u64,
     vector: Option<u8>,
@@ -1060,9 +1101,9 @@ enum Looked {
 /// A call that took something away has returned when every core has
 /// forgotten it. This core answers the records for those that have
 /// not started, for as long as that alone can end the wait.
-fn look<M: Mem, C: Cpu>(
+fn look<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     cores: u32,
 ) -> Result<Looked, Fault> {
@@ -1093,9 +1134,9 @@ fn look<M: Mem, C: Cpu>(
 ///
 /// # Errors
 /// A fault of the kernel's own: the machine stops.
-pub fn waited<M: Mem, C: Cpu>(
+pub fn waited<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     cores: u32,
     pending: Pending,
@@ -1113,9 +1154,9 @@ pub fn waited<M: Mem, C: Cpu>(
 }
 
 /// Where a call that has returned leaves the thread and the core.
-fn answer<M: Mem, C: Cpu>(
+fn answer<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     ran: Result<Ran, Error>,
     pending: Pending,
@@ -1199,9 +1240,9 @@ fn answer<M: Mem, C: Cpu>(
 /// if it runs nothing, a thread that is put on the core gets the
 /// answer it waited for, and the cores with something new to run
 /// are told. What the core runs then need not be what called.
-fn settled<M: Mem, C: Cpu>(
+fn settled<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
-    hw: &mut Machine<C>,
+    hw: &mut H,
     core: u32,
     yields: bool,
 ) -> Result<Went, Fault> {

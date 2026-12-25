@@ -1255,6 +1255,44 @@ nothing, and a non-owner can't open the node. Gate 10/10 and Ludus both runs
 on the new module. RDNA4 has the same rule (rs/ioctl.rs `may_mint`), built,
 not run on the R9700.
 
+**What one minted client may hold.** A minted fd goes to a jailed executor
+running an app's work, so it is bounded by itself (`fe/account.rs`): every
+BO page, queue, VM and object made through it, or through a VM made through
+it, is charged to that fd's account and refunded when the object is freed
+(the charge outlives the client fd). Over a limit the call fails `EDQUOT`.
+With a zero quota the limits are 1 GiB of BO pages, 8 of the 32 queue slots,
+4 of the 15 VMIDs and 4096 objects. A broker may ask other limits in
+`CLIENT_OPEN`'s quota: `system_bytes` + `vram_bytes` (one pool on the APU),
+`max_queues` (at most 32), `max_vms` (at most 15) and `max_syncobjs`, which
+here caps all objects (at most 65536). `va_bytes` and `max_inflight` are
+refused with `EOPNOTSUPP`. `jail_id` is the app's jail; mints for one jail do
+not yet share an account. The client node itself is not charged (only root
+and the compositor's jail open it). Checked on the iGPU
+(docs/igpu-runs/igpu-20261225T080932Z): on the old module one minted fd took
+15 VMs and 15 queues (the 16th hung a queue slot and forced a reset) and 2
+GiB of BOs; on the new one it stops at 4 VMs, 8 queues and 1 GiB with
+`EDQUOT`, an asked quota (8 MiB, 2 queues, 1 VM, 6 objects) holds, a freed
+BO is refunded, and asking 33 queues is refused. `tests/si_quota.c` is the
+standalone form for a gate: on `ATRIUM_GPU_DEVICE_FD` it exits 0 only when
+VMs, queues and 64 MiB BOs all stop at `EDQUOT`. Gate 10/10 and Ludus both
+runs pass on the new module.
+
+**A client IB is unprivileged.** The kernel writes the only
+`INDIRECT_BUFFER` on the ring (`rdna2_pkt_ib`, opcode 0x3F): `VALID`, size
+and VMID, never bit 31 (`PRIV`); the client gives only the IB's VA and size.
+`tests/si_privreg.c` checks it on the GPU: a client IB writes
+`SDMA0_PUB_DUMMY_REG0` (a dummy register, high 16 bits kept) by
+`WRITE_DATA` to a register, then from a nested IB that sets `PRIV` itself.
+The register is read through the root-only sysctl
+`dev.atrium_gpu_amd_rdna2.N.priv_canary` (root's write shows a landed write
+would be seen). On the iGPU, through the client node and a minted fd: both
+IBs ran up to the write, the CP stopped there, the write never landed, and
+the submission failed `EIO`. **Open:** the CP stalls the queue, so each
+attempt costs a GFX reset, and three in 60 s make the driver give up on
+the GPU until detach: a hostile client can turn the GPU off for everyone.
+Next: enable `PRIV_REG_INT`/`PRIV_INSTR_INT` and reset only the offending
+queue, as for a VM fault, and charge resets to the client.
+
 **The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
 the RT gate, benches and traces) through the Khronos loader on the iGPU, one
 broker (`exs.sh`, logs in igpu-20261225T073458Z/exs): 35 pass. Refused with

@@ -12,6 +12,7 @@
  * answers exactly what the client node does.
  */
 
+use super::account::{self, Account, Cost};
 use super::syncobj::{self, SyncObj};
 use super::vm::{self, BoFile, Vm};
 use super::{Dev, ObjCount, sys};
@@ -22,6 +23,7 @@ use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
 use kpi::kobj::AsCType;
 use kpi::prelude::*;
+use kpi::sync::arc::Arc;
 use kpi::usercopy::{AsBytes, FromBytes, IoctlData, UserSlice};
 
 /// The ioctl argument structs: plain integers with no padding, so any bytes are a valid
@@ -116,13 +118,15 @@ pub unsafe extern "C" fn rdna2_rs_ioctl(
     let dev = Dev(unsafe { sys::rdna2_fe_cdev_softc(cdev) });
     // SAFETY: the kernel's argument buffer for this command.
     let mut d = unsafe { IoctlData::from_raw(cmd, data) };
-    device_ioctl(dev, cmd, &mut d)
+    device_ioctl(dev, None, cmd, &mut d)
 }
 
-/// A minted client: the device, for whoever holds the fd. It counts as an open
-/// object, so the module will not detach under it.
+/// A minted client: the device, for whoever holds the fd, with what it may
+/// hold at once (`acct`). It counts as an open object, so the module will not
+/// detach under it.
 pub struct ClientFile {
     dev: Dev,
+    acct: Arc<Account>,
     _count: ObjCount,
 }
 
@@ -147,7 +151,7 @@ unsafe extern "C" fn client_file_ioctl(
     let cf = unsafe { &*(*fp).f_data.cast::<ClientFile>() };
     // SAFETY: the kernel's argument buffer for this command.
     let mut d = unsafe { IoctlData::from_raw(com, data.cast()) };
-    device_ioctl(cf.dev, com, &mut d)
+    device_ioctl(cf.dev, Some(&cf.acct), com, &mut d)
 }
 
 /// # Safety
@@ -191,8 +195,11 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
     }
 }
 
-/// CLIENT_OPEN: a new minted device fd. This module keeps no per-jail quotas or
-/// scheduler weights yet, so a request for either is refused rather than ignored.
+/// CLIENT_OPEN: a new minted device fd with its own account (fe/account.rs):
+/// the quota's fields, or the defaults where a field is 0. `jail_id` is the
+/// app's jail for accounting; each minted fd is bounded by itself. Scheduler
+/// weights, VA and in-flight caps are not kept here yet, so a request for
+/// them is refused rather than ignored.
 fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
     if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>() || a.jail_id < 0 || a._pad != 0 {
         return Err(EINVAL);
@@ -202,28 +209,39 @@ fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
         return Err(EINVAL);
     }
     let q = &a.quota;
-    let quota_asked = q.vram_bytes | q.system_bytes | q.va_bytes != 0
-        || q.max_vms | q.max_queues | q.max_syncobjs | q.max_inflight != 0;
     // No user-mode queues or perf counters here; the default weight (0 or 100) only.
-    if a.flags != 0 || quota_asked || (a.sched_weight != 0 && a.sched_weight != 100) {
+    if a.flags != 0 || q.va_bytes != 0 || q.max_inflight != 0 || (a.sched_weight != 0 && a.sched_weight != 100) {
         return Err(EOPNOTSUPP);
     }
-    let cf = Box::new(ClientFile { dev, _count: ObjCount::new(dev, sys::RDNA2_FE_CLIENT as u32) }, M_WAITOK);
+    // Device memory is system memory on this APU: the two byte caps are one pool.
+    let bytes = q.vram_bytes.checked_add(q.system_bytes).ok_or(EINVAL)?;
+    let or = |v: u64, def: u64| if v == 0 { def } else { v };
+    let max = Cost {
+        bytes: or(bytes, account::DEF_BYTES),
+        queues: or(q.max_queues as u64, account::DEF_QUEUES),
+        vms: or(q.max_vms as u64, account::DEF_VMS),
+        objs: or(q.max_syncobjs as u64, account::DEF_OBJS),
+    };
+    if max.queues > account::MAX_QUEUES || max.vms > account::MAX_VMS || max.objs > account::MAX_OBJS {
+        return Err(EINVAL);
+    }
+    let acct = Arc::new(Account::new(max), M_WAITOK);
+    let cf = Box::new(ClientFile { dev, acct, _count: ObjCount::new(dev, sys::RDNA2_FE_CLIENT as u32) }, M_WAITOK);
     a.out_device_fd = kfile::install(cf, (bindings::FREAD | bindings::FWRITE) as c_int)?;
     Ok(())
 }
 
 /// The client node's calls, for the node itself and for a minted client fd.
-fn device_ioctl(dev: Dev, cmd: u_long, d: &mut IoctlData<'_>) -> c_int {
+fn device_ioctl(dev: Dev, acct: Option<&Arc<Account>>, cmd: u_long, d: &mut IoctlData<'_>) -> c_int {
     match cmd {
         sys::RDNA2_RS_IOC_VM_CREATE => with_arg(d, |a: &mut sys::atrium_gpu_vm_create| {
             if a.pad != 0 {
                 return EINVAL.as_c_type();
             }
-            new_fd(vm::create_fd(dev), &mut a.out_fd)
+            new_fd(vm::create_fd(dev, acct), &mut a.out_fd)
         }),
         sys::RDNA2_RS_IOC_BO_ALLOC => with_arg(d, |a: &mut sys::atrium_gpu_bo_alloc| {
-            new_fd(vm::bo_create_fd(dev, a.size, a.flags), &mut a.bo_fd)
+            new_fd(vm::bo_create_fd(dev, acct, a.size, a.flags), &mut a.bo_fd)
         }),
         sys::RDNA2_RS_IOC_VM_BIND => with_arg(d, |a: &mut sys::atrium_gpu_vm_bind| {
             errno(bind(dev, a.vm_fd, a.bo_fd, a.va, 0).map(|va| a.va = va))
@@ -243,7 +261,7 @@ fn device_ioctl(dev: Dev, cmd: u_long, d: &mut IoctlData<'_>) -> c_int {
         sys::RDNA2_RS_IOC_BO_WRITE => with_arg(d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, true))),
         sys::RDNA2_RS_IOC_BO_READ => with_arg(d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, false))),
         sys::RDNA2_RS_IOC_SYNCOBJ_CREATE => with_arg(d, |a: &mut sys::atrium_gpu_syncobj_create| {
-            new_fd(syncobj::create_fd(dev), &mut a.out_fd)
+            new_fd(syncobj::create_fd(dev, acct), &mut a.out_fd)
         }),
         sys::RDNA2_RS_IOC_SYNCOBJ_SIGNAL => with_arg(d, |a: &mut sys::atrium_gpu_syncobj_op| {
             errno(syncobj_get(dev, a.syncobj_fd).map(|so| so.signal(a.value)))

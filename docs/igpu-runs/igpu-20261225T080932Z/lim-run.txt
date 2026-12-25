@@ -1,0 +1,44 @@
+##### OLD MODULE
+module /boot/atrium/atrium_gpu_amd_rdna2.ko
+default: vms 15 then Device busy
+default: queues 15 then Operation timed out
+default: 256MiB BOs 8 then Unknown error: -43
+default: after freeing one, a BO ok
+mint: Operation not supported
+limprobe exit 1
+SKIP: no dev.atrium_gpu_amd_rdna2.0.priv_canary_reg (No such file or directory)
+si-privreg exit 2
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 4 would not drain before programming; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 16 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 290 ms (reset 1); unlanded work fails with EIO, queues run on
+unloaded
+##### NEW MODULE
+module /boot/atrium/rdna2-lim.ko
+default: vms 4 then EDQUOT
+default: queues 8 then EDQUOT
+default: 256MiB BOs 4 then EDQUOT
+default: after freeing one, a BO ok
+asked: vm ok, second vm EDQUOT
+asked: queues 2 then EDQUOT
+asked: 4MiB BOs 2 then EDQUOT
+asked: syncobjs 1 then EDQUOT (objects cap 6: vm + 2 queues + 2 BOs)
+client node: vms 8 (not charged; VMIDs run out first) then Unknown error: -35
+mint: Invalid argument
+asking 33 queues: refused
+limprobe exit 0
+SKIP: canary not writable by root (0xc0f0000)
+si-privreg exit 2
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 16 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 290 ms (reset 1); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+unloaded

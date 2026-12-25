@@ -17,6 +17,7 @@
  * KM ring, TMR, microcode and RLC autoload (rdna2_psp.c).
  */
 #include "rdna2.h"
+#include "rdna2_gc.h"
 
 #include <sys/sysctl.h>
 
@@ -353,6 +354,44 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/*
+ * priv_canary: SDMA0_PUB_DUMMY_REG0, a dummy register outside every range a
+ * client IB may write. Read it; root may write it, to show a landed write
+ * would be seen. The client-privilege check (si_privreg) has an IB write it
+ * and reads it back here: the value must not change.
+ */
+#define PRIV_CANARY	0x0051		/* GC segment 0 */
+
+static int
+priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = gc_r(sc, PRIV_CANARY);
+	rdna2_gfx_put(sc);
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	rdna2_gfx_get(sc);
+	gc_w(sc, PRIV_CANARY, v);
+	rdna2_gfx_put(sc);
+	return (0);
+}
+
+static int
+priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = sc->ip.gc.base[0] + PRIV_CANARY;	/* absolute dword */
+
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 static int
 gfxoff_probe_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -494,6 +533,15 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    priv_canary_sysctl, "IU", "a dummy register no client IB may "
+	    "write (root may)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
+	    0, priv_canary_reg_sysctl, "IU", "its absolute dword offset");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
