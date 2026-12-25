@@ -1,0 +1,123 @@
+=== gate
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+R32G32B32A32_UINT 65x65 render, texelFetch: texel (0, 0) comp 1 = 0x300000b (want 0x100000b); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 65x65 render, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x200000b); that value belongs at None
+R32G32B32A32_UINT 65x65 render, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x300000b); that value belongs at None
+R32G32B32A32_UINT 65x65 render, texelFetch: texel (1, 0) comp 1 = 0x300000e (want 0x100000e); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 65x65 render, texelFetch: 4225 of 16900 values exact
+R32G32B32A32_UINT 65x65: WRONG
+R32G32B32A32_UINT 513x65 upload, texelFetch: texel (0, 0) comp 1 = 0x10570000 (want 0x12570000); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 513x65 upload, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x11570000); that value belongs at None
+R32G32B32A32_UINT 513x65 upload, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x10570000); that value belongs at None
+R32G32B32A32_UINT 513x65 upload, texelFetch: texel (1, 0) comp 1 = 0x10570001 (want 0x12570001); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 513x65 upload, texelFetch: 33345 of 133380 values exact
+R32G32B32A32_UINT 513x65 render, texelFetch: texel (0, 0) comp 1 = 0x300000b (want 0x100000b); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 513x65 render, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x200000b); that value belongs at None
+R32G32B32A32_UINT 513x65 render, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x300000b); that value belongs at None
+R32G32B32A32_UINT 513x65 render, texelFetch: texel (1, 0) comp 1 = 0x300000e (want 0x100000e); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 513x65 render, texelFetch: 33345 of 133380 values exact
+R32G32B32A32_UINT 513x65: WRONG
+R32G32B32A32_UINT 65x33 upload, texelFetch: texel (0, 0) comp 1 = 0x10570000 (want 0x12570000); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 65x33 upload, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x11570000); that value belongs at None
+R32G32B32A32_UINT 65x33 upload, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x10570000); that value belongs at None
+R32G32B32A32_UINT 65x33 upload, texelFetch: texel (1, 0) comp 1 = 0x10570001 (want 0x12570001); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 65x33 upload, texelFetch: 2145 of 8580 values exact
+R32G32B32A32_UINT 65x33 render, texelFetch: texel (0, 0) comp 1 = 0x300000b (want 0x100000b); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 65x33 render, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x200000b); that value belongs at None
+R32G32B32A32_UINT 65x33 render, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x300000b); that value belongs at None
+R32G32B32A32_UINT 65x33 render, texelFetch: texel (1, 0) comp 1 = 0x300000e (want 0x100000e); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 65x33 render, texelFetch: 2145 of 8580 values exact
+R32G32B32A32_UINT 65x33: WRONG
+R32G32B32A32_UINT 513x7 upload, texelFetch: texel (0, 0) comp 1 = 0x10570000 (want 0x12570000); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 513x7 upload, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x11570000); that value belongs at None
+R32G32B32A32_UINT 513x7 upload, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x10570000); that value belongs at None
+R32G32B32A32_UINT 513x7 upload, texelFetch: texel (1, 0) comp 1 = 0x10570001 (want 0x12570001); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 513x7 upload, texelFetch: 3591 of 14364 values exact
+R32G32B32A32_UINT 513x7 render, texelFetch: texel (0, 0) comp 1 = 0x300000b (want 0x100000b); that value belongs at Some((0, 0))
+R32G32B32A32_UINT 513x7 render, texelFetch: texel (0, 0) comp 2 = 0xeeeeeeee (want 0x200000b); that value belongs at None
+R32G32B32A32_UINT 513x7 render, texelFetch: texel (0, 0) comp 3 = 0xeeeeeeee (want 0x300000b); that value belongs at None
+R32G32B32A32_UINT 513x7 render, texelFetch: texel (1, 0) comp 1 = 0x300000e (want 0x100000e); that value belongs at Some((1, 0))
+R32G32B32A32_UINT 513x7 render, texelFetch: 3591 of 14364 values exact
+R32G32B32A32_UINT 513x7: WRONG
+FAIL: 924146 values wrong
+tiled_colour exit 0
+-- swizzles (format usage swizzle):
+   2 format 101 usage 0x15: swizzle 0
+   9 format 101 usage 0x40000007: swizzle 27
+   3 format 101 usage 0x40000015: swizzle 27
+   6 format 101 usage 0x7: swizzle 0
+   5 format 107 usage 0x15: swizzle 0
+  15 format 107 usage 0x7: swizzle 0
+   5 format 13 usage 0x15: swizzle 0
+  15 format 13 usage 0x7: swizzle 0
+   5 format 74 usage 0x15: swizzle 0
+  15 format 74 usage 0x7: swizzle 0
+   2 format 98 usage 0x15: swizzle 0
+   9 format 98 usage 0x40000007: swizzle 27
+   3 format 98 usage 0x40000015: swizzle 27
+   6 format 98 usage 0x7: swizzle 0
+ludus still640-1 exit 0 frame-us 80 24214 26057 111737 111737 draw-us 80 23731 25586 111291 111291 show-us 80 485 627 706 706 
+   game+worker cpu:         2.24 real         0.86 user         0.14 sys  broker+executor cpu before/after: 0:00.00  / 0:00.00 0:00.88 
+ludus still320-1 exit 0 frame-us 80 9381 10803 211664 211664 draw-us 80 9350 10754 211645 211645 show-us 80 25 41 152 152 
+   game+worker cpu:         1.17 real         0.20 user         0.02 sys  broker+executor cpu before/after: 0:00.00 0:00.92  / 0:00.00 0:00.36 
+ludus still640-2 exit 0 frame-us 80 23796 25191 355518 355518 draw-us 80 23313 24687 355086 355086 show-us 80 465 544 587 587 
+   game+worker cpu:         2.41 real         0.86 user         0.09 sys  broker+executor cpu before/after: 0:00.00 0:00.36  / 0:00.00 0:00.79 
+ludus still320-2 exit 0 frame-us 80 9467 10249 320155 320155 draw-us 80 9436 10186 320136 320136 show-us 80 28 43 73 73 
+   game+worker cpu:         1.19 real         0.19 user         0.02 sys  broker+executor cpu before/after: 0:00.00 0:00.79  / 0:00.00 0:00.27 
+ludus prof640 exit 0 frame-us 80 25387 26701 181652 181652 draw-us 80 24816 26277 181260 181260 show-us 80 500 620 639 639 
+   game+worker cpu:         2.39 real         0.89 user         0.10 sys  broker+executor cpu before/after: 0:00.00 0:00.28  / 0:00.00 0:00.87 
+ludus prof320 exit 0 frame-us 80 10451 11359 163468 163468 draw-us 80 10414 11313 163445 163445 show-us 80 39 72 88 88 
+   game+worker cpu:         1.16 real         0.20 user         0.07 sys  broker+executor cpu before/after: 0:00.00 0:00.88  / 0:00.01 0:00.30 
+ludus pushedprof640 exit 0 frame-us 179 24717 26431 28679 181584 draw-us 179 24212 25988 28097 181163 show-us 179 493 582 657 684 
+   game+worker cpu:         4.83 real         1.87 user         0.31 sys  broker+executor cpu before/after: 0:00.01 0:00.31  / 0:00.01 0:01.63 
+ludus repeat640 exit 0 frame-us 80 26147 43574 172360 172360 draw-us 80 25540 42216 138075 138075 show-us 80 524 650 141679 141679 
+   game+worker cpu:         2.58 real         0.98 user         0.13 sys  broker+executor cpu before/after: 0:00.01 0:01.65  / 0:00.01 0:00.87 
+ludus repeatpushed640 exit 0 frame-us 179 24475 27360 150698 184149 draw-us 179 23991 26347 27662 183702 show-us 179 474 621 124784 126298 
+   game+worker cpu:         5.17 real         2.01 user         0.30 sys  broker+executor cpu before/after: 0:00.01 0:00.87  / 0:00.01 0:01.76 
+/root/ludus/repeat640.log:REPEAT version=50 redraws=5 differing=5 worst_pixels=196
+/root/ludus/repeatpushed640.log:REPEAT version=50 redraws=5 differing=5 worst_pixels=188
+/root/ludus/repeatpushed640.log:REPEAT version=100 redraws=5 differing=5 worst_pixels=142
+/root/ludus/repeatpushed640.log:REPEAT version=150 redraws=5 differing=5 worst_pixels=203
+--- prof640
+PROF readback+convert us=16647 uploaded=0
+PROF frame us=25229
+PROF present version=6 draw_us=25231
+PROF pass shadow=true draws=8 record_us=19 submit_us=5839 wait_us=1 gpu_us=5602.2
+PROF pass shadow=false draws=8 record_us=26 submit_us=2131 wait_us=0 gpu_us=1886.0
+PROF read bytes=3686400 us=11966
+PROF read bytes=1843200 us=5047
+PROF readback+convert us=17761 uploaded=0
+PROF frame us=25924
+PROF present version=7 draw_us=25926
+PROF pass shadow=true draws=8 record_us=16 submit_us=5565 wait_us=2 gpu_us=5351.6
+PROF pass shadow=false draws=8 record_us=28 submit_us=2078 wait_us=1 gpu_us=1915.5
+PROF read bytes=3686400 us=10843
+--- prof320
+PROF readback+convert us=3567 uploaded=0
+PROF frame us=10011
+PROF present version=6 draw_us=10012
+PROF pass shadow=true draws=8 record_us=12 submit_us=5857 wait_us=1 gpu_us=5683.3
+PROF pass shadow=false draws=8 record_us=34 submit_us=900 wait_us=0 gpu_us=658.2
+PROF read bytes=921600 us=2406
+PROF read bytes=460800 us=1245
+PROF readback+convert us=3757 uploaded=0
+PROF frame us=10686
+PROF present version=7 draw_us=10687
+PROF pass shadow=true draws=8 record_us=13 submit_us=5615 wait_us=1 gpu_us=5436.3
+PROF pass shadow=false draws=8 record_us=29 submit_us=742 wait_us=1 gpu_us=559.6
+PROF read bytes=921600 us=2916
+--- pushedprof640
+PROF readback+convert us=17101 uploaded=0
+PROF frame us=25065
+PROF present version=6 draw_us=25066
+PROF pass shadow=true draws=8 record_us=18 submit_us=5654 wait_us=2 gpu_us=5446.8
+PROF pass shadow=false draws=8 record_us=31 submit_us=2030 wait_us=0 gpu_us=1877.0
+PROF read bytes=3686400 us=11629
+PROF read bytes=1843200 us=4843
+PROF readback+convert us=17326 uploaded=0
+PROF frame us=25190
+PROF present version=7 draw_us=25191
+PROF pass shadow=true draws=8 record_us=18 submit_us=5505 wait_us=1 gpu_us=5321.3
+PROF pass shadow=false draws=8 record_us=20 submit_us=1895 wait_us=0 gpu_us=1742.7
+PROF read bytes=3686400 us=10850
+unloaded

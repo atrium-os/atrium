@@ -1,0 +1,197 @@
+diff --git a/ludus-render/src/scene.rs b/ludus-render/src/scene.rs
+index da2d14318..1458c3f5c 100644
+--- a/ludus-render/src/scene.rs
++++ b/ludus-render/src/scene.rs
+@@ -296,6 +296,15 @@ impl<D: Device> Renderer<D> {
+     }
+ 
+     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
++        let t0 = std::time::Instant::now();
++        let r = self.render_inner(snapshot);
++        if crate::vulkan::prof_on() {
++            eprintln!("PROF frame us={}", t0.elapsed().as_micros());
++        }
++        r
++    }
++
++    fn render_inner(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+         self.frame += 1;
+         let clip = clip_from_world(&snapshot.camera)?;
+         let eye = snapshot.camera.origin;
+@@ -465,6 +474,7 @@ impl<D: Device> Renderer<D> {
+             keep
+         });
+         result?;
++        let t_conv = std::time::Instant::now();
+         let colour = self.device.read_colour()?;
+         let visibility = self
+             .device
+@@ -472,6 +482,9 @@ impl<D: Device> Renderer<D> {
+             .into_iter()
+             .map(|[id, distance]| id.checked_sub(1).map(|i| (i, f32::from_bits(distance))))
+             .collect();
++        if crate::vulkan::prof_on() {
++            eprintln!("PROF readback+convert us={} uploaded={uploaded}", t_conv.elapsed().as_micros());
++        }
+         Ok(Frame { colour, visibility, uploaded_bytes: uploaded })
+     }
+ }
+diff --git a/ludus-render/src/vulkan.rs b/ludus-render/src/vulkan.rs
+index 11ecfa552..0e638e344 100644
+--- a/ludus-render/src/vulkan.rs
++++ b/ludus-render/src/vulkan.rs
+@@ -103,6 +103,13 @@ pub struct Vulkan {
+     next_id: u32,
+     /// Whether a pass has completed, so that there is something to read.
+     rendered: bool,
++    prof_qp: vk::QueryPool,
++    prof_period: f32,
++}
++
++pub fn prof_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LUDUS_PROF").is_some())
+ }
+ 
+ impl Vulkan {
+@@ -150,6 +157,7 @@ impl Vulkan {
+         let queue = unsafe { device.get_device_queue(family, 0) };
+         // SAFETY: `physical` belongs to `instance`.
+         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
++        let instance_period = unsafe { instance.get_physical_device_properties(physical) }.limits.timestamp_period;
+ 
+         // From here every handle lives in `this`, whose drop releases
+         // whatever was created before a failure; null handles are skipped.
+@@ -187,6 +195,8 @@ impl Vulkan {
+             pipelines: HashMap::new(),
+             next_id: 1,
+             rendered: false,
++            prof_qp: vk::QueryPool::null(),
++            prof_period: unsafe { instance_period },
+         };
+         this.build_target(family)?;
+         Ok(this)
+@@ -851,6 +861,17 @@ impl Vulkan {
+                 height: self.extent.height,
+                 depth: 1,
+             });
++        let t_rec = std::time::Instant::now();
++        if prof_on() && self.prof_qp == vk::QueryPool::null() {
++            self.prof_qp = unsafe {
++                self.device.create_query_pool(
++                    &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2),
++                    None,
++                )
++            }
++            .unwrap_or(vk::QueryPool::null());
++        }
++        let qp = self.prof_qp;
+         let (device, commands) = (&self.device, self.commands);
+         // SAFETY: every handle recorded belongs to this device and stays
+         // alive until the fence below signals: the caller checked each draw's
+@@ -864,6 +885,10 @@ impl Vulkan {
+             device
+                 .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())
+                 .map_err(failed("begin commands"))?;
++            if qp != vk::QueryPool::null() {
++                device.cmd_reset_query_pool(commands, qp, 0, 2);
++                device.cmd_write_timestamp(commands, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
++            }
+             device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
+             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
+             device.cmd_set_viewport(commands, 0, &[viewport]);
+@@ -922,14 +947,39 @@ impl Vulkan {
+                     );
+                 }
+             }
++            if qp != vk::QueryPool::null() {
++                device.cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1);
++            }
+             device.end_command_buffer(commands).map_err(failed("end commands"))?;
++            let t_sub = std::time::Instant::now();
+             let buffers = [commands];
+             let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
+             device.reset_fences(&[self.fence]).map_err(failed("reset fence"))?;
+             device.queue_submit(self.queue, &submit, self.fence).map_err(failed("submit"))?;
++            let t_wait = std::time::Instant::now();
+             device
+                 .wait_for_fences(&[self.fence], true, PASS_TIMEOUT_NS)
+                 .map_err(failed("wait for the pass"))?;
++            let t_done = std::time::Instant::now();
++            if prof_on() {
++                let mut ts = [0u64; 2];
++                let gpu = if qp != vk::QueryPool::null()
++                    && device.get_query_pool_results(qp, 0, &mut ts, vk::QueryResultFlags::TYPE_64).is_ok()
++                {
++                    ts[1].wrapping_sub(ts[0]) as f64 * f64::from(self.prof_period) / 1000.0
++                } else {
++                    -1.0
++                };
++                eprintln!(
++                    "PROF pass shadow={} draws={} record_us={} submit_us={} wait_us={} gpu_us={:.1}",
++                    pipeline.shadow,
++                    pass.draws.len(),
++                    (t_sub - t_rec).as_micros(),
++                    (t_wait - t_sub).as_micros(),
++                    (t_done - t_wait).as_micros(),
++                    gpu
++                );
++            }
+         }
+         Ok(())
+     }
+@@ -940,6 +990,7 @@ impl Vulkan {
+             return Err(Error::Invalid("nothing rendered"));
+         }
+         let bytes = usize::try_from(from.bytes).map_err(|_| Error::Invalid("readback size"))?;
++        let t0 = std::time::Instant::now();
+         let mut words = vec![0u32; bytes / 4];
+         // SAFETY: the memory is host-visible, `from.bytes` long and not
+         // mapped elsewhere; the pass that wrote it has completed. The copy
+@@ -956,6 +1007,9 @@ impl Vulkan {
+             );
+             self.device.unmap_memory(from.memory);
+         }
++        if prof_on() {
++            eprintln!("PROF read bytes={bytes} us={}", t0.elapsed().as_micros());
++        }
+         Ok(words.into_iter().map(u32::from_le).collect())
+     }
+ }
+diff --git a/ludus-render/src/worker.rs b/ludus-render/src/worker.rs
+index b221701af..afd7c02d2 100644
+--- a/ludus-render/src/worker.rs
++++ b/ludus-render/src/worker.rs
+@@ -132,6 +132,32 @@ fn present<D: Device>(
+         Err(Error::Unsupported(_) | Error::Invalid(_)) => return Ok(()),
+     };
+     let drawn = began.elapsed();
++    if crate::vulkan::prof_on() {
++        eprintln!("PROF present version={version} draw_us={}", drawn.as_micros());
++    }
++    if let Some(n) = std::env::var("LUDUS_REPEAT").ok().and_then(|v| v.parse::<u32>().ok()) {
++        static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++        // Every 50th frame, draw the same snapshot n more times.
++        if DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 50 == 49 {
++            let mut differ = 0usize;
++            let mut worst = 0usize;
++            for _ in 0..n {
++                let again = renderer.render(&snapshot).map_err(|e| io::Error::other(format!("{e:?}")))?;
++                let d = again
++                    .colour
++                    .iter()
++                    .zip(&frame.colour)
++                    .filter(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits))
++                    .count();
++                let v = again.visibility != frame.visibility;
++                if d != 0 || v {
++                    differ += 1;
++                }
++                worst = worst.max(d);
++            }
++            eprintln!("REPEAT version={version} redraws={n} differing={differ} worst_pixels={worst}");
++        }
++    }
+     counts.frames = counts.frames.saturating_add(1);
+     counts.version = version;
+     counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);

@@ -4638,7 +4638,12 @@ Review of 2de36fe (no High). Asked for and built:
     makes wait for another core would be "unbuilt" in the
     trap code and stop the machine; the walks never met one
     (the harness would panic on it).
-    Faults where time is lent (not reviewed): three walks
+    Faults where time is lent (**reviewed 2026-12-25, of
+    e89963e5: closed,** with a directed test asked for so
+    the handler on its reserve does not rest on one seeded
+    case: `a_queued_fault_report_is_received_by_a_handler_on_its_reserve`,
+    directly and by traps; the two plants that touch it are
+    found by it alone): three walks
     more, the passive-server walk and the walk with
     reserves with faults among them, directly and with
     every call a trap and every fault through
