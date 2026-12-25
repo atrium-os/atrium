@@ -1,0 +1,19 @@
+[app]
+id = "org.atrium.aqueduct.gpu-direct"
+name = "GPU executor on the device (one per app)"
+version = "1"
+entry = "bin/aqueduct-gpu-direct-worker"
+
+# A renderer's system calls and the GPU client's ioctls on the descriptor it
+# is handed at fd 3 (etc/jaild.policy.toml). It asks for nothing else: no
+# network, no device node, none of the host's files.
+[capabilities]
+syscalls = "gpu-device-executor"
+
+[resources]
+memory = "1G"
+cpu = 100
+
+[resources.pool]
+weight = 1.0
+floor = "64M"

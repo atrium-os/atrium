@@ -109,6 +109,38 @@ pub fn create_with(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: V
     if !extra.is_empty() && (stdio.is_none() || !has_exec) {
         return Err("descriptors for the entry need its stdio".into());
     }
+    // The jail's own doors to jailed services, made before the jail (their
+    // directories are among its mounts), bound to its id once jaild has made
+    // it, and closed by [`remove`].
+    let (name, doors) = (req.name.clone(), doors_of(&req));
+    if !doors.is_empty() {
+        let uid = req.exec.as_ref().map(|e| e.uid)
+            .ok_or_else(|| format!("{name}: a jail made with nothing running gets no door"))?;
+        portcullis_oneshot::doors().open_all(&name, uid, &doors).map_err(|e| format!("door: {e}"))?;
+    }
+    let made = create_in_jaild(req, stdio, extra, has_exec);
+    match &made {
+        Ok((_, jid)) => portcullis_oneshot::doors().bound(&name, *jid),
+        Err(_) => portcullis_oneshot::doors().close(&name),
+    }
+    made.map(|(running, _)| running)
+}
+
+/// The doors a request mounts: each mount whose source is under the doors'
+/// root, as the service's name and that source.
+fn doors_of(req: &CreateJailRequest) -> Vec<(String, std::path::PathBuf)> {
+    req.mounts.iter().filter_map(|m| {
+        let source = std::path::Path::new(&m.source);
+        let under = source.strip_prefix(portcullis_doors::ROOT).ok()?;
+        // A source right at the root names no service: `open_all` refuses it.
+        let service = under.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+        Some((service, source.to_path_buf()))
+    }).collect()
+}
+
+/// The jail jaild made, with its entry when one was asked for.
+fn create_in_jaild(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: Vec<OwnedFd>, has_exec: bool)
+                   -> Result<(Option<Running>, i32), String> {
     let mut client = connect()?;
     let req = Request::CreateJail(req);
     let sent = match (&stdio, has_exec) {
@@ -128,9 +160,9 @@ pub fn create_with(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: V
         Response::JailCreated(r) if has_exec => {
             let pd = got.pop().filter(|_| r.procdesc_attached)
                 .ok_or_else(|| "jaild started the entry and sent no process descriptor".to_string())?;
-            Running::new(r.pid, pd).map(Some).map_err(|e| format!("watch the entry: {e}"))
+            Running::new(r.pid, pd).map(|running| (Some(running), r.jid)).map_err(|e| format!("watch the entry: {e}"))
         }
-        Response::JailCreated(_) => Ok(None),
+        Response::JailCreated(r) => Ok((None, r.jid)),
         other => Err(refusal(other)),
     }
 }
@@ -138,6 +170,9 @@ pub fn create_with(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: V
 /// End a jail and drop jaild's record of it (its devfs, rctl rules and
 /// network go with it). A jail that is already gone is not an error.
 pub fn remove(name: &str) -> Result<(), String> {
+    // Its doors are revoked before the jail is removed (nothing to do for
+    // a jail without any).
+    portcullis_oneshot::doors().close(name);
     let mut client = connect()?;
     match client.send(&Request::RemoveJail { jid: None, name: Some(name.into()) }) {
         Ok((Response::Ok, _)) => Ok(()),

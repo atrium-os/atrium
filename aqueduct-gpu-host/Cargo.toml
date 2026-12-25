@@ -115,6 +115,8 @@ atrium-gpu = { package = "atrium-gpu-rs", path = "../atrium-gpu-rs" }
 fresco-split = { path = "../fresco-split" }
 
 [dev-dependencies]
+# The launcher's half of the per-jail doors, for the test that joins the two.
+portcullis-doors = { path = "../portcullis/portcullis-doors" }
 atrium-rdna4-oracle = { path = "../atrium-rdna4-oracle" }
 fresco-split = { path = "../fresco-split" }
 aqueduct-gpu-client = { path = "../aqueduct-gpu-client" }

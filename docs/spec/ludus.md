@@ -1294,9 +1294,9 @@ What is still not as it will ship:
   said it was held back, the game stood still for 60.02 s and then drew
   to its end with all 2401 frames shown; a new client for that person was
   refused meanwhile and another person's was not. After the gate an older
-  module (md5 `5c89b79a…`) was loaded and refused a mint by name. No
-  shipped service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: turning
-  it on is the owner's decision.
+  module (md5 `5c89b79a…`) was loaded and refused a mint by name. At
+  that time no shipped service used the minted device; the next item is
+  how it became the default.
 - **A game outlasts the driver's hold.** After a reset charged to a
   game, the driver answers its executor's `QUEUE_SUBMIT` with `EBUSY`
   for up to 60 s. Every limit on the way from the game to that call is
@@ -1321,6 +1321,76 @@ What is still not as it will ship:
   ends the submission with the driver's refusal, and one that outlasts
   the game's 90 s ends the play: accepted, since by then the game has
   cost two resets within a minute and a half.
+- **The GPU by default, where it is proven.** The broker decides once,
+  at start, and no service file sets anything. It asks the control node
+  what the card is; a card in its list of proven ones (`PROVEN_GPUS`: the
+  Ryzen iGPU, family 4 device `0x1036`, alone) whose driver has both
+  isolation features gets device executors, and every other card, or no
+  card, gets the CPU executor with the reason logged. The R9700 is not in
+  the list: its `QUERY_CAPS` and reset accounting have never run. The
+  choice and its reason are in the file `drawing` beside the socket and
+  printed by `aqueduct-gpu-host --drawing`. `--worker-device minted|cpu`
+  (or `AQUEDUCT_GPU_WORKER_DEVICE`) overrides for a check; `minted` on an
+  unproven card is still refused by the feature test.
+- **Who is shown the control node.** devfs ruleset 38
+  (`atrium_gpu_broker`) shows `atrium-gpu0ctl`, mode 0600 owned by
+  `_aqueduct-gpu`, and nothing else of the GPU. jaild's policy pins it to
+  the jail `atrium-aqueduct-gpu`, its program and uid 65014; no other
+  ruleset reaches the node, and nothing in that jail runs as root.
+- **Doors: whose jail a client is.** A jailed broker cannot read a
+  client's jail from its pid, so it is not asked to. When Portcullis makes
+  a jail whose manifest has `graphics = "vulkan-socket"` or `"vulkan"`,
+  it makes a listening socket of that jail's own first, at
+  `/var/run/atrium-doors/aqueduct-gpu/<jail name>/aqueduct-gpu.sock`
+  (0600, the jail's exec uid; directories root's, checked to be real and
+  not writable by others), and the jail mounts that directory read-only at
+  `/atrium/sockets/aqueduct-gpu`. jaild accepts such a mount only for the
+  jail of that name (`own_door_dirs`; refusal `mount.source.door`), and
+  no other allowed source contains the doors. The broker dials
+  Portcullis (`Request::Doors`), which serves only `_aqueduct-gpu` from
+  the jail jaild reports as `atrium-aqueduct-gpu`, one subscriber at a
+  time, never the host; it is sent each door's listener with the jail's
+  id and uid, and later each new door and each revocation. A client's
+  jail and person are those of the door it connected through, and its
+  peer uid must equal the door's; a device is minted only for a door,
+  never for jail 0 or uid 0. The broker's shared socket is 0600 and gives
+  no device. A door closes before its jail is removed, and its executors
+  end with it.
+  Limits: a new subscription replaces the old set, so after Portcullis
+  restarts, jails started before it lose their GPU sessions; the broker
+  is written to under the doors' lock with a 2 s limit, so a stalled
+  broker can delay a launch by 2 s; a restarted broker is sent every
+  door again.
+  A door not yet bound to a jail holds its name for at most 60 s, so a
+  launch that failed without closing it cannot block the app for good.
+  jaild answers jail id 0 for a jail it starts a program in, so the door
+  is bound to the kernel's id for the jail's name; once jaild answers the
+  real id the two must agree (owed).
+- **Caches.** The broker also requires `FEAT_CACHE_ISOLATED` (bit 7, the
+  required set is `0xe0`): the driver lets no data cross between clients
+  through the GPU's caches. Only the rdna2 module with the cache upkeep
+  sets it. The driver's own checks have no negative control that fails
+  on a module without the upkeep; the broker's refusal of such a module
+  by its feature bits is what the gate shows.
+- **As run, the shipped configuration** (2026-12-25, `65764e0`, guest
+  run igpu-17 on rdna2 md5 `0166eaea…`, read in the guest): 13 host
+  checks, 52 in the guest. The broker was started by the service
+  supervisor from the shipped service file with nothing set, in its jail
+  as uid 65014, and said it draws on the GPU. Only its jail was shown
+  the control node, also during a play. An app's door was its uid's
+  alone and read-only in its jail; root at that door was refused with
+  the owner named; a host asker and a second asker were refused the
+  doors; a restarted broker was sent the door again within 2 s and
+  served it; jaild refused a jail of another name that mounted the door
+  (`mount.source.door`); the door went with its jail and the broker
+  closed it. Four plays each got an executor on a device minted for the
+  worker's jail through its door, and each door closed with its jail.
+  The reset charged to a playing game held it 60.4 s and it drew to its
+  end. The previous module (md5 `e0d212cb…`, features `0x60`) was
+  refused for lacking isolated caches. Frame medians 13.5 to 13.9 ms
+  (one run; not a measurement). Evidence on girivs-ubuntu:
+  `~/atrium-vm/evidence/ludus-2026-12-25/igpu-17/`; the two runs before
+  it (igpu-15, igpu-16) found the door faults fixed here.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
