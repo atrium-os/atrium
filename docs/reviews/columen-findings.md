@@ -4668,8 +4668,31 @@ Review of 2de36fe (no High). Asked for and built:
     reserves, as it must be: a receiver that runs without a
     reserve has time already), an answered report that
     leaves an answer (found).
-    Owed: capabilities in messages by traps (with narrower
-    accepts and named slots beside the model).
+    Capabilities in messages by traps (not reviewed). A
+    call or a receive of a thread with a message buffer
+    that gives or takes capabilities is a trap: the harness
+    writes the capabilities given (slot address and how each
+    travels), the slots for those that come and the word
+    that says what is accepted into the thread's buffer, and
+    the header counts those given. The joined model's `Call`
+    and `Recv` take what is accepted now (they were
+    "anything"), so narrower accepts run beside the model.
+    A walk aimed at it (the long-message walk with one slot
+    kept free for what travels): 900 calls that name
+    capabilities, 1,157 receives that name slots, 37 calls
+    and 18 receives after which other slots hold
+    capabilities, 19 of those with less than everything
+    accepted, 14 calls refused `NotAccepted`. Plants in
+    `given` and `taken` (slot and manner swapped, a copy as
+    a gift, no slot named, slots read from the wrong words,
+    the header's count ignored, owner never accepted, gifts
+    always accepted, every kind accepted): 8 of 8 found.
+    Limits: the world has one free slot, so no message
+    there lands two or three capabilities (such calls are
+    made and refused alike); an answer with a capability is
+    not a trap yet (`ReplyRecv` in the harness carries
+    none); the calls wait for ever (no deadline with
+    capabilities).
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one

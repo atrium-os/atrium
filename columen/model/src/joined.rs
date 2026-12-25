@@ -370,6 +370,8 @@ pub enum KernelCall {
         item: Option<(SlotAddr, bool)>,
         more: [Option<(SlotAddr, bool)>; 2],
         into: SlotAddr,
+        /// What it accepts of the capabilities in the answer.
+        accept: Accept,
         budget: u32,
     },
     /// The `Recv` trap, by the thread the core runs: capabilities
@@ -379,6 +381,8 @@ pub enum KernelCall {
         reply: SlotAddr,
         into: SlotAddr,
         more: [Option<SlotAddr>; 2],
+        /// What it accepts of the capabilities in a message.
+        accept: Accept,
         budget: u32,
     },
     /// The answer through a Reply object, with at most one capability,
@@ -1850,6 +1854,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 item,
                 more: [second, third],
                 into,
+                accept,
                 budget,
             } => {
                 // Only a thread calls: a core of which the model does
@@ -1870,13 +1875,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let items = items.get(..count).ok_or(Error::Internal)?;
-                caps.call_at(caller, via, items, &[into], Accept::ANY, budget)
+                caps.call_at(caller, via, items, &[into], accept, budget)
             }
             KernelCall::Recv {
                 at,
                 reply,
                 into,
                 more: [second, third],
+                accept,
                 budget,
             } => {
                 let receiver = by.ok_or(Error::NotConfigured)?;
@@ -1888,7 +1894,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     count = count.saturating_add(1);
                 }
                 let slots = slots.get(..count).ok_or(Error::Internal)?;
-                caps.recv_at(receiver, at, reply, slots, Accept::ANY, budget)
+                caps.recv_at(receiver, at, reply, slots, accept, budget)
             }
             KernelCall::Reply { reply, item, long } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));

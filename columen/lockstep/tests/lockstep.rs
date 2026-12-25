@@ -3765,6 +3765,9 @@ struct Hw {
     now: u64,
     /// Interrupts the trap code said were handled.
     handled: u64,
+    /// The steps the trap code may take in a message call, where the
+    /// harness gives the call a budget of its own; nought is four.
+    steps: u32,
 }
 
 /// What the trap code asks of a core's hardware. The registers of
@@ -3790,7 +3793,11 @@ impl columen_kernel::call::Enters for Hw {
     }
     // As the calls the harness makes without the trap code.
     fn steps(&self) -> u32 {
-        4
+        if self.steps == 0 {
+            4
+        } else {
+            self.steps
+        }
     }
 }
 
@@ -4721,8 +4728,7 @@ impl World {
             Op::Call(_, via, items, into, accept, budget) => {
                 let [into] = into[..] else { return None };
                 let plain = |g: &Give| matches!(g, Give::Move | Give::Copy(Rights::ALL));
-                if accept != Accept::ANY || items.len() > 3 || !items.iter().all(|(_, g)| plain(g))
-                {
+                if items.len() > 3 || !items.iter().all(|(_, g)| plain(g)) {
                     return None;
                 }
                 let nth = |n: usize| items.get(n).map(|(a, g)| (*a, *g == Give::Move));
@@ -4733,6 +4739,7 @@ impl World {
                         item: nth(0),
                         more: [nth(1), nth(2)],
                         into,
+                        accept,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
@@ -4741,7 +4748,7 @@ impl World {
                             caller,
                             addr(via),
                             &given,
-                            (&[addr(into)], accepts(Accept::ANY)),
+                            (&[addr(into)], accepts(accept)),
                             budget,
                             (columen_core::FOREVER, Some(tag)),
                         )
@@ -4751,7 +4758,7 @@ impl World {
             }
             Op::Recv(_, at, reply, slots, accept, budget) => {
                 let into = slots.first().copied()?;
-                if accept != Accept::ANY || slots.len() > 3 {
+                if slots.len() > 3 {
                     return None;
                 }
                 let taking: Vec<_> = slots.iter().map(|a| addr(*a)).collect();
@@ -4761,6 +4768,7 @@ impl World {
                         reply,
                         into,
                         more: [slots.get(1).copied(), slots.get(2).copied()],
+                        accept,
                         budget,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
@@ -4770,7 +4778,7 @@ impl World {
                             addr(at),
                             addr(reply),
                             &taking,
-                            accepts(Accept::ANY),
+                            accepts(accept),
                             budget,
                         )
                     }),
@@ -5162,6 +5170,8 @@ impl World {
             fs_base: 0,
             gs_base: 0,
         };
+        #[allow(clippy::type_complexity)]
+        let mut named: Option<(Vec<(A, Give)>, Vec<A>, Accept, u32)> = None;
         let mut set = |which: columen_abi::x86_64::Register, word: u64| {
             r.general[usize::from(which.raw())] = word;
         };
@@ -5204,6 +5214,23 @@ impl World {
                 set(TIMEOUT, deadline);
                 message(&mut set);
             }
+            // With capabilities: those given are named in the
+            // thread's message buffer, and so are the slots for
+            // those that come.
+            Op::Call(_, via, ref items, ref into, accept, budget) => {
+                set(TRAP, Trap::Call.raw());
+                set(CAPABILITY, addr(via).raw());
+                set(TIMEOUT, columen_abi::FOREVER);
+                message(&mut set);
+                named = Some((items.clone(), into.clone(), accept, budget));
+            }
+            Op::Recv(_, at, reply, ref into, accept, budget) => {
+                set(TRAP, Trap::Recv.raw());
+                set(CAPABILITY, addr(at).raw());
+                set(SECOND, addr(reply).raw());
+                set(TIMEOUT, columen_abi::FOREVER);
+                named = Some((Vec::new(), into.clone(), accept, budget));
+            }
             Op::SendAt(via) => {
                 set(TRAP, Trap::Send.raw());
                 set(CAPABILITY, addr(via).raw());
@@ -5224,15 +5251,45 @@ impl World {
         // and into which slots: everything, into none, as the calls
         // the harness makes without the trap code say it.
         if let Some(frame) = self.model.thread_buffer(actor) {
-            let word = columen_abi::Taking::new(0, true, true, (1 << 56) - 1)
-                .unwrap()
-                .raw();
-            let at = u64::from(columen_abi::buffer::TAKING);
+            use columen_abi::buffer::{GIVEN, TAKEN, TAKING};
+            let (items, into, accept, _) =
+                named
+                    .clone()
+                    .unwrap_or((Vec::new(), Vec::new(), Accept::ANY, 0));
+            // Every kind, those that do not exist among them, where
+            // anything is accepted; the kinds named otherwise.
+            let kinds = if accept.kinds == Kinds::ALL {
+                (1 << 56) - 1
+            } else {
+                ALL_KINDS
+                    .into_iter()
+                    .filter(|k| accept.kinds.contains(*k))
+                    .fold(0u64, |bits, k| bits | (1 << kind_of(k).raw()))
+            };
+            let taking =
+                columen_abi::Taking::new(into.len() as u8, accept.moved, accept.owner, kinds);
+            let mut words = vec![(TAKING, taking.unwrap().raw())];
+            for (i, (slot, give)) in items.iter().enumerate() {
+                let how = match give {
+                    Give::Move => columen_abi::Transfer::Give,
+                    Give::Copy(mask) => columen_abi::Transfer::Copy(rights(*mask)),
+                };
+                words.push((GIVEN + 2 * i as u16, addr(*slot).raw()));
+                words.push((GIVEN + 2 * i as u16 + 1, how.raw()));
+            }
+            for (i, slot) in into.iter().enumerate() {
+                words.push((TAKEN + i as u16, addr(*slot).raw()));
+            }
             let base = self.headers[&frame.0].body(self.kernel.mem()).unwrap();
-            columen_core::Mem::store(self.kernel.mem_mut(), base.word(at).unwrap(), word).unwrap();
-            self.shadow.get_mut(&frame.0).unwrap()[at as usize] = word;
+            for (at, word) in words {
+                let at = u64::from(at);
+                columen_core::Mem::store(self.kernel.mem_mut(), base.word(at).unwrap(), word)
+                    .unwrap();
+                self.shadow.get_mut(&frame.0).unwrap()[at as usize] = word;
+            }
         }
         let cored = self.cored.as_deref_mut().unwrap();
+        cored.hw.steps = named.map_or(0, |(.., budget)| budget);
         for other in 0..CORES as u32 {
             assert!(self.kernel.has_started(other).unwrap(), "core {other}");
         }
@@ -5249,7 +5306,9 @@ impl World {
             columen_kernel::trap::Entry::Call,
             |_, _| false,
         )
-        .map_err(Stop::Fault)?;
+        .map_err(Stop::Fault);
+        cored.hw.steps = 0;
+        let went = went?;
         self.went(core, went, (thread, base))
     }
 
@@ -5463,12 +5522,22 @@ impl World {
                 tag.words = [from, FAULT_AT, FAULT_ERROR, 14, tag.words[4], 0];
             }
         }
+        // A call or a receive with capabilities is a trap where the
+        // thread has a message buffer to name them in; the header of
+        // a call counts those it gives.
+        let buffered = self.actor.and_then(|t| self.model.thread_buffer(t));
+        let budgeted = matches!(op, Op::Call(.., budget) | Op::Recv(.., budget) if *budget > 0);
+        let caps_by_trap = budgeted && self.cored().traps && buffered.is_some();
+        if let (true, Op::Call(_, _, items, ..)) = (caps_by_trap, op) {
+            tag.info |= (items.len() as u64) << 24;
+        }
         let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
         let on_reserve = self.actor.filter(|t| {
             let r = self.model.reserve_of(*t);
             r.is_some() && r == self.model.sched_of(*t)
         });
         let model_before = self.model.clone();
+        let held_before = self.slots_where(|c| c.is_some());
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -5491,7 +5560,7 @@ impl World {
         // refuse, and which error it is the model does not say.
         let mut unfound = false;
         let method = match (op, self.actor) {
-            (Op::CallUntil(via, _), Some(actor)) => {
+            (Op::CallUntil(via, _) | Op::Call(_, via, ..), Some(actor)) => {
                 let k = &self.kernel;
                 let cap = k
                     .thread_root(self.headers[&actor.0])
@@ -5508,17 +5577,20 @@ impl World {
         let by_trap = cored.traps
             && self.actor.is_some()
             && !method
-            && matches!(
-                op,
-                Op::CallUntil(..)
-                    | Op::RecvUntil(..)
-                    | Op::ReplyRecv(..)
-                    | Op::WaitUntil(..)
-                    | Op::SendAt(..)
-                    | Op::SignalAt(..)
-            );
+            && (caps_by_trap
+                || matches!(
+                    op,
+                    Op::CallUntil(..)
+                        | Op::RecvUntil(..)
+                        | Op::ReplyRecv(..)
+                        | Op::WaitUntil(..)
+                        | Op::SendAt(..)
+                        | Op::SignalAt(..)
+                ));
         if by_trap {
             match op {
+                Op::Call(_, _, items, ..) => trap_seen(if items.is_empty() { 18 } else { 16 }),
+                Op::Recv(..) => trap_seen(17),
                 Op::WaitUntil(..) => trap_seen(9),
                 Op::SendAt(..) => trap_seen(10),
                 Op::SignalAt(..) => trap_seen(11),
@@ -5556,6 +5628,36 @@ impl World {
             m_answer, k_answer,
             "model and kernel answer differently to {op:?} by core {core}"
         );
+        // Capabilities that a trap moved or copied: the slots that
+        // hold one are others after it.
+        if by_trap && caps_by_trap {
+            let held = cored.joined.caps().clone();
+            let kept = held_before
+                .iter()
+                .filter(|s| held.slot_view(**s).is_ok_and(|v| v.cap.is_some()))
+                .count();
+            let count = |m: &S| {
+                (0..OBJS as u16)
+                    .filter_map(|o| m.obj_view(ObjId(o)).ok())
+                    .map(|o| u64::from(o.caps))
+                    .sum::<u64>()
+            };
+            let changed = kept < held_before.len() || count(&model_before) != count(&held);
+            match op {
+                Op::Call(..) if changed => trap_seen(19),
+                Op::Recv(..) if changed => trap_seen(20),
+                _ => {}
+            }
+            // With less than everything accepted: capabilities
+            // taken all the same, and a call refused for it.
+            let narrow = matches!(op, Op::Call(.., a, _) | Op::Recv(.., a, _) if *a != Accept::ANY);
+            if narrow && changed {
+                trap_seen(21);
+            }
+            if k_answer == Err("NotAccepted") {
+                trap_seen(22);
+            }
+        }
         if let (true, Op::SendAt(..), Err(why)) = (by_trap, op, k_answer) {
             SENDS_REFUSED.with(|all| *all.borrow_mut().entry(why).or_default() += 1);
         }
@@ -14915,6 +15017,26 @@ fn faults_where_time_is_lent_made_as_traps_go_alike_in_both() {
     assert!([0, 1, 12, 13, 14].iter().all(|n| seen[*n] > 0), "{seen:?}");
 }
 
+/// Capabilities in messages, by traps (kernel spec §6.1.3): the
+/// walk with message buffers, with the calls and receives of any
+/// core among it that give and take capabilities. Where the thread
+/// has a buffer those are traps: the capabilities given and the
+/// slots for those that come are named in the buffer, and the
+/// header counts those given.
+#[test]
+fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    CAPS_TOO.set(true);
+    deadline_walk(true, false, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!(
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22]
+            .iter()
+            .all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
+}
+
 /// The walk with reserves, by traps.
 #[test]
 fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
@@ -14962,8 +15084,13 @@ std::thread_local! {
     /// answer went, on a capability that was not found, and the
     /// `Wait`, `Send` and `Signal` traps among them; then faults
     /// reported by the kernel's code for them, those nobody heard,
-    /// those somebody may, and `Yield` traps.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 16]> = const { std::cell::Cell::new([0; 16]) };
+    /// those somebody may, and `Yield` traps; then calls that name
+    /// capabilities to give, receives that name slots, calls that
+    /// name only a slot for the answer's, and calls and receives
+    /// after which other slots hold capabilities than before; of
+    /// those the ones that accepted less than everything, and
+    /// calls refused because what they carry is not accepted.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 23]> = const { std::cell::Cell::new([0; 23]) };
 }
 
 std::thread_local! {
@@ -14978,6 +15105,12 @@ std::thread_local! {
 const FAULT_FROM: u64 = 0x40;
 const FAULT_AT: u64 = 0x1234_5000;
 const FAULT_ERROR: u64 = 4;
+
+thread_local! {
+    /// Whether the walk with long messages also makes the calls that
+    /// carry capabilities.
+    static CAPS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn trap_seen(which: usize) {
     TRAPS_SEEN.with(|seen| {
@@ -15020,7 +15153,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // Four times the worlds for the walks that lend time: what is
     // rare there (lent time called back to a lender that loses it in
     // the same call) is not met in fewer.
-    let worlds = steps() / 16 / PER_WORLD * if passive { 4 } else { 1 };
+    let worlds = steps() / 16 / PER_WORLD * if passive || CAPS_TOO.get() { 4 } else { 1 };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -15095,8 +15228,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             (Kind::Endpoint, vec![free[0]]),
             (Kind::Reply, vec![free[1], free[2]]),
         ];
-        // With a notification there is room for one Reply object.
-        if bound {
+        // With a notification there is room for one Reply object,
+        // and so there is where capabilities travel: the slot is
+        // where those that come are put.
+        let caps = CAPS_TOO.get();
+        if bound || caps {
             made[1].1.pop();
         }
         // One notification, which the walk's waits and signals then
@@ -15115,7 +15251,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             };
             assert_eq!(w.apply(&make), Ok(true));
         }
-        let second = if bound { free[1] } else { free[2] };
+        let second = if bound || caps { free[1] } else { free[2] };
         let (ep, replies) = (through(free[0]), [free[1], second]);
         // Where the endpoint's capability is put now and then while
         // callers wait: they called through a slot that is empty
@@ -15422,7 +15558,71 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
                 w.call_on(core, &op);
+            } else if caps && rng.chance(35) && !w.cored().joined.is_waiting(core) {
+                // Capabilities in messages: a call that gives up
+                // to three (a copy of the endpoint, of the Reply
+                // object, of the frame, or whatever is in the spare
+                // slot, given away), a receive that names the spare
+                // slot and then others for those that come, and the
+                // spare slot emptied for the next.
+                let room = A {
+                    via: None,
+                    index: spare.index,
+                };
+                let whole = Give::Copy(Rights::ALL);
+                let pool = [
+                    (ep, whole),
+                    (through(free[1]), whole),
+                    (
+                        A {
+                            via: Some(3),
+                            index: 0,
+                        },
+                        whole,
+                    ),
+                    (room, Give::Move),
+                    (room, whole),
+                ];
+                let budget = [1, 2, 4, 4, 1000][rng.below(5)];
+                // (Among cores the caller is the thread the core runs.)
+                let anyone = ObjId(0);
+                let op = match rng.below(10) {
+                    0..=3 => {
+                        let items = (0..rng.below(4)).map(|_| pool[rng.below(5)]).collect();
+                        Op::Call(anyone, ep, items, vec![room], any_accept(&mut rng), budget)
+                    }
+                    4..=7 => {
+                        // The one Reply object is answered through
+                        // first if it holds a caller, and the slot
+                        // made room in as often as not.
+                        let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
+                        if reply.is_some_and(|c| w.model.held_by(c.obj).is_some()) {
+                            w.call_on(core, &Op::Reply(free[1], Vec::new()));
+                        }
+                        let full = w.model.slot_view(spare).is_ok_and(|v| v.cap.is_some());
+                        if full && rng.chance(60) {
+                            w.call_on(core, &Op::Delete(spare, 1000));
+                        }
+                        let more = [through(free[0]), room, ep];
+                        let extra = if rng.chance(25) { rng.below(3) } else { 0 };
+                        let into = std::iter::once(room)
+                            .chain((0..extra).map(|_| more[rng.below(3)]))
+                            .collect();
+                        Op::Recv(
+                            anyone,
+                            ep,
+                            through(free[1]),
+                            into,
+                            any_accept(&mut rng),
+                            budget,
+                        )
+                    }
+                    _ => Op::Delete(spare, 1000),
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &op);
             } else if !bound
+                && !caps
                 && (hidden != 0 || queued)
                 && rng.chance(match hidden {
                     0 => 3,
@@ -15672,7 +15872,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
         assert!(gave_up > 0 && forgot > 0, "{gave_up} {forgot}");
     }
-    if only.is_none() && longs {
+    // (With capabilities the walk spends its steps on those.)
+    if only.is_none() && longs && !CAPS_TOO.get() {
         assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
@@ -15685,12 +15886,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     }
     // (The walk with a notification has no Reply object to spare.)
     // (Nor does the walk with faults come to it every time.)
-    if only.is_none() && !bound && !faults {
+    if only.is_none() && !bound && !faults && !CAPS_TOO.get() {
         assert!(looked > 0, "no receive that only looked sent a caller away");
     }
     // (The walk with faults spends its steps on those: the two
     // walks before it are held to these counts.)
-    if only.is_none() && !faults && !bound && !passive {
+    if only.is_none() && !faults && !bound && !passive && !CAPS_TOO.get() {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
         assert!(words > worlds, "{words}");
