@@ -4493,7 +4493,29 @@ Review of 2de36fe (no High). Asked for and built:
     unanswered: a caller's own deadline does the same, and
     only the model (half a) knows the time. The label and the
     length of every message received and every answer are
-    checked too; neither check has a plant of its own.
+    checked too. **Reviewed 2026-12-25 (of ab2ed4f2): closed,**
+    with two plants asked for and run: a header that says one
+    word more than the message has (in the hardware layer's
+    delivery) is found in the first world by the header check;
+    an answer written to the first queued caller in place of
+    the held one is found in the sixth, by the receive check
+    ("received a call nobody sent": the queued caller's own
+    message was overwritten).
+    Half (a), how it is to be built: not by reading a booted
+    kernel back into a model state (the lockstep run compares
+    a kernel and a model that were made alike, by a map from
+    the model's objects to the kernel's; it has no reader of
+    an arbitrary kernel), but by putting the traps into the
+    lockstep run: `columen_kernel::call::entered` is generic
+    over what it asks of a core's hardware (the trait
+    `Enters`: the time, the entered thread's registers, the
+    end of an interrupt, two reads for devices), so the
+    lockstep's own hardware can stand under the real trap
+    code, and a cored walk there can make its message calls
+    as traps with the model beside them and the whole
+    comparison after every step. The trait is its own change
+    set with no change of behaviour (not reviewed); the walk
+    is owed.
     Owed: (a) the kernel's memory read back into a model state
     and compared with the model's run of the same trap, as the
     lockstep does; and the walk grown in this order: Signal
