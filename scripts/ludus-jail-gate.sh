@@ -365,6 +365,9 @@ install -m 0644 shaders/*.spv "$tree/shaders/"
 # For a measurement only: the worker reads frames back both ways by turns
 # and says how long each took.
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 1 ] || : >"$tree/readback-compare"
+# Or, with 2: frames read back as shown only, and the parts of handing each
+# to the compositor timed (copies, the write, the wait for its answer).
+[ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 2 ] || echo hand-over >"$tree/readback-compare"
 if [ "$own" = 1 ]; then
     driver=$kit/lib/libatrium_vk_icd.so
     driver_name=atrium_icd.json
@@ -1266,10 +1269,10 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
 fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
 check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard" || $4 == "aqueduct-gpu-worker" || $4 ~ /^aqueduct-gpu-direct/' "$output/processes-after.txt" | wc -l | tr -d ' ')"
-if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" = 1 ]; then
+if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     # Count and median microseconds of a frame's drawing, read back for a
     # check and as shown, one line a worker. Not a counted check.
-    grep -h 'readback-us' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
+    grep -h -E 'readback-us|hand-over-us' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi

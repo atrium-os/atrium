@@ -334,11 +334,14 @@ fn main() -> io::Result<()> {
     if display.is_some() && !keep {
         renderer.set_readback(ludus_render::device::Readback::Shown);
     }
-    // A bundle made for a measurement: both readbacks by turns, timed.
-    let compare = std::env::current_exe().ok()
+    // A bundle made for a measurement holds the file `readback-compare`:
+    // empty, both readbacks by turns, timed; holding `hand-over`, the
+    // shown readback alone with the parts of its hand-over timed.
+    let measure = std::env::current_exe().ok()
         .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
-        .is_some_and(|mark| mark.exists());
-    if compare && display.is_some() && !keep {
+        .and_then(|mark| std::fs::read(mark).ok());
+    let hand_over = measure.as_deref().is_some_and(|m| m.starts_with(b"hand-over"));
+    if measure.is_some() && !hand_over && display.is_some() && !keep {
         renderer.compare_readbacks(30);
     }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
@@ -351,6 +354,10 @@ fn main() -> io::Result<()> {
             None => Ok(()),
         }
     })?;
+    if let (true, Some(display)) = (hand_over, display.as_ref()) {
+        let (frames, [copy, write, wait]) = display.hand_over();
+        eprintln!("ludus-worker: hand-over-us frames {frames} copy {copy} write {write} wait {wait}");
+    }
     if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
         eprintln!(
             "ludus-worker: readback-us check {checks} p10 {c10} median {c50} p90 {c90} shown {showns} p10 {s10} median {s50} p90 {s90}"

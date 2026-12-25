@@ -57,7 +57,16 @@ pub struct Display {
     extent: (u32, u32),
     installed: bool,
     bytes: Vec<u8>,
+    /// How long the copy into `bytes` for the frame being shown took.
+    copied: std::time::Duration,
+    /// For a measurement: microseconds of each frame's copies, of its
+    /// write to the compositor, and of the wait for the compositor to
+    /// have taken it. The latest `PARTS_KEPT` frames.
+    parts: [Vec<u64>; 3],
 }
+
+/// How many frames' hand-over times a display keeps.
+const PARTS_KEPT: usize = 1 << 16;
 
 impl Display {
     /// Open the worker's window on `stream`, a connection the compositor
@@ -101,7 +110,7 @@ impl Display {
             return Err(invalid("the compositor gave an impossible window extent"));
         }
         conn.set_read_timeout(Some(WAIT))?;
-        Ok((Self { conn, window, frame: (width, height), extent, installed: false, bytes: Vec::new() }, token))
+        Ok((Self { conn, window, frame: (width, height), extent, installed: false, bytes: Vec::new(), copied: std::time::Duration::ZERO, parts: Default::default() }, token))
     }
 
     fn texture_node(&mut self) -> io::Result<()> {
@@ -163,9 +172,23 @@ impl Display {
     /// Show one frame already encoded as `encode` does it (a device's
     /// `read_shown`): four bytes a pixel, by rows.
     pub fn present_shown(&mut self, shown: &[u8]) -> io::Result<()> {
+        let began = std::time::Instant::now();
         self.bytes.clear();
         self.bytes.extend_from_slice(shown);
+        self.copied = began.elapsed();
         self.show()
+    }
+
+    /// The count of frames handed over in place and the median
+    /// microseconds of their copies, their write to the compositor and
+    /// the wait for it to have taken the frame.
+    pub fn hand_over(&self) -> (usize, [u64; 3]) {
+        let median = |t: &Vec<u64>| {
+            let mut t = t.clone();
+            t.sort_unstable();
+            t.get(t.len() / 2).copied().unwrap_or(0)
+        };
+        (self.parts[0].len(), [median(&self.parts[0]), median(&self.parts[1]), median(&self.parts[2])])
     }
 
     /// Hand `self.bytes` to the compositor as the frame.
@@ -176,9 +199,17 @@ impl Display {
         }
         self.events()?;
         let mut bytes = std::mem::take(&mut self.bytes);
-        if self.installed {
+        let update = self.installed;
+        let began = std::time::Instant::now();
+        let mut copy = std::mem::take(&mut self.copied);
+        let mut written = std::time::Duration::ZERO;
+        if update {
+            let message = bytes.clone();
+            copy += began.elapsed();
+            let began = std::time::Instant::now();
             self.conn.scene_frame_begin()?;
-            self.conn.slot_update_region(SLOT, 0, 0, w, h, bytes.clone())?;
+            self.conn.slot_update_region(SLOT, 0, 0, w, h, message)?;
+            written = began.elapsed();
         } else {
             // The upload waits for its own answer; finish it before the
             // frame that binds and draws the texture.
@@ -188,7 +219,16 @@ impl Display {
             self.texture_node()?;
         }
         self.bytes = bytes;
+        let began = std::time::Instant::now();
         self.end_frame()?;
+        let waited = began.elapsed();
+        // The first frame installs the texture another way and is not one
+        // of these.
+        if update && self.parts[0].len() < PARTS_KEPT {
+            for (kept, took) in self.parts.iter_mut().zip([copy, written, waited]) {
+                kept.push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+            }
+        }
         self.installed = true;
         self.events()
     }
