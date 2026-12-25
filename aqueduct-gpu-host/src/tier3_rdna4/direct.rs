@@ -961,13 +961,17 @@ mod hw {
         })
     }
 
-    /// `ATRIUM_RDNA2_HTILE=1` gives eligible gfx1036 depth images a
-    /// TC-compatible HTILE (`DirectTarget::htile`). Off by default until a
-    /// guest run checks it.
+    /// Eligible gfx1036 depth images get a TC-compatible HTILE
+    /// (`DirectTarget::htile`). `ATRIUM_RDNA2_HTILE=0` turns it off, for
+    /// bisecting; a jailed executor gets no environment, so there it is on.
     fn rdna2_htile_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA2_HTILE").is_ok_and(|v| v == "1"))
+        *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_HTILE").is_ok_and(|v| v == "0"))
     }
+
+    /// HTILE allocations one executor (one client) reports on stderr; past
+    /// this, one line says the rest go unreported.
+    const HTILE_LOG_MAX: u32 = 16;
 
     fn depth_dcc_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1592,6 +1596,8 @@ mod hw {
         buffers: HashMap<ResourceId, DirectBuffer>,
         shared_buffer_backings: HashMap<u64, SharedBufferBacking>,
         next_shared_backing_key: u64,
+        /// HTILE allocations reported so far (`HTILE_LOG_MAX`).
+        htile_logged: u32,
         region_buffers: HashMap<ResourceId, Vec<(ResourceId, u64, u64)>>,
         targets: HashMap<ResourceId, DirectTarget>,
         shared_target_bos: HashMap<(ResourceId, u64), Weak<Mutex<TargetBoStorage>>>,
@@ -5045,6 +5051,7 @@ mod hw {
                 buffers: HashMap::new(),
                 shared_buffer_backings: HashMap::new(),
                 next_shared_backing_key: 1,
+                htile_logged: 0,
                 region_buffers: HashMap::new(),
                 targets: HashMap::new(),
                 shared_target_bos: HashMap::new(),
@@ -12344,6 +12351,20 @@ mod hw {
             } else {
                 None
             };
+            if let Some(h) = &htile {
+                // stderr, not the log: a jailed executor's log level is the
+                // broker's, and this line is what shows HTILE was in use.
+                if st.htile_logged < HTILE_LOG_MAX {
+                    let fmt = match kind {
+                        DirectImageKind::DepthStencil { db_format, .. } => format!("{db_format:?}"),
+                        _ => "?".into(),
+                    };
+                    eprintln!("htile: depth image {}x{} {fmt}, {} bytes", req.width, req.height, h.bytes);
+                } else if st.htile_logged == HTILE_LOG_MAX {
+                    eprintln!("htile: further HTILE allocations of this client not reported");
+                }
+                st.htile_logged = st.htile_logged.saturating_add(1);
+            }
             st.targets.insert(
                 id,
                 DirectTarget {
