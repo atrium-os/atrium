@@ -1588,6 +1588,10 @@ mod hw {
         query_pools: HashMap<ResourceId, DirectQueryPool>,
         resolve_kernel: Option<DirectComputePipeline>,
         resolve_uint_kernel: Option<DirectComputePipeline>,
+        /// Bumped each time a descriptor-table slot 0 is written, that is,
+        /// each time the ring starts over: a table VA cached in an older
+        /// epoch may hold someone else's table now.
+        desc_ring_epoch: u64,
         blit_kernel: Option<DirectComputePipeline>,
         detile_kernel: Option<DirectComputePipeline>,
         retile_kernel: Option<DirectComputePipeline>,
@@ -2489,6 +2493,9 @@ mod hw {
                 ));
             }
             let base_va = self.ensure_desc_bo()?;
+            if slot == 0 {
+                self.desc_ring_epoch = self.desc_ring_epoch.wrapping_add(1);
+            }
             let off = slot * DESC_SLOT_BYTES;
             let (mapped, bo) = self.desc_bo.as_mut().expect("desc_bo initialized");
             if let Some(m) = mapped.as_mut() {
@@ -5025,6 +5032,7 @@ mod hw {
                 query_pools: HashMap::new(),
                 resolve_kernel: None,
                 resolve_uint_kernel: None,
+                desc_ring_epoch: 0,
                 blit_kernel: None,
                 detile_kernel: None,
                 retile_kernel: None,
@@ -7124,7 +7132,7 @@ mod hw {
             let mut bound_rt: Option<ResourceId> = None;
             let mut bound_desc = BoundDescriptors::default();
             let mut desc_dirty = true;
-            let mut last_compute_desc_table: Option<(ResourceId, u64)> = None;
+            let mut last_compute_desc_table: Option<(ResourceId, u64, u64)> = None;
             let mut push_data = [0u8; MAX_PUSH_BYTES];
             let mut push_high_water: usize = 0;
             let mut push_dirty = true;
@@ -8649,8 +8657,10 @@ mod hw {
                         };
                         let desc_table_va = if abi.descriptor_table {
                             if let Some(cached_va) = last_compute_desc_table
-                                .filter(|&(cached_pid, _)| !desc_dirty && comp_has_work && cached_pid == pid)
-                                .map(|(_, va)| va)
+                                .filter(|&(cached_pid, _, epoch)| {
+                                    !desc_dirty && comp_has_work && cached_pid == pid && epoch == st.desc_ring_epoch
+                                })
+                                .map(|(_, va, _)| va)
                             {
                                 Some(cached_va)
                             } else {
@@ -8670,7 +8680,7 @@ mod hw {
                                 let va = st.write_desc_slot(desc_slot, &table)?;
                                 desc_slot += 1;
                                 desc_dirty = false;
-                                last_compute_desc_table = Some((pid, va));
+                                last_compute_desc_table = Some((pid, va, st.desc_ring_epoch));
                                 Some(va)
                             }
                         } else {
@@ -11315,6 +11325,8 @@ mod hw {
                             [0; 3],
                         )?;
                         last_compute_state = None;
+                        // The ring may have wrapped above (see ResolveImage).
+                        last_compute_desc_table = None;
                         comp_has_work = true;
                         comp_flushed = false;
                         comp_wrote_image = true;
