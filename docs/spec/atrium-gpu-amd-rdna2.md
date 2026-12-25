@@ -1988,7 +1988,19 @@ then one line saying the rest go unreported.
   already applied, and that same call applies the pre-clears at once
   (`pre_clears_applied` is set before any clear is emitted). A part clear
   isn't fast, so open compute is submitted on its own before the builder
-  exists. The submit stays as a guard for a later path that merges first. A `vkCmdClearAttachments` has
+  exists. This rests on one fact a later change could break: a fast RB
+  clear needs a full render area and a depth image the size of the pass
+  (`can_use_fast_rb_clear`), so when compute is merged ahead for one, the
+  clear rect is always the whole image and no part clear follows. The
+  submit stays as a guard for a later path that merges first.
+- **Whole-image fills.** A load-op clear fills the whole image (a DMA fill,
+  or an HTILE fill) only when the rect covers the pass's extent *and* the
+  image is that size with one mip (or the fill is one layer's mip 0). An
+  attachment may be larger than the pass, so otherwise the clear goes to the
+  rect fill, or to `htile_db_clear` with HTILE; colour, depth and stencil
+  alike. Before this a 512² pass's clear on a 1024² image wiped the whole
+  image. The ninth `htile_sample` case (a smaller framebuffer's whole area
+  cleared) checks it. A `vkCmdClearAttachments` has
   submitted its pass already. With nothing unsubmitted holding a fast-clear
   push slot, the clear starts at slot 0 and leaves the count at 0 after its
   wait. A frame may make any number of them. The slot writer's refusal at

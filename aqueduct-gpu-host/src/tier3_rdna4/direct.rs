@@ -5555,7 +5555,17 @@ mod hw {
             }) else {
                 return Ok(());
             };
+            // The rect covers the pass's extent. A whole-image fill also needs
+            // the image to be that size (an attachment may be larger than the
+            // pass), and, unless it fills one layer's mip 0, one mip: else
+            // the fill would reach texels outside the render area.
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
+            let fills_whole = |t: &DirectTarget| {
+                is_full_rect
+                    && t.width == rp.width
+                    && t.height == rp.height
+                    && (t.array_layers > 1 || t.mip_levels <= 1)
+            };
             if need_color_clear {
                 for cid in rp.color_ids.iter().flatten().copied().collect::<Vec<_>>() {
                     let array_layers = st
@@ -5565,11 +5575,12 @@ mod hw {
                         .array_layers
                         .max(1);
                     for clear_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, array_layers, rp.single_layer_clear) {
-                        let (kind, bo_va, logical_bytes, is_layered, is_dcc) = {
+                        let (kind, bo_va, logical_bytes, is_layered, is_dcc, whole) = {
                             let t = st
                                 .targets
                                 .get(&cid)
                                 .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
+                            let whole = fills_whole(t);
                             if t.array_layers > 1 {
                                 let bo_size = t
                                     .storage
@@ -5590,9 +5601,9 @@ mod hw {
                                     .gpu_va()
                                     .checked_add(sub_off)
                                     .ok_or("multiview color clear VA overflow")?;
-                                (t.kind, va, mip0_bytes, true, false)
+                                (t.kind, va, mip0_bytes, true, false, whole)
                             } else {
-                                (t.kind, t.gpu_va(), t.logical_bytes, false, t.dcc)
+                                (t.kind, t.gpu_va(), t.logical_bytes, false, t.dcc, whole)
                             }
                         };
                         let pix = match rp.clear_words {
@@ -5600,7 +5611,7 @@ mod hw {
                             None => encode_color_pixel(kind, rp.clear_f32),
                         };
                         if !is_dcc
-                            && is_full_rect
+                            && whole
                             && pix.len() == 4
                             && logical_bytes >= 4
                             && (logical_bytes % 4 == 0)
@@ -5642,11 +5653,12 @@ mod hw {
                     (fmt, t.array_layers.max(1), t.stencil_gpu_va().is_some())
                 };
                 for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, d_layers, rp.single_layer_clear) {
-                    let (z_va, z_bytes, z_dcc, s_va_bytes) = {
+                    let (z_va, z_bytes, z_dcc, s_va_bytes, whole) = {
                         let t = st
                             .targets
                             .get(&did)
                             .ok_or_else(|| format!("missing depth attachment {}", did.raw()))?;
+                        let whole = fills_whole(t);
                         let (z_va, z_bytes) = if t.array_layers > 1 {
                             let bo_size = t
                                 .storage
@@ -5692,7 +5704,7 @@ mod hw {
                         } else {
                             None
                         };
-                        (z_va, z_bytes, t.dcc, s_info)
+                        (z_va, z_bytes, t.dcc, s_info, whole)
                     };
                     if need_depth_clear {
                         let z_word = match db_fmt {
@@ -5713,7 +5725,7 @@ mod hw {
                         let htile = st.targets.get(&did).and_then(|t| t.htile.as_ref()).map(|h| (h.va, h.bytes));
                         if let Some((htile_va, htile_bytes)) = htile {
                             use atrium_rdna4_cmd::descriptors::{gfx10_htile_clear_word, GFX10_HTILE_EXPANDED};
-                            if !is_full_rect {
+                            if !whole {
                                 // Edge tiles may hold compressed data a fill
                                 // can't see: the DB clears the rect instead.
                                 // Its IB goes at once, so what this builder
@@ -5752,7 +5764,7 @@ mod hw {
                                     }
                                 }
                             }
-                        } else if !z_dcc && is_full_rect && z_bytes >= 4 {
+                        } else if !z_dcc && whole && z_bytes >= 4 {
                             rp.rp_builder
                                 .as_mut()
                                 .expect("rp_builder initialized")
@@ -5772,7 +5784,7 @@ mod hw {
                     }
                     if need_stencil_clear {
                         if let Some((sva, sbytes)) = s_va_bytes {
-                            if is_full_rect && sbytes >= 4 {
+                            if whole && sbytes >= 4 {
                                 let s_word = u32::from_le_bytes([rp.stencil_clear; 4]);
                                 rp.rp_builder
                                     .as_mut()
