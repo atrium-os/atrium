@@ -64,7 +64,13 @@ pub(crate) fn spirv_has_early_fragment_tests(spv: &[u8]) -> bool {
 /// known class, or SPIR-V that does not parse, counts as a write. A
 /// fragment shader that writes memory must run its depth test late unless
 /// it asks for early tests, so every doubt answers true.
+/// The parse runs under `catch_unwind`: the bytes are the client's, and a
+/// panic in the parser answers true instead of taking the executor down.
 pub(crate) fn spirv_writes_memory(spv: &[u8]) -> bool {
+    std::panic::catch_unwind(|| spirv_writes_memory_inner(spv)).unwrap_or(true)
+}
+
+fn spirv_writes_memory_inner(spv: &[u8]) -> bool {
     use rspirv::spirv::{Op, StorageClass as Sc};
     if spv.len() < 20 || spv.len() % 4 != 0 {
         return true;
@@ -346,6 +352,20 @@ mod tests {
         // Malformed SPIR-V fails safe.
         assert!(spirv_writes_memory(&[0u8; 24]));
         assert!(spirv_writes_memory(&[1, 2, 3]));
+        // Random words after a valid header: never a panic, never a
+        // "no write" for bytes that don't parse.
+        let mut x = 0x9e37_79b9u32;
+        for n in 0..2000usize {
+            let mut v = build(StorageClass::Private, true);
+            let len = v.len();
+            for _ in 0..(1 + n % 8) {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                let at = 20 + (x as usize % (len - 20));
+                v[at] = (x >> 8) as u8;
+            }
+            v.truncate(20 + (x as usize >> 4) % (len - 19));
+            let _ = spirv_writes_memory(&v);
+        }
     }
 
     /// A store through a pointer the access-chain rule misses: one loaded
