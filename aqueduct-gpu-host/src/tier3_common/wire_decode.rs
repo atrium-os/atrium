@@ -150,26 +150,35 @@ impl PendingQueryWrites {
 /// Compute target array-layer range for render-pass pre-clearing.
 /// The layers a pass's load-op clear covers, as image layers: the view's
 /// `base_layer` plus the view index (multiview), or plus 0 (single-layer
-/// clear), or the pass's `pass_layers` from `base_layer` (else every layer
-/// from it). Refuses a range past the image's layers.
+/// clear), or the pass's `pass_layers` from `base_layer` (else the views'
+/// `view_layers`, else every layer from it). Refuses a pass or view index
+/// past the views' layers, and a range past the image's.
 pub(crate) fn rp_preclear_layer_range(
     multiview: bool,
     view_index: u32,
     base_layer: u32,
     pass_layers: Option<u32>,
+    view_layers: Option<u32>,
     array_layers: u32,
     single_layer_clear: bool,
 ) -> Result<std::ops::Range<u32>, String> {
     let array_layers = array_layers.max(1);
+    let avail = match view_layers {
+        Some(n) => n,
+        None => array_layers.checked_sub(base_layer).ok_or("view base layer past the image's layers")?,
+    };
+    if pass_layers.is_some_and(|n| n > avail) {
+        return Err(format!("pass of {} layers through views of {avail}", pass_layers.unwrap_or(0)));
+    }
     let (start, count) = if multiview {
+        if view_index >= avail {
+            return Err(format!("view index {view_index} past the views' {avail} layers"));
+        }
         (base_layer.checked_add(view_index).ok_or("view layer overflows")?, 1)
     } else if single_layer_clear {
         (base_layer, 1)
     } else {
-        match pass_layers {
-            Some(n) => (base_layer, n.max(1)),
-            None => (base_layer, array_layers.checked_sub(base_layer).ok_or("view base layer past the image's layers")?),
-        }
+        (base_layer, pass_layers.unwrap_or(avail).max(1))
     };
     let end = start.checked_add(count).ok_or("pass layer range overflows")?;
     if end > array_layers || count == 0 {

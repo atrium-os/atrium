@@ -1548,18 +1548,54 @@ struct AtriumImageView {
 
 impl AtriumImageView {
     /// The id an attachment through this view goes on the wire as: the
-    /// image's own when the view starts at its layer 0 and mip 0 (the
-    /// executor reads that as before), else the view's, which tells the
-    /// executor where it starts (an executor without views refuses it).
+    /// image's own when the view covers every layer of the image from mip 0
+    /// (the executor reads that as before), else the view's, which tells the
+    /// executor which layers it covers (an executor without views refuses
+    /// it).
     fn attachment_wire_id(
         &self,
         image_id: aqueduct_gpu::ids::ResourceId,
+        image_layers: u32,
     ) -> aqueduct_gpu::ids::ResourceId {
         match self.view_id {
-            Some(v) if self.base_array_layer != 0 || self.base_mip_level != 0 => v,
+            Some(v)
+                if self.base_array_layer != 0
+                    || self.base_mip_level != 0
+                    || self.layer_count != image_layers.max(1) =>
+            {
+                v
+            }
             _ => image_id,
         }
     }
+}
+
+/// Why a pass through these attachment views can't be recorded, if it
+/// can't: the executor draws into mip 0 only, and offsets every attachment
+/// of a pass by one base layer. Both are legal Vulkan the driver doesn't do
+/// yet, so the command buffer fails to record rather than the device.
+fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String> {
+    let map = dev.image_views.lock().ok()?;
+    let mut base: Option<u32> = None;
+    for v in views.iter().filter(|&&v| v != 0) {
+        let iv = map.get(v)?;
+        if iv.base_mip_level != 0 {
+            return Some(format!(
+                "a render pass attachment through a view of mip {}: drawing into a mip other than 0 is not supported yet",
+                iv.base_mip_level
+            ));
+        }
+        match base {
+            Some(b) if b != iv.base_array_layer => {
+                return Some(format!(
+                    "render pass attachments through views at layers {b} and {}: one base layer per pass is supported yet",
+                    iv.base_array_layer
+                ))
+            }
+            _ => base = Some(iv.base_array_layer),
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13551,6 +13587,7 @@ fn begin_rp_subpass(
     // Views' wire ids, and the most layers any attachment's image has from
     // its view's base: a framebuffer with fewer must say how many.
     let mut wire_of: Vec<(u32, u32)> = Vec::new();
+    let mut att_views: Vec<u64> = Vec::new();
     let mut layers_left: u32 = 0;
     let mut resolve_view = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
         let iv = dev.image_views.lock().ok().and_then(|v| v.get(&view).copied())?;
@@ -13560,7 +13597,8 @@ fn begin_rp_subpass(
         let id = entry.image_id?;
         let is_depth = (124..=130).contains(&entry.format);
         let is_srgb = matches!(entry.format, 43 | 50);
-        wire_of.push((id.raw(), iv.attachment_wire_id(id).raw()));
+        wire_of.push((id.raw(), iv.attachment_wire_id(id, entry.array_layers).raw()));
+        att_views.push(view);
         layers_left = layers_left.max(entry.array_layers.saturating_sub(iv.base_array_layer));
         Some((img, id, is_depth, is_srgb))
     };
@@ -13879,6 +13917,11 @@ fn begin_rp_subpass(
     let wire_extra: Vec<u32> = extra_color_ids.iter().map(|&id| wire(id)).collect();
     let wire_depth = depth_att.map(|(id, c)| (wire(id), c));
     if wire_conflict {
+        cb.recording_error = true;
+        return false;
+    }
+    if let Some(why) = attachment_views_refusal(dev, &att_views) {
+        eprintln!("atrium-vk-icd: vkCmdBeginRenderPass: {why}");
         cb.recording_error = true;
         return false;
     }
@@ -14344,11 +14387,12 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         (img, image_id, view_id, is_srgb)
     };
     let wire_id = |view: u64, image_id: aqueduct_gpu::ids::ResourceId| {
-        dev.image_views
-            .lock()
-            .ok()
-            .and_then(|v| v.get(&view).map(|iv| iv.attachment_wire_id(image_id)))
-            .unwrap_or(image_id)
+        let iv = dev.image_views.lock().ok().and_then(|v| v.get(&view).copied());
+        let layers = iv.and_then(|iv| dev.images.lock().ok().and_then(|m| m.get(&iv.image).map(|i| i.array_layers)));
+        match (iv, layers) {
+            (Some(iv), Some(l)) => iv.attachment_wire_id(image_id, l),
+            _ => image_id,
+        }
     };
 
     let mut color_slots: Vec<aqueduct_gpu::ids::ResourceId> = Vec::with_capacity(color_count as usize);
@@ -14574,6 +14618,15 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     let wire_tid = color_wire.first().map(|i| i.raw()).unwrap_or(0);
     let wire_extra_ids: Vec<u32> = color_wire.iter().skip(1).map(|id| id.raw()).collect();
     let wire_depth_pair = depth_bind.map(|(did, dc)| (depth_wire.unwrap_or(did).raw(), dc));
+    {
+        let mut views: Vec<u64> = color_view_handles.clone();
+        views.extend(depth_view_handle);
+        if let Some(why) = attachment_views_refusal(dev, &views) {
+            eprintln!("atrium-vk-icd: vkCmdBeginRendering: {why}");
+            cb.recording_error = true;
+            return;
+        }
+    }
     let render_area = if area_x >= 0 && area_y >= 0 && (tid != 0 || (area_w > 0 && area_h > 0)) {
         Some((area_x, area_y, area_w, area_h))
     } else {
