@@ -1936,6 +1936,11 @@ full every frame. The switch defaults off until a guest run checks it.
   the rect's edge may hold compressed data a fill can't see. The executor
   (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
   triangle with the test `ALWAYS`, writes on and the scissor on the rect.
+  At a load-op clear the pass's builder may already hold compute merged
+  ahead of the pass, which may read this image. That builder is submitted
+  first, so the clear can't overtake it. A `vkCmdClearAttachments` has
+  submitted its pass already. The push slot it takes is given back after the
+  wait, and the slot writer refuses at capacity rather than wrapping.
   `DepthHtile::decompress` (`DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE`, radv's
   expand) is in the builder for a reader that doesn't know HTILE, but no
   eligible image has one.
@@ -1954,8 +1959,10 @@ full every frame. The switch defaults off until a guest run checks it.
   distinct depths and samples every pixel as bits. It has six cases: fast
   clears to 1.0 and 0.0, a clear to 0.5, a whole-image
   `vkCmdClearAttachments`, a `vkCmdClearAttachments` rect after half the
-  rectangles, and a second pass with a part render area. On RADV (the R9700)
-  every case is exact, with hashes `ca2ff2593315b764`, `bc411d71f551daa2`,
-  `96a6f076bfba3013`, `bc411d71f551daa2`, `d7169d33a7ed4755` and
+  rectangles, a second pass with a part render area, and the same with a
+  dispatch recorded just before it that reads the whole image and must see it
+  before the clear. On RADV (the R9700) every case is exact, with hashes
+  `ca2ff2593315b764`, `bc411d71f551daa2`, `96a6f076bfba3013`,
+  `bc411d71f551daa2`, `d7169d33a7ed4755`, `aeabbd2f60431a79` and
   `aeabbd2f60431a79`. The iGPU run has to give the same hashes with the
   switch off and on, and `loader_graphics_depth_order` has to stay exact.

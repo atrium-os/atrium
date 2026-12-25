@@ -5573,6 +5573,18 @@ mod hw {
                             if !is_full_rect {
                                 // Edge tiles may hold compressed data a fill
                                 // can't see: the DB clears the rect instead.
+                                // Its IB goes at once, so what this builder
+                                // holds (compute merged ahead of the pass,
+                                // which may read this image) goes first.
+                                if let Some(b) = rp.rp_builder.take() {
+                                    let mut blob = Blob::default();
+                                    blob.dw = b.into_dwords().map_err(|e| format!("pre-clear flush: {e}"))?;
+                                    blob.pad(8);
+                                    st.submit_ib(&blob.dw, ENGINE_GFX, true)?;
+                                    let mut nb = RenderPassBuilder::new();
+                                    configure_rp_builder(&mut nb, gfx_binning_for_pass(active_colors, false));
+                                    rp.rp_builder = Some(nb);
+                                }
                                 Self::htile_db_clear(st, did, (cx, cy, cw, ch), rp.depth_clear)?;
                             } else {
                                 let builder = rp.rp_builder.as_mut().expect("rp_builder initialized");
