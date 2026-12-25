@@ -242,16 +242,28 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         [ -f "$kernel" ] && [ -f "$kmod" ] && [ -d "$firmware" ] ||
             gate_abort "LUDUS_IGPU_KERNEL, LUDUS_IGPU_KMOD and LUDUS_IGPU_FIRMWARE must name the kernel, the driver module and the firmware"
         mkdir "$stage/igpu" "$stage/igpu/kernel" "$stage/igpu/fw"
-        cp "$kernel" "$kmod" "$stage/igpu/kernel/"
+        cp "$kernel" "$stage/igpu/kernel/"
         # Every module built with that kernel: the jail stack mounts with
         # some of them (nullfs is not in this kernel).
-        [ ! -d "$modules" ] || find "$modules" -name '*.ko' -exec cp {} "$stage/igpu/kernel/" \;
+        # The kernel's own modules, but no GPU driver from that build
+        # tree: it holds whatever was last built there, finished or not.
+        # The one driver module is the file named, copied last, and the
+        # guest says which bytes it got.
+        [ ! -d "$modules" ] || find "$modules" -name '*.ko' ! -name 'atrium_gpu_*' -exec cp {} "$stage/igpu/kernel/" \;
+        cp "$kmod" "$stage/igpu/kernel/atrium_gpu_amd_rdna2.ko"
+        kmod_md5=$(md5sum "$kmod" | awk '{ print $1 }')
+        [ -z "${LUDUS_IGPU_KMOD_MD5:-}" ] || [ "$kmod_md5" = "$LUDUS_IGPU_KMOD_MD5" ] ||
+            gate_abort "the driver module is $kmod_md5, not the $LUDUS_IGPU_KMOD_MD5 asked for"
         cp "$firmware"/*.bin "$stage/igpu/fw/"
         ls "$stage/igpu/kernel" | wc -l >"$evidence/igpu-kernel-files.txt"
         tar -C "$stage/igpu" -cf - kernel fw | vssh 'mkdir -p /boot/kernel.atrium /boot/firmware/amdgpu /root/igpu &&
             tar -C /root/igpu -xf - && cp /root/igpu/kernel/* /boot/kernel.atrium/ && cp /root/igpu/fw/* /boot/firmware/amdgpu/ &&
-            chmod 555 /boot/kernel.atrium/* && rm -rf /root/igpu && echo staged' >"$evidence/igpu-stage.txt" 2>&1 ||
+            chmod 555 /boot/kernel.atrium/* && rm -rf /root/igpu && echo staged &&
+            md5 -q /boot/kernel.atrium/atrium_gpu_amd_rdna2.ko' >"$evidence/igpu-stage.txt" 2>&1 ||
             gate_abort "the kernel did not reach the guest (see $evidence/igpu-stage.txt)"
+        grep -qx "$kmod_md5" "$evidence/igpu-stage.txt" ||
+            gate_abort "the driver module in the guest is not the one named ($kmod_md5; see $evidence/igpu-stage.txt)"
+        echo "driver module $kmod $kmod_md5" >>"$evidence/igpu-stage.txt"
         vssh 'pciconf -lv | grep -B1 -A3 -i "display\|vga"' >"$evidence/igpu-pci.txt" 2>&1 || true
         # An image older than the CPU executor's system call class gets it
         # from the tree; jaild reads it when the guest comes back.
