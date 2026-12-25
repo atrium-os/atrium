@@ -2088,6 +2088,7 @@ impl Tier2Backend {
             let placeholder_samp = atrium_spv_runtime::SamplerDesc {
                 mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
                 compare_enable: 0, compare_op: 0,
+                min_lod: 0.0, max_lod: 1000.0,
             };
             for (b, data, w, h, layers, mips, fmt, bpp) in &snaps {
                 let (_, sampler_id) = *state.bound_textures.get(b)
@@ -4657,11 +4658,21 @@ impl Backend for Tier2Backend {
         _mip_filter:   u8,
         address_modes: [u8; 3],
         _max_anisotropy: f32,
-        _min_lod:      f32,
-        _max_lod:      f32,
+        min_lod:       f32,
+        max_lod:       f32,
         compare_enable: u8,
         compare_op:    u32,
     ) {
+        // The session refuses a NaN or empty LOD range before this; the
+        // check stays so the runtime's clamp never sees one. Infinite
+        // bounds clamp to [0, 1000].
+        if !crate::session::sampler_lod_range_ok(min_lod, max_lod) {
+            log::error!("Tier2Backend::sampler_created: sampler {sampler_id} \
+                         LOD range [{min_lod}, {max_lod}] refused");
+            return;
+        }
+        let (min_lod, max_lod) =
+            (crate::session::clamp_sampler_lod(min_lod), crate::session::clamp_sampler_lod(max_lod));
         // VkFilter -> runtime FilterMode.  Same wire form
         // (0=Nearest, 1=Linear) so the cast is direct.
         let to_filter = |f: u8| -> u32 { f as u32 };
@@ -4685,6 +4696,7 @@ impl Backend for Tier2Backend {
             wrap_t: to_wrap(address_modes[1]),
             compare_enable: compare_enable as u32,
             compare_op,
+            min_lod, max_lod,
         };
         self.samplers.lock().unwrap()
             .insert(sampler_id.raw(), desc);

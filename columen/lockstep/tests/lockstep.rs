@@ -5383,18 +5383,16 @@ impl World {
             JoinOutcome::Refused(e) => Err(model_error_name(e)),
             other => Ok(other),
         };
+        // Also for a capability that is not found: the trap, the
+        // kernel proper and the model have one order of errors
+        // (C-L-13).
+        assert_eq!(
+            m_answer, k_answer,
+            "model and kernel answer differently to {op:?} by core {core}"
+        );
         if by_trap && unfound {
-            assert!(
-                m_answer.is_err() && k_answer.is_err(),
-                "{m_answer:?} and {k_answer:?} to {op:?} by core {core}"
-            );
             cored.unfound += 1;
             trap_seen(8);
-        } else {
-            assert_eq!(
-                m_answer, k_answer,
-                "model and kernel answer differently to {op:?} by core {core}"
-            );
         }
         cored.say(format!("  {m:?}"));
         cored.seen.calls += 1;

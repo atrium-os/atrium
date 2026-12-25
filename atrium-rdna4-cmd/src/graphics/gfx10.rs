@@ -6,7 +6,7 @@
 //! `RADV_DEBUG=dumpibs` on gfx1036, and is the state the hand-built
 //! triangle test (`atrium-gpu-amd/tests/si_client_test.c`, `tri10_build`)
 //! drew pixel-exact with on the iGPU. What GFX10.3 does not have here yet
-//! (tiled or 4x colour targets, stencil, indirect draws, wave64 PS,
+//! (tiled or 4x colour targets, D24 stencil, indirect draws, wave64 PS,
 //! scratch, VS LDS) is
 //! refused by name, never emitted as GFX12 state.
 use super::regs10 as r;
@@ -142,8 +142,16 @@ impl RenderPassBuilder {
             return Err("multisampled render passes are not implemented for RDNA2 (gfx1036) yet");
         }
         if let Some(ds) = &desc.depth_stencil {
-            if ds.format.has_stencil() || ds.stencil_read_va.is_some() || ds.stencil_write_va.is_some() {
-                return Err("stencil attachments are not implemented for RDNA2 (gfx1036) yet");
+            // The stencil plane is a separate 8-bit surface; a stencil
+            // format needs both of its addresses, and a depth-only one none.
+            let planes = (ds.stencil_read_va, ds.stencil_write_va);
+            match (ds.format.has_stencil(), planes) {
+                (true, (Some(_), Some(_))) | (false, (None, None)) => {}
+                (true, _) => return Err("a stencil format needs its stencil plane's addresses"),
+                (false, _) => return Err("a depth-only format has no stencil plane"),
+            }
+            if ds.format == DepthStencilFormat::D24UnormS8Uint {
+                return Err("D24_UNORM_S8_UINT is not implemented for RDNA2 (gfx1036)");
             }
         }
         for att in &desc.color_attachments {
@@ -197,7 +205,9 @@ impl RenderPassBuilder {
             // blocks have the GFX12 SW_64KB_2D footprint), no HTILE.
             Some(ds) => {
                 const SW_64KB_Z_X: u32 = 24;
-                g.reg(r::DB_DEPTH_VIEW, 1 << 25); // STENCIL_READ_ONLY
+                let stencil = ds.stencil_read_va.zip(ds.stencil_write_va);
+                // STENCIL_READ_ONLY without a stencil plane.
+                g.reg(r::DB_DEPTH_VIEW, u32::from(stencil.is_none()) << 25);
                 g.reg(r::DB_DEPTH_SIZE_XY, (ds.width - 1) | (ds.height - 1) << 16);
                 g.reg(r::DB_HTILE_DATA_BASE, 0);
                 g.reg(r::DB_RESERVED_REG_2, 1 << 28); // RESOURCE_LEVEL 1
@@ -206,16 +216,24 @@ impl RenderPassBuilder {
                     r::DB_Z_INFO,
                     ds.format.db_z_format() | SW_64KB_Z_X << 4 | 1 << 11 | 1 << 31,
                 );
-                g.reg(r::DB_STENCIL_INFO, 1 << 29); // TILE_STENCIL_DISABLE
                 let (zr, zw) = (ds.z_read_va, ds.z_write_va);
+                // With no stencil plane the stencil bases repeat the depth
+                // ones (radv); FORMAT INVALID keeps the DB off them.
+                let (sr, sw, s_info) = match stencil {
+                    // STENCIL_8, SW_64KB_Z_X (addrlib's stencil swizzle
+                    // beside a Z_X depth plane), ITERATE_FLUSH.
+                    Some((sr, sw)) => (sr, sw, 1 | SW_64KB_Z_X << 4 | 1 << 11 | 1 << 29),
+                    None => (zr, zw, 1 << 29),
+                };
+                g.reg(r::DB_STENCIL_INFO, s_info); // TILE_STENCIL_DISABLE: no HTILE
                 g.reg(r::DB_Z_READ_BASE, (zr >> 8) as u32);
                 g.reg(r::DB_Z_READ_BASE_HI, (zr >> 40) as u32);
                 g.reg(r::DB_Z_WRITE_BASE, (zw >> 8) as u32);
                 g.reg(r::DB_Z_WRITE_BASE_HI, (zw >> 40) as u32);
-                g.reg(r::DB_STENCIL_READ_BASE, (zr >> 8) as u32);
-                g.reg(r::DB_STENCIL_READ_BASE_HI, (zr >> 40) as u32);
-                g.reg(r::DB_STENCIL_WRITE_BASE, (zw >> 8) as u32);
-                g.reg(r::DB_STENCIL_WRITE_BASE_HI, (zw >> 40) as u32);
+                g.reg(r::DB_STENCIL_READ_BASE, (sr >> 8) as u32);
+                g.reg(r::DB_STENCIL_READ_BASE_HI, (sr >> 40) as u32);
+                g.reg(r::DB_STENCIL_WRITE_BASE, (sw >> 8) as u32);
+                g.reg(r::DB_STENCIL_WRITE_BASE_HI, (sw >> 40) as u32);
             }
             None => {
                 g.reg(r::DB_Z_INFO, 0);
@@ -323,14 +341,11 @@ impl RenderPassBuilder {
         if s.ps_primitive_id {
             return Err("gl_PrimitiveID in pixel shaders is not implemented for RDNA2 (gfx1036) yet");
         }
-        if s.ps_writes_depth || s.ps_writes_sample_mask {
-            return Err("pixel shader depth or sample-mask exports are not implemented for RDNA2 (gfx1036) yet");
+        if s.ps_writes_sample_mask {
+            return Err("pixel shader sample-mask exports are not implemented for RDNA2 (gfx1036) yet");
         }
         if s.ps_fp16_export_mask != 0 {
             return Err("FP16 colour exports are not implemented for RDNA2 (gfx1036) yet");
-        }
-        if s.depth_stencil.stencil_test_enable {
-            return Err("stencil tests are not implemented for RDNA2 (gfx1036) yet");
         }
 
         let bias_en = u32::from(s.depth_stencil.depth_bias.is_some());
@@ -382,22 +397,48 @@ impl RenderPassBuilder {
             }
         }
 
-        // Depth. Without a depth target the DB tests nothing.
+        // Depth and stencil. Without a depth target the DB tests nothing,
+        // and without a stencil plane the stencil test passes (Vulkan:
+        // no stencil attachment, no stencil test).
         let ds = &s.depth_stencil;
+        let has_stencil = self.depth_format.is_some_and(DepthStencilFormat::has_stencil);
+        let stencil_on = ds.stencil_test_enable && has_stencil;
+        let (front, back) = if stencil_on {
+            (ds.front, ds.back)
+        } else {
+            let off = StencilFaceState { compare_op: CompareOp::Always, ..ds.front };
+            (off, off)
+        };
         let depth_ctrl = if self.depth_format.is_some() {
-            u32::from(ds.depth_test_enable) << 1
+            u32::from(stencil_on)
+                | u32::from(ds.depth_test_enable) << 1
                 | u32::from(ds.depth_write_enable) << 2
                 | u32::from(ds.depth_bounds_test_enable) << 3
                 | (ds.depth_compare_op as u32) << 4
-                | 7 << 8 // STENCILFUNC ALWAYS
-                | 7 << 20 // STENCILFUNC_BF ALWAYS
+                | u32::from(stencil_on) << 7 // BACKFACE_ENABLE
+                | (front.compare_op as u32) << 8
+                | (back.compare_op as u32) << 20
         } else {
             0
         };
         self.g.reg(r::DB_DEPTH_CONTROL, depth_ctrl);
-        self.g.reg(r::DB_STENCIL_CONTROL, 0);
-        self.g.reg(r::DB_DEPTH_BOUNDS_MIN, ds.min_depth_bounds.to_bits());
-        self.g.reg(r::DB_DEPTH_BOUNDS_MAX, ds.max_depth_bounds.to_bits());
+        let stencil_ctrl = if stencil_on {
+            front.fail_op as u32
+                | (front.pass_op as u32) << 4
+                | (front.depth_fail_op as u32) << 8
+                | (back.fail_op as u32) << 12
+                | (back.pass_op as u32) << 16
+                | (back.depth_fail_op as u32) << 20
+        } else {
+            0
+        };
+        self.g.reg(r::DB_STENCIL_CONTROL, stencil_ctrl);
+        self.gfx10_stencil = [
+            [front.reference, front.compare_mask, front.write_mask],
+            [back.reference, back.compare_mask, back.write_mask],
+        ];
+        self.gfx10_emit_stencil_refmask();
+        self.gfx10_depth_bounds(ds.min_depth_bounds, ds.max_depth_bounds);
         self.emit_depth_bias(ds.depth_bias, self.depth_format);
 
         // Topology and primitive restart.
@@ -537,10 +578,12 @@ impl RenderPassBuilder {
         // says front, which the compiler tests with V_CMP_LT_F32 0 < f (as
         // RADV does); all bits would make it the integer 1, a denormal.
         self.g.reg(r::SPI_BARYC_CNTL, 0);
-        self.g.reg(r::SPI_SHADER_Z_FORMAT, 0);
+        // gl_FragDepth is MRTZ's red channel (SPI_SHADER_32_R).
+        self.g.reg(r::SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
         self.g.reg(
             r::DB_SHADER_CONTROL,
-            u32::from(s.ps_uses_kill) << 6 | 1 << 4, // KILL_ENABLE, EARLY_Z_THEN_LATE_Z
+            // Z_EXPORT_ENABLE, Z_ORDER, KILL_ENABLE.
+            u32::from(s.ps_writes_depth) | s.z_order() << 4 | u32::from(s.ps_uses_kill) << 6,
         );
 
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
@@ -553,6 +596,20 @@ impl RenderPassBuilder {
     }
 
     /// `SPI_SHADER_USER_DATA_GS_0` for this builder's generation.
+    /// `DB_STENCILREFMASK` and `_BF` from the faces' last reference,
+    /// compare mask and write mask (`STENCILOPVAL` 1, for the INC/DEC ops).
+    pub(super) fn gfx10_emit_stencil_refmask(&mut self) {
+        let word = |[r, m, w]: [u8; 3]| u32::from(r) | u32::from(m) << 8 | u32::from(w) << 16 | 1 << 24;
+        let [f, b] = self.gfx10_stencil;
+        self.g.reg(r::DB_STENCILREFMASK, word(f));
+        self.g.reg(r::DB_STENCILREFMASK_BF, word(b));
+    }
+
+    pub(super) fn gfx10_depth_bounds(&mut self, min_z: f32, max_z: f32) {
+        self.g.reg(r::DB_DEPTH_BOUNDS_MIN, min_z.to_bits());
+        self.g.reg(r::DB_DEPTH_BOUNDS_MAX, max_z.to_bits());
+    }
+
     pub(super) fn user_data_gs_0(&self) -> u32 {
         if self.gfx10 {
             r::SPI_SHADER_USER_DATA_GS_0
@@ -755,7 +812,159 @@ mod tests {
             format: DepthStencilFormat::D32SfloatS8Uint,
             ..DepthStencilAttachment::default()
         });
-        assert!(b.begin_render_pass(&p).err().unwrap().contains("RDNA2"));
+        b.begin_render_pass(&p).unwrap();
+        let mut s = pipeline();
+        s.depth_stencil.stencil_test_enable = true;
+        s.depth_stencil.front = StencilFaceState {
+            fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Replace,
+            depth_fail_op: StencilOp::Zero,
+            compare_op: CompareOp::Equal,
+            compare_mask: 0xf0,
+            write_mask: 0x0f,
+            reference: 1,
+        };
+        s.depth_stencil.back = StencilFaceState {
+            pass_op: StencilOp::IncrementAndWrap,
+            compare_op: CompareOp::Always,
+            reference: 2,
+            ..s.depth_stencil.front
+        };
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        // A dynamic reference keeps the masks.
+        b.set_dynamic_state(&DynamicState { stencil_reference: Some((7, 9)), ..DynamicState::default() })
+            .unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        // STENCIL_8 | SW_64KB_Z_X | ITERATE_FLUSH | TILE_STENCIL_DISABLE.
+        assert_eq!(regs[&r::DB_STENCIL_INFO], 0x2000_0981);
+        assert_eq!(regs[&r::DB_STENCIL_READ_BASE], 0x9000);
+        assert_eq!(regs[&r::DB_STENCIL_WRITE_BASE], 0x9000);
+        assert_eq!(regs[&r::DB_Z_READ_BASE], 0x8000);
+        assert_eq!(regs[&r::DB_DEPTH_VIEW], 0, "stencil writable");
+        // STENCIL_ENABLE, BACKFACE_ENABLE, EQUAL front, ALWAYS back.
+        assert_eq!(regs[&r::DB_DEPTH_CONTROL], 1 | 7 << 4 | 1 << 7 | (CompareOp::Equal as u32) << 8 | 7 << 20);
+        assert_eq!(regs[&r::DB_STENCIL_CONTROL], 0 | 3 << 4 | 1 << 8 | 0 << 12 | 8 << 16 | 1 << 20);
+        assert_eq!(regs[&r::DB_STENCILREFMASK], 7 | 0xf0 << 8 | 0x0f << 16 | 1 << 24);
+        assert_eq!(regs[&r::DB_STENCILREFMASK_BF], 9 | 0xf0 << 8 | 0x0f << 16 | 1 << 24);
+
+        // A stencil test with no stencil plane tests nothing.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        let mut p = pass(8, 8);
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            width: 8,
+            height: 8,
+            format: DepthStencilFormat::D32Sfloat,
+            ..DepthStencilAttachment::default()
+        });
+        b.begin_render_pass(&p).unwrap();
+        b.set_pipeline(&s).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::DB_DEPTH_CONTROL] & (1 | 1 << 7), 0);
+        assert_eq!(regs[&r::DB_STENCIL_CONTROL], 0);
+        // A stencil plane off its 64 KiB alignment is refused (the common
+        // render-pass check, which gfx10 shares).
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        let mut p = pass(8, 8);
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            stencil_read_va: Some(0x90_1000),
+            stencil_write_va: Some(0x90_1000),
+            width: 8,
+            height: 8,
+            format: DepthStencilFormat::D32SfloatS8Uint,
+            ..DepthStencilAttachment::default()
+        });
+        assert!(b.begin_render_pass(&p).err().unwrap().contains("stencil"));
+        // Dynamic depth bias on gfx10 writes the same PA_SU registers
+        // (their GFX10.3 addresses match GFX12's) with D32's encoding:
+        // NEG_NUM_DB_BITS -23 and DB_IS_FLOAT_FMT, offset unscaled.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        let mut p = pass(8, 8);
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            width: 8,
+            height: 8,
+            format: DepthStencilFormat::D32Sfloat,
+            ..DepthStencilAttachment::default()
+        });
+        b.begin_render_pass(&p).unwrap();
+        b.set_pipeline(&pipeline()).unwrap();
+        b.set_dynamic_state(&DynamicState {
+            depth_bias: Some(DepthBiasState { constant_factor: 3.0, slope_factor: 0.5, clamp: 0.0, ..DepthBiasState::default() }),
+            ..DynamicState::default()
+        })
+        .unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&PA_SU_POLY_OFFSET_DB_FMT_CNTL], ((-23i32) as u32 & 0xff) | 1 << 8);
+        assert_eq!(regs[&PA_SU_POLY_OFFSET_FRONT_OFFSET], 3.0f32.to_bits());
+        assert_eq!(regs[&PA_SU_POLY_OFFSET_BACK_SCALE], 8.0f32.to_bits());
+        // gl_FragDepth: MRTZ red, Z_EXPORT_ENABLE; a sample mask is refused.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&p).unwrap();
+        let mut fd = pipeline();
+        fd.ps_writes_depth = true;
+        b.set_pipeline(&fd).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::SPI_SHADER_Z_FORMAT], 1);
+        let mut m = pipeline();
+        assert_eq!(m.z_order(), 1);
+        m.ps_writes_memory = true;
+        assert_eq!(m.z_order(), 0, "a memory write without early tests runs late");
+        m.ps_early_fragment_tests = true;
+        assert_eq!(m.z_order(), 1);
+        // Z_EXPORT_ENABLE and LATE_Z: the test must see the shader's depth.
+        assert_eq!(regs[&r::DB_SHADER_CONTROL] & 0x31, 0x01);
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&p).unwrap();
+        fd.ps_writes_sample_mask = true;
+        assert!(b.set_pipeline(&fd).is_err());
+        // A stencil format without its plane, and D24S8, are refused.
+        for (format, sva) in [
+            (DepthStencilFormat::D32SfloatS8Uint, None),
+            (DepthStencilFormat::D24UnormS8Uint, Some(0x90_0000)),
+        ] {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            let mut p = pass(8, 8);
+            p.depth_stencil = Some(DepthStencilAttachment {
+                z_read_va: 0x80_0000,
+                z_write_va: 0x80_0000,
+                stencil_read_va: sva,
+                stencil_write_va: sva,
+                width: 8,
+                height: 8,
+                format,
+                ..DepthStencilAttachment::default()
+            });
+            assert!(b.begin_render_pass(&p).is_err(), "{format:?}");
+        }
+    }
+
+    /// The DB plane sizes the backend allocates by the GFX12 SW_64KB_2D rule
+    /// are the GFX10.3 SW_64KB_Z_X sizes too: addrlib's 64 KiB block is
+    /// 256x256 texels at 1 byte (the stencil plane) and 128x128 at 4
+    /// (D32), whatever the swizzle inside the block.
+    #[test]
+    fn gfx10_z_x_plane_sizes_match_the_allocation_rule() {
+        let z_x = |w: u32, h: u32, bw: u32, bh: u32| u64::from(w.div_ceil(bw) * h.div_ceil(bh)) * 65536;
+        for (w, h) in [(1, 1), (8, 8), (200, 136), (256, 256), (257, 1), (1920, 1080), (4096, 4096)] {
+            assert_eq!(DepthStencilFormat::sw_64kb_2d_stencil_bytes(w, h), Some(z_x(w, h, 256, 256)), "S8 {w}x{h}");
+            assert_eq!(DepthStencilFormat::D32Sfloat.sw_64kb_2d_z_bytes(w, h), Some(z_x(w, h, 128, 128)), "D32 {w}x{h}");
+        }
     }
 
     /// Indexed draws use the same packets on GFX10.3 (radv:

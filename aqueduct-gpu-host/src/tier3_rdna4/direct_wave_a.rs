@@ -68,7 +68,7 @@ use std::sync::OnceLock;
 
 #[allow(unused_imports)]
 pub(crate) use crate::tier3_common::shader_meta::{
-    gir_uses_kill, gir_uses_kill_in_func, spirv_has_early_fragment_tests,
+    gir_uses_kill, gir_uses_kill_in_func, spirv_has_early_fragment_tests, spirv_writes_memory,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::tier3_common::wire_decode::{
@@ -523,7 +523,7 @@ pub(crate) fn compute_image_layout_blocks(
         mip_levels,
         array_layers,
         base_pitch,
-        if mip_levels > 1 || block_w > 1 || block_h > 1 {
+        if !super::target::is_gfx10() && (mip_levels > 1 || block_w > 1 || block_h > 1) {
             GFX12_LINEAR_ROW_ALIGN_BYTES
         } else {
             IMAGE_ALIGN_BYTES as u32
@@ -543,6 +543,28 @@ pub(crate) fn compute_image_layout_blocks_with_row_align(
     array_layers: u32,
     base_pitch: u32,
     row_align: u32,
+) -> Result<ImageLayoutInfo, String> {
+    linear_layout_for(
+        width, height, block_w, block_h, block_bytes, mip_levels, array_layers, base_pitch, row_align,
+        super::target::is_gfx10(),
+    )
+}
+
+/// The linear layout for one generation: `gfx10` pads every level's rows
+/// to 256 bytes (addrlib's `Gfx10Lib::HwlComputeSurfaceInfoLinear`), GFX12
+/// levels past 0 to 128.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_layout_for(
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    block_bytes: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    base_pitch: u32,
+    row_align: u32,
+    gfx10: bool,
 ) -> Result<ImageLayoutInfo, String> {
     if !(1..=MAX_MIP_LEVELS).contains(&mip_levels) {
         return Err(format!("image mip_levels {mip_levels} not in 1..={MAX_MIP_LEVELS}"));
@@ -584,6 +606,8 @@ pub(crate) fn compute_image_layout_blocks_with_row_align(
             let lh_blocks = hw_lh.div_ceil(block_h);
             let lvl_align = if level == 0 {
                 row_align
+            } else if gfx10 {
+                IMAGE_ALIGN_BYTES as u32
             } else {
                 GFX12_LINEAR_ROW_ALIGN_BYTES
             };
@@ -683,6 +707,25 @@ pub(crate) const fn is_tiled_64kb_1x_color(
 
 /// Compute the 256B-aligned mip/layer layout (or 64 KiB tiled MSAA layout) and page-aligned minimum VRAM allocation.
 pub(crate) fn compute_image_footprint(
+    req: &ImageCreatePayload,
+) -> Result<ComputedImageFootprint, String> {
+    let fp = compute_image_footprint_for_target(req)?;
+    gfx10_tiled_is_depth(&fp, super::target::is_gfx10())?;
+    Ok(fp)
+}
+
+/// On GFX10.3 only depth/stencil images are tiled (`SW_64KB_Z_X`): the
+/// gfx10 descriptor builder gives any tiled view, including the R32/R16
+/// views copy and retile kernels store through, the depth swizzle, so a
+/// tiled colour image there would be addressed wrongly. Refuse one.
+pub(crate) fn gfx10_tiled_is_depth(fp: &ComputedImageFootprint, gfx10: bool) -> Result<(), String> {
+    if gfx10 && fp.tiled_64kb && !matches!(fp.kind, DirectImageKind::DepthStencil { .. }) {
+        return Err("RDNA2 (gfx1036) tiles depth images only; a tiled colour image would take the depth swizzle".into());
+    }
+    Ok(())
+}
+
+fn compute_image_footprint_for_target(
     req: &ImageCreatePayload,
 ) -> Result<ComputedImageFootprint, String> {
     if !(1..=MAX_ARRAY_LAYERS).contains(&req.depth)
@@ -811,9 +854,9 @@ pub(crate) fn compute_image_footprint(
         .checked_mul(blk_bytes)
         .ok_or("image stride overflow")?;
     let is_color_att = (req.usage & 0x10) != 0;
-    let linear_row_align = if is_3d
+    let linear_row_align = if !super::target::is_gfx10() && (is_3d
         || kind.is_bc()
-        || ((req.mip_levels > 1 || req.array_layers > 1) && !is_color_att)
+        || ((req.mip_levels > 1 || req.array_layers > 1) && !is_color_att))
     {
         GFX12_LINEAR_ROW_ALIGN_BYTES
     } else {
@@ -1113,10 +1156,11 @@ pub(crate) fn build_sampler_desc_from_payload(
             other => Err(format!("unsupported sampler address mode {other}")),
         }
     };
-    if !req.min_lod.is_finite() || !req.max_lod.is_finite() {
-        return Err("non-finite sampler LOD bounds".into());
+    // Infinite bounds are legal (they clamp below); NaN is not.
+    if req.min_lod.is_nan() || req.max_lod.is_nan() {
+        return Err("NaN sampler LOD bounds".into());
     }
-    if req.min_lod > req.max_lod {
+    if req.min_lod.max(0.0).min(17.0) > req.max_lod.max(0.0).min(17.0) {
         return Err(format!(
             "sampler min_lod ({}) > max_lod ({})",
             req.min_lod, req.max_lod
@@ -1151,7 +1195,7 @@ pub(crate) fn build_sampler_desc_from_payload(
     } else {
         None
     };
-    let min_lod = req.min_lod.clamp(0.0, 17.0);
+    let min_lod = req.min_lod.max(0.0).min(17.0);
     let max_lod = req.max_lod.clamp(min_lod, 17.0);
     let parsed_mip = match req.mip_filter {
         0 => SamplerMipmapMode::Nearest,
@@ -2622,6 +2666,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         ps_writes_depth,
         ps_writes_sample_mask,
         ps_early_fragment_tests: false,
+        ps_writes_memory: false,
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
         vs_base_vertex_sgpr_offset: None,
@@ -5907,6 +5952,51 @@ impl SlabFreeList {
 mod tests {
     use super::*;
     use atrium_gir::{Inst, Scalar, Space, Ty};
+
+    #[test]
+    fn gfx10_refuses_a_tiled_colour_image() {
+        let req = |format: u32, usage: u32| ImageCreatePayload {
+            image_id: aqueduct_gpu::ResourceId(1),
+            backing_region: aqueduct_gpu::ResourceId(1),
+            region_offset: 0,
+            format,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage,
+        };
+        // On the default (GFX12) target a 512x512 RGBA8 target is tiled.
+        let colour = compute_image_footprint_for_target(&req(37, 0x11)).unwrap();
+        assert!(colour.tiled_64kb);
+        assert!(gfx10_tiled_is_depth(&colour, false).is_ok());
+        assert!(gfx10_tiled_is_depth(&colour, true).is_err());
+        // A D32 depth target is tiled on both.
+        let depth = compute_image_footprint_for_target(&req(126, 0x20)).unwrap();
+        assert!(depth.tiled_64kb);
+        assert!(gfx10_tiled_is_depth(&depth, true).is_ok());
+    }
+
+    #[test]
+    fn gfx10_linear_chain_matches_the_descriptors_footprint() {
+        // The descriptor builder checks the image's bytes against the GFX10
+        // rule; the allocator must lay the chain out the same way.
+        for (w, h, levels, layers) in [(16, 16, 5, 1), (64, 64, 7, 1), (5, 7, 3, 2), (32, 32, 6, 6), (100, 1, 1, 4)] {
+            let l = linear_layout_for(w, h, 1, 1, 4, levels, layers, (w * 4).next_multiple_of(256), 256, true).unwrap();
+            let want = atrium_rdna4_cmd::descriptors::gfx10_linear_chain_bytes(w, h, 4, levels, layers).unwrap();
+            assert_eq!(l.total_bytes, want, "{w}x{h} {levels} levels {layers} layers");
+            assert!(l.mip_pitches.iter().all(|p| p % 256 == 0), "{:?}", l.mip_pitches);
+            // Smallest level first, as addrlib.
+            assert_eq!(l.mip_offsets[levels as usize - 1], 0);
+        }
+        // GFX12 pitches levels past 0 to 128 bytes, GFX10 to 256.
+        let g12 = linear_layout_for(16, 16, 1, 1, 4, 5, 1, 256, 256, false).unwrap();
+        let g10 = linear_layout_for(16, 16, 1, 1, 4, 5, 1, 256, 256, true).unwrap();
+        assert_eq!(g12.mip_pitches[1], 128);
+        assert_eq!(g10.mip_pitches[1], 256);
+    }
 
     #[test]
     fn choose_rt_trace_rays_local_size_tiles_cleanly() {

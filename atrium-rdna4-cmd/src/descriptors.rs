@@ -1365,7 +1365,10 @@ impl DescriptorTableBuilder {
 }
 
 mod gfx10;
-pub use gfx10::{build_image_descriptor_gfx10, build_sampler_descriptor_gfx10, GFX10_SW_MODE_64KB_Z_X};
+pub use gfx10::{
+    build_image_descriptor_gfx10, build_sampler_descriptor_gfx10, linear_chain_bytes as gfx10_linear_chain_bytes,
+    GFX10_SW_MODE_64KB_Z_X,
+};
 
 #[cfg(test)]
 mod tests {

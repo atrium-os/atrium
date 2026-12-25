@@ -261,6 +261,7 @@ fn moltenvk_agrees_with_the_interpreter_oracle_on_a_texture_shader() {
             mag_filter: 1, min_filter: 1, // Linear
             wrap_s: 0, wrap_t: 0,         // ClampToEdge
             compare_enable: 0, compare_op: 0,
+            min_lod: 0.0, max_lod: 1000.0,
         },
     };
     let inputs = ShaderInputs { textures: vec![texture], ..ShaderInputs::default() };

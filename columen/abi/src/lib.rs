@@ -609,6 +609,12 @@ numbered! {
     /// Why a call was refused. A reply's status word is 0 for success or
     /// one of these. The kernel never changes anything in a call it
     /// refuses, except where a variant says the call is to be continued.
+    ///
+    /// Of several things wrong with one trap, the error is of the
+    /// first in this order: the thread's own state (a thread with no
+    /// root CNode names nothing: `NotConfigured`), then the capability
+    /// the trap names, with the errors of looking it up, then the
+    /// arguments of the call that kind of capability takes.
 /// There is no code for the kernel finding its own state inconsistent:
 /// it stops instead (spec §11).
     pub enum Error: u16 {

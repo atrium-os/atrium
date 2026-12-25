@@ -439,6 +439,8 @@ const EXT_DYN_DEPTH_BIAS: u32 = 1 << 14;
 const EXT_DYN_PRIMITIVE_RESTART: u32 = 1 << 15;
 const EXT_DYN_COLOR_WRITE_ENABLE: u32 = 1 << 16;
 const EXT_DYN_VERTEX_BINDING_STRIDE: u32 = 1 << 17;
+const EXT_DYN_DEPTH_BOUNDS: u32 = 1 << 18;
+const EXT_DYN_BLEND_CONSTANTS: u32 = 1 << 19;
 
 const EXT_DYN3_POLYGON_MODE: u32 = 1 << 0;
 const EXT_DYN3_DEPTH_CLAMP_ENABLE: u32 = 1 << 1;
@@ -456,6 +458,45 @@ const VK_ATTACHMENT_LOAD_OP_NONE: u32 = 1_000_400_000;
 const fn load_op_preserves(op: u32) -> bool {
     op == 0 || op == VK_ATTACHMENT_LOAD_OP_NONE
 }
+
+/// Every dynamic state whose static value a pipeline bind re-sends: the
+/// state, whether its bit is in `dyn_mask_eds3` (else `dyn_mask`), and the
+/// bit. `emit_static_pipeline_dyn_state` sends the pipeline's value for
+/// each one not in its masks; the `every_dynamic_state_is_resent_on_bind`
+/// test fails for a row whose value is not sent and for an `EXT_DYN*`
+/// constant with no row.
+const DYN_STATE_BITS: &[(ash::vk::DynamicState, bool, u32)] = &[
+    (ash::vk::DynamicState::CULL_MODE, false, EXT_DYN_CULL_MODE),
+    (ash::vk::DynamicState::FRONT_FACE, false, EXT_DYN_FRONT_FACE),
+    (ash::vk::DynamicState::PRIMITIVE_TOPOLOGY, false, EXT_DYN_TOPOLOGY),
+    (ash::vk::DynamicState::DEPTH_TEST_ENABLE, false, EXT_DYN_DEPTH_TEST),
+    (ash::vk::DynamicState::DEPTH_WRITE_ENABLE, false, EXT_DYN_DEPTH_WRITE),
+    (ash::vk::DynamicState::DEPTH_COMPARE_OP, false, EXT_DYN_DEPTH_COMPARE),
+    (ash::vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE, false, EXT_DYN_DEPTH_BOUNDS_TEST),
+    (ash::vk::DynamicState::STENCIL_TEST_ENABLE, false, EXT_DYN_STENCIL_TEST),
+    (ash::vk::DynamicState::STENCIL_OP, false, EXT_DYN_STENCIL_OP),
+    (ash::vk::DynamicState::STENCIL_COMPARE_MASK, false, EXT_DYN_STENCIL_COMPARE_MASK),
+    (ash::vk::DynamicState::STENCIL_WRITE_MASK, false, EXT_DYN_STENCIL_WRITE_MASK),
+    (ash::vk::DynamicState::STENCIL_REFERENCE, false, EXT_DYN_STENCIL_REFERENCE),
+    (ash::vk::DynamicState::RASTERIZER_DISCARD_ENABLE, false, EXT_DYN_RASTERIZER_DISCARD),
+    (ash::vk::DynamicState::DEPTH_BIAS_ENABLE, false, EXT_DYN_DEPTH_BIAS_ENABLE),
+    (ash::vk::DynamicState::DEPTH_BIAS, false, EXT_DYN_DEPTH_BIAS),
+    (ash::vk::DynamicState::PRIMITIVE_RESTART_ENABLE, false, EXT_DYN_PRIMITIVE_RESTART),
+    (ash::vk::DynamicState::COLOR_WRITE_ENABLE_EXT, false, EXT_DYN_COLOR_WRITE_ENABLE),
+    (ash::vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE, false, EXT_DYN_VERTEX_BINDING_STRIDE),
+    (ash::vk::DynamicState::DEPTH_BOUNDS, false, EXT_DYN_DEPTH_BOUNDS),
+    (ash::vk::DynamicState::BLEND_CONSTANTS, false, EXT_DYN_BLEND_CONSTANTS),
+    (ash::vk::DynamicState::POLYGON_MODE_EXT, true, EXT_DYN3_POLYGON_MODE),
+    (ash::vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT, true, EXT_DYN3_DEPTH_CLAMP_ENABLE),
+    (ash::vk::DynamicState::DEPTH_CLIP_ENABLE_EXT, true, EXT_DYN3_DEPTH_CLIP_ENABLE),
+    (ash::vk::DynamicState::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT, true, EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE),
+    (ash::vk::DynamicState::PROVOKING_VERTEX_MODE_EXT, true, EXT_DYN3_PROVOKING_VERTEX_MODE),
+    (ash::vk::DynamicState::LOGIC_OP_ENABLE_EXT, true, EXT_DYN3_LOGIC_OP_ENABLE),
+    (ash::vk::DynamicState::COLOR_BLEND_ENABLE_EXT, true, EXT_DYN3_COLOR_BLEND_ENABLE),
+    (ash::vk::DynamicState::COLOR_BLEND_EQUATION_EXT, true, EXT_DYN3_COLOR_BLEND_EQUATION),
+    (ash::vk::DynamicState::COLOR_WRITE_MASK_EXT, true, EXT_DYN3_COLOR_WRITE_MASK),
+    (ash::vk::DynamicState::LINE_RASTERIZATION_MODE_EXT, true, EXT_DYN3_LINE_RASTERIZATION_MODE),
+];
 
 #[derive(Debug, Clone, Copy)]
 struct StaticPipelineDynState {
@@ -493,6 +534,8 @@ struct StaticPipelineDynState {
     color_blend_enable: [u8; 8],
     color_blend_equation: [[u32; 6]; 8],
     color_write_mask: [u8; 8],
+    depth_bounds: [f32; 2],
+    blend_constants: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -9459,74 +9502,10 @@ unsafe fn extract_static_pipeline_dyn_state(
             for idx in 0..ds.dynamic_state_count as usize {
                 // SAFETY: `p_dynamic_states` holds `dynamic_state_count` elements.
                 let st = unsafe { *ds.p_dynamic_states.add(idx) };
-                match st {
-                    ash::vk::DynamicState::CULL_MODE => dyn_mask |= EXT_DYN_CULL_MODE,
-                    ash::vk::DynamicState::FRONT_FACE => dyn_mask |= EXT_DYN_FRONT_FACE,
-                    ash::vk::DynamicState::PRIMITIVE_TOPOLOGY => dyn_mask |= EXT_DYN_TOPOLOGY,
-                    ash::vk::DynamicState::DEPTH_TEST_ENABLE => dyn_mask |= EXT_DYN_DEPTH_TEST,
-                    ash::vk::DynamicState::DEPTH_WRITE_ENABLE => dyn_mask |= EXT_DYN_DEPTH_WRITE,
-                    ash::vk::DynamicState::DEPTH_COMPARE_OP => dyn_mask |= EXT_DYN_DEPTH_COMPARE,
-                    ash::vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE => {
-                        dyn_mask |= EXT_DYN_DEPTH_BOUNDS_TEST
+                for &(state, eds3, bit) in DYN_STATE_BITS {
+                    if st == state {
+                        if eds3 { dyn_mask_eds3 |= bit } else { dyn_mask |= bit }
                     }
-                    ash::vk::DynamicState::STENCIL_TEST_ENABLE => dyn_mask |= EXT_DYN_STENCIL_TEST,
-                    ash::vk::DynamicState::STENCIL_OP => dyn_mask |= EXT_DYN_STENCIL_OP,
-                    ash::vk::DynamicState::STENCIL_COMPARE_MASK => {
-                        dyn_mask |= EXT_DYN_STENCIL_COMPARE_MASK
-                    }
-                    ash::vk::DynamicState::STENCIL_WRITE_MASK => {
-                        dyn_mask |= EXT_DYN_STENCIL_WRITE_MASK
-                    }
-                    ash::vk::DynamicState::STENCIL_REFERENCE => {
-                        dyn_mask |= EXT_DYN_STENCIL_REFERENCE
-                    }
-                    ash::vk::DynamicState::RASTERIZER_DISCARD_ENABLE => {
-                        dyn_mask |= EXT_DYN_RASTERIZER_DISCARD
-                    }
-                    ash::vk::DynamicState::DEPTH_BIAS_ENABLE => {
-                        dyn_mask |= EXT_DYN_DEPTH_BIAS_ENABLE
-                    }
-                    ash::vk::DynamicState::DEPTH_BIAS => dyn_mask |= EXT_DYN_DEPTH_BIAS,
-                    ash::vk::DynamicState::PRIMITIVE_RESTART_ENABLE => {
-                        dyn_mask |= EXT_DYN_PRIMITIVE_RESTART
-                    }
-                    ash::vk::DynamicState::COLOR_WRITE_ENABLE_EXT => {
-                        dyn_mask |= EXT_DYN_COLOR_WRITE_ENABLE
-                    }
-                    ash::vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE => {
-                        dyn_mask |= EXT_DYN_VERTEX_BINDING_STRIDE
-                    }
-                    ash::vk::DynamicState::POLYGON_MODE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_POLYGON_MODE
-                    }
-                    ash::vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLAMP_ENABLE
-                    }
-                    ash::vk::DynamicState::DEPTH_CLIP_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLIP_ENABLE
-                    }
-                    ash::vk::DynamicState::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE
-                    }
-                    ash::vk::DynamicState::PROVOKING_VERTEX_MODE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_PROVOKING_VERTEX_MODE
-                    }
-                    ash::vk::DynamicState::LOGIC_OP_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_LOGIC_OP_ENABLE
-                    }
-                    ash::vk::DynamicState::COLOR_BLEND_ENABLE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_COLOR_BLEND_ENABLE
-                    }
-                    ash::vk::DynamicState::COLOR_BLEND_EQUATION_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_COLOR_BLEND_EQUATION
-                    }
-                    ash::vk::DynamicState::COLOR_WRITE_MASK_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_COLOR_WRITE_MASK
-                    }
-                    ash::vk::DynamicState::LINE_RASTERIZATION_MODE_EXT => {
-                        dyn_mask_eds3 |= EXT_DYN3_LINE_RASTERIZATION_MODE
-                    }
-                    _ => {}
                 }
             }
         }
@@ -9661,6 +9640,12 @@ unsafe fn extract_static_pipeline_dyn_state(
             s.compare_op.as_raw() as u32,
         ]
     };
+    let blend_constants = if info.p_color_blend_state.is_null() {
+        [0.0; 4]
+    } else {
+        // SAFETY: `p_color_blend_state` points to a caller-owned `VkPipelineColorBlendStateCreateInfo`.
+        unsafe { (*info.p_color_blend_state).blend_constants }
+    };
     if info.p_depth_stencil_state.is_null() {
         StaticPipelineDynState {
             dyn_mask,
@@ -9697,6 +9682,8 @@ unsafe fn extract_static_pipeline_dyn_state(
             color_blend_enable,
             color_blend_equation,
             color_write_mask,
+            depth_bounds: [0.0, 1.0],
+            blend_constants,
         }
     } else {
         // SAFETY: `p_depth_stencil_state` points to a valid `VkPipelineDepthStencilStateCreateInfo`.
@@ -9736,6 +9723,8 @@ unsafe fn extract_static_pipeline_dyn_state(
             color_blend_enable,
             color_blend_equation,
             color_write_mask,
+            depth_bounds: [ds.min_depth_bounds, ds.max_depth_bounds],
+            blend_constants,
         }
     }
 }
@@ -9851,6 +9840,21 @@ fn emit_static_pipeline_dyn_state(
             FrameOp::SetColorWriteEnable,
             &sds.color_write_enable_mask.to_le_bytes(),
         );
+    }
+    if (dm & EXT_DYN_DEPTH_BOUNDS) == 0 && sds.depth_bounds.iter().all(|v| v.is_finite()) {
+        let mut body = [0u8; 8];
+        body[0..4].copy_from_slice(&sds.depth_bounds[0].to_le_bytes());
+        body[4..8].copy_from_slice(&sds.depth_bounds[1].to_le_bytes());
+        let _ = cb.frame.push(FrameOp::SetDepthBounds, &body);
+    }
+    // SAFETY: `cb` borrows a live `AtriumCommandBuffer` whose `device` is null or live.
+    if (dm & EXT_DYN_BLEND_CONSTANTS) == 0
+        && sds.blend_constants.iter().all(|c| c.is_finite())
+        && !unsafe { checked_compute_lacks_extended_cmds(cb) }
+    {
+        let _ = cb.frame.push_set_blend_constants(aqueduct_gpu::frame::SetBlendConstantsCmd {
+            constants: sds.blend_constants,
+        });
     }
     if (dm & EXT_DYN_VERTEX_BINDING_STRIDE) == 0 {
         let _ = cb.frame.push(
@@ -37941,6 +37945,132 @@ devices: Vec::new(),
             }
         }
         assert_eq!(cull_vals, vec![vk::CullModeFlags::BACK.as_raw(), 0]);
+
+        // 3b. Dynamic, then static, then dynamic again in one command
+        // buffer: binding the pipeline that declares STENCIL_REFERENCE and
+        // DEPTH_BIAS dynamic leaves the values set before it; binding the
+        // static one overwrites them with its own (reference 9, bias
+        // 2.0); the dynamic one bound again keeps the values set after.
+        let st_face = vk::StencilOpState { reference: 9, ..Default::default() };
+        let ds_static = vk::PipelineDepthStencilStateCreateInfo::default()
+            .stencil_test_enable(true)
+            .front(st_face)
+            .back(st_face)
+            .min_depth_bounds(0.25)
+            .max_depth_bounds(0.75);
+        let cb_static = vk::PipelineColorBlendStateCreateInfo::default().blend_constants([0.5; 4]);
+        let rs_static = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_bias_enable(true)
+            .depth_bias_constant_factor(2.0);
+        let dyn_list = [
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BIAS,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
+        let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_list);
+        let gp_d = vk::GraphicsPipelineCreateInfo::default()
+            .depth_stencil_state(&ds_static)
+            .rasterization_state(&rs_static)
+            .color_blend_state(&cb_static)
+            .dynamic_state(&dyn_ci);
+        let gp_s = vk::GraphicsPipelineCreateInfo::default()
+            .depth_stencil_state(&ds_static)
+            .rasterization_state(&rs_static)
+            .color_blend_state(&cb_static);
+        let (sds_d, sds_s) = unsafe { (extract_static_pipeline_dyn_state(&gp_d), extract_static_pipeline_dyn_state(&gp_s)) };
+        dev_ref.static_dyn_states.lock().unwrap().insert(78, sds_d);
+        dev_ref.static_dyn_states.lock().unwrap().insert(79, sds_s);
+        let mut cb2: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb2) },
+            VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { vkBeginCommandBuffer(cb2, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+            VK_SUCCESS
+        );
+        let gfx = vk::PipelineBindPoint::GRAPHICS.as_raw() as u32;
+        unsafe {
+            vkCmdSetStencilReference(cb2, 3, 5);
+            vkCmdSetDepthBias(cb2, 7.0, 0.0, 0.0);
+            vkCmdSetDepthBounds(cb2, 0.1, 0.2);
+            vkCmdSetBlendConstants(cb2, [0.1f32; 4].as_ptr());
+            vkCmdBindPipeline(cb2, gfx, 78);
+            vkCmdBindPipeline(cb2, gfx, 79);
+            vkCmdSetStencilReference(cb2, 3, 6);
+            vkCmdSetDepthBias(cb2, 8.0, 0.0, 0.0);
+            vkCmdSetDepthBounds(cb2, 0.3, 0.4);
+            vkCmdSetBlendConstants(cb2, [0.3f32; 4].as_ptr());
+            vkCmdBindPipeline(cb2, gfx, 78);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb2) }, VK_SUCCESS);
+        let cb2_ref = unsafe { &*(cb2 as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb2_ref.frame.as_bytes());
+        let (mut refs, mut biases, mut bounds, mut consts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        while let Some((op, body)) = dec.next().unwrap() {
+            let w = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::SetStencilReference => refs.push((w(0), w(1))),
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBias => biases.push(f32::from_bits(w(0))),
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBounds => bounds.push((f32::from_bits(w(0)), f32::from_bits(w(1)))),
+                aqueduct_gpu::opcodes::FrameOp::SetBlendConstants => consts.push(f32::from_bits(w(0))),
+                _ => {}
+            }
+        }
+        // Set 5; bind dynamic (nothing); bind static (9 per face); set 6;
+        // bind dynamic (nothing): the last value before a draw is 6.
+        assert_eq!(refs, vec![(3, 5), (1, 9), (2, 9), (3, 6)]);
+        assert_eq!(biases, vec![7.0, 2.0, 8.0]);
+        assert_eq!(bounds, vec![(0.1, 0.2), (0.25, 0.75), (0.3, 0.4)]);
+        assert_eq!(consts, vec![0.1, 0.5, 0.3]);
+
+        // 3c. Every row of DYN_STATE_BITS is re-sent on bind: with every
+        // state dynamic the bind sends nothing, and leaving any one state
+        // static sends something. Every EXT_DYN* bit has a row.
+        let cba = [vk::PipelineColorBlendAttachmentState::default()];
+        let cb_one = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+        let all_states: Vec<vk::DynamicState> = DYN_STATE_BITS.iter().map(|r| r.0).collect();
+        let sent_by = |states: &[vk::DynamicState]| -> usize {
+            let dci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(states);
+            let gp = vk::GraphicsPipelineCreateInfo::default()
+                .depth_stencil_state(&ds_static)
+                .rasterization_state(&rs_static)
+                .color_blend_state(&cb_one)
+                .dynamic_state(&dci);
+            let sds = unsafe { extract_static_pipeline_dyn_state(&gp) };
+            let mut c: VkCommandBuffer = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut c) },
+                VK_SUCCESS
+            );
+            assert_eq!(
+                unsafe { vkBeginCommandBuffer(c, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+                VK_SUCCESS
+            );
+            let cr = unsafe { &mut *(c as *mut AtriumCommandBuffer) };
+            let before = cr.frame.as_bytes().len();
+            emit_static_pipeline_dyn_state(cr, sds);
+            cr.frame.as_bytes().len() - before
+        };
+        assert_eq!(sent_by(&all_states), 0, "a bind with every state dynamic sends nothing");
+        for (k, row) in DYN_STATE_BITS.iter().enumerate() {
+            let mut rest = all_states.clone();
+            rest.remove(k);
+            assert!(sent_by(&rest) > 0, "{:?} static is not re-sent on bind", row.0);
+        }
+        let src = include_str!("lib.rs");
+        for line in src.lines() {
+            let l = line.trim_start();
+            if let Some(name) = l.strip_prefix("const EXT_DYN").and_then(|r| r.split(':').next()) {
+                let bit = format!("EXT_DYN{name}");
+                if bit == "EXT_DYN_STATE_BITS" { continue; }
+                let shift: u32 = l.rsplit("<<").next().unwrap().trim().trim_end_matches(';').parse().unwrap();
+                let eds3 = bit.starts_with("EXT_DYN3_");
+                let row = DYN_STATE_BITS.iter().any(|r| r.1 == eds3 && r.2 == 1 << shift);
+                assert!(row, "{bit} has no row in DYN_STATE_BITS");
+            }
+        }
 
         // 4. Static depthCompareOp (e.g. NEVER) is preserved even when static depth_test_enable=false.
         dev_ref.shaders.lock().unwrap().insert(11, AtriumShaderModule {

@@ -70,6 +70,29 @@ fn unsup<T>(m: impl Into<String>) -> Result<T, Error> {
     Err(Error::Unsupported(format!("gfx1036: {}", m.into())))
 }
 
+/// 32-bit image atomics only: one data dword (CMPSWAP: data and compare)
+/// and one returned. A 64-bit one has a wider dmask and is refused.
+fn image_atomic_is_32bit(name: &str, dmask: u8) -> Result<(), Error> {
+    let want = if name == "IMAGE_ATOMIC_CMPSWAP" { 0x3 } else { 0x1 };
+    if dmask != want {
+        return unsup(format!("{name} with dmask {dmask:#x} (64-bit image atomics)"));
+    }
+    Ok(())
+}
+
+/// The GFX10.3 name of a GFX12 image load, store or atomic.
+fn image_name10(n: &str) -> Option<&'static str> {
+    let g10 = match n {
+        "IMAGE_ATOMIC_ADD_UINT" => "IMAGE_ATOMIC_ADD",
+        "IMAGE_ATOMIC_MIN_INT" => "IMAGE_ATOMIC_SMIN",
+        "IMAGE_ATOMIC_MAX_INT" => "IMAGE_ATOMIC_SMAX",
+        "IMAGE_ATOMIC_MIN_UINT" => "IMAGE_ATOMIC_UMIN",
+        "IMAGE_ATOMIC_MAX_UINT" => "IMAGE_ATOMIC_UMAX",
+        other => other,
+    };
+    name10(g10)
+}
+
 /// The GFX10.3 name of a GFX12 op, as RDNA2's tables spell it.
 pub fn name10(n: &str) -> Option<&'static str> {
     let fixed: Option<&str> = match n {
@@ -742,7 +765,61 @@ impl<'a> E<'a> {
             }
             MI::BufStore { .. } | MI::ParamLoad { .. } | MI::Interp { .. } => return unsup("GFX11+ graphics (attribute ring, ds_param_load)"),
             MI::FmaMixF16Dpp { .. } | MI::FmaMixF16 { .. } => return unsup("mixed-precision ops"),
-            MI::Image { .. } => return unsup("image loads and stores"),
+            MI::Image { name, vdst, vaddr, rsrc, data, dim, dmask, th, scope, r128, addr_count } => {
+                if *name == "IMAGE_BVH8_INTERSECT_RAY" {
+                    return unsup("ray tracing (GFX10.3 has BVH4 only)");
+                }
+                if *r128 {
+                    return unsup(format!("{name} with a 128-bit descriptor"));
+                }
+                let op = image_name10(name).map_or_else(|| unsup(format!("{name} has no GFX10.3 form")), Ok)?;
+                let atomic = name.starts_with("IMAGE_ATOMIC");
+                if atomic {
+                    image_atomic_is_32bit(name, *dmask)?;
+                }
+                // A data group is dmask wide (CMPSWAP: data, compare); an
+                // atomic returns its first dword.
+                let sw = (*dmask).count_ones().clamp(1, 4) as u16;
+                let dw = if atomic { 1 } else { sw };
+                let mut touch = self.regs(*vaddr, *addr_count as u16);
+                if let Some(x) = data {
+                    touch.extend(self.regs(*x, sw));
+                }
+                let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
+                touch.extend(dregs.iter().copied());
+                self.wait_for(&touch)?;
+                let rs = self.code(*rsrc);
+                if rs % 4 != 0 {
+                    return Err(Error::Internal(format!("gfx1036: {name} descriptor s{rs} not 4-aligned")));
+                }
+                let kregs: Vec<u16> = (rs..rs + 8).collect();
+                self.wait_k(&kregs)?;
+                // Returning atomics set GLC; device-scope loads bypass L0 and
+                // L1 (GLC and DLC), as global loads do.
+                let (glc, dlc) = if atomic {
+                    (u64::from(*th & 1), 0)
+                } else if vdst.is_some() && *scope >= 2 {
+                    (1, 1)
+                } else {
+                    (0, 0)
+                };
+                let vdata = vdst.or(*data).map(|x| (self.code(x) - 256) as u64).unwrap_or(0);
+                self.enc(op, "ENC_MIMG", &[
+                    ("VADDR", (self.code(*vaddr) - 256) as u64),
+                    ("VDATA", vdata),
+                    ("SRSRC", (rs / 4) as u64),
+                    ("DMASK", *dmask as u64),
+                    ("DIM", *dim as u64),
+                    ("GLC", glc),
+                    ("DLC", dlc),
+                ])?;
+                self.vmem_reads(&kregs);
+                if !dregs.is_empty() {
+                    self.loads.push_back(dregs);
+                } else {
+                    self.has_store = true;
+                }
+            }
         }
         Ok(())
     }
@@ -842,7 +919,8 @@ fn compact10(name: &'static str, codes: &[u16]) -> Option<(&'static str, &'stati
 /// `compute`: a compute kernel (its local id is packed first).
 pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment, compute: bool) -> Result<Vec<u32>, Error> {
     let uses_ds = mi.iter().any(|m| matches!(m, MI::Ds { .. }));
-    let uses_vmem = mi.iter().any(|m| matches!(m, MI::Global { .. } | MI::Ds { .. }));
+    let vmem = |m: &MI| matches!(m, MI::Global { .. } | MI::Image { .. } | MI::Sample { .. });
+    let uses_vmem = mi.iter().any(|m| vmem(m) || matches!(m, MI::Ds { .. }));
     let mut e = E {
         words: vec![],
         asg,
@@ -854,7 +932,7 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment, compute: bool) -> R
         has_store: false,
         vmem_read_s: HashSet::new(),
         smem_read_s: HashSet::new(),
-        lds_and_vmem: uses_ds && mi.iter().any(|m| matches!(m, MI::Global { .. })),
+        lds_and_vmem: uses_ds && mi.iter().any(vmem),
         vmem_read_any: false,
         uses_vmem,
         labels: HashMap::new(),
@@ -884,6 +962,15 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment, compute: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_image_atomics_are_refused() {
+        assert!(image_atomic_is_32bit("IMAGE_ATOMIC_ADD_UINT", 0x1).is_ok());
+        assert!(image_atomic_is_32bit("IMAGE_ATOMIC_CMPSWAP", 0x3).is_ok());
+        for (n, m) in [("IMAGE_ATOMIC_ADD_UINT", 0x3), ("IMAGE_ATOMIC_CMPSWAP", 0xf), ("IMAGE_ATOMIC_SWAP", 0x3)] {
+            assert!(matches!(image_atomic_is_32bit(n, m), Err(Error::Unsupported(s)) if s.contains("64-bit")), "{n} {m:#x}");
+        }
+    }
 
     #[test]
     fn names_map_to_gfx10_3() {

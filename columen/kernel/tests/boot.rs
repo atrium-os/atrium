@@ -8207,6 +8207,74 @@ mod first_cell {
         }
     }
 
+    /// The order of errors (kernel spec §6.1.2, review finding
+    /// C-L-13): a thread's own state is judged first. One with an
+    /// address space, a trap page and time but no root CNode names
+    /// nothing, and every trap that names a capability answers
+    /// `NotConfigured`, whatever its registers hold.
+    #[test]
+    fn a_trap_of_a_thread_with_no_root_cnode_is_refused_for_that_first() {
+        use columen_abi::ObjectType;
+        use columen_kernel::given;
+        let mut w = runs();
+        let block = w.cell.from;
+        let slots = w.free(2);
+        let (thread, sched) = (slots[0], slots[1]);
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+        ] {
+            let made = [u64::from(kind.raw()), 0, root(to)];
+            assert_eq!(w.call(block, Method::UntypedRetype, &made), 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+        }
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let rootless = cap(&w.b, thread).unwrap().object;
+        let yields = [(TRAP, Trap::Yield.raw())];
+        assert_eq!(
+            w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!()).0,
+            Went::Back
+        );
+        assert_eq!(w.b.kernel.thread_on(0), Ok(Some(rootless)));
+        assert_eq!(w.b.kernel.thread_root(rootless), Ok(None));
+        for trap in [
+            Trap::Call,
+            Trap::Signal,
+            Trap::Send,
+            Trap::Recv,
+            Trap::ReplyRecv,
+        ] {
+            // A slot that would be none, a deadline that would be
+            // refused: neither is looked at.
+            let set = [(TRAP, trap.raw())];
+            let (went, left) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back, "{trap:?}");
+            assert_eq!(
+                left.unwrap().general[usize::from(TRAP.raw())],
+                u64::from(Error::NotConfigured.raw()),
+                "{trap:?}"
+            );
+        }
+    }
+
     /// Review findings C-L-10 and C-L-11, through the trap code
     /// itself on two cores. A server runs on its caller's time on
     /// core 0. A third thread, on core 1, answers the caller through

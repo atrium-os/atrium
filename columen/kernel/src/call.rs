@@ -777,8 +777,10 @@ fn make<M: Mem, H: Enters>(
         }
         Trap::Call => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            // A thread with no root CNode names nothing.
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            // A thread with no root CNode names nothing: its own
+            // state is judged before anything it names (kernel spec
+            // §6.1.2, the order of errors).
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
             let name = k.resolve(
                 root,
@@ -821,7 +823,7 @@ fn make<M: Mem, H: Enters>(
         }
         Trap::Signal => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let at = SlotAddr::from_raw(register(r, CAPABILITY));
             let name = k.resolve(root, at, Reach::Use)?;
             // The thread that waited there, if one did, is ready:
@@ -844,7 +846,7 @@ fn make<M: Mem, H: Enters>(
         // Only to a receiver that waits; the sender goes on.
         Trap::Send => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
             let message = carried(info, r);
             let via = k.resolve(
@@ -881,7 +883,7 @@ fn make<M: Mem, H: Enters>(
         // ([`columen_abi::REPLIED`]).
         Trap::ReplyRecv => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
             let message = carried(info, r);
             let by = SlotAddr::from_raw(register(r, CAPABILITY));

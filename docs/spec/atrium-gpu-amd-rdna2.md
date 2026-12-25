@@ -1411,6 +1411,95 @@ a UNORM target on D32_SFLOAT (r = 2^(e-23)), and shadow samplers on RGBA8
 with the compare reversed or off. The hardware compares on one-channel
 float textures (R32_SFLOAT); on RGBA8 every compare read 0.
 
+Mips, arrays, cubes and storage images (`igpu-20261225T101038Z`, 53 of 59
+pass, 6 refused, none wrong; gate 10/10, Ludus both runs). The gfx10
+image descriptor (`descriptors/gfx10.rs`) takes 2D, 2D-array and cube
+views with mip chains: `BASE_LEVEL`/`LAST_LEVEL`, `MAX_MIP`, `DEPTH` (last
+layer) and `BASE_ARRAY`; the backend lays a linear chain out as addrlib's
+`Gfx10Lib::HwlComputeSurfaceInfoLinear` (levels smallest first, every
+level's rows padded to 256 bytes, the chain repeated per layer), and the
+builder checks the image's bytes against that rule
+(`gfx10_linear_chain_matches_the_descriptors_footprint`). Tiled stays
+depth-only and single-level; a one-channel R32/R16 view of a tiled image
+gets the depth swizzle (`SW_64KB_Z_X`), since on gfx1036 only depth is
+tiled, which is how the D32 upload's retile kernel stores. The gfx1036
+emitter encodes image loads, stores and atomics as MIMG with GFX10.3
+names (`IMAGE_ATOMIC_ADD`, `_SMIN`, ...), GLC/DLC as for global memory
+and GLC on returning atomics (`tests/gfx1036.rs`, LLVM agrees);
+`loader_compute_storage_image` checks every texel of a load, a 2D-array
+store and an atomic add (and passes on host RADV as its control). The
+shadow examples sample D32_SFLOAT (a format with
+`SAMPLED_IMAGE_DEPTH_COMPARISON`), and pass; their texture is a uniform
+0.5; `loader_compute_depth_upload` checks the swizzle itself: a 200x136
+D32 upload (four 64 KiB tiles), a different exact value per texel, reads
+back 27200/27200 both by `texelFetch` and by copy (`igpu-20261225T101917Z`;
+host RADV as its control). lod and mipmap had
+`maxLod = 0`: Vulkan clamps every LOD to `[minLod, maxLod]`, so level 0 was
+right, and the old software renderer, which ignored the clamp, had hidden
+it (it now clamps; `loader_graphics_lod_clamp` keeps a `maxLod = 0` case).
+Under load the SMU reports gfx at 2200 MHz, 100% busy (5 samples; 600 MHz
+idle), so the timings below run at the top clock:
+`rdna4_perf_parity_bench` medians W1 delta ~1238 us, W2 130-131 us
+(~257 GFLOP/s), W5 2054-2075 us, W3 7813-7819 us (guest, 4 vCPUs).
+
+Stencil (`igpu-20261225T102534Z`, 56 of 60 pass: 55 print PASS and `loader_smoke` exits 0 with no output): a D32_SFLOAT_S8_UINT
+target's 8-bit stencil plane is bound as `STENCIL_8` with the depth
+plane's `SW_64KB_Z_X` (only the DB touches it; clears are a DMA fill),
+`DB_DEPTH_CONTROL`/`DB_STENCIL_CONTROL` take the faces' funcs and ops,
+and GFX10.3's packed `DB_STENCILREFMASK`/`_BF` are rewritten whole from
+the last reference, compare and write masks on every dynamic update.
+Without a stencil plane the test is off (as Vulkan says), and D24S8 is
+refused. `loader_graphics_stencil` and `_stencil_dynamic` tested stencil
+with no stencil attachment; they now render into a D32S8 one and pass. A
+stencil copy through an R8 view of the tiled plane is still refused.
+
+`igpu-20261225T103426Z` (59 of 62 exit 0; `exs.sh` now counts by exit
+status, so `loader_smoke` is in the total): `loader_graphics_stencil_faces`
+checks front and back faces with different ops in one pipeline, a 0x0f
+write mask over 0xff and depth_fail ZERO behind an occluder;
+`loader_graphics_depth_bias_dynamic` sets the bias with
+`vkCmdSetDepthBias` before binding a pipeline whose static constant is 0
+(the host merges dynamic state, set before or after a bind, into the
+pipeline state on every draw). Dynamic depth bias writes the PA_SU poly
+offset registers, at the same addresses on GFX10.3, with D32's encoding
+(-23 bits, float). gl_FragDepth exports MRTZ red (`SPI_SHADER_32_R`,
+`Z_EXPORT_ENABLE`); a sample-mask export is still refused. Samplers:
+infinite LOD bounds clamp to [0, 1000] (the GPU path to [0, 17]); a NaN
+bound, or an empty clamped range, is refused at `OP_GPU_SAMPLER_CREATE`
+with a validation error. Refused: fp16 (`half`), MSAA, PrimitiveId.
+
+`igpu-20261225T104112Z` (60 of 63 exit 0): binding a pipeline re-sends
+every state it does not declare dynamic (the ICD's
+`emit_static_pipeline_dyn_state`), so a static reference wins over a
+dynamic one set before it, and a dynamic pipeline keeps the value set
+for it; `loader_graphics_stencil_rebind` checks that order on the GPU
+and the ICD's `wave22` test checks the op stream. `DB_SHADER_CONTROL.Z_ORDER`
+is `LATE_Z` on both generations when the pixel shader exports depth, or
+writes memory (`spirv_writes_memory`) without `EarlyFragmentTests`.
+`loader_graphics_fragdepth` now has the interpolated depth the other way
+round from `gl_FragDepth` on each half, so it fails if either an early
+test or the interpolated depth decides. The DB plane sizes match addrlib's
+GFX10 64 KiB block (256x256 at 1 byte, 128x128 at 4), checked by a test.
+
+`igpu-20261225T104719Z` (61 of 64 exit 0): `loader_graphics_fs_writes_memory`
+counts fragments with an atomic in a pixel shader whose every fragment
+then fails the depth test: 256 of 256 ran (LATE_Z), and 0 with
+`EarlyFragmentTests`. `spirv_writes_memory` gives every result whose type
+is a pointer that type's storage class (loads, phis, selects, bitcasts,
+`ConvertUToPtr`), counts `CopyMemory`/`CopyMemorySized` as stores, and
+answers true for a store through a pointer of no known class and for
+SPIR-V that does not parse. A pipeline bind now also re-sends static
+depth bounds and blend constants. The guest's ICD (`libatrium_vk_icd.so`)
+must be linked without `Scrt1.o` (`cross-env.sh` adds it for binaries):
+with it every instance creation fails `ERROR_INCOMPATIBLE_DRIVER`. Positive control
+(`igpu-20261225T105248Z`, a scratch broker whose `z_order()` gave
+EARLY_Z_THEN_LATE_Z to a memory-writing shader, not committed): the
+example fails with the late-Z counter at 0 of 256; the committed broker
+on the same boot gives 256. The parse runs under `catch_unwind` and
+answers true on a panic. `DYN_STATE_BITS` in the ICD is the one list of
+dynamic states a bind re-sends; the wave22 test fails for a row whose
+static value is not sent and for an `EXT_DYN*` constant with no row.
+
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root
@@ -1419,7 +1508,12 @@ side is built, not run (that card drives the host's display). The
 FrontFacing compiler fix changes R9700 code too (an I32 FrontFacing was
 the wave's mask there as well): the next R9700 reference run must include
 a front-facing shader (`loader_graphics_frontface`) and the control node's
-`QUERY_CAPS` (`ctlprobe`), neither of which has run on that card. The answer is a minted device fd (a
+`QUERY_CAPS` (`ctlprobe`), neither of which has run on that card. Since
+then it also owes: `loader_graphics_lod`, `_mipmap` and `_lod_clamp`
+(no record of them on the R9700), and the `LATE_Z` change of
+`4492f3953` (GFX12's `DB_SHADER_CONTROL.Z_ORDER` too): `loader_graphics_fragdepth`
+and a pixel shader that writes memory without early tests
+(`loader_graphics_fs_writes_memory`). The answer is a minted device fd (a
 `ClientFile`) that takes exactly the client node's calls. It counts as an
 open object, so the module will not detach under it. This is what the
 broker's `GpuCtl::client_open` hands a jailed executor as
