@@ -1286,7 +1286,8 @@ What is still not as it will ship:
   Run at `bba8a86` on the driver of `1356df7cf` (module md5 `0b99997f…`,
   read inside the guest): 12 host checks, 40 in the guest. That run did
   not exercise the executor's wait (the driver held nothing back during a
-  play) or the broker's refusal (no older driver was loaded). No shipped
+  play) or the broker's refusal (no older driver was loaded); host tests
+  beside the broker cover both. No shipped
   service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: the driver should
   first stop banning an idle neighbour's queue after a reset, and turning
   it on is the owner's decision.

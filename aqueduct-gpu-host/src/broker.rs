@@ -28,8 +28,8 @@
 //! [`MAX_WORKERS_PER_UID`] jails' devices at once.
 //!
 //! Minted mode must not be enabled in a shipped service yet; only check
-//! scripts set it: the driver's charged reset does not yet cover copy
-//! queues.
+//! scripts set it: after a reset the driver can still hold back an idle
+//! neighbour's queue.
 //!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
