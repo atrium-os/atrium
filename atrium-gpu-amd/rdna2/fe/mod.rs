@@ -16,6 +16,7 @@
  * it touches memory.
  */
 
+pub mod account;
 pub mod ioctl;
 pub mod queue;
 pub mod syncobj;

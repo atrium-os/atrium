@@ -33,6 +33,7 @@
 
 use super::syncobj::SyncObj;
 use super::vm::Vm;
+use super::account::{Charge, Cost};
 use super::{Dev, ObjCount, check, sys};
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
@@ -103,6 +104,8 @@ pub struct Queue {
     copy: bool,
     vm: FileRef<Vm>,
     state: SxLock<QState>,
+    /// On the VM's account: a minted client holds at most its queue quota.
+    _charge: Charge,
     _count: ObjCount,
 }
 
@@ -444,6 +447,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     if gfx && !unsafe { sys::rdna2_fe_gfx_on(dev.raw()) } {
         return Err(EINVAL); // likewise
     }
+    let charge = Charge::take(vm.account(), Cost { bytes: 0, queues: 1, vms: 0, objs: 1 })?;
     let mut err: c_int = 0;
     // SAFETY: plain read of a counter, before the queue can run anything.
     let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
@@ -468,6 +472,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
                 lost: false,
                 seqno: 0,
             }),
+            _charge: charge,
             _count: ObjCount::new(dev, sys::RDNA2_FE_QUEUE as u32),
         },
         M_WAITOK,

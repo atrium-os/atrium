@@ -1,0 +1,24 @@
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+crw-------  1 root wheel 0x33 Dec 25 08:13 /dev/atrium-gpu0
+crw-------  1 root wheel 0x34 Dec 25 08:13 /dev/atrium-gpu0ctl
+su: cannot open /dev/atrium-gpu0ctl: Permission denied
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+ludus still exit 0
+ludus-worker: adapter: atrium-vk-icd (amd:4150)
+at ball 0.0000 0.4999 0.0000
+commits 80
+device-bytes-at-open 40516
+device-bytes-at-end 40516
+frame-us 80 22946 25223 35947 35947
+shown 80
+ludus pushed exit 0
+ludus-worker: adapter: atrium-vk-icd (amd:4150)
+at ball 2.1927 0.4999 0.0002
+commits 179
+device-bytes-at-open 40516
+device-bytes-at-end 40516
+frame-us 179 22950 24374 25967 217411
+shown 179
+minted: 0 client_open failures, 3 workers
+ctl node gone
+unloaded
