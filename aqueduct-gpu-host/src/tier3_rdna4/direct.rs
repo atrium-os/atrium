@@ -348,6 +348,10 @@ pub(crate) fn compute_multiview_preclear_span(
     let (sub_off, mip_pitch, _, mip_h) =
         super::direct_wave_a::image_subresource_offset(layout, 0, view_index, array_layers)?;
     let clear_bytes = if is_depth_stencil {
+        // A depth layer's span is mip 0 only when the image has one mip.
+        if layout.mip_offsets.len() > 1 {
+            return Err("a depth layer's span covers more than mip 0".into());
+        }
         layout.one_layer_bytes
     } else {
         u64::from(mip_pitch)
@@ -5734,8 +5738,13 @@ mod hw {
                             .targets
                             .get(&did)
                             .ok_or_else(|| format!("missing depth attachment {}", did.raw()))?;
-                        let whole = fills_whole(t);
-                        let (z_va, z_bytes) = if t.array_layers > 1 {
+                        // A layer's span holds all its mips (and a layered
+                        // image's last span runs past mip 0), so a whole fill
+                        // of a layer of depth or stencil needs a single mip.
+                        let whole = fills_whole(t) && t.mip_levels <= 1;
+                        let (z_va, z_bytes) = if !whole {
+                            (t.gpu_va(), 0)
+                        } else if t.array_layers > 1 {
                             let bo_size = t
                                 .storage
                                 .lock()
