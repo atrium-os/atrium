@@ -558,6 +558,9 @@ struct BeginRpClearParams {
     stencil_clear: Option<u8>,
     single_layer_clear: bool,
     render_area: Option<(i32, i32, u32, u32)>,
+    /// The pass's layer count, sent (in the 48-byte form) when the pass
+    /// covers fewer layers than its images have from the views' base.
+    pass_layers: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -598,6 +601,8 @@ struct ActiveRenderPassState {
     cleared_stencil: Vec<u32>,
     subpass_index: usize,
     area: (i32, i32, u32, u32),
+    /// The framebuffer's layer count.
+    fb_layers: u32,
 }
 
 /// Test-only accessor — peek at a cmdbuf's recorded byte stream.
@@ -938,6 +943,7 @@ struct AtriumSwapchain {
 struct AtriumFramebuffer {
     width:        u32,
     height:       u32,
+    layers:       u32,
     imageless:    bool,
     attachments:  Vec<u64>, /* VkImageView handles */
 }
@@ -1541,6 +1547,63 @@ struct AtriumImageView {
     view_id: Option<aqueduct_gpu::ids::ResourceId>,
     base_array_layer: u32,
     layer_count: u32,
+    base_mip_level: u32,
+}
+
+impl AtriumImageView {
+    /// The id an attachment through this view goes on the wire as: the
+    /// image's own when the view covers every layer of the image from mip 0
+    /// (the executor reads that as before), else the view's, which tells the
+    /// executor which layers it covers (an executor without views refuses
+    /// it).
+    fn attachment_wire_id(
+        &self,
+        image_id: aqueduct_gpu::ids::ResourceId,
+        image_layers: u32,
+    ) -> aqueduct_gpu::ids::ResourceId {
+        match self.view_id {
+            Some(v)
+                if self.base_array_layer != 0
+                    || self.base_mip_level != 0
+                    || self.layer_count != image_layers.max(1) =>
+            {
+                v
+            }
+            _ => image_id,
+        }
+    }
+}
+
+/// Why a pass through these attachment views can't be recorded, if it
+/// can't: the executor draws into mip 0 only, and offsets every attachment
+/// of a pass by one base layer. Both are legal Vulkan the driver doesn't do
+/// yet, so the command buffer fails to record rather than the device.
+fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String> {
+    let Ok(map) = dev.image_views.lock() else {
+        return Some("the image view table is poisoned".into());
+    };
+    let mut base: Option<u32> = None;
+    for v in views.iter().filter(|&&v| v != 0) {
+        let Some(iv) = map.get(v) else {
+            return Some(format!("a render pass attachment names view {v:#x}, which this device does not have"));
+        };
+        if iv.base_mip_level != 0 {
+            return Some(format!(
+                "a render pass attachment through a view of mip {}: drawing into a mip other than 0 is not supported yet",
+                iv.base_mip_level
+            ));
+        }
+        match base {
+            Some(b) if b != iv.base_array_layer => {
+                return Some(format!(
+                    "render pass attachments through views at layers {b} and {}: one base layer per pass is supported yet",
+                    iv.base_array_layer
+                ))
+            }
+            _ => base = Some(iv.base_array_layer),
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -12713,6 +12776,7 @@ pub unsafe extern "C" fn vkCreateImageView(
                 view_id,
                 base_array_layer,
                 layer_count,
+                base_mip_level: sr.base_mip_level,
             },
         );
     } else {
@@ -13171,6 +13235,8 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
     let p_attachments    = std::ptr::read_unaligned(b.add(40) as *const *const u64);
     let width            = std::ptr::read_unaligned(b.add(48) as *const u32);
     let height           = std::ptr::read_unaligned(b.add(52) as *const u32);
+    // `layers` is at least 1 in valid use; a 0 is read as 1.
+    let layers           = std::ptr::read_unaligned(b.add(56) as *const u32).max(1);
 
     if !p_next.is_null() {
         let pnext_res = for_each_pnext_const(p_next, |s_type, node| {
@@ -13211,7 +13277,7 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
         .next_framebuffer_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut f) = dev.framebuffers.lock() {
-        f.insert(handle, AtriumFramebuffer { width, height, imageless, attachments });
+        f.insert(handle, AtriumFramebuffer { width, height, layers, imageless, attachments });
     } else {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -13277,9 +13343,10 @@ fn emit_begin_rp_ops(
     let use_ext = clear.render_area.is_some()
         || clear.clear_words.is_some()
         || clear.stencil_clear.is_some()
-        || clear.has_depth;
+        || clear.has_depth
+        || clear.pass_layers.is_some();
     if use_ext {
-        let mut ext = [0u8; 44];
+        let mut ext = [0u8; 48];
         ext[0..4].copy_from_slice(&primary_color_id.to_le_bytes());
         ext[4..8].copy_from_slice(&clear.clear_rgba8);
         ext[8..12].copy_from_slice(&flags.to_le_bytes());
@@ -13295,7 +13362,14 @@ fn emit_begin_rp_ops(
             ext[36..40].copy_from_slice(&area_w.to_le_bytes());
             ext[40..44].copy_from_slice(&area_h.to_le_bytes());
         }
-        frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &ext)?;
+        let len = match clear.pass_layers {
+            Some(n) => {
+                ext[44..48].copy_from_slice(&n.to_le_bytes());
+                48
+            }
+            None => 44,
+        };
+        frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &ext[..len])?;
     } else {
         let mut body = [0u8; 12];
         body[0..4].copy_from_slice(&primary_color_id.to_le_bytes());
@@ -13520,17 +13594,23 @@ fn begin_rp_subpass(
     let Some(state) = cb.active_render_pass.as_mut() else {
         return true;
     };
-    let resolve_view = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
-        let img = dev
-            .image_views
-            .lock()
-            .ok()
-            .and_then(|v| v.get(&view).map(|iv| iv.image))?;
+    let fb_layers = state.fb_layers;
+    // Views' wire ids, and the most layers any attachment's image has from
+    // its view's base: a framebuffer with fewer must say how many.
+    let mut wire_of: Vec<(u32, u32)> = Vec::new();
+    let mut att_views: Vec<u64> = Vec::new();
+    let mut layers_left: u32 = 0;
+    let mut resolve_view = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
+        let iv = dev.image_views.lock().ok().and_then(|v| v.get(&view).copied())?;
+        let img = iv.image;
         let images = dev.images.lock().ok()?;
         let entry = images.get(&img)?;
         let id = entry.image_id?;
         let is_depth = (124..=130).contains(&entry.format);
         let is_srgb = matches!(entry.format, 43 | 50);
+        wire_of.push((id.raw(), iv.attachment_wire_id(id, entry.array_layers).raw()));
+        att_views.push(view);
+        layers_left = layers_left.max(entry.array_layers.saturating_sub(iv.base_array_layer));
         Some((img, id, is_depth, is_srgb))
     };
     let resolve_view_dst = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId)> {
@@ -13833,6 +13913,30 @@ fn begin_rp_subpass(
     } else {
         Vec::new()
     };
+    // The begin ops name a view where it starts past layer 0 or mip 0. One
+    // image through two such views in one subpass is refused.
+    let mut wire_conflict = false;
+    let mut wire = |id: u32| -> u32 {
+        let mut it = wire_of.iter().filter(|&&(img, _)| img == id).map(|&(_, w)| w);
+        let first = it.next().unwrap_or(id);
+        if it.any(|w| w != first) {
+            wire_conflict = true;
+        }
+        first
+    };
+    let wire_primary = wire(primary_color_id);
+    let wire_extra: Vec<u32> = extra_color_ids.iter().map(|&id| wire(id)).collect();
+    let wire_depth = depth_att.map(|(id, c)| (wire(id), c));
+    if wire_conflict {
+        cb.recording_error = true;
+        return false;
+    }
+    if let Some(why) = attachment_views_refusal(dev, &att_views) {
+        eprintln!("atrium-vk-icd: vkCmdBeginRenderPass: {why}");
+        cb.recording_error = true;
+        return false;
+    }
+    let pass_layers = (view_mask == 0 && fb_layers < layers_left).then_some(fb_layers);
     if primary_color_id != 0 {
         residency::push_unique_bounded(&mut cb.written_image_ids, primary_color_id);
     }
@@ -13872,6 +13976,7 @@ fn begin_rp_subpass(
         stencil_clear,
         single_layer_clear: false,
         render_area,
+        pass_layers,
     };
 
     cb.last_emitted_push_constants = None;
@@ -13882,9 +13987,9 @@ fn begin_rp_subpass(
         );
         cb.multiview_capture = Some(ActiveMultiviewCapture {
             view_mask,
-            primary_color_id,
-            extra_color_ids,
-            depth_att,
+            primary_color_id: wire_primary,
+            extra_color_ids: wire_extra,
+            depth_att: wire_depth,
             clear: clear_params,
             clear_color_views,
             clear_depth_views,
@@ -13894,9 +13999,9 @@ fn begin_rp_subpass(
         });
     } else if emit_begin_rp_ops(
         &mut cb.frame,
-        primary_color_id,
-        &extra_color_ids,
-        depth_att,
+        wire_primary,
+        &wire_extra,
+        wire_depth,
         clear_params,
     )
     .is_err()
@@ -13932,7 +14037,7 @@ fn begin_rp_subpass(
                             width: aw,
                             height: ah,
                             base_array_layer: mrt_base_layer,
-                            layer_count: mrt_layer_count,
+                            layer_count: mrt_layer_count.min(fb_layers),
                         }],
                     })
                     .is_err()
@@ -13972,9 +14077,9 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
     let clear_count = std::ptr::read_unaligned(b.add(48) as *const u32);
     let p_clears    = std::ptr::read_unaligned(b.add(56) as *const *const u8);
 
-    let (fb_imageless, mut attachments) = dev.framebuffers.lock().ok()
-        .and_then(|f| f.get(&framebuffer).map(|fb| (fb.imageless, fb.attachments.clone())))
-        .unwrap_or((false, Vec::new()));
+    let (fb_imageless, mut attachments, fb_layers) = dev.framebuffers.lock().ok()
+        .and_then(|f| f.get(&framebuffer).map(|fb| (fb.imageless, fb.attachments.clone(), fb.layers)))
+        .unwrap_or((false, Vec::new(), 1));
     if fb_imageless {
         let rp_pnext = std::ptr::read_unaligned(b.add(8) as *const *const c_void);
         if !rp_pnext.is_null() {
@@ -14146,6 +14251,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
         cleared_stencil: vec![0u32; cleared_len],
         subpass_index: 0,
         area: (area_x, area_y, area_w, area_h),
+        fb_layers,
     });
     if !begin_rp_subpass(cb, dev, 0) {
         cb.in_render_pass = false;
@@ -14291,8 +14397,17 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         }).unwrap_or((None, false));
         (img, image_id, view_id, is_srgb)
     };
+    let wire_id = |view: u64, image_id: aqueduct_gpu::ids::ResourceId| {
+        let iv = dev.image_views.lock().ok().and_then(|v| v.get(&view).copied());
+        let layers = iv.and_then(|iv| dev.images.lock().ok().and_then(|m| m.get(&iv.image).map(|i| i.array_layers)));
+        match (iv, layers) {
+            (Some(iv), Some(l)) => iv.attachment_wire_id(image_id, l),
+            _ => image_id,
+        }
+    };
 
     let mut color_slots: Vec<aqueduct_gpu::ids::ResourceId> = Vec::with_capacity(color_count as usize);
+    let mut color_wire: Vec<aqueduct_gpu::ids::ResourceId> = Vec::with_capacity(color_count as usize);
     let mut color_view_handles: Vec<u64> = Vec::with_capacity(color_count as usize);
     let mut tracked_imgs: Vec<u64> = Vec::new();
     let mut pending_resolves = Vec::new();
@@ -14334,7 +14449,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             tracked_imgs.push(res_ih);
             if let (Some(src_id), Some(dst_id)) = (image_id, res_view_id.or(res_image_id)) {
                 pending_resolves.push((
-                    src_id,
+                    wire_id(view, src_id),
                     dst_id,
                     aqueduct_gpu::frame::ResolveImageRegion {
                         src_x: area_x,
@@ -14383,9 +14498,11 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             ]);
         }
         color_slots.push(image_id.unwrap_or(aqueduct_gpu::ids::ResourceId(0)));
+        color_wire.push(image_id.map_or(aqueduct_gpu::ids::ResourceId(0), |id| wire_id(view, id)));
     }
 
     let mut depth_bind: Option<(aqueduct_gpu::ids::ResourceId, f32)> = None;
+    let mut depth_wire: Option<aqueduct_gpu::ids::ResourceId> = None;
     let mut depth_img_handle: Option<u64> = None;
     let mut depth_view_handle: Option<u64> = None;
     let mut preserve_depth = is_resuming || p_depth.is_null();
@@ -14425,6 +14542,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                 });
             }
             depth_bind = Some((did, depth_clear));
+            depth_wire = Some(wire_id(view, did));
         }
     }
     if !p_stencil.is_null() {
@@ -14469,6 +14587,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                         tracked_imgs.push(ih);
                         if let Some(sid) = image_id {
                             depth_bind = Some((sid, 1.0));
+                            depth_wire = Some(wire_id(stencil_view, sid));
                             preserve_depth = true;
                         }
                     }
@@ -14506,6 +14625,19 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         Vec::new()
     };
     let depth_att_pair = depth_bind.map(|(did, dc)| (did.raw(), dc));
+    // What the begin ops name: a view where it starts past layer 0 or mip 0.
+    let wire_tid = color_wire.first().map(|i| i.raw()).unwrap_or(0);
+    let wire_extra_ids: Vec<u32> = color_wire.iter().skip(1).map(|id| id.raw()).collect();
+    let wire_depth_pair = depth_bind.map(|(did, dc)| (depth_wire.unwrap_or(did).raw(), dc));
+    {
+        let mut views: Vec<u64> = color_view_handles.clone();
+        views.extend(depth_view_handle);
+        if let Some(why) = attachment_views_refusal(dev, &views) {
+            eprintln!("atrium-vk-icd: vkCmdBeginRendering: {why}");
+            cb.recording_error = true;
+            return;
+        }
+    }
     let render_area = if area_x >= 0 && area_y >= 0 && (tid != 0 || (area_w > 0 && area_h > 0)) {
         Some((area_x, area_y, area_w, area_h))
     } else {
@@ -14527,6 +14659,8 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     }
     cb.has_device_write_work = true;
     cb.in_dynamic_rendering = true;
+    // ClearAttachments rects name image layers: the views' base plus the
+    // rect's layers (as `adjust_clear_rects_for_view` makes them).
     let dyn_view_base = color_view_handles
         .first()
         .copied()
@@ -14551,6 +14685,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         stencil_clear,
         single_layer_clear: view_mask == 0,
         render_area,
+        pass_layers: None,
     };
     if view_mask != 0 {
         let saved_outer = std::mem::replace(
@@ -14559,9 +14694,9 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         );
         cb.multiview_capture = Some(ActiveMultiviewCapture {
             view_mask,
-            primary_color_id: tid,
-            extra_color_ids,
-            depth_att: depth_att_pair,
+            primary_color_id: wire_tid,
+            extra_color_ids: wire_extra_ids,
+            depth_att: wire_depth_pair,
             clear: clear_params,
             clear_color_views: if preserve { 0 } else { view_mask },
             clear_depth_views: if preserve_depth { 0 } else { view_mask },
@@ -14571,9 +14706,9 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         });
     } else if emit_begin_rp_ops(
         &mut cb.frame,
-        tid,
-        &extra_color_ids,
-        depth_att_pair,
+        wire_tid,
+        &wire_extra_ids,
+        wire_depth_pair,
         clear_params,
     )
     .is_err()
