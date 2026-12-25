@@ -509,7 +509,7 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
         sysfil: None,
     };
     let jc = match build(&manifest, &opts) {
-        Ok(jc) => jc,
+        Ok(mut jc) => { jc.name_doors(&jail_name); jc }
         Err(e) => return OneShot::Failed(format!("build: {e}")),
     };
     // ★★ What this lane cannot express is REFUSED, never dropped. jaild's

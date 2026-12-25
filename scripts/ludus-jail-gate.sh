@@ -75,10 +75,14 @@ start_broker() {
 broker_uids() {
     ps -J "$(jls -j "$broker_jail" jid 2>/dev/null)" -o uid= 2>/dev/null | sort -u | tr -d ' ' | tr '\n' ' ' | sed 's/ $//'
 }
+jaild_restarted=0
 finish() {
     status=$?
     trap - EXIT
     stop_broker 2>/dev/null || true
+    # The jaild this gate started is its descendant, and timeout(1) waits
+    # for every descendant: it ends with the gate.
+    [ "$jaild_restarted" = 0 ] || service atrium-jaild stop >/dev/null 2>&1 || true
     for name in $started; do
         pkill -x "$name" 2>/dev/null || true
     done
@@ -191,12 +195,15 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         install -S -o root -g wheel -m 0644 "$kit/jaild.policy.new" "$jp"
         install -S -o root -g wheel -m 0755 "$kit/bin/atrium-jaild" "$jaild_bin"
         sysrc -q atrium_jaild_enable=YES >/dev/null
+        jaild_restarted=1
         service atrium-jaild start >>"$kit/restart-jaild.log" 2>&1 || true
         sleep 2
         service atrium-jaild status >/dev/null 2>&1 || {
             tail -20 "$kit/restart-jaild.log" /var/log/atrium/jaild.log 2>/dev/null || true
             gate_abort "the tree's jaild did not start on the merged policy"
         }
+        # What this run's jaild is and is held to, kept with the evidence.
+        echo "LUDUS_GATE jaild md5 $(md5 -q "$jaild_bin") policy md5 $(md5 -q "$jp") $(grep '^own_door_dirs' "$jp")"
     fi
     # Installed but not started at boot: start the stack in its order.
     for service in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do
@@ -289,6 +296,10 @@ done
 ok "commissioned guest: Portcullis, jaild, Opifex, RACCT, the users, a software Vulkan and the kit"
 
 output=$(mktemp -d /root/ludus-jail-gate.XXXXXXXX)
+# What the run's jaild was given, kept with the evidence.
+for kept in jaild.policy.new devfs-ruleset-38.txt devfs-rules.log restart-jaild.log jaild-policy-merge.log; do
+    [ ! -f "$kit/$kept" ] || cp "$kit/$kept" "$output/" 2>/dev/null || true
+done
 echo "LUDUS_JAIL_EVIDENCE=$output"
 mkdir -m 700 "$output/install"
 work=$(mktemp -d /root/ludus-jail-install.XXXXXXXX)

@@ -1321,6 +1321,46 @@ What is still not as it will ship:
   ends the submission with the driver's refusal, and one that outlasts
   the game's 90 s ends the play: accepted, since by then the game has
   cost two resets within a minute and a half.
+- **The GPU by default, where it is proven.** The broker decides once,
+  at start, and no service file sets anything. It asks the control node
+  what the card is; a card in its list of proven ones (`PROVEN_GPUS`: the
+  Ryzen iGPU, family 4 device `0x1036`, alone) whose driver has both
+  isolation features gets device executors, and every other card, or no
+  card, gets the CPU executor with the reason logged. The R9700 is not in
+  the list: its `QUERY_CAPS` and reset accounting have never run. The
+  choice and its reason are in the file `drawing` beside the socket and
+  printed by `aqueduct-gpu-host --drawing`. `--worker-device minted|cpu`
+  (or `AQUEDUCT_GPU_WORKER_DEVICE`) overrides for a check; `minted` on an
+  unproven card is still refused by the feature test.
+- **Who is shown the control node.** devfs ruleset 38
+  (`atrium_gpu_broker`) shows `atrium-gpu0ctl`, mode 0600 owned by
+  `_aqueduct-gpu`, and nothing else of the GPU. jaild's policy pins it to
+  the jail `atrium-aqueduct-gpu`, its program and uid 65014; no other
+  ruleset reaches the node, and nothing in that jail runs as root.
+- **Doors: whose jail a client is.** A jailed broker cannot read a
+  client's jail from its pid, so it is not asked to. When Portcullis makes
+  a jail whose manifest has `graphics = "vulkan-socket"` or `"vulkan"`,
+  it makes a listening socket of that jail's own first, at
+  `/var/run/atrium-doors/aqueduct-gpu/<jail name>/aqueduct-gpu.sock`
+  (0600, the jail's exec uid; directories root's, checked to be real and
+  not writable by others), and the jail mounts that directory read-only at
+  `/atrium/sockets/aqueduct-gpu`. jaild accepts such a mount only for the
+  jail of that name (`own_door_dirs`; refusal `mount.source.door`), and
+  no other allowed source contains the doors. The broker dials
+  Portcullis (`Request::Doors`), which serves only `_aqueduct-gpu` from
+  the jail jaild reports as `atrium-aqueduct-gpu`, one subscriber at a
+  time, never the host; it is sent each door's listener with the jail's
+  id and uid, and later each new door and each revocation. A client's
+  jail and person are those of the door it connected through, and its
+  peer uid must equal the door's; a device is minted only for a door,
+  never for jail 0 or uid 0. The broker's shared socket is 0600 and gives
+  no device. A door closes before its jail is removed, and its executors
+  end with it.
+  Limits: a new subscription replaces the old set, so after Portcullis
+  restarts, jails started before it lose their GPU sessions; the broker
+  is written to under the doors' lock with a 2 s limit, so a stalled
+  broker can delay a launch by 2 s; a restarted broker is sent every
+  door again.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

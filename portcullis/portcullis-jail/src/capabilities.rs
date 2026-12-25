@@ -580,6 +580,11 @@ mod tests {
             assert_eq!((&m.src, &m.dst), (&door, &PathBuf::from("/var/lib/atrium/jails/test/atrium/sockets/aqueduct-gpu")));
             assert_eq!(m.opts, ["ro"], "{profile}: the door is not the jail's to change");
             assert_eq!(j.doors, [("aqueduct-gpu".to_string(), door)]);
+            // A launcher whose jail has another name takes the door there.
+            j.name_doors("app-test--7");
+            let named = PathBuf::from("/var/run/atrium-doors/aqueduct-gpu/app-test--7");
+            assert_eq!(j.mounts.last().unwrap().src, named);
+            assert_eq!(j.doors, [("aqueduct-gpu".to_string(), named)]);
             assert!(!j.mounts.iter().any(|m| m.src == PathBuf::from("/atrium/sockets/aqueduct-gpu")),
                     "{profile}: the socket every jail shares is mounted");
         }

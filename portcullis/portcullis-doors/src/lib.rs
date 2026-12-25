@@ -183,24 +183,23 @@ impl Doors {
     }
 
     /// jaild made `jail` as `jid`: its doors go to their services.
-    pub fn bound(&self, jail: &str, jid: i32) {
+    pub fn bound(&self, jail: &str, said: i32) {
         let mut st = self.state();
-        if jid <= 0 {
-            eprintln!("doors: {jail}: REFUSED, {jid} is not a jail's id; its doors are closed");
-            drop(st);
-            self.close(jail);
-            return;
-        }
-        // The kernel's word on it: the jail of that name is this one. One
-        // that has already gone again, or never was, gets its doors closed.
-        if (self.running)(jail) != Some(jid) {
-            if st.doors.iter().any(|d| d.jail == jail) {
-                eprintln!("doors: {jail}: jail {jid} is not the running jail of that name; its doors are closed");
+        // The id is the kernel's word for the jail of that name: jaild
+        // answers 0 for a jail it started a program in. An id it did give
+        // must be that one. A jail that has already gone again, or never
+        // was, gets its doors closed.
+        let jid = match (self.running)(jail) {
+            Some(jid) if jid > 0 && (said == 0 || said == jid) => jid,
+            found => {
+                if st.doors.iter().any(|d| d.jail == jail) {
+                    eprintln!("doors: {jail}: REFUSED, the running jail of that name is {found:?} and jaild said {said}; its doors are closed");
+                }
+                drop(st);
+                self.close(jail);
+                return;
             }
-            drop(st);
-            self.close(jail);
-            return;
-        }
+        };
         let State { doors, subscribers, .. } = &mut *st;
         for d in doors.iter_mut().filter(|d| d.jail == jail) {
             d.jid = Some(jid);
@@ -350,7 +349,7 @@ fn fresh_listener(root: &Path, svc: &Service, dir: &Path, uid: u32) -> io::Resul
     // Closed to everyone until the socket has its owner and mode.
     std::fs::DirBuilder::new().mode_0700().create(dir)?;
     let made = (|| {
-        let listener = UnixListener::bind(&socket)?;
+        let listener = bind_in(dir, svc.socket)?;
         std::os::unix::fs::chown(&socket, Some(uid), None)?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
@@ -361,6 +360,54 @@ fn fresh_listener(root: &Path, svc: &Service, dir: &Path, uid: u32) -> io::Resul
         let _ = std::fs::remove_dir(dir);
     }
     made
+}
+
+/// A listening socket named `name` in `dir`, bound relative to the
+/// directory: a jail's name can make the whole path longer than a socket
+/// address holds, and the directory is opened without following a link.
+fn bind_in(dir: &Path, name: &str) -> io::Result<UnixListener> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let at = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        extern "C" {
+            // bindat(2), which the libc crate does not declare.
+            fn bindat(fd: libc::c_int, s: libc::c_int, addr: *const libc::sockaddr, len: libc::socklen_t) -> libc::c_int;
+        }
+        // SAFETY: socket takes no pointers; a non-negative result is a
+        // descriptor nobody else has, owned from here.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 { return Err(io::Error::last_os_error()) }
+        // SAFETY: fd was just returned by socket and is owned by nothing else.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: sockaddr_un is plain data; all zeroes is a valid value.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if name.len() >= addr.sun_path.len() {
+            return Err(refused(format!("{name}: too long for a socket's name")));
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        addr.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
+        for (to, from) in addr.sun_path.iter_mut().zip(name.bytes()) { *to = from as libc::c_char }
+        // SAFETY: addr is a whole sockaddr_un that lives through the call,
+        // its length is given, and both descriptors are open.
+        let rc = unsafe {
+            bindat(at.as_raw_fd(), sock.as_raw_fd(), std::ptr::addr_of!(addr).cast(),
+                         std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t)
+        };
+        if rc != 0 { return Err(io::Error::last_os_error()) }
+        // SAFETY: listen takes no pointers; sock is an open socket.
+        if unsafe { libc::listen(sock.as_raw_fd(), 128) } != 0 { return Err(io::Error::last_os_error()) }
+        Ok(UnixListener::from(sock))
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        // A build host's stand-in for bindat: the same directory, by its
+        // descriptor.
+        UnixListener::bind(format!("/proc/self/fd/{}/{name}", at.as_raw_fd()))
+    }
 }
 
 /// `dir` as a directory nobody else can put anything in: made now, 0755,
@@ -532,7 +579,9 @@ mod tests {
         let doors = Doors::at(&root, running);
         let dir = doors.open(GPU, "app", me()).unwrap();
         RUNS.store(true, Ordering::SeqCst);
-        doors.bound("app", 7);
+        // jaild answers 0 for a jail it started a program in: the id is
+        // the kernel's. An id that is another jail's closes the door.
+        doors.bound("app", 0);
         assert!(doors.open(GPU, "app", me()).is_err(), "a running jail's door was replaced");
         assert_eq!(doors.held(), [(GPU, "app".to_string(), me(), Some(7))]);
         // A launcher that started later knows nothing of the door and still leaves it.
@@ -541,6 +590,22 @@ mod tests {
         RUNS.store(false, Ordering::SeqCst);
         doors.open(GPU, "app", me()).expect("a door whose jail is gone is replaced");
         assert_eq!(doors.held(), [(GPU, "app".to_string(), me(), None)]);
+    }
+
+    #[test]
+    fn a_jail_with_the_longest_name_gets_a_door_and_a_wrong_id_closes_it() {
+        fn running(_: &str) -> Option<i32> { None }
+        fn seven(_: &str) -> Option<i32> { Some(7) }
+        let root = root("long");
+        let name = "n".repeat(64);
+        let doors = Doors::at(&root, running);
+        let dir = doors.open(GPU, &name, me()).unwrap();
+        assert!(dir.join("aqueduct-gpu.sock").as_os_str().len() > 104, "the path fits a socket address: nothing tested");
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&std::fs::symlink_metadata(dir.join("aqueduct-gpu.sock")).unwrap().file_type()));
+        let doors = Doors::at(&root, seven);
+        // Not this launcher's door to open again, but its to bind and lose.
+        doors.bound(&name, 8);
+        assert!(doors.held().is_empty());
     }
 
     #[test]

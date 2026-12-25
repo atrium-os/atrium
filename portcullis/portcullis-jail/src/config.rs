@@ -69,6 +69,20 @@ pub struct JailConfig {
 }
 
 impl JailConfig {
+    /// The doors as those of the jail named `jail`: a launcher whose jail
+    /// carries another name than this configuration's (a one-shot
+    /// instance) calls this before it makes them. A door is tied to the
+    /// name its jail really has.
+    pub fn name_doors(&mut self, jail: &str) {
+        for (_, door) in &mut self.doors {
+            let Some(named) = door.parent().map(|p| p.join(jail)) else { continue };
+            for m in self.mounts.iter_mut().filter(|m| m.src == *door) {
+                m.src = named.clone();
+            }
+            *door = named;
+        }
+    }
+
     pub fn new(name: String, root_path: PathBuf) -> Self {
         Self {
             name, root_path,
