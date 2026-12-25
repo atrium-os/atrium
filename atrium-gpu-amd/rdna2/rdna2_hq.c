@@ -143,6 +143,8 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 	else {
 		u_int i;
 
+		bool ran = q->ran_gen == sc->gpu_resets + 1;
+
 		for (i = 0; i < sc->nculprits; i++)
 			if (sc->culprit[i].jail == q->blame &&
 			    sc->culprit[i].uid == q->blame_uid)
@@ -153,8 +155,10 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 		else if (i == sc->nculprits) {
 			sc->culprit[i].jail = q->blame;
 			sc->culprit[i].uid = q->blame_uid;
+			sc->culprit[i].ran = ran;
 			sc->nculprits++;
-		}
+		} else
+			sc->culprit[i].ran |= ran;
 	}
 
 	if (q->gfx) {

@@ -1,0 +1,63 @@
+module /root/rdna2-contain.ko md5 427f28739e83b3a2d4571c51998d0f3f
+PASS: 1 FEATURES_V1 has RESET_CHARGED and ACCOUNT_PER_JAIL
+jail 77: first fd made 4 VMs; second fd: Disc quota exceeded
+PASS: 2 two mints for one jail share its 4 VMs
+PASS: 2 a later mint asking max_vms 2 lowers the jail to 2
+PASS: 6 a copy queue runs before any hang
+jail 90 uid 5090, copy-engine hang: Input/output error
+PASS: 6 the hung copy work fails EIO
+jail 91 uid 5090, existing copy queue: Device busy
+PASS: 6 the same person's existing copy queue gets EBUSY
+PASS: 6 and that person can't mint
+PASS: 3 the culprit-to-be first runs ordinary work
+jail 111 uid 5001, privileged write: Input/output error
+PASS: 3 the culprit's work fails EIO
+jail 112 uid 5001, existing queue: Device busy
+PASS: 3 the same person's other app's existing queue gets EBUSY
+PASS: 3 the culprit's next mint gets EBUSY
+PASS: 3 a new jail of the banned uid can't mint
+jail 300 uid 6000, existing queue that had never run: completed
+PASS: 3 an idle neighbour is not banned: it runs work
+PASS: 3 and its jail may still mint
+jails 121-129 together: 9 submitted, 9 failed EIO
+PASS: 4 nine apps stalled at once all fail EIO
+client node after three charged events: completed
+PASS: 4 the client node runs work after nine culprits at once
+jails 131, 132: Device busy, Device busy
+PASS: 5 resets 3 and 4 fail their culprits' work
+jail 133 (a culprit-to-be), existing queue: Device busy
+PASS: 5 after four charged resets no minted queue runs: no fifth reset
+jail 301 uid 6001 (innocent), existing queue: Device busy
+PASS: 5 the pause holds every minted app
+PASS: 5 and every new mint
+client node after four charged resets: completed
+PASS: 5 the client node still runs work: the GPU was not given up
+jail-0 mint uid 7100, privileged write: Input/output error
+PASS: 7 a jail-0 mint's hang fails its work
+another person's jail-0 mint (uid 7101): completed
+PASS: 7 another jail-0 mint is not banned with it
+the same person's other jail-0 mint (uid 7100): Device busy
+PASS: 7 the same person's other jail-0 mint is (the uid ban)
+si-contain exit 0
+== dmesg
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 292 ms (reset 3); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 2 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x4
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0xc
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0xa
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0x80000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 2 would not reset; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 0 (ban tag -1) uid 7100: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 12 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 290 ms (reset 4); unlanded work fails with EIO, queues run on
+unloaded

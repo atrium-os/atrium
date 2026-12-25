@@ -1,0 +1,16 @@
+devctl: Failed to set vgapci0 driver to atrium_gpu_amd_rdna2: No such file or directory
+ATTACH-FAILED
+loader_graphics_cull | exit 1 | FAIL: back-facing triangle leaked through cull -- pipeline cull state ignored?
+loader_graphics_frontface | exit 1 | FAIL: gl_FrontFacing did not split front/back (A R=255 G=0, B R=255 G=0)
+loader_graphics_depth_bias | exit 1 | FAIL: depth bias not applied -- front still wins despite bias
+loader_graphics_depth_cmp | exit 0 | PASS: vkCmdSetDepthCompareOp(NEVER) rejected every fragment
+loader_graphics_depth_dynamic | exit 0 | PASS: vkCmdSetDepthTestEnable(false) dynamic override skipped LESS test
+loader_graphics_lines | exit 1 | FAIL: line not rasterized/interpolated as expected (row_lit=0 left=(0, 0, 0) right=(0, 0, 0) off=(0, 0, 0))
+loader_graphics_points | exit 1 | FAIL: points not at expected pixels/colours (p0=(0, 0, 0) p1=(0, 0, 0) p2=(0, 0, 0) lit=3)
+loader_graphics_shadow | exit 1 | FAIL: pixel(4,4) not lit red -- Dref comparison not applied
+loader_graphics_stencil_dynamic | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): set_pipeline failed: stencil tests are not implemented fo
+loader_graphics_cull_dynamic | exit 1 | FAIL: dynamic cull state ignored -- pipeline NONE leaked the CW triangle
+loader_graphics_linestrip | exit 1 | FAIL: linestrip not connected as expected (row6_lit=0 col4_vert=false off=false)
+loader_graphics_pcf | exit 1 | FAIL: pixel(4,4) not mid-grey -- PCF not blending taps (point compare?)
+loader_graphics_shadow_cmp | exit 1 | FAIL: pixel(4,4) not lit red -- compareOp=LESS not honoured (LEQUAL leaked?)
+unloaded

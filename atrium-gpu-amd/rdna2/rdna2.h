@@ -181,7 +181,7 @@ struct rdna2_softc {
 	 * waits (rdna2_recover.c). One record per queue that can stick: 32
 	 * compute slots and the graphics queue.
 	 */
-	struct { int32_t jail; uint32_t uid; } culprit[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES + 1];
+	struct { int32_t jail; uint32_t uid; bool ran; } culprit[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES + 1];
 	u_int			nculprits;
 	bool			culprits_more;	/* defence: one did not fit; pause */
 	/*
@@ -299,6 +299,13 @@ struct rdna2_hq {
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
 	uint32_t	blame_uid;	/* and that app's person; RDNA2_NO_UID none */
+	/*
+	 * sc->gpu_resets + 1 when work was last submitted (fe_q_submit), 0
+	 * never: a queue that has run nothing since the last GPU reset can't
+	 * have hung the CP. The driver's own record, not ring or fence state
+	 * the client can write.
+	 */
+	u_int		ran_gen;
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
 	bool		kiq;

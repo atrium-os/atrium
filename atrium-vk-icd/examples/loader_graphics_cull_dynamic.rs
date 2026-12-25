@@ -328,10 +328,15 @@ fn main() -> std::process::ExitCode {
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
+    // The states set with vkCmdSet* are declared dynamic: a pipeline
+    // that leaves them static overrides them when it is bound.
+    let dyn_states = [vk::DynamicState::CULL_MODE, vk::DynamicState::FRONT_FACE];
+    let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let cp_info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vi)
         .rasterization_state(&rs)
+        .dynamic_state(&dyn_info)
         .layout(pl)
         .render_pass(render_pass)
         .subpass(0);
