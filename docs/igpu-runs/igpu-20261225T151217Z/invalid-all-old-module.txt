@@ -1,0 +1,130 @@
+MD5 (/root/old-e0d2.ko) = e0d212cbc94c46dfd94758dfe4ef0740
+##### 1 /root/old-e0d2.ko
+order 640x360:400: PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 640x360:2000: PASS: 2000 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 256x256:400: PASS: 400 overlapping rectangles at 256x256, the nearest at every pixel in all 8 runs
+order 1024x768:1000: PASS: 1000 overlapping rectangles at 1024x768, the nearest at every pixel in all 8 runs
+W3 gpu_med_us=125.60
+W3 gpu_med_us=1971.10
+W3 gpu_med_us=2296.92
+W3 gpu_med_us=125.26
+W3 gpu_med_us=1960.64
+W3 gpu_med_us=2253.46
+W3 gpu_med_us=124.98
+W3 gpu_med_us=1961.98
+W3 gpu_med_us=2287.00
+yard redraw exit 0
+v50 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 22641 23557 234216 234216 scene gpu_us: 1410.7 shadow gpu_us: 4244.6
+kldunload: can't find file atrium_gpu_amd_rdna2
+UNLOAD-FAILED
+kldload: can't load /root/m/atrium_gpu_amd_rdna2.ko: module already loaded or in kernel
+LOAD-FAILED
+MD5 (/root/m/atrium_gpu_amd_rdna2.ko) = 0166eaea854c96304b1d0c004cfaa237
+##### 2 /root/m/atrium_gpu_amd_rdna2.ko
+order 640x360:400: PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 640x360:2000: PASS: 2000 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 256x256:400: PASS: 400 overlapping rectangles at 256x256, the nearest at every pixel in all 8 runs
+order 1024x768:1000: PASS: 1000 overlapping rectangles at 1024x768, the nearest at every pixel in all 8 runs
+W3 gpu_med_us=125.06
+W3 gpu_med_us=1961.12
+W3 gpu_med_us=2284.24
+W3 gpu_med_us=125.48
+W3 gpu_med_us=1971.08
+W3 gpu_med_us=2260.76
+W3 gpu_med_us=125.00
+W3 gpu_med_us=1961.84
+W3 gpu_med_us=2242.78
+yard redraw exit 0
+v50 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 22755 23819 183388 183388 scene gpu_us: 1397.0 shadow gpu_us: 4263.9
+kldunload: can't find file atrium_gpu_amd_rdna2
+UNLOAD-FAILED
+kldload: can't load /root/old-e0d2.ko: module already loaded or in kernel
+LOAD-FAILED
+MD5 (/root/old-e0d2.ko) = e0d212cbc94c46dfd94758dfe4ef0740
+##### 3 /root/old-e0d2.ko
+order 640x360:400: PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 640x360:2000: PASS: 2000 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 256x256:400: PASS: 400 overlapping rectangles at 256x256, the nearest at every pixel in all 8 runs
+order 1024x768:1000: PASS: 1000 overlapping rectangles at 1024x768, the nearest at every pixel in all 8 runs
+W3 gpu_med_us=125.56
+W3 gpu_med_us=1968.32
+W3 gpu_med_us=2259.36
+W3 gpu_med_us=125.38
+W3 gpu_med_us=1969.70
+W3 gpu_med_us=2228.12
+W3 gpu_med_us=125.78
+W3 gpu_med_us=1983.18
+W3 gpu_med_us=2260.28
+yard redraw exit 0
+v50 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 22724 23701 182500 182500 scene gpu_us: 1417.6 shadow gpu_us: 4244.6
+kldunload: can't find file atrium_gpu_amd_rdna2
+UNLOAD-FAILED
+kldload: can't load /root/m/atrium_gpu_amd_rdna2.ko: module already loaded or in kernel
+LOAD-FAILED
+MD5 (/root/m/atrium_gpu_amd_rdna2.ko) = 0166eaea854c96304b1d0c004cfaa237
+##### 4 /root/m/atrium_gpu_amd_rdna2.ko
+order 640x360:400: PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 640x360:2000: PASS: 2000 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+order 256x256:400: PASS: 400 overlapping rectangles at 256x256, the nearest at every pixel in all 8 runs
+order 1024x768:1000: PASS: 1000 overlapping rectangles at 1024x768, the nearest at every pixel in all 8 runs
+W3 gpu_med_us=125.18
+W3 gpu_med_us=1963.58
+W3 gpu_med_us=2276.52
+W3 gpu_med_us=125.06
+W3 gpu_med_us=1963.70
+W3 gpu_med_us=2279.84
+W3 gpu_med_us=124.70
+W3 gpu_med_us=1958.24
+W3 gpu_med_us=2271.66
+yard redraw exit 0
+v50 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 22982 25400 167236 167236 scene gpu_us: 1465.5 shadow gpu_us: 4271.8
+kldunload: can't find file atrium_gpu_amd_rdna2
+UNLOAD-FAILED
