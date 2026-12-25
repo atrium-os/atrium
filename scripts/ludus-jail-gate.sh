@@ -841,6 +841,12 @@ if [ "$launch" = 1 ]; then
         *x*) ;;
         *) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT, not $big" ;;
         esac
+        # At most four digits each, so the tests below cannot overflow.
+        case ${big%x*}/${big#*x} in
+        ?????*/* | */?????*) gate_abort "LUDUS_GATE_BIG_PLAY: each side is 64 to 4096, not $big" ;;
+        esac
+        { [ "${big%x*}" -ge 64 ] && [ "${big%x*}" -le 4096 ] && [ "${big#*x}" -ge 64 ] && [ "${big#*x}" -le 4096 ]; } ||
+            gate_abort "LUDUS_GATE_BIG_PLAY: each side is 64 to 4096, not $big"
         game_b=org.atrium.ludus.yard-big
         tree=$work/$game_b
         install -d -m 0755 "$tree/bin"
