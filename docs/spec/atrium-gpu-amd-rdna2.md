@@ -1241,3 +1241,20 @@ scratch, wave64 PS, FP16 colour exports, `gl_PrimitiveID` in the PS,
 image load/store, and indirect dispatch. Next is to run the existing
 `atrium-vk-icd/examples/loader_graphics_*` set on the iGPU and withhold
 whatever fails.
+
+**The control node and minted clients.** Next to the client node, the
+module makes `/dev/atrium-gpuNctl`, root 0600, and checks `PRIV_DRIVER`
+on every call, so a ctl fd passed to an unprivileged process carries
+nothing. It serves `CLIENT_OPEN`. The answer is a minted device fd (a
+`ClientFile`) that takes exactly the client node's calls. It counts as an
+open object, so the module will not detach under it. This is what the
+broker's `GpuCtl::client_open` hands a jailed executor as
+`ATRIUM_GPU_DEVICE_FD`, and that executor needs no device node in its
+jail. rdna2 keeps no per-jail quotas, scheduler weights, user-mode
+queues or perf counters yet. A `CLIENT_OPEN` that asks for any of them
+is refused with `EOPNOTSUPP`; the broker's defaults (zero quota, weight
+100) pass. The node's other calls (reset, scheduling, quotas, leases,
+eviction) answer `EOPNOTSUPP`. On the iGPU, the gate passed 10/10 and
+Ludus passed both runs on minted fds, with no `client_open` failure in
+the broker log, and an unprivileged user could not open the node
+([docs/igpu-runs/igpu-20261225T070000Z](../igpu-runs/igpu-20261225T070000Z/)).

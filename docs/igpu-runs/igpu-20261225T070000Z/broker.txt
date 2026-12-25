@@ -1,0 +1,23 @@
+[2026-12-25T06:58:41Z WARN  aqueduct_gpu_host::broker] broker: workers are NOT confined (AQUEDUCT_GPU_WORKER_LAUNCHER=unconfined)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host::broker] broker: listening on /tmp/rdna4-broker.sock
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu1 (pid 1388)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4150
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu2 (pid 1392)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4150
+[2026-12-25T06:58:41Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:58:43Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu3 (pid 1397)
+[2026-12-25T06:58:43Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T06:58:43Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T06:58:43Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T06:58:43Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4150
+[2026-12-25T06:58:43Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:58:44Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T06:58:48Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T06:58:48Z INFO  aqueduct_gpu_host] worker: session ended cleanly

@@ -140,6 +140,7 @@ struct rdna2_softc {
 	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
 	bool			fe_on;
 	struct cdev		*fe_cdev;
+	struct cdev		*fe_ctl_cdev;	/* atrium-gpuNctl */
 	void			*fe_state;	/* the Rust front-end's */
 	volatile u_int		fe_objs[RDNA2_FE_NKINDS]; /* open, by kind */
 	volatile uint32_t	fe_fault_vmids;
