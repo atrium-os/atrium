@@ -454,8 +454,11 @@ pub(crate) mod thread {
     /// an endpoint, by header (0 for none): that notification names
     /// the thread back as its one waiter.
     pub(crate) const LISTENS: u64 = 103;
+    /// The SchedContext that is its reserve, by header (0 for none):
+    /// that SchedContext names the thread back (kernel spec §6.2b).
+    pub(crate) const RESERVE: u64 = 104;
     const _: () =
-        assert!(MESSAGE + 6 == FAULT_AT && (LISTENS + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+        assert!(MESSAGE + 6 == FAULT_AT && (RESERVE + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 4 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
@@ -498,6 +501,8 @@ pub(crate) mod sched {
     /// Reply objects it is lent (kernel spec §6.2).
     pub(crate) const LENT: u64 = 9;
     pub(crate) const DEPTH: u64 = 10;
+    /// The thread whose reserve it is, by header (0 for none).
+    pub(crate) const RESERVE: u64 = 11;
     /// A node of the tree is a thread or a SchedContext: the words
     /// are these many apart, in the same order.
     const _: () = assert!(
@@ -507,7 +512,7 @@ pub(crate) mod sched {
             && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
             && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
     );
-    const _: () = assert!((DEPTH + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
+    const _: () = assert!((RESERVE + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
     const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }
 

@@ -143,6 +143,20 @@ impl<M: Mem> Kernel<M> {
         }
         t.set_queued_beside(&mut self.mem, false, None)?;
         t.set_queued_beside(&mut self.mem, true, None)?;
+        // Had it joined this queue in this very entry, it counts as
+        // never having joined: the queue's core has nothing new to
+        // look at for it (a budget that ended while it ran; lent time
+        // that came back to a caller and was taken in the same call).
+        if self.thread_load(t, thread::JOINED)? == self.entry {
+            let n = usize::try_from(core)
+                .ok()
+                .and_then(|c| self.joined.get_mut(c))
+                .ok_or(Fault::BadAddress(u64::from(core)))?;
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.gained &= !Self::bit(core)?;
+            }
+        }
         t.set_ready_on(&mut self.mem, None)
     }
 
@@ -167,6 +181,8 @@ impl<M: Mem> Kernel<M> {
         if t.kind(&self.mem)? != ObjectType::Thread {
             return Ok(());
         }
+        // Left with no time and no wait, it goes on on its reserve.
+        self.reserve_fits(t)?;
         // The core its time is on may be another now: a deadline of
         // its wait goes there with it.
         self.timer_follows(t)?;
@@ -198,24 +214,7 @@ impl<M: Mem> Kernel<M> {
     /// counts as never having joined: its budget ended while it ran,
     /// and the queue's core has nothing new to look at for it.
     pub(crate) fn out_of_time(&mut self, t: Header) -> Result<(), Fault> {
-        let was = if self.queues() && t.kind(&self.mem)? == ObjectType::Thread {
-            t.ready_on(&self.mem)?
-        } else {
-            None
-        };
-        let fresh = was.is_some() && self.thread_load(t, thread::JOINED)? == self.entry;
-        self.requeue(t)?;
-        if let (Some(core), true, None) = (was, fresh, t.ready_on(&self.mem)?) {
-            let n = usize::try_from(core)
-                .ok()
-                .and_then(|c| self.joined.get_mut(c))
-                .ok_or(Fault::BadAddress(u64::from(core)))?;
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                self.gained &= !Self::bit(core)?;
-            }
-        }
-        Ok(())
+        self.requeue(t)
     }
 
     /// A core stopped running the thread it ran.

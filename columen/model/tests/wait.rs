@@ -2236,7 +2236,8 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     let (door, card) = (FREE[0], FREE[1]);
     let mut w = world();
     let (a, b, c) = (w.a, w.b, w.c);
-    w.s.retype(U, Kind::SchedContext, 0, &[w.at(SPARE)]).unwrap();
+    w.s.retype(U, Kind::SchedContext, 0, &[w.at(SPARE)])
+        .unwrap();
     w.s.configure_sched(S::sched_control_slot(), w.at(SPARE), true)
         .unwrap();
     w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(door)])
@@ -2244,7 +2245,11 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
         .unwrap();
     let obj = |s: &S, at: SlotRef| s.cap(at).unwrap().unwrap().obj;
-    let (ta, tc, rs) = (obj(&w.s, w.at(0)), obj(&w.s, w.at(2)), obj(&w.s, w.at(SPARE)));
+    let (ta, tc, rs) = (
+        obj(&w.s, w.at(0)),
+        obj(&w.s, w.at(2)),
+        obj(&w.s, w.at(SPARE)),
+    );
     // It waits to receive and its own time is taken: the reserve,
     // set now, is not bound to a thread that waits.
     w.recv(b).unwrap();
@@ -2261,7 +2266,10 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
         w.s.set_reserve(root(A), Some(w.at(SPARE))),
         Err(Error::AlreadyMapped)
     );
-    assert_eq!(w.s.bind_sched(root(B), w.at(SPARE)), Err(Error::AlreadyMapped));
+    assert_eq!(
+        w.s.bind_sched(root(B), w.at(SPARE)),
+        Err(Error::AlreadyMapped)
+    );
     assert_eq!(w.s.unbind_sched(w.at(SPARE)), Err(Error::NotMapped));
     // A call lends it the caller's time, as without a reserve.
     w.call(c, VIA_C, &[]).unwrap();
@@ -2280,20 +2288,24 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     let mut s = dead.clone();
     assert_eq!(s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
     let out = OUT.map(|i| slot(w.bx, i));
-    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG).unwrap();
+    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+        .unwrap();
     s.check().unwrap();
     assert_eq!(s.sched_of(b), None);
     assert!(matches!(s.wait_of(b), Some(Wait::Receiving { .. })));
-    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG).unwrap();
+    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG)
+        .unwrap();
     s.check().unwrap();
     assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(ta), None));
 
     // The next caller waits already when it comes to receive: the
     // reserve comes off at the meeting and that caller's time is on.
     let mut s = dead.clone();
-    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG).unwrap();
+    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG)
+        .unwrap();
     assert_eq!(s.sched_of(b), Some(rs));
-    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG).unwrap();
+    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+        .unwrap();
     s.check().unwrap();
     assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(ta), None));
     assert_eq!(s.lent_of(ta), Some((1, w.reply)));
@@ -2302,7 +2314,8 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     // at another endpoint: the server's call from its reserve is
     // refused and changes nothing.
     let mut s = dead.clone();
-    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG).unwrap();
+    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
     s.unbind_sched(w.at(0)).unwrap();
     s.check().unwrap();
     let before = s.clone();
@@ -2316,7 +2329,8 @@ fn a_server_left_without_time_goes_on_on_its_reserve() {
     s.unbind_sched(w.at(0)).unwrap();
     s.call(b, root(door), &[], &[], Accept::ANY, BIG).unwrap();
     assert_eq!(s.sched_of(b), Some(rs));
-    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG).unwrap();
+    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
     s.check().unwrap();
     assert_eq!(s.answer(b), Some(Err(Error::NotConfigured)));
     assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(rs), None));
