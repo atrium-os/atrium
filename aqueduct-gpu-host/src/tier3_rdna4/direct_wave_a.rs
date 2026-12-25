@@ -3794,17 +3794,12 @@ pub(crate) fn blit_conversion(src: DirectImageKind, dst: DirectImageKind) -> Res
     }
 }
 
-/// The most texels one submit's blits may touch on the CPU: every source
-/// texel read, plus each destination texel written (four for a linear
-/// filter, which reads four source texels a texel). 2^30: a full mip chain
-/// of an 8192x8192 image built by linear blits in one submit counts about
-/// 1.8 x 10^8 (a sixth of it), a 3840x2160 full-screen linear blit
-/// 4 x 10^7, one 16384x16384 linear 2:1 downscale 2^29.
-pub(crate) const BLIT_TEXEL_BUDGET: u64 = 1 << 30;
+pub(crate) use aqueduct_gpu::blit::BLIT_TEXEL_BUDGET;
 
 /// Charge `src_reads` whole `sw`x`sh` source reads and `dst_slices` slices
 /// of `reg`'s destination rectangle (clipped to `dw_img`x`dh_img`) to
-/// `used`; fail the submit past [`BLIT_TEXEL_BUDGET`].
+/// `used`; fail past [`BLIT_TEXEL_BUDGET`] (the Vulkan driver refuses such a
+/// command buffer at `vkEndCommandBuffer`; this is the backstop).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn charge_blit_budget(
     used: &mut u64,
@@ -3817,17 +3812,10 @@ pub(crate) fn charge_blit_budget(
     dst_slices: u64,
     filter: u32,
 ) -> Result<(), String> {
-    let span = |a: i32, b: i32, max: u32| -> u64 {
-        let lo = a.min(b).max(0) as u32;
-        let hi = a.max(b).max(0) as u32;
-        u64::from(hi.min(max).saturating_sub(lo.min(max)))
-    };
-    let dst = span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img) * span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
-    let weight = if filter == 1 { 4 } else { 1 };
-    let cost = (u64::from(sw) * u64::from(sh))
-        .saturating_mul(src_reads)
-        .saturating_add(dst.saturating_mul(dst_slices).saturating_mul(weight));
-    *used = used.saturating_add(cost);
+    use aqueduct_gpu::blit::{blit_clipped_span, blit_texel_cost};
+    let dst = blit_clipped_span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img)
+        * blit_clipped_span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
+    *used = used.saturating_add(blit_texel_cost(sw, sh, src_reads, dst, dst_slices, filter == 1));
     if *used > BLIT_TEXEL_BUDGET {
         return Err(format!("Blit work in one submit is over {BLIT_TEXEL_BUDGET} texels"));
     }

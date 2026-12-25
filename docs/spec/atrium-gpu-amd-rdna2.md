@@ -1713,10 +1713,19 @@ downscale counts 2^29. The destination buffer is taken with `try_reserve`,
 so an allocation that fails is an error, not an abort. The blit runs in the
 client's own executor process, under its jail's `memoryuse` (1 GiB) and
 `pcpu` (100) limits from the executor bundle's `[resources]`
-(`require_memory_limit`); it takes no lock shared with another client. A
-refused blit fails that `vkQueueSubmit` with `VK_ERROR_DEVICE_LOST` (the
-ICD's answer to any executor refusal of a checked submit); the device is
-not marked lost for later submits. Depth + stencil formats no longer
+(`require_memory_limit`); it takes no lock shared with another client.
+
+The Vulkan driver checks both rules while recording (`aqueduct_gpu::blit`,
+shared with the executor): a pair Vulkan forbids, or a command buffer whose
+blits pass the budget, records nothing more and `vkEndCommandBuffer`
+answers `VK_ERROR_OUT_OF_HOST_MEMORY` (logged once by name); the device
+stays usable and the command buffer can be begun again. The executor keeps
+both checks as the backstop for a client that skips the driver. Any submit
+the executor refuses is answered `VK_ERROR_DEVICE_LOST` by the driver,
+which Vulkan makes final, so the session then refuses every later submit
+of that client too ("device lost: an earlier submit was refused";
+`session::tests::a_refused_submit_loses_the_device_for_every_later_submit`).
+Depth + stencil formats no longer
 advertise `BLIT_SRC`/`BLIT_DST` (Vulkan requires neither): the blit has no
 aspect and carries the depth plane only.
 
