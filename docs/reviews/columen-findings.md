@@ -4354,7 +4354,23 @@ Review of 2de36fe (no High). Asked for and built:
     good one (model; not through the traps, where it needs more
     than 32); sent-away callers stay sent away when the entry
     that meets the good caller comes mid-way (same test).
-    **C-L-3 stays OPEN until this is reviewed.**
+    **Reviewed 2026-12-25 (of 8082a0b2): no High. C-L-3 is
+    CLOSED for servers with a reserve; the gate stands for
+    servers without one. The C-L-5 checks are closed. C-L-4
+    stays open, and beside it now: a passive server pays from
+    its reserve for every Send and Signal it accepts (kernel
+    spec §6.2b).** Asked and built: the wording on taking a
+    reserve back; a receive cut short on the reserve through
+    the traps (33 unservable callers, the entry bound as it
+    is); the reserve's budget ending mid-work (model).
+    **C-L-6 (Low, the reviewer's; built, not reviewed):** a
+    `ReplyRecv` whose answer found nobody was refused whole, so
+    a server loop that only made it again would spin on its
+    reserve. Now the receive half is made all the same; only
+    the server's own errors refuse the whole. Host tests (a
+    dead caller, then one `ReplyRecv` that meets the next) and
+    the boot cases follow; the line taken out fails three host
+    tests.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the

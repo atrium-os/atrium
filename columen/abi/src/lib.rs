@@ -52,8 +52,11 @@ pub const ANSWERED_WITHOUT_CAPS: u64 = 1;
 /// Set in the status word of a `ReplyRecv` that ends with an error
 /// (or `Preempted`) in its receive half: the answer was delivered
 /// and the Reply object is free, so the trap is not to be made again
-/// as it was; the server goes on with `Recv`. An error without it is
-/// the reply half's, and nothing has changed.
+/// as it was; the server goes on with `Recv`. An error without it
+/// came with no answer delivered: it is the reply half's and nothing
+/// has changed, or the answer found nobody (the caller's call had
+/// ended), which is no error of the server's, and it is the receive
+/// half's. Either way the same trap may be made again.
 pub const REPLIED: u64 = 1 << 32;
 
 /// Set in the header of a message that reports a thread's fault

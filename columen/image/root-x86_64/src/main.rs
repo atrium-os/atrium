@@ -2510,7 +2510,7 @@ mod test {
             "message-nobody-there",
             sent == error(Error::NotReady)
                 && asked == error(Error::NotReady)
-                && answered == error(Error::ReplyUsed)
+                && answered == error(Error::NotReady)
                 && received == error(Error::TimedOut)
                 && called == error(Error::TimedOut)
                 && after >= until
@@ -2591,9 +2591,10 @@ mod test {
         // A reserve (kernel spec §6.2b). A passive server is sent a
         // message that is no call: nothing is lent, and it has the
         // message and no time to look at it. Given a spare
-        // SchedContext as its reserve it runs at once, counts the
-        // message, and finds nobody to answer (which it counts in
-        // the upper half and stops at).
+        // SchedContext as its reserve it runs at once and counts the
+        // message; its answer finds nobody and it receives all the
+        // same, passive again: the call after that is served on
+        // this thread's time.
         for (core, name) in [
             (Some(here), "reserve-serves-a-message"),
             (other, "other-core-reserve-serves-a-message"),
@@ -2625,7 +2626,7 @@ mod test {
                 ),
                 kernel.call(thread, Method::ThreadSetReserve, &[at(spare)]),
             ];
-            let want = 2 | error(Error::ReplyUsed) << 32;
+            let want = 2;
             let mut served = count.load(Ordering::Relaxed);
             for _ in 0..4 {
                 if served == want {
@@ -2638,6 +2639,8 @@ mod test {
                     moves(&count, served).1
                 };
             }
+            let after = kernel.message(Trap::Call, (door, 0), [4, 5], u64::MAX);
+            let last = count.load(Ordering::Relaxed);
             let ended = end(kernel);
             let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(spare)]);
             result(
@@ -2651,6 +2654,8 @@ mod test {
                     && idle == 1
                     && set == [0, 0, 0]
                     && served == want
+                    && after == [0, header, 9, 5]
+                    && last == 3
                     && gone == 0,
                 [served, idle | sent << 8 | taken << 16, set[2] | gone << 8],
             );
@@ -2766,7 +2771,7 @@ mod test {
                         && second[3] > first[3]
                         && second[4..] == [0, 0, 6, 2]
                         && stopped == 0
-                        && nobody == error(Error::ReplyUsed),
+                        && nobody == error(Error::NotReady),
                     [second[0], second[2], second[7]],
                 );
                 if alone {

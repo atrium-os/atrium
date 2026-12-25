@@ -1953,7 +1953,10 @@ several cores, and without timeouts or priorities).
 - `ReplyRecv` is two steps. If the answer is refused, nothing has happened. If
   the answer went out and the receive is refused, the status carries the flag
   `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does
-  not answer again.
+  not answer again. An answer that finds nobody, because the caller's call
+  ended first, is not the server's error: the receive half is made all the
+  same and the status is the receive's, without the flag (review finding
+  C-L-6). A server's loop so needs no case for a caller that has gone.
 
 The bound notification of `Recv` is §6.3a.
 
@@ -2180,7 +2183,7 @@ are not to be used with app cells.
   gate above stands. Both limits are those of a server without a reserve:
   §6.2b.
 
-#### 6.2b The reserve: a passive server left without time (as built 2026-12-25; step 2, the build not yet reviewed)
+#### 6.2b The reserve: a passive server left without time (as built 2026-12-25; step 2, reviewed)
 
 Step 1 leaves a passive server dead in two cases, and any client can bring
 about either: (a) the receiving half of its `ReplyRecv` comes back
@@ -2200,7 +2203,9 @@ both, and it needs no message.
   capability for it). A cell that is given neither a writable capability to
   its own thread nor one to the reserve cannot change it. The supervisor
   that starts a passive server gives the reserve a small budget and a period
-  with `SchedControl.Configure`, as for any SchedContext.
+  with `SchedControl.Configure`, as for any SchedContext. Whoever holds a
+  writable capability to the reserve takes it back with `SchedContext.Unbind`
+  on it; that, and not revoking a copy the cell holds, is the way.
 - **The one rule.** A live thread that has a reserve is never left with no
   SchedContext and no wait. Wherever that would happen the reserve is bound:
   lent time is taken from it while it works (its caller's call ended, by a
@@ -2232,9 +2237,8 @@ both, and it needs no message.
   SchedContext ends the link too.
 - **What the server sees.** Nothing new while it works: it goes on where it
   was, at the reserve's rate. Its answer to the request that died finds
-  nobody: `Reply` and `ReplyRecv` both answer `ReplyUsed`, and a `ReplyRecv`
-  that is refused so has not received. A server loop therefore makes a plain
-  `Recv` after `ReplyUsed`. A server whose lent time is merely out of budget
+  nobody, and its `ReplyRecv` receives all the same (§6.1.2, finding C-L-6),
+  so the ordinary loop does not spin on the reserve. A server whose lent time is merely out of budget
   for this period waits for the refill like any thread; the caller's remedy
   is its own deadline, which brings the reserve in.
 - **Case (a), bounded.** The answer gives the time back and the server is on
@@ -2254,6 +2258,13 @@ both, and it needs no message.
   of §6.2, or a signal it can poll, would do that and is left for a later
   step, since nothing stays dead without it. Until then a passive server is
   for trusted cells, and for app cells only with a reserve sized for this.
+- **What a sender can do.** A passive server pays from its reserve for every
+  message that is no call and every signal of a notification it listens to:
+  nothing is lent with those. A client with a capability to send, or one that
+  may signal, can so make the server work at the reserve's rate with no call
+  at all. It is bounded by that rate, and callers are still met in their turn
+  (§6.3a). A server that hands out such capabilities sizes its reserve for
+  them.
 - **A request finished on the reserve** cannot call a passive server that has
   no reserve bound; it is dead already.
 - **A thread without a reserve** behaves as in step 1 and stays under the
@@ -2264,8 +2275,9 @@ both, and it needs no message.
   `SchedContext.Unbind` the way to take it away. The note listed three cases
   of binding; the build has the one rule above, of which they are instances,
   and which also covers a server woken by a message that is no call. The note
-  said the dead request's answer fails with `PeerGone`; it is `ReplyUsed`, as
-  for any Reply object that holds nobody.
+  said the dead request's answer fails with `PeerGone`; a plain answer gets
+  `ReplyUsed`, as for any Reply object that holds nobody, and `ReplyRecv`
+  goes on to receive.
 - **Evidence.** Model and kernel in lockstep: a three-core walk with reserves
   that counts threads on their reserve and, of calls made by such a thread, a
   receive that came to wait, one that met a lending caller, that caller's
@@ -2277,13 +2289,14 @@ both, and it needs no message.
   host: a caller's deadline passes mid-request and the server goes on on its
   reserve, its answer fails, it serves the next caller on that caller's time;
   two threads on their reserves meet and nothing is lent; the depth limit
-  with the last server on its reserve. Two boot cases in the test image. 29
-  faults planted in the model and the kernel proper were each found. Not
-  tested through the traps: a receive that is `Preempted` on the reserve
-  (that needs more than 32 unservable callers; the model test above and the
-  lockstep comparison of the receive stand for it).
-- **Gate C-L-3** closes for servers with a reserve when this build is
-  reviewed.
+  with the last server on its reserve; 33 unservable callers ahead of a good
+  one, where the first receive on the reserve answers `Preempted` with 32
+  sent away and the second meets the good caller. In the model, the reserve's
+  budget ending in the middle of that work: out of time until the period
+  ends, then on from the head of the queue. Two boot cases in the test image.
+  29 faults planted in the model and the kernel proper were each found.
+- **Gate C-L-3** is closed for servers with a reserve (reviewed 2026-12-25,
+  no High). It stands for servers without one.
 
 ### 6.3 Notifications
 

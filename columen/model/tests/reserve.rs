@@ -228,3 +228,87 @@ fn a_reserve_is_not_lent_and_lent_time_is_no_reserve() {
     );
     assert!(s == before, "a refused call changed something");
 }
+
+/// The reserve's budget ends in the middle of that work: the server
+/// is out of time until the period ends, what it sent away stays
+/// sent away, and in the next period it goes on from the head of
+/// the queue and reaches the caller that can be served.
+#[test]
+fn a_reserve_out_of_budget_goes_on_next_period_from_the_head_of_the_queue() {
+    const FEW: u16 = 6;
+    let mut s = S::boot_with_sched(24).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let obj = |s: &S, at: u16| -> ObjId { s.cap(root(at)).unwrap().unwrap().obj };
+    s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
+    let good = FEW + 1;
+    for i in 0..=good {
+        s.retype(u, Kind::Thread, 0, &[root(thread(i))]).unwrap();
+        s.set_space(root(thread(i)), root(SPACE)).unwrap();
+        if i != 0 {
+            s.retype(u, Kind::SchedContext, 0, &[root(time(i))])
+                .unwrap();
+            s.bind_sched(root(thread(i)), root(time(i))).unwrap();
+            s.configure_sched(S::sched_control_slot(), root(time(i)), true)
+                .unwrap();
+        }
+        s.resume(root(thread(i))).unwrap();
+    }
+    s.retype(u, Kind::Endpoint, 0, &[root(DOOR)]).unwrap();
+    s.retype(u, Kind::Reply, 0, &[root(CARD)]).unwrap();
+    s.retype(u, Kind::SchedContext, 0, &[root(SPARE)]).unwrap();
+    // The reserve: 10 counts in every 100.
+    s.configure_budget(S::sched_control_slot(), root(SPARE), 10, 100, 0)
+        .unwrap();
+    s.copy(root(SPACE), root(GIFT), Rights::READ).unwrap();
+    let (server, reserve) = (obj(&s, thread(0)), obj(&s, SPARE));
+    s.set_reserve(root(thread(0)), Some(root(SPARE))).unwrap();
+    for i in 1..=good {
+        let gift = [(root(GIFT), Give::Copy(Rights::READ))];
+        let items: &[(SlotRef, Give)] = if i == good { &[] } else { &gift };
+        let called = s.call(obj(&s, thread(i)), root(DOOR), items, &[], Accept::ANY, BIG);
+        assert_eq!(called, Ok(Progress::Done), "caller {i}");
+    }
+    s.delete(root(GIFT), BIG).unwrap();
+    let door = obj(&s, DOOR);
+    let recv = |s: &mut S| s.recv(server, root(DOOR), root(CARD), &[], Accept::ANY, EACH);
+    let gone = |s: &S, i: u16| s.answer(obj(s, thread(i)));
+
+    // It runs, sends two away, and has used its budget up.
+    s.begins(server).unwrap();
+    assert!(s.can_run(server));
+    assert_eq!(recv(&mut s), Ok(Progress::Preempted));
+    assert_eq!(s.charge(server, 10), Ok(true));
+    s.check().unwrap();
+    assert!(!s.can_run(server), "out of budget, it does not run");
+    assert_eq!(s.sched_of(server), Some(reserve));
+    assert_eq!(s.left_of(reserve), Some(0));
+    assert_eq!(s.waiters(door), usize::from(good) - 2);
+    // Before the period ends nothing brings it back.
+    s.advance(99).unwrap();
+    s.expire(0).unwrap();
+    assert!(!s.can_run(server));
+    // The period ends: it has its budget again, and what it sent
+    // away is away still.
+    s.advance(100).unwrap();
+    s.expire(0).unwrap();
+    s.check().unwrap();
+    assert!(s.can_run(server));
+    s.begins(server).unwrap();
+    assert_eq!(s.left_of(reserve), Some(10));
+    assert_eq!(s.waiters(door), usize::from(good) - 2);
+    for i in 1..=2 {
+        assert_eq!(gone(&s, i), Some(Err(Error::EmptySlot)), "caller {i}");
+    }
+    assert!(gone(&s, 3).is_none());
+    assert_eq!(recv(&mut s), Ok(Progress::Preempted));
+    assert_eq!(recv(&mut s), Ok(Progress::Done));
+    s.check().unwrap();
+    for i in 1..=FEW {
+        assert_eq!(gone(&s, i), Some(Err(Error::EmptySlot)), "caller {i}");
+    }
+    assert_eq!(s.sched_of(server), Some(obj(&s, time(good))));
+    assert!(matches!(
+        s.wait_of(obj(&s, thread(good))),
+        Some(Wait::Answering { .. })
+    ));
+}

@@ -813,7 +813,8 @@ fn make<M: Mem, H: Hardware>(
         }
         // The answer through the Reply capability, then a receive at
         // the endpoint with the same Reply object. An error of the
-        // first half has changed nothing. After it the answer is out
+        // first half has changed nothing, and but for `ReplyUsed`
+        // ends the trap. After an answer that went, it is out
         // whatever the second half comes to, and the status says so
         // ([`columen_abi::REPLIED`]).
         Trap::ReplyRecv => {
@@ -830,8 +831,16 @@ fn make<M: Mem, H: Hardware>(
             let (items, sent) = sent_by(k, thread, root, info)?;
             let (slots, named, accept) = taken(k, thread)?;
             let items = items.get(..sent).ok_or(MISREAD)?;
-            k.reply(reply, items, Some(message), Some(thread))?;
-            *replied = true;
+            // An answer that finds nobody (the caller's call ended
+            // first) is the old caller's matter, not this thread's:
+            // the receive is made all the same, so a server whose
+            // request died does not have to notice (C-L-6). Any
+            // other error is the thread's own and refuses the whole.
+            match k.reply(reply, items, Some(message), Some(thread)) {
+                Ok(_) => *replied = true,
+                Err(Stop::Refused(Error::ReplyUsed)) => {}
+                Err(e) => return Err(e),
+            }
             k.recv_until(
                 thread,
                 (at, by),

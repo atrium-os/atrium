@@ -4753,6 +4753,12 @@ Kernel spec §4.3a, core spec §4j.
   `other-core-reserve-serves-a-message`. A passive server is sent a message
   that is no call and does not run (the count stays); given a reserve it runs
   at once, counts the message and finds nobody to answer. 218 checks.
+- After the review (C-L-6): `ReplyRecv` goes on to receive when its answer
+  finds nobody; the boot cases expect that (`NotReady` from a `ReplyRecv`
+  that only asks; the server of `reserve-serves-a-message` is passive again
+  and serves a call after). Host test
+  `a_receive_cut_short_on_the_reserve_is_made_again`. Kernel logic only: run
+  on the software machine, 218 of 218.
 - Under Vaahana's software machine: 218 of 218.
 - Under KVM (b3b18ba4, the box, three runs, 218 of 218 each, load under 2;
   `committed-b3b18ba4/`): both cases pass in each of the six boots of every
