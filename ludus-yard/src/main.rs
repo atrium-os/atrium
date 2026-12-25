@@ -338,7 +338,19 @@ fn run() -> Result<(), String> {
         }
         Some(other) => return Err(format!("--camera {other}: fixed or follow")),
     }
-    let device_bytes = game.link_mut().scene().stats().map_err(|e| e.to_string())?.device_bytes;
+    // What the opened level holds on the device, once the worker has drawn
+    // it: a commit does not wait for its frame, and the device is filled
+    // when the first one is drawn. Bounded, for a worker that never draws.
+    let device_bytes = {
+        let asked = std::time::Instant::now();
+        loop {
+            let stats = game.link_mut().scene().stats().map_err(|e| e.to_string())?;
+            if stats.frames >= 1 || asked.elapsed() >= std::time::Duration::from_secs(30) {
+                break stats.device_bytes;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     let opened_bytes = game.link().sent_bytes();
 
     let ball = game.named("ball");
