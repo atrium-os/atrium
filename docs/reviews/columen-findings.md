@@ -4462,7 +4462,30 @@ Review of 2de36fe (no High). Asked for and built:
     back it stops in world 5. Weak points: no model beside it,
     so a wrong answer that breaks no kernel check passes; two
     cores and three threads; no Signal or notification in it;
-    one endpoint.
+    one endpoint. **Reviewed 2026-12-25 (of 9bb729fa): C-L-11
+    closed.**
+    **C-L-12 (Medium, the reviewer's: give that walk an
+    oracle; half (b) built 2026-12-25, not reviewed; half (a)
+    owed):** (b) the walk keeps each thread's registers across
+    entries (an interrupt finds them as they are; the core
+    leaves for the thread before each look) and checks what
+    every trap left: each message carries a tag of its own in
+    two words; a receive that met a caller must show the badge
+    and the tag of a call that was made and that no receive
+    had before; a call that came back with nought must show
+    the tag of the answer that was sent to it, by the trap
+    that made the Reply object let its caller go, and a call
+    with an answer sent must not come back with an error. A
+    thread stopped before its trap was made is told from one
+    whose trap was made by its instruction. Four wrong
+    deliveries planted in the kernel proper (no words from the
+    queue, badge nought, an answer without words, no words at
+    a waiting receiver) are each found in the first world.
+    Owed: (a) the kernel's memory read back into a model state
+    and compared with the model's run of the same trap, as the
+    lockstep does; and the walk grown in this order: Signal
+    and a bound notification, faults, capabilities in
+    messages.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one

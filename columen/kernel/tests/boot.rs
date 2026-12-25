@@ -8311,7 +8311,8 @@ mod first_cell {
         use columen_hal::x86_64::SERVE_VECTOR;
         // (records waited for, answers with a refused receive, of
         // those after a wait, traps made, lent time seen)
-        let mut seen = [0u64; 5];
+        // then: answers and calls whose words were checked.
+        let mut seen = [0u64; 7];
         for world in 1..=120u64 {
             let Pair {
                 mut w,
@@ -8328,6 +8329,15 @@ mod first_cell {
                 state % n
             };
             let mut pending: [Option<call::Pending>; 2] = [None, None];
+            // What each thread's last trap was, until its registers
+            // have been looked at: a call with its tag, or a receive.
+            // Every call that was made, with whether a receive has
+            // had it; and the answers that went, by the call's tag.
+            let held = cap(&w.b, reply).unwrap().object;
+            let mut made: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+            let mut calls: BTreeMap<u64, bool> = BTreeMap::new();
+            let mut answers: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut tags = 0x1000u64;
             let mut now = 0u64;
             for step in 0..250 {
                 let core = below(2) as usize;
@@ -8352,6 +8362,60 @@ mod first_cell {
                     continue;
                 }
                 let running = k.thread_on(core as u32).expect(&ctx);
+                // The thread the core runs goes on with the registers
+                // its last trap left it: they are looked at once.
+                let mut kept = None;
+                if let Some(t) = running {
+                    hw.depart(k.mem(), t).expect(&ctx);
+                    let had = *hw.registers_mut().expect(&ctx);
+                    kept = Some(had);
+                    let g = |which: columen_abi::x86_64::Register| {
+                        had.general[usize::from(which.raw())]
+                    };
+                    let words = columen_abi::x86_64::WORDS.map(g);
+                    // (A thread stopped before its trap was made has
+                    // the instruction of the trap again.)
+                    let did = made
+                        .remove(&t.at().raw())
+                        .filter(|_| had.instruction == CALL_FROM);
+                    match (did, g(TRAP)) {
+                        // A call that came back: with the answer that
+                        // was sent to it, or with none sent.
+                        (Some(Some(c)), 0) => {
+                            let a = answers.remove(&c);
+                            let a = a.unwrap_or_else(|| {
+                                panic!("{ctx}: call {c:#x} has an answer nobody sent")
+                            });
+                            assert_eq!(
+                                (words[0], words[1]),
+                                (a, !a),
+                                "{ctx}: the answer to {c:#x}"
+                            );
+                            seen[5] += 1;
+                        }
+                        (Some(Some(c)), status) => {
+                            assert!(
+                                !answers.contains_key(&c),
+                                "{ctx}: call {c:#x} was answered and has status {status:#x}"
+                            );
+                        }
+                        // A receive that met a caller: a call that was
+                        // made, through the badged capability, and
+                        // that no receive has had before.
+                        (Some(None), 0) => {
+                            let c = words[0];
+                            assert_eq!((g(CAPABILITY), words[1]), (9, !c), "{ctx}: received");
+                            let had = calls.get_mut(&c);
+                            let had = had.unwrap_or_else(|| {
+                                panic!("{ctx}: received {c:#x}, which nobody sent")
+                            });
+                            assert!(!*had, "{ctx}: call {c:#x} was received twice");
+                            *had = true;
+                            seen[6] += 1;
+                        }
+                        _ => {}
+                    }
+                }
                 let roll = below(100);
                 let entry = if running.is_none() || roll < 22 {
                     // The interrupt of another core, or the timer's.
@@ -8359,23 +8423,31 @@ mod first_cell {
                 } else {
                     Entry::Call
                 };
-                let mut r = registers::Registers {
-                    instruction: if entry == Entry::Call {
-                        CALL_FROM
-                    } else {
-                        ENTRY
+                // An interrupt finds the thread's registers as they are.
+                let mut r = match (entry, kept) {
+                    (Entry::Interrupt(_), Some(kept)) => kept,
+                    _ => registers::Registers {
+                        instruction: CALL_FROM,
+                        ..Default::default()
                     },
-                    ..Default::default()
                 };
                 if entry == Entry::Call {
                     // Seldom for good: a walk whose threads all wait
                     // for good makes no more traps.
                     let until =
                         [0, 0, 0, now + 2, now + 5, now + 9, now + 9, u64::MAX][below(8) as usize];
+                    // Every message has a tag of its own in its words.
+                    tags += 1;
+                    let tag = tags;
+                    let [first, second, ..] = columen_abi::x86_64::WORDS;
                     let mut set = vec![
                         (TIMEOUT, until),
-                        (HEADER, MessageInfo::new(0x79, 0, 0).unwrap().raw()),
+                        (HEADER, MessageInfo::new(0x79, 2, 0).unwrap().raw()),
+                        (first, tag),
+                        (second, !tag),
                     ];
+                    let me = running.expect(&ctx).at().raw();
+                    made.remove(&me);
                     let method = |m: Method, on: u32, words: &[u64]| {
                         let mut set = vec![
                             (TRAP, Trap::Call.raw()),
@@ -8393,21 +8465,31 @@ mod first_cell {
                         set
                     };
                     match roll {
-                        22..=41 => set.extend([
-                            (TRAP, Trap::Call.raw()),
-                            (CAPABILITY, root(nine)),
-                            (TIMEOUT, if until == 0 { now + 6 } else { until }),
-                        ]),
-                        42..=57 => set.extend([
-                            (TRAP, Trap::Recv.raw()),
-                            (CAPABILITY, root(door)),
-                            (SECOND, root(reply)),
-                        ]),
-                        58..=79 => set.extend([
-                            (TRAP, Trap::ReplyRecv.raw()),
-                            (CAPABILITY, root(reply)),
-                            (SECOND, root(door)),
-                        ]),
+                        22..=41 => {
+                            made.insert(me, Some(tag));
+                            calls.insert(tag, false);
+                            set.extend([
+                                (TRAP, Trap::Call.raw()),
+                                (CAPABILITY, root(nine)),
+                                (TIMEOUT, if until == 0 { now + 6 } else { until }),
+                            ]);
+                        }
+                        42..=57 => {
+                            made.insert(me, None);
+                            set.extend([
+                                (TRAP, Trap::Recv.raw()),
+                                (CAPABILITY, root(door)),
+                                (SECOND, root(reply)),
+                            ]);
+                        }
+                        58..=79 => {
+                            made.insert(me, None);
+                            set.extend([
+                                (TRAP, Trap::ReplyRecv.raw()),
+                                (CAPABILITY, root(reply)),
+                                (SECOND, root(door)),
+                            ]);
+                        }
                         80..=84 => set.push((TRAP, Trap::Yield.raw())),
                         85..=90 => set = method(Method::SchedContextUnbind, sched, &[]),
                         91..=94 => {
@@ -8425,7 +8507,22 @@ mod first_cell {
                     hw.arrive(r);
                 }
                 let asked = r.general[usize::from(TRAP.raw())];
-                match call::entered(k, hw, core as u32, 3, entry, |_, _| panic!()).expect(&ctx) {
+                let answering = (entry == Entry::Call && asked == Trap::ReplyRecv.raw())
+                    .then(|| k.held_by(held).expect(&ctx))
+                    .flatten();
+                let went =
+                    call::entered(k, hw, core as u32, 3, entry, |_, _| panic!()).expect(&ctx);
+                // The Reply object let its caller go in a `ReplyRecv`:
+                // the answer went, with this trap's tag, to the call
+                // that caller waits in.
+                if let Some(caller) = answering.filter(|c| k.held_by(held).expect(&ctx) != Some(*c))
+                {
+                    let Some(Some(c)) = made.get(&caller.at().raw()) else {
+                        panic!("{ctx}: a caller that made no call was answered");
+                    };
+                    answers.insert(*c, tags);
+                }
+                match went {
                     Went::Waiting(p) => {
                         seen[0] += 1;
                         pending[core] = Some(p);
