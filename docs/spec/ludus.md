@@ -1466,19 +1466,23 @@ What is still not as it will ship:
   distance* from the eye (20 m unless the worker is told otherwise with
   `--shadow-distance METRES|none`). The renderer takes the smallest
   sphere that holds everything the eye can see within that distance; it
-  depends on the lens and the distance alone, and its radius sits on a
-  ladder of sixteen steps to a doubling, so the map keeps its size as
-  the eye turns. When everything placed is no wider than the sphere the
+  depends on the lens and the distance alone. Its radius is taken up
+  to a ladder of sixteen steps to a doubling and then held while it
+  still holds the sphere and is within a step and a half of it (a lens
+  is 32-bit floats relative to the eye, so the raw radius wavers), so
+  the map keeps its size as the eye turns and travels. When everything placed is no wider than the sphere the
   map holds everything, as before. Otherwise the map is a square window
   around the sphere with eight texels free at each edge, placed on whole
   texels across and on steps of an eighth of the radius in depth, so
   shadow edges do not crawl as the eye moves and a move of less than a
   texel keeps the map (the rule above). Into it go the placements whose
   boxes overlap the window across and are not wholly beyond its far
-  end; what is nearer the sun than the window is drawn at the window's
-  near end by `shadow.vert` (the sun's projection has no perspective),
-  so a caster out of sight, however far towards the sun, still casts
-  and costs no depth precision. Over the last tenth of the distance a
+  end, and the window's near end goes out to the nearest the sun of
+  them, so a caster out of sight still casts and a triangle that runs
+  from far towards the sun into the window keeps its true depth (a
+  vertex flattened onto the near end would bend it and let light
+  through). Depth is a 32-bit float across the span: a caster a
+  kilometre off leaves steps well under a millimetre. Over the last tenth of the distance a
   shadow fades out linearly, and beyond it a surface facing the sun is
   lit; the reference has no such end, so a test compares only what is
   nearer than nine tenths of the distance. A turning sun turns the
@@ -1488,7 +1492,8 @@ What is still not as it will ship:
   Measured on llvmpipe at 1280 by 720, the M1 spheres before a wall 100
   m across with a sheet 30 m towards the sun, out of sight: 0.15% of
   pixels off at side 4096 (0.69% with everything in one map), 0.30% at
-  2048, 0.58% at 1024 (over the 0.5% tolerance). Not done: several maps
+  2048, 0.58% at 1024 (over the 0.5% tolerance); with a strip slanting
+  in from 60 m towards the sun as well, 0.27% at 4096 (1.23%). Not done: several maps
   by distance, which a long view wants, and a map of what stands still
   kept apart from what moves.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the

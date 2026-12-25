@@ -69,7 +69,9 @@ ran "a wide level is shadowed finely near the eye, and shadows end at their reac
 ran "the fitted shadow map keeps its size in a turn, moves by texels, and draws what can cast" "
     a_slow_full_turn_never_changes_the_maps_size_and_moves_it_by_whole_texels
     the_map_stays_where_it_is_while_the_eye_moves_less_than_a_texel
-    what_can_cast_into_the_map_is_drawn_and_nothing_else"
+    what_can_cast_into_the_map_is_drawn_and_nothing_else
+    the_maps_radius_holds_through_noise_and_follows_a_real_change
+    a_caster_that_runs_out_of_the_window_towards_the_sun_keeps_its_depth"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

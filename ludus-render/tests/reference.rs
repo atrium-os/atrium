@@ -637,6 +637,22 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
         0.5,
         Some([[1.5, 0., 0., 30. * d[0]], [0., 1.5, 0., 30. * d[1]], [0., 0., 1., 30. * d[2] - 1.]]),
     ));
+    // And a long strip slanting down from sixty metres towards the sun to
+    // just before the wall: its triangles run from far outside the window
+    // into the middle of it, and its shadow lies across what the eye sees.
+    let with_sheet = shaded_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let across = {
+        let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        [d[1] / n, -d[0] / n, 0.0]
+    };
+    let long: [f32; 3] = std::array::from_fn(|i| 30.0 * d[i] + 2.0 * across[i]);
+    let wide: [f32; 3] = [-0.4 * d[1], 0.4 * d[0], 0.3];
+    let foot = [0.2, 0.0, -2.6];
+    snapshot.geometry.push(placed(
+        &grid(2, |_, _| 0.0),
+        0.5,
+        Some(std::array::from_fn(|i| [long[i], wide[i], 0.0, foot[i] + long[i]])),
+    ));
     let frame = renderer.render(&snapshot).unwrap();
     // The same with everything in one map, as a level this wide was drawn
     // before: too coarse, which is what the fitted map is for.
@@ -644,15 +660,17 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     let coarse = renderer.render(&snapshot).unwrap();
     let reference = shaded_at(&snapshot, WIDTH, HEIGHT).unwrap();
     let seen = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
-    let sheet_shadows = reference.iter().zip(&without).filter(|(a, b)| a != b).count();
+    let sheet_shadows = with_sheet.iter().zip(&without).filter(|(a, b)| a != b).count();
     assert!(sheet_shadows > 2000, "the sheet shadows only {sheet_shadows} pixels the eye sees");
+    let strip_shadows = reference.iter().zip(&with_sheet).filter(|(a, b)| a != b).count();
+    assert!(strip_shadows > 2000, "the strip shadows only {strip_shadows} pixels the eye sees");
 
     let sun = snapshot.sun.as_ref().unwrap();
     let scale = (0..3)
         .map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI)
         .fold(0.0, f32::max);
     let reach = ludus_render::SHADOW_DISTANCE as f32;
-    let (mut compared, mut wrong, mut coarsely_wrong) = (0usize, 0usize, 0usize);
+    let (mut compared, mut wrong, mut coarsely_wrong, mut strip_wrong) = (0usize, 0usize, 0usize, 0usize);
     for i in 0..reference.len() {
         let (Some(here), Some(there)) = (frame.visibility[i], seen[i]) else { continue };
         // Shadows fade out over the last tenth of their reach; the
@@ -663,17 +681,24 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
         compared += 1;
         let error = (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max);
         wrong += usize::from(error > LIGHT_ERROR * scale);
+        // Lit where only the strip shadows it: light let through the strip.
+        strip_wrong += usize::from(error > LIGHT_ERROR * scale && reference[i] != with_sheet[i] && frame.colour[i][0] > reference[i][0]);
         let error = (0..3).map(|c| (coarse.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max);
         coarsely_wrong += usize::from(error > LIGHT_ERROR * scale);
     }
     println!(
-        "a wall of 100 m and a sheet out of sight: {compared} px compared, {wrong} differ ({:.3}%), {coarsely_wrong} with everything in one map ({:.3}%), the sheet shadows {sheet_shadows}",
+        "a wall of 100 m and a sheet out of sight: {compared} px compared, {wrong} differ ({:.3}%), {coarsely_wrong} with everything in one map ({:.3}%), the sheet shadows {sheet_shadows} and the strip {strip_shadows}, with {strip_wrong} lit through it",
         100.0 * wrong as f64 / compared as f64,
         100.0 * coarsely_wrong as f64 / compared as f64
     );
     assert!(coarsely_wrong as f64 > LIGHT_TOLERATED * compared as f64);
     assert!(compared > WIDTH * HEIGHT / 2);
     assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    // About 550 pixels at the strip's shadow's edge are lit by the map's
+    // coarseness. A strip whose far corners were flattened onto the map's
+    // near end, instead of the map reaching out to them, let light through
+    // nearly three times as many.
+    assert!(strip_wrong <= 800, "{strip_wrong} pixels in the strip's shadow are lit");
 
     // The map stays as it is while the eye moves a hair: of two such
     // moves at most one can cross a texel's edge.
