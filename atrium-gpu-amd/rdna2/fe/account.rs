@@ -10,7 +10,7 @@
  * client node itself (root or the compositor's jail) is not charged.
  */
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
 
@@ -25,6 +25,10 @@ pub const DEF_OBJS: u64 = 4096;
 pub const MAX_QUEUES: u64 = super::MAX_QUEUES as u64;
 pub const MAX_VMS: u64 = 15;
 pub const MAX_OBJS: u64 = 65536;
+/// No uid given by the broker (rdna2.h RDNA2_NO_UID).
+pub const NO_UID: u32 = u32::MAX;
+/// Accounts one person may hold at once (the table is MAX_ACCOUNTS).
+pub const MAX_PER_UID: usize = 16;
 
 /// What is charged: bytes of BO pages, queues, VMs, and objects of any kind
 /// (VMs, BOs, queues, syncobjs: each is kernel memory).
@@ -45,25 +49,58 @@ impl Cost {
     }
 }
 
+/// One app's account: every minted fd for the same jail shares it (the
+/// table in `Fe`), so the limits are per app, not per descriptor.
 pub struct Account {
     used: [AtomicU64; 4],
-    max: [u64; 4],
+    max: [AtomicU64; 4],
+    /// Who a GPU reset caused by its work is charged to (rdna2_recover.c):
+    /// the jail id, or a negative tag for a mint with jail_id 0; and the
+    /// person's uid (`NO_UID` when the broker gave none).
+    pub blame: i32,
+    pub uid: u32,
+    /// Minted fds open on it; with none and nothing charged, its table entry
+    /// may be reused.
+    pub mints: AtomicU32,
 }
 
+static NEXT_TAG: AtomicI32 = AtomicI32::new(-1);
+
 impl Account {
-    pub fn new(max: Cost) -> Account {
+    pub fn new(max: Cost, jail_id: i32, uid: u32) -> Account {
+        let blame = if jail_id > 0 { jail_id } else { NEXT_TAG.fetch_sub(1, Ordering::Relaxed).min(-1) };
         Account {
             used: [const { AtomicU64::new(0) }; 4],
-            max: [max.bytes, max.queues, max.vms, max.objs],
+            max: [max.bytes, max.queues, max.vms, max.objs].map(AtomicU64::new),
+            blame,
+            uid,
+            mints: AtomicU32::new(0),
         }
+    }
+
+    /// A later mint for the same jail may only lower a limit: each field it
+    /// asks (non-zero) takes the lower of the two. A mint can't raise what
+    /// the first one set.
+    pub fn lower(&self, asked: Cost) {
+        for (m, v) in self.max.iter().zip([asked.bytes, asked.queues, asked.vms, asked.objs]) {
+            if v != 0 {
+                m.fetch_min(v, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Nothing open or charged on it.
+    pub fn idle(&self) -> bool {
+        self.mints.load(Ordering::Acquire) == 0 && self.used.iter().all(|u| u.load(Ordering::Acquire) == 0)
     }
 
     /// Take `c`, all or nothing.
     fn take(&self, c: &Cost) -> Result<()> {
         for i in 0..4 {
             let n = c.get(i);
+            let max = self.max[i].load(Ordering::Acquire);
             let r = self.used[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
-                u.checked_add(n).filter(|&t| t <= self.max[i])
+                u.checked_add(n).filter(|&t| t <= max)
             });
             if r.is_err() {
                 for j in 0..i {

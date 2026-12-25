@@ -802,11 +802,14 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
 }
 
 fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
-    let allow_mask = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF) as u32;
+    // OWNER_UID is accepted and not used yet here (accounts are per jail).
+    let allow_mask = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES
+        | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF
+        | sys::ATRIUM_GPU_CLIENT_OWNER_UID) as u32;
     if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>()
         || a.flags & !allow_mask != 0
         || a.jail_id < 0
-        || a._pad != 0
+        || (a.flags & sys::ATRIUM_GPU_CLIENT_OWNER_UID as u32 == 0 && a.owner_uid != 0)
     {
         return Err(EINVAL);
     }

@@ -118,6 +118,19 @@ anything the validator does not know is refused.
   name in `jaild.policy.toml` `[apps] sockets`, beside the global
   allowlist; a test keeps the list equal to what portcullis-jail mounts.
 
+### 3.2 Invariant: the kernel picks every jid
+
+jaild never asks for a jail's id at creation: `jail_set(2)` with
+`JAIL_CREATE` gets no `jid` parameter, so the kernel hands ids out in
+increasing order (`lastprid`) and reuses one only after wrapping at
+`JAIL_MAX`. `jid` is passed only on `JAIL_UPDATE` of an existing jail
+(`ffi.rs` `set_persist`). The GPU driver relies on this: it keeps a jail's
+GPU account and its one-minute reset ban by jid with no generation number
+([atrium-gpu-amd-rdna2.md](atrium-gpu-amd-rdna2.md) §5, "A reset an app
+causes is charged to it"), so a new jail must not be able to take a
+banned jail's id. A change that lets a caller choose a jid at creation
+must first give the GPU accounts a generation the broker can't forge.
+
 ## 4. Changes to portcullisd and portcullis-jail
 
 - `portcullis-jail` gets `JailConfig::to_create_request(&self) ->

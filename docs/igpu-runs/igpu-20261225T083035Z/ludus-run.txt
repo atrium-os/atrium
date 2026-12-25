@@ -1,0 +1,114 @@
+connected to /tmp/rdna4-broker.sock (backend=BackendId { vendor: Amd, generation: 4150 }, caps=0x9730ee)
+PASS W1: vector add (16384 f32s, 256x64 threads, bit-exact)
+PASS W2: cross-submit residency + push constants + NumWorkgroups
+PASS W3: GPU FillBuffer + LDS reduction + OpControlBarrier + OpAtomicIAdd (sum=36856)
+PASS W4: UBO StorageClass::Uniform + OpMatrixTimesVector (256 mat4*vec4)
+PASS W5: descriptor-table ABI with 10 SSBOs (9 inputs + 1 output)
+PASS W6: graphics triangle (8x8 RGBA8, clear_px=56, tri_px=8)
+PASS W7: depth test (8x8, D32 cleared to 1.0, LESS: near wins over a later far triangle)
+PASS W8: sampled texture (8x8 RGBA8 through a combined image sampler, texel-exact)
+PASS W9: depth target sampled as a texture (D32 SW_64KB_Z_X, 0.25 under the triangle, 1.0 elsewhere)
+PASS W10: two colour targets (R32G32B32A32_SFLOAT + R32G32_UINT, every pixel of both)
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+gate exit 0
+--- ludus still
+ludus still exit 0
+ludus-worker: adapter: atrium-vk-icd (amd:4150)
+at ball 0.0000 0.4999 0.0000
+at crate-a 3.0021 0.4999 0.0021
+at crate-b 3.0036 1.3741 0.0043
+at goal -5.0000 0.0200 5.0000
+at ground 0.0000 -0.5000 0.0000
+at post -4.0000 1.5000 -3.0000
+at ramp -5.2500 0.1000 2.5000
+at wall -2.0000 0.3000 2.5000
+view 0.0000 4.0000 11.0000
+goal-missed 1
+frames 300
+commits 80
+placements 211
+level-bytes 956
+move-bytes 16822
+device-bytes-at-open 40516
+device-bytes-at-end 40516
+frame-us 80 25966 29505 64843 64843
+draw-us 80 25395 28643 64424 64424
+show-us 80 545 934 1608 1608
+presented 80
+shown 80
+--- ludus pushed
+ludus pushed exit 0
+ludus-worker: adapter: atrium-vk-icd (amd:4150)
+at ball 2.1927 0.4999 0.0002
+at crate-a 3.1977 0.4999 0.0053
+at crate-b 3.1178 1.3742 0.0057
+at goal -5.0000 0.0200 5.0000
+at ground 0.0000 -0.5000 0.0000
+at post -4.0000 1.5000 -3.0000
+at ramp -5.2500 0.1000 2.5000
+at wall -2.0000 0.3000 2.5000
+view 0.0000 4.0000 11.0000
+goal-missed 1
+frames 300
+commits 179
+placements 428
+level-bytes 956
+move-bytes 34868
+device-bytes-at-open 40516
+device-bytes-at-end 40516
+frame-us 179 26162 29950 30795 204450
+draw-us 179 25590 29259 30123 204020
+show-us 179 552 912 1088 1200
+presented 179
+shown 179
+--- broker log (tail)
+[2026-12-25T08:35:50Z WARN  aqueduct_gpu_host::broker] broker: workers are NOT confined (AQUEDUCT_GPU_WORKER_LAUNCHER=unconfined)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host::broker] broker: listening on /tmp/rdna4-broker.sock
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu1 (pid 1579)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4150
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu2 (pid 1583)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T08:35:50Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4150
+[2026-12-25T08:35:51Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host::broker] broker: uid 0 -> worker gpu3 (pid 1591)
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host] aqueduct-gpu-host starting (backend: Rdna4Direct, tier2: false)
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host] no cpu share stated: drawing with 4 thread(s)
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host] worker: serving one session on stdin
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host::session] handshake complete: client_kind=VulkanIcd, backend=amd:4150
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T08:35:53Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+[2026-12-25T08:35:58Z INFO  aqueduct_gpu_host::session] client disconnected (EOF)
+[2026-12-25T08:35:58Z INFO  aqueduct_gpu_host] worker: session ended cleanly
+--- dmesg
+  GC CP_STAT                 @ 0x0008680 = 0000000000
+  GC RLC_RLCS_BOOTLOAD_STATUS @ 0x003ba34 = 0xc0000001
+gmc: carve-out MC 0xf400000000-0xf47fffffff at PA 0xfe0000000; GART 512 MiB at MC 0, table at PA 0xfe5000000; dummy page 0xb301a000
+gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+gmc: TLB flush on both hubs: acked
+ih: interrupt 32 (MSI-X or MSI)
+ih: ring 0 at bus 0x30a44000 (64 KiB), wptr writeback at 0x30a54000; IH_RB_CNTL 0x1033011d
+ih: msi: wptr writeback 0, IH_RB_WPTR 0, rptr 0
+ih: after enable: wptr writeback 0, IH_RB_WPTR 0, rptr 0
+stage 3 GMC/IH: done (0)
+hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+ih: msi: wptr writeback 0x20, IH_RB_WPTR 0x20, rptr 0
+ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x20
+ih:  entry 0: client 0x14 src 0xb5 ring 0 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+ih: msi: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+gfx queue check (stage 9b): passed (0); offered to clients
+ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x40
+fe: copy queues not offered (gfx10.3.6, an APU)
+fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+unloaded

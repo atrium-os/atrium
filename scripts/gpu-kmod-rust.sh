@@ -67,6 +67,17 @@ build() {
         "$NM" "$OUT/atrium_gpu_amd_rdna2.ko" | grep -q " [tT] $s\$" \
             || { echo "atrium_gpu_amd_rdna2.ko: $s missing" >&2; exit 1; }
     done
+    # A kmod links as a relocatable object, so a symbol it should define
+    # (a deleted function) is refused only at kldload. The kernel exports
+    # no amd_/rdna2_/atrium_ names: each one a module leaves undefined must
+    # be defined by one of these modules (atrium_gpu_amd uses the pci one's).
+    defs=$(for k in "$OUT"/*.ko; do "$NM" --defined-only "$k" | awk '$2 ~ /^[TtDdBbRr]$/ {print $3}'; done | sort -u)
+    for k in "$OUT"/*.ko; do
+        u=$("$NM" -u "$k" | awk '{print $2}' | grep -E '^(amd_|rdna2_|atrium_)' | sort -u \
+            | comm -23 - "$(printf '%s\n' "$defs" > "$OUT/.defs"; echo "$OUT/.defs")" || true)
+        [ -z "$u" ] || { echo "$(basename "$k"): undefined: $u" >&2; rm -f "$OUT/.defs"; exit 1; }
+    done
+    rm -f "$OUT/.defs"
     ls -l "$OUT"
 }
 

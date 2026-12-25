@@ -171,6 +171,23 @@ struct rdna2_softc {
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
 	int			reset_ticks[3];	/* the last three, for the limit */
+	/*
+	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
+	 * minted client whose queue stuck (its jail and its person's uid), or
+	 * anon when a kernel or client-node queue is involved. A charged
+	 * reset does not count toward giving up; its jails and uids are
+	 * banned for RDNA2_BAN_S instead (new queues, mints and submissions),
+	 * and past RDNA2_CHARGED_MAX charged resets a minute all minted work
+	 * waits (rdna2_recover.c). One record per queue that can stick: 32
+	 * compute slots and the graphics queue.
+	 */
+	struct { int32_t jail; uint32_t uid; } culprit[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES + 1];
+	u_int			nculprits;
+	bool			culprits_more;	/* defence: one did not fit; pause */
+	bool			recover_anon;
+	struct { int64_t who; int at; } banned[64];	/* hq_mtx */
+	int			charged_ticks[4];	/* RDNA2_CHARGED_MAX */
+	int			mint_paused_at;		/* 0: not paused */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
@@ -274,6 +291,8 @@ struct rdna2_hq {
 	uint32_t	seq;		/* last fence issued */
 	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
+	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
+	uint32_t	blame_uid;	/* and that app's person; RDNA2_NO_UID none */
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
 	bool		kiq;
@@ -297,6 +316,10 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
+#define RDNA2_NO_UID	0xffffffffu
+/* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
+bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
+bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);
 void	rdna2_hq_pages_free(struct rdna2_softc *sc);

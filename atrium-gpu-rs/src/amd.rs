@@ -66,6 +66,11 @@ pub const ENGINE_COMPUTE: u32 = 1;
 
 pub const CLIENT_ALLOW_USER_QUEUES: u32 = 0x1;
 pub const CLIENT_ALLOW_PERF: u32 = 0x2;
+/// `client_open_owned`'s `owner_uid` is set (atrium_gpu_amd_abi.h).
+pub const CLIENT_OWNER_UID: u32 = 0x4;
+/// CAP_FEATURES_V1 bits a broker checks before minting for apps.
+pub const FEAT_RESET_CHARGED: u32 = 1 << 5;
+pub const FEAT_ACCOUNT_PER_JAIL: u32 = 1 << 6;
 
 pub const BOQ_SEALED: u32 = 0x1;
 pub const BOQ_LOST: u32 = 0x2;
@@ -252,7 +257,7 @@ struct ClientOpen {
     sched_weight: u32,
     quota: Quota,
     out_device_fd: i32,
-    pad: u32,
+    owner_uid: u32,
 }
 
 #[repr(C)]
@@ -894,14 +899,27 @@ impl GpuCtl {
         sched_weight: u32,
         quota: Quota,
     ) -> io::Result<Gpu> {
+        self.client_open_owned(jail_id, None, flags, sched_weight, quota)
+    }
+
+    /// `client_open` naming the person whose app it serves: a driver with
+    /// `FEAT_RESET_CHARGED` charges a reset the client causes to that uid too.
+    pub fn client_open_owned(
+        &self,
+        jail_id: i32,
+        owner_uid: Option<u32>,
+        flags: u32,
+        sched_weight: u32,
+        quota: Quota,
+    ) -> io::Result<Gpu> {
         let mut co = ClientOpen {
             struct_size: std::mem::size_of::<ClientOpen>() as u32,
-            flags,
+            flags: flags | if owner_uid.is_some() { CLIENT_OWNER_UID } else { 0 },
             jail_id,
             sched_weight,
             quota,
             out_device_fd: -1,
-            pad: 0,
+            owner_uid: owner_uid.unwrap_or(0),
         };
         // SAFETY: `self.fd` is an open control fd and `co` matches `ClientOpen`.
         unsafe { call(self.fd, iowr(G, 65, std::mem::size_of::<ClientOpen>()), &mut co)? };
