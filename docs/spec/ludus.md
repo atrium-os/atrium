@@ -708,7 +708,7 @@ rasterizer, and the M1 gate passes **9 of 9** there
 driver and shader compiler, starts the host on a private socket and makes
 that driver the only one the loader sees). The M2 gate (the runtime, the
 yard game and its worker) passes there too, **15 of 15**; the script runs
-both, 5 checks. The comparison counts are those
+both. The comparison counts are those
 of llvmpipe and the R9700 to within a pixel or two: visibility 17, 2 and 5
 of about 250,000 to 340,000 covered pixels (worst 0.0018%); lighting 9, 172
 and 299 (worst 0.088%); textured 4. The worker carries 300 versions with
@@ -724,6 +724,17 @@ block beside its textures. That last one was a compiler ABI fault (the
 block was read from the descriptor table's first bytes), fixed in all
 three shader backends. This is the path the R9700 run will also take
 through the driver; what differs there is the backend.
+
+2026-12-25: run several at a time on one host, the renderer's tests broke
+each other (a later shadow redraw 25,644 pixels off the reference, the host
+saying `buffer id(icd-runtime, 0xb) not registered`). Every client numbers
+its ids from 1, and the host's listener gave all sessions one backend keyed
+by those ids, so one instance's teardown destroyed another's objects; the
+devices of one instance also counted their pipeline ids from 1 each. The
+host now builds a backend per session and the driver keeps one id sequence
+per instance ([aqueduct-gpu.md](aqueduct-gpu.md) §6.2). The check runs
+ludus-render's tests a sixth time, four at a time, on one host: all 14
+pass, where the old host fails all six reference tests. 6 checks.
 
 ### 9.5 M3, first step: on a FreeBSD guest
 
