@@ -4,7 +4,7 @@
  * si_cache — the GPU's shared caches carry nothing between the CPU and a
  * client, or from one client to the next, whatever the clients' IBs ask
  * for. Every IB here leaves out the ACQUIRE_MEM a careful client starts
- * with (tests/si_ops.h's IB without its first packet), so only the kernel's
+ * with (tests/si_ops_gfx1036.h's IB without its first packet), so only the kernel's
  * own cache upkeep stands between the reads and stale lines.
  *
  *  1. Host writes reach the shader: the CPU writes a pattern into a BO
@@ -53,12 +53,12 @@
 #include <string.h>
 #include <unistd.h>
 #include "../atrium_gpu_amd_abi.h"
-#include "si_ops.h"
+#include "si_ops_gfx1036.h"
 
 #define BIND_CODE	(ATRIUM_GPU_BIND_READONLY | ATRIUM_GPU_BIND_EXEC)
-/* si_ops.h's IB starts with an 8-dword ACQUIRE_MEM; this test drops it. */
-#define ACQ_DW		8u
-#define IB_DW		(SIOPS_IB_DW - ACQ_DW)
+/* The IB starts with an 8-dword ACQUIRE_MEM; this test drops it. */
+#define ACQ_DW		SIOPS10_ACQ_DW
+#define IB_DW		(SIOPS10_IB_DW - ACQ_DW)
 
 static int fd, bad;
 
@@ -154,10 +154,10 @@ cl_open(struct cl *c)
 	if ((c->code = bo_alloc(4096)) < 0 || (c->ib = bo_alloc(4096)) < 0 ||
 	    vm_bind(c->vm, c->code, BIND_CODE, &c->code_va) != 0 ||
 	    vm_bind(c->vm, c->ib, BIND_CODE, &c->ib_va) != 0 ||
-	    bo_xfer(c->code, __DECONST(void *, siops_copy),
-	    sizeof(siops_copy), CODE_COPY, 1) != 0 ||
-	    bo_xfer(c->code, __DECONST(void *, siops_fill),
-	    sizeof(siops_fill), CODE_FILL, 1) != 0)
+	    bo_xfer(c->code, __DECONST(void *, siops10_copy),
+	    sizeof(siops10_copy), CODE_COPY, 1) != 0 ||
+	    bo_xfer(c->code, __DECONST(void *, siops10_fill),
+	    sizeof(siops10_fill), CODE_FILL, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -203,7 +203,7 @@ cl_run(struct cl *c, int fill, uint64_t src, uint64_t dst, uint32_t value)
 {
 	struct atrium_gpu_queue_submit s;
 	struct atrium_gpu_syncobj_point pt;
-	uint32_t ib[SIOPS_IB_DW];
+	uint32_t ib[SIOPS10_IB_DW];
 	uint64_t prm[4];
 	u_int i;
 
@@ -211,10 +211,10 @@ cl_run(struct cl *c, int fill, uint64_t src, uint64_t dst, uint32_t value)
 	prm[1] = src;
 	prm[2] = dst;
 	prm[3] = value;
-	memcpy(ib, siops_ib, sizeof(ib));
-	for (i = 0; i < SIOPS_NPATCH; i++)
-		ib[siops_patch[i].dw] = (uint32_t)(prm[siops_patch[i].which] >>
-		    siops_patch[i].shift);
+	memcpy(ib, siops10_ib, sizeof(ib));
+	for (i = 0; i < SIOPS10_NPATCH; i++)
+		ib[siops10_patch[i].dw] = (uint32_t)(prm[siops10_patch[i].which] >>
+		    siops10_patch[i].shift);
 	if (bo_xfer(c->ib, ib + ACQ_DW, IB_DW * 4, 0, 1) != 0)
 		return (errno);
 	memset(&s, 0, sizeof(s));
@@ -256,7 +256,7 @@ check(int ok, const char *what, const char *fmt, ...)
 static void
 host_writes(int rounds)
 {
-	uint32_t in[SIOPS_N], out[SIOPS_N];
+	uint32_t in[SIOPS10_N], out[SIOPS10_N];
 	uint64_t src_va, dst_va;
 	struct cl c;
 	int src = -1, dst = -1, r = 0, stale = 0, round, first = -1;
@@ -271,7 +271,7 @@ host_writes(int rounds)
 		goto out;
 	}
 	for (round = 0; round < rounds; round++) {
-		for (i = 0; i < SIOPS_N; i++)
+		for (i = 0; i < SIOPS10_N; i++)
 			in[i] = 0x10000000u + ((uint32_t)round << 8) + i;
 		if (bo_xfer(src, in, sizeof(in), 0, 1) != 0) {
 			r = errno;
@@ -283,7 +283,7 @@ host_writes(int rounds)
 			r = errno;
 			break;
 		}
-		for (i = 0, wrong = 0; i < SIOPS_N; i++)
+		for (i = 0, wrong = 0; i < SIOPS10_N; i++)
 			wrong += out[i] != in[i];
 		if (wrong != 0) {
 			stale++;
@@ -309,7 +309,7 @@ out:
 static void
 freed_pages(int rounds, int pages)
 {
-	uint32_t out[SIOPS_N];
+	uint32_t out[SIOPS10_N];
 	uint64_t a_va, b_va, out_va, sz = (uint64_t)pages * 4096;
 	struct cl a, b;
 	int abo, bbo, obo = -1, r = 0, dirty = 0, round, p, first = -1;
@@ -351,7 +351,7 @@ freed_pages(int rounds, int pages)
 					r = errno;
 				break;
 			}
-			for (i = 0, wrong = 0; i < SIOPS_N; i++)
+			for (i = 0, wrong = 0; i < SIOPS10_N; i++)
 				wrong += out[i] != 0;
 			if (wrong != 0) {
 				dirty++;
@@ -410,10 +410,10 @@ cl_hang(struct cl *c, uint64_t dst, int pages, uint32_t value,
 		prm[1] = 0;
 		prm[2] = dst + (uint64_t)p * 4096;
 		prm[3] = value;
-		memcpy(ib + n, siops_ib + ACQ_DW, IB_DW * 4);
-		for (i = 0; i < SIOPS_NPATCH; i++)
-			ib[n + siops_patch[i].dw - ACQ_DW] = (uint32_t)(prm[
-			    siops_patch[i].which] >> siops_patch[i].shift);
+		memcpy(ib + n, siops10_ib + ACQ_DW, IB_DW * 4);
+		for (i = 0; i < SIOPS10_NPATCH; i++)
+			ib[n + siops10_patch[i].dw - ACQ_DW] = (uint32_t)(prm[
+			    siops10_patch[i].which] >> siops10_patch[i].shift);
 		n += IB_DW;
 	}
 	ib[n++] = (3u << 30) | (5u << 16) | (WAIT_REG_MEM << 8);
@@ -437,7 +437,7 @@ cl_hang(struct cl *c, uint64_t dst, int pages, uint32_t value,
 static void
 dirty_lines(int rounds, int pages)
 {
-	uint32_t out[SIOPS_N];
+	uint32_t out[SIOPS10_N];
 	uint64_t a_va, b_va, out_va, sz = (uint64_t)pages * 4096;
 	struct cl a, b;
 	int abo, bbo, obo = -1, r = 0, dirty = 0, round, p, first = -1;
@@ -480,7 +480,7 @@ dirty_lines(int rounds, int pages)
 					r = errno;
 				break;
 			}
-			for (i = 0, wrong = 0; i < SIOPS_N; i++)
+			for (i = 0, wrong = 0; i < SIOPS10_N; i++)
 				wrong += out[i] != 0;
 			if (wrong != 0) {
 				dirty++;
@@ -555,7 +555,7 @@ hang_child(int wfd)
 static void
 reset_exit(int rounds)
 {
-	uint32_t in[SIOPS_N], out[SIOPS_N];
+	uint32_t in[SIOPS10_N], out[SIOPS10_N];
 	uint64_t src_va, dst_va;
 	struct cl b;
 	int src = -1, dst = -1, round, pfd[2], one = 1, st, ms;
@@ -620,7 +620,7 @@ reset_exit(int rounds)
 			why = "no successful reset within 15 s";
 			break;
 		}
-		for (i = 0; i < SIOPS_N; i++)
+		for (i = 0; i < SIOPS10_N; i++)
 			in[i] = 0x50000000u + ((uint32_t)round << 8) + i;
 		if (bo_xfer(src, in, sizeof(in), 0, 1) != 0 ||
 		    cl_run(&b, 0, src_va, dst_va, 0) != 0 ||
@@ -628,7 +628,7 @@ reset_exit(int rounds)
 			why = "the surviving client's copy failed";
 			break;
 		}
-		for (i = 0, wrong = 0; i < SIOPS_N; i++)
+		for (i = 0, wrong = 0; i < SIOPS10_N; i++)
 			wrong += out[i] != in[i];
 		if (wrong != 0) {
 			printf("  round %d: %u of 64 words wrong after the "

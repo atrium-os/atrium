@@ -1202,13 +1202,8 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    vtophys(sc->csb_page))) != 0)
 			goto fail;
 	}
-	if (sc->kiq == NULL) {
-		if ((err = hq_create(sc, &hq_kiq, 0, 0, 1)) != 0) {
-			device_printf(sc->dev, "hq: KIQ: %d\n", err);
-			goto fail;
-		}
-		sc->kiq = &hq_kiq;
-	}
+	if ((err = rdna2_hq_kiq_ensure(sc)) != 0)
+		goto fail;
 	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)
 		goto fail;
 	return (0);
@@ -1216,6 +1211,27 @@ fail:
 	mtx_lock(&sc->hq_mtx);
 	sc->gq_owner = NULL;
 	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
+/*
+ * The KIQ, made on first use (the graphics queue maps through it; every
+ * client queue needs it for the GL2 flushes of freed pages, fe_gl2_sync)
+ * and kept until detach. Callers hold reset_sx shared and GFX on.
+ */
+int
+rdna2_hq_kiq_ensure(struct rdna2_softc *sc)
+{
+	int err = 0;
+
+	sx_xlock(&sc->kiq_sx);
+	if (sc->kiq == NULL) {
+		if ((err = hq_create(sc, &hq_kiq, 0, 0, 1)) != 0)
+			device_printf(sc->dev, "hq: KIQ: %d\n", err);
+		else
+			sc->kiq = &hq_kiq;
+	}
+	sx_xunlock(&sc->kiq_sx);
 	return (err);
 }
 

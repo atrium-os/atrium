@@ -171,6 +171,7 @@ struct rdna2_softc {
 	 * with its own GL2 flush.
 	 */
 	struct mtx		gl2_mtx;
+	struct sx		kiq_sx;		/* making the KIQ */
 	u_int			gl2_started;
 	u_int			gl2_done;
 	bool			gl2_busy;
@@ -351,6 +352,7 @@ int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
+int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
 void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,

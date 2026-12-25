@@ -357,11 +357,9 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	 * as a flush for a free waiting on one (gpu_resets_ok); parked pages
 	 * go back after fe_task's next flush (fe_gl2_drain).
 	 */
-	if (err == 0 && rdna2_gl2_flush_once(sc, true) != 0) {
+	if (err == 0 && (err = rdna2_gl2_flush_once(sc, true)) != 0)
 		device_printf(sc->dev, "recover: the GL2 flush after the reset "
-		    "failed\n");
-		err = EIO;
-	}
+		    "failed (%d)\n", err);
 	if (err != 0)
 		recover_dead(sc);
 	else

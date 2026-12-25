@@ -1121,6 +1121,8 @@ rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 		*err = EIO;
 	else if (rdna2_fe_banned(sc, blame, uid, blame != 0))	/* minted: pause too */
 		*err = EBUSY;
+	else if ((*err = rdna2_hq_kiq_ensure(sc)) != 0)
+		*err = EIO;	/* no GL2 flushes: no client queues */
 	else
 		r = fe_q_new(sc, gfx, blame, uid, err);
 	FE_UNGATE(sc);
@@ -1217,6 +1219,8 @@ rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame,
 		*err = EIO;
 	else if (rdna2_fe_banned(sc, blame, uid, blame != 0))
 		*err = EBUSY;
+	else if ((*err = rdna2_hq_kiq_ensure(sc)) != 0)
+		*err = EIO;	/* no GL2 flushes: no client queues */
 	else
 		r = fe_cq_new(sc, vm, blame, uid, err);
 	FE_UNGATE(sc);
