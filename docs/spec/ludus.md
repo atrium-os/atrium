@@ -1207,24 +1207,52 @@ product numbers either. Game Mode's lease still changes nothing here:
 the guest has our kernel now, but the gate does not yet point `moderamend`
 at Laminar.
 
-What is not as it will ship, each marked in the gate:
+**The executor jailed (run of 2026-12-25 at `df6b9c8`, 12 host and 38 guest
+checks ok).** The two stand-ins of the first runs are gone:
 
-- **The GPU executor is not jailed.** The iGPU driver has no control node
-  yet, so the broker cannot mint a device handle for a client, and
-  portcullisd's worker launch passes one descriptor only. For this stage
-  the broker runs as root and each executor is its child, which opens
-  `/dev/atrium-gpu0` (root, 0600) and enters Capsicum. No jail is given the
-  device: the game has no GPU handle and the worker reaches only the
-  driver's socket, as before.
+- **The GPU executor is a jail.** The iGPU driver has a control node
+  (`/dev/atrium-gpu0ctl`), which the broker's own user (`_aqueduct-gpu`)
+  owns; the gate gives it with `chown`, where a shipped system has a devfs
+  rule. With `AQUEDUCT_GPU_WORKER_DEVICE=minted` the broker mints a device
+  descriptor there for each client, accounted to the client's jail (read
+  from the socket's peer; a client in no jail gets none), and passes it
+  into the executor's jail at fd 3. The executor is the bundle
+  `org.atrium.aqueduct.gpu-direct` (entry `aqueduct-gpu-direct-worker`),
+  started through Portcullis as `_aqueduct-gpu-app`; it refuses to start
+  without the descriptor. Its jail's `/dev` has no GPU node, which the gate
+  lists while the game draws. Two generic pieces carry this: a system
+  worker rule may say `descriptors = N` (portcullis.md; named system
+  callers only, refused together with `caller_apps`), and the system call
+  class `gpu-device-executor` (a renderer plus `gpu-client`, the 19 driver
+  calls a client makes; both restricted, so the bundle has the system's
+  grant).
+- **The CPU executor has its own class.** `gpu-executor` (a renderer that
+  may start a child) replaces `terminal`; the pair of the first stage draws
+  under it with no denial.
+
+Frame times of that run, microseconds (frames; median, 95th, 99th,
+longest), with the host loaded by other work (load 3 to 9), so one run and
+not a measurement:
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched | 175: 18 032, 18 860, 19 531, 27 696 | 11 207 | 6 759 |
+| full screen, Game Mode | 166: 18 795, 39 481, 47 698, 52 744 | 11 898 | 6 701 |
+| launched again | 175: 13 646, 15 315, 16 600, 21 635 | 9 004 | 4 580 |
+
+What is still not as it will ship:
+
+- **No limit on a minted descriptor yet.** The broker asks for no quota
+  and the driver kept none when this ran, so a hostile command stream
+  could exhaust buffers, VMs or queue slots. The driver's per-client
+  limits and the broker asking for them come next, with a gate check that
+  going over is refused. Until then this stage is not on main.
+- **The class rests on the command processor refusing privileged work in
+  a client's buffer.** The driver's probe for that (`si_privreg`) joins
+  the gate when it has run.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
-- **The CPU executor cannot start its compiler under the system call
-  filter.** Atrium's kernel filters jails' system calls, and the default
-  class has no fork; the executor starts `atrium-spv-compile` as a child,
-  so the first run drew two flat pictures and said nothing. The gate asks
-  for the `terminal` class for it, which a shipped executor must not. It
-  needs a class of its own, or to compile in its own process.
 
 ## 10. Where it will not work
 
