@@ -724,10 +724,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<Progress, Error> {
         let (into, accept) = taking;
         let (deadline, long) = sent;
+        // The order of errors (kernel spec §6.1.2): the thread's own
+        // state, then the capability it names, then the arguments.
+        let root = self.thread_root(caller).ok_or(Error::NotConfigured)?;
+        let found = self.resolve(root, via, Reach::Use)?;
+        self.cap(found)?.ok_or(Error::EmptySlot)?;
         if deadline == 0 {
             return Err(Error::BadArgument);
         }
-        let root = self.thread_root(caller).ok_or(Error::NotConfigured)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument);
         }

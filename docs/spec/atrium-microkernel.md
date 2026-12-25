@@ -1826,6 +1826,18 @@ Modelled in `columen/model/src/ipc.rs` (the transfer; waiting is §6.1.2).
 Modelled in `columen/model/src/wait.rs` (in the capability model; not yet among
 several cores, and without timeouts or priorities).
 
+- **One order of errors, for every trap** (review finding C-L-13). Of several
+  things wrong with one trap, the thread is told the first in this order,
+  which follows what a program can know: its own state (a thread with no root
+  CNode names nothing and gets `NotConfigured`); then the capability the trap
+  names, with the errors of looking it up in the order the lookup meets them
+  (the trap has to look it up first in any case, to tell a message call from
+  a method); then the arguments of the call that kind of capability takes (a
+  deadline of nought is `BadArgument`, then counts, then rights). The trap
+  code, the kernel proper and the model keep this order, and the lockstep run
+  compares the error itself, not only that all refuse. Built for `Call`; the
+  other traps name their capability first already.
+
 - **Nothing is in flight.** A caller that finds no receiver waits in the
   endpoint's queue with its message still its own: the capabilities it offered
   stay in its slots. The transfer of §6.1.1 is made when a receiver meets the

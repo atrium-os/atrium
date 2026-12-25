@@ -1216,10 +1216,13 @@ impl<M: Mem> Kernel<M> {
         let (into, accept) = taking;
         let (until, message, fault) = sent;
         let beyond = Self::beyond(message);
+        // The order of errors (kernel spec §6.1.2): the thread's own
+        // state, then the capability it names, then the arguments.
+        let root = self.thread_root(caller)?.ok_or(Error::NotConfigured)?;
+        self.named_cap(self.resolve(root, via, Reach::Use)?)?;
         if until == 0 {
             return Err(Error::BadArgument.into());
         }
-        let root = self.thread_root(caller)?.ok_or(Error::NotConfigured)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }

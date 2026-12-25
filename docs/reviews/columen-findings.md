@@ -4552,9 +4552,7 @@ Review of 2de36fe (no High). Asked for and built:
     endpoint's slot as its Reply.
     What it does not check, said plainly: a `Call` on a
     capability that is no endpoint is a method and is not
-    made by a trap there; a `Call` whose capability is not
-    found must be refused by both, and which error is not
-    compared (C-L-13); long messages are not made by traps
+    made by a trap there; long messages are not made by traps
     (a thread with a buffer accepts what its buffer says,
     and the harness does not write that word yet); `Signal`,
     `Wait`, `Send`, `Yield` and the faults themselves are
@@ -4562,7 +4560,20 @@ Review of 2de36fe (no High). Asked for and built:
     kernel's own in both. The hardware layer's machine gives
     the trap code its part in one small test
     (`the_machine_gives_the_trap_code_what_it_asks`).
-    **C-L-13 (Low, mine; open):** the `Call` trap looks its
+    **C-L-13 (Low, mine; fixed 2026-12-25 as the reviewer
+    ruled, the fix not reviewed):** one order of errors for
+    every trap, written in the kernel spec §6.1.2 and in the
+    ABI's `Error`: the thread's own state, then the
+    capability named, then the arguments. The traps say
+    `NotConfigured` for a thread with no root CNode (was
+    `InvalidSlot`); the kernel proper's call and the model's
+    look the capability up before they judge the deadline.
+    The lockstep run asserts equal errors again for a call
+    whose capability is not found. Plants: the old order in
+    the kernel proper, and in the model, are each found by
+    the walks; `InvalidSlot` back in the trap is found by
+    nothing, since no test has a thread without a root CNode
+    make a trap (owed). As it was found: the `Call` trap looks its
     capability up before anything else, to tell a message
     call from a method, so a call with a capability that is
     not found and a deadline of nought is refused for the
