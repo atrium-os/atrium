@@ -1240,6 +1240,15 @@ not a measurement:
 | full screen, Game Mode | 166: 18 795, 39 481, 47 698, 52 744 | 11 898 | 6 701 |
 | launched again | 175: 13 646, 15 315, 16 600, 21 635 | 9 004 | 4 580 |
 
+**Which driver module those runs loaded is not known exactly.** Until
+`b47404b` the guest script also copied every module of the kernel's build
+tree into the guest, and that tree holds a GPU driver module of its own,
+whatever was last built there; it replaced the module the run named. So
+the runs of this section up to here drew on our driver, with a control
+node from the third on, but none is tied to one build of it. From
+`b47404b` the named module is the only GPU driver staged, the guest
+reports its checksum, and `LUDUS_IGPU_KMOD_MD5` pins it.
+
 What is still not as it will ship:
 
 - **Minted mode is for the gate only, for now.** Each minted descriptor
