@@ -1,0 +1,46 @@
+MD5 (/root/st/atrium_gpu_amd_rdna2.ko) = 880f9c6ba4e69645993d04e0c5993597
+== inject 0 run 1
+dev.atrium_gpu_amd_rdna2.0.gl2_selftest: 0 -> 0
+sysctl exit 0
+gl2 selftest: GL2C around B's stale-clean read: requests 6 0 0 0, misses 6 0 0 0 (per instance)
+gl2 selftest: GL2C around B's first dirty-case read: requests 5 0 0 0, misses 5 0 0 0 (per instance)
+gl2 selftest (upkeep on): error 0; stale-clean: A's read copied 64/64, B read 0/64 not 0; dirty: the CPU saw 0/64 of the fill before the queue reset and 64/64 after (dirty case exercised: NO, written back), B's first read 0/64 not 0, after 8 MiB of eviction memory 0/64 and B's read 0/64
+gpu_resets 0
+== inject 0 run 2
+dev.atrium_gpu_amd_rdna2.0.gl2_selftest: 0 -> 0
+sysctl exit 0
+gl2 selftest: GL2C around B's stale-clean read: requests 6 0 0 0, misses 6 0 0 0 (per instance)
+gl2 selftest: GL2C around B's first dirty-case read: requests 5 0 0 0, misses 5 0 0 0 (per instance)
+gl2 selftest (upkeep on): error 0; stale-clean: A's read copied 64/64, B read 0/64 not 0; dirty: the CPU saw 0/64 of the fill before the queue reset and 64/64 after (dirty case exercised: NO, written back), B's first read 0/64 not 0, after 8 MiB of eviction memory 0/64 and B's read 0/64
+gpu_resets 0
+== inject 0 run 3
+dev.atrium_gpu_amd_rdna2.0.gl2_selftest: 0 -> 0
+sysctl exit 0
+gl2 selftest: GL2C around B's stale-clean read: requests 6 0 0 0, misses 6 0 0 0 (per instance)
+gl2 selftest: GL2C around B's first dirty-case read: requests 5 0 0 0, misses 5 0 0 0 (per instance)
+gl2 selftest (upkeep on): error 0; stale-clean: A's read copied 64/64, B read 0/64 not 0; dirty: the CPU saw 0/64 of the fill before the queue reset and 64/64 after (dirty case exercised: NO, written back), B's first read 0/64 not 0, after 8 MiB of eviction memory 0/64 and B's read 0/64
+gpu_resets 0
+unloaded
+MD5 (/root/st/atrium_gpu_amd_rdna2.ko) = 880f9c6ba4e69645993d04e0c5993597
+== inject 0x40 run 1
+dev.atrium_gpu_amd_rdna2.0.gl2_selftest: 0 -> 0
+sysctl exit 0
+gl2 selftest: GL2C around B's stale-clean read: requests 6 0 0 0, misses 6 0 0 0 (per instance)
+gl2 selftest: GL2C around B's first dirty-case read: requests 5 0 0 0, misses 5 0 0 0 (per instance)
+gl2 selftest (upkeep OFF (inject 0x40)): error 0; stale-clean: A's read copied 64/64, B read 0/64 not 0; dirty: the CPU saw 0/64 of the fill before the queue reset and 64/64 after (dirty case exercised: NO, written back), B's first read 0/64 not 0, after 8 MiB of eviction memory 0/64 and B's read 0/64
+gpu_resets 0
+== inject 0x40 run 2
+dev.atrium_gpu_amd_rdna2.0.gl2_selftest: 0 -> 0
+sysctl exit 0
+gl2 selftest: GL2C around B's stale-clean read: requests 6 0 0 0, misses 6 0 0 0 (per instance)
+gl2 selftest: GL2C around B's first dirty-case read: requests 5 0 0 0, misses 5 0 0 0 (per instance)
+gl2 selftest (upkeep OFF (inject 0x40)): error 0; stale-clean: A's read copied 64/64, B read 0/64 not 0; dirty: the CPU saw 0/64 of the fill before the queue reset and 64/64 after (dirty case exercised: NO, written back), B's first read 0/64 not 0, after 8 MiB of eviction memory 0/64 and B's read 0/64
+gpu_resets 0
+== inject 0x40 run 3
+dev.atrium_gpu_amd_rdna2.0.gl2_selftest: 0 -> 0
+sysctl exit 0
+gl2 selftest: GL2C around B's stale-clean read: requests 6 0 0 0, misses 6 0 0 0 (per instance)
+gl2 selftest: GL2C around B's first dirty-case read: requests 5 0 0 0, misses 5 0 0 0 (per instance)
+gl2 selftest (upkeep OFF (inject 0x40)): error 0; stale-clean: A's read copied 64/64, B read 0/64 not 0; dirty: the CPU saw 0/64 of the fill before the queue reset and 64/64 after (dirty case exercised: NO, written back), B's first read 0/64 not 0, after 8 MiB of eviction memory 0/64 and B's read 0/64
+gpu_resets 0
+unloaded
