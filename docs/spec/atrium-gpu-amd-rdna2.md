@@ -1703,6 +1703,22 @@ is read through the GPU detile and written through the retile path, and
 has one mip and one layer); `BLIT_TIME=1` also times a 1920x1080 RGBA32F
 to sRGB8 blit.
 
+Blits between float or normalized colour formats run on the GPU
+(`direct_wave_a::build_blit_compute_spv`, one dispatch of 8x8 threads per
+region and layer on the client's own compute queue): the source is read
+with `texelFetch` (the hardware decodes its format, sRGB included) and
+written to the destination as a storage image (the store converts). Nearest
+and linear use the CPU path's coordinate rules, so both paths give the same
+bytes. An sRGB destination is stored through its UNORM alias with the encode
+in the shader, since image stores do not encode. The CPU path stays for
+what the kernel does not take: integer formats, DCC, MSAA, 3D images,
+destinations that are swizzled (BGRA) or snorm, a same-format snorm blit (a
+raw -128 must stay -128), and every blit when `ATRIUM_GPU_BLIT=0`. On
+gfx1036 a 1920x1080 RGBA32F to sRGB8 blit takes about 2.0 ms from submit to
+idle on the GPU and about 212 ms on the CPU (3 runs each,
+`igpu-20261225T170339Z`), and every case of `loader_graphics_blit_convert`,
+tiled images included, reads back the same bytes on both paths.
+
 The CPU blit is bounded per submit: `BLIT_TEXEL_BUDGET` = 2^30 texels,
 counting every source texel read (a whole source slice per region and
 layer) and each destination texel written, four times for a linear filter.

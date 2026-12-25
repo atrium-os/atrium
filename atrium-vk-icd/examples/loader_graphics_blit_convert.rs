@@ -426,7 +426,10 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
-        println!("{}: {}", case.name, if bad == 0 { "every value right".to_string() } else { format!("{bad} values WRONG") });
+        // FNV-1a of the bytes read back: equal between runs that must
+        // give the same pixels (the GPU and CPU blit paths).
+        let hash = got.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        println!("{}: {} (bytes {hash:016x})", case.name, if bad == 0 { "every value right".to_string() } else { format!("{bad} values WRONG") });
         bad_cases += usize::from(bad != 0);
         unsafe {
             for (b, m) in [(ub, um), (rb, rm)] {
