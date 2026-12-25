@@ -4968,10 +4968,11 @@ impl World {
         cored.say(format!("  {m:?}"));
         cored.seen.calls += 1;
         if let Some(t) = on_reserve {
-            let (now, reserve) = (self.model.sched_of(t), self.model.reserve_of(t));
-            let receiving = matches!(self.model.wait_of(t), Some(Wait::Receiving { .. }));
+            let after = cored.joined.caps();
+            let (now, reserve) = (after.sched_of(t), after.reserve_of(t));
+            let receiving = matches!(after.wait_of(t), Some(Wait::Receiving { .. }));
             let moved = now.is_some() && now != reserve && reserve.is_some();
-            let far = moved && self.model.home_of(t).map(usize::from) != Some(core);
+            let far = moved && after.home_of(t).map(usize::from) != Some(core);
             let refused = matches!(op, Op::CallUntil(..)) && m_answer == Err("NotConfigured");
             for (n, did) in [now.is_none() && receiving, moved, far, refused]
                 .into_iter()
@@ -13686,7 +13687,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
-    deadline_walk(false, false, false, false);
+    deadline_walk(false, false, false, (false, false));
 }
 
 /// The same with long messages (kernel spec §6.1.3): each thread has
@@ -13698,7 +13699,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
 /// buffer and nowhere else. A send is among the calls.
 #[test]
 fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
-    deadline_walk(true, false, false, false);
+    deadline_walk(true, false, false, (false, false));
 }
 
 /// The same with faults (kernel spec §4.3a): two threads report
@@ -13711,7 +13712,7 @@ fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
 /// it the thread stops until it is resumed.
 #[test]
 fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
-    deadline_walk(false, true, false, false);
+    deadline_walk(false, true, false, (false, false));
 }
 
 /// The same with threads bound to a notification (kernel spec
@@ -13725,7 +13726,7 @@ fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
 /// in the model.
 #[test]
 fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
-    deadline_walk(false, false, true, false);
+    deadline_walk(false, false, true, (false, false));
 }
 
 /// Servers that have no SchedContext run on their callers' (kernel
@@ -13738,10 +13739,22 @@ fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
 /// bound to, through which Reply object it is lent and how deep.
 #[test]
 fn passive_servers_among_three_cores_go_alike_in_both() {
-    deadline_walk(false, false, false, true);
+    deadline_walk(false, false, false, (true, false));
 }
 
-fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
+/// The same walk with reserves (kernel spec §6.2b): threads are
+/// given a free SchedContext as their reserve, and rarely lose it.
+/// A thread left with work and no time goes on on its reserve; the
+/// walk must see such a thread come to wait in a receive (the
+/// reserve off), meet a caller whose time takes over, that caller's
+/// time being on another core, and have a call refused because a
+/// reserve is not lent.
+#[test]
+fn reserves_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, false, (true, true));
+}
+
+fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (bool, bool)) {
     const PER_WORLD: u64 = 300;
     let worlds = steps() / 16 / PER_WORLD;
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -13982,8 +13995,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                     }
                     // A reserve given to a thread (any SchedContext
                     // that is free will do), and rarely taken away.
-                    (5 | 6, _, Some(t), Some(s)) if rng.chance(70) => Op::SetReserve(t, Some(s)),
-                    (7, _, Some(t), _) if rng.chance(15) => Op::SetReserve(t, None),
+                    (2..=6, _, Some(t), Some(s)) if reserves && rng.chance(95) => Op::SetReserve(t, Some(s)),
+                    (7, _, Some(t), _) if reserves && rng.chance(15) => Op::SetReserve(t, None),
                     // Lent time moved to another core: its lenders'
                     // deadlines go with it.
                     (9, ..) if !out.is_empty() => {
@@ -14146,10 +14159,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, translations forgotten {forgot_pages}");
     println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
-    if only.is_none() && passive {
+    if only.is_none() && passive && !reserves {
         assert!(
             lent.0 > 0 && lent.1 > 0 && lent.2 > 0 && moved > 0 && away > 0 && forgot_pages > 0,
-            "{lent:?}, moved {moved}"
+            "{lent:?}, moved {moved}, away {away}, forgotten {forgot_pages}"
+        );
+    }
+    if only.is_none() && reserves {
+        assert!(
+            reserve.0 > 0 && reserve.1.iter().all(|n| *n > 0) && lent.0 > 0,
+            "{reserve:?} {lent:?}"
         );
     }
     if only.is_none() && bound {

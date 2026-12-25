@@ -161,7 +161,10 @@ impl<M: Mem> Kernel<M> {
         }
         match (kind, thread) {
             (ObjectType::Thread, _) => self.unready(h),
-            (_, Some(t)) => self.requeue(t),
+            // Lent time that was called back came to its lender and
+            // is taken in this same step: the queue that lender
+            // joined for a moment has gained nothing.
+            (_, Some(t)) => self.out_of_time(t),
             _ => Ok(()),
         }
     }
