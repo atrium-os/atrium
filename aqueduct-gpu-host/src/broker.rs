@@ -159,7 +159,17 @@ impl Proc {
                 Ok(Proc::Child(child))
             }
             WorkerLaunch::Portcullisd { app, device } => {
-                let minted = if *device { Some(mint(uid)?) } else { None };
+                let minted = if *device {
+                    // The device is accounted to the client's jail (GPU
+                    // ABI: the accounting jail), which the client cannot
+                    // choose. A client whose jail can't be read gets none.
+                    let jail = portcullis_ipc::peer_jid(&client).ok_or_else(|| {
+                        io::Error::other(format!("uid {uid}: the client's jail could not be read"))
+                    })?;
+                    Some(mint(uid, jail)?)
+                } else {
+                    None
+                };
                 jail(app, instance, client.into(), minted)
             }
         }
@@ -189,20 +199,19 @@ impl Proc {
 /// A minted GPU device descriptor, closed here once it is passed on.
 type Minted = Box<dyn AsRawFd>;
 
-/// A GPU device descriptor for one client, from the control node.
+/// A GPU device descriptor for one client, from the control node,
+/// accounted to the jail the client runs in (0: the host).
 #[cfg(target_os = "freebsd")]
-fn mint(uid: u32) -> io::Result<Minted> {
-    // The driver files a client under this number; the unconfined
-    // launcher passes the client's uid too.
-    let client = i32::try_from(uid).map_err(|_| io::Error::other(format!("uid {uid} is out of range")))?;
+fn mint(uid: u32, jail: i32) -> io::Result<Minted> {
     let gpu = atrium_gpu::amd::GpuCtl::open()
-        .and_then(|ctl| ctl.client_open(client, 0, 100, atrium_gpu::amd::Quota::default()))
-        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}: {e}")))?;
+        .and_then(|ctl| ctl.client_open(jail, 0, 100, atrium_gpu::amd::Quota::default()))
+        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}")))?;
+    log::info!("broker: uid {uid}: device minted for jail {jail}");
     Ok(Box::new(gpu))
 }
 
 #[cfg(not(target_os = "freebsd"))]
-fn mint(_uid: u32) -> io::Result<Minted> {
+fn mint(_uid: u32, _jail: i32) -> io::Result<Minted> {
     Err(io::Error::other("minting a GPU device descriptor needs the FreeBSD GPU driver"))
 }
 

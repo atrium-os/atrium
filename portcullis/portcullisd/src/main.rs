@@ -371,36 +371,7 @@ fn peer_eid(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
     }
 }
 
-/// The jail the peer connected to `stream` runs in (0: the host), from its
-/// pid (`LOCAL_PEERCRED`) and `kern.proc.pid`. None when either read fails,
-/// so a caller that needs the host denies. cr_pid is the process that
-/// connected: if it passed the socket on and exited, and a host process got
-/// its pid, this reads jid 0 (hard to time; kern.randompid makes it harder).
-#[cfg(target_os = "freebsd")]
-fn peer_jid(stream: &UnixStream) -> Option<i32> {
-    // SAFETY: xucred is plain data; zeroed is a valid value to be overwritten.
-    let mut xu: libc::xucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
-    // SAFETY: `xu` and `len` are valid out-pointers sized for LOCAL_PEERCRED.
-    let r = unsafe { libc::getsockopt(stream.as_raw_fd(), 0, libc::LOCAL_PEERCRED, (&mut xu as *mut libc::xucred).cast(), &mut len) };
-    if r != 0 || xu.cr_version != libc::XUCRED_VERSION {
-        return None;
-    }
-    // SAFETY: with XUCRED_VERSION the kernel fills cr_pid in the union.
-    let pid = unsafe { xu.cr_pid__c_anonymous_union.cr_pid };
-    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
-    // SAFETY: kinfo_proc is plain data; zeroed is a valid value to be overwritten.
-    let mut k: libc::kinfo_proc = unsafe { std::mem::zeroed() };
-    let mut klen = std::mem::size_of::<libc::kinfo_proc>();
-    // SAFETY: `k` has room for one entry of `klen` bytes; the kernel writes at most that.
-    let r = unsafe { libc::sysctl(mib.as_ptr(), 4, (&mut k as *mut libc::kinfo_proc).cast(), &mut klen, std::ptr::null(), 0) };
-    (r == 0 && klen == std::mem::size_of::<libc::kinfo_proc>() && k.ki_pid == pid).then_some(k.ki_jid)
-}
-
-#[cfg(not(target_os = "freebsd"))]
-fn peer_jid(_stream: &UnixStream) -> Option<i32> {
-    None
-}
+use portcullis_ipc::peer_jid;
 
 /// Resolve a uid to its login name via getpwuid_r. Returns an
 /// io::Error with Other kind if the uid isn't in passwd (which
