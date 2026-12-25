@@ -1719,7 +1719,11 @@ The Vulkan driver checks both rules while recording (`aqueduct_gpu::blit`,
 shared with the executor): a pair Vulkan forbids, or a command buffer whose
 blits pass the budget, records nothing more and `vkEndCommandBuffer`
 answers `VK_ERROR_OUT_OF_HOST_MEMORY` (logged once by name); the device
-stays usable and the command buffer can be begun again. The executor keeps
+stays usable and the command buffer can be begun again. The budget is per
+command buffer, as the executor's is per frame: the driver sends each
+command buffer of a `vkQueueSubmit` (and each resubmission) as its own
+frame, and a secondary's blits are added to the primary that executes it.
+The executor keeps
 both checks as the backstop for a client that skips the driver. Any submit
 the executor refuses is answered `VK_ERROR_DEVICE_LOST` by the driver,
 which Vulkan makes final, so the session then refuses every later submit

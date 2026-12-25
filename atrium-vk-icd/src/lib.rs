@@ -19445,6 +19445,14 @@ pub unsafe extern "C" fn vkCmdExecuteCommands(
         primary.has_compute_dispatch |= sec.has_compute_dispatch;
         primary.has_device_write_work |= sec.has_device_write_work;
         primary.last_emitted_push_constants = None;
+        // The secondary's blits run in the primary's frame: one budget.
+        primary.blit_texels = primary.blit_texels.saturating_add(sec.blit_texels);
+        if primary.blit_texels > aqueduct_gpu::blit::BLIT_TEXEL_BUDGET {
+            log_once_blit("a command buffer's blits (with its secondaries) are over the texel budget; vkEndCommandBuffer answers VK_ERROR_OUT_OF_HOST_MEMORY");
+            primary.recording_error = true;
+            primary.recording_oom = true;
+            return;
+        }
         let bytes = sec.frame.as_bytes();
         let mut off = 0;
         while off + 8 <= bytes.len() {
@@ -32003,6 +32011,26 @@ devices: Vec::new(),
                 n += 1;
             }
             assert_eq!(n, 8, "the eight allowed blits are recorded");
+            // A secondary's blits count in the primary that executes it:
+            // one secondary of eight fits, executed twice it does not.
+            let mut sec: VkCommandBuffer = std::ptr::null_mut();
+            let sec_ai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(vk::Handle::from_raw(cpool))
+                .level(vk::CommandBufferLevel::SECONDARY)
+                .command_buffer_count(1);
+            assert_eq!(vkAllocateCommandBuffers(dev, (&sec_ai as *const vk::CommandBufferAllocateInfo).cast(), &mut sec), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(sec, std::ptr::null()), VK_SUCCESS);
+            for _ in 0..8 {
+                vkCmdBlitImage(sec, f32img, 0, srgb, 0, 1, big.as_ptr().cast(), 0);
+            }
+            assert_eq!(vkEndCommandBuffer(sec), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdExecuteCommands(cb, 1, &sec);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdExecuteCommands(cb, 1, &sec);
+            vkCmdExecuteCommands(cb, 1, &sec);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
             let d = &*(dev as *const AtriumDevice);
             for img in [uint8, unorm8, f32img, srgb] {
                 d.images.lock().unwrap().remove(&img);
