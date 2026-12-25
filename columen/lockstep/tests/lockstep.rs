@@ -13831,7 +13831,10 @@ fn reserves_among_three_cores_go_alike_in_both() {
 
 fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (bool, bool)) {
     const PER_WORLD: u64 = 300;
-    let worlds = steps() / 16 / PER_WORLD;
+    // Four times the worlds for the walks that lend time: what is
+    // rare there (lent time called back to a lender that loses it in
+    // the same call) is not met in fewer.
+    let worlds = steps() / 16 / PER_WORLD * if passive { 4 } else { 1 };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());

@@ -6432,7 +6432,24 @@ mod first_cell {
         );
         assert_eq!(w.b.kernel.held_by(object(&w, of(DEEP, 3))), Ok(Some(ninth)));
         assert_eq!(w.b.kernel.lent_through(object(&w, of(DEEP, 3))), Ok(None));
-        w.hw.depart(w.b.kernel.mem(), eighth).unwrap();
+        // Nor when the ninth runs on a reserve and comes to the
+        // eighth's call: a reserve is no way round the limit. (A
+        // message that is no call wakes it, on its reserve.)
+        let set = w.call(of(DEEP, 0), Method::ThreadSetReserve, &[root(of(DEEP, 1))]);
+        assert_eq!(set, 0);
+        trap(&mut w, Trap::Send, (of(DEEP, 2), 0));
+        assert_eq!(status(&mut w, eighth), 0);
+        assert_eq!(time(&w, ninth), Some(object(&w, of(DEEP, 1))));
+        trap(&mut w, Trap::Call, (of(DEEP, 2), 0));
+        assert_eq!(status(&mut w, ninth), 0);
+        trap(&mut w, Trap::Recv, (of(DEEP, 2), of(DEEP, 3)));
+        assert_eq!(status(&mut w, eighth), error(Error::TooDeep));
+        assert_eq!((time(&w, eighth), time(&w, ninth)), (Some(lent), None));
+        assert_eq!(w.b.kernel.held_by(object(&w, of(DEEP, 3))), Ok(Some(ninth)));
+        assert_eq!(
+            w.b.kernel.lent_of(lent),
+            Ok(Some((8, object(&w, of(DEEP - 1, 3)))))
+        );
         // It answers and waits: the seventh has the time at depth
         // seven, and its call to the ninth is within the limit.
         trap(&mut w, Trap::ReplyRecv, (of(DEEP - 1, 3), of(DEEP - 1, 2)));
