@@ -1242,6 +1242,48 @@ include = ["base"]
 include  = ["renderer"]
 syscalls = ["fork", "vfork", "pdfork", "rfork", "wait4", "wait6"]
 
+# What a client of the GPU driver does with a device descriptor minted for
+# it (atrium-gpu-abi-v2.md): buffers, syncobjs, its VMs, and work on a
+# kernel-mode queue. Meant to be included; it includes base itself so that
+# it is never a class with every system call allowed. A restricted class
+# (portcullis-toml `restricted()`): the buffer, syncobj and queue calls
+# act on any such descriptor a jail is passed, a shared surface included,
+# so only a system bundle the policy names may hold it. Left out on purpose:
+# user-mode queues (QUEUE_MAP, QUEUE_MAP2), GET_IRQS, and every control
+# call (CLIENT_OPEN, SET_QUOTA, QUERY_USAGE, GPU_RESET, SCHED, SCHED_V2,
+# POWERGATE, RESP_LEASE, VRAM_EVICT). atrium-gpu-rs has a test that this
+# list is its client ioctls.
+[sysfil.profiles.gpu-client]
+include = ["base"]
+ioctls = [
+    "0xc0104100",   # BO_ALLOC
+    "0x80204101",   # BO_WRITE
+    "0x80204102",   # BO_READ
+    "0xc0084108",   # SYNCOBJ_CREATE
+    "0x80104109",   # SYNCOBJ_SIGNAL
+    "0xc010410a",   # SYNCOBJ_QUERY
+    "0x8010410b",   # SYNCOBJ_WAIT
+    "0xc008410c",   # VM_CREATE
+    "0xc010410d",   # VM_BIND
+    "0xc010410f",   # QUERY_CAPS
+    "0xc018411b",   # VM_BIND2
+    "0x8010411c",   # VM_UNBIND
+    "0xc0184147",   # BO_MMAP_INFO
+    "0xc0184148",   # BO_QUERY
+    "0x8018414b",   # BO_SEAL
+    "0xc010414c",   # BO_EXPORT_SHARE
+    "0xc010414d",   # BO_IMPORT_SHARE
+    "0xc018414f",   # QUEUE_CREATE
+    "0xc0404153",   # QUEUE_SUBMIT
+]
+
+# The per-app GPU executor that drives the device itself
+# (org.atrium.aqueduct.gpu-direct): a renderer that is also a GPU client.
+# It compiles in its own process, so it starts no child. Restricted, as
+# gpu-client is.
+[sysfil.profiles.gpu-device-executor]
+include = ["renderer", "gpu-client"]
+
 # Per-device drivers (sigillum.md §4): Sigillum's FIDO driver. base plus the
 # read-only hidraw ioctls it uses; no network families beyond unix (it
 # connects once to sigillumd's driver socket, then enters Capsicum).

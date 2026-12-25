@@ -2557,6 +2557,46 @@ pub fn gpu_reset(ctl: &GpuCtl) -> io::Result<()> {
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Every ioctl a client makes on its device descriptor: what Capsicum
+/// leaves on it. With [`CLIENT_OBJECT_IOCTLS`], and without the two of
+/// [`CLIENT_IOCTLS_NOT_FILTERED_IN`], it is the `gpu-client` system call
+/// class in etc/jaild.policy.toml (a test holds them together).
+pub const CLIENT_DEVICE_IOCTLS: [u64; 15] = [
+    iowr(G, 0, std::mem::size_of::<BoAlloc>()),
+    iow(G, 1, std::mem::size_of::<BoXfer>()),
+    iow(G, 2, std::mem::size_of::<BoXfer>()),
+    ior(G, 6, std::mem::size_of::<Irqs>()),
+    iowr(G, 8, std::mem::size_of::<SyncobjCreate>()),
+    iow(G, 9, std::mem::size_of::<SyncobjOp>()),
+    iowr(G, 10, std::mem::size_of::<SyncobjOp>()),
+    iow(G, 11, std::mem::size_of::<SyncobjWait>()),
+    iowr(G, 12, std::mem::size_of::<VmCreate>()),
+    iowr(G, 13, std::mem::size_of::<VmBind>()),
+    iowr(G, 15, std::mem::size_of::<CapsQuery>()),
+    iowr(G, 27, std::mem::size_of::<VmBind2>()),
+    iow(G, 28, std::mem::size_of::<VmUnbind>()),
+    iowr(G, 67, std::mem::size_of::<QueryUsage>()),
+    iowr(G, 77, std::mem::size_of::<BoImportShare>()),
+];
+
+/// Client ioctls the `gpu-client` class leaves out: interrupt counts
+/// (diagnostic) and the usage query, which a jailed executor never makes.
+pub const CLIENT_IOCTLS_NOT_FILTERED_IN: [u64; 2] = [
+    ior(G, 6, std::mem::size_of::<Irqs>()),
+    iowr(G, 67, std::mem::size_of::<QueryUsage>()),
+];
+
+/// The ioctls a client makes on what the device gives it: a buffer's
+/// mapping, facts, seal and share; a queue in its VM; work on that queue.
+pub const CLIENT_OBJECT_IOCTLS: [u64; 6] = [
+    iowr(G, 71, std::mem::size_of::<BoMmapInfo>()),
+    iowr(G, 72, std::mem::size_of::<BoQuery>()),
+    iow(G, 75, std::mem::size_of::<BoSeal>()),
+    iowr(G, 76, std::mem::size_of::<BoExportShare>()),
+    iowr(G, 79, std::mem::size_of::<QueueCreate>()),
+    iowr(G, 83, std::mem::size_of::<QueueSubmit>()),
+];
+
 /// Restrict `device_fd` to client ABI ioctls and enter FreeBSD Capsicum capability mode.
 #[cfg(target_os = "freebsd")]
 pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
@@ -2568,23 +2608,7 @@ pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
         ) -> c_int;
         fn cap_enter() -> c_int;
     }
-    let allowed: [libc::c_ulong; 15] = [
-        iowr(G, 0, std::mem::size_of::<BoAlloc>()) as libc::c_ulong,
-        iow(G, 1, std::mem::size_of::<BoXfer>()) as libc::c_ulong,
-        iow(G, 2, std::mem::size_of::<BoXfer>()) as libc::c_ulong,
-        ior(G, 6, std::mem::size_of::<Irqs>()) as libc::c_ulong,
-        iowr(G, 8, std::mem::size_of::<SyncobjCreate>()) as libc::c_ulong,
-        iow(G, 9, std::mem::size_of::<SyncobjOp>()) as libc::c_ulong,
-        iowr(G, 10, std::mem::size_of::<SyncobjOp>()) as libc::c_ulong,
-        iow(G, 11, std::mem::size_of::<SyncobjWait>()) as libc::c_ulong,
-        iowr(G, 12, std::mem::size_of::<VmCreate>()) as libc::c_ulong,
-        iowr(G, 13, std::mem::size_of::<VmBind>()) as libc::c_ulong,
-        iowr(G, 15, std::mem::size_of::<CapsQuery>()) as libc::c_ulong,
-        iowr(G, 27, std::mem::size_of::<VmBind2>()) as libc::c_ulong,
-        iow(G, 28, std::mem::size_of::<VmUnbind>()) as libc::c_ulong,
-        iowr(G, 67, std::mem::size_of::<QueryUsage>()) as libc::c_ulong,
-        iowr(G, 77, std::mem::size_of::<BoImportShare>()) as libc::c_ulong,
-    ];
+    let allowed = CLIENT_DEVICE_IOCTLS.map(|c| c as libc::c_ulong);
     // SAFETY: `allowed` is a valid C array of `allowed.len()` ioctl commands.
     if unsafe { cap_ioctls_limit(device_fd, allowed.as_ptr(), allowed.len()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -2599,6 +2623,25 @@ pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `gpu-client` class lists the client's ioctls and no other.
+    #[test]
+    fn the_gpu_device_class_is_the_client_ioctls() {
+        let policy = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../etc/jaild.policy.toml")).unwrap();
+        let class = policy.split("[sysfil.profiles.gpu-client]").nth(1).expect("the class is in the policy");
+        let list = class.split("ioctls = [").nth(1).and_then(|l| l.split("\n]").next()).expect("its ioctls");
+        // Entries only: a comment may hold any character but ends its line.
+        let mut listed: Vec<u64> = list.lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .filter_map(|l| l.trim().strip_prefix("\"0x"))
+            .map(|l| u64::from_str_radix(l.split('"').next().unwrap(), 16).unwrap())
+            .collect();
+        let mut made: Vec<u64> = CLIENT_DEVICE_IOCTLS.iter().chain(&CLIENT_OBJECT_IOCTLS).copied()
+            .filter(|c| !CLIENT_IOCTLS_NOT_FILTERED_IN.contains(c)).collect();
+        listed.sort_unstable();
+        made.sort_unstable();
+        assert_eq!(listed, made, "{:x?}", made);
+    }
 
     #[test]
     fn abi_v23_sizes_and_ioctls() {

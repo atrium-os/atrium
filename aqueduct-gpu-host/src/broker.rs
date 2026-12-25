@@ -14,6 +14,22 @@
 //!   with `--transport stdin` and the broker's other arguments, for
 //!   development and tests only.
 //!
+//! With `AQUEDUCT_GPU_WORKER_DEVICE=minted` a jailed worker also gets a
+//! GPU device descriptor of its own at fd 3, minted for the client's uid
+//! from the control node, which only the broker can open. The worker's
+//! jail has no GPU node in its `/dev`. If the mint fails the client is
+//! refused. The descriptor is minted with limits on its buffers, queues,
+//! address spaces and objects ([`ClientLimits`], or
+//! `AQUEDUCT_GPU_CLIENT_LIMITS=BYTES,QUEUES,VMS,OBJECTS`).
+//!
+//! Minted mode must not be enabled in a shipped service yet; only check
+//! scripts set it. Two things are missing. Here: the broker must pass the
+//! client's uid at every mint (`CLIENT_OWNER_UID`), so that a reset one
+//! person's app causes is charged to that person and not to each of
+//! their jails in turn, and must refuse minted mode unless the driver
+//! reports both `FEAT_RESET_CHARGED` and `FEAT_ACCOUNT_PER_JAIL`. In the
+//! driver: copy queues are not yet covered by the charged reset.
+//!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
 
@@ -43,6 +59,10 @@ pub enum WorkerLaunch {
     Portcullisd {
         /// The worker bundle's app id.
         app: String,
+        /// Mint each worker a GPU device descriptor and pass it at fd 3.
+        device: bool,
+        /// What a minted descriptor may hold.
+        limits: ClientLimits,
     },
     /// This binary with these arguments (unconfined; development only).
     Unconfined {
@@ -51,6 +71,54 @@ pub enum WorkerLaunch {
         /// Its arguments.
         args: Vec<String>,
     },
+}
+
+/// What one client's minted device descriptor may hold; the driver
+/// refuses anything past it. Every field is asked for: the broker never
+/// leaves a limit to the driver's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientLimits {
+    /// Bytes of buffers.
+    pub bytes: u64,
+    /// Queues.
+    pub queues: u32,
+    /// Address spaces.
+    pub vms: u32,
+    /// Driver objects of every kind.
+    pub objects: u32,
+}
+
+impl Default for ClientLimits {
+    fn default() -> Self {
+        ClientLimits { bytes: 1 << 30, queues: 4, vms: 2, objects: 4096 }
+    }
+}
+
+impl std::fmt::Display for ClientLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes, {} queues, {} address spaces, {} objects", self.bytes, self.queues, self.vms, self.objects)
+    }
+}
+
+impl ClientLimits {
+    /// `BYTES,QUEUES,VMS,OBJECTS`, each a positive number: zero would ask
+    /// the driver for its default, which is not a limit the broker chose.
+    pub fn parse(text: &str) -> Result<Self> {
+        let parts: Vec<&str> = text.split(',').collect();
+        let [bytes, queues, vms, objects] = parts.as_slice() else {
+            anyhow::bail!("expected BYTES,QUEUES,VMS,OBJECTS");
+        };
+        let limits = ClientLimits {
+            bytes: bytes.parse().context("bytes")?,
+            queues: queues.parse().context("queues")?,
+            vms: vms.parse().context("address spaces")?,
+            objects: objects.parse().context("objects")?,
+        };
+        if limits.bytes == 0 || limits.queues == 0 || limits.vms == 0 || limits.objects == 0 {
+            anyhow::bail!("every limit must be more than zero");
+        }
+        Ok(limits)
+    }
 }
 
 impl WorkerLaunch {
@@ -73,7 +141,24 @@ impl WorkerLaunch {
                     None => log::warn!("broker: portcullisd's socket is missing; \
                                         every client is refused until it is there"),
                 }
-                Ok(WorkerLaunch::Portcullisd { app })
+                let device = match std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok().as_deref() {
+                    Some("minted") => true,
+                    Some("") | None => false,
+                    Some(other) => anyhow::bail!(
+                        "AQUEDUCT_GPU_WORKER_DEVICE={other}: expected minted or unset"),
+                };
+                if device {
+                    log::info!("broker: each worker gets a minted GPU device descriptor at fd 3");
+                }
+                let limits = match std::env::var("AQUEDUCT_GPU_CLIENT_LIMITS") {
+                    Ok(text) if !text.is_empty() => ClientLimits::parse(&text)
+                        .with_context(|| format!("AQUEDUCT_GPU_CLIENT_LIMITS={text}"))?,
+                    _ => ClientLimits::default(),
+                };
+                if device {
+                    log::info!("broker: a minted descriptor may hold {limits}");
+                }
+                Ok(WorkerLaunch::Portcullisd { app, device, limits })
             }
             Some(other) => anyhow::bail!(
                 "AQUEDUCT_GPU_WORKER_LAUNCHER={other}: expected unconfined or unset"),
@@ -141,9 +226,25 @@ impl Proc {
                 drop(minted_gpu);
                 Ok(Proc::Child(child))
             }
-            WorkerLaunch::Portcullisd { app } => {
-                let _ = uid;
-                jail(app, instance, client.into())
+            WorkerLaunch::Portcullisd { app, device, limits } => {
+                let minted = if *device {
+                    // The device is accounted to the client's jail (GPU
+                    // ABI: the accounting jail), which the client cannot
+                    // choose. A client whose jail can't be read gets none.
+                    let jail = portcullis_ipc::peer_jid(&client).ok_or_else(|| {
+                        io::Error::other(format!("uid {uid}: the client's jail could not be read"))
+                    })?;
+                    // Jail 0 is the host and the broker's own account:
+                    // a client there would draw outside every per-jail
+                    // limit, and a reused pid reads as the host too.
+                    if jail == 0 {
+                        return Err(io::Error::other(format!("uid {uid}: the client is not in a jail")));
+                    }
+                    Some(mint_device(uid, jail, *limits)?)
+                } else {
+                    None
+                };
+                jail(app, instance, client.into(), minted)
             }
         }
     }
@@ -169,9 +270,36 @@ impl Proc {
     }
 }
 
+/// A minted GPU device descriptor, closed here once it is passed on.
+pub type Minted = Box<dyn AsRawFd>;
+
+/// A GPU device descriptor for one client, from the control node,
+/// accounted to the jail the client runs in (0: the host).
+#[cfg(target_os = "freebsd")]
+pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
+    let gpu = atrium_gpu::amd::GpuCtl::open()
+        .and_then(|ctl| ctl.client_open(jail, 0, 100, atrium_gpu::amd::Quota {
+            system_bytes: limits.bytes,
+            max_queues: limits.queues,
+            max_vms: limits.vms,
+            max_syncobjs: limits.objects,
+            ..Default::default()
+        }))
+        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}")))?;
+    log::info!("broker: uid {uid}: device minted for jail {jail} ({limits})");
+    Ok(Box::new(gpu))
+}
+
+#[cfg(not(target_os = "freebsd"))]
+/// A GPU device descriptor for one client: FreeBSD's driver only.
+pub fn mint_device(_uid: u32, _jail: i32, _limits: ClientLimits) -> io::Result<Minted> {
+    Err(io::Error::other("minting a GPU device descriptor needs the FreeBSD GPU driver"))
+}
+
 /// Ask portcullisd to run `app` as `instance` with `stdin` (the client
-/// socket) as its stdin. Same protocol as frescod's renderer jails.
-fn jail(app: &str, instance: &str, stdin: OwnedFd) -> io::Result<Proc> {
+/// socket) as its stdin and `device`, when given, at fd 3. Same protocol
+/// as frescod's renderer jails.
+fn jail(app: &str, instance: &str, stdin: OwnedFd, device: Option<Minted>) -> io::Result<Proc> {
     use portcullis_ipc::{read_response, round_trip, send_fds, write_request, Request, Response};
     let path = portcullis_ipc::resolve_socket_path()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "portcullisd's socket is not there"))?;
@@ -205,8 +333,11 @@ fn jail(app: &str, instance: &str, stdin: OwnedFd) -> io::Result<Proc> {
     // stdout and stderr both go to our stderr (the service log): a
     // worker prints nothing on stdout, and the broker's jail has no
     // /dev/null to offer.
-    send_fds(&s, &[stdin.as_raw_fd(), 2, 2])?;
-    drop(stdin);
+    match &device {
+        Some(d) => send_fds(&s, &[stdin.as_raw_fd(), 2, 2, d.as_raw_fd()])?,
+        None => send_fds(&s, &[stdin.as_raw_fd(), 2, 2])?,
+    }
+    drop((stdin, device));
     s.set_read_timeout(None)?;
     let exited = Arc::new(AtomicBool::new(false));
     {
@@ -305,5 +436,21 @@ fn release(live: &Mutex<HashMap<u32, usize>>, uid: u32) {
     if let Some(n) = l.get_mut(&uid) {
         *n -= 1;
         if *n == 0 { l.remove(&uid); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_limits_are_all_stated_and_never_zero() {
+        assert_eq!(ClientLimits::parse("1048576,2,1,64").unwrap(),
+            ClientLimits { bytes: 1 << 20, queues: 2, vms: 1, objects: 64 });
+        for bad in ["", "1,2,3", "1,2,3,4,5", "0,2,1,64", "1,0,1,64", "1,2,0,64", "1,2,1,0", "x,2,1,64", "1,2,1,-4"] {
+            assert!(ClientLimits::parse(bad).is_err(), "{bad:?}");
+        }
+        let d = ClientLimits::default();
+        assert!(d.bytes > 0 && d.queues > 0 && d.vms > 0 && d.objects > 0);
     }
 }

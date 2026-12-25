@@ -34,10 +34,30 @@ pub fn worker_rule(
             caller_apps: vec![],
             run_as: String::new(),
             per_instance: true,
-            concurrent: Some(PER_APP),
+            concurrent: Some(PER_APP), descriptors: 0,
         }));
     }
     Err(format!("no authorized Limen provider rule for {app}"))
+}
+
+/// How many descriptors a one-shot launch takes: its stdio, and past it
+/// what an app hands its own worker (`own_worker`, a WorkerCall) or what
+/// the system worker rule allows its named callers. One more than this
+/// fails the launch at the handoff; none is dropped.
+///
+/// portcullisd does not look at what an extra descriptor is. A rule that
+/// says `descriptors` is trusting its callers with that, so its callers
+/// must be system services, never an app.
+pub fn most_descriptors(own_worker: bool, rule: Option<&WorkerRule>) -> usize {
+    let extra = if own_worker {
+        jaild::protocol::MAX_EXTRA_FDS
+    } else {
+        // The policy loader refuses descriptors on a rule with app
+        // callers; a rule built any other way gets none either.
+        rule.filter(|r| r.caller_apps.is_empty())
+            .map_or(0, |r| r.descriptors.min(jaild::protocol::MAX_EXTRA_FDS))
+    };
+    3 + extra
 }
 
 /// The execution credential comes from a delegation or from the actual
@@ -168,5 +188,23 @@ mod tests {
         assert!(receipt_uid("nobody", None, Some(uid)).is_err());
         assert!(receipt_uid("root", None, None).is_err());
         assert!(receipt_uid("_atrium_fixture_unknown", None, None).is_err());
+    }
+
+    #[test]
+    fn a_rule_without_descriptors_takes_stdio_alone() {
+        let mut rule = WorkerRule {
+            callers: vec!["_aqueduct-gpu".into()], caller_apps: vec![], run_as: "_aqueduct-gpu-app".into(),
+            per_instance: false, concurrent: None, descriptors: 0,
+        };
+        assert_eq!(most_descriptors(false, None), 3);
+        assert_eq!(most_descriptors(false, Some(&rule)), 3);
+        rule.descriptors = 1;
+        assert_eq!(most_descriptors(false, Some(&rule)), 4);
+        assert_eq!(most_descriptors(false, Some(&rule.clone().without_descriptors())), 3);
+        rule.descriptors = 1000;
+        assert_eq!(most_descriptors(false, Some(&rule)), 3 + jaild::protocol::MAX_EXTRA_FDS);
+        assert_eq!(most_descriptors(true, None), 3 + jaild::protocol::MAX_EXTRA_FDS);
+        rule.caller_apps = vec!["org.example.app".into()];
+        assert_eq!(most_descriptors(false, Some(&rule)), 3, "never for a rule an app may call");
     }
 }

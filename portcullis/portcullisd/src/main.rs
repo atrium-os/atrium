@@ -371,36 +371,7 @@ fn peer_eid(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
     }
 }
 
-/// The jail the peer connected to `stream` runs in (0: the host), from its
-/// pid (`LOCAL_PEERCRED`) and `kern.proc.pid`. None when either read fails,
-/// so a caller that needs the host denies. cr_pid is the process that
-/// connected: if it passed the socket on and exited, and a host process got
-/// its pid, this reads jid 0 (hard to time; kern.randompid makes it harder).
-#[cfg(target_os = "freebsd")]
-fn peer_jid(stream: &UnixStream) -> Option<i32> {
-    // SAFETY: xucred is plain data; zeroed is a valid value to be overwritten.
-    let mut xu: libc::xucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
-    // SAFETY: `xu` and `len` are valid out-pointers sized for LOCAL_PEERCRED.
-    let r = unsafe { libc::getsockopt(stream.as_raw_fd(), 0, libc::LOCAL_PEERCRED, (&mut xu as *mut libc::xucred).cast(), &mut len) };
-    if r != 0 || xu.cr_version != libc::XUCRED_VERSION {
-        return None;
-    }
-    // SAFETY: with XUCRED_VERSION the kernel fills cr_pid in the union.
-    let pid = unsafe { xu.cr_pid__c_anonymous_union.cr_pid };
-    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
-    // SAFETY: kinfo_proc is plain data; zeroed is a valid value to be overwritten.
-    let mut k: libc::kinfo_proc = unsafe { std::mem::zeroed() };
-    let mut klen = std::mem::size_of::<libc::kinfo_proc>();
-    // SAFETY: `k` has room for one entry of `klen` bytes; the kernel writes at most that.
-    let r = unsafe { libc::sysctl(mib.as_ptr(), 4, (&mut k as *mut libc::kinfo_proc).cast(), &mut klen, std::ptr::null(), 0) };
-    (r == 0 && klen == std::mem::size_of::<libc::kinfo_proc>() && k.ki_pid == pid).then_some(k.ki_jid)
-}
-
-#[cfg(not(target_os = "freebsd"))]
-fn peer_jid(_stream: &UnixStream) -> Option<i32> {
-    None
-}
+use portcullis_ipc::peer_jid;
 
 /// Resolve a uid to its login name via getpwuid_r. Returns an
 /// io::Error with Other kind if the uid isn't in passwd (which
@@ -601,7 +572,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             eprintln!("portcullisd: {app_id}'s settings pane for {person} in {persona} runs as {run_as}");
             let rule = portcullis_policy::WorkerRule {
                 callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
-                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP), descriptors: 0,
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(PANE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
@@ -645,7 +616,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             eprintln!("portcullisd: {app_id}'s {role} for {person} in {} runs as {run_as}", persona.as_deref().unwrap_or("personal"));
             let rule = portcullis_policy::WorkerRule {
                 callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
-                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP), descriptors: 0,
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(ROLE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(role_uid), None, None, false,
@@ -858,7 +829,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                       persona.as_deref().map(|p| format!(" ({p})")).unwrap_or_default());
             let rule = portcullis_policy::WorkerRule {
                 callers: Vec::new(), caller_apps: vec![app.clone()], run_as, per_instance: false,
-                concurrent: Some(WORKER_CALLS_PER_APP),
+                concurrent: Some(WORKER_CALLS_PER_APP), descriptors: 0,
             };
             handle_exec_instance(app, Some(instance), 32, (None, None, false), Some(rule), Vec::new(),
                                  &person, &user, &shared, &LIMITER, &mut writer, &reader, None, None, Some(worker.clone()),
@@ -898,7 +869,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 continue;
             }
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(bundle).cloned()) else {
+                .and_then(|p| p.workers.get(bundle).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 eprintln!("portcullisd: system worker {bundle} for {app} REFUSED: no system worker rule");
                 write_response(&mut writer, &refuse(format!("no system worker rule for {bundle}: it never runs as its caller")))?;
                 continue;
@@ -963,7 +934,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             };
             let extra_env: Vec<(String, String)> = sites.map(|s| (nuntius::sites::SITES_ENV.to_string(), s)).into_iter().collect();
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned()) else {
+                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 eprintln!("portcullisd: fetcher for {app} REFUSED: no system worker rule for {}", portcullis_ipc::NUNTIUS_APP);
                 write_response(&mut writer, &refuse(format!("no system worker rule for {}: the fetcher never runs as its caller", portcullis_ipc::NUNTIUS_APP)))?;
                 continue;
@@ -1013,7 +984,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 }
             };
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned()) else {
+                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 write_response(&mut writer, &refuse(format!("no system worker rule for {}", portcullis_ipc::NUNTIUS_APP)))?;
                 continue;
             };
@@ -1056,7 +1027,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 continue;
             }
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(portcullis_ipc::HOSPES_CDM_APP).cloned()) else {
+                .and_then(|p| p.workers.get(portcullis_ipc::HOSPES_CDM_APP).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 eprintln!("portcullisd: CDM for {app} REFUSED: no system worker rule for {}", portcullis_ipc::HOSPES_CDM_APP);
                 write_response(&mut writer, &refuse(format!("no system worker rule for {}: the CDM never runs as its caller", portcullis_ipc::HOSPES_CDM_APP)))?;
                 continue;
@@ -1715,7 +1686,7 @@ fn handle_exec_instance(
     /* A worker (WorkerCall) may get a few descriptors past its stdio, at 3,
      * 4, ... in its jail: what its app hands it (the Player's codec and CDM
      * sockets). Everything else takes exactly three. */
-    let most = if worker.is_some() { 3 + jaild::protocol::MAX_EXTRA_FDS } else { 3 };
+    let most = portcullisd::provider::most_descriptors(worker.is_some(), rule.as_ref());
     let fds = match portcullis_ipc::recv_fds(reader.get_ref(), most) {
         Ok(v) => v,
         Err(e) => return write_response(writer, &Response::LaunchFailed {
@@ -1733,8 +1704,13 @@ fn handle_exec_instance(
     let mut it = fds.into_iter();
     let stdio = [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()];
     let mut extra_fds: Vec<OwnedFd> = it.collect();
+    if host_resolver.is_some() && !extra_fds.is_empty() {
+        return write_response(writer, &Response::LaunchFailed {
+            stage: "fdpass".into(),
+            message: "a worker that gets the host resolver takes no other descriptor".into(),
+        });
+    }
     if let Some(socket) = host_resolver {
-        debug_assert!(extra_fds.is_empty());
         extra_fds.push(socket);
         extra_env.push((nuntius::HOST_DNS_FD_ENV.into(), "3".into()));
     }

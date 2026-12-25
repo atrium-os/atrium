@@ -1207,24 +1207,84 @@ product numbers either. Game Mode's lease still changes nothing here:
 the guest has our kernel now, but the gate does not yet point `moderamend`
 at Laminar.
 
-What is not as it will ship, each marked in the gate:
+**The executor jailed (run of 2026-12-25 at `df6b9c8`, 12 host and 38 guest
+checks ok).** The two stand-ins of the first runs are gone:
 
-- **The GPU executor is not jailed.** The iGPU driver has no control node
-  yet, so the broker cannot mint a device handle for a client, and
-  portcullisd's worker launch passes one descriptor only. For this stage
-  the broker runs as root and each executor is its child, which opens
-  `/dev/atrium-gpu0` (root, 0600) and enters Capsicum. No jail is given the
-  device: the game has no GPU handle and the worker reaches only the
-  driver's socket, as before.
+- **The GPU executor is a jail.** The iGPU driver has a control node
+  (`/dev/atrium-gpu0ctl`), which the broker's own user (`_aqueduct-gpu`)
+  owns; the gate gives it with `chown`, where a shipped system has a devfs
+  rule. With `AQUEDUCT_GPU_WORKER_DEVICE=minted` the broker mints a device
+  descriptor there for each client, accounted to the client's jail (read
+  from the socket's peer; a client in no jail gets none), and passes it
+  into the executor's jail at fd 3. The executor is the bundle
+  `org.atrium.aqueduct.gpu-direct` (entry `aqueduct-gpu-direct-worker`),
+  started through Portcullis as `_aqueduct-gpu-app`; it refuses to start
+  without the descriptor. Its jail's `/dev` has no GPU node, which the gate
+  lists while the game draws. Two generic pieces carry this: a system
+  worker rule may say `descriptors = N` (portcullis.md; named system
+  callers only, refused together with `caller_apps`), and the system call
+  class `gpu-device-executor` (a renderer plus `gpu-client`, the 19 driver
+  calls a client makes; both restricted, so the bundle has the system's
+  grant).
+- **The CPU executor has its own class.** `gpu-executor` (a renderer that
+  may start a child) replaces `terminal`; the pair of the first stage draws
+  under it with no denial.
+
+Frame times of that run, microseconds (frames; median, 95th, 99th,
+longest), with the host loaded by other work (load 3 to 9), so one run and
+not a measurement:
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched | 175: 18 032, 18 860, 19 531, 27 696 | 11 207 | 6 759 |
+| full screen, Game Mode | 166: 18 795, 39 481, 47 698, 52 744 | 11 898 | 6 701 |
+| launched again | 175: 13 646, 15 315, 16 600, 21 635 | 9 004 | 4 580 |
+
+**Which driver module those runs loaded is not known exactly.** Until
+`b47404b` the guest script also copied every module of the kernel's build
+tree into the guest, and that tree holds a GPU driver module of its own,
+whatever was last built there; it replaced the module the run named. So
+the runs of this section up to here drew on our driver, with a control
+node from the third on, but none is tied to one build of it. From
+`b47404b` the named module is the only GPU driver staged, the guest
+reports its checksum, and `LUDUS_IGPU_KMOD_MD5` pins it.
+
+**A run tied to one driver build (2026-12-25 at `36db2a4`, 12 host and 40
+guest checks ok).** The rdna2 module was pinned (`LUDUS_IGPU_KMOD_MD5`),
+and the guest read back md5 `5c89b79a45cfec9f5c27e541e87cfdbc`, the build
+of main's `41593ae4f`. Every mint asked for the broker's limits and was
+accounted to the client's jail (jails 8, 11 and 14). After the plays,
+`si_quota` on a descriptor minted the same way stopped at 2 address
+spaces, 4 queues and 16 buffers of 64 MiB with EDQUOT, and `si_privreg`
+passed both its cases: neither the client's own register write nor the
+one from a nested buffer claiming privilege landed. Frame times, host
+load about 3 (frames; median, 95th, 99th, longest, in microseconds):
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched | 176: 13 754, 14 709, 14 916, 22 764 | 9 073 | 4 662 |
+| full screen, Game Mode | 167: 13 829, 14 843, 17 266, 22 711 | 9 111 | 4 664 |
+| launched again | 174: 13 730, 14 554, 15 742, 22 156 | 9 102 | 4 604 |
+
+So the jailed executor costs nothing measurable against the first runs
+(about 13 to 14 ms a frame), in one run.
+
+What is still not as it will ship:
+
+- **Minted mode is for the gate only, for now.** Each minted descriptor
+  has limits the broker states (1 GiB of buffers, 4 queues, 2 address
+  spaces, 4096 objects), and the gate checks that the driver stops there
+  (`si_quota`) and that a client's command buffer cannot write a
+  privileged register (`si_privreg`). Two things are missing before a
+  shipped service may set `AQUEDUCT_GPU_WORKER_DEVICE=minted`. The broker
+  must pass the client's uid at every mint and refuse minted mode unless
+  the driver reports that it charges a reset to the app that caused it
+  and keeps one account per client jail (`FEAT_RESET_CHARGED`,
+  `FEAT_ACCOUNT_PER_JAIL`; the driver has both from `a4cf2a4f9`). And the
+  driver's charged reset does not yet cover copy queues.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
-- **The CPU executor cannot start its compiler under the system call
-  filter.** Atrium's kernel filters jails' system calls, and the default
-  class has no fork; the executor starts `atrium-spv-compile` as a child,
-  so the first run drew two flat pictures and said nothing. The gate asks
-  for the `terminal` class for it, which a shipped executor must not. It
-  needs a class of its own, or to compile in its own process.
 
 ## 10. Where it will not work
 

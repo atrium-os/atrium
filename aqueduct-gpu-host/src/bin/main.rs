@@ -216,6 +216,18 @@ fn parse_args() -> Result<Args> {
     if worker_named("aqueduct-gpu-rdna4-worker") {
         transport = Transport::Stdin;
         backend = BackendKind::Rdna4;
+    } else if worker_named(DIRECT_WORKER) {
+        // The jail's entry for a worker that drives the GPU itself: the
+        // broker minted its device descriptor and portcullisd put it at
+        // fd 3. The jail has no GPU node to fall back on, so say so here
+        // rather than fail later on a path that is not there.
+        if !is_device(3) {
+            anyhow::bail!("{DIRECT_WORKER}: fd 3 is not a device; the broker must pass a minted GPU descriptor \
+                           (AQUEDUCT_GPU_WORKER_DEVICE=minted)");
+        }
+        std::env::set_var("ATRIUM_GPU_DEVICE_FD", "3");
+        transport = Transport::Stdin;
+        backend = BackendKind::Rdna4Direct;
     } else if worker_named("aqueduct-gpu-worker") {
         let compiler = std::env::current_exe().ok()
             .map(|e| e.with_file_name("atrium-spv-compile"))
@@ -402,6 +414,20 @@ fn parse_args() -> Result<Args> {
         auto_certify,
         cpu_share,
     })
+}
+
+/// The entry name of a jailed worker that drives the GPU directly.
+const DIRECT_WORKER: &str = "aqueduct-gpu-direct-worker";
+
+/// Whether `fd` is open on a character device.
+fn is_device(fd: std::os::fd::RawFd) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    // SAFETY: the descriptor is only borrowed for one fstat; a closed
+    // number makes `try_clone_to_owned` fail.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    borrowed.try_clone_to_owned().ok()
+        .and_then(|owned| std::fs::File::from(owned).metadata().ok())
+        .is_some_and(|m| m.file_type().is_char_device())
 }
 
 fn worker_named(name: &str) -> bool {
