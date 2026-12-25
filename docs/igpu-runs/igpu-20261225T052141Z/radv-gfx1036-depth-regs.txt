@@ -1,0 +1,41 @@
+22:                                  DB_ACTION_ENA = 0
+150:                                        EVENT_TYPE = FLUSH_AND_INV_DB_META
+154:                                        EVENT_TYPE = FLUSH_AND_INV_DB_DATA_TS
+382:                                      COLOR_SW_MODE = 0
+383:                                      FMASK_SW_MODE = 0
+545:00000020         DB_RENDER_CONTROL <- 32 (0x00000020)
+559:02000000         DB_DEPTH_VIEW <- 0x02000000
+569:00040002         DB_HTILE_SURFACE <- 0x00040002
+582:08000000         DB_RENDER_OVERRIDE2 <- 0x08000000
+603:01000300         DB_HTILE_DATA_BASE <- 0x01000300
+606:003f003f         DB_DEPTH_SIZE_XY <- 0x003f003f
+611:10000000         DB_RESERVED_REG_2 <- 0x10000000
+620:a2800983         DB_Z_INFO <- 0xa2800983
+621:                              FORMAT = Z_32_FLOAT
+623:                              SW_MODE = 24 (0x18)
+635:20000000         DB_STENCIL_INFO <- 0x20000000
+637:                                    SW_MODE = 0
+645:01000200         DB_Z_READ_BASE <- 0x01000200
+646:01000200         DB_STENCIL_READ_BASE <- 0x01000200
+647:01000200         DB_Z_WRITE_BASE <- 0x01000200
+648:01000200         DB_STENCIL_WRITE_BASE <- 0x01000200
+651:00000080         DB_Z_READ_BASE_HI <- 128 (0x00000080)
+653:00000080         DB_STENCIL_READ_BASE_HI <- 128 (0x00000080)
+655:00000080         DB_Z_WRITE_BASE_HI <- 128 (0x00000080)
+657:00000080         DB_STENCIL_WRITE_BASE_HI <- 128 (0x00000080)
+659:00000080         DB_HTILE_DATA_BASE_HI <- 128 (0x00000080)
+677:                                        EVENT_TYPE = FLUSH_AND_INV_DB_META
+685:                                        EVENT_TYPE = FLUSH_AND_INV_DB_DATA_TS
+771:3f800000         DB_DEPTH_CLEAR <- 1.0f (0x3f800000)
+812:00000001         DB_COUNT_CONTROL <- 1
+1107:00000010         DB_SHADER_CONTROL <- 16 (0x00000010)
+1143:00000000         DB_RENDER_OVERRIDE <- 0
+1258:000001e9         PA_SU_POLY_OFFSET_DB_FMT_CNTL <- 489 (0x000001e9)
+1259:                                                  POLY_OFFSET_NEG_NUM_DB_BITS = 233 (0xe9)
+1260:                                                  POLY_OFFSET_DB_IS_FLOAT_FMT = 1
+1263:00700716         DB_DEPTH_CONTROL <- 0x00700716
+1463:00018700         DB_ALPHA_TO_MASK <- 0x00018700
+1472:00130000         DB_EQAA <- 0x00130000
+1639:00000051         DB_VRS_OVERRIDE_CNTL <- 81 (0x00000051)
+1678:                                        EVENT_TYPE = FLUSH_AND_INV_DB_META
+1686:                                        EVENT_TYPE = FLUSH_AND_INV_DB_DATA_TS

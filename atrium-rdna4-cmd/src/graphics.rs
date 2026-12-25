@@ -3171,7 +3171,6 @@ impl RenderPassBuilder {
         first_instance: u32,
         draw_id: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indexed draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed requires an active render pass and bound pipeline");
         }

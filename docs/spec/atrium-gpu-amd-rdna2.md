@@ -1122,7 +1122,7 @@ pitch is the width rounded up to 256 bytes), an NGG passthrough VS
 PS, the same state `tri10_build` drew pixel-exact with. The backend
 sets it from the target, keeps colour images linear on GFX10.3 and
 skips its prototype fast path (GFX12 only). Refused by name on
-gfx1036: tiled, DCC or 4x targets, depth/stencil, indexed and indirect
+gfx1036 at the time: tiled, DCC or 4x targets, depth/stencil, indexed and indirect
 draws, occlusion queries, FP16 colour exports, wave64 PS, scratch, VS
 LDS, `gl_PrimitiveID`. W6 first cleared but drew nothing: its
 pipeline blob came from a derived `Default`, whose colour-write-enable
@@ -1132,3 +1132,22 @@ mask is 0 (a decoded blob without the field gets all ones), so
 For bring-up, `RDNA4_DIRECT_DUMP=1` prints every IB and shader upload
 to the worker's stderr (`DUMP ib|code <tag> <dwords>`). Logs:
 [docs/igpu-runs/igpu-20261225T051000Z](../igpu-runs/igpu-20261225T051000Z/).
+
+**Depth and indexed draws on the iGPU.** `rdna4-direct-gate` passes
+7/7 on the iGPU. W7 draws a near green and then a far red triangle
+over the whole target in one draw against a D32 depth target cleared
+to 1.0 with a LESS test that writes; every pixel is green, so the
+test ran (red would win without it) and the clear landed (the clear
+colour would show otherwise). The depth target follows radv's gfx1036
+stream (captured with `radv-tri-depth.c` under drm-shim, kept with the
+logs): `DB_Z_INFO` Z_32_FLOAT with `SW_MODE` 24 (`SW_64KB_Z_X`, whose
+64 KiB blocks have the footprint the backend already allocates for
+GFX12's `SW_64KB_2D`), `ITERATE_FLUSH` and `ZRANGE_PRECISION`, no
+HTILE, stencil off (`TILE_STENCIL_DISABLE`), `DB_RESERVED_REG_2`
+`RESOURCE_LEVEL` 1. The backend clears it with a full-rect DMA fill,
+which is layout-blind; a partial depth clear or a depth copy still
+assumes the GFX12 swizzle and is wrong on gfx1036 until the image
+paths learn `SW_64KB_Z_X`. Indexed draws need nothing new (same
+packets and `VGT_INDEX_TYPE`). Still refused on gfx1036: stencil,
+indirect draws, occlusion queries. Logs:
+[docs/igpu-runs/igpu-20261225T052141Z](../igpu-runs/igpu-20261225T052141Z/).

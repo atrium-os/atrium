@@ -6,7 +6,8 @@
 //! `RADV_DEBUG=dumpibs` on gfx1036, and is the state the hand-built
 //! triangle test (`atrium-gpu-amd/tests/si_client_test.c`, `tri10_build`)
 //! drew pixel-exact with on the iGPU. What GFX10.3 does not have here yet
-//! (tiled or 4x targets, depth/stencil, wave64 PS, scratch, VS LDS) is
+//! (tiled or 4x colour targets, stencil, indirect draws, wave64 PS,
+//! scratch, VS LDS) is
 //! refused by name, never emitted as GFX12 state.
 use super::regs10 as r;
 use super::*;
@@ -140,8 +141,10 @@ impl RenderPassBuilder {
         if desc.sample_count != 1 {
             return Err("multisampled render passes are not implemented for RDNA2 (gfx1036) yet");
         }
-        if desc.depth_stencil.is_some() {
-            return Err("depth/stencil attachments are not implemented for RDNA2 (gfx1036) yet");
+        if let Some(ds) = &desc.depth_stencil {
+            if ds.format.has_stencil() || ds.stencil_read_va.is_some() || ds.stencil_write_va.is_some() {
+                return Err("stencil attachments are not implemented for RDNA2 (gfx1036) yet");
+            }
         }
         for att in &desc.color_attachments {
             if att.format == ColorFormat::Unused {
@@ -161,7 +164,7 @@ impl RenderPassBuilder {
             }
         }
         self.gfx10_preamble();
-        self.depth_format = None;
+        self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.last_negative_one_to_one = false;
         self.last_z_clamp_viewport = true;
         self.last_depth_clamp_zero_one = false;
@@ -189,8 +192,36 @@ impl RenderPassBuilder {
         for i in desc.color_attachments.len() as u32..8 {
             g.reg(r::CB_COLOR0_INFO + 0x3c * i, 0);
         }
-        g.reg(r::DB_Z_INFO, 0);
-        g.reg(r::DB_STENCIL_INFO, 0);
+        match &desc.depth_stencil {
+            // SW_64KB_Z_X (the depth layout radv picks on gfx1036; its 64 KiB
+            // blocks have the GFX12 SW_64KB_2D footprint), no HTILE.
+            Some(ds) => {
+                const SW_64KB_Z_X: u32 = 24;
+                g.reg(r::DB_DEPTH_VIEW, 1 << 25); // STENCIL_READ_ONLY
+                g.reg(r::DB_DEPTH_SIZE_XY, (ds.width - 1) | (ds.height - 1) << 16);
+                g.reg(r::DB_HTILE_DATA_BASE, 0);
+                g.reg(r::DB_RESERVED_REG_2, 1 << 28); // RESOURCE_LEVEL 1
+                // FORMAT, SW_MODE, ITERATE_FLUSH, ZRANGE_PRECISION.
+                g.reg(
+                    r::DB_Z_INFO,
+                    ds.format.db_z_format() | SW_64KB_Z_X << 4 | 1 << 11 | 1 << 31,
+                );
+                g.reg(r::DB_STENCIL_INFO, 1 << 29); // TILE_STENCIL_DISABLE
+                let (zr, zw) = (ds.z_read_va, ds.z_write_va);
+                g.reg(r::DB_Z_READ_BASE, (zr >> 8) as u32);
+                g.reg(r::DB_Z_READ_BASE_HI, (zr >> 40) as u32);
+                g.reg(r::DB_Z_WRITE_BASE, (zw >> 8) as u32);
+                g.reg(r::DB_Z_WRITE_BASE_HI, (zw >> 40) as u32);
+                g.reg(r::DB_STENCIL_READ_BASE, (zr >> 8) as u32);
+                g.reg(r::DB_STENCIL_READ_BASE_HI, (zr >> 40) as u32);
+                g.reg(r::DB_STENCIL_WRITE_BASE, (zw >> 8) as u32);
+                g.reg(r::DB_STENCIL_WRITE_BASE_HI, (zw >> 40) as u32);
+            }
+            None => {
+                g.reg(r::DB_Z_INFO, 0);
+                g.reg(r::DB_STENCIL_INFO, 0);
+            }
+        }
         g.reg(r::DB_RENDER_CONTROL, 0);
         g.reg(r::DB_RENDER_OVERRIDE, 0);
         g.reg(r::DB_RENDER_OVERRIDE2, 0);
@@ -298,7 +329,11 @@ impl RenderPassBuilder {
         if s.ps_fp16_export_mask != 0 {
             return Err("FP16 colour exports are not implemented for RDNA2 (gfx1036) yet");
         }
+        if s.depth_stencil.stencil_test_enable {
+            return Err("stencil tests are not implemented for RDNA2 (gfx1036) yet");
+        }
 
+        let bias_en = u32::from(s.depth_stencil.depth_bias.is_some());
         let (cull_front, cull_back) = match s.rasterizer.cull_mode {
             CullMode::None => (0u32, 0u32),
             CullMode::Front => (1, 0),
@@ -315,6 +350,8 @@ impl RenderPassBuilder {
                 | poly_mode << 3
                 | ptype << 5
                 | ptype << 8
+                | bias_en << 11
+                | bias_en << 12
                 | u32::from(s.rasterizer.provoking_vertex_last) << 19
                 | u32::from(s.primitive_restart_enable) << 21,
         );
@@ -344,6 +381,24 @@ impl RenderPassBuilder {
                 self.gfx10_viewport_z(vp);
             }
         }
+
+        // Depth. Without a depth target the DB tests nothing.
+        let ds = &s.depth_stencil;
+        let depth_ctrl = if self.depth_format.is_some() {
+            u32::from(ds.depth_test_enable) << 1
+                | u32::from(ds.depth_write_enable) << 2
+                | u32::from(ds.depth_bounds_test_enable) << 3
+                | (ds.depth_compare_op as u32) << 4
+                | 7 << 8 // STENCILFUNC ALWAYS
+                | 7 << 20 // STENCILFUNC_BF ALWAYS
+        } else {
+            0
+        };
+        self.g.reg(r::DB_DEPTH_CONTROL, depth_ctrl);
+        self.g.reg(r::DB_STENCIL_CONTROL, 0);
+        self.g.reg(r::DB_DEPTH_BOUNDS_MIN, ds.min_depth_bounds.to_bits());
+        self.g.reg(r::DB_DEPTH_BOUNDS_MAX, ds.max_depth_bounds.to_bits());
+        self.emit_depth_bias(ds.depth_bias, self.depth_format);
 
         // Topology and primitive restart.
         self.g.packet(
@@ -648,8 +703,76 @@ mod tests {
         s.ps_wave32 = false;
         assert!(b.set_pipeline(&s).err().unwrap().contains("RDNA2"));
         b.set_pipeline(&pipeline()).unwrap();
-        let e = b.draw_indexed(0x40_0000, IndexType::U16, 3, 3, 1, 0).err().unwrap();
+        let e = b.draw_indirect(0x40_0000, 1, 16).err().unwrap();
         assert!(e.contains("RDNA2"));
+    }
+
+    /// A D32 depth target in radv's gfx1036 layout (SW_64KB_Z_X, no
+    /// HTILE) with a LESS test that writes.
+    #[test]
+    fn gfx10_depth_target_and_test() {
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        let mut p = pass(64, 64);
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            width: 64,
+            height: 64,
+            format: DepthStencilFormat::D32Sfloat,
+            ..DepthStencilAttachment::default()
+        });
+        b.begin_render_pass(&p).unwrap();
+        let mut s = pipeline();
+        s.depth_stencil.depth_test_enable = true;
+        s.depth_stencil.depth_write_enable = true;
+        s.depth_stencil.depth_compare_op = CompareOp::Less;
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        // radv's DB_Z_INFO is 0xa2800983; without HTILE it drops
+        // TILE_SURFACE_ENABLE and DECOMPRESS_ON_N_ZPLANES.
+        assert_eq!(regs[&r::DB_Z_INFO], 0x8000_0983);
+        assert_eq!(regs[&r::DB_STENCIL_INFO], 0x2000_0000);
+        assert_eq!(regs[&r::DB_DEPTH_SIZE_XY], 0x003f_003f);
+        assert_eq!(regs[&r::DB_Z_WRITE_BASE], 0x8000);
+        assert_eq!(regs[&r::DB_DEPTH_CONTROL], 0x0070_0716);
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        let mut p = pass(8, 8);
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            stencil_read_va: Some(0x90_0000),
+            stencil_write_va: Some(0x90_0000),
+            width: 8,
+            height: 8,
+            format: DepthStencilFormat::D32SfloatS8Uint,
+            ..DepthStencilAttachment::default()
+        });
+        assert!(b.begin_render_pass(&p).err().unwrap().contains("RDNA2"));
+    }
+
+    /// Indexed draws use the same packets on GFX10.3 (radv:
+    /// `VGT_INDEX_TYPE` by `SET_UCONFIG_REG_INDEX` index 2, `DRAW_INDEX_2`).
+    #[test]
+    fn gfx10_indexed_draw() {
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.set_pipeline(&pipeline()).unwrap();
+        b.draw_indexed(0x40_0000, IndexType::U32, 3, 3, 1, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let dw = b.into_dwords().unwrap();
+        let (regs, ops) = decode(&dw);
+        assert_eq!(regs[&r::VGT_INDEX_TYPE], 1);
+        assert!(ops.contains(&op::DRAW_INDEX_2));
+        let at = dw
+            .windows(6)
+            .position(|w| (w[0] >> 8) & 0xff == op::DRAW_INDEX_2)
+            .unwrap();
+        assert_eq!(&dw[at + 1..at + 6], &[3, 0x40_0000, 0, 3, 0]);
     }
 
     #[test]

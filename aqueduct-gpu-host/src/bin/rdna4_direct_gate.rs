@@ -12,14 +12,16 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use aqueduct::Connection;
-use aqueduct_gpu::frame::{BindVertexBufCmd, DispatchCmd, DrawCmd, SetViewportCmd};
+use aqueduct_gpu::frame::{
+    BindDepthAttachmentCmd, BindVertexBufCmd, DispatchCmd, DrawCmd, SetViewportCmd,
+};
 use aqueduct_gpu::opcodes::FrameOp;
 use aqueduct_gpu::payloads::{
     BufferCreatePayload, ClientKind, ImageCreatePayload, MemoryUsage,
 };
 use aqueduct_gpu::{
-    FrameBuilder, PipelineKind, ResourceId, ShaderKind, Tier2ComputeStateBlob,
-    Tier2PipelineStateBlob, VertexAttributeDesc, VertexBindingDesc, VertexFormat,
+    FrameBuilder, PipelineKind, ResourceId, ShaderKind, Tier2CompareOp, Tier2ComputeStateBlob,
+    Tier2DepthState, Tier2PipelineStateBlob, VertexAttributeDesc, VertexBindingDesc, VertexFormat,
     VertexInputState,
 };
 use aqueduct_gpu_client::GpuClient;
@@ -1161,6 +1163,142 @@ fn run_w6_graphics_triangle(
     Ok(())
 }
 
+/// W7: depth. Two triangles over the whole 8x8 target in one draw, the
+/// near green one (z 0.25) first and the far red one (z 0.75) after it,
+/// against a D32 depth target cleared to 1.0 with a LESS test that
+/// writes. Every pixel must be green: red means no depth test, the clear
+/// colour means the depth clear or the target is wrong.
+fn run_w7_depth_test(
+    client: &mut GpuClient,
+    backend: aqueduct_gpu::BackendId,
+    fence: ResourceId,
+    timeline: &mut u64,
+) -> Result<()> {
+    const W: u32 = 8;
+    const H: u32 = 8;
+    let img_bytes = u64::from(W * H * 4);
+    let img_mem = client.allocate_memory(img_bytes.max(16384), MemoryUsage::ImageBacking)?;
+    let target = client.create_image(ImageCreatePayload {
+        image_id: ResourceId(0),
+        backing_region: img_mem.region_id,
+        region_offset: 0,
+        format: 37, // VK_FORMAT_R8G8B8A8_UNORM
+        width: W,
+        height: H,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        usage: 0x11, // COLOR_ATTACHMENT | TRANSFER_SRC
+        samples: 1,
+    })?;
+    let depth_mem = client.allocate_memory(1 << 16, MemoryUsage::ImageBacking)?;
+    let depth = client.create_image(ImageCreatePayload {
+        image_id: ResourceId(0),
+        backing_region: depth_mem.region_id,
+        region_offset: 0,
+        format: 126, // VK_FORMAT_D32_SFLOAT
+        width: W,
+        height: H,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        usage: 0x20, // DEPTH_STENCIL_ATTACHMENT
+        samples: 1,
+    })?;
+
+    let (near, far) = (0.25f32, 0.75f32);
+    let big = |z: f32, r: f32, g: f32| -> [[f32; 7]; 3] {
+        [
+            [-1.0, -1.0, z, r, g, 0.0, 1.0],
+            [3.0, -1.0, z, r, g, 0.0, 1.0],
+            [-1.0, 3.0, z, r, g, 0.0, 1.0],
+        ]
+    };
+    let mut vbytes = Vec::with_capacity(6 * 28);
+    for v in big(near, 0.0, 1.0).iter().chain(big(far, 1.0, 0.0).iter()) {
+        for &f in v {
+            vbytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let (_, vb) = alloc_buffer(client, vbytes.len() as u64, MemoryUsage::Staging, BUFFER_USAGE_VERTEX | 0x03)?;
+    client.write_buffer(vb, 0, vbytes)?;
+    let (_, rb) = alloc_buffer(client, img_bytes, MemoryUsage::Staging, 0x03)?;
+
+    let vs_spv = build_spv_vertex_color_vs();
+    let fs_spv = build_spv_vertex_color_fs();
+    let vs_id = client.upload_shader(sha256(&vs_spv), ShaderKind::SpirV, backend, vs_spv)?;
+    let fs_id = client.upload_shader(sha256(&fs_spv), ShaderKind::SpirV, backend, fs_spv)?;
+    let gfx_state = Tier2PipelineStateBlob {
+        vertex_input: VertexInputState {
+            bindings: vec![VertexBindingDesc { binding: 0, stride: 28, per_instance: false }],
+            attributes: vec![
+                VertexAttributeDesc { location: 0, binding: 0, format: VertexFormat::R32g32b32Sfloat, offset: 0 },
+                VertexAttributeDesc { location: 1, binding: 0, format: VertexFormat::R32g32b32a32Sfloat, offset: 12 },
+            ],
+        },
+        depth: Some(Tier2DepthState {
+            test_enable: true,
+            write_enable: true,
+            compare_op: Tier2CompareOp::Less,
+            bounds_test_enable: false,
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
+        }),
+        sample_count: 1,
+        ..Default::default()
+    };
+    let pipe = client.create_pipeline(
+        PipelineKind::Graphics,
+        vec![vs_id, fs_id],
+        postcard::to_stdvec(&gfx_state)?,
+    )?;
+
+    let push_words = |fb: &mut FrameBuilder, op: FrameOp, words: &[u32]| -> Result<()> {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        fb.push(op, &bytes)?;
+        Ok(())
+    };
+    let mut fb = client.frame_builder();
+    let one = 1.0f32.to_bits();
+    push_words(&mut fb, FrameOp::BeginRenderPass, &[target.raw(), 0, 0, 0, 0, one, one, 0, 0, W, H])?;
+    fb.push_bind_depth_attachment(BindDepthAttachmentCmd { image_id: depth.raw(), clear_value: 1.0 })?;
+    fb.push(FrameOp::BindPipeline, &pipe.raw().to_le_bytes())?;
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0,
+        y: 0.0,
+        width: W as f32,
+        height: H as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    })?;
+    push_words(&mut fb, FrameOp::SetScissor, &[0, 0, W, H])?;
+    fb.push_bind_vertex_buf(BindVertexBufCmd { binding: 0, buffer_id: vb.raw(), offset: 0 })?;
+    fb.push_draw(DrawCmd { vertex_count: 6, instance_count: 1, first_vertex: 0, first_instance: 0 })?;
+    fb.push(FrameOp::EndRenderPass, &[])?;
+    push_words(
+        &mut fb,
+        FrameOp::CopyImgToBuf,
+        &[target.raw(), rb.raw(), 6, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, W, H, 1],
+    )?;
+    *timeline += 1;
+    client.submit_frame(fence, fb, *timeline)?;
+    ensure!(client.wait_fence(fence, 5_000_000_000)?, "W7 fence timed out");
+
+    let px = client.read_buffer(rb, 0, img_bytes)?;
+    ensure!(px.len() == img_bytes as usize, "W7 readback len mismatch");
+    let green = px.chunks_exact(4).filter(|c| *c == [0, 255, 0, 255]).count();
+    let red = px.chunks_exact(4).filter(|c| *c == [255, 0, 0, 255]).count();
+    let clear = px.chunks_exact(4).filter(|c| *c == [0, 0, 255, 255]).count();
+    ensure!(
+        green == (W * H) as usize,
+        "W7 depth test: green={green} red={red} clear={clear} of {}, sample0={:?}",
+        W * H,
+        &px[0..4]
+    );
+    println!("PASS W7: depth test (8x8, D32 cleared to 1.0, LESS: near wins over a later far triangle)");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let socket = parse_socket_arg()?;
     let stream = UnixStream::connect(&socket)
@@ -1179,7 +1317,8 @@ fn main() -> Result<()> {
     run_w4_ubo_mat4_vec4(&mut client, backend, fence, &mut timeline)?;
     run_w5_descriptor_table_ten_buffers(&mut client, backend, fence, &mut timeline)?;
     run_w6_graphics_triangle(&mut client, backend, fence, &mut timeline)?;
+    run_w7_depth_test(&mut client, backend, fence, &mut timeline)?;
 
-    println!("RDNA4_DIRECT_GATE: 6/6 ALL PASS");
+    println!("RDNA4_DIRECT_GATE: 7/7 ALL PASS");
     Ok(())
 }
