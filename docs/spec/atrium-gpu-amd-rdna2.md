@@ -1989,3 +1989,11 @@ full every frame. The switch defaults off until a guest run checks it.
   `aeabbd2f60431a79` and, for 300 small `vkCmdClearAttachments` rects in one
   pass (more than the 256 push slots), `833eb34bbbb2ffca`. The iGPU run has to give the same hashes with the
   switch off and on, and `loader_graphics_depth_order` has to stay exact.
+  On gfx1036 (2026-12-25, `docs/igpu-runs/igpu-20261225T191147Z-htile`) six
+  of the eight were exact with the switch off and on. The two part-render-area
+  cases were wrong in the same way off and on, and on the executor before
+  HTILE too: a pass with no colour target took its extent from the render
+  area's size and dropped its offset, so a clear clipped to that extent
+  stopped short of the area's far edge. The extent of such a pass now holds
+  the whole area, offset included (`extent_without_color`), which the RDNA4
+  path shares. Those two cases still have to be rerun on the iGPU.

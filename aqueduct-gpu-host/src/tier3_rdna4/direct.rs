@@ -737,6 +737,16 @@ fn encode_clear_color_pixel(kind: super::direct_wave_a::DirectImageKind, clear_w
     }
 }
 
+/// The extent of a pass with no colour target. It holds the whole render
+/// area, offset included, so clears and scissors clipped to it reach the
+/// area's far edge.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn extent_without_color((ax, ay, aw, ah): (u32, u32, u32, u32)) -> Result<(u32, u32), String> {
+    let w = ax.checked_add(aw).ok_or("BeginRenderPass renderArea overflows")?;
+    let h = ay.checked_add(ah).ok_or("BeginRenderPass renderArea overflows")?;
+    Ok((w, h))
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
@@ -7280,7 +7290,8 @@ mod hw {
                                 }
                             }
                             (vec![Some(tid)], t.samples, t.width, t.height)
-                        } else if let Some((_, _, w, h)) = parsed.area {
+                        } else if let Some(area) = parsed.area {
+                            let (w, h) = super::extent_without_color(area)?;
                             (Vec::new(), 0, w, h)
                         } else {
                             return Err("BeginRenderPass has neither target image nor area".into());
@@ -17592,6 +17603,9 @@ mod tests {
         assert_eq!(parsed.stencil_clear, 9);
         assert_eq!(parsed.clear_words.unwrap()[0] as i32, -7);
         assert_eq!(parsed.area, Some((2, 3, 10, 12)));
+        // A depth-only pass's extent reaches the far edge of an offset area.
+        assert_eq!(extent_without_color((37, 19, 666, 360)), Ok((703, 379)));
+        assert!(extent_without_color((u32::MAX, 0, 1, 1)).is_err());
 
         // 3. D24UnormS8Uint clear pixel encodes 24-bit unorm depth.
         let d24_kind = super::super::direct_wave_a::vk_format_to_image_kind(129).unwrap();

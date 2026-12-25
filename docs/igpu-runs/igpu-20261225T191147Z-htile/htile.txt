@@ -1,0 +1,276 @@
+===== round 1 ATRIUM_RDNA2_HTILE=0
+-- htile_sample
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+-- depth_order
+PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+exit 0
+-- ludus h0-1 exit 0 frame-us 80 23974 26343 37824 37824 draw-us 80 23447 25702 37427 37427 show-us 80 528 608 1563 1563 
+PROF readback+convert us=16439 uploaded=0
+PROF frame us=22770
+PROF present version=6 draw_us=22772
+PROF pass shadow=true draws=8 record_us=13 submit_us=4489 wait_us=1 gpu_us=4256.1
+PROF pass shadow=false draws=8 record_us=23 submit_us=1645 wait_us=0 gpu_us=1429.6
+PROF read bytes=3686400 us=11202
+PROF read bytes=1843200 us=4936
+PROF readback+convert us=16799 uploaded=0
+PROF frame us=23096
+PROF present version=7 draw_us=23097
+PROF pass shadow=true draws=8 record_us=16 submit_us=4467 wait_us=1 gpu_us=4308.3
+PROF pass shadow=false draws=8 record_us=22 submit_us=1520 wait_us=0 gpu_us=1375.8
+PROF read bytes=3686400 us=10704
+27b6ee31f43e29611cacaac6703f7e35
+-- HTILE allocations: 0
+===== round 1 ATRIUM_RDNA2_HTILE=1
+-- htile_sample
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+-- depth_order
+PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+exit 0
+-- ludus h1-1 exit 0 frame-us 80 20913 23849 44098 44098 draw-us 80 20347 23250 43681 43681 show-us 80 527 610 644 644 
+PROF readback+convert us=16690 uploaded=0
+PROF frame us=20095
+PROF present version=6 draw_us=20097
+PROF pass shadow=true draws=8 record_us=17 submit_us=1682 wait_us=1 gpu_us=1499.8
+PROF pass shadow=false draws=8 record_us=38 submit_us=1555 wait_us=1 gpu_us=1405.1
+PROF read bytes=3686400 us=11320
+PROF read bytes=1843200 us=4673
+PROF readback+convert us=16785 uploaded=0
+PROF frame us=20192
+PROF present version=7 draw_us=20193
+PROF pass shadow=true draws=8 record_us=18 submit_us=1680 wait_us=1 gpu_us=1513.3
+PROF pass shadow=false draws=8 record_us=21 submit_us=1530 wait_us=1 gpu_us=1397.4
+PROF read bytes=3686400 us=10754
+27b6ee31f43e29611cacaac6703f7e35
+-- HTILE allocations: 4
+   1 [2026-12-25T19:10:53Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 1000x600: HTILE of 49152 bytes at 0x104760000
+   1 [2026-12-25T19:10:53Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 4096x4096: HTILE of 1048576 bytes at 0x1088d2000
+   1 [2026-12-25T19:10:53Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 640x360: HTILE of 32768 bytes at 0x104440000
+   1 [2026-12-25T19:10:53Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 640x360: HTILE of 32768 bytes at 0x1048b4000
+===== round 2 ATRIUM_RDNA2_HTILE=0
+-- htile_sample
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+-- depth_order
+PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+exit 0
+-- ludus h0-2 exit 0 frame-us 80 24179 25747 77825 77825 draw-us 80 23584 25103 77442 77442 show-us 80 524 617 650 650 
+PROF readback+convert us=16640 uploaded=0
+PROF frame us=22763
+PROF present version=6 draw_us=22764
+PROF pass shadow=true draws=8 record_us=11 submit_us=4480 wait_us=1 gpu_us=4263.8
+PROF pass shadow=false draws=8 record_us=30 submit_us=1618 wait_us=0 gpu_us=1443.7
+PROF read bytes=3686400 us=11757
+PROF read bytes=1843200 us=5154
+PROF readback+convert us=17649 uploaded=0
+PROF frame us=23921
+PROF present version=7 draw_us=23923
+PROF pass shadow=true draws=8 record_us=15 submit_us=4534 wait_us=1 gpu_us=4333.9
+PROF pass shadow=false draws=8 record_us=22 submit_us=1546 wait_us=0 gpu_us=1412.8
+PROF read bytes=3686400 us=10847
+27b6ee31f43e29611cacaac6703f7e35
+-- HTILE allocations: 0
+===== round 2 ATRIUM_RDNA2_HTILE=1
+-- htile_sample
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+-- depth_order
+PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+exit 0
+-- ludus h1-2 exit 0 frame-us 80 21043 25170 64274 64274 draw-us 80 20474 24605 63842 63842 show-us 80 517 600 641 641 
+PROF readback+convert us=17502 uploaded=0
+PROF frame us=20995
+PROF present version=6 draw_us=20997
+PROF pass shadow=true draws=8 record_us=19 submit_us=1669 wait_us=1 gpu_us=1488.6
+PROF pass shadow=false draws=8 record_us=24 submit_us=1479 wait_us=0 gpu_us=1338.1
+PROF read bytes=3686400 us=11562
+PROF read bytes=1843200 us=4899
+PROF readback+convert us=17165 uploaded=0
+PROF frame us=20472
+PROF present version=7 draw_us=20474
+PROF pass shadow=true draws=8 record_us=13 submit_us=1697 wait_us=1 gpu_us=1519.4
+PROF pass shadow=false draws=8 record_us=21 submit_us=1485 wait_us=0 gpu_us=1339.6
+PROF read bytes=3686400 us=11195
+27b6ee31f43e29611cacaac6703f7e35
+-- HTILE allocations: 4
+   1 [2026-12-25T19:11:02Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 1000x600: HTILE of 49152 bytes at 0x104760000
+   1 [2026-12-25T19:11:03Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 4096x4096: HTILE of 1048576 bytes at 0x1088d2000
+   1 [2026-12-25T19:11:03Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 640x360: HTILE of 32768 bytes at 0x104440000
+   1 [2026-12-25T19:11:03Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 640x360: HTILE of 32768 bytes at 0x1048b4000
+===== round 3 ATRIUM_RDNA2_HTILE=0
+-- htile_sample
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+-- depth_order
+PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+exit 0
+-- ludus h0-3 exit 0 frame-us 80 24155 27479 110995 110995 draw-us 80 23629 26882 110641 110641 show-us 80 511 607 908 908 
+PROF readback+convert us=17573 uploaded=0
+PROF frame us=24117
+PROF present version=6 draw_us=24119
+PROF pass shadow=true draws=8 record_us=17 submit_us=4632 wait_us=1 gpu_us=4430.9
+PROF pass shadow=false draws=8 record_us=38 submit_us=1652 wait_us=1 gpu_us=1498.4
+PROF read bytes=3686400 us=11699
+PROF read bytes=1843200 us=4877
+PROF readback+convert us=17333 uploaded=0
+PROF frame us=23810
+PROF present version=7 draw_us=23811
+PROF pass shadow=true draws=8 record_us=18 submit_us=4697 wait_us=1 gpu_us=4479.2
+PROF pass shadow=false draws=8 record_us=24 submit_us=1681 wait_us=1 gpu_us=1520.8
+PROF read bytes=3686400 us=11060
+27b6ee31f43e29611cacaac6703f7e35
+-- HTILE allocations: 0
+===== round 3 ATRIUM_RDNA2_HTILE=1
+-- htile_sample
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+-- depth_order
+PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 8 runs
+exit 0
+-- ludus h1-3 exit 0 frame-us 80 20960 23198 67390 67390 draw-us 80 20444 22704 66973 66973 show-us 80 509 604 1732 1732 
+PROF readback+convert us=15966 uploaded=0
+PROF frame us=19347
+PROF present version=6 draw_us=19349
+PROF pass shadow=true draws=8 record_us=14 submit_us=1614 wait_us=1 gpu_us=1431.6
+PROF pass shadow=false draws=8 record_us=31 submit_us=1478 wait_us=1 gpu_us=1299.0
+PROF read bytes=3686400 us=12507
+PROF read bytes=1843200 us=4866
+PROF readback+convert us=18041 uploaded=0
+PROF frame us=21311
+PROF present version=7 draw_us=21312
+PROF pass shadow=true draws=8 record_us=16 submit_us=1600 wait_us=1 gpu_us=1420.6
+PROF pass shadow=false draws=8 record_us=19 submit_us=1583 wait_us=1 gpu_us=1441.4
+PROF read bytes=3686400 us=12935
+27b6ee31f43e29611cacaac6703f7e35
+-- HTILE allocations: 4
+   1 [2026-12-25T19:11:12Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 1000x600: HTILE of 49152 bytes at 0x104760000
+   1 [2026-12-25T19:11:12Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 4096x4096: HTILE of 1048576 bytes at 0x1088d2000
+   1 [2026-12-25T19:11:12Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 640x360: HTILE of 32768 bytes at 0x104440000
+   1 [2026-12-25T19:11:12Z INFO  aqueduct_gpu_host::tier3_rdna4::direct::hw] depth image 640x360: HTILE of 32768 bytes at 0x1048b4000
+===== pull-prof 320x180 exit 0 frame-us 80 5895 6141 15261 15261 draw-us 80 5892 6137 15257 15257 show-us 80 2 3 4 4 
+pull-prof: total 2055 us, plan 0 | buffers 1 (921600 B) buf-read 1896 | images 0 (0 B) setup 0 submit+wait 0 img-read 0 teardown 0 | store 157 digest 0
+pull-prof: total 597 us, plan 0 | buffers 1 (460800 B) buf-read 511 | images 0 (0 B) setup 0 submit+wait 0 img-read 0 teardown 0 | store 84 digest 0
+  submit+wait: median 0, min 0, max 0 (n 141)
+  images: median 0, min 0, max 0 (n 141)
+  buf-read: median 725, min 454, max 1360 (n 141)
+  img-read: median 0, min 0, max 0 (n 141)
+  digest: median 0, min 0, max 0 (n 141)
+  setup: median 0, min 0, max 0 (n 141)
+  buffers: median 1, min 1, max 1 (n 141)
+  teardown: median 0, min 0, max 0 (n 141)
+  store: median 18, min 9, max 76 (n 141)
+  total: median 759, min 466, max 1438 (n 141)
+  plan: median 0, min 0, max 0 (n 141)
+  host read: 143 reads, median 22 us, min 12, max 37, last 460800 B
+PROF readback+convert us=3516 uploaded=0
+PROF frame us=5743
+PROF present version=6 draw_us=5744
+PROF pass shadow=true draws=8 record_us=8 submit_us=1605 wait_us=0 gpu_us=1481.9
+PROF pass shadow=false draws=8 record_us=18 submit_us=520 wait_us=0 gpu_us=389.6
+PROF read bytes=921600 us=2338
+PROF read bytes=460800 us=1192
+PROF readback+convert us=3640 uploaded=0
+PROF frame us=5884
+PROF present version=7 draw_us=5886
+PROF pass shadow=true draws=8 record_us=9 submit_us=1608 wait_us=0 gpu_us=1488.4
+PROF pass shadow=false draws=8 record_us=19 submit_us=509 wait_us=0 gpu_us=395.0
+PROF read bytes=921600 us=2242
+===== pull-prof 1920x1080 exit 0 frame-us 80 226661 232603 283005 283005 draw-us 80 226657 232598 283000 283000 show-us 80 4 5 5 5 
+pull-prof: total 73973 us, plan 1 | buffers 1 (33177600 B) buf-read 66506 | images 0 (0 B) setup 0 submit+wait 0 img-read 0 teardown 0 | store 7463 digest 0
+pull-prof: total 33138 us, plan 1 | buffers 1 (16588800 B) buf-read 29517 | images 0 (0 B) setup 0 submit+wait 0 img-read 0 teardown 0 | store 3617 digest 0
+  submit+wait: median 0, min 0, max 0 (n 141)
+  images: median 0, min 0, max 0 (n 141)
+  buf-read: median 30152, min 25119, max 60997 (n 141)
+  img-read: median 0, min 0, max 0 (n 141)
+  digest: median 0, min 0, max 0 (n 141)
+  setup: median 0, min 0, max 0 (n 141)
+  buffers: median 1, min 1, max 1 (n 141)
+  teardown: median 0, min 0, max 0 (n 141)
+  store: median 1606, min 1309, max 3412 (n 141)
+  total: median 31629, min 26569, max 64056 (n 141)
+  plan: median 2, min 0, max 3 (n 141)
+  host read: 463 reads, median 822 us, min 720, max 1022, last 8200192 B
+PROF readback+convert us=210750 uploaded=0
+PROF frame us=226315
+PROF present version=6 draw_us=226317
+PROF pass shadow=true draws=8 record_us=18 submit_us=1749 wait_us=1 gpu_us=1516.9
+PROF pass shadow=false draws=8 record_us=25 submit_us=13731 wait_us=1 gpu_us=13534.1
+PROF read bytes=33177600 us=133867
+PROF read bytes=16588800 us=65846
+PROF readback+convert us=211669 uploaded=0
+PROF frame us=227368
+PROF present version=7 draw_us=227370
+PROF pass shadow=true draws=8 record_us=25 submit_us=1759 wait_us=1 gpu_us=1540.7
+PROF pass shadow=false draws=8 record_us=29 submit_us=13365 wait_us=2 gpu_us=13118.1
+PROF read bytes=33177600 us=135167
+===== negative control: old executor, ATRIUM_RDNA2_HTILE=1
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 0: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 1: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: run 2: 25271 of 600000 pixels wrong, e.g. (666, 19) 0.7128713 want 0; (667, 19) 0.7128713 want 0; (668, 19) 0.7128713 want 0; (669, 19) 0.7128713 want 0
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: WRONG, hash 91c6562292020c18 91c6562292020c18 91c6562292020c18 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+FAIL: 2 of 8 cases wrong
+exit 0
+--- dmesg
+atrium_gpu_amd_rdna20: ih: ring 0 at bus 0x1a71db000 (64 KiB), wptr writeback at 0x1a71eb000; IH_RB_CNTL 0x1033011d
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0, IH_RB_WPTR 0, rptr 0
+atrium_gpu_amd_rdna20: ih: after enable: wptr writeback 0, IH_RB_WPTR 0, rptr 0
+atrium_gpu_amd_rdna20: stage 3 GMC/IH: done (0)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0x14 src 0xb5 ring 0 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: gfx queue check (stage 9b): passed (0); offered to clients
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x40
+atrium_gpu_amd_rdna20: fe: copy queues not offered (gfx10.3.6, an APU)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+unloaded
