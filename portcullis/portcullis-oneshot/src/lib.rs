@@ -1287,7 +1287,7 @@ mod display_tests {
                 let path = if profile == "vulkan-socket" { "/atrium/sockets/aqueduct-gpu" } else { "/atrium/sockets/fresco" };
                 // The GPU broker is reached through this jail's own door.
                 let source = if profile == "vulkan-socket" {
-                    format!("/var/run/atrium/doors/aqueduct-gpu/{}", jail.name)
+                    format!("/var/run/atrium-doors/aqueduct-gpu/{}", jail.name)
                 } else {
                     path.to_string()
                 };
@@ -1296,7 +1296,16 @@ mod display_tests {
                 assert_eq!(mount.source, source);
                 assert_eq!(mount.dest, path);
                 assert_eq!(mount.kind, jaild::protocol::MountKind::RoNullfs);
-                jaild::validator::validate_mount_for_runtime(&policy, mount).unwrap();
+                let at_run_time = jaild::validator::validate_mount_for_runtime(&policy, mount);
+                if profile == "vulkan-socket" {
+                    // A door is its own jail's, at creation and never after.
+                    assert!(at_run_time.is_err(), "a door was mountable at run time");
+                    assert!(jaild::validator::own_door_of(&jail.name, mount, &policy), "the jail's own door is refused");
+                    assert!(!jaild::validator::own_door_of(&format!("{}-other", jail.name), mount, &policy),
+                            "another jail may mount this door");
+                } else {
+                    at_run_time.unwrap();
+                }
             } else {
                 assert!(translated.unwrap_err().contains("device capabilities"));
             }

@@ -270,10 +270,16 @@ ro_patterns = [
     # Album's read-only socket folder for one Contacts uid, in the jail of
     # Contacts' picker and field (contacts.md §14, C3b).
     "/var/run/atrium/album/*/read",
-    # One jail's own door to the GPU broker (portcullis-doors, ludus.md
-    # §9.12): the directory portcullisd makes for that jail when it starts,
-    # holding a socket only its uid may connect to.
-    "/var/run/atrium/doors/aqueduct-gpu/*",
+]
+
+# One jail's own door to the GPU broker (portcullis-doors, ludus.md §9.12):
+# the directory portcullisd makes for a jail when it starts, holding a
+# socket only that jail's uid may connect to. A jail may mount, read-only
+# and when it is created, exactly <dir>/<its own name>; jaild refuses
+# every other mount of anything below these, for anyone. No other mount
+# source above is a parent of them.
+own_door_dirs = [
+    "/var/run/atrium-doors/aqueduct-gpu",
 ]
 
 rw_subtrees = [

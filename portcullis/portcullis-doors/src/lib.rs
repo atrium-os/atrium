@@ -56,7 +56,7 @@ pub fn service(name: &str) -> Option<&'static Service> {
 }
 
 /// Where the doors are on the host: `ROOT/<service>/<jail>/<socket>`.
-pub const ROOT: &str = "/var/run/atrium/doors";
+pub const ROOT: &str = "/var/run/atrium-doors";
 
 /// Doors held at once, over every service.
 pub const MAX_DOORS: usize = 1024;
@@ -191,6 +191,16 @@ impl Doors {
             self.close(jail);
             return;
         }
+        // The kernel's word on it: the jail of that name is this one. One
+        // that has already gone again, or never was, gets its doors closed.
+        if (self.running)(jail) != Some(jid) {
+            if st.doors.iter().any(|d| d.jail == jail) {
+                eprintln!("doors: {jail}: jail {jid} is not the running jail of that name; its doors are closed");
+            }
+            drop(st);
+            self.close(jail);
+            return;
+        }
         let State { doors, subscribers, .. } = &mut *st;
         for d in doors.iter_mut().filter(|d| d.jail == jail) {
             d.jid = Some(jid);
@@ -321,9 +331,8 @@ fn gone(stream: &UnixStream) -> bool {
 /// at most the socket.
 fn fresh_listener(root: &Path, svc: &Service, dir: &Path, uid: u32) -> io::Result<UnixListener> {
     let parent = root.join(svc.name);
-    std::fs::create_dir_all(&parent)?;
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
+    our_directory(root)?;
+    our_directory(&parent)?;
     let socket = dir.join(svc.socket);
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_dir() => {
@@ -354,13 +363,35 @@ fn fresh_listener(root: &Path, svc: &Service, dir: &Path, uid: u32) -> io::Resul
     made
 }
 
+/// `dir` as a directory nobody else can put anything in: made now, 0755,
+/// or already there as a real directory that is this process's own and
+/// not writable by group or others. Anything else is refused, not fixed.
+fn our_directory(dir: &Path) -> io::Result<()> {
+    match std::fs::DirBuilder::new().mode_0755().create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    if !m.file_type().is_dir() || std::os::unix::fs::MetadataExt::uid(&m) != me || m.permissions().mode() & 0o022 != 0 {
+        return Err(refused(format!("{} is not a directory of this process's own that only it can write", dir.display())));
+    }
+    Ok(())
+}
+
 trait Mode0700 {
     fn mode_0700(&mut self) -> &mut Self;
+    fn mode_0755(&mut self) -> &mut Self;
 }
 
 impl Mode0700 for std::fs::DirBuilder {
     fn mode_0700(&mut self) -> &mut Self {
         std::os::unix::fs::DirBuilderExt::mode(self, 0o700)
+    }
+    fn mode_0755(&mut self) -> &mut Self {
+        std::os::unix::fs::DirBuilderExt::mode(self, 0o755)
     }
 }
 
@@ -446,6 +477,21 @@ mod tests {
     }
 
     #[test]
+    fn doors_are_made_only_under_directories_nobody_else_can_write() {
+        let root = root("ours");
+        let open_under = |r: &Path| Doors::at(r, none).open(GPU, "app", me());
+        // Writable by others: refused, not fixed.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open_under(&root).is_err(), "a door was made under a directory anyone can write");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The service's directory is a link to somewhere else.
+        std::os::unix::fs::symlink(std::env::temp_dir(), root.join(GPU)).unwrap();
+        assert!(open_under(&root).is_err(), "a door was made through a link");
+        std::fs::remove_file(root.join(GPU)).unwrap();
+        open_under(&root).expect("a door under directories of our own");
+    }
+
+    #[test]
     fn a_door_is_refused_for_root_an_unknown_service_and_a_name_that_is_not_one_token() {
         let root = root("refused");
         let doors = Doors::at(&root, none);
@@ -485,8 +531,8 @@ mod tests {
         let root = root("running");
         let doors = Doors::at(&root, running);
         let dir = doors.open(GPU, "app", me()).unwrap();
-        doors.bound("app", 7);
         RUNS.store(true, Ordering::SeqCst);
+        doors.bound("app", 7);
         assert!(doors.open(GPU, "app", me()).is_err(), "a running jail's door was replaced");
         assert_eq!(doors.held(), [(GPU, "app".to_string(), me(), Some(7))]);
         // A launcher that started later knows nothing of the door and still leaves it.
@@ -521,8 +567,9 @@ mod tests {
         recv_fds(&sub, 1).unwrap();
         doors.close("early");
         assert!(matches!(next(&sub), Response::DoorRevoked { jid: 7 }));
-        doors.bound("unborn", 0);
-        assert!(matches!(next(&sub), Response::DoorRevoked { jid: 8 }), "a jail id of 0 kept its door");
+        // An id that is not the running jail of that name closes the door.
+        doors.bound("unborn", 9);
+        assert!(matches!(next(&sub), Response::DoorRevoked { jid: 8 }), "a jail id the kernel does not have kept its door");
         assert!(doors.held().is_empty());
         drop(sub);
         assert_eq!(serving.join().unwrap(), Ok(()));

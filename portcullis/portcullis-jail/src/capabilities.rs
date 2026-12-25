@@ -323,7 +323,7 @@ pub fn apply_socket(name: &str, jc: &mut JailConfig, opts: &BuildOpts) {
 }
 
 /// Where the launcher makes doors (`portcullis_doors::ROOT`).
-pub const HOST_DOORS: &str = "/var/run/atrium/doors";
+pub const HOST_DOORS: &str = "/var/run/atrium-doors";
 
 /// This jail reaches `service` through its own door: the directory the
 /// launcher makes for this jail, read-only, where the service's shared
@@ -575,7 +575,7 @@ mod tests {
         for profile in ["vulkan", "vulkan-socket"] {
             let mut j = jc();
             apply_graphics(profile, &mut j, &opts()).unwrap();
-            let door = PathBuf::from("/var/run/atrium/doors/aqueduct-gpu/test");
+            let door = PathBuf::from("/var/run/atrium-doors/aqueduct-gpu/test");
             let m = j.mounts.last().unwrap();
             assert_eq!((&m.src, &m.dst), (&door, &PathBuf::from("/var/lib/atrium/jails/test/atrium/sockets/aqueduct-gpu")));
             assert_eq!(m.opts, ["ro"], "{profile}: the door is not the jail's to change");

@@ -201,6 +201,21 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             ! grep -q -E ' vk_icdNegotiateLoaderICDInterfaceVersion$' "$evidence/icd-elf.txt"; then
             gate_abort "the driver library was linked as a program, or lacks the loader's entry (see icd-elf.txt)"
         fi
+        # The broker is run as the system runs it: its service file, by
+        # the service supervisor, in a jail whose devfs ruleset and whose
+        # clients' doors need the tree's jaild, its policy and its rules,
+        # and the tree's launch broker.
+        for build in "portcullis/jaild atrium-jaild" "portcullis/portcullisd portcullisd" "portcullis/portcullisd atrium-portcullisd-bootstrap"; do
+            set -- $build
+            (cd "$root/$1" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin "$2") \
+                >"$evidence/build-$2.log" 2>&1 || { tail -20 "$evidence/build-$2.log"; gate_abort "$2 did not cross-build"; }
+            cp "$root/portcullis/target/$target/release/$2" "$stage/jail/bin/"
+        done
+        (cd "$root/aqueduct-gpu-host" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --example gpu_doors_probe) \
+            >"$evidence/build-gpu-doors-probe.log" 2>&1 || gate_abort "gpu_doors_probe did not cross-build"
+        cp "$root/aqueduct-gpu-host/target/$target/release/examples/gpu_doors_probe" "$stage/jail/bin/gpu-doors-probe"
+        cp "$root/etc/jaild.policy.toml" "$root/etc/atrium.devfs.rules" "$root/scripts/jaild-policy-merge.sh" \
+            "$root/aqueduct-gpu-host/etc/services.d/45-atrium-aqueduct-gpu.toml" "$stage/jail/"
         mkdir "$stage/jail/lib"
         cp "$root/atrium-vk-icd/target/$target/release/libatrium_vk_icd.so" "$stage/jail/lib/"
         cp "$root/aqueduct-gpu-host/target/$target/release/aqueduct-gpu-host" \
@@ -325,7 +340,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 7 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"

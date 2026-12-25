@@ -1111,6 +1111,14 @@ pub struct MountSources {
     /// plugin's jail (`/home/*/.atrium/workspaces/*/work`, dev-tools.md §3.8).
     #[serde(default)]
     pub ro_patterns: Vec<String>,
+    /// ★ Directories of per-jail doors (`portcullis-doors`): a jail may mount,
+    /// read-only and when it is created, exactly `<dir>/<its own name>`, the
+    /// directory holding the socket made for it alone. Nothing below one of
+    /// these is a mount source in any other way, for any other jail or at
+    /// run time, whatever the lists above say: the service behind a door
+    /// takes whoever connects through it to be that jail.
+    #[serde(default)]
+    pub own_door_dirs: Vec<String>,
     /// ★ The largest tmpfs any jail may mount, in MiB, and the size given to
     /// one that does not ask. tmpfs is RAM-backed and was mounted with no
     /// options at all, so every tmpfs jaild created could grow until the
@@ -2527,6 +2535,7 @@ mod kani_proofs {
                 rw_owned_patterns: vec![],
                 ro_subtrees: vec![],
                 ro_patterns: vec![],
+                own_door_dirs: vec![],
                 max_tmpfs_mb: 256,
             },
             devfs_rulesets: DevfsRulesets {
