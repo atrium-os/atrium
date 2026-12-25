@@ -1889,3 +1889,47 @@ saw none of A's dirty fill before the queue reset and all of it after.)
 The next case, the real negative control: A keeps an IB running on a
 second queue that holds lines of P while P is freed and given to B.
 
+
+#### HTILE for depth images (2026-12-25, behind `ATRIUM_RDNA2_HTILE=1`)
+
+A depth image may get a TC-compatible HTILE, the layout radv uses on gfx1036.
+That lets a fast clear write 8 KiB per 512x256 pixels instead of every texel,
+and lets the DB keep tiles compressed. Ludus's 4096² shadow map is cleared in
+full every frame. The switch defaults off until a guest run checks it.
+
+- **Which images.** gfx1036 only. D32 or D16 without stencil, with one sample,
+  one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
+  attachment, plus at most sampled, transient and input attachment, so no
+  transfer, storage or host access ever reads or writes the texels behind
+  the DB's back.
+- **Where it lives.** The HTILE is in its own BO (`DirectTarget::htile`), so
+  an image aliasing the memory can only leave it stale, which Vulkan already
+  calls undefined. It starts with every word expanded (`0xfffc000f`), so the
+  texels hold the depth.
+- **Registers.** `atrium-rdna4-cmd` `graphics/gfx10.rs` writes them, checked
+  against radv's dump of a 4096² D32 shadow map: `DB_Z_INFO`
+  (`DECOMPRESS_ON_N_ZPLANES` 5, `TILE_SURFACE_ENABLE`, `ZRANGE_PRECISION` 0
+  only after a fast clear to 0.0), `DB_HTILE_SURFACE` (`FULL_CACHE`,
+  `PIPE_ALIGNED`), `DB_HTILE_DATA_BASE` and `_HI`, `DB_DEPTH_CLEAR`, and
+  `DB_RENDER_CONTROL.STENCIL_COMPRESS_DISABLE`. `FLUSH_AND_INV_DB_META` is
+  sent before the pass and with the DB flush after it.
+- **Sampling.** A sampled view's descriptor gets `COMPRESSION_EN`,
+  `META_PIPE_ALIGNED` and the HTILE address (`gfx10_set_htile_meta`, the same
+  words as radv's descriptor). A storage view of such an image is refused.
+- **Clears.** A whole-image clear to 0.0 or 1.0 fills the HTILE with the
+  clear word and leaves the texels alone. Any other whole-image value fills
+  the texels and expands the HTILE. `vkCmdClearAttachments` does the same on
+  the host after the work before it has landed.
+- **Not done yet.** A partial depth clear on such an image fails that
+  submission, because tiles at the rect's edge would keep compressed data a
+  host fill can't see. It needs the decompress pass, which is a draw with
+  `DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE` (`DepthHtile::decompress`, as
+  radv's expand). That has to land before the switch defaults on.
+- **Check.** `loader_graphics_htile_sample` clears a 1000x600 D32 image
+  (whose size is not a multiple of the metablock), draws 200 rectangles at
+  distinct depths and samples every pixel as bits. It has four cases: fast
+  clears to 1.0 and 0.0, a clear to 0.5, and a whole-image
+  `vkCmdClearAttachments`. On RADV (the R9700) every case is exact, with
+  hashes `ca2ff2593315b764`, `bc411d71f551daa2`, `96a6f076bfba3013` and
+  `bc411d71f551daa2`. The iGPU run has to give the same hashes with the
+  switch off and on, and `loader_graphics_depth_order` has to stay exact.

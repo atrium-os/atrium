@@ -1694,6 +1694,25 @@ pub struct RenderPassBuilder {
     /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
     /// dynamic update of one field rewrites the others unchanged.
     gfx10_stencil: [[u8; 3]; 2],
+    /// The next render pass's depth HTILE (gfx1036; [`Self::set_depth_htile`]).
+    next_depth_htile: Option<DepthHtile>,
+    /// The bound depth target has HTILE: its metadata is flushed with it.
+    depth_htile_bound: bool,
+}
+
+/// A depth target's HTILE for the next GFX10.3 render pass
+/// (`descriptors::gfx10_htile_bytes` bytes at `va`, TC-compatible).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthHtile {
+    /// HTILE base, [`crate::descriptors::GFX10_HTILE_ALIGN`] aligned.
+    pub va: u64,
+    /// The value cleared tiles hold: the image's last HTILE fast clear (0.0
+    /// or 1.0), into `DB_DEPTH_CLEAR`.
+    pub clear_depth: f32,
+    /// A decompress pass (`DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE`): a
+    /// draw over the whole target with the depth test off leaves its
+    /// texels plain for readers that don't know HTILE.
+    pub decompress: bool,
 }
 
 impl Default for RenderPassBuilder {
@@ -1747,6 +1766,8 @@ impl RenderPassBuilder {
             last_depth_clamp_zero_one: false,
             gfx10: false,
             gfx10_stencil: [[0; 3]; 2],
+            next_depth_htile: None,
+            depth_htile_bound: false,
         }
     }
 
@@ -3655,6 +3676,28 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Give the next render pass's depth target its HTILE (GFX10.3 only; a
+    /// single-sample depth target without stencil). The HTILE must hold
+    /// valid words for the image: see `descriptors::GFX10_HTILE_EXPANDED`.
+    pub fn set_depth_htile(&mut self, htile: Option<DepthHtile>) -> Result<&mut Self, &'static str> {
+        if htile.is_some() && !self.gfx10 {
+            return Err("depth HTILE is implemented for RDNA2 (gfx1036) only");
+        }
+        if self.in_render_pass {
+            return Err("set_depth_htile must be called before begin_render_pass");
+        }
+        if let Some(h) = htile {
+            if h.va % crate::descriptors::GFX10_HTILE_ALIGN != 0
+                || !valid_va(h.va, 4, crate::descriptors::GFX10_HTILE_ALIGN)
+                || !(h.clear_depth == 0.0 || h.clear_depth == 1.0)
+            {
+                return Err("an HTILE needs an 8 KiB aligned VA and a 0.0 or 1.0 clear value");
+            }
+        }
+        self.next_depth_htile = htile;
+        Ok(self)
+    }
+
     /// Fill `bytes` at `dst_va` with repeated `value` using CP `DMA_DATA`
     /// and flush L2/CB/DB caches (`acquire_all`) on the graphics queue.
     ///
@@ -3811,8 +3854,13 @@ impl RenderPassBuilder {
         const PS_PARTIAL_FLUSH: u32 = 16;
         const DB_CACHE_FLUSH_AND_INV: u32 = 42;
         self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        const FLUSH_AND_INV_DB_META: u32 = 44;
         if !defer_cache_flush && self.depth_format.is_some() {
             self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+            if self.depth_htile_bound {
+                // radv's barrier before a TC-compatible HTILE is sampled.
+                self.g.packet(op::EVENT_WRITE, &[FLUSH_AND_INV_DB_META]);
+            }
         }
         self.db_written_since_flush = false;
         if self.pass_sample_count == 4 {
@@ -3839,6 +3887,9 @@ impl RenderPassBuilder {
         const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
         if self.deferred_db_flush {
             self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+            if self.depth_htile_bound {
+                self.g.packet(op::EVENT_WRITE, &[44]); // FLUSH_AND_INV_DB_META
+            }
             self.deferred_db_flush = false;
         }
         self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);

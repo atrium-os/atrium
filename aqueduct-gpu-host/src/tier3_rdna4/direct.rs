@@ -942,6 +942,14 @@ mod hw {
         })
     }
 
+    /// `ATRIUM_RDNA2_HTILE=1` gives eligible gfx1036 depth images a
+    /// TC-compatible HTILE (`DirectTarget::htile`). Off by default until a
+    /// guest run checks it.
+    fn rdna2_htile_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA2_HTILE").is_ok_and(|v| v == "1"))
+    }
+
     fn depth_dcc_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -1307,6 +1315,21 @@ mod hw {
         dcc: bool,
     }
 
+    /// A depth image's HTILE (gfx1036). Only images whose every reader and
+    /// writer knows HTILE get one: usage within depth attachment, sampled,
+    /// transient and input attachment; one sample, mip and layer; no stencil.
+    /// It lives in its own BO, so an alias of the image's memory can only
+    /// leave it stale, which Vulkan already makes undefined.
+    struct TargetHtile {
+        bo: Bo<'static>,
+        mapped: MappedBo,
+        va: u64,
+        bytes: u64,
+        /// The depth a fast-cleared tile holds (0.0 or 1.0), for
+        /// `DB_DEPTH_CLEAR`.
+        clear_depth: f32,
+    }
+
     struct DirectTarget {
         storage: Arc<Mutex<TargetBoStorage>>,
         va_offset: u64,
@@ -1333,9 +1356,14 @@ mod hw {
         stencil_one_layer_bytes: u64,
         share_fd: Option<OwnedFd>,
         present_count: u64,
+        htile: Option<TargetHtile>,
     }
 
     impl DirectTarget {
+        fn htile_va(&self) -> Option<u64> {
+            self.htile.as_ref().map(|h| h.va)
+        }
+
         fn gpu_va(&self) -> u64 {
             self.gpu_va
         }
@@ -1618,6 +1646,72 @@ mod hw {
     }
 
     impl DirectState {
+        /// An HTILE for a `width` x `height` depth image, every word
+        /// expanded (the texels hold the depth). `None` when it can't be
+        /// had: the image then goes without, as before.
+        /// A host-side depth clear of `rect` on an image with HTILE, after
+        /// the work before it has landed. `Ok(false)`: the image has none.
+        fn htile_host_clear(
+            &mut self,
+            did: ResourceId,
+            rect: (u32, u32, u32, u32),
+            depth: f32,
+            texel: &[u8],
+        ) -> Result<bool, String> {
+            use atrium_rdna4_cmd::descriptors::{gfx10_htile_clear_word, GFX10_HTILE_EXPANDED};
+            let Some(t) = self.targets.get(&did) else { return Ok(false) };
+            if t.htile.is_none() {
+                return Ok(false);
+            }
+            if rect != (0, 0, t.width, t.height) {
+                return Err(format!(
+                    "depth image {} has HTILE: a partial depth clear is not implemented (ATRIUM_RDNA2_HTILE=0)",
+                    did.raw()
+                ));
+            }
+            let word = match gfx10_htile_clear_word(depth) {
+                Some(word) => word,
+                None => {
+                    self.fill_target_layer_rect_bytes(did, 0, rect.0, rect.1, rect.2, rect.3, texel)?;
+                    GFX10_HTILE_EXPANDED
+                }
+            };
+            let h = self
+                .targets
+                .get_mut(&did)
+                .and_then(|t| t.htile.as_mut())
+                .ok_or("HTILE target vanished")?;
+            let off = usize::try_from(h.va - h.bo.gpu_va()).map_err(|_| "HTILE offset")?;
+            let end = off
+                .checked_add(usize::try_from(h.bytes).map_err(|_| "HTILE size")?)
+                .ok_or("HTILE range overflow")?;
+            let words = h.mapped.as_mut_slice().get_mut(off..end).ok_or("HTILE outside its mapping")?;
+            for w in words.chunks_exact_mut(4) {
+                w.copy_from_slice(&word.to_le_bytes());
+            }
+            if word != GFX10_HTILE_EXPANDED {
+                h.clear_depth = depth;
+            }
+            Ok(true)
+        }
+
+        fn alloc_htile(&self, width: u32, height: u32) -> Option<TargetHtile> {
+            use atrium_rdna4_cmd::descriptors::{gfx10_htile_bytes, GFX10_HTILE_ALIGN, GFX10_HTILE_EXPANDED};
+            let bytes = gfx10_htile_bytes(width, height);
+            let bo = self.vm.alloc(bytes.checked_add(GFX10_HTILE_ALIGN)?, BO_VRAM | BO_CPU_ACCESS).ok()?;
+            let mut mapped = bo.mmap(true).ok()?;
+            let va = align_up(bo.gpu_va(), GFX10_HTILE_ALIGN)?;
+            let off = usize::try_from(va - bo.gpu_va()).ok()?;
+            let end = off.checked_add(usize::try_from(bytes).ok()?)?;
+            for w in mapped.as_mut_slice().get_mut(off..end)?.chunks_exact_mut(4) {
+                w.copy_from_slice(&GFX10_HTILE_EXPANDED.to_le_bytes());
+            }
+            // SAFETY: cleared in `DirectState::drop` (with `targets`) before `vm`/`gpu`.
+            let bo: Bo<'static> = unsafe { std::mem::transmute(bo) };
+            log::info!("depth image {width}x{height}: HTILE of {bytes} bytes at {va:#x}");
+            Some(TargetHtile { bo, mapped, va, bytes, clear_depth: 1.0 })
+        }
+
         fn mark_query_written(&mut self, pool_id: ResourceId, query: u32) {
             if let Some(qp) = self.query_pools.get_mut(&pool_id) {
                 if let Some(slot) = qp.written.get_mut(query as usize) {
@@ -3957,6 +4051,7 @@ mod hw {
                                 samples: 4,
                                 dcc: false,
                                 swizzle_override,
+                                htile_va: None,
                             });
                         }
                         let (va, view_type, array_layers, base_array_layer, slice_bytes) =
@@ -3986,6 +4081,7 @@ mod hw {
                             samples: t.samples,
                             dcc: false,
                             swizzle_override,
+                            htile_va: None,
                         });
                     }
                 }
@@ -4016,6 +4112,7 @@ mod hw {
                             format,
                             view.components,
                         ),
+                        htile_va: t.htile_va(),
                     });
                 }
                 if t.depth > 1 && view.view_type != WireImageViewType::Tex3D {
@@ -4056,6 +4153,7 @@ mod hw {
                         format,
                         view.components,
                     ),
+                    htile_va: t.htile_va(),
                 });
             }
             let t = targets
@@ -4084,6 +4182,7 @@ mod hw {
                     samples: 4,
                     dcc: t.dcc,
                     swizzle_override: None,
+                    htile_va: t.htile_va(),
                 });
             }
             let allow_storage = matches!(
@@ -4116,6 +4215,7 @@ mod hw {
                 samples: t.samples,
                 dcc: t.dcc,
                 swizzle_override: None,
+                htile_va: t.htile_va(),
             })
         }
 
@@ -4443,6 +4543,7 @@ mod hw {
                 samples: 1,
                 dcc,
                 swizzle_override: None,
+                htile_va: None,
             };
             let table = pack_full_descriptor_table_with_arrays(
                 &abi,
@@ -5458,7 +5559,40 @@ mod hw {
                                 v | (v << 16)
                             }
                         };
-                        if !z_dcc && is_full_rect && z_bytes >= 4 {
+                        let htile = st.targets.get(&did).and_then(|t| t.htile.as_ref()).map(|h| (h.va, h.bytes));
+                        if let Some((htile_va, htile_bytes)) = htile {
+                            use atrium_rdna4_cmd::descriptors::{gfx10_htile_clear_word, GFX10_HTILE_EXPANDED};
+                            if !is_full_rect {
+                                // Edge tiles would keep compressed data the
+                                // host fill can't see: that needs a
+                                // decompress pass first.
+                                return Err(format!(
+                                    "depth image {} has HTILE: a partial depth clear is not implemented (ATRIUM_RDNA2_HTILE=0)",
+                                    did.raw()
+                                ));
+                            }
+                            let builder = rp.rp_builder.as_mut().expect("rp_builder initialized");
+                            match gfx10_htile_clear_word(rp.depth_clear) {
+                                // A fast clear: every tile says "cleared",
+                                // the texels are left alone.
+                                Some(word) => {
+                                    builder
+                                        .dma_fill(htile_va, htile_bytes, word)
+                                        .map_err(|e| format!("rp.dma_fill(htile) failed: {e}"))?;
+                                    if let Some(h) = st.targets.get_mut(&did).and_then(|t| t.htile.as_mut()) {
+                                        h.clear_depth = rp.depth_clear;
+                                    }
+                                }
+                                None => {
+                                    builder
+                                        .dma_fill(z_va, z_bytes, z_word)
+                                        .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
+                                    builder
+                                        .dma_fill(htile_va, htile_bytes, GFX10_HTILE_EXPANDED)
+                                        .map_err(|e| format!("rp.dma_fill(htile) failed: {e}"))?;
+                                }
+                            }
+                        } else if !z_dcc && is_full_rect && z_bytes >= 4 {
                             rp.rp_builder
                                 .as_mut()
                                 .expect("rp_builder initialized")
@@ -5730,6 +5864,16 @@ mod hw {
                         .map_err(|e| format!("rp.write_timestamp(leading) failed: {e}"))?;
                     rp.pending_queries.push(pool_id, query);
                 }
+                let depth_htile = rp.depth_id.and_then(|did| st.targets.get(&did)).and_then(|t| {
+                    t.htile.as_ref().map(|h| atrium_rdna4_cmd::graphics::DepthHtile {
+                        va: h.va,
+                        clear_depth: h.clear_depth,
+                        decompress: false,
+                    })
+                });
+                builder
+                    .set_depth_htile(depth_htile)
+                    .map_err(|e| format!("set_depth_htile failed: {e}"))?;
                 builder
                     .begin_render_pass(&RenderPassDesc {
                         rings_va,
@@ -7588,16 +7732,18 @@ mod hw {
                                                 }
                                                 _ => z.to_bits().to_le_bytes().to_vec(),
                                             };
-                                            for d_layer in d_start_layer..d_end_layer {
-                                                st.fill_target_layer_rect_bytes(
-                                                    did,
-                                                    d_layer,
-                                                    x0,
-                                                    y0,
-                                                    w,
-                                                    h,
-                                                    &z_bytes,
-                                                )?;
+                                            if !st.htile_host_clear(did, (x0, y0, w, h), z, &z_bytes)? {
+                                                for d_layer in d_start_layer..d_end_layer {
+                                                    st.fill_target_layer_rect_bytes(
+                                                        did,
+                                                        d_layer,
+                                                        x0,
+                                                        y0,
+                                                        w,
+                                                        h,
+                                                        &z_bytes,
+                                                    )?;
+                                                }
                                             }
                                         }
                                         if (att.aspect_mask & 4) != 0 {
@@ -9736,6 +9882,7 @@ mod hw {
                                     samples: t.samples,
                                     dcc: t.dcc,
                                     swizzle_override: None,
+                                    htile_va: None,
                                 },
                             )
                         };
@@ -9816,6 +9963,7 @@ mod hw {
                                     samples: t.samples,
                                     dcc: t.dcc,
                                     swizzle_override: None,
+                                    htile_va: None,
                                 },
                             )
                         };
@@ -11789,6 +11937,29 @@ mod hw {
                 _ => (None, None, 0, 0, 0),
             };
 
+            let htile_eligible = target::is_gfx10()
+                && rdna2_htile_enabled()
+                && tiled_64kb
+                && !dcc
+                && samples == 1
+                && req.mip_levels == 1
+                && req.array_layers == 1
+                && req.depth == 1
+                && req.usage & 0x20 != 0
+                && req.usage & !(0x20 | 0x04 | 0x40 | 0x80) == 0
+                && matches!(
+                    kind,
+                    DirectImageKind::DepthStencil {
+                        db_format: DepthStencilFormat::D32Sfloat | DepthStencilFormat::D16Unorm,
+                        has_stencil: false,
+                        ..
+                    }
+                );
+            let htile = if htile_eligible {
+                st.alloc_htile(req.width, req.height)
+            } else {
+                None
+            };
             st.targets.insert(
                 id,
                 DirectTarget {
@@ -11815,6 +11986,7 @@ mod hw {
                     stencil_one_layer_bytes,
                     share_fd: None,
                     present_count: 0,
+                    htile,
                 },
             );
             Ok(())
@@ -12984,6 +13156,7 @@ mod tests {
                     samples: 1,
                     dcc: false,
                     swizzle_override: None,
+                    htile_va: None,
                 })
             },
             |samp_id| {
@@ -13898,6 +14071,7 @@ mod tests {
                     samples: 1,
                     dcc: false,
                     swizzle_override: None,
+                    htile_va: None,
                 })
             },
             |_| {
@@ -13950,6 +14124,7 @@ mod tests {
                     samples: 1,
                     dcc: false,
                     swizzle_override: None,
+                    htile_va: None,
                 })
             },
             |_| Err("unused".into()),
@@ -14365,6 +14540,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .unwrap();
         // SQ_IMG_RSRC_WORD4: DEPTH = layer_count - 1 = 2, BASE_ARRAY = 0
@@ -14405,6 +14581,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .unwrap();
         assert_eq!(desc_cube[4] & 0x3fff, 5);
@@ -14601,6 +14778,7 @@ mod tests {
                     samples: 1,
                     dcc: false,
                     swizzle_override: None,
+                    htile_va: None,
                 })
             },
             |_| Ok([0; 4]),
@@ -15675,6 +15853,7 @@ mod tests {
                         samples: 1,
                         dcc: false,
                         swizzle_override: None,
+                        htile_va: None,
                     })
                 },
                 |_| unreachable!(),
@@ -15754,6 +15933,7 @@ mod tests {
                         samples: 1,
                         dcc: false,
                         swizzle_override: None,
+                        htile_va: None,
                     })
                 },
                 |_| unreachable!(),
@@ -15900,6 +16080,7 @@ mod tests {
                     samples: 4,
                     dcc: false,
                     swizzle_override: None,
+                    htile_va: None,
                 }),
                 2 => Ok(ImageDescSource {
                     va: 0x3_0000_0000,
@@ -15919,6 +16100,7 @@ mod tests {
                     samples: 1,
                     dcc: false,
                     swizzle_override: None,
+                    htile_va: None,
                 }),
                 _ => unreachable!(),
             },
@@ -17576,6 +17758,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         };
         let table = pack_full_descriptor_table_with_arrays(
             &abi,
@@ -17739,6 +17922,7 @@ mod tests {
             samples: 1,
             dcc: true,
             swizzle_override: None,
+            htile_va: None,
         };
         let table = pack_full_descriptor_table_with_arrays(
             &abi,

@@ -514,6 +514,9 @@ pub struct ImageDescParams {
     pub dcc: bool,
     /// Optional explicit destination channel swizzle overriding `self.format.swizzle()`.
     pub swizzle_override: Option<[ChannelSwizzle; 4]>,
+    /// gfx1036 only: the image's TC-compatible HTILE, for a sampled view of
+    /// a depth image (see `gfx10_set_htile_meta`).
+    pub htile_va: Option<u64>,
 }
 
 impl Default for ImageDescParams {
@@ -536,12 +539,16 @@ impl Default for ImageDescParams {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         }
     }
 }
 
 /// Build an 8-dword GFX12 `SQ_IMG_RSRC` descriptor for a linear or `SW_64KB_2D` 2D, 2D-array, or cube image.
 pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
+    if p.htile_va.is_some() {
+        return Err("HTILE descriptors are gfx1036 only");
+    }
     if p.sw_mode != SW_MODE_LINEAR && p.sw_mode != SW_MODE_64KB_2D {
         return Err("unsupported image sw_mode (expected SW_MODE_LINEAR=0 or SW_MODE_64KB_2D=3)");
     }
@@ -1372,7 +1379,8 @@ impl DescriptorTableBuilder {
 mod gfx10;
 pub use gfx10::{
     build_image_descriptor_gfx10, build_sampler_descriptor_gfx10, linear_chain_bytes as gfx10_linear_chain_bytes,
-    GFX10_SW_MODE_64KB_R_X, GFX10_SW_MODE_64KB_Z_X,
+    gfx10_htile_bytes, gfx10_htile_clear_word, gfx10_set_htile_meta, GFX10_HTILE_ALIGN,
+    GFX10_HTILE_EXPANDED, GFX10_SW_MODE_64KB_R_X, GFX10_SW_MODE_64KB_Z_X,
 };
 
 #[cfg(test)]
@@ -1707,6 +1715,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .unwrap();
         assert_eq!((arr[1] >> 12) & 0x1f, 7); // MAX_MIP = mip_levels - 1
@@ -1735,6 +1744,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .unwrap();
         assert_eq!((cube[1] >> 12) & 0x1f, 6);
@@ -1763,6 +1773,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .unwrap();
         assert_eq!(d3[3] >> 28, SQ_RSRC_IMG_TYPE_3D);

@@ -1349,6 +1349,8 @@ pub(crate) struct ImageDescSource {
     pub samples: u8,
     pub dcc: bool,
     pub swizzle_override: Option<[atrium_rdna4_cmd::descriptors::ChannelSwizzle; 4]>,
+    /// The depth image's HTILE (gfx1036), for its sampled descriptors.
+    pub htile_va: Option<u64>,
 }
 
 /// Metadata required to build a 4-dword BVH8 `SQ_IMG_RSRC`.
@@ -1439,6 +1441,7 @@ fn resolve_texel_buffer_desc_source(
         samples: 1,
         dcc: false,
         swizzle_override: None,
+        htile_va: None,
     })
 }
 
@@ -1763,6 +1766,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             samples: info.samples,
             dcc: info.dcc,
             swizzle_override: info.swizzle_override,
+            htile_va: info.htile_va,
         })
         .map_err(|e| e.to_string())?;
         tb.set_image(idx, desc).map_err(|e| e.to_string())?;
@@ -1892,6 +1896,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1924,6 +1929,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1953,6 +1959,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1979,6 +1986,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -2027,6 +2035,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in img_desc.iter().enumerate() {
@@ -6320,6 +6329,7 @@ mod tests {
                 samples: 1,
                 dcc: false,
                 swizzle_override: None,
+                htile_va: None,
             },
         )
         .unwrap();
@@ -6713,6 +6723,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .expect("3D depth=1 Tex3D descriptor accepts 128B linear pitch");
         assert_eq!(desc[4] & 0x3fff, 0);
