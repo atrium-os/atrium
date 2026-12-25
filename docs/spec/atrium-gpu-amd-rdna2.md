@@ -1415,7 +1415,11 @@ float textures (R32_SFLOAT); on RGBA8 every compare read 0.
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root
 and as the owning uid; a fd passed to another uid gets EPERM). The R9700
-side is built, not run (that card drives the host's display). The answer is a minted device fd (a
+side is built, not run (that card drives the host's display). The
+FrontFacing compiler fix changes R9700 code too (an I32 FrontFacing was
+the wave's mask there as well): the next R9700 reference run must include
+a front-facing shader (`loader_graphics_frontface`) and the control node's
+`QUERY_CAPS` (`ctlprobe`), neither of which has run on that card. The answer is a minted device fd (a
 `ClientFile`) that takes exactly the client node's calls. It counts as an
 open object, so the module will not detach under it. This is what the
 broker's `GpuCtl::client_open` hands a jailed executor as

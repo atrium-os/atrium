@@ -216,14 +216,33 @@ impl VkCtx {
         if phys_list.is_empty() {
             return Err("no Vulkan physical devices found".into());
         }
-        // Prefer discrete GPU (skip llvmpipe / CPU devices when present).
+        // BENCH_DEVICE_ID (e.g. 0x13c0, the Ryzen iGPU) picks that PCI device id,
+        // so a host with a discrete card and an iGPU on RADV times the iGPU.
+        let want_id = std::env::var("BENCH_DEVICE_ID").ok().map(|v| {
+            u32::from_str_radix(v.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("BENCH_DEVICE_ID {v:?}: {e}"))
+        });
+        let want_id = match want_id {
+            Some(r) => Some(r?),
+            None => None,
+        };
+        if let Some(id) = want_id {
+            if !phys_list.iter().any(|&p| unsafe { instance.get_physical_device_properties(p) }.device_id == id) {
+                return Err(format!("BENCH_DEVICE_ID {id:#x}: no such device"));
+            }
+        }
+        // Else prefer a discrete GPU (skip llvmpipe / CPU devices when present).
         let phys = phys_list
             .iter()
             .copied()
             .find(|&p| {
                 let props = unsafe { instance.get_physical_device_properties(p) };
-                props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+                want_id.is_some_and(|id| props.device_id == id)
             })
+            .or_else(|| phys_list.iter().copied().find(|&p| {
+                let props = unsafe { instance.get_physical_device_properties(p) };
+                want_id.is_none() && props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+            }))
             .or_else(|| {
                 phys_list.iter().copied().find(|&p| {
                     let props = unsafe { instance.get_physical_device_properties(p) };
