@@ -249,6 +249,10 @@ fn parse_args() -> Result<Args> {
                     iter.next().ok_or_else(|| anyhow!("--socket needs an argument"))?
                 ));
             }
+            // The broker's own setting, read by `worker_device`.
+            "--worker-device" => {
+                iter.next().ok_or_else(|| anyhow!("--worker-device needs an argument"))?;
+            }
             "--transport" => {
                 let v = iter.next().ok_or_else(|| anyhow!("--transport needs an argument"))?;
                 transport = match v.as_str() {
@@ -444,11 +448,25 @@ fn worker_args() -> Vec<String> {
     while let Some(a) = it.next() {
         if a == "--transport" { it.next(); continue; }
         if a == "--socket" { it.next(); continue; }
+        if a == "--worker-device" { it.next(); continue; }
         out.push(a);
     }
     out.push("--transport".into());
     out.push("stdin".into());
     out
+}
+
+/// `--worker-device minted|cpu`: the broker's choice of what its workers
+/// draw with, where a service file states it (a service's environment
+/// takes only a few keys). It goes before `AQUEDUCT_GPU_WORKER_DEVICE`.
+fn worker_device() -> Option<String> {
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--worker-device" {
+            return it.next();
+        }
+    }
+    None
 }
 
 /// Build the [`Tier2Registry`] from a base [`LoaderConfig::production`]
@@ -687,7 +705,7 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     // The broker builds no backend and parses no client data.
     if args.transport == Transport::Broker {
-        let launch = aqueduct_gpu_host::broker::WorkerLaunch::from_env(worker_args())?;
+        let launch = aqueduct_gpu_host::broker::WorkerLaunch::from_settings(worker_args(), worker_device())?;
         return aqueduct_gpu_host::broker::run(&args.socket, launch);
     }
     log::info!(

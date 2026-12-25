@@ -31,7 +31,8 @@
 //! ([`choose_device`]): the GPU where its driver isolates its clients and
 //! minted descriptors have been proven ([`PROVEN_GPUS`]), the CPU executor
 //! otherwise, with the reason logged. `AQUEDUCT_GPU_WORKER_DEVICE=minted`
-//! insists on the GPU and `=cpu` on the CPU executor. A client is never
+//! (or `--worker-device minted`, for a service file) insists on the GPU and
+//! `cpu` on the CPU executor. A client is never
 //! moved from one to the other: where the GPU was chosen, a failed mint
 //! refuses the client.
 //!
@@ -210,6 +211,12 @@ impl WorkerLaunch {
     /// From the environment, see the module docs. `worker_args` are the
     /// arguments an unconfined worker gets.
     pub fn from_env(worker_args: Vec<String>) -> Result<Self> {
+        Self::from_settings(worker_args, None)
+    }
+
+    /// [`WorkerLaunch::from_env`], with `device` (`--worker-device`) in
+    /// place of `AQUEDUCT_GPU_WORKER_DEVICE` when it is given.
+    pub fn from_settings(worker_args: Vec<String>, device: Option<String>) -> Result<Self> {
         match std::env::var("AQUEDUCT_GPU_WORKER_LAUNCHER").ok().as_deref() {
             Some("unconfined") => {
                 let exe = std::env::current_exe().context("current_exe")?;
@@ -218,7 +225,7 @@ impl WorkerLaunch {
                 Ok(WorkerLaunch::Unconfined { exe, args: worker_args })
             }
             Some("") | None => {
-                let asked = std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok().filter(|s| !s.is_empty());
+                let asked = device.or_else(|| std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok()).filter(|s| !s.is_empty());
                 let named = std::env::var("AQUEDUCT_GPU_WORKER_APP").ok().filter(|s| !s.is_empty());
                 let chosen = match (asked.as_deref(), &named) {
                     // A worker bundle named without a word about a device
