@@ -12180,6 +12180,52 @@ fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
 /// the kernel.)
 #[test]
 fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() {
+    let (mut w, reply, ep, third, (client_id, server_id), lent) = lent_elsewhere();
+    // A third thread answers for it and only looks for the next.
+    assert!(w.dispatch(2, third));
+    let late = w.cored().hw.late;
+    assert_eq!(
+        by(&mut w, 2, Op::ReplyRecv(reply, ep, 0)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.cored().hw.late, late + 1);
+    assert_eq!(w.kernel.record(2).unwrap().threads, 1);
+    assert_eq!(w.model.sched_of(client_id), Some(lent));
+    assert_eq!(w.model.sched_of(server_id), None);
+    assert!(w.model.lent_of(lent).is_none());
+    assert!(w.serve(1) && w.serve(0));
+    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    assert!(w.kernel.running(1).unwrap().thread.is_none());
+
+    // The structure behind it (C-L-11): a call that took from a
+    // thread on another core and is then refused all the same is the
+    // kernel's own fault, and stops the machine instead of leaving
+    // that thread to run on untold.
+    let (mut w, _, _, third, _, _) = lent_elsewhere();
+    assert!(w.dispatch(2, third));
+    let name = w.name(SlotRef {
+        cnode: third.cnode,
+        index: reply.index,
+    });
+    let cored = w.cored.as_deref_mut().unwrap();
+    let ran = w.kernel.run_with(2, &mut cored.hw, |k, _| {
+        k.reply(name, &[], None, None)?;
+        Err(columen_core::Stop::Refused(columen_abi::Error::NotReady))
+    });
+    assert!(
+        matches!(
+            ran,
+            Err(columen_core::Stop::Fault(columen_core::Fault::Corrupt(_)))
+        ),
+        "a refusal after an answer that stopped a thread elsewhere"
+    );
+}
+
+/// A server on core 1 that runs on the time of a client it has not
+/// answered; the Reply capability, the endpoint, a third thread, the
+/// two threads and the lent SchedContext.
+#[allow(clippy::type_complexity)]
+fn lent_elsewhere() -> (Box<World>, A, A, SlotRef, (ObjId, ObjId), ObjId) {
     let (mut w, a, _, c, _) = run_world();
     let free: Vec<SlotRef> = (0..8)
         .map(|i| slot(c, i))
@@ -12220,21 +12266,7 @@ fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() 
     let lent = w.model.sched_of(server_id).expect("the client's time");
     assert!(w.model.lent_of(lent).is_some());
     assert!(w.dispatch(1, server));
-    // A third thread answers for it and only looks for the next.
-    assert!(w.dispatch(2, third));
-    let late = w.cored().hw.late;
-    assert_eq!(
-        by(&mut w, 2, Op::ReplyRecv(reply, ep, 0)),
-        JoinOutcome::Waiting
-    );
-    assert_eq!(w.cored().hw.late, late + 1);
-    assert_eq!(w.kernel.record(2).unwrap().threads, 1);
-    assert_eq!(w.model.sched_of(client_id), Some(lent));
-    assert_eq!(w.model.sched_of(server_id), None);
-    assert!(w.model.lent_of(lent).is_none());
-    assert!(w.serve(1) && w.serve(0));
-    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
-    assert!(w.kernel.running(1).unwrap().thread.is_none());
+    (w, reply, ep, third, (client_id, server_id), lent)
 }
 
 /// A thread whose last capability goes while another core runs it is

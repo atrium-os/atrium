@@ -1973,7 +1973,10 @@ several cores, and without timeouts or priorities).
   no time until its core next came into the kernel. The program sees no
   difference: the status is the receive's error with `REPLIED`, as above.
   The model of several cores has the trap as one call (`ReplyRecv` in
-  `joined.rs`), and the walks of three cores make it.
+  `joined.rs`), and the walks of three cores make it. The kernel proper
+  now also looks for such threads after a refused call, and one that left
+  any stops the machine as the kernel's own fault (finding C-L-11), so no
+  other trap can leave a thread running untold in this way.
 
 The bound notification of `Recv` is §6.3a.
 
