@@ -1345,6 +1345,8 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         done
         pkill -x limend || true
         cp "$display/limend-big.log" "$output/limend-big.log" 2>/dev/null || true
+        # What the broker and its executor said during this play.
+        cp "$broker_log" "$output/gpu-broker-big.log" 2>/dev/null || true
         [ "$big_rc" = 0 ] || tail -8 "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play limend said: /'
         [ "$big_rc" = 0 ] || tail -5 "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play said: /'
     fi
