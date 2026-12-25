@@ -868,15 +868,15 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
         # A descriptor minted with the broker's limits is held to them:
         # address spaces, queues and buffers each stop at the limit.
-        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-quota" >"$output/igpu-quota.txt" 2>&1
-        quota_rc=$?
+        quota_rc=0
+        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-quota" >"$output/igpu-quota.txt" 2>&1 || quota_rc=$?
         check "a minted descriptor stops at the broker's limits" "0 1 1 1" \
             "$quota_rc $(grep -c '^PASS: VMs: 2, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: queues: 4, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: 64 MiB BOs: 16, then EDQUOT' "$output/igpu-quota.txt")"
         # Last, because each attempt resets the graphics engine: a client's
         # command buffer cannot write a privileged register, also not from
         # a nested buffer that claims privilege.
-        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-privreg" >"$output/igpu-privreg.txt" 2>&1
-        priv_rc=$?
+        priv_rc=0
+        timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-privreg" >"$output/igpu-privreg.txt" 2>&1 || priv_rc=$?
         check "a client's commands cannot write a privileged register" "0 2 0" \
             "$priv_rc $(grep -c '^PASS: ' "$output/igpu-privreg.txt") $(grep -c '^FAIL' "$output/igpu-privreg.txt")"
         [ "$GATE_FAILS" = 0 ] || cat "$output/igpu-quota.txt" "$output/igpu-privreg.txt" 2>/dev/null || true
