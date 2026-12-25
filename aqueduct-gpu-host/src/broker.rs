@@ -1026,15 +1026,29 @@ mod tests {
 
     /// Whether the broker still holds `client` after a moment: served.
     fn served(client: &UnixStream) -> bool {
-        use std::io::Read;
-        client.set_read_timeout(Some(std::time::Duration::from_millis(1500))).unwrap();
-        let mut byte = [0u8; 1];
-        match (&*client).read(&mut byte) {
+        match read_within(client, std::time::Duration::from_millis(1500)) {
             Ok(0) => false,
             // A door that closes with this client still waiting at it.
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => false,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => true,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// One read of `client` that ends within `wait`. A signal elsewhere in
+    /// the test process (another test's worker ending) interrupts a read
+    /// that has a timeout; it is taken up again for the time left.
+    fn read_within(client: &UnixStream, wait: std::time::Duration) -> io::Result<usize> {
+        use std::io::Read;
+        let until = std::time::Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(1));
+            client.set_read_timeout(Some(left)).unwrap();
+            match (&*client).read(&mut [0u8; 1]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && std::time::Instant::now() < until => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(io::ErrorKind::TimedOut.into()),
+                other => return other,
+            }
         }
     }
 
@@ -1058,8 +1072,7 @@ mod tests {
         assert!(served(&client), "a client at its own jail's door was refused");
         assert!(broker.revoke(5));
         // Its worker is ended with the jail, and the door no longer answers.
-        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-        assert_eq!(std::io::Read::read(&mut &client, &mut [0u8; 1]).unwrap(), 0, "the worker outlived its jail");
+        assert_eq!(read_within(&client, std::time::Duration::from_secs(10)).unwrap(), 0, "the worker outlived its jail");
         // At once, while the door's thread may not have seen the stop yet,
         // and until the door is shut: nobody is served.
         let asked = std::time::Instant::now();
