@@ -1163,6 +1163,17 @@ mod hw {
         *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA4_RING_SHARED_FLUSH").map_or(true, |v| v != "0"))
     }
 
+    /// `ATRIUM_RDNA4_RING_WRAP_LOG=1`: one line per ring wrap inside a render
+    /// pass, naming the ring, the slot (or byte cursor) it wraps from, and
+    /// whether compute work is still open beside the pass. The ring check reads
+    /// it to show a wrap really happens while compute holds slots.
+    fn ring_wrap_log(ring: &str, at: usize, compute_open: bool) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA4_RING_WRAP_LOG").is_ok_and(|v| v == "1")) {
+            eprintln!("ring-wrap: {ring} at {at}, compute open {compute_open}");
+        }
+    }
+
     fn unified_comp_gfx_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -6889,6 +6900,7 @@ mod hw {
                     ) {
                         Some(pair) => pair,
                         None => {
+                            ring_wrap_log("push", *push_slot, *comp_has_work);
                             Self::flush_rp_builder(st, rp)?;
                             *push_slot = 0;
                             *push_cursor = 0;
@@ -6915,6 +6927,7 @@ mod hw {
             };
 
             if *desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
+                ring_wrap_log("slab", *desc_slab_cursor, *comp_has_work);
                 Self::flush_rp_builder(st, rp)?;
                 *desc_slab_cursor = 0;
             }
@@ -6922,6 +6935,7 @@ mod hw {
             let vs_desc_va = if vs_abi.descriptor_table {
                 let table = st.pack_descriptor_table(&vs_abi, bound_desc, desc_slab_cursor)?;
                 if *desc_slot >= DESC_RING_SLOTS {
+                    ring_wrap_log("desc", *desc_slot, *comp_has_work);
                     Self::flush_rp_builder(st, rp)?;
                     *desc_slot = 0;
                 }
@@ -6935,6 +6949,7 @@ mod hw {
             let ps_desc_va = if ps_abi.descriptor_table {
                 let table = st.pack_descriptor_table(&ps_abi, bound_desc, desc_slab_cursor)?;
                 if *desc_slot >= DESC_RING_SLOTS {
+                    ring_wrap_log("desc", *desc_slot, *comp_has_work);
                     Self::flush_rp_builder(st, rp)?;
                     *desc_slot = 0;
                 }
@@ -6985,6 +7000,7 @@ mod hw {
                     }
                 }
                 if *vb_table_slot >= VB_TABLE_RING_SLOTS {
+                    ring_wrap_log("vb-table", *vb_table_slot, *comp_has_work);
                     Self::flush_rp_builder(st, rp)?;
                     *vb_table_slot = 0;
                 }

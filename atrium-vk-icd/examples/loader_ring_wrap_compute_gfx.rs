@@ -310,10 +310,30 @@ fn main() -> std::process::ExitCode {
         let vbind = [vk::VertexInputBindingDescription { binding: 0, stride: 12, input_rate: vk::VertexInputRate::VERTEX }];
         let vattr = [vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 }];
         let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vbind).vertex_attribute_descriptions(&vattr);
+        // Every state Vulkan requires is given, so the example also runs on radv.
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let cba = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
         let gpipe = device
             .create_graphics_pipelines(
                 vk::PipelineCache::null(),
-                &[vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vi).layout(g_pl).render_pass(rp).subpass(0)],
+                &[vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vi)
+                    .input_assembly_state(&ia)
+                    .viewport_state(&vps)
+                    .rasterization_state(&rs)
+                    .multisample_state(&ms)
+                    .color_blend_state(&cbs)
+                    .dynamic_state(&dyn_state)
+                    .layout(g_pl)
+                    .render_pass(rp)
+                    .subpass(0)],
                 None,
             )
             .map_err(|(_, e)| e)
@@ -330,63 +350,72 @@ fn main() -> std::process::ExitCode {
         let cb = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cp).command_buffer_count(1)).expect("cb")[0];
 
         let mut bad = 0;
-        for n in 250u32..=262 {
-            for s in &ssbos {
-                (s.map as *mut u32).write_unaligned(0);
+        // A whole-area clear is a fast clear, and the open compute joins the
+        // pass at its first draw. A part area's clear is not, so compute stays
+        // open beside the pass while the draws wrap the descriptor ring: the
+        // case the shared flush exists for (`ATRIUM_RDNA4_RING_SHARED_FLUSH=0`
+        // must fail it).
+        for part_area in [false, true] {
+            for n in 250u32..=262 {
+                for s in &ssbos {
+                    (s.map as *mut u32).write_unaligned(0);
+                }
+                std::ptr::write_bytes(rb.map, 0xCD, (W * H * 4) as usize);
+                device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
+                let dispatch = |i: u32| {
+                    device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, c_pl, 0, &[c_sets[(i % 2) as usize]], &[]);
+                    device.cmd_dispatch(cb, 1, 1, 1);
+                    let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                };
+                for i in 0..n {
+                    dispatch(i);
+                }
+                let clears = [vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } }];
+                let o = u32::from(part_area);
+                let area = vk::Rect2D { offset: vk::Offset2D { x: o as i32, y: o as i32 }, extent: vk::Extent2D { width: W - o, height: H - o } };
+                device.cmd_begin_render_pass(cb, &vk::RenderPassBeginInfo::default().render_pass(rp).framebuffer(fb).render_area(area).clear_values(&clears), vk::SubpassContents::INLINE);
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, gpipe);
+                device.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                device.cmd_set_scissor(cb, 0, &[area]);
+                device.cmd_bind_vertex_buffers(cb, 0, &[vbuf.buf], &[0]);
+                for i in 0..DRAWS {
+                    device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, g_pl, 0, &[g_sets[(i % 2) as usize]], &[]);
+                    device.cmd_draw(cb, 3, 1, 0, 0);
+                }
+                device.cmd_end_render_pass(cb);
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: W, height: H, depth: 1 });
+                device.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb.buf, &[region]);
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
+                for i in 0..AFTER {
+                    dispatch(i);
+                }
+                let host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host, &[], &[]);
+                device.end_command_buffer(cb).expect("end");
+                device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).expect("submit");
+                if let Err(e) = device.queue_wait_idle(queue) {
+                    println!("n={n}: wait idle failed: {e:?}");
+                    bad += 1;
+                    break;
+                }
+                let got_a = (ssbos[0].map as *const u32).read_unaligned();
+                let got_b = (ssbos[1].map as *const u32).read_unaligned();
+                let want_a = n.div_ceil(2) + AFTER.div_ceil(2);
+                let want_b = n / 2 + AFTER / 2;
+                let i = ((3 * W + 3) * 4) as usize;
+                let px = std::slice::from_raw_parts(rb.map.add(i), 4);
+                let ok = got_a == want_a && got_b == want_b && px == want_pixel;
+                println!(
+                    "{} n={n}: A {got_a} (want {want_a}), B {got_b} (want {want_b}), pixel {px:?} (want {want_pixel:?}){}",
+                    if part_area { "part area" } else { "whole area" },
+                    if ok { "" } else { "  WRONG" }
+                );
+                bad += usize::from(!ok);
             }
-            std::ptr::write_bytes(rb.map, 0xCD, (W * H * 4) as usize);
-            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
-            let dispatch = |i: u32| {
-                device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, c_pl, 0, &[c_sets[(i % 2) as usize]], &[]);
-                device.cmd_dispatch(cb, 1, 1, 1);
-                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
-            };
-            for i in 0..n {
-                dispatch(i);
-            }
-            let clears = [vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } }];
-            let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: W, height: H } };
-            device.cmd_begin_render_pass(cb, &vk::RenderPassBeginInfo::default().render_pass(rp).framebuffer(fb).render_area(area).clear_values(&clears), vk::SubpassContents::INLINE);
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, gpipe);
-            device.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: 0.0, max_depth: 1.0 }]);
-            device.cmd_set_scissor(cb, 0, &[area]);
-            device.cmd_bind_vertex_buffers(cb, 0, &[vbuf.buf], &[0]);
-            for i in 0..DRAWS {
-                device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, g_pl, 0, &[g_sets[(i % 2) as usize]], &[]);
-                device.cmd_draw(cb, 3, 1, 0, 0);
-            }
-            device.cmd_end_render_pass(cb);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                .image_extent(vk::Extent3D { width: W, height: H, depth: 1 });
-            device.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb.buf, &[region]);
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
-            for i in 0..AFTER {
-                dispatch(i);
-            }
-            let host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
-            device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host, &[], &[]);
-            device.end_command_buffer(cb).expect("end");
-            device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).expect("submit");
-            if let Err(e) = device.queue_wait_idle(queue) {
-                println!("n={n}: wait idle failed: {e:?}");
-                bad += 1;
-                break;
-            }
-            let got_a = (ssbos[0].map as *const u32).read_unaligned();
-            let got_b = (ssbos[1].map as *const u32).read_unaligned();
-            let want_a = n.div_ceil(2) + AFTER.div_ceil(2);
-            let want_b = n / 2 + AFTER / 2;
-            let i = ((3 * W + 3) * 4) as usize;
-            let px = std::slice::from_raw_parts(rb.map.add(i), 4);
-            let ok = got_a == want_a && got_b == want_b && px == want_pixel;
-            println!(
-                "n={n}: A {got_a} (want {want_a}), B {got_b} (want {want_b}), pixel {px:?} (want {want_pixel:?}){}",
-                if ok { "" } else { "  WRONG" }
-            );
-            bad += usize::from(!ok);
         }
         device.device_wait_idle().ok();
         device.destroy_command_pool(cp, None);
@@ -413,7 +442,7 @@ fn main() -> std::process::ExitCode {
         device.destroy_device(None);
         instance.destroy_instance(None);
         if bad == 0 {
-            println!("PASS: compute and a {DRAWS}-draw pass sharing the descriptor ring across its wraps, every count and pixel right");
+            println!("PASS: compute and a {DRAWS}-draw pass sharing the descriptor ring across its wraps, with a whole and a part render area, every count and pixel right");
             0.into()
         } else {
             eprintln!("FAIL: {bad} submits wrong");
