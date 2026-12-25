@@ -12848,6 +12848,98 @@ fn answer_from_elsewhere() {
     assert!(w.kernel.running(1).unwrap().thread.is_none());
 }
 
+/// A fault report that waits in the queue is received by a handler
+/// on its reserve (kernel spec §4.3a beside §6.2b): the faulter's
+/// time takes over and the reserve rests, and the answer gives the
+/// time back and lets the faulter go on with no answer. Directly
+/// and with the receive and the answer as traps and the fault
+/// through the kernel's own code for faults.
+#[test]
+fn a_queued_fault_report_is_received_by_a_handler_on_its_reserve() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        let (mut w, a, b, c, d) = run_world();
+        if traps {
+            trap_page(&mut w, a, d, Some(false));
+            w.cored_mut().traps = true;
+        }
+        let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+            (0..8)
+                .map(|i| slot(cnode, i))
+                .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+                .collect()
+        };
+        let (far, near) = (empty(&w, c), empty(&w, b));
+        let free = [far[0], far[1], near[near.len() - 1]];
+        let through = |s: SlotRef| A {
+            via: Some(3),
+            index: s.index,
+        };
+        let kinds = [Kind::Endpoint, Kind::Reply, Kind::SchedContext];
+        for (kind, dst) in kinds.into_iter().zip(&free) {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts: vec![*dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        let (ep, reply, spare) = (through(free[0]), through(free[1]), free[2]);
+        let (faulter, handler) = (slot(a, 0), slot(a, 1));
+        let (f, h) = (object(&w, faulter), object(&w, handler));
+        let reserve = object(&w, spare);
+        let control = S::sched_control_slot();
+        for op in [
+            Op::Configure(control, spare, true),
+            Op::SetReserve(handler, Some(spare)),
+            Op::SetFaultEndpoint(faulter, Some(ep)),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        // The fault is reported and waits: nobody receives.
+        assert!(w.dispatch(0, faulter));
+        assert_eq!(by(&mut w, 0, Op::Faulted), JoinOutcome::Done);
+        assert!(matches!(
+            w.model.wait_of(f),
+            Some(Wait::Calling { fault: true, .. })
+        ));
+        let own = w.model.sched_of(f).expect("the faulter's time");
+        // The handler loses its time and goes on on its reserve.
+        assert_eq!(
+            by(&mut w, 2, Op::UnbindSched(slot(a, 3))),
+            JoinOutcome::Done
+        );
+        assert_eq!(w.model.sched_of(h), Some(reserve));
+        // Its receive takes the report: the faulter's time takes
+        // over, lent, and the reserve rests.
+        assert!(w.dispatch(1, handler));
+        assert_eq!(
+            by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+            JoinOutcome::Done
+        );
+        assert!(matches!(
+            w.model.wait_of(f),
+            Some(Wait::Answering { fault: true, .. })
+        ));
+        assert_eq!(w.model.sched_of(h), Some(own));
+        assert!(w.model.lent_of(own).is_some());
+        assert_eq!(w.model.reserve_of(h), Some(reserve));
+        // The answer gives the time back; the faulter goes on with
+        // no answer, and the handler is on its reserve again.
+        assert_eq!(
+            by(&mut w, 1, Op::ReplyRecv(reply, ep, 0)),
+            JoinOutcome::Done
+        );
+        w.settle();
+        assert_eq!(w.model.wait_of(f), None);
+        assert!(w.model.answer(f).is_none() && w.model.can_run(f));
+        assert_eq!(w.model.sched_of(f), Some(own));
+        assert!(w.model.lent_of(own).is_none());
+        assert_eq!(w.model.sched_of(h), Some(reserve));
+    }
+}
+
 /// The structure behind it (C-L-11): a call that took from a thread
 /// on another core and is then refused all the same is the kernel's
 /// own fault, and stops the machine instead of leaving that thread
