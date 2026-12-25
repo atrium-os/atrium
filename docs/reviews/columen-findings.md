@@ -4427,7 +4427,9 @@ Review of 2de36fe (no High). Asked for and built:
     three threads and no slot for a third Reply object, which
     the case needs. It is without cores, so it does not show
     the lender's deadline following (C-L-5). **That case
-    among cores, built 2026-12-25 (not reviewed):**
+    among cores, built 2026-12-25 (reviewed 2026-12-25 of
+    6c1a211d: closed; the chain of two lenders it asked for
+    is below):**
     `a_server_on_lent_time_sent_away_among_cores_takes_its_lenders_deadline_along`,
     with queues, a thread on each of three cores, directly
     and by traps. The client's call has a deadline; the lent
@@ -4442,6 +4444,21 @@ Review of 2de36fe (no High). Asked for and built:
     the server has none. Plants: the kernel leaves the
     deadline behind at the take, the model does, both do:
     all found (the third by the test's own assertions).
+    **Two lenders in a chain (not reviewed):**
+    `a_server_two_calls_deep_takes_both_lenders_deadlines_along`.
+    A client calls a passive server, which calls a second,
+    with deadlines of 50 and 30; the time is put on core 1;
+    the second server's own call ends at its deadline on
+    core 1's timer (the world has no fourth thread whose
+    receive could send it away, so this differs from the
+    reviewer's wording) and core 1 takes it: both lenders'
+    deadlines are on core 1 after that one take and its
+    timer is set for the earlier. Core 0's timer fires for
+    nothing; core 1's ends the inner call, the first server
+    runs there with the client's deadline armed; then that
+    ends the outer call. Plants: only the nearest lender's
+    deadline moved (kernel, model, both) and only the
+    outermost (kernel): all found.
     A fault report
     never answers an error after send-aways: `Preempted`
     passes through it.
