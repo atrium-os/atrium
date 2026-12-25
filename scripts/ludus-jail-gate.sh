@@ -755,13 +755,15 @@ THIEF
     # before that, the door.
     pkill -9 -j "$(jls -j "$djail" jid 2>/dev/null || echo none)" >/dev/null 2>&1 || true
     waited=0
+    echo "right after the kill: jail $(jls -j "$djail" jid 2>/dev/null || echo gone), processes in it $(pgrep -j "$djail" 2>/dev/null | wc -l | tr -d ' '), doors $(ls "$doors" 2>/dev/null | tr '\n' ' ')" >>"$output/igpu-doors.txt"
     while { [ -e "$door" ] || jls -j "$djail" jid >/dev/null 2>&1; } && [ "$waited" -lt 60 ]; do
         sleep 1
         waited=$((waited + 1))
     done
     kill "$stopped" 2>/dev/null || true
     wait "$stopped" 2>/dev/null || true
-    echo "after $waited s: jail $(jls -j "$djail" jid 2>/dev/null || echo gone), door $(ls -d "$door" 2>/dev/null || echo gone)" >>"$output/igpu-doors.txt"
+    echo "after $waited s: jail $(jls -j "$djail" jid 2>/dev/null || echo gone), doors $(ls "$doors" 2>/dev/null | tr '\n' ' ')" >>"$output/igpu-doors.txt"
+    ! jls -j "$djail" jid >/dev/null 2>&1 || echo "  the app's jail did not end within $waited s of its program being killed" 
     sleep 1
     nc -U -w 3 "$door/aqueduct-gpu.sock" </dev/null >/dev/null 2>&1 && echo "connected after the jail went" >>"$output/igpu-doors.txt"
     check "when the app's jail has gone its door is gone, and the broker has closed it" "gone 0 1 0" \
