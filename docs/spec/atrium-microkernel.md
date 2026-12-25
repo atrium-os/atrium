@@ -1976,6 +1976,16 @@ several cores, and without timeouts or priorities).
   ended first, is not the server's error: the receive half is made all the
   same and the status is the receive's, without the flag (review finding
   C-L-6). A server's loop so needs no case for a caller that has gone.
+- An answer the caller cannot take as it was sent (its capabilities, or words
+  beyond the registers) lets the caller go with the reason (C-K4-1). The
+  server is told: the status is `REPLIED` and `CAPS_KEPT` (bit 33) with no
+  error, and the receive half is not made. Every capability the answer named
+  is in the server's slot still, a gift too; the server deals with that and
+  then makes `Recv`. A server that believed a frame or an endpoint handed over
+  would lose track of it or hand it out twice (as built 2026-12-25, review
+  finding C-IPC-4). The receive is left out, and not made with the flag
+  beside its outcome, because a receive that waits has no status word until a
+  message comes, and that word is the message's.
 - Inside the kernel a `ReplyRecv` whose answer went is a call that was made,
   whatever its receive comes to (as built 2026-12-25, finding C-L-10): the
   answer may have taken lent time from a server that another core runs, and

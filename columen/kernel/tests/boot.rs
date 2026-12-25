@@ -5565,6 +5565,31 @@ mod first_cell {
         );
         assert_eq!(read(&w, mine, buffer::MESSAGE, 5), [91, 92, 63, 64, 65]);
 
+        // The client calls again and takes no capability; the server
+        // answers with one, given away. The client is let go with
+        // the reason, and the server is told that what its answer
+        // carried is its own still, before it receives again
+        // (review finding C-IPC-4): the gift is in its slot.
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
+        assert_eq!(has(&mut w, server), (0, header(6, 0), six));
+        write(
+            &w,
+            theirs,
+            buffer::GIVEN,
+            &[root(spare), Transfer::Give.raw()],
+        );
+        let gift = cap(&w.b, spare).unwrap();
+        assert_eq!(
+            trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 1)),
+            Some(columen_abi::REPLIED | columen_abi::CAPS_KEPT)
+        );
+        assert_eq!(on(&w), Some(server));
+        assert_eq!(cap(&w.b, spare).map(|c| c.object), Some(gift.object));
+        assert_eq!(w.b.kernel.can_run(client), Ok(true));
+        // It was not made to wait: the receive is its own to make.
+        let _ = trap(&mut w, Trap::Recv, (door, reply), &[], (0, 0));
+        assert_eq!(has(&mut w, client).0, error(Error::NotAccepted));
+
         // A long send to the server that waits.
         write(&w, mine, buffer::MESSAGE, &[71]);
         assert_eq!(trap(&mut w, Trap::Send, (door, 0), &six, (7, 0)), Some(0));

@@ -752,7 +752,7 @@ mod hw {
         build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
         build_detile_64kb_2d_spv, build_graphics_pipeline_state_dynamic_vs,
         build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, build_msaa4x_resolve_uint_compute_spv,
+        build_msaa4x_resolve_compute_spv, finite_reg, build_msaa4x_resolve_uint_compute_spv,
         build_ps_user_sgprs_with_push,
         build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
@@ -761,7 +761,7 @@ mod hw {
         copy_image_dst_extent, decode_ext_dyn_state3, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
-        execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
+        charge_blit_budget, execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
         has_push_ring_space, image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
         map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
         pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
@@ -4617,6 +4617,51 @@ mod hw {
         }
     }
 
+    /// A `vkCmdCopyImage` between two multisampled images that copies the
+    /// whole of each region's image: `Some((src_va, dst_va, bytes))`. `None`
+    /// when either image is single-sampled (the ordinary path). Any other
+    /// multisampled copy is refused (the driver records only whole ones).
+    fn msaa_whole_copy(
+        st: &DirectState,
+        src_id: ResourceId,
+        dst_id: ResourceId,
+        cmd: &CopyImageCmd,
+    ) -> Result<Option<(u64, u64, u64)>, String> {
+        let s = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
+        let d = st.targets.get(&dst_id).ok_or("CopyImage unknown dst image")?;
+        if s.samples == 1 && d.samples == 1 {
+            return Ok(None);
+        }
+        let same = s.samples == d.samples
+            && s.width == d.width
+            && s.height == d.height
+            && s.kind.bytes_per_pixel() == d.kind.bytes_per_pixel()
+            && s.sw_mode == d.sw_mode
+            && !s.dcc
+            && !d.dcc
+            && s.layout.one_layer_bytes == d.layout.one_layer_bytes
+            && s.array_layers == 1
+            && d.array_layers == 1;
+        let whole = !cmd.regions.is_empty()
+            && cmd.regions.iter().all(|r| {
+                r.src_offset == [0, 0, 0]
+                    && r.dst_offset == [0, 0, 0]
+                    && r.extent[0] == s.width
+                    && r.extent[1] == s.height
+                    && r.src_subresource.mip_level == 0
+                    && r.dst_subresource.mip_level == 0
+                    && r.src_subresource.base_array_layer == 0
+                    && r.dst_subresource.base_array_layer == 0
+            });
+        if !same || !whole {
+            return Err(format!(
+                "CopyImage between {}x and {}x images is only offered whole, between images of one size and format",
+                s.samples, d.samples
+            ));
+        }
+        Ok(Some((s.gpu_va(), d.gpu_va(), s.layout.one_layer_bytes)))
+    }
+
     fn compile_spirv_to_gir(spirv: &[u8]) -> Result<atrium_gir::Function, String> {
         compile_spirv_to_gir_with_spec(spirv, &[])
     }
@@ -6624,6 +6669,8 @@ mod hw {
             let mut comp_has_work = false;
             let mut comp_flushed = false;
             let mut comp_wrote_image = false;
+            // CPU blit work this submit (direct_wave_a::charge_blit_budget).
+            let mut blit_texels: u64 = 0;
             type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>, bool, bool);
             let mut last_compute_state: Option<ComputeStateKey> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
@@ -7333,15 +7380,9 @@ mod hw {
                             let [c, cl, s] = words_exact::<3>(body, "SetDepthBias")?;
                             (c, cl, s, 0)
                         };
-                        let constant_factor = f32::from_bits(c);
-                        let clamp = f32::from_bits(cl);
-                        let slope_factor = f32::from_bits(s);
-                        if !constant_factor.is_finite()
-                            || !clamp.is_finite()
-                            || !slope_factor.is_finite()
-                        {
-                            return Err("SetDepthBias values must be finite".into());
-                        }
+                        let constant_factor = finite_reg(f32::from_bits(c));
+                        let clamp = finite_reg(f32::from_bits(cl));
+                        let slope_factor = finite_reg(f32::from_bits(s));
                         let representation = match flags & 0x3 {
                             0 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::LeastRepresentableValueFormat,
                             1 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::LeastRepresentableValueForceUnorm,
@@ -7423,9 +7464,7 @@ mod hw {
                     FrameOp::SetBlendConstants => {
                         let cmd =
                             SetBlendConstantsCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        if !cmd.constants.iter().all(|c| c.is_finite()) {
-                            return Err("SetBlendConstants values must be finite".into());
-                        }
+                        let cmd = SetBlendConstantsCmd { constants: cmd.constants.map(finite_reg) };
                         last_dyn_state.blend_constants = Some(cmd.constants);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.blend_constants = Some(cmd.constants);
@@ -9277,6 +9316,17 @@ mod hw {
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
+                        if let Some((src_va, dst_va, bytes)) = msaa_whole_copy(st, src_id, dst_id, &cmd)? {
+                            // Two multisampled images of one size, format
+                            // and layout, copied whole (the only MSAA copy
+                            // the driver records): the footprint byte for byte.
+                            comp_blob.dma_copy(dst_va, src_va, bytes);
+                            comp_has_work = true;
+                            comp_flushed = false;
+                            comp_wrote_image = true;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
+                            continue;
+                        }
                         let (src_kind, src_bpp, src_mips, src_layers, src_depth, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
                             if t.samples != 1 {
@@ -9429,9 +9479,9 @@ mod hw {
                         if src_kind.is_bc() || dst_kind.is_bc() {
                             return Err("Blit does not support block-compressed formats".into());
                         }
-                        if sbpp != dbpp {
-                            return Err("Blit incompatible pixel bpp".into());
-                        }
+                        // Any pair Vulkan allows converts (direct_wave_a::blit_conversion).
+                        let _ = sbpp;
+                        crate::tier3_rdna4::direct_wave_a::blit_conversion(src_kind, dst_kind)?;
                         let src_effective = src_depth.max(src_layers);
                         let dst_effective = dst_depth.max(dst_layers);
                         for reg in &regions {
@@ -9480,6 +9530,10 @@ mod hw {
                                 if dz_min == dz_max || sz0 == sz1 {
                                     continue;
                                 }
+                                // Each destination slice reads one or two
+                                // whole source slices (a 2D source once).
+                                let src_reads = if src_depth == 1 { 1 } else { 2 * u64::from(dz_max - dz_min) };
+                                charge_blit_budget(&mut blit_texels, sw, sh, src_reads, reg, dw_img, dh_img, u64::from(dz_max - dz_min), filter)?;
                                 let cached_2d_src = if src_depth == 1 {
                                     Some(
                                         st.read_target_subresource_rect(
@@ -9578,6 +9632,11 @@ mod hw {
                                 if sz0 > sz1 || dz0 > dz1 || sz1 > 1 || dz1 > 1 {
                                     return Err("Blit 3D Z slice out of range for 2D image".into());
                                 }
+                                if reg.src_layer_count != reg.dst_layer_count {
+                                    return Err("Blit src and dst layer counts differ".into());
+                                }
+                                let n = u64::from(reg.src_layer_count);
+                                charge_blit_budget(&mut blit_texels, sw, sh, n, reg, dw_img, dh_img, n, filter)?;
                                 for layer_off in 0..reg.src_layer_count {
                                     let src_layer = reg.src_base_layer + layer_off;
                                     let dst_layer = reg.dst_base_layer + layer_off;
@@ -15116,6 +15175,90 @@ mod tests {
     }
 
     #[test]
+    fn blit_converts_between_pixel_sizes() {
+        use super::super::direct_wave_a::{blit_conversion, execute_blit_region_pixels_filtered, BlitConversion, ImageBlitRegion};
+        let kind = |vk: u32| super::super::direct_wave_a::vk_format_to_image_kind(vk).unwrap();
+        let (rgba32f, srgb8, rgba8u, rgba16u, rgba8s, d32) = (kind(109), kind(43), kind(41), kind(95), kind(42), kind(126));
+        let reg = |s: i32, d: i32| ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [0, 0, s, s],
+            dst_mip: 0,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, d, d],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
+        };
+        // RGBA32F (16 bytes) to 8-bit sRGB (4 bytes), the game engine's
+        // case: 1.0 and 0.0 exact, linear 0.5 to sRGB 188.
+        let px: Vec<u8> = [1.0f32, 0.0, 0.5, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        for filter in [0, 1] {
+            let (_, _, w, h, out) = execute_blit_region_pixels_filtered(
+                &px, 1, 1, 1, 1, 4, &reg(1, 1), Some(rgba32f), Some(srgb8), filter,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!((w, h), (1, 1));
+            assert_eq!(out, vec![255, 0, 188, 255], "filter {filter}");
+        }
+        // A 2x downscale from 2x2 RGBA32F, filtered, into one sRGB texel.
+        let px4: Vec<u8> = [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let (_, _, _, _, out) = execute_blit_region_pixels_filtered(
+            &px4, 2, 2, 1, 1, 4, &reg(2, 1), Some(rgba32f), Some(srgb8), 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out, vec![188, 188, 188, 255], "the average of the four, 0.5 each");
+        // Integers widen and narrow (saturating) within one signedness.
+        let (_, _, _, _, wide) = execute_blit_region_pixels_filtered(
+            &[1, 2, 255, 4], 1, 1, 1, 1, 8, &reg(1, 1), Some(rgba8u), Some(rgba16u), 0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(wide, vec![1, 0, 2, 0, 255, 0, 4, 0]);
+        let (_, _, _, _, narrow) = execute_blit_region_pixels_filtered(
+            &[0x34, 0x12, 9, 0, 0, 0, 0xff, 0xff], 1, 1, 1, 1, 4, &reg(1, 1), Some(rgba16u), Some(rgba8u), 0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(narrow, vec![255, 9, 0, 255]);
+        // The pairs Vulkan forbids are refused, not copied as bytes.
+        assert_eq!(blit_conversion(rgba32f, srgb8), Ok(BlitConversion::Float));
+        assert!(blit_conversion(rgba8u, rgba8s).is_err());
+        assert!(blit_conversion(rgba8u, srgb8).is_err());
+        assert!(blit_conversion(d32, rgba32f).is_err());
+        assert_eq!(blit_conversion(d32, d32), Ok(BlitConversion::Raw));
+        // The per-submit budget: a 4K full-screen linear blit and an 8192²
+        // mip chain fit; 16384² linear downscales fit twice, not three times.
+        use super::super::direct_wave_a::{charge_blit_budget, BLIT_TEXEL_BUDGET};
+        let mut used = 0;
+        let r = |s: i32, d: i32| ImageBlitRegion { src_bounds: [0, 0, s, s], dst_bounds: [0, 0, d, d], ..reg(1, 1) };
+        charge_blit_budget(&mut used, 3840, 2160, 1, &ImageBlitRegion { dst_bounds: [0, 0, 3840, 2160], ..r(1, 1) }, 3840, 2160, 1, 1).unwrap();
+        let mut used = 0;
+        let mut s = 8192;
+        while s > 1 {
+            charge_blit_budget(&mut used, s as u32, s as u32, 1, &r(s, s / 2), (s / 2) as u32, (s / 2) as u32, 1, 1).unwrap();
+            s /= 2;
+        }
+        assert!(used < BLIT_TEXEL_BUDGET / 5, "{used}");
+        let mut used = 0;
+        // 2^29 each: the budget holds exactly two.
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap();
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap();
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap_err();
+        // A destination rectangle outside the image costs nothing beyond its source read.
+        let mut used = 0;
+        charge_blit_budget(&mut used, 4, 4, 1, &ImageBlitRegion { dst_bounds: [-100, -100, 0, 0], ..r(4, 4) }, 4, 4, 1, 0).unwrap();
+        assert_eq!(used, 16);
+    }
+
+    #[test]
     fn wave21_blit_3d_z_slices_and_copy_image_3d_validation() {
         use super::super::direct_wave_a::{
             blend_blit_z_slices, compute_blit_z_sample, compute_image_footprint,
@@ -16104,17 +16247,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gfx_state.blend_constants, [0.1, 0.2, 0.3, 0.4]);
-        assert!(build_graphics_pipeline_state(
+        // Vulkan puts no range on blend constants: a NaN or an infinity is
+        // valid and reaches the register as 0 or the largest finite float.
+        let odd = build_graphics_pipeline_state(
             0x1_0000,
             0x2_0000,
             &vs_bin,
             &fs_bin,
             &fs_func,
             &Tier2PipelineStateBlob {
-                blend_constants: [f32::NAN, 0.0, 0.0, 1.0],
+                blend_constants: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
                 ..Default::default()
             },
-        ).is_err());
+        )
+        .expect("non-finite blend constants are valid Vulkan");
+        assert_eq!(odd.blend_constants, [0.0, f32::MAX, -f32::MAX, 1.0]);
         assert!(gfx_state.logic_op_enable);
         assert_eq!(gfx_state.logic_op, LogicOp::Xor);
         assert_eq!(gfx_state.blend_attachments[0].src_color_blend_factor, BlendFactor::ConstantColor);

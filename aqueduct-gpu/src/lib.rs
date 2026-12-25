@@ -47,6 +47,7 @@
 #![deny(missing_docs)]
 
 pub mod backends;
+pub mod blit;
 pub mod frame;
 pub mod ids;
 pub mod opcodes;

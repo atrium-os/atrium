@@ -212,19 +212,27 @@ pub(crate) fn depth_bias_representation_from_u8(rep: u8) -> DepthBiasRepresentat
     }
 }
 
+/// A float an app may legally pass as a blend constant or depth bias, made
+/// finite for the hardware register: NaN is 0, an infinity the largest
+/// finite value of its sign. (Vulkan puts no range on these, so refusing
+/// them would fail valid work.)
+pub(crate) fn finite_reg(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else if v.is_infinite() {
+        f32::MAX.copysign(v)
+    } else {
+        v
+    }
+}
+
 pub(crate) fn depth_bias_from_raster(
     r: &aqueduct_gpu::Tier2RasterState,
 ) -> Result<DepthBiasState, String> {
-    if !r.depth_bias_constant_factor.is_finite()
-        || !r.depth_bias_clamp.is_finite()
-        || !r.depth_bias_slope_factor.is_finite()
-    {
-        return Err("non-finite depth_bias state".into());
-    }
     Ok(DepthBiasState {
-        constant_factor: r.depth_bias_constant_factor,
-        clamp: r.depth_bias_clamp,
-        slope_factor: r.depth_bias_slope_factor,
+        constant_factor: finite_reg(r.depth_bias_constant_factor),
+        clamp: finite_reg(r.depth_bias_clamp),
+        slope_factor: finite_reg(r.depth_bias_slope_factor),
         representation: depth_bias_representation_from_u8(r.depth_bias_representation),
         exact: r.depth_bias_exact,
     })
@@ -2703,9 +2711,6 @@ fn build_graphics_pipeline_state_with_kill_opt(
         }
     };
 
-    if !state.blend_constants.iter().all(|c| c.is_finite()) {
-        return Err("non-finite blend_constants".into());
-    }
     let mut gfx_state = GraphicsPipelineState {
         vs_va: 0,
         ps_va,
@@ -2740,7 +2745,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         rasterizer,
         depth_stencil: ds,
         blend_attachments,
-        blend_constants: state.blend_constants,
+        blend_constants: state.blend_constants.map(finite_reg),
         logic_op_enable: state.logic_op_enable,
         logic_op: map_logic_op(state.logic_op),
         sample_count,
@@ -3707,7 +3712,123 @@ fn supports_rgba_texel(kind: DirectImageKind) -> bool {
     )
 }
 
+/// An integer colour format's texel: channels, bytes per channel, signed.
+fn int_texel_layout(kind: DirectImageKind) -> Option<(usize, usize, bool)> {
+    let DirectImageKind::Color { desc_format, .. } = kind else {
+        return None;
+    };
+    use CmdImageFormat as F;
+    Some(match desc_format {
+        F::R8Uint => (1, 1, false),
+        F::R8Sint => (1, 1, true),
+        F::Rg8Uint => (2, 1, false),
+        F::Rg8Sint => (2, 1, true),
+        F::Rgba8Uint => (4, 1, false),
+        F::Rgba8Sint => (4, 1, true),
+        F::R16Uint => (1, 2, false),
+        F::R16Sint => (1, 2, true),
+        F::Rg16Uint => (2, 2, false),
+        F::Rg16Sint => (2, 2, true),
+        F::Rgba16Uint => (4, 2, false),
+        F::Rgba16Sint => (4, 2, true),
+        F::R32Uint => (1, 4, false),
+        F::R32Sint => (1, 4, true),
+        F::Rg32Uint => (2, 4, false),
+        F::Rg32Sint => (2, 4, true),
+        F::Rgba32Uint => (4, 4, false),
+        F::Rgba32Sint => (4, 4, true),
+        _ => return None,
+    })
+}
+
+fn decode_int_texel(src: &[u8], off: usize, (n, w, signed): (usize, usize, bool)) -> Option<[i64; 4]> {
+    let mut out = [0, 0, 0, 1];
+    for (c, o) in out.iter_mut().enumerate().take(n) {
+        let b = src.get(off + c * w..off + (c + 1) * w)?;
+        *o = match (w, signed) {
+            (1, false) => i64::from(b[0]),
+            (1, true) => i64::from(b[0] as i8),
+            (2, false) => i64::from(u16::from_le_bytes([b[0], b[1]])),
+            (2, true) => i64::from(i16::from_le_bytes([b[0], b[1]])),
+            (_, false) => i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            (_, true) => i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        };
+    }
+    Some(out)
+}
+
+/// Each channel clamped to the destination's range (a narrowing blit
+/// saturates rather than wraps).
+fn encode_int_texel(dst: &mut [u8], off: usize, (n, w, signed): (usize, usize, bool), v: [i64; 4]) {
+    for (c, &x) in v.iter().enumerate().take(n) {
+        let bits = 8 * w as u32;
+        let (lo, hi) = if signed {
+            (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+        } else {
+            (0, (1i64 << bits) - 1)
+        };
+        let le = (x.clamp(lo, hi) as u64).to_le_bytes();
+        if let Some(d) = dst.get_mut(off + c * w..off + (c + 1) * w) {
+            d.copy_from_slice(&le[..w]);
+        }
+    }
+}
+
+/// How a blit carries texels from one format to another: byte for byte
+/// (one format), through RGBA floats (normalized and float formats), or
+/// through integers (integer formats of one signedness). `Err` for a pair
+/// Vulkan forbids (integer with non-integer, or a depth/stencil or
+/// block-compressed format with any other).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlitConversion {
+    Raw,
+    Float,
+    Int,
+}
+
+pub(crate) fn blit_conversion(src: DirectImageKind, dst: DirectImageKind) -> Result<BlitConversion, String> {
+    if src == dst {
+        return Ok(BlitConversion::Raw);
+    }
+    if supports_rgba_texel(src) && supports_rgba_texel(dst) {
+        return Ok(BlitConversion::Float);
+    }
+    match (int_texel_layout(src), int_texel_layout(dst)) {
+        (Some(a), Some(b)) if a.2 == b.2 => Ok(BlitConversion::Int),
+        _ => Err(format!("Blit between {src:?} and {dst:?} is not a pair Vulkan allows")),
+    }
+}
+
+pub(crate) use aqueduct_gpu::blit::BLIT_TEXEL_BUDGET;
+
+/// Charge `src_reads` whole `sw`x`sh` source reads and `dst_slices` slices
+/// of `reg`'s destination rectangle (clipped to `dw_img`x`dh_img`) to
+/// `used`; fail past [`BLIT_TEXEL_BUDGET`] (the Vulkan driver refuses such a
+/// command buffer at `vkEndCommandBuffer`; this is the backstop).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn charge_blit_budget(
+    used: &mut u64,
+    sw: u32,
+    sh: u32,
+    src_reads: u64,
+    reg: &ImageBlitRegion,
+    dw_img: u32,
+    dh_img: u32,
+    dst_slices: u64,
+    filter: u32,
+) -> Result<(), String> {
+    use aqueduct_gpu::blit::{blit_clipped_span, blit_texel_cost};
+    let dst = blit_clipped_span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img)
+        * blit_clipped_span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
+    *used = used.saturating_add(blit_texel_cost(sw, sh, src_reads, dst, dst_slices, filter == 1));
+    if *used > BLIT_TEXEL_BUDGET {
+        return Err(format!("Blit work in one submit is over {BLIT_TEXEL_BUDGET} texels"));
+    }
+    Ok(())
+}
+
 /// Blit one region with optional `VK_FILTER_LINEAR` (`filter == 1`) bilinear sampling.
+/// `bpp` is the destination's pixel size; the source's comes from `src_kind`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_blit_region_pixels_filtered(
     src_pixels: &[u8],
@@ -3721,12 +3842,20 @@ pub(crate) fn execute_blit_region_pixels_filtered(
     dst_kind: Option<DirectImageKind>,
     filter: u32,
 ) -> Result<Option<(u32, u32, u32, u32, Vec<u8>)>, String> {
-    if sw == 0 || sh == 0 || dw_img == 0 || dh_img == 0 || bpp == 0 {
+    let sbpp = src_kind.map_or(bpp, |k| k.bytes_per_pixel() as usize);
+    if sw == 0 || sh == 0 || dw_img == 0 || dh_img == 0 || bpp == 0 || sbpp == 0 {
         return Err("Blit zero-sized image or pixel size".into());
+    }
+    let conv = match (src_kind, dst_kind) {
+        (Some(sk), Some(dk)) => blit_conversion(sk, dk)?,
+        _ => BlitConversion::Raw,
+    };
+    if conv == BlitConversion::Raw && sbpp != bpp {
+        return Err("Blit of one format with two pixel sizes".into());
     }
     let expected_src = (sw as usize)
         .checked_mul(sh as usize)
-        .and_then(|n| n.checked_mul(bpp))
+        .and_then(|n| n.checked_mul(sbpp))
         .ok_or("Blit src byte size overflow")?;
     if src_pixels.len() < expected_src {
         return Err("Blit src pixel buffer too short".into());
@@ -3754,7 +3883,9 @@ pub(crate) fn execute_blit_region_pixels_filtered(
         .checked_mul(dh as usize)
         .and_then(|n| n.checked_mul(bpp))
         .ok_or("Blit dst buffer size overflow")?;
-    let mut dst_buf = vec![0u8; dst_bytes];
+    let mut dst_buf = Vec::new();
+    dst_buf.try_reserve_exact(dst_bytes).map_err(|_| format!("Blit cannot allocate {dst_bytes} bytes"))?;
+    dst_buf.resize(dst_bytes, 0);
 
     let linear_kinds = if filter == 1 {
         match (src_kind, dst_kind) {
@@ -3789,10 +3920,10 @@ pub(crate) fn execute_blit_region_pixels_filtered(
                 let x1 = (x0 + 1).min(sw - 1);
                 let tx = (fx - f64::from(x0)) as f32;
 
-                let p00 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x0 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
-                let p10 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x1 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
-                let p01 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x0 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
-                let p11 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x1 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
+                let p00 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x0 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
+                let p10 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x1 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
+                let p01 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x0 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
+                let p11 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x1 as usize)) * sbpp, sk).unwrap_or([0.0; 4]);
                 let mut out = [0.0f32; 4];
                 for c in 0..4 {
                     let top = p00[c] + (p10[c] - p00[c]) * tx;
@@ -3818,9 +3949,22 @@ pub(crate) fn execute_blit_region_pixels_filtered(
                 let dst_x = f64::from(dx0 + dx) + 0.5;
                 let sx_coord = sx0_f + ((dst_x - dx0_f) / dst_x_span) * src_x_span;
                 let sx = sx_coord.floor().clamp(0.0, max_sx) as u32;
-                let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * bpp;
+                let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * sbpp;
                 let d_off = ((dy as usize) * (dw as usize) + (dx as usize)) * bpp;
-                dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]);
+                match (conv, src_kind, dst_kind) {
+                    (BlitConversion::Float, Some(sk), Some(dk)) => {
+                        let t = decode_rgba_texel(src_pixels, s_off, sk).unwrap_or([0.0; 4]);
+                        encode_rgba_texel(&mut dst_buf, d_off, dk, t);
+                    }
+                    (BlitConversion::Int, Some(sk), Some(dk)) => {
+                        let (Some(sl), Some(dl)) = (int_texel_layout(sk), int_texel_layout(dk)) else {
+                            return Err("Blit integer layout missing".into());
+                        };
+                        let t = decode_int_texel(src_pixels, s_off, sl).unwrap_or([0; 4]);
+                        encode_int_texel(&mut dst_buf, d_off, dl, t);
+                    }
+                    _ => dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]),
+                }
             }
         }
     }

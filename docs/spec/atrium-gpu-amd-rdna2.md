@@ -1683,6 +1683,89 @@ bytes, the last two ending one texel into the next block) and 65x33 and
 the channel width in the shader: an integer output the format cannot hold is
 undefined in Vulkan, and the RB clamps it.
 
+`vkCmdBlitImage` converts between any two formats Vulkan lets it join
+(`direct_wave_a::blit_conversion`): one format byte for byte; any two
+normalized or float colour formats through RGBA floats (sRGB encoded and
+decoded, nearest or linear, scaled either way); any two integer formats of
+one signedness through integers, saturating when narrowing. A pair Vulkan
+forbids (integer with non-integer, signed with unsigned, depth or
+block-compressed with another format) is refused. Before this the executor
+refused every blit between pixel sizes ("Blit incompatible pixel bpp") while
+`BLIT_SRC` and `BLIT_DST` were advertised for every colour format, so an app
+blitting RGBA32F to RGBA8 sRGB lost its device; a nearest blit between two
+formats of one size (RGBA8 to BGRA8) copied bytes and swapped channels. The
+blit runs on the CPU in the executor (read the source, convert, write the
+destination), as it did before for one format. `loader_graphics_blit_convert`
+checks RGBA32F to sRGB8 (nearest 1:1 and linear 2:1), RGBA16F to UNORM8
+(nearest 1:2), RGBA8 UINT to RGBA16 UINT, UNORM8 to RGBA32F, and RGBA8
+200x200 to RGBA16F 100x100 linear, both tiled `SW_64KB_R_X` (a tiled image
+is read through the GPU detile and written through the retile path, and
+has one mip and one layer); `BLIT_TIME=1` also times a 1920x1080 RGBA32F
+to sRGB8 blit.
+
+The CPU blit is bounded per submit: `BLIT_TEXEL_BUDGET` = 2^30 texels,
+counting every source texel read (a whole source slice per region and
+layer) and each destination texel written, four times for a linear filter.
+Past it the submit fails. Ordinary work is far below it: a 3840x2160 linear
+blit counts 4 x 10^7, the whole mip chain of an 8192x8192 image built by
+linear blits in one submit 1.8 x 10^8; one 16384x16384 linear 2:1
+downscale counts 2^29. The destination buffer is taken with `try_reserve`,
+so an allocation that fails is an error, not an abort. The blit runs in the
+client's own executor process, under its jail's `memoryuse` (1 GiB) and
+`pcpu` (100) limits from the executor bundle's `[resources]`
+(`require_memory_limit`); it takes no lock shared with another client.
+
+The Vulkan driver checks both rules while recording (`aqueduct_gpu::blit`,
+shared with the executor): a pair Vulkan forbids, or a command buffer whose
+blits pass the budget, records nothing more and `vkEndCommandBuffer`
+answers `VK_ERROR_OUT_OF_HOST_MEMORY` (logged once by name); the device
+stays usable and the command buffer can be begun again. The budget is per
+command buffer, as the executor's is per frame: the driver sends each
+command buffer of a `vkQueueSubmit` (and each resubmission) as its own
+frame, and a secondary's blits are added to the primary that executes it.
+The executor keeps
+both checks as the backstop for a client that skips the driver. Any submit
+the executor refuses is answered `VK_ERROR_DEVICE_LOST` by the driver,
+which Vulkan makes final, so the session then refuses every later submit
+of that client too ("device lost: an earlier submit was refused";
+`session::tests::a_refused_submit_loses_the_device_for_every_later_submit`).
+Depth + stencil formats no longer
+advertise `BLIT_SRC`/`BLIT_DST` (Vulkan requires neither): the blit has no
+aspect and carries the depth plane only.
+
+Six other executor refusals could be reached by work Vulkan allows (or by
+invalid work the driver can catch), and each lost the device. Each is now
+refused where the app can see it, or no longer refused:
+
+- A pipeline whose `rasterizationSamples` the device does not offer (only
+  4x, only with `CAPS_MSAA_4X`) fails `vkCreateGraphicsPipelines`, not the
+  submit that draws with it in a single-sample pass.
+- `vkCmdCopyImage` with a multisampled image runs when it copies the whole
+  of one 4x image to another alike (format, size, usage, one mip and
+  layer): the executor copies the footprint byte for byte
+  (`msaa_whole_copy`). Any other multisampled copy fails the command buffer
+  while recording (`msaa_copy_recordable`). Buffer copies with a
+  multisampled image are invalid in Vulkan and stay refused.
+- No stencil format offers mips (`max_mip_levels` 1 for D16S8, D24S8, D32S8
+  and S8), since the executor copies stencil at mip 0 only.
+- `vkCmdSetPrimitiveTopology` with an adjacency or patch list (they need
+  geometry or tessellation shaders, which are not offered) fails the
+  command buffer while recording; pipelines with them already failed
+  creation.
+- Blend constants and depth bias have no range in Vulkan: a NaN reaches the
+  register as 0 and an infinity as the largest finite float of its sign
+  (`finite_reg`), dynamic and pipeline state alike. Depth bounds must lie in
+  [0, 1]: a non-finite `vkCmdSetDepthBounds` fails the command buffer.
+- A tiled or DCC single-sample image always has a plane format the host
+  upload and readback know (colour tiles only at 4 and 8 bytes a pixel,
+  every depth format is listed), so their "format unsupported" refusals
+  are not reachable from a valid app; the multisampled ones are reached
+  only by the copies above, which are now refused while recording.
+
+Each recording refusal answers `VK_ERROR_OUT_OF_HOST_MEMORY` from
+`vkEndCommandBuffer`, as the blit's do (test in
+`wave5_security_regressions_bounds_leak_rollback_pnext_and_caps`).
+
 #### Pages are mapped NC: the depth test was non-deterministic under UC
 
 Redraws of one still Ludus snapshot differed on gfx1036 by 13 to 276 of
@@ -1782,4 +1865,27 @@ W3 and the Ludus passes within noise).
 5. A client killed during a reset leaves the GPU up for the others, with
    nothing left parked.
 
-Under `inject=0x40`, checks 1 to 4 must fail.
+Under `inject=0x40`, checks 1 to 4 must fail. They do not (see above).
+
+`gl2_selftest` (`rdna2_gl2test.c`, only in a `RDNA2_SELFTEST=yes` build,
+never shipped) moves one page between two VMs inside the kernel, without
+the page allocator. A reads P and is stopped before its fence by a queue
+reset (stale-clean), or fills P and is stopped the same way (dirty); B then
+reads P, with the GL2C request and miss counters around its first read.
+The run is held under `reset_sx` shared with GFX on, one at a time, and
+refused if a GPU reset happened during it. Every fence writes GL2 back and
+invalidates it (`RELEASE_MEM_GCR`, as amdgpu's), so a case that lets A's
+IB finish cannot fail; the first version had that flaw.
+
+On gfx1036 (this firmware), a compute submission that ends at its fence,
+or is stopped by a queue reset, was seen to leave no line of its pages in
+GL2 (gl2_selftest, 3 runs per arm). The kernel's cache upkeep remains
+required, not optional: it is what isolates a page freed while its owner's
+other work still runs, copy-queue work, and host writes between
+submissions, none of which that observation covers.
+([igpu-20261225T162003Z](../igpu-runs/igpu-20261225T162003Z/README.md):
+B read 0/64 and every one of its GL2 requests missed on both arms; the CPU
+saw none of A's dirty fill before the queue reset and all of it after.)
+The next case, the real negative control: A keeps an IB running on a
+second queue that holds lines of P while P is freed and given to B.
+

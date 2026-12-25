@@ -4668,7 +4668,11 @@ Review of 2de36fe (no High). Asked for and built:
     reserves, as it must be: a receiver that runs without a
     reserve has time already), an answered report that
     leaves an answer (found).
-    Capabilities in messages by traps (not reviewed). A
+    Capabilities in messages by traps (**reviewed
+    2026-12-25, of aed2f0aa: closed,** with the limits
+    ordered: two and three in one message first, then an
+    answer that carries one, then deadlines; first of them
+    below). A
     call or a receive of a thread with a message buffer
     that gives or takes capabilities is a trap: the harness
     writes the capabilities given (slot address and how each
@@ -4687,12 +4691,77 @@ Review of 2de36fe (no High). Asked for and built:
     a gift, no slot named, slots read from the wrong words,
     the header's count ignored, owner never accepted, gifts
     always accepted, every kind accepted): 8 of 8 found.
-    Limits: the world has one free slot, so no message
-    there lands two or three capabilities (such calls are
-    made and refused alike); an answer with a capability is
-    not a trap yet (`ReplyRecv` in the harness carries
-    none); the calls wait for ever (no deadline with
-    capabilities).
+    Two and three in one message (not reviewed). The walk
+    makes nothing now: it uses the endpoint and a Reply
+    object the world has in its root CNode, so three slots
+    are free for what travels. Calls give up to three,
+    copies and gifts mixed, now and then one source twice
+    or a page table that is installed (refused by the
+    checks of the handing over itself, after the receiver
+    was asked what it accepts); receives name one to three
+    of the free slots. Counted and asserted: traps after
+    which two more slots hold a capability (23), three (7),
+    calls with two or more refused (381), beside 46 calls
+    and 28 receives that moved any and 43 `NotAccepted`.
+    What a wrong capability delivered would be caught by:
+    after every step each slot is compared between kernel
+    and model for object, kind, rights, badge, birth stamp,
+    zombie, holder, revoker and mapping, and each object
+    for its parent, children and count of capabilities (the
+    derivation is by object; a slot has no parent of its
+    own). A refused call is held to the model's state, which
+    a refusal does not change; the byte-for-byte check of
+    the kernel's memory on a refusal is off in worlds with
+    ready queues, as before. Plants in `hand_over`: only the
+    first item asked whether it is accepted (found), the
+    third item not checked before the first is handed over
+    (found, once the installed table was among the gifts:
+    it had escaped before), one source named twice allowed
+    (found), what each copy adds to an object's count not
+    added up (escaped in the walk, where no object comes
+    near the end of its 32-bit count; I wrote here that only
+    reading held that line, which was wrong: the core's unit
+    test `copies_of_one_object_in_one_message_are_counted_together`
+    sets the count to one below its end and finds the plant,
+    checked 2026-12-25).
+    An answer that carries a capability (not reviewed). The
+    joined model's `ReplyRecv` takes one, copied whole,
+    named by an address looked up after the Reply
+    capability's and before anything is done; by trap where
+    the thread has a buffer to name it in. In the same walk:
+    147 such answers to a caller that waited for one, 30
+    after which another slot held a capability, 100 that let
+    the caller go with an error because it could not take it
+    (C-K4-1: it named no slot, the slot was full, or it does
+    not accept the kind). Plants: the trap drops the
+    answer's capabilities (found); the caller that cannot
+    take is told all is well (found); the answer does not
+    ask what the caller accepts (found).
+    **Reviewed 2026-12-25 (of 64fcd0d7): closed,** with
+    one finding from what was seen while building it:
+    **C-IPC-4 (Low, fixed, not reviewed).** The `ReplyRecv`
+    trap dropped `Answered::WithoutCapabilities`: a server
+    whose answer gave a capability away to a caller that
+    could not take it was not told that it still had it.
+    Now the status is `REPLIED | CAPS_KEPT` (bit 33, the
+    kernel's alone) with no error, and the receive half is
+    not made (a receive that waits has no status word to
+    carry the bit; the reviewer's note assumed `REPLIED`
+    was there in every case, which it is only with this
+    choice). The joined model's `ReplyRecv` asks a copy how
+    the answer goes and leaves the receive out the same
+    way; the lockstep run holds the bit of every trap to
+    that. Boot test: a caller that takes nothing, an answer
+    with a gift, both bits, the gift in the server's slot,
+    the caller has `NotAccepted`. Plants: the bit never
+    said, the receive made all the same, the bit said of
+    every answer: all found. Not checked: the bit after a
+    `ReplyRecv` that waited for other cores (its status is
+    read later; the state is compared).
+    Limits: the calls that carry capabilities wait for ever
+    (no deadline with capabilities, so a queued caller with
+    capabilities that times out is not walked); an answer
+    carries one capability, copied, never a gift.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one
