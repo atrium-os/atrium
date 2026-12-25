@@ -4158,6 +4158,11 @@ mod hw {
                 .collect()
         }
 
+        /// How long a submission waits out the driver's EBUSY, and the
+        /// pause between tries.
+        const SUBMIT_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(70);
+        const SUBMIT_BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
         fn submit_ib(&mut self, dwords: &[u32], engine: u32, require_gfx: bool) -> Result<(), String> {
             if self.device_lost {
                 return Err("RDNA4 direct device lost after prior GPU timeout".into());
@@ -4174,8 +4179,12 @@ mod hw {
             self.next_fence = fence_val;
             let (_, cmd_bo, _) = self.cmd_bo.as_ref().expect("cmd_bo populated");
             let n_dwords = u32::try_from(dwords.len()).map_err(|_| "IB dword count overflow")?;
-            self.vm
-                .submit_multi(
+            // EBUSY is the driver holding this client back for a while (its
+            // app or person caused a reset, or the device is recovering),
+            // not a failure of this work: wait a little longer than the
+            // driver's minute.
+            crate::broker::wait_out_busy(Self::SUBMIT_BUSY_WAIT, Self::SUBMIT_BUSY_PAUSE, || {
+                self.vm.submit_multi(
                     cmd_bo,
                     n_dwords,
                     engine,
@@ -4184,7 +4193,8 @@ mod hw {
                     &[(&*self.sync, fence_val)],
                     SUBMIT_DEADLINE_NS,
                 )
-                .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
+            })
+            .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
             if let Err(e) = self.sync.wait(fence_val, WAIT_TIMEOUT_MS) {
                 self.device_lost = true;
                 return Err(format!("sync.wait failed (device lost): {e}"));

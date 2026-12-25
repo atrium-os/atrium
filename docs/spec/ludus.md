@@ -1273,15 +1273,24 @@ What is still not as it will ship:
 
 - **Minted mode is for the gate only, for now.** Each minted descriptor
   has limits the broker states (1 GiB of buffers, 4 queues, 2 address
-  spaces, 4096 objects), and the gate checks that the driver stops there
-  (`si_quota`) and that a client's command buffer cannot write a
-  privileged register (`si_privreg`). Two things are missing before a
-  shipped service may set `AQUEDUCT_GPU_WORKER_DEVICE=minted`. The broker
-  must pass the client's uid at every mint and refuse minted mode unless
-  the driver reports that it charges a reset to the app that caused it
-  and keeps one account per client jail (`FEAT_RESET_CHARGED`,
-  `FEAT_ACCOUNT_PER_JAIL`; the driver has both from `a4cf2a4f9`). And the
-  driver's charged reset does not yet cover copy queues.
+  spaces, 4096 objects). The broker mints for the client's jail and uid
+  together, and refuses to mint unless the driver reports that it charges
+  a reset to the client that caused it and keeps one account per client
+  jail (`FEAT_RESET_CHARGED`, `FEAT_ACCOUNT_PER_JAIL`). An executor whose
+  submission the driver holds back (`EBUSY`) waits and tries again for up
+  to 70 s; a mint that is held back is refused with that reason. The gate
+  checks that the driver stops at the limits (`si_quota`), that a client's
+  command buffer cannot write a privileged register, and that the reset
+  this costs is charged to that client, whose next queue is refused
+  (`si_privreg` on a minted descriptor: one pass, then `Device busy`).
+  Run at `bba8a86` on the driver of `1356df7cf` (module md5 `0b99997f…`,
+  read inside the guest): 12 host checks, 40 in the guest. That run did
+  not exercise the executor's wait (the driver held nothing back during a
+  play) or the broker's refusal (no older driver was loaded); host tests
+  beside the broker cover both. No shipped
+  service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: the driver should
+  first stop banning an idle neighbour's queue after a reset, and turning
+  it on is the owner's decision.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

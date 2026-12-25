@@ -872,13 +872,16 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-quota" >"$output/igpu-quota.txt" 2>&1 || quota_rc=$?
         check "a minted descriptor stops at the broker's limits" "0 1 1 1" \
             "$quota_rc $(grep -c '^PASS: VMs: 2, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: queues: 4, then EDQUOT' "$output/igpu-quota.txt") $(grep -c '^PASS: 64 MiB BOs: 16, then EDQUOT' "$output/igpu-quota.txt")"
-        # Last, because each attempt resets the graphics engine: a client's
-        # command buffer cannot write a privileged register, also not from
-        # a nested buffer that claims privilege.
+        # Last, because it costs a reset of the graphics engine: a client's
+        # command buffer cannot write a privileged register. The driver
+        # charges that reset to the client, so the probe's second case
+        # (a nested buffer claiming privilege) finds itself held back at
+        # its next queue, which is the other thing checked here; that case
+        # runs in the driver's own check, on the client node.
         priv_rc=0
         timeout 120 bin/gpu-mint-exec 0 "$kit/bin/si-privreg" >"$output/igpu-privreg.txt" 2>&1 || priv_rc=$?
-        check "a client's commands cannot write a privileged register" "0 2 0" \
-            "$priv_rc $(grep -c '^PASS: ' "$output/igpu-privreg.txt") $(grep -c '^FAIL' "$output/igpu-privreg.txt")"
+        check "a client's commands cannot write a privileged register, and the reset is charged to it" "2 1 0 1" \
+            "$priv_rc $(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-privreg.txt") $(grep -c '^FAIL' "$output/igpu-privreg.txt") $(grep -c '^QUEUE_CREATE: Device busy' "$output/igpu-privreg.txt")"
         [ "$GATE_FAILS" = 0 ] || cat "$output/igpu-quota.txt" "$output/igpu-privreg.txt" 2>/dev/null || true
     fi
     check "every worker drew with Atrium's own driver" "$((2 + 2 * launch + mode)) 0" \

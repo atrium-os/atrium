@@ -22,13 +22,14 @@
 //! address spaces and objects ([`ClientLimits`], or
 //! `AQUEDUCT_GPU_CLIENT_LIMITS=BYTES,QUEUES,VMS,OBJECTS`).
 //!
+//! Every mint names the client's uid and its jail, and a driver that does
+//! not report `FEAT_RESET_CHARGED` and `FEAT_ACCOUNT_PER_JAIL` gets no
+//! client: the mint is refused. One person holds at most
+//! [`MAX_WORKERS_PER_UID`] jails' devices at once.
+//!
 //! Minted mode must not be enabled in a shipped service yet; only check
-//! scripts set it. Two things are missing. Here: the broker must pass the
-//! client's uid at every mint (`CLIENT_OWNER_UID`), so that a reset one
-//! person's app causes is charged to that person and not to each of
-//! their jails in turn, and must refuse minted mode unless the driver
-//! reports both `FEAT_RESET_CHARGED` and `FEAT_ACCOUNT_PER_JAIL`. In the
-//! driver: copy queues are not yet covered by the charged reset.
+//! scripts set it: after a reset the driver can still hold back an idle
+//! neighbour's queue.
 //!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
@@ -273,19 +274,81 @@ impl Proc {
 /// A minted GPU device descriptor, closed here once it is passed on.
 pub type Minted = Box<dyn AsRawFd>;
 
+/// What a driver must report before the broker mints from it: it charges
+/// a reset to the client that caused it (bit 5) and keeps one account per
+/// client jail (bit 6).
+pub const ISOLATING_FEATURES: u32 = 1 << 5 | 1 << 6;
+
+/// Whether a driver reporting `features` keeps one client from taking the
+/// GPU from the others. Without either bit there is no minted device.
+pub fn isolates_clients(features: u32) -> Result<(), String> {
+    if features & ISOLATING_FEATURES == ISOLATING_FEATURES {
+        Ok(())
+    } else {
+        Err(format!(
+            "the GPU driver lacks charged resets or per-jail accounts (features {features:#x}): no minted device"
+        ))
+    }
+}
+
+/// Runs `step` until it answers anything but `EBUSY`, pausing between
+/// tries, for at most `wait`. The driver answers `EBUSY` while it holds a
+/// client back after a reset, so that is a wait and not a failure; once
+/// `wait` has passed the `EBUSY` is the answer.
+pub fn wait_out_busy<T>(
+    wait: std::time::Duration,
+    pause: std::time::Duration,
+    mut step: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match step() {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && started.elapsed() < wait => {
+                if !said {
+                    log::warn!("the GPU driver is holding this client back (EBUSY); waiting");
+                    said = true;
+                }
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A GPU device descriptor for one client, from the control node,
-/// accounted to the jail the client runs in (0: the host).
+/// accounted to the jail the client runs in (0: the host), and to the
+/// person `uid`. Refused when the driver does not isolate its clients.
 #[cfg(target_os = "freebsd")]
 pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
-    let gpu = atrium_gpu::amd::GpuCtl::open()
-        .and_then(|ctl| ctl.client_open(jail, 0, 100, atrium_gpu::amd::Quota {
-            system_bytes: limits.bytes,
-            max_queues: limits.queues,
-            max_vms: limits.vms,
-            max_syncobjs: limits.objects,
-            ..Default::default()
-        }))
-        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}")))?;
+    use atrium_gpu::amd::{GpuCtl, Quota, FEAT_ACCOUNT_PER_JAIL, FEAT_RESET_CHARGED};
+    let quota = Quota {
+        system_bytes: limits.bytes,
+        max_queues: limits.queues,
+        max_vms: limits.vms,
+        max_syncobjs: limits.objects,
+        ..Default::default()
+    };
+    // The person is named so that a reset their app causes is charged to
+    // them, not to each of their jails in turn.
+    let gpu = GpuCtl::open().and_then(|ctl| ctl.client_open_owned(jail, Some(uid), 0, 100, quota)).map_err(|e| {
+        if e.raw_os_error() == Some(libc::EBUSY) {
+            // Not retried here: the client is refused and may come back.
+            io::Error::other(format!(
+                "uid {uid}, jail {jail}: the driver is holding this app or person back for up to a minute \
+                 after a reset it caused"))
+        } else {
+            io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}"))
+        }
+    })?;
+    // A driver that does not charge a reset to the app that caused it, or
+    // that keeps limits per descriptor and not per jail, lets one app take
+    // the GPU from everyone: no device from such a driver.
+    let features = gpu.caps()
+        .map_err(|e| io::Error::other(format!("uid {uid}, jail {jail}: reading the driver's features: {e}")))?
+        .features;
+    const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL);
+    isolates_clients(features).map_err(io::Error::other)?;
     log::info!("broker: uid {uid}: device minted for jail {jail} ({limits})");
     Ok(Box::new(gpu))
 }
@@ -442,6 +505,45 @@ fn release(live: &Mutex<HashMap<u32, usize>>, uid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_without_both_isolating_features_gets_no_mint() {
+        assert!(isolates_clients(ISOLATING_FEATURES).is_ok());
+        assert!(isolates_clients(ISOLATING_FEATURES | 0x1f).is_ok());
+        for lacking in [0, 1 << 5, 1 << 6, 0x1f, !ISOLATING_FEATURES] {
+            let refusal = isolates_clients(lacking).unwrap_err();
+            assert!(refusal.contains("no minted device"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_held_back_step_is_tried_again_until_the_driver_lets_go() {
+        use std::time::Duration;
+        let busy = || io::Error::from_raw_os_error(libc::EBUSY);
+        let mut tries = 0;
+        let got = wait_out_busy(Duration::from_secs(5), Duration::from_millis(1), || {
+            tries += 1;
+            if tries < 4 { Err(busy()) } else { Ok(tries) }
+        });
+        assert_eq!(got.unwrap(), 4);
+
+        // Any other error is the answer at once.
+        let mut tries = 0;
+        let got: io::Result<()> = wait_out_busy(Duration::from_secs(5), Duration::from_millis(1), || {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(libc::EDQUOT))
+        });
+        assert_eq!((got.unwrap_err().raw_os_error(), tries), (Some(libc::EDQUOT), 1));
+
+        // The wait is bounded: a driver that never lets go ends as EBUSY.
+        let mut tries = 0;
+        let got: io::Result<()> = wait_out_busy(Duration::from_millis(20), Duration::from_millis(5), || {
+            tries += 1;
+            Err(busy())
+        });
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(libc::EBUSY));
+        assert!((2..=8).contains(&tries), "{tries} tries");
+    }
 
     #[test]
     fn client_limits_are_all_stated_and_never_zero() {
