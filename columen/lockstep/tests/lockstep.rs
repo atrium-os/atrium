@@ -14795,6 +14795,34 @@ fn long_messages_made_as_traps_go_alike_in_both() {
     }
 }
 
+/// Faults where time is lent (kernel spec §4.3a beside §6.2a): the
+/// walk with passive servers, whose threads also fault and report
+/// at the endpoint the servers receive from. A report lends the
+/// faulter's time as a call does; a thread on lent time faults, and
+/// the deadline of the thread that lent it is on the faulter's core
+/// then, never on another.
+#[test]
+fn faults_of_threads_on_lent_time_go_alike_in_both() {
+    deadline_walk(false, true, false, (true, false));
+}
+
+/// The same with reserves: a report met by a handler on its reserve.
+#[test]
+fn faults_met_by_handlers_on_their_reserve_go_alike_in_both() {
+    deadline_walk(false, true, false, (true, true));
+}
+
+/// Both, with every call a trap and every fault through the
+/// kernel's own code for faults.
+#[test]
+fn faults_where_time_is_lent_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(false, true, false, (true, false));
+    deadline_walk(false, true, false, (true, true));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 12, 13, 14].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
 /// The walk with reserves, by traps.
 #[test]
 fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
@@ -14937,6 +14965,14 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // one: at all, through two Reply objects or more, and bound to
     // no thread meanwhile.
     let mut lent = (0u64, 0u64, 0u64);
+    // Faults where time is lent: by a thread on lent time, a report
+    // that lent the faulter's time to its handler, a report met by a
+    // handler on its reserve, a fault while the deadline of the
+    // faulter's lender is armed on another core (never: the deadline
+    // follows the lent time to the core its holder runs on, C-L-5)
+    // and on the faulter's own; and a lender whose deadline ended its
+    // call while a thread on its time waited with a fault report.
+    let mut fault_lent = [0u64; 6];
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -15061,8 +15097,60 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             let rang = there(&w);
             let counts = |w: &World, t: ObjId| w.model.faults_of(t).map(|(_, n)| n);
             let had: Vec<Option<u32>> = revokers.iter().map(|t| counts(&w, *t)).collect();
-            if faults && rng.chance(25) && !w.cored().joined.is_waiting(core) {
+            let runner = w.cored().joined.running(core);
+            // The time each thread has lent that its deadline may
+            // call back, and whether a thread in a fault wait is on
+            // that time or has lent it on.
+            let lender_of = |w: &World, l: ObjId| match w.model.wait_of(l) {
+                Some(Wait::Answering { reply, .. }) => {
+                    w.model.lent_through(reply.0).map(|(sc, _)| sc)
+                }
+                _ => None,
+            };
+            let fault_waits = |w: &World, f: ObjId| {
+                matches!(
+                    w.model.wait_of(f),
+                    Some(Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. })
+                )
+            };
+            let timed_lenders: Vec<ObjId> = w
+                .threads()
+                .into_iter()
+                .filter(|l| {
+                    let Some(sc) = lender_of(&w, *l) else {
+                        return false;
+                    };
+                    let on_it = |f: &ObjId| {
+                        fault_waits(&w, *f)
+                            && (w.model.sched_of(*f) == Some(sc) || lender_of(&w, *f) == Some(sc))
+                    };
+                    w.model.timer_core(*l).is_some()
+                        && !fault_waits(&w, *l)
+                        && w.threads().iter().any(on_it)
+                })
+                .collect();
+            let timed_before = w.cored().seen.timed_out;
+            let on_reserve = |w: &World, t: ObjId| {
+                let sc = w.model.sched_of(t);
+                sc.is_some() && sc == w.model.reserve_of(t)
+            };
+            // A thread on its reserve that receives leaves it as it
+            // meets a report, so it is asked before the step.
+            let reserved = runner.filter(|t| on_reserve(&w, *t));
+            // Where time is lent, a thread on lent time faults more
+            // often than the rest: that is what the walk is for.
+            let on_lent = runner.is_some_and(|t| {
+                let sc = w.model.sched_of(t);
+                sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
+            });
+            let fault_chance = match (passive, on_lent) {
+                (true, true) => 45,
+                (true, false) => 10,
+                _ => 25,
+            };
+            if faults && rng.chance(fault_chance) && !w.cored().joined.is_waiting(core) {
                 let op = match rng.below(40) {
+                    _ if passive && on_lent && rng.chance(80) => Op::Faulted,
                     // A revoke of all the memory, a step at a time:
                     // the thread that began it finds no endpoint to
                     // report a fault at.
@@ -15088,6 +15176,19 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     w.model.faults_of(t)?.0
                 };
                 let had = named(&w).is_some();
+                if let (Op::Faulted, Some(t), true) = (&op, runner, on_lent) {
+                    fault_lent[0] += 1;
+                    // Who lent it, and where their deadlines are.
+                    let sc = w.model.sched_of(t);
+                    let timers: Vec<usize> = w
+                        .threads()
+                        .into_iter()
+                        .filter(|l| lender_of(&w, *l) == sc)
+                        .filter_map(|l| w.model.timer_core(l).map(usize::from))
+                        .collect();
+                    fault_lent[3] += u64::from(timers.iter().any(|k| *k != core));
+                    fault_lent[4] += u64::from(timers.contains(&core));
+                }
                 w.call_on(core, &op);
                 forgot += u64::from(had && named(&w).is_none());
             } else if passive && rng.chance(4) {
@@ -15361,6 +15462,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     _ => {}
                 }
             }
+            if w.cored().seen.timed_out > timed_before {
+                let ended = |l: &&ObjId| w.model.wait_of(**l).is_none();
+                fault_lent[5] += timed_lenders.iter().filter(ended).count() as u64;
+            }
             for (t, was, ran) in waits_before {
                 let is = |x: Option<Wait>, held: bool| match x {
                     Some(Wait::Calling { fault, .. }) => fault && !held,
@@ -15371,6 +15476,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 let (queued, held) = (is(was, false), is(was, true));
                 if queued && is(now, true) {
                     fault.0 += 1;
+                }
+                if !held && is(now, true) {
+                    let Some(Wait::Answering { reply, .. }) = now else {
+                        unreachable!()
+                    };
+                    fault_lent[1] += u64::from(w.model.lent_through(reply.0).is_some());
+                    // Its handler was on its reserve: the thread
+                    // whose receive this step was (one that waits
+                    // to receive is on no reserve).
+                    fault_lent[2] += u64::from(queued && reserved.is_some_and(|h| h != t));
                 }
                 if !held && !queued && is(now, true) {
                     fault.1 += 1;
@@ -15425,6 +15540,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
+    println!("faults where time is lent (on lent time, lent to the handler, handler on its reserve, lender's deadline on another core, on the faulter's, a lender timed out over a fault wait): {fault_lent:?}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
@@ -15441,7 +15557,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             "{lent:?}, moved {moved}, away {away}, behind {behind}, forgotten {forgot_pages}"
         );
     }
-    if only.is_none() && reserves {
+    // (With faults the walk spends its steps on those.)
+    if only.is_none() && reserves && !faults {
         assert!(
             reserve.0 > 0 && reserve.1.iter().all(|n| *n > 0) && lent.0 > 0,
             "{reserve:?} {lent:?}"
@@ -15451,6 +15568,13 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
         assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");
         assert!(heard.3 > 0 && heard.4 > 0 && heard.5 > 0, "{heard:?}");
+    }
+    if only.is_none() && faults && passive {
+        let [on_lent, lent_on, reserved, elsewhere, here, timed] = fault_lent;
+        assert!(on_lent > 0 && lent_on > 0 && here > 0, "{fault_lent:?}");
+        assert!(!reserves || reserved > 0, "{fault_lent:?}");
+        assert_eq!(elsewhere, 0, "{fault_lent:?}");
+        assert!(reserves || timed > 0, "{fault_lent:?}");
     }
     if only.is_none() && faults {
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);

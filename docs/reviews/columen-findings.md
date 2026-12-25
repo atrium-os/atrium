@@ -4618,7 +4618,9 @@ Review of 2de36fe (no High). Asked for and built:
     walk can meet since every capability there has every
     right, is in the directed test (a send through a copy
     that may only receive).
-    Then the faults and `Yield` (not reviewed). A fault of
+    Then the faults and `Yield` (**reviewed 2026-12-25, of
+    effa7d0f: closed,** with faults where time is lent asked
+    for next, below). A fault of
     the walk with faults is reported by the kernel's own
     code for it (`call::faulted`, a page fault with a fixed
     address and error code), and the words a handler
@@ -4636,6 +4638,31 @@ Review of 2de36fe (no High). Asked for and built:
     makes wait for another core would be "unbuilt" in the
     trap code and stop the machine; the walks never met one
     (the harness would panic on it).
+    Faults where time is lent (not reviewed): three walks
+    more, the passive-server walk and the walk with
+    reserves with faults among them, directly and with
+    every call a trap and every fault through
+    `call::faulted`. A thread on lent time faults there more
+    often than the rest. Counted and asserted: faults by a
+    thread on lent time (43 in the passive walk), reports
+    that lent the faulter's time to a handler (25), a report
+    met by a handler on its reserve (1, in the walk with
+    reserves: only a receive that takes the report from the
+    queue can be made on a reserve), lenders whose deadline
+    ended their call while a thread on their time waited
+    with a report (4; 13 with reserves). A fault while the
+    lender's deadline is armed on *another* core is counted
+    and asserted to be nought: the deadline follows the lent
+    time to the core its holder runs on (C-L-5), and a
+    thread that faults is running; it was on the faulter's
+    core all 43 times. Kernel and model agree in every walk,
+    and no report came to the "unbuilt" stop: none was
+    refused or left a record. Plants in the core's waits: a
+    report met at once that lends nothing (found), one met
+    from the queue that lends nothing (found only with
+    reserves, as it must be: a receiver that runs without a
+    reserve has time already), an answered report that
+    leaves an answer (found).
     Owed: capabilities in messages by traps (with narrower
     accepts and named slots beside the model).
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
