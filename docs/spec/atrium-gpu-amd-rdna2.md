@@ -1733,6 +1733,39 @@ Depth + stencil formats no longer
 advertise `BLIT_SRC`/`BLIT_DST` (Vulkan requires neither): the blit has no
 aspect and carries the depth plane only.
 
+Six other executor refusals could be reached by work Vulkan allows (or by
+invalid work the driver can catch), and each lost the device. Each is now
+refused where the app can see it, or no longer refused:
+
+- A pipeline whose `rasterizationSamples` the device does not offer (only
+  4x, only with `CAPS_MSAA_4X`) fails `vkCreateGraphicsPipelines`, not the
+  submit that draws with it in a single-sample pass.
+- `vkCmdCopyImage` with a multisampled image runs when it copies the whole
+  of one 4x image to another alike (format, size, usage, one mip and
+  layer): the executor copies the footprint byte for byte
+  (`msaa_whole_copy`). Any other multisampled copy fails the command buffer
+  while recording (`msaa_copy_recordable`). Buffer copies with a
+  multisampled image are invalid in Vulkan and stay refused.
+- No stencil format offers mips (`max_mip_levels` 1 for D16S8, D24S8, D32S8
+  and S8), since the executor copies stencil at mip 0 only.
+- `vkCmdSetPrimitiveTopology` with an adjacency or patch list (they need
+  geometry or tessellation shaders, which are not offered) fails the
+  command buffer while recording; pipelines with them already failed
+  creation.
+- Blend constants and depth bias have no range in Vulkan: a NaN reaches the
+  register as 0 and an infinity as the largest finite float of its sign
+  (`finite_reg`), dynamic and pipeline state alike. Depth bounds must lie in
+  [0, 1]: a non-finite `vkCmdSetDepthBounds` fails the command buffer.
+- A tiled or DCC single-sample image always has a plane format the host
+  upload and readback know (colour tiles only at 4 and 8 bytes a pixel,
+  every depth format is listed), so their "format unsupported" refusals
+  are not reachable from a valid app; the multisampled ones are reached
+  only by the copies above, which are now refused while recording.
+
+Each recording refusal answers `VK_ERROR_OUT_OF_HOST_MEMORY` from
+`vkEndCommandBuffer`, as the blit's do (test in
+`wave5_security_regressions_bounds_leak_rollback_pnext_and_caps`).
+
 #### Pages are mapped NC: the depth test was non-deterministic under UC
 
 Redraws of one still Ludus snapshot differed on gfx1036 by 13 to 276 of

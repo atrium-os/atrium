@@ -752,7 +752,7 @@ mod hw {
         build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
         build_detile_64kb_2d_spv, build_graphics_pipeline_state_dynamic_vs,
         build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, build_msaa4x_resolve_uint_compute_spv,
+        build_msaa4x_resolve_compute_spv, finite_reg, build_msaa4x_resolve_uint_compute_spv,
         build_ps_user_sgprs_with_push,
         build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
@@ -4617,6 +4617,51 @@ mod hw {
         }
     }
 
+    /// A `vkCmdCopyImage` between two multisampled images that copies the
+    /// whole of each region's image: `Some((src_va, dst_va, bytes))`. `None`
+    /// when either image is single-sampled (the ordinary path). Any other
+    /// multisampled copy is refused (the driver records only whole ones).
+    fn msaa_whole_copy(
+        st: &DirectState,
+        src_id: ResourceId,
+        dst_id: ResourceId,
+        cmd: &CopyImageCmd,
+    ) -> Result<Option<(u64, u64, u64)>, String> {
+        let s = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
+        let d = st.targets.get(&dst_id).ok_or("CopyImage unknown dst image")?;
+        if s.samples == 1 && d.samples == 1 {
+            return Ok(None);
+        }
+        let same = s.samples == d.samples
+            && s.width == d.width
+            && s.height == d.height
+            && s.kind.bytes_per_pixel() == d.kind.bytes_per_pixel()
+            && s.sw_mode == d.sw_mode
+            && !s.dcc
+            && !d.dcc
+            && s.layout.one_layer_bytes == d.layout.one_layer_bytes
+            && s.array_layers == 1
+            && d.array_layers == 1;
+        let whole = !cmd.regions.is_empty()
+            && cmd.regions.iter().all(|r| {
+                r.src_offset == [0, 0, 0]
+                    && r.dst_offset == [0, 0, 0]
+                    && r.extent[0] == s.width
+                    && r.extent[1] == s.height
+                    && r.src_subresource.mip_level == 0
+                    && r.dst_subresource.mip_level == 0
+                    && r.src_subresource.base_array_layer == 0
+                    && r.dst_subresource.base_array_layer == 0
+            });
+        if !same || !whole {
+            return Err(format!(
+                "CopyImage between {}x and {}x images is only offered whole, between images of one size and format",
+                s.samples, d.samples
+            ));
+        }
+        Ok(Some((s.gpu_va(), d.gpu_va(), s.layout.one_layer_bytes)))
+    }
+
     fn compile_spirv_to_gir(spirv: &[u8]) -> Result<atrium_gir::Function, String> {
         compile_spirv_to_gir_with_spec(spirv, &[])
     }
@@ -7335,15 +7380,9 @@ mod hw {
                             let [c, cl, s] = words_exact::<3>(body, "SetDepthBias")?;
                             (c, cl, s, 0)
                         };
-                        let constant_factor = f32::from_bits(c);
-                        let clamp = f32::from_bits(cl);
-                        let slope_factor = f32::from_bits(s);
-                        if !constant_factor.is_finite()
-                            || !clamp.is_finite()
-                            || !slope_factor.is_finite()
-                        {
-                            return Err("SetDepthBias values must be finite".into());
-                        }
+                        let constant_factor = finite_reg(f32::from_bits(c));
+                        let clamp = finite_reg(f32::from_bits(cl));
+                        let slope_factor = finite_reg(f32::from_bits(s));
                         let representation = match flags & 0x3 {
                             0 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::LeastRepresentableValueFormat,
                             1 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::LeastRepresentableValueForceUnorm,
@@ -7425,9 +7464,7 @@ mod hw {
                     FrameOp::SetBlendConstants => {
                         let cmd =
                             SetBlendConstantsCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        if !cmd.constants.iter().all(|c| c.is_finite()) {
-                            return Err("SetBlendConstants values must be finite".into());
-                        }
+                        let cmd = SetBlendConstantsCmd { constants: cmd.constants.map(finite_reg) };
                         last_dyn_state.blend_constants = Some(cmd.constants);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.blend_constants = Some(cmd.constants);
@@ -9279,6 +9316,17 @@ mod hw {
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
+                        if let Some((src_va, dst_va, bytes)) = msaa_whole_copy(st, src_id, dst_id, &cmd)? {
+                            // Two multisampled images of one size, format
+                            // and layout, copied whole (the only MSAA copy
+                            // the driver records): the footprint byte for byte.
+                            comp_blob.dma_copy(dst_va, src_va, bytes);
+                            comp_has_work = true;
+                            comp_flushed = false;
+                            comp_wrote_image = true;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
+                            continue;
+                        }
                         let (src_kind, src_bpp, src_mips, src_layers, src_depth, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
                             if t.samples != 1 {
@@ -16199,17 +16247,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gfx_state.blend_constants, [0.1, 0.2, 0.3, 0.4]);
-        assert!(build_graphics_pipeline_state(
+        // Vulkan puts no range on blend constants: a NaN or an infinity is
+        // valid and reaches the register as 0 or the largest finite float.
+        let odd = build_graphics_pipeline_state(
             0x1_0000,
             0x2_0000,
             &vs_bin,
             &fs_bin,
             &fs_func,
             &Tier2PipelineStateBlob {
-                blend_constants: [f32::NAN, 0.0, 0.0, 1.0],
+                blend_constants: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
                 ..Default::default()
             },
-        ).is_err());
+        )
+        .expect("non-finite blend constants are valid Vulkan");
+        assert_eq!(odd.blend_constants, [0.0, f32::MAX, -f32::MAX, 1.0]);
         assert!(gfx_state.logic_op_enable);
         assert_eq!(gfx_state.logic_op, LogicOp::Xor);
         assert_eq!(gfx_state.blend_attachments[0].src_color_blend_factor, BlendFactor::ConstantColor);

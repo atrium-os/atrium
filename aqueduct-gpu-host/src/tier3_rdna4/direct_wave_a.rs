@@ -212,19 +212,27 @@ pub(crate) fn depth_bias_representation_from_u8(rep: u8) -> DepthBiasRepresentat
     }
 }
 
+/// A float an app may legally pass as a blend constant or depth bias, made
+/// finite for the hardware register: NaN is 0, an infinity the largest
+/// finite value of its sign. (Vulkan puts no range on these, so refusing
+/// them would fail valid work.)
+pub(crate) fn finite_reg(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else if v.is_infinite() {
+        f32::MAX.copysign(v)
+    } else {
+        v
+    }
+}
+
 pub(crate) fn depth_bias_from_raster(
     r: &aqueduct_gpu::Tier2RasterState,
 ) -> Result<DepthBiasState, String> {
-    if !r.depth_bias_constant_factor.is_finite()
-        || !r.depth_bias_clamp.is_finite()
-        || !r.depth_bias_slope_factor.is_finite()
-    {
-        return Err("non-finite depth_bias state".into());
-    }
     Ok(DepthBiasState {
-        constant_factor: r.depth_bias_constant_factor,
-        clamp: r.depth_bias_clamp,
-        slope_factor: r.depth_bias_slope_factor,
+        constant_factor: finite_reg(r.depth_bias_constant_factor),
+        clamp: finite_reg(r.depth_bias_clamp),
+        slope_factor: finite_reg(r.depth_bias_slope_factor),
         representation: depth_bias_representation_from_u8(r.depth_bias_representation),
         exact: r.depth_bias_exact,
     })
@@ -2703,9 +2711,6 @@ fn build_graphics_pipeline_state_with_kill_opt(
         }
     };
 
-    if !state.blend_constants.iter().all(|c| c.is_finite()) {
-        return Err("non-finite blend_constants".into());
-    }
     let mut gfx_state = GraphicsPipelineState {
         vs_va: 0,
         ps_va,
@@ -2740,7 +2745,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         rasterizer,
         depth_stencil: ds,
         blend_attachments,
-        blend_constants: state.blend_constants,
+        blend_constants: state.blend_constants.map(finite_reg),
         logic_op_enable: state.logic_op_enable,
         logic_op: map_logic_op(state.logic_op),
         sample_count,

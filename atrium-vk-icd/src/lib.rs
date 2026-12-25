@@ -5799,7 +5799,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     };
     props.max_mip_levels = if is_3d
         || (is_fg
-            && (matches!(format, Fmt::D32_SFLOAT_S8_UINT)
+            // The executor copies stencil at mip 0 only, so no stencil
+            // format offers mips.
+            && (matches!(format, Fmt::D32_SFLOAT_S8_UINT | Fmt::D24_UNORM_S8_UINT | Fmt::D16_UNORM_S8_UINT | Fmt::S8_UINT)
                 || (matches!(format, Fmt::D16_UNORM | Fmt::D32_SFLOAT)
                     && usage.contains(ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT))))
     {
@@ -9375,6 +9377,14 @@ unsafe fn build_tier2_pipeline_blob(
         let ms = unsafe { &*info.p_multisample_state };
         (ms.rasterization_samples.as_raw()).max(1)
     };
+    // A sample count the device does not offer fails pipeline creation,
+    // rather than every submit that draws with it (which would lose the
+    // device). Only 4x is ever offered, and only with CAPS_MSAA_4X.
+    // SAFETY: `dev` borrows a live AtriumDevice, so its handle is live.
+    let msaa = unsafe { device_extended_caps(dev as *const AtriumDevice as VkDevice) }.msaa_4x;
+    if sample_count != 1 && !(sample_count == 4 && msaa) {
+        return None;
+    }
 
     // SAFETY: `info` is live for this call.
     let color_write_enable_mask = unsafe { extract_color_write_enable_mask(info) }.ok()?;
@@ -11068,6 +11078,14 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveTopology(
     ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
+    // Adjacency and patch lists need geometry or tessellation shaders, which
+    // the device does not offer; the executor refuses them, so fail the
+    // command buffer here instead of the device.
+    if topology > ash::vk::PrimitiveTopology::TRIANGLE_FAN.as_raw() as u32 {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let body = topology.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveTopology, &body);
     })
@@ -11145,6 +11163,14 @@ pub unsafe extern "C" fn vkCmdSetDepthBounds(
 ) {
     ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    // Depth bounds must lie in [0, 1] (no VK_EXT_depth_range_unrestricted);
+    // a NaN or an infinity is invalid usage the executor refuses, so fail
+    // the command buffer here instead of the device.
+    if !min_depth.is_finite() || !max_depth.is_finite() {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&min_depth.to_le_bytes());
     body[4..8].copy_from_slice(&max_depth.to_le_bytes());
@@ -18010,6 +18036,11 @@ pub unsafe extern "C" fn vkCmdCopyImage(
             regions.push(region);
         }
     }
+    if !msaa_copy_recordable(cb, src_image, dst_image, regions.as_slice()) {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let _ = cb.frame.push_copy_image(&aqueduct_gpu::CopyImageCmd {
         src_image_id: src_id,
         dst_image_id: dst_id,
@@ -18018,6 +18049,57 @@ pub unsafe extern "C" fn vkCmdCopyImage(
         regions,
     });
     })
+}
+
+/// A `vkCmdCopyImage` the executor can run: any copy between single-sampled
+/// images, and between multisampled ones only a whole-image copy of one
+/// format, size, sample count and usage, one layer and mip (the footprint
+/// byte for byte). Anything else with a multisampled image is refused here,
+/// so `vkEndCommandBuffer` fails rather than the device. Unknown images are
+/// left to the executor.
+fn msaa_copy_recordable(
+    cb: &AtriumCommandBuffer,
+    src_image: u64,
+    dst_image: u64,
+    regions: &[aqueduct_gpu::ImageCopyRegion],
+) -> bool {
+    if cb.device.is_null() {
+        return true;
+    }
+    // SAFETY: `cb.device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let Ok(imgs) = dev.images.lock() else { return true };
+    let (Some(s), Some(d)) = (imgs.get(&src_image), imgs.get(&dst_image)) else {
+        return true;
+    };
+    if s.samples <= 1 && d.samples <= 1 {
+        return true;
+    }
+    let same = s.samples == d.samples
+        && s.format == d.format
+        && s.usage == d.usage
+        && (s.width, s.height) == (d.width, d.height)
+        && s.array_layers == 1
+        && d.array_layers == 1
+        && s.mip_levels == 1
+        && d.mip_levels == 1;
+    let whole = !regions.is_empty()
+        && regions.iter().all(|r| {
+            r.src_offset == [0, 0, 0]
+                && r.dst_offset == [0, 0, 0]
+                && r.extent[0] == s.width
+                && r.extent[1] == s.height
+        });
+    if !(same && whole) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!(
+                "atrium-vk-icd: vkCmdCopyImage with a multisampled image is offered only whole, between two images alike; \
+                 the command buffer fails with VK_ERROR_OUT_OF_HOST_MEMORY"
+            )
+        });
+    }
+    same && whole
 }
 
 fn log_once_blit(why: &str) {
@@ -22072,7 +22154,7 @@ pub unsafe extern "C" fn vkCmdCopyImage2(
     let raw_regions = unsafe {
         std::slice::from_raw_parts(info.p_regions, info.region_count as usize)
     };
-    let regions = raw_regions
+    let regions: Vec<aqueduct_gpu::ImageCopyRegion> = raw_regions
         .iter()
         .map(|r| aqueduct_gpu::ImageCopyRegion {
             src_subresource: aqueduct_gpu::ImageSubresourceLayers {
@@ -22092,6 +22174,11 @@ pub unsafe extern "C" fn vkCmdCopyImage2(
             extent: [r.extent.width, r.extent.height, r.extent.depth],
         })
         .collect();
+    if !msaa_copy_recordable(cb, src_handle, dst_handle, &regions[..]) {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let _ = cb.frame.push_copy_image(&aqueduct_gpu::CopyImageCmd {
         src_image_id: src_id,
         dst_image_id: dst_id,
@@ -32033,6 +32120,62 @@ devices: Vec::new(),
             assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
             let d = &*(dev as *const AtriumDevice);
             for img in [uint8, unorm8, f32img, srgb] {
+                d.images.lock().unwrap().remove(&img);
+            }
+        }
+
+        // Steps the executor would refuse (and so lose the device) fail the
+        // command buffer instead: a multisampled copy that is not whole, a
+        // topology the device does not offer, non-finite depth bounds. A
+        // whole copy between two alike 4x images records.
+        let ms = |side: u32| -> u64 {
+            let h = mk(vk::Format::R8G8B8A8_UNORM, side);
+            // SAFETY: `dev` is a live AtriumDevice.
+            let d = unsafe { &*(dev as *const AtriumDevice) };
+            d.images.lock().unwrap().get_mut(&h).unwrap().samples = 4;
+            h
+        };
+        let (ms_a, ms_b, ms_small) = (ms(64), ms(64), ms(32));
+        let copy = |x: i32, w: u32| aqueduct_gpu::ImageCopyRegion {
+            src_subresource: aqueduct_gpu::ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            src_offset: [x, 0, 0],
+            dst_subresource: aqueduct_gpu::ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            dst_offset: [x, 0, 0],
+            extent: [w, 64, 1],
+        };
+        let raw = |r: aqueduct_gpu::ImageCopyRegion| -> [u8; 68] {
+            let mut b = [0u8; 68];
+            b.copy_from_slice(&r.to_bytes());
+            b
+        };
+        let whole = [raw(copy(0, 64))];
+        let part = [raw(copy(16, 32))];
+        // SAFETY: `cb` is a live command buffer and every region array is valid.
+        unsafe {
+            for (src, dst, region, ok) in [
+                (ms_a, ms_b, whole.as_ptr(), true),
+                (ms_a, ms_b, part.as_ptr(), false),
+                (ms_a, ms_small, whole.as_ptr(), false),
+            ] {
+                assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+                vkCmdCopyImage(cb, src, 6, dst, 7, 1, region.cast());
+                let want = if ok { VK_SUCCESS } else { vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw() };
+                assert_eq!(vkEndCommandBuffer(cb), want, "multisampled copy, whole: {ok}");
+            }
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetPrimitiveTopology(cb, vk::PrimitiveTopology::TRIANGLE_FAN.as_raw() as u32);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetPrimitiveTopology(cb, vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY.as_raw() as u32);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetDepthBounds(cb, 0.0, f32::NAN);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetDepthBounds(cb, 0.0, 1.0);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            let d = &*(dev as *const AtriumDevice);
+            for img in [ms_a, ms_b, ms_small] {
                 d.images.lock().unwrap().remove(&img);
             }
         }
