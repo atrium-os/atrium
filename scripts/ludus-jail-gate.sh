@@ -339,6 +339,10 @@ if [ "$own" = 1 ]; then
         install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-direct-worker"
         manifest "$tree" "$gpu_direct" "GPU executor on the device (one per app)" aqueduct-gpu-direct-worker 1G "" 100
         printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
+        # Its system call class: a renderer's, and the GPU client's ioctls.
+        grep -q '^\[sysfil\.profiles\.gpu-device-executor\]' /etc/atrium/jaild.policy.toml ||
+            gate_abort "this guest's jaild policy has no gpu-device-executor class"
+        printf '\n[capabilities]\nsyscalls = "gpu-device-executor"\n' >>"$tree/atrium.toml"
         seal "$tree" "$gpu_direct" aqueduct-gpu-direct-worker aqueduct-gpu-host
     fi
     [ "$(id -u _aqueduct-gpu 2>/dev/null)" = 65014 ] && [ "$(id -u _aqueduct-gpu-app 2>/dev/null)" = 65015 ] ||

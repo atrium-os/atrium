@@ -124,9 +124,11 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     (cd "$root/ludus-gate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
         >"$evidence/build-ludus-gate.log" 2>&1 || gate_abort "ludus-gate did not cross-build"
     mkdir "$stage/jail" "$stage/jail/bin"
-    # The system call class of the CPU executor, for a guest whose image
-    # is older than the class.
-    awk '/^\[sysfil\.profiles\.gpu-executor\]/ { on = 1 } on && /^$/ { exit } on' "$root/etc/jaild.policy.toml" >"$stage/jail/gpu-executor.profile"
+    # The system call classes of the GPU executors, for a guest whose
+    # image is older than they are.
+    awk '/^\[sysfil\.profiles\.(gpu-executor|gpu-client|gpu-device-executor)\]/ { on = 1; print "" } on && /^$/ { on = 0 } on' \
+        "$root/etc/jaild.policy.toml" >"$stage/jail/gpu-executor.profile"
+    [ "$(grep -c '^\[sysfil' "$stage/jail/gpu-executor.profile")" = 3 ]
     test -s "$stage/jail/gpu-executor.profile"
     # With the GPU in the guest, the tree's launch broker too: the image's
     # may be older than a worker rule's descriptors.
@@ -240,8 +242,8 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         vssh 'pciconf -lv | grep -B1 -A3 -i "display\|vga"' >"$evidence/igpu-pci.txt" 2>&1 || true
         # An image older than the CPU executor's system call class gets it
         # from the tree; jaild reads it when the guest comes back.
-        vssh 'grep -q "^\[sysfil\.profiles\.gpu-executor\]" /etc/atrium/jaild.policy.toml || { echo; cat; } >>/etc/atrium/jaild.policy.toml' \
-            <"$stage/jail/gpu-executor.profile" || gate_abort "the guest's jaild policy could not be given the gpu-executor class"
+        vssh 'grep -q "^\[sysfil\.profiles\.gpu-" /etc/atrium/jaild.policy.toml || cat >>/etc/atrium/jaild.policy.toml' \
+            <"$stage/jail/gpu-executor.profile" || gate_abort "the guest's jaild policy could not be given the GPU executors' classes"
         vssh 'nextboot -k kernel.atrium >/dev/null && (sleep 1; reboot) >/dev/null 2>&1 &' >/dev/null 2>&1 || true
         sleep 20
         tries=0
