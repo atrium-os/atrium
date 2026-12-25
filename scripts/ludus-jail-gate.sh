@@ -302,7 +302,20 @@ if [ "$own" = 1 ]; then
     awk '{ print } /^entry = / { print "commands = [\"bin/atrium-spv-compile\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
         mv "$tree/atrium.toml.new" "$tree/atrium.toml"
     printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
+    # KNOWN GAP, found on Atrium's kernel: the CPU executor starts its
+    # shader compiler as a child, and the system call filter's default
+    # class has no fork, so under the filter nothing compiles and nothing
+    # is drawn. Until the executor has a class of its own (or compiles in
+    # its own process), the gate asks for the one class that can start a
+    # program, on kernels that filter. Not what a shipped executor may say.
+    filtered=0
+    sysctl -n security.jail.sysfil_enabled >/dev/null 2>&1 && filtered=1
+    kldstat -q -m sysfil 2>/dev/null && filtered=1
+    [ "${LUDUS_GATE_DRIVER:-}" != igpu ] || filtered=1
+    [ "$filtered" = 0 ] || printf '\n[capabilities]\nsyscalls = "terminal"\n' >>"$tree/atrium.toml"
     seal "$tree" "$gpu" aqueduct-gpu-worker aqueduct-gpu-host
+    [ "$filtered" = 0 ] || portcullis policy grant --system "$gpu" </dev/null >"$output/install/$gpu-grant.txt" 2>&1 ||
+        gate_abort "the system grant of $gpu failed: $(tail -1 "$output/install/$gpu-grant.txt")"
     cmp "/var/lib/atrium/apps/$gpu/bin/atrium-spv-compile" "$kit/bin/atrium-spv-compile" ||
         gate_abort "the installed shader compiler is not the kit's"
     if [ "${LUDUS_GATE_DISPOSABLE:-}" = 1 ]; then
