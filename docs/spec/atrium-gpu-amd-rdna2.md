@@ -1430,7 +1430,10 @@ and GLC on returning atomics (`tests/gfx1036.rs`, LLVM agrees);
 store and an atomic add (and passes on host RADV as its control). The
 shadow examples sample D32_SFLOAT (a format with
 `SAMPLED_IMAGE_DEPTH_COMPARISON`), and pass; their texture is a uniform
-0.5, so a per-texel D32 upload check is still owed. lod and mipmap had
+0.5; `loader_compute_depth_upload` checks the swizzle itself: a 200x136
+D32 upload (four 64 KiB tiles), a different exact value per texel, reads
+back 27200/27200 both by `texelFetch` and by copy (`igpu-20261225T101917Z`;
+host RADV as its control). lod and mipmap had
 `maxLod = 0`: Vulkan clamps every LOD to `[minLod, maxLod]`, so level 0 was
 right, and the old software renderer, which ignored the clamp, had hidden
 it (it now clamps; `loader_graphics_lod_clamp` keeps a `maxLod = 0` case).

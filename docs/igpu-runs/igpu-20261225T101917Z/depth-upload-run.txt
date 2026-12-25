@@ -1,0 +1,16 @@
+loader_compute_depth_upload | exit 0 | PASS: a 200x136 D32 upload reads back exactly, by texelFetch and by copy
+unloaded
+shader texelFetch: 27200 of 27200 texels exact
+copy to buffer: 27200 of 27200 texels exact
+PASS: a 200x136 D32 upload reads back exactly, by texelFetch and by copy
+53
+loader_graphics_fragdepth | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (reso
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: val
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource 
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: v
+loader_graphics_stencil | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resour
+loader_graphics_stencil_dynamic | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200
+loader_smoke | exit 0 | 
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+a09c7c6ba2e7d8131f48afab67f41cfd
