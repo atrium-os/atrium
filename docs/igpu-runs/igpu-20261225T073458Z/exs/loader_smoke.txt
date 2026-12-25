@@ -1,0 +1,8 @@
+ash::Entry::load           -> OK
+vkCreateInstance           -> OK (0x3d02e5017000)
+vkEnumeratePhysicalDevices -> OK, 1 device(s)
+  device[0] = "atrium-vk-icd (amd:4150)", api = 0x00403000
+vkCreateDevice             -> OK
+trivial compute SPIR-V:    140 bytes (35 words)
+vkCreateShaderModule       -> OK (0x1)
+done.

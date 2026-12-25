@@ -18,6 +18,9 @@
 #include "../atrium_gpu_amd_abi.h"
 
 #include <sys/conf.h>
+#include <sys/fcntl.h>
+#include <sys/file.h>
+#include <sys/ucred.h>
 #include <sys/sx.h>
 #include <sys/taskqueue.h>
 
@@ -70,6 +73,15 @@ int
 rdna2_fe_priv_driver(void)
 {
 	return (priv_check(curthread, PRIV_DRIVER));
+}
+
+int
+rdna2_fe_caller_opened_rw(void)
+{
+	struct file *fp = curthread->td_fpop;
+
+	return (fp != NULL && (fp->f_flag & FWRITE) != 0 &&
+	    fp->f_cred->cr_ruid == curthread->td_ucred->cr_ruid);
 }
 
 void *

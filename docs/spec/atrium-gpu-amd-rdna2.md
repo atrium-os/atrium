@@ -1245,7 +1245,28 @@ whatever fails.
 **The control node and minted clients.** Next to the client node, the
 module makes `/dev/atrium-gpuNctl`, root 0600, and checks `PRIV_DRIVER`
 on every call, so a ctl fd passed to an unprivileged process carries
-nothing. It serves `CLIENT_OPEN`. The answer is a minted device fd (a
+nothing. It serves `CLIENT_OPEN`, which is also allowed without
+`PRIV_DRIVER` to the uid that opened the node for writing, so a non-root
+broker that owns the node (a devfs rule) can mint (ABI §4.1). Checked on the
+iGPU (docs/igpu-runs/igpu-20261225T073458Z, `ctl2.sh`): with the old module
+the owner `nobody` got `EPERM` on mint; with the new one it mints and still
+gets `EPERM` on reset, a fd root opened and passed to uid 65533 mints
+nothing, and a non-owner can't open the node. Gate 10/10 and Ludus both runs
+on the new module. RDNA4 has the same rule (rs/ioctl.rs `may_mint`), built,
+not run on the R9700.
+
+**The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
+the RT gate, benches and traces) through the Khronos loader on the iGPU, one
+broker (`exs.sh`, logs in igpu-20261225T073458Z/exs): 35 pass. Refused with
+an error (9): mip or array images (array, cube, lod, mipmap), stencil,
+pixel-shader depth export (fragdepth), `PrimitiveId` in a fragment shader,
+16-bit ALU (half), 4x MSAA (msaa; already withheld, the example doesn't
+check). Wrong output with no error (13), the real bugs: cull, cull_dynamic,
+frontface, depth_bias, depth_cmp, depth_dynamic, lines, linestrip, points,
+pcf, shadow, shadow_cmp, stencil_dynamic. They point at rasterizer and
+depth state the gfx10 render-pass builder doesn't program yet, primitive
+types other than triangles, and the sampler's depth compare. No GPU reset
+during the sweep. The answer is a minted device fd (a
 `ClientFile`) that takes exactly the client node's calls. It counts as an
 open object, so the module will not detach under it. This is what the
 broker's `GpuCtl::client_open` hands a jailed executor as

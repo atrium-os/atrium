@@ -1,0 +1,4 @@
+bootstrap                          -> OK
+pixel(3,3) = [255, 51, 51, 255] (want [255, 51, 51, 255])
+pixel(5,5) = [255, 51, 51, 255] (want [255, 51, 51, 255])
+PASS: both indexed triangles rendered + pixels reached the client

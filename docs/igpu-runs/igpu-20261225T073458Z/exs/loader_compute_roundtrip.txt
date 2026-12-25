@@ -1,0 +1,12 @@
+ash::Entry::load                  -> OK
+vkCreateInstance                  -> OK
+vkEnumeratePhysicalDevices        -> OK, picked device[0]
+vkCreateDevice / GetDeviceQueue   -> OK
+vkCreate/Bind Buffer + Memory     -> OK (size=4)
+seed buffer (1 slots) with 0xdeadbeef -> OK
+descriptor set layout/pool/update -> OK (1 binding(s))
+vkCreateShaderModule              -> OK (rspirv SPIR-V, 380 bytes)
+vkCreateComputePipelines          -> OK
+dispatch(1,1,1) + WaitIdle        -> OK
+ssbo[0] after dispatch+invalidate -> 0x0000002a (want 0x0000002a)
+PASS: full compute round-trip through the Khronos loader

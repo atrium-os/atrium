@@ -1,0 +1,3 @@
+bootstrap                          -> OK
+pixel(4,4) = (255,128,0,255)  (want ~255,128,0,255 from A2B10G10R10)
+PASS: A2B10G10R10_UNORM_PACK32 vertex colour unpacked + normalised

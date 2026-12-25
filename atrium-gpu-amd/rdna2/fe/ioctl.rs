@@ -160,11 +160,14 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
     _fflag: c_int,
     _td: *mut thread,
 ) -> c_int {
-    // The node is root 0600, but an open fd can be passed on: every call checks the
-    // caller, so a ctl fd handed to an unprivileged process carries nothing.
-    // SAFETY: plain call on curthread.
+    // An open fd can be passed on: every call checks the caller, so a ctl fd handed
+    // to another process carries nothing (ABI §4.1). Minting a client is the
+    // broker's, the node's owner: the uid that opened this fd for writing (devfs
+    // checked it against the node's owner and mode then) may CLIENT_OPEN. Every
+    // other control call needs PRIV_DRIVER.
+    // SAFETY: plain calls on curthread.
     let e = unsafe { sys::rdna2_fe_priv_driver() };
-    if e != 0 {
+    if e != 0 && !(cmd == sys::RDNA2_RS_IOC_CLIENT_OPEN && unsafe { sys::rdna2_fe_caller_opened_rw() } != 0) {
         return e;
     }
     // SAFETY: a cdev this module made (si_drv1 is the softc).
