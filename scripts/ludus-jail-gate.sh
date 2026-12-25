@@ -827,11 +827,14 @@ if [ "$launch" = 1 ]; then
         printf '320 180 40 320\n' >"$tree/window"
         # The game commits a frame only when something moved, and plays as
         # fast as its frames are drawn: the ball is kept rolling to and
-        # fro for all 2400 frames, about half a minute of drawing.
-        awk 'BEGIN { for (f = 60; f + 240 <= 2400; f += 240) {
+        # fro for all its frames. Twelve thousand: half a minute at the
+        # 2.5 ms a frame of a small shadow map, so that the reset, which
+        # comes some seconds in, still finds it playing.
+        reset_frames=12000
+        awk -v frames="$reset_frames" 'BEGIN { for (f = 60; f + 240 <= frames; f += 240) {
                  print f, "press right"; print f + 120, "release right"
                  print f + 120, "press left"; print f + 240, "release left" }
-             print 2400, "end" }' >"$tree/autoplay"
+             print frames, "end" }' >"$tree/autoplay"
         manifest "$tree" "$game_r" "Ludus yard r" yard 256M fresco-socket
         printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
         seal "$tree" "$game_r" yard ludus-yard
@@ -1114,7 +1117,7 @@ POLICY
         reset_rc=0
         /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
-            timeout 300 /usr/local/bin/portcullis launch "$game_r" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
+            timeout 480 /usr/local/bin/portcullis launch "$game_r" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
         played=$!
         waited=0
         while [ "$(grep -c 'device minted for jail' "$broker_log" || true)" -le "$minted_before" ] &&
@@ -1271,7 +1274,7 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         check "a reset charged to the game came while it was playing, and the executor was held back" "1 1 1 1" \
             "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'play alive 1' "$output/igpu-reset.txt" || true) $(grep -c "charged to jail ${account%%:*} .*uid ${account##*:}:" "$output/igpu-reset-dmesg-end.txt" || true) $(grep -c 'holding this client back' "$broker_log" | awk '{ print ($1 >= 1) }')"
         check "the executor waited the hold out, drew again, and the play ended with every frame shown" "0 1 1 1" \
-            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk '$1 == "commits" { print ($2 >= 2400) }' "$output/launch-reset.txt")"
+            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk -v frames="$reset_frames" '$1 == "commits" { print ($2 >= frames) }' "$output/launch-reset.txt")"
         [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-reset.txt" "$output/igpu-reset-mints.txt" "$output/igpu-reset-dmesg.txt"; tail -12 "$output/launch-reset.txt"; } 2>/dev/null || true
         # A descriptor minted with the broker's limits is held to them:
         # address spaces, queues and buffers each stop at the limit.
@@ -1312,6 +1315,12 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
     if [ -n "${big:-}" ]; then
         # After every counted play, so that none of them shares the screen
         # or the driver with it.
+        # A reset that came after its play had ended leaves the driver
+        # holding the worker's user back for a minute from then.
+        if grep -q 'play alive 0' "$output/igpu-reset.txt" 2>/dev/null; then
+            echo "LUDUS_GATE big-play: waiting 65 s for the driver's hold to end"
+            sleep 65
+        fi
         # The counted plays' limend has been stopped; this play has its own.
         rm -f /atrium/sockets/limen/limend.sock
         daemon -f -u _limen -o "$display/limend-big.log" /usr/bin/env \
