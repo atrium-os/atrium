@@ -17,6 +17,7 @@
  * KM ring, TMR, microcode and RLC autoload (rdna2_psp.c).
  */
 #include "rdna2.h"
+#include "rdna2_fe.h"
 #include "rdna2_gc.h"
 
 #include <sys/sysctl.h>
@@ -338,6 +339,21 @@ power_sample_sysctl(SYSCTL_HANDLER_ARGS)
  * sysctl dev.atrium_gpu_amd_rdna2.N.recover: write 1, and the client
  * node's service task resets GFX under the open clients (rdna2_recover.c).
  */
+/* gl2_selftest: write 1 to run rdna2_gl2test.c (root; client node on). */
+static int
+gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v = 0, err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL || v == 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	return (rdna2_gl2_selftest(sc));
+}
+
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -526,6 +542,11 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gl2_selftest", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    gl2_selftest_sysctl, "I", "write 1: move a written page between "
+	    "two VMs and count what GL2 kept (EIO: something was)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_probe", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
