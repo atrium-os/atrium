@@ -4,10 +4,11 @@
 //! Each layer starts with its own bytes (a buffer copy). Then a pass with a
 //! load-op clear and no draws, through either:
 //!   - a 2D view of layer 2 (framebuffer of 1 layer), or
-//!   - a 2D-array view of layers 1 and 2 (framebuffer of 2 layers),
+//!   - a 2D-array view of layers 1 and 2 (framebuffer of 2 layers), or
+//!   - a 2D-array view of layers 0 and 1 (framebuffer of 2 layers),
 //! begun with a render pass object or with dynamic rendering, on an RGBA8
 //! colour image and on a D32 depth image; each once with no draws and once
-//! with a full-screen triangle drawn after the clear: sixteen cases. Every
+//! with a full-screen triangle drawn after the clear: 24 cases. Every
 //! texel of every layer is read back: the view's first layer holds the draw
 //! (when there is one), its other layers the clear value, and the rest of
 //! the image its own bytes.
@@ -194,7 +195,7 @@ fn main() -> std::process::ExitCode {
         for draw in [false, true] {
             for depth in [false, true] {
                 for start in [Start::RenderPass, Start::Dynamic] {
-                    for (base, count) in [(2, 1), (1, 2)] {
+                    for (base, count) in [(2, 1), (1, 2), (0, 2)] {
                         cases.push(Case { depth, draw, start, base, count });
                     }
                 }
