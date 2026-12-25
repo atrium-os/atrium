@@ -4181,12 +4181,10 @@ mod hw {
             let n_dwords = u32::try_from(dwords.len()).map_err(|_| "IB dword count overflow")?;
             // EBUSY is the driver holding this client back for a while (its
             // app or person caused a reset, or the device is recovering),
-            // not a failure of this work: wait and try again, for a little
-            // longer than the driver's minute.
-            let started = std::time::Instant::now();
-            let mut said = false;
-            loop {
-                match self.vm.submit_multi(
+            // not a failure of this work: wait a little longer than the
+            // driver's minute.
+            crate::broker::wait_out_busy(Self::SUBMIT_BUSY_WAIT, Self::SUBMIT_BUSY_PAUSE, || {
+                self.vm.submit_multi(
                     cmd_bo,
                     n_dwords,
                     engine,
@@ -4194,18 +4192,9 @@ mod hw {
                     &[],
                     &[(&*self.sync, fence_val)],
                     SUBMIT_DEADLINE_NS,
-                ) {
-                    Ok(_) => break,
-                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) && started.elapsed() < Self::SUBMIT_BUSY_WAIT => {
-                        if !said {
-                            log::warn!("rdna4-direct: the driver is holding submissions back (EBUSY); waiting");
-                            said = true;
-                        }
-                        std::thread::sleep(Self::SUBMIT_BUSY_PAUSE);
-                    }
-                    Err(e) => return Err(format!("vm.submit_multi failed: {e}")),
-                }
-            }
+                )
+            })
+            .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
             if let Err(e) = self.sync.wait(fence_val, WAIT_TIMEOUT_MS) {
                 self.device_lost = true;
                 return Err(format!("sync.wait failed (device lost): {e}"));
