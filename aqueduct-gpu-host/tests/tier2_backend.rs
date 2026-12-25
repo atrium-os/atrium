@@ -2903,3 +2903,55 @@ fn tier2_backend_a_fragment_input_does_not_mark_an_attachment_written() {
     let w = |p: &[u8], i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
     assert_eq!((w(&px[1], 40), w(&px[1], 44)), (5, 6), "attachment 1 keeps its clear");
 }
+
+/// A uniform-block descriptor array (`uniform B { vec4 v; } b[2]`) reads
+/// through an indexed buffer descriptor that no Tier-2 backend bounds, so
+/// registering one is refused. A backend that learns to compile it must
+/// bound it first, or this test fails.
+#[test]
+fn tier2_registry_refuses_a_uniform_block_array() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let block = b.type_struct(vec![v4]);
+    b.decorate(block, Decoration::Block, vec![]);
+    b.member_decorate(block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let two = b.constant_bit32(u32t, 2);
+    let arr = b.type_array(block, two);
+    let ptr_arr = b.type_pointer(None, StorageClass::Uniform, arr);
+    let ptr_v4 = b.type_pointer(None, StorageClass::Uniform, v4);
+    let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
+    let blocks = b.variable(ptr_arr, None, StorageClass::Uniform, None);
+    b.decorate(blocks, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(blocks, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+    let out = b.variable(ptr_out, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let c0 = b.constant_bit32(i32t, 0);
+    let c1 = b.constant_bit32(i32t, 1);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let p = b.access_chain(ptr_v4, None, blocks, vec![c1, c0]).unwrap();
+    let v = b.load(v4, None, p, None, vec![]).unwrap();
+    b.store(out, v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![blocks, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let fs: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (_cache, registry) = tier2_registry();
+    let err = registry.register(&fs).expect_err("a uniform-block array must not compile");
+    assert!(err.to_string().contains("LoadIndexed"), "refused for another reason: {err}");
+}
