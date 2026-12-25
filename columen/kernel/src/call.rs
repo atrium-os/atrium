@@ -51,6 +51,13 @@ pub trait Enters: Hardware {
     /// The newest record number every IOMMU has answered
     /// ([`Machine::answered`]).
     fn answered(&self) -> u64;
+    /// How many steps one entry gives a message call or a fault's
+    /// report before it answers `Preempted`. A machine gives the
+    /// kernel's own count; a test's hardware may give fewer, so that
+    /// small worlds reach the bound.
+    fn steps(&self) -> u32 {
+        STEPS
+    }
 }
 
 impl<C: Cpu> Enters for Machine<C> {
@@ -216,10 +223,10 @@ pub fn faulted<M: Mem, H: Enters>(
     }
     let message = report(why, r.instruction);
     let mut who = None;
-    let ran = k.run_unsettled(core, hw, |k, _| {
+    let ran = k.run_unsettled(core, hw, |k, hw| {
         let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
         who = Some(thread);
-        k.faulted(thread, STEPS, message)
+        k.faulted(thread, hw.steps(), message)
     });
     let unheard = match ran {
         Err(Stop::Fault(fault)) => return Err(fault),
@@ -745,7 +752,7 @@ const ACCESS_BITS: u64 = 3;
 /// What a call that was judged one is, made on the kernel: the trap
 /// number, the capability and the message header are read from the
 /// registers once, here.
-fn make<M: Mem, H: Hardware>(
+fn make<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     r: &Registers,
@@ -794,7 +801,7 @@ fn make<M: Mem, H: Hardware>(
                     via,
                     items.get(..sent).ok_or(MISREAD)?,
                     (slots.get(..named).ok_or(MISREAD)?, accept),
-                    STEPS,
+                    hw.steps(),
                     (register(r, TIMEOUT), Some(message)),
                 );
             }
@@ -847,7 +854,7 @@ fn make<M: Mem, H: Hardware>(
             )?;
             let (items, sent) = sent_by(k, thread, root, info)?;
             let items = items.get(..sent).ok_or(MISREAD)?;
-            k.send_now(via, items, STEPS, (Some(message), Some(thread)))
+            k.send_now(via, items, hw.steps(), (Some(message), Some(thread)))
         }
         // A message that waits is taken now; otherwise the thread
         // waits for one, as the timeout register says. The answer,
@@ -862,7 +869,7 @@ fn make<M: Mem, H: Hardware>(
                 thread,
                 (at, reply),
                 (slots.get(..named).ok_or(MISREAD)?, accept),
-                STEPS,
+                hw.steps(),
                 register(r, TIMEOUT),
             )
         }
@@ -900,7 +907,7 @@ fn make<M: Mem, H: Hardware>(
                 thread,
                 (at, by),
                 (slots.get(..named).ok_or(MISREAD)?, accept),
-                STEPS,
+                hw.steps(),
                 register(r, TIMEOUT),
             );
             // A receive refused after an answer that went does not

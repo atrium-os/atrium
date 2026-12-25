@@ -533,7 +533,10 @@ impl RenderPassBuilder {
         // NUM_INTERP, PS_W32_EN.
         self.g
             .reg(r::SPI_PS_IN_CONTROL, (cntls.len() as u32 & 0x3f) | 1 << 15);
-        self.g.reg(r::SPI_BARYC_CNTL, 1 << 24); // FRONT_FACE_ALL_BITS
+        // FRONT_FACE_ALL_BITS 0: the front-face VGPR is a float whose sign
+        // says front, which the compiler tests with V_CMP_LT_F32 0 < f (as
+        // RADV does); all bits would make it the integer 1, a denormal.
+        self.g.reg(r::SPI_BARYC_CNTL, 0);
         self.g.reg(r::SPI_SHADER_Z_FORMAT, 0);
         self.g.reg(
             r::DB_SHADER_CONTROL,
@@ -669,6 +672,7 @@ mod tests {
         assert_eq!(regs[&r::CB_COLOR0_INFO], 10 << 2 | 1 << 15 | 1 << 17);
         assert_eq!(regs[&r::CB_COLOR0_ATTRIB2], 7 | 7 << 14);
         assert_eq!(regs[&r::CB_COLOR0_ATTRIB3], 1 << 24);
+        assert_eq!(regs[&r::SPI_BARYC_CNTL], 0, "front face as a signed float");
         assert_eq!(regs[&r::CB_TARGET_MASK], 0xf);
         assert_eq!(regs[&r::PA_CL_VPORT_XSCALE], 4.0_f32.to_bits());
         assert_eq!(regs[&r::PA_SC_WINDOW_SCISSOR_TL], 1 << 31);

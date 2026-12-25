@@ -1,0 +1,19 @@
+module /root/rdna2-contain.ko
+crw-------  1 root wheel 0x34 Dec 25 09:31 /dev/atrium-gpu0ctl
+== root
+caps: 192 bytes, features 0x60
+mint: ok fd 4
+reset: Operation not supported
+== nobody, not owner
+open: Permission denied
+crw-------  1 nobody wheel 0x34 Dec 25 09:31 /dev/atrium-gpu0ctl
+== nobody, owner
+caps: 192 bytes, features 0x60
+mint: ok fd 4
+reset: Operation not permitted
+== root-opened fd, then uid 65533
+dropped to uid 65533
+caps: Operation not permitted
+mint: Operation not permitted
+reset: Operation not permitted
+kldunload: can't find file atrium_gpu_amd_rdna2

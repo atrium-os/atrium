@@ -1,0 +1,14 @@
+loader_graphics_cull | exit 0 | PASS: back-facing (CW) triangle culled; pixel stayed clear
+loader_graphics_frontface | exit 0 | PASS: opposite-winding triangles distinguished by gl_FrontFacing (one green, one red)
+loader_graphics_depth_bias | exit 0 | PASS: depth bias pushed front triangle past back; back wins the LESS test
+loader_graphics_depth_cmp | exit 0 | PASS: vkCmdSetDepthCompareOp(NEVER) rejected every fragment
+loader_graphics_depth_dynamic | exit 0 | PASS: vkCmdSetDepthTestEnable(false) dynamic override skipped LESS test
+loader_graphics_lines | exit 0 | PASS: LineList rasterized a DDA segment with interpolated colour
+loader_graphics_points | exit 0 | PASS: PointList rasterized 3 distinct 1x1 fragments
+loader_graphics_shadow | exit 0 | PASS: shadow Dref compare (0.5 <= 0.75) returned lit red
+loader_graphics_stencil_dynamic | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): set_pipeline failed: stencil tests are not implemented fo
+loader_graphics_cull_dynamic | exit 0 | PASS: vkCmdSetCullMode/SetFrontFace override flipped runtime cull policy
+loader_graphics_linestrip | exit 0 | PASS: LineStrip rasterized a connected 2-segment polyline
+loader_graphics_pcf | exit 0 | PASS: PCF blended 4 shadow taps to mid-grey (0.5)
+loader_graphics_shadow_cmp | exit 0 | PASS: sampler compareOp=LESS honoured (dref 0.25 < texel 0.5 = lit)
+kldunload: can't find file atrium_gpu_amd_rdna2

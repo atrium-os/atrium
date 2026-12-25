@@ -446,5 +446,26 @@ main(void)
 	r = fire(&z3);
 	printf("the same person's other jail-0 mint (uid 7100): %s\n", say(r));
 	check(r == EBUSY, "7 the same person's other jail-0 mint is (the uid ban)");
+
+	/*
+	 * Two fds minted for one jail and uid (as a broker's executor and a
+	 * probe on the game's account): the second's hang bans the first's
+	 * existing queue on QUEUE_SUBMIT.
+	 */
+	struct job e1, e2;
+	if (app(140, 5140, 0, &e1) | app(140, 5140, 1, &e2)) {
+		printf("SKIP: jail 140's two mints could not be made\n");
+		return (2);
+	}
+	r = go(&e1);
+	check(r == 0, "8 the first fd's queue runs work");
+	r = go(&e2);
+	printf("jail 140 second fd, privileged write: %s\n", say(r));
+	check(r == EIO, "8 the second fd's hang fails its work");
+	sleep(1);
+	e1.pt.value++;
+	r = go(&e1);
+	printf("jail 140 first fd, existing queue after the reset: %s\n", say(r));
+	check(r == EBUSY, "8 the same jail's other fd gets EBUSY on QUEUE_SUBMIT");
 	return (bad);
 }

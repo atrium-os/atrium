@@ -754,7 +754,9 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
     // SAFETY: the kernel's argument buffer for this command.
     let mut data = unsafe { IoctlData::from_raw(cmd, data) };
     match with_cdevpriv(|bp: &BrokerPriv| {
-        if cmd == sys::ATRIUM_RS_IOC_CLIENT_OPEN {
+        // QUERY_CAPS is read-only: the minting owner reads the feature bits
+        // (CLIENT_OWNER_UID, RESET_CHARGED, ...) before it asks for a descriptor.
+        if cmd == sys::ATRIUM_RS_IOC_CLIENT_OPEN || cmd == sys::ATRIUM_RS_IOC_QUERY_CAPS {
             if !may_mint(dev, bp, priv_err) {
                 return if priv_err != 0 { priv_err } else { EPERM.as_c_type() };
             }
@@ -768,6 +770,9 @@ pub unsafe extern "C" fn amd_rs_ctl_ioctl(
             // the completions they owed (waiters get EIO, not a timeout); GPUVM page tables
             // survive, so open VMs and BOs stay valid.
             sys::ATRIUM_RS_IOC_GPU_RESET => errno(dev.gpu_reset()),
+            sys::ATRIUM_RS_IOC_QUERY_CAPS => with_arg(&mut data, |a: &mut sys::atrium_gpu_caps_query| {
+                errno(query_caps(dev, a))
+            }),
             sys::ATRIUM_RS_IOC_POWERGATE => {
                 with_arg(&mut data, |a: &mut sys::atrium_gpu_powergate| errno(dev.powergate(a)))
             }

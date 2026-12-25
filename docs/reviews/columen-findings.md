@@ -4513,14 +4513,69 @@ Review of 2de36fe (no High). Asked for and built:
     lockstep's own hardware can stand under the real trap
     code, and a cored walk there can make its message calls
     as traps with the model beside them and the whole
-    comparison after every step. The trait is its own change
-    set with no change of behaviour (not reviewed); the walk
-    is owed.
-    Owed: (a) the kernel's memory read back into a model state
-    and compared with the model's run of the same trap, as the
-    lockstep does; and the walk grown in this order: Signal
-    and a bound notification, faults, capabilities in
-    messages.
+    comparison after every step. **Reviewed 2026-12-25: the
+    plan agreed,** with conditions: the booted walk and its
+    oracle stay (they alone see the hardware layer's machine
+    under the trap code, the state a boot makes, and the real
+    bounds); budgets small in the lockstep run; the place
+    where a step's records are told stays in the kernel
+    proper. The trait is on main (cb47032c; no change of
+    behaviour).
+    **Half (a) built 2026-12-25, not reviewed.** A world of
+    the lockstep run can make its `Call`, `Recv` and
+    `ReplyRecv` as traps: the registers set as the ABI says
+    (every message register set, those past the header's
+    count with words that are nobody's), the trap from the
+    threads' trap page, `call::entered` over the harness's
+    hardware (the registers are the hardware layer's own
+    machine's, which is told everything), the model beside
+    it, the whole comparison after every step, and what the
+    trap came to read from the thread's registers as the
+    thread would read it. A trap that waits is looked at
+    again by `call::waited`. The steps of one entry are 4
+    there (`Enters::steps`; a machine gives 32). Five walks
+    among three cores run so (plain, passive servers,
+    reserves, bound receivers, beside faults: about 9,000
+    traps), and the directed test of C-L-10 runs by traps
+    too. Seen and asserted in the passive walk: done,
+    refused, preempted, a thread stopped before its trap, a
+    trap that waited for another core and was looked at
+    again, an answer that went with the receive refused.
+    Plants in the trap code, 8 of 8 found: words past the
+    count kept; C-L-10's rule gone (by the directed test
+    only: the status reads the same, and the kernel stops
+    only where the answer took time from a thread elsewhere,
+    which the walks did not meet with a refused receive); a
+    stopped thread's trap not rewound; `ReplyUsed` refusing
+    the whole; `Preempted` told as done; the timeout
+    ignored; `REPLIED` not said; the receive half given the
+    endpoint's slot as its Reply.
+    What it does not check, said plainly: a `Call` on a
+    capability that is no endpoint is a method and is not
+    made by a trap there; a `Call` whose capability is not
+    found must be refused by both, and which error is not
+    compared (C-L-13); long messages are not made by traps
+    (a thread with a buffer accepts what its buffer says,
+    and the harness does not write that word yet); `Signal`,
+    `Wait`, `Send`, `Yield` and the faults themselves are
+    not traps there yet; the depth bound of 8 is the
+    kernel's own in both. The hardware layer's machine gives
+    the trap code its part in one small test
+    (`the_machine_gives_the_trap_code_what_it_asks`).
+    **C-L-13 (Low, mine; open):** the `Call` trap looks its
+    capability up before anything else, to tell a message
+    call from a method, so a call with a capability that is
+    not found and a deadline of nought is refused for the
+    capability; the kernel proper and the model judge the
+    deadline first, and name a thread with no root CNode
+    `NotConfigured` where the trap says `InvalidSlot`. One
+    order should be written into the ABI. (Making the trap
+    fall through to the message call was tried and undone:
+    a method on an empty slot then answered with a
+    deadline's error.)
+    Owed: long messages, `Signal` and `Wait`, the faults,
+    `Send` and `Yield` as traps in the lockstep run, then
+    capabilities in messages.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one

@@ -5930,9 +5930,19 @@ impl<'a> Isel<'a> {
             }
             Builtin::FrontFacing => {
                 need(Stage::Fragment)?;
+                // A bool FrontFacing is the compare's lane mask; the I32 one
+                // the SPIR-V path makes (atrium-gir build.rs) is 0 or 1 per
+                // lane, so the mask is turned into that.
                 let p = O::PV(self.ps_vgpr(crate::ps_input::FRONT_FACE));
-                let d = O::R(self.def_s(r), 0);
-                self.valu("V_CMP_LT_F32", d, vec![O::Imm(0), p], 0);
+                if self.ty(r).scalar() == Scalar::Bool {
+                    let d = O::R(self.def_s(r), 0);
+                    self.valu("V_CMP_LT_F32", d, vec![O::Imm(0), p], 0);
+                } else {
+                    let m = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_LT_F32", m, vec![O::Imm(0), p], 0);
+                    let d = O::R(self.def_v(r), 0);
+                    self.valu("V_CNDMASK_B32", d, vec![O::Imm(0), O::Imm(1), m], 0);
+                }
             }
             Builtin::PrimitiveId => {
                 need(Stage::Fragment)?;

@@ -1499,3 +1499,57 @@ fn wave39_i64vec3_smax_compares_all_three_lanes() {
         "expected >= 3 V_CMP_LT_I64 ops for i64vec3 SMax (got {cmp_count}):\n{dis}"
     );
 }
+
+/// The SPIR-V path types FrontFacing as I32 (0 or 1 per lane) and tests it
+/// with INe 0: the compare must see each lane's value, not the wave's mask
+/// (with the mask, one front-facing lane made the whole wave front-facing).
+#[test]
+fn frontfacing_i32_is_per_lane() {
+    let mut ps = Function {
+        name: "ps_ff_i32".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let ff = ps.new_value(Ty::I32);
+    let zero = ps.new_value(Ty::I32);
+    let b = ps.new_value(Ty::BOOL);
+    let fz = ps.new_value(Ty::F32);
+    let fo = ps.new_value(Ty::F32);
+    let g = ps.new_value(Ty::F32);
+    let c = ps.new_value(Ty::V(Scalar::F32, 4));
+    ps.body.push(Node::Inst(Inst { result: Some(ff), op: Op::Builtin(Builtin::FrontFacing) }));
+    ps.body.push(Node::Inst(Inst { result: Some(zero), op: Op::Const(0) }));
+    ps.body.push(Node::Inst(Inst { result: Some(b), op: Op::Cmp(CmpOp::INe, ff, zero) }));
+    ps.body.push(Node::Inst(Inst { result: Some(fz), op: Op::Const(0.0f32.to_bits()) }));
+    ps.body.push(Node::Inst(Inst { result: Some(fo), op: Op::Const(1.0f32.to_bits()) }));
+    ps.body.push(Node::Inst(Inst { result: Some(g), op: Op::Select(b, fo, fz) }));
+    ps.body.push(Node::Inst(Inst { result: Some(c), op: Op::Construct(vec![fz, g, fz, fo]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![c]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile(&ps).unwrap();
+    let text = listing(&bin.code);
+    let cmp = text.lines().find(|l| l.contains("V_CMP_NE_U32")).unwrap_or_else(|| panic!("no INe compare:\n{text}"));
+    // Its first source is the 0/1 VGPR, not an SGPR holding the lane mask.
+    // SRC0 of 256 and up is a VGPR; below, an SGPR or a constant.
+    let src0: u32 = cmp
+        .split("(\"SRC0\", ")
+        .nth(1)
+        .and_then(|t| t.split(')').next())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("no SRC0 in {cmp}"));
+    assert!(src0 >= 256, "INe reads source {src0}, want a VGPR:\n{text}");
+}
