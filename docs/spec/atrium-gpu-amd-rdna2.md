@@ -1151,3 +1151,26 @@ paths learn `SW_64KB_Z_X`. Indexed draws need nothing new (same
 packets and `VGT_INDEX_TYPE`). Still refused on gfx1036: stencil,
 indirect draws, occlusion queries. Logs:
 [docs/igpu-runs/igpu-20261225T052141Z](../igpu-runs/igpu-20261225T052141Z/).
+
+**Textures, a sampled depth target and two colour targets on the
+iGPU.** `rdna4-direct-gate` passes 10/10 on the iGPU. W8 samples an
+8x8 RGBA8 texture, a different value in every texel, through a
+combined image sampler at pixel centres and gets it back texel for
+texel. W9 draws depth into a D32 target and samples it in a second
+pass, the way Ludus reads its shadow map: 0.25 under the triangle, 1.0
+elsewhere. W10 writes RGBA8 colour and an R32G32_UINT id at once, the
+pair Ludus's main pass writes; every pixel of both is right. Image and
+sampler descriptors for gfx1036 are in
+`atrium-rdna4-cmd/src/descriptors/gfx10.rs`, from the `_gfx103` word
+types in Mesa's `gfx10-rsrc.json` and `ac_build_gfx10_texture_descriptor`:
+`FORMAT` is 9 bits at 28:20 from the `GFX10_FORMAT` table (it agrees
+with GFX11's below 30 and is renumbered above), `RESOURCE_LEVEL` 1, a
+linear pitch other than width rounded to 256 bytes goes in
+`DEPTH`/`PITCH_MSB`, and a tiled depth image is `SW_64KB_Z_X`, the
+swizzle the DB wrote. Sampler word 1 holds 4.8 LODs (at most 15.996)
+and `PERF_MIP`; the other words are GFX12's. Refused by name on
+gfx1036: image descriptors other than single-mip single-layer 2D (the
+backend's multi-mip, array and BCn linear layouts use GFX12's 128-byte
+rows, GFX10.3 derives 256-byte rows), tiled colour, MSAA, DCC, and
+shader image loads and stores. Logs:
+[docs/igpu-runs/igpu-20261225T053333Z](../igpu-runs/igpu-20261225T053333Z/).

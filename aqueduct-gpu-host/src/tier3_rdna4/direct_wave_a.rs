@@ -30,18 +30,18 @@ use atrium_rdna4_cmd::descriptors::{
     SamplerMipmapMode, IMAGE_ALIGN_BYTES, MAX_ARRAY_LAYERS, MAX_MIP_LEVELS,
     MAX_TEXEL_BUFFER_ELEMENTS, SW_MODE_LINEAR,
 };
-/// GFX12 image descriptors; GFX10.3's have another layout (not done yet).
+/// Image descriptors for the target's generation.
 fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
     if super::target::is_gfx10() {
-        return Err("image descriptors are not implemented for RDNA2 (gfx1036) yet");
+        return atrium_rdna4_cmd::descriptors::build_image_descriptor_gfx10(p);
     }
     raw_build_image_descriptor(p)
 }
 
-/// GFX12 sampler descriptors; GFX10.3's have another layout (not done yet).
+/// Sampler descriptors for the target's generation.
 fn build_sampler_descriptor(p: &SamplerDescParams) -> Result<[u32; 4], &'static str> {
     if super::target::is_gfx10() {
-        return Err("sampler descriptors are not implemented for RDNA2 (gfx1036) yet");
+        return atrium_rdna4_cmd::descriptors::build_sampler_descriptor_gfx10(p);
     }
     raw_build_sampler_descriptor(p)
 }
