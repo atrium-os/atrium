@@ -1683,6 +1683,22 @@ bytes, the last two ending one texel into the next block) and 65x33 and
 the channel width in the shader: an integer output the format cannot hold is
 undefined in Vulkan, and the RB clamps it.
 
+`vkCmdBlitImage` converts between any two formats Vulkan lets it join
+(`direct_wave_a::blit_conversion`): one format byte for byte; any two
+normalized or float colour formats through RGBA floats (sRGB encoded and
+decoded, nearest or linear, scaled either way); any two integer formats of
+one signedness through integers, saturating when narrowing. A pair Vulkan
+forbids (integer with non-integer, signed with unsigned, depth or
+block-compressed with another format) is refused. Before this the executor
+refused every blit between pixel sizes ("Blit incompatible pixel bpp") while
+`BLIT_SRC` and `BLIT_DST` were advertised for every colour format, so an app
+blitting RGBA32F to RGBA8 sRGB lost its device; a nearest blit between two
+formats of one size (RGBA8 to BGRA8) copied bytes and swapped channels. The
+blit runs on the CPU in the executor (read the source, convert, write the
+destination), as it did before for one format. `loader_graphics_blit_convert`
+checks RGBA32F to sRGB8 (nearest 1:1 and linear 2:1), RGBA16F to UNORM8
+(nearest 1:2), RGBA8 UINT to RGBA16 UINT and UNORM8 to RGBA32F.
+
 #### Pages are mapped NC: the depth test was non-deterministic under UC
 
 Redraws of one still Ludus snapshot differed on gfx1036 by 13 to 276 of

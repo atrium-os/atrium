@@ -9429,9 +9429,9 @@ mod hw {
                         if src_kind.is_bc() || dst_kind.is_bc() {
                             return Err("Blit does not support block-compressed formats".into());
                         }
-                        if sbpp != dbpp {
-                            return Err("Blit incompatible pixel bpp".into());
-                        }
+                        // Any pair Vulkan allows converts (direct_wave_a::blit_conversion).
+                        let _ = sbpp;
+                        crate::tier3_rdna4::direct_wave_a::blit_conversion(src_kind, dst_kind)?;
                         let src_effective = src_depth.max(src_layers);
                         let dst_effective = dst_depth.max(dst_layers);
                         for reg in &regions {
@@ -15113,6 +15113,68 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(dst_rgba, vec![150, 150, 60, 255]);
+    }
+
+    #[test]
+    fn blit_converts_between_pixel_sizes() {
+        use super::super::direct_wave_a::{blit_conversion, execute_blit_region_pixels_filtered, BlitConversion, ImageBlitRegion};
+        let kind = |vk: u32| super::super::direct_wave_a::vk_format_to_image_kind(vk).unwrap();
+        let (rgba32f, srgb8, rgba8u, rgba16u, rgba8s, d32) = (kind(109), kind(43), kind(41), kind(95), kind(42), kind(126));
+        let reg = |s: i32, d: i32| ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [0, 0, s, s],
+            dst_mip: 0,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, d, d],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
+        };
+        // RGBA32F (16 bytes) to 8-bit sRGB (4 bytes), the game engine's
+        // case: 1.0 and 0.0 exact, linear 0.5 to sRGB 188.
+        let px: Vec<u8> = [1.0f32, 0.0, 0.5, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        for filter in [0, 1] {
+            let (_, _, w, h, out) = execute_blit_region_pixels_filtered(
+                &px, 1, 1, 1, 1, 4, &reg(1, 1), Some(rgba32f), Some(srgb8), filter,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!((w, h), (1, 1));
+            assert_eq!(out, vec![255, 0, 188, 255], "filter {filter}");
+        }
+        // A 2x downscale from 2x2 RGBA32F, filtered, into one sRGB texel.
+        let px4: Vec<u8> = [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let (_, _, _, _, out) = execute_blit_region_pixels_filtered(
+            &px4, 2, 2, 1, 1, 4, &reg(2, 1), Some(rgba32f), Some(srgb8), 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out, vec![188, 188, 188, 255], "the average of the four, 0.5 each");
+        // Integers widen and narrow (saturating) within one signedness.
+        let (_, _, _, _, wide) = execute_blit_region_pixels_filtered(
+            &[1, 2, 255, 4], 1, 1, 1, 1, 8, &reg(1, 1), Some(rgba8u), Some(rgba16u), 0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(wide, vec![1, 0, 2, 0, 255, 0, 4, 0]);
+        let (_, _, _, _, narrow) = execute_blit_region_pixels_filtered(
+            &[0x34, 0x12, 9, 0, 0, 0, 0xff, 0xff], 1, 1, 1, 1, 4, &reg(1, 1), Some(rgba16u), Some(rgba8u), 0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(narrow, vec![255, 9, 0, 255]);
+        // The pairs Vulkan forbids are refused, not copied as bytes.
+        assert_eq!(blit_conversion(rgba32f, srgb8), Ok(BlitConversion::Float));
+        assert!(blit_conversion(rgba8u, rgba8s).is_err());
+        assert!(blit_conversion(rgba8u, srgb8).is_err());
+        assert!(blit_conversion(d32, rgba32f).is_err());
+        assert_eq!(blit_conversion(d32, d32), Ok(BlitConversion::Raw));
     }
 
     #[test]
