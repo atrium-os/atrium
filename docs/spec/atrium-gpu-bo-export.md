@@ -213,6 +213,24 @@ Findings to fix as part of step 3 of §7, before any direct mapping is offered:
 - **Row 12 and decision 2:** the executor's slab tiers must not hold
   exportable allocations. This needs the executor-side memory object of §3.2,
   because today every client buffer is placed in a slab tier by its own size.
+  Exportable memory bypasses every slab tier, small and large, VRAM and
+  staging: query pools are carved out of the same staging slab
+  (`should_use_query_pool_staging_slab`), so a client mapping of a slab page
+  could change query results the executor reports.
+- **Copy once, never a reference (reviewer, 2026-12-25).** No `&[u8]` may
+  point into memory a client can write: in Rust that is undefined behaviour
+  when the bytes change under it. Reads out of a mapping go through
+  `MappedBo::copy_out` (`ptr::copy_nonoverlapping` into a private buffer),
+  never `as_slice()`; `read_buffer_range` and `try_read_shadow_copy_source`
+  use it on main. Every check and use is on the copy.
+- **No raw descriptors in client memory.** `VK_EXT_descriptor_buffer`, and
+  anything else that puts hardware descriptors in memory the app writes, is
+  not exposed: the executor would have to trust bytes it cannot keep still.
+- **Coherence decides the memory type.** `HOST_COHERENT` is reported only
+  when `tests/si_map_speed.c` comes back clean in both directions with no
+  flush or invalidate of the client's own. Otherwise the memory is offered
+  non-coherent, and `vkFlushMappedMemoryRanges` and
+  `vkInvalidateMappedMemoryRanges` do real cache maintenance.
 
 ## 6. Checks
 

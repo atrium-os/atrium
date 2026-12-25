@@ -2472,7 +2472,8 @@ mod hw {
             match &buf.backing {
                 BufferBacking::Dedicated { mapped, bo } => {
                     if let Some(m) = mapped.as_ref() {
-                        Some(m.as_slice()[start..end].to_vec())
+                        let mut out = vec![0u8; len];
+                        m.copy_out(start, &mut out).then_some(out)
                     } else if !buf.is_vram {
                         let mut out = vec![0u8; len];
                         bo.read(offset, &mut out).ok()?;
@@ -2490,8 +2491,8 @@ mod hw {
                     let s_off = slab_off.checked_add(offset)?;
                     if let Some(m) = slab.mapped.as_ref() {
                         let m_start = usize::try_from(s_off).ok()?;
-                        let m_end = m_start.checked_add(len)?;
-                        Some(m.as_slice()[m_start..m_end].to_vec())
+                        let mut out = vec![0u8; len];
+                        m.copy_out(m_start, &mut out).then_some(out)
                     } else {
                         let mut out = vec![0u8; len];
                         slab.bo.read(s_off, &mut out).ok()?;
@@ -3041,7 +3042,11 @@ mod hw {
                     BufferBacking::Dedicated { mapped, bo } => {
                         let eff_start = usize::try_from(eff_off).map_err(|_| "buffer offset overflow")?;
                         if let Some(m) = mapped.as_ref() {
-                            return Ok(m.as_slice()[eff_start..eff_start + len].to_vec());
+                            let mut out = vec![0u8; len];
+                            if !m.copy_out(eff_start, &mut out) {
+                                return Err("native buffer read past its mapping".into());
+                            }
+                            return Ok(out);
                         }
                         if !is_vram {
                             let mut out = vec![0u8; len];
@@ -3075,11 +3080,9 @@ mod hw {
                 let mut out = vec![0u8; len];
                 if let Some(m) = slab.mapped.as_ref() {
                     let s_idx = usize::try_from(s_off).map_err(|_| "staging slab offset overflow")?;
-                    let e_idx = s_idx
-                        .checked_add(len)
-                        .filter(|&e| e <= m.as_slice().len())
-                        .ok_or("staging slab read out of range")?;
-                    out.copy_from_slice(&m.as_slice()[s_idx..e_idx]);
+                    if !m.copy_out(s_idx, &mut out) {
+                        return Err("staging slab read out of range".into());
+                    }
                     return Ok(out);
                 }
                 slab.bo

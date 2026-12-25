@@ -1627,6 +1627,19 @@ impl MappedBo {
         // SAFETY: valid writable shared mmap until Drop unmaps it.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.logical_len) }
     }
+    /// Copies `dst.len()` bytes from `offset` into `dst`, or returns false
+    /// when that runs past the mapping. No reference into the mapping is
+    /// made, so this holds when another process may write the same pages.
+    pub fn copy_out(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else { return false };
+        if end > self.logical_len {
+            return false;
+        }
+        // SAFETY: `offset..end` lies within the mapping, live until Drop;
+        // `dst` is a private buffer, so the ranges cannot overlap.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(offset), dst.as_mut_ptr(), dst.len()) };
+        true
+    }
 }
 
 impl Drop for MappedBo {
