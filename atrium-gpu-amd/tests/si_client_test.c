@@ -2899,9 +2899,23 @@ tri_reg(struct tri_pm4 *p, uint32_t r, uint32_t v)
 }
 
 /* SET_SH_REG_INDEX with index 3 (Mesa ac_pm4_set_reg_idx3: CU masks). */
+/* Bring-up variants of the GFX10.3 triangle state (env TRI10_FIX). */
+static u_int tri10_fix;
+/* Bring-up readbacks (TRI10_FIX bit 4): user-config registers only. */
+static const uint32_t tri10_rb[] = { 0x30908u, 0x3096cu, 0x30980u,
+    0x3090cu, 0x30934u };
+#define TRI10_NRB	(u_int)(sizeof(tri10_rb) / sizeof(tri10_rb[0]))
+
 static void
 tri_sh_idx3(struct tri_pm4 *p, uint32_t r, uint32_t v)
 {
+	/* TRI10_FIX bit 0 (bring-up): plain SET_SH_REG, no CP CU mask. */
+	if (tri10_fix & 1) {
+		tri_put(p, PKT3_GFX(0x76u, 2));
+		tri_put(p, (r - TRI_SH_BASE) >> 2);
+		tri_put(p, v);
+		return;
+	}
 	tri_put(p, PKT3_GFX(0x9bu, 2));
 	tri_put(p, ((r - TRI_SH_BASE) >> 2) | 3u << 28);
 	tri_put(p, v);
@@ -3291,6 +3305,7 @@ tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	struct tri_pm4 p = { w, 0, max };
 	uint32_t v[8];
 	u_int i;
+	const char *fx = getenv("TRI10_FIX");
 	const u_int vs_vgprs = colour ? G10_COLOR_VS_VGPRS : G10_GLSL_VS_VGPRS;
 	const u_int vs_user = colour ? G10_COLOR_VS_USER_SGPRS :
 	    G10_GLSL_VS_USER_SGPRS;
@@ -3302,12 +3317,15 @@ tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	const u_int params = colour ? G10_COLOR_VS_PARAMS : G10_GLSL_VS_PARAMS;
 	const u_int ps_inputs = colour ? G10_COLOR_PS_INPUTS : G10_GLSL_PS_INPUTS;
 
+	tri10_fix = fx != NULL ? (u_int)strtoul(fx, NULL, 0) : 0;
 	/* radv_emit_graphics: load and shadow enables, CLEAR_STATE. */
 	tri_put(&p, PKT3_GFX(0x28u, 2));		/* CONTEXT_CONTROL */
 	tri_put(&p, 1u << 31);
 	tri_put(&p, 1u << 31);
-	tri_put(&p, PKT3_GFX(0x12u, 1));		/* CLEAR_STATE */
-	tri_put(&p, 0);
+	if (!(tri10_fix & 4)) {
+		tri_put(&p, PKT3_GFX(0x12u, 1));	/* CLEAR_STATE */
+		tri_put(&p, 0);
+	}
 
 	/* gfx10_init_graphics_preamble_state (GL2 caching left off). */
 	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_PS, 0xffffu | 0x3fu << 16);
@@ -3351,6 +3369,9 @@ tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	tri_reg(&p, R10_VGT_INSTANCE_BASE_ID, 0);
 	tri_reg(&p, R10_GE_STEREO_CNTL, 0);
 	tri_reg(&p, R10_GE_USER_VGPR_EN, 0);
+	/* No primitive restart: CLEAR_STATE leaves it on with restart index 0,
+	 * which drops auto-index vertex 0 (radv writes it before every draw). */
+	tri_reg(&p, R10_GE_MULTI_PRIM_IB_RESET_EN, 0);
 	tri_reg(&p, R10_PA_SU_LINE_STIPPLE_VALUE, 0);
 	tri_reg(&p, R10_PA_SC_LINE_STIPPLE_STATE, 0);
 
@@ -3445,7 +3466,7 @@ tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	tri_reg(&p, R10_SPI_SHADER_PGM_RSRC2_GS, vs_user << 1 | 3u << 16);
 	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_GS, 0xffffu | 0x3fu << 16);
 	tri_sh_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_GS, 0xffffu);
-	tri_reg(&p, R10_GE_PC_ALLOC, 0);
+	tri_reg(&p, R10_GE_PC_ALLOC, (tri10_fix & 2) ? 1u | 63u << 1 : 0);
 	v[0] = v[1] = 0;			/* first vertex, first instance */
 	tri_regs(&p, R10_SPI_SHADER_USER_DATA_GS_0, v, vs_user);
 	/* VS_EXPORT_COUNT (params - 1), or NO_PC_EXPORT. */
@@ -3487,6 +3508,35 @@ tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	tri_reg(&p, R10_SPI_SHADER_Z_FORMAT, 0);
 	tri_reg(&p, R10_SPI_SHADER_COL_FORMAT, 9);	/* SPI_SHADER_32_ABGR */
 
+	if (tri10_fix & 32) {
+		/* Bring-up: the rest of what radv emits for this draw on
+		 * gfx1036 (RADV_DEBUG=dumpibs under the amdgpu drm-shim). */
+		tri_reg(&p, R10_PA_SU_HARDWARE_SCREEN_OFFSET, 0x00020002u);
+		v[0] = v[2] = tri_f(1024.0f);
+		v[1] = v[3] = tri_f(1.0f);
+		tri_regs(&p, R10_PA_CL_GB_VERT_CLIP_ADJ, v, 4);
+		tri_reg(&p, R10_PA_SC_MODE_CNTL_0, 0x22u);
+		tri_reg(&p, R10_PA_SC_MODE_CNTL_1, 0x760201bcu);
+		tri_reg(&p, R10_VGT_DRAW_PAYLOAD_CNTL, 0x40u);
+		tri_reg(&p, R10_DB_RENDER_OVERRIDE2, 0x08000000u);
+		tri_reg(&p, R10_DB_COUNT_CONTROL, 1);
+		tri_reg(&p, R10_PA_SU_PRIM_FILTER_CNTL, 0xc0000000u);
+		tri_reg(&p, R10_DB_EQAA, 0x00130000u);
+		tri_reg(&p, R10_DB_ALPHA_TO_MASK, 0x00018700u);
+		tri_reg(&p, R10_PA_SC_CONSERVATIVE_RASTERIZATION_CNTL,
+		    0x00100000u);
+		tri_reg(&p, R10_DB_VRS_OVERRIDE_CNTL, 0x51u);
+		tri_reg(&p, R10_PA_SC_LINE_STIPPLE, 0x40ff0000u);
+		tri_reg(&p, R10_CB_DCC_CONTROL, 0x418u);
+		tri_reg(&p, R10_CB_COLOR0_DCC_CONTROL, 0x00100038u);
+		tri_reg(&p, R10_DB_DEPTH_CONTROL, 0x00700770u);
+		tri_reg(&p, R10_GE_PC_ALLOC, 0x7feu);
+		tri_put(&p, PKT3_GFX(0x7au, 2));	/* SET_UCONFIG_REG_INDEX */
+		tri_put(&p, ((R10_VGT_INDEX_TYPE - TRI_UC_BASE) >> 2) |
+		    2u << 28);
+		tri_put(&p, 0);
+	}
+
 	/* Pipeline statistics around the draw (11 counters on GFX10.3). */
 	tri_put(&p, PKT3_GFX(0x46u, 1));		/* EVENT_WRITE */
 	tri_put(&p, 25);				/* PIPELINESTAT_START */
@@ -3496,20 +3546,38 @@ tri10_build(uint32_t *w, u_int max, uint64_t vs_va, uint64_t ps_va,
 	tri_put(&p, (uint32_t)((dbg_va + TRI_STATS0) >> 32));
 
 	/* The draw: a triangle list, one instance, three auto-index vertices. */
-	tri_put(&p, PKT3_GFX(0x7au, 2));		/* SET_UCONFIG_REG_INDEX */
-	tri_put(&p, ((R10_VGT_PRIMITIVE_TYPE - TRI_UC_BASE) >> 2) | 1u << 28);
-	tri_put(&p, 4);					/* DI_PT_TRILIST */
+	if (tri10_fix & 8)
+		tri_reg(&p, R10_VGT_PRIMITIVE_TYPE, 4);
+	else {
+		tri_put(&p, PKT3_GFX(0x7au, 2));	/* SET_UCONFIG_REG_INDEX */
+		tri_put(&p, ((R10_VGT_PRIMITIVE_TYPE - TRI_UC_BASE) >> 2) |
+		    1u << 28);
+		tri_put(&p, 4);				/* DI_PT_TRILIST */
+	}
+	if (tri10_fix & 16)
+		for (i = 0; i < TRI10_NRB && p.n + 6 <= p.max; i++)
+			p.n += pr_copy_read(p.w + p.n, tri10_rb[i] >> 2,
+			    dbg_va + 0xc00u + 4 * i);
 	tri_put(&p, PKT3_GFX(0x2fu, 1));		/* NUM_INSTANCES */
 	tri_put(&p, 1);
-	tri_put(&p, PKT3_GFX(0x2du, 2));		/* DRAW_INDEX_AUTO */
-	tri_put(&p, 3);
-	tri_put(&p, 2);					/* DI_SRC_SEL_AUTO_INDEX */
+	if (!(tri10_fix & 64)) {	/* bit 6: no draw (stats control) */
+		tri_put(&p, PKT3_GFX(0x2du, 2));	/* DRAW_INDEX_AUTO */
+		tri_put(&p, getenv("TRI10_COUNT") != NULL ?
+		    (uint32_t)strtoul(getenv("TRI10_COUNT"), NULL, 0) : 3);
+		tri_put(&p, 2);				/* DI_SRC_SEL_AUTO_INDEX */
+	}
 	tri_put(&p, PKT3_GFX(0x46u, 3));
 	tri_put(&p, 30 | 2u << 8);			/* SAMPLE_PIPELINESTAT */
 	tri_put(&p, (uint32_t)(dbg_va + TRI_STATS1));
 	tri_put(&p, (uint32_t)((dbg_va + TRI_STATS1) >> 32));
 	tri_put(&p, PKT3_GFX(0x46u, 1));
 	tri_put(&p, 26);				/* PIPELINESTAT_STOP */
+	if (tri10_fix & 16) {
+		/* Bring-up: what the GE and GRBM hold after the draw. */
+		for (i = 0; i < TRI10_NRB && p.n + 6 <= p.max; i++)
+			p.n += pr_copy_read(p.w + p.n, tri10_rb[i] >> 2,
+			    dbg_va + 0xc20u + 4 * i);
+	}
 	return (p.n);
 }
 
@@ -3689,6 +3757,13 @@ triangle(int glsl)
 		const uint32_t *a = dbg + TRI_STATS0 / 4, *b = dbg +
 		    TRI_STATS1 / 4;
 
+		if (rdna2 && getenv("TRI10_FIX") != NULL)
+			for (i = 0; i < 2; i++)
+				printf("%s: readback %s draw: prim %#x ge_cntl %#x "
+				    "pc_alloc %#x index_type %#x instances %#x\n",
+				    tn, i ? "after" : "before", dbg[0x300 + 8 * i],
+				    dbg[0x301 + 8 * i], dbg[0x302 + 8 * i],
+				    dbg[0x303 + 8 * i], dbg[0x304 + 8 * i]);
 		printf("%s: pipeline statistics:", tn);
 		for (i = 0; i < (rdna2 ? 11u : 14u); i++)
 			printf(" %s %jd", nm[i], (intmax_t)(((uint64_t)b[2 * i] |

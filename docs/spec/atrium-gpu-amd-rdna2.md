@@ -1070,4 +1070,35 @@ passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
 passes on this path, and si-client-test stays 28/28. No client test makes
 a gfx queue yet; the first triangle (9c) is that test. Log:
 [docs/igpu-runs/igpu-20261224T212130Z](../igpu-runs/igpu-20261224T212130Z/).
-Next (9c): gfx10.3 draw state and a first triangle on this queue.
+**9c, first triangle** (si-client-test 22 and 23 on the RDNA2 module).
+The GLSL `tri` and `tri_color` shaders, compiled for gfx1036, draw on a
+client gfx queue with radv's GFX10.3 state (`tri10_build`): `CLEAR_STATE`,
+the gfx10 preamble, an NGG passthrough VS (wave32, address in
+`SPI_SHADER_PGM_LO_ES`, `RSRC*_GS`, user SGPRs from `USER_DATA_GS_0`),
+varyings by `EXP PARAM`, a linear 64x64 8888 target. The client IB's
+`INDIRECT_BUFFER` on the ME leaves VALID clear. Register addresses come
+from Mesa's `gfx103.json` through `tests/gen_gfx103_regs.py`. Both
+triangles are pixel-exact (solid, and interpolated within 3/255); the
+statistics read IA verts 3, VS 3, prims 1, PS 640. si-client-test 32/32.
+The first runs drew nothing: the GE counted one vertex fewer than the
+draw asked for. The clear state leaves `GE_MULTI_PRIM_IB_RESET_EN` on
+with restart index 0, so auto-index vertex 0 restarted the strip.
+radv writes it 0 before every draw, and so does `tri10_build`. Found by
+diffing against radv's own command stream for the same draw on gfx1036,
+captured on the host with Mesa's amdgpu noop drm-shim
+(`AMDGPU_GPU_ID=raphael_mendocino RADV_DEBUG=dumpibs`; Mesa 26.2.4 built
+in `~/tools/mesa`, harness `~/tools/radv-tri/tri.c`). That capture is
+the reference for the Vulkan backend's GFX10.3 draw state. `TRI10_FIX`
+bits in the test switch on bring-up variants (radv's remaining draw
+registers, readbacks, no draw) for the next difference hunt. Log:
+[docs/igpu-runs/igpu-20261225T043010Z](../igpu-runs/igpu-20261225T043010Z/).
+
+**Vulkan backend on the iGPU, first run.** The native backend now takes
+its target from `QUERY_CAPS` (gfx1036 shaders and dispatches; render
+passes, indirect dispatch, image and sampler descriptors refused by name
+on gfx10). Its direct gate (`rdna4-direct-gate` through an unconfined
+broker, `vkdirect.sh`) stops at device open: `alloc_exec` (an
+executable BO for the command and shader slabs) returns `EOPNOTSUPP`
+from the RDNA2 front end. Next: executable BOs in `rdna2/fe`, then the
+gate's compute workloads, then the GFX10.3 draw builder in
+atrium-rdna4-cmd from `tri10_build` and the radv capture.
