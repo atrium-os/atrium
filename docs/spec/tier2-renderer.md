@@ -664,6 +664,19 @@ runs on the CPU backend. The backend advertises `CAPS_WIDE_COLOR_TARGETS`
   with coverage; an integer target stores the lanes' raw bits (the
   compiler writes `uvec` outputs bit-for-bit into the f32 output slots),
   never blended. The colour write mask applies to both.
+- **Fragment outputs by location.** A fragment shader's `out_color`
+  holds `FS_OUT_COLOR_SLOTS` (8) slots of four 32-bit lanes; Location L
+  is slot L at byte `L × 16`, whatever the sizes of the outputs before it
+  (the frontend lays a fragment-only module out that way and refuses an
+  output past slot 7; a vertex shader's outputs stay packed). Every host
+  call site passes a buffer of all 8 slots. An attachment whose location
+  the shader does not write keeps its contents
+  (`Tier2Registry::fs_color_slots`, from the SPIR-V).
+- **8-bit formats in any slot.** RGBA8, sRGB, BGRA8 and BGRA sRGB are
+  target kinds of their own, so an extra attachment stores in its own
+  format: sRGB encoded on store, decoded to blend, blended in linear; BGRA
+  swapped. A pass whose extra attachments are not plain RGBA8, or whose
+  shader leaves attachment 0 unwritten, takes the scalar store.
 - **Clears.** `BeginRenderPass`'s extended body (clear words at 12..28,
   flag `0x100`) and `ClearAttachments` carry the raw 16-byte
   `VkClearValue`; each attachment takes it in its own format. Colour slot

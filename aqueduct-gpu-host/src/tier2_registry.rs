@@ -84,6 +84,9 @@ pub struct Tier2Registry {
     /// Per-shader use of the fragment descriptor table (lazy, cached),
     /// read from the SPIR-V: see [`FsTableUse`].
     fs_table_by_id: Mutex<HashMap<Tier2ShaderId, Option<FsTableUse>>>,
+    /// Per-shader colour attachments a fragment shader writes (lazy,
+    /// cached): bit L for an output at Location L.
+    fs_color_slots_by_id: Mutex<HashMap<Tier2ShaderId, u8>>,
     /// Monotonic id allocator.
     next_id: Mutex<u64>,
 }
@@ -113,6 +116,7 @@ impl Tier2Registry {
             pixel_invariant_by_id: Mutex::new(HashMap::new()),
             texblit_by_id: Mutex::new(HashMap::new()),
             fs_table_by_id: Mutex::new(HashMap::new()),
+            fs_color_slots_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
         }
     }
@@ -255,6 +259,25 @@ impl Tier2Registry {
         usage
     }
 
+    /// The colour attachments this FS writes, from its own SPIR-V: bit L
+    /// set for an output at Location L. An attachment with no output
+    /// keeps what it held. All bits when the module does not translate
+    /// or has no fragment entry point.
+    pub fn fs_color_slots(&self, id: Tier2ShaderId) -> u8 {
+        if let Some(&m) = self.fs_color_slots_by_id.lock().unwrap().get(&id) {
+            return m;
+        }
+        let mask = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .filter(|m| m.entry_points.iter()
+                .any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment))
+            .map_or(u8::MAX, |m| m.varyings.iter()
+                .filter(|v| v.location < 8)
+                .fold(0u8, |acc, v| acc | (1 << v.location)));
+        self.fs_color_slots_by_id.lock().unwrap().insert(id, mask);
+        mask
+    }
+
     /// Classify an FS as a pure texture BLIT (lazy, cached): output ==
     /// the result of exactly one `ImageSample` of the sole input UV
     /// varying (at byte offset 0), with NO modulation — only descriptor
@@ -369,7 +392,7 @@ impl Tier2Registry {
 
         for y in 0..height {
             for x in 0..width {
-                let mut out_color = [0.0f32; 4];
+                let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
                 let mut out_depth = 0.0f32;
                 // SAFETY: fs_main is a dlopened C ABI
                 // function; the ShaderRecord guarantees its
@@ -1199,7 +1222,7 @@ impl Tier2Registry {
                 if draw.depth_write { db[lin] = window_z; }
             }
 
-            let mut out_color = [0.0f32; 4];
+            let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
             let mut out_depth = 0.0f32;
             let vptr = if varying_bytes == 0 {
                 std::ptr::null()
@@ -1227,9 +1250,10 @@ impl Tier2Registry {
                 decode_dst_channel(pixels[idx + 2], 2, draw.srgb_target),
                 pixels[idx + 3] as f32 / 255.0,
             ];
+            let src = [out_color[0], out_color[1], out_color[2], out_color[3]];
             let final_color = if abs.enable {
-                apply_blend(abs, out_color, dst)
-            } else { out_color };
+                apply_blend(abs, src, dst)
+            } else { src };
             if am.r { pixels[idx]     = encode_dst_channel(final_color[0], 0, draw.srgb_target); }
             if am.g { pixels[idx + 1] = encode_dst_channel(final_color[1], 1, draw.srgb_target); }
             if am.b { pixels[idx + 2] = encode_dst_channel(final_color[2], 2, draw.srgb_target); }
@@ -1394,7 +1418,7 @@ impl Tier2Registry {
                     if draw.depth_write { db[lin] = window_z; }
                 }
 
-                let mut out_color = [0.0f32; 4];
+                let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
                 let mut out_depth = 0.0f32;
                 let vptr = if varying_bytes == 0 {
                     std::ptr::null()
@@ -1422,9 +1446,10 @@ impl Tier2Registry {
                     decode_dst_channel(pixels[idx + 2], 2, draw.srgb_target),
                     pixels[idx + 3] as f32 / 255.0,
                 ];
+                let src = [out_color[0], out_color[1], out_color[2], out_color[3]];
                 let final_color = if abs.enable {
-                    apply_blend(abs, out_color, dst)
-                } else { out_color };
+                    apply_blend(abs, src, dst)
+                } else { src };
                 if am.r { pixels[idx]     = encode_dst_channel(final_color[0], 0, draw.srgb_target); }
                 if am.g { pixels[idx + 1] = encode_dst_channel(final_color[1], 1, draw.srgb_target); }
                 if am.b { pixels[idx + 2] = encode_dst_channel(final_color[2], 2, draw.srgb_target); }
@@ -1824,13 +1849,18 @@ struct StripeWork<'p, 'd> {
 /// Colour attachments a pass may bind (attachment 0 plus extras).
 pub(crate) const MAX_TARGETS: usize = 8;
 
-/// `kinds` padded to [`MAX_TARGETS`], and whether any is not `Unorm8`.
+/// `kinds` padded to [`MAX_TARGETS`], and whether only the scalar path
+/// may write them: some attachment is a 32-bit kind or absent, or an
+/// extra attachment is not plain RGBA8 (the fast paths take the
+/// primary's format from the draw and treat extras as RGBA8).
 fn target_kinds(kinds: &[TargetKind]) -> ([TargetKind; MAX_TARGETS], bool) {
     let mut out = [TargetKind::Unorm8; MAX_TARGETS];
     for (o, k) in out.iter_mut().zip(kinds) {
         *o = *k;
     }
-    (out, out.iter().any(|k| k.is_wide()))
+    let scalar_only = out.iter().any(|k| k.is_wide())
+        || out[1..].iter().any(|k| *k != TargetKind::Unorm8);
+    (out, scalar_only)
 }
 
 /// Per-stripe pixel loop.  Walks the tile columns that
@@ -2408,6 +2438,9 @@ fn rasterize_stripe(
     fs_main: atrium_spv_loader::FsMain,
     fs_span: Option<atrium_spv_loader::FsSpanMain>,
 ) {
+    // The fast paths write attachment 0 in the draw's format; anything
+    // else takes the scalar store below.
+    let scalar_only = task.wide || draw.color_slots & 1 == 0;
     let tile_y = task.stripe_y;
     let stripe_pixel_y = tile_y * TILE_SIZE;
 
@@ -2418,7 +2451,7 @@ fn rasterize_stripe(
     // const-fill, single-sample, non-MRT draws, so `CFast::new` always
     // has a constant colour to write.  Taken before the span/SIMD gates
     // so LARGE rects (backgrounds, panels) profit too, not just glyphs.
-    if let (Some(bounds), false) = (setup.rect, task.wide) {
+    if let (Some(bounds), false) = (setup.rect, scalar_only) {
         match (draw.fs_texblit, setup.rect_uv) {
             // Textured rect (glyph/sprite blit): inline the sample.
             (Some(binding), Some(uv)) => rasterize_textured_rect(
@@ -2452,7 +2485,7 @@ fn rasterize_stripe(
     // an inlined-body lane loop (FS prologue/body once per span).
     // `ATRIUM_TIER2_SPAN=1` opts in for A/B + future bring-up.
     let span_ok = span_path_enabled()
-        && !task.wide
+        && !scalar_only
         && fs_span.is_some()
         && draw.sample_count == 1
         && setup.stencil_face.is_none()
@@ -2487,7 +2520,7 @@ fn rasterize_stripe(
     // stencil, MSAA, MRT, implicit-LOD, derivatives, and late-depth
     // (gl_FragDepth) — those keep the scalar path.
     let simd_ok = !scalar_forced()
-        && !task.wide
+        && !scalar_only
         && draw.sample_count == 1
         && setup.stencil_face.is_none()
         && !setup.fs_writes_depth
@@ -2581,7 +2614,7 @@ fn rasterize_stripe(
     // pixels (coverage 1.0, final_color == src for opaque / apply_blend
     // for enabled blend, same f32_to_u8).
     let cfast: Option<CFast> =
-        if cfast_eligible(setup, draw) && task.extra_color.is_empty() && !task.wide {
+        if cfast_eligible(setup, draw) && task.extra_color.is_empty() && !scalar_only {
             Some(CFast::new(draw))
         } else { None };
 
@@ -2828,7 +2861,7 @@ fn rasterize_stripe(
                 const MAX_COLOR_ATTACHMENTS: usize = 8;
                 let n_color = (1 + task.extra_color.len())
                     .min(MAX_COLOR_ATTACHMENTS);
-                let mut out_color = [0.0f32; MAX_COLOR_ATTACHMENTS * 4];
+                let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
                 // Seed with the interpolated window depth so the
                 // late-Z path has a sensible value even if a
                 // FragDepth shader leaves some path unwritten; a
@@ -2992,11 +3025,19 @@ fn rasterize_stripe(
                 // attachment 0's state when the app didn't
                 // supply a per-attachment entry).
                 for slot in 0..n_color {
-                    // R/B-swap the primary attachment's FS output for
-                    // a BGRA target (extra MRT attachments keep their
-                    // own order — mixed-format MRT is not yet wired).
-                    let src = if slot == 0 && draw.swap_rb {
-                        [out_color[2], out_color[1], out_color[0], out_color[3]]
+                    if draw.color_slots & (1 << slot) == 0 { continue; }
+                    // Each attachment stores in its own format: the
+                    // primary's from the draw, an extra one's from its
+                    // kind.
+                    let kind = task.kinds[slot];
+                    let (slot_bgra, slot_srgb) = if slot == 0 {
+                        (draw.swap_rb, draw.srgb_target)
+                    } else {
+                        (kind.bgra(), kind.srgb())
+                    };
+                    let src = if slot_bgra {
+                        [out_color[slot * 4 + 2], out_color[slot * 4 + 1],
+                         out_color[slot * 4], out_color[slot * 4 + 3]]
                     } else {
                         [
                             out_color[slot * 4],
@@ -3015,14 +3056,12 @@ fn rasterize_stripe(
                     } else {
                         draw.blend_extra.get(slot - 1).unwrap_or(&draw.blend_state)
                     };
-                    let kind = task.kinds[slot];
                     if kind.is_wide() {
                         store_wide(target, pixel_lin_local, kind, abs, src, coverage);
                         continue;
                     }
                     if idx + 4 > target.len() { continue; }
                     let am = abs.write_mask;
-                    let slot_srgb = slot == 0 && draw.srgb_target;
                     let dst = [
                         decode_dst_channel(target[idx],     0, slot_srgb),
                         decode_dst_channel(target[idx + 1], 1, slot_srgb),
@@ -3263,7 +3302,7 @@ fn rasterize_stripe_simd(
     // Per-lane interp output (lane-major: [lane*n + k]) + scratch.
     let mut soa = vec![0f32; (TILE_SIZE as usize) * n.max(1)];
     let mut interp_buf = vec![0u8; setup.varying_bytes.max(1)];
-    let mut out_color = [0.0f32; 8 * 4];
+    let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
     let mut out_depth = 0.0f32;
 
     for tile_x in setup.tile_min_x..=setup.tile_max_x {
@@ -3679,6 +3718,10 @@ pub struct DrawTriangle<'a> {
     /// (the common case) leaves the fast path byte-identical.
     pub swap_rb: bool,
 
+    /// Colour attachments the fragment shader writes, bit L for slot
+    /// L: the others keep what they hold.
+    pub color_slots: u8,
+
     /// StorageBuffer descriptor table handed to the vertex
     /// shader as its trailing `storage_table` parameter: an
     /// ABI v5 [`atrium_spv_runtime::SsboTable`] pointer
@@ -3817,6 +3860,7 @@ impl Default for DrawTriangle<'_> {
             primitive_id: 0,
             fs_writes_depth: false,
             swap_rb: false,
+            color_slots: u8::MAX,
             vs_storage_table: 0,
             fs_const_color: None,
             fs_blend_lut: None,

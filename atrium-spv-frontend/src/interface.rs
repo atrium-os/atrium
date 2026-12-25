@@ -888,15 +888,51 @@ impl InterfaceContext {
         // offset`.  Matches the FS-side packing the
         // rasterizer's interpolator produces.
         output_var_loc_size.sort_by_key(|(_, loc, _)| *loc);
+        // A fragment shader's outputs are colour attachments, not
+        // interpolants: Location L is attachment L, at `L * 16` in
+        // `out_color` (the host reads slot L there), whatever sizes come
+        // before it. A module whose entry points are all fragment shaders
+        // takes that layout; the host's `out_color` holds
+        // `FS_OUT_COLOR_SLOTS` slots, so an output past it is refused.
+        let fragment_only = !ctx.entry_points.is_empty()
+            && ctx.entry_points.iter().all(|e| e.stage == ShaderStage::Fragment);
+        if fragment_only {
+            let limit = atrium_spv_ir::FS_OUT_COLOR_SLOTS * 16;
+            let mut end = 0u32;
+            for (var_id, loc, sz) in &output_var_loc_size {
+                let off = loc.checked_mul(16)
+                    .filter(|o| o.checked_add(*sz).is_some_and(|e| e <= limit))
+                    .ok_or_else(|| FrontendError::Unsupported(format!(
+                        "fragment output at location {loc} ({sz} bytes) is past the \
+                         {} colour attachments", atrium_spv_ir::FS_OUT_COLOR_SLOTS)))?;
+                ctx.output_varying_byte_offset.insert(*var_id, off);
+                for v in ctx.varyings.iter_mut().filter(|v| v.location == *loc) {
+                    v.offset = off;
+                }
+                end = end.max(off + sz);
+            }
+            ctx.output_varying_total_bytes = end;
+        }
         let mut running: u32 = 0;
-        for (var_id, loc, sz) in &output_var_loc_size {
+        for (var_id, loc, sz) in output_var_loc_size.iter().filter(|_| !fragment_only) {
             ctx.output_varying_byte_offset.insert(*var_id, running);
             for v in ctx.varyings.iter_mut().filter(|v| v.location == *loc) {
                 v.offset = running;
             }
             running = running.saturating_add(*sz);
         }
-        ctx.output_varying_total_bytes = running;
+        if !fragment_only {
+            ctx.output_varying_total_bytes = running;
+            // A fragment entry point sharing a module with other stages
+            // keeps the packed layout; it must still fit `out_color`.
+            if ctx.entry_points.iter().any(|e| e.stage == ShaderStage::Fragment)
+                && running > atrium_spv_ir::FS_OUT_COLOR_SLOTS * 16
+            {
+                return Err(FrontendError::Unsupported(format!(
+                    "fragment outputs of {running} bytes do not fit {} colour attachments",
+                    atrium_spv_ir::FS_OUT_COLOR_SLOTS)));
+            }
+        }
         // Same shape for Location-decorated Input vars:
         // sort by Location, assign prefix-sum byte offsets.
         // For VS this maps onto the daemon's

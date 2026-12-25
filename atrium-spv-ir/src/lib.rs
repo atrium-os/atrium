@@ -2761,6 +2761,15 @@ pub fn validate_function_blocks(
     Ok(())
 }
 
+/// Colour attachments a fragment shader can write: its `out_color`
+/// argument holds this many slots of four 32-bit lanes, Location L at
+/// byte `L * 16`. Every caller passes a buffer of
+/// [`FS_OUT_COLOR_FLOATS`] floats.
+pub const FS_OUT_COLOR_SLOTS: u32 = 8;
+
+/// Floats in a fragment shader's `out_color` buffer.
+pub const FS_OUT_COLOR_FLOATS: usize = FS_OUT_COLOR_SLOTS as usize * 4;
+
 /// Byte offset of a fragment shader's uniform-buffer block inside its
 /// `uniforms` argument when that argument is the descriptor table, that is
 /// when the shader samples an image or takes a derivative

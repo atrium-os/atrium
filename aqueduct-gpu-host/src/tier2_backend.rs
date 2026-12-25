@@ -60,6 +60,7 @@ struct OwnedDraw {
     /// Primary colour attachment is BGRA-order: store the FS's RGBA
     /// output with R/B swapped (matches the clear path + sampler).
     swap_rb: bool,
+    color_slots: u8,
     /// Primary colour attachment is an sRGB format: blend in linear RGB
     /// and sRGB-encode RGB bytes on write.
     srgb_target: bool,
@@ -99,6 +100,7 @@ impl OwnedDraw {
             uses_derivatives: self.uses_derivatives,
             sample_count: self.sample_count,
             swap_rb: self.swap_rb,
+            color_slots: self.color_slots,
             srgb_target: self.srgb_target,
             fs_const_color: self.fs_const_color,
             fs_blend_lut: self.fs_blend_lut.as_deref(),
@@ -117,7 +119,8 @@ fn eval_const_fs(
 ) -> [f32; 4] {
     let uni = if uniforms.is_empty() { std::ptr::null() } else { uniforms.as_ptr() };
     let pc = if push.is_empty() { std::ptr::null() } else { push.as_ptr() };
-    let mut out = [0.0f32; 4];
+    // The shader may write every colour slot, not only the first.
+    let mut out = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
     let mut depth = 0.0f32;
     // SAFETY: `fs` was validated at dlopen time; `in_varyings` is unused by a
     // pixel-invariant FS (verified by classifier), `uni`/`pc` are non-null when
@@ -126,7 +129,7 @@ fn eval_const_fs(
         fs(std::ptr::null(), uni, pc, 0.0, 0.0, 0.0, 1.0, 0,
            out.as_mut_ptr(), &mut depth, 0, 0);
     }
-    out
+    [out[0], out[1], out[2], out[3]]
 }
 
 use aqueduct_gpu::frame::{
@@ -686,8 +689,10 @@ fn vk_format_bytes_per_texel(vk_format: u32) -> usize {
 }
 
 /// How a colour attachment stores what the fragment shader writes.
-/// `Unorm8` is the 4-byte RGBA/BGRA family the rasterizer was built
-/// around (quantised, blended, sRGB-encoded); the 32-bit kinds keep the
+/// `Unorm8`, `Srgb8`, `Bgra8` and `Bgra8Srgb` are the 4-byte RGBA/BGRA
+/// family the rasterizer was built around (quantised and blended; the
+/// sRGB ones encoded on store and decoded to blend, the BGRA ones with
+/// red and blue swapped), for any attachment slot; the 32-bit kinds keep the
 /// shader's words exactly (`CAPS_WIDE_COLOR_TARGETS`): floats are stored
 /// as written and blended in f32, integers are the output's bits and are
 /// never blended. `None` is a pass with no colour attachment (depth only).
@@ -695,6 +700,9 @@ fn vk_format_bytes_per_texel(vk_format: u32) -> usize {
 pub(crate) enum TargetKind {
     #[default]
     Unorm8,
+    Srgb8,
+    Bgra8,
+    Bgra8Srgb,
     F32x1,
     F32x4,
     U32x1,
@@ -709,14 +717,39 @@ impl TargetKind {
             100 => TargetKind::F32x1,
             101 | 102 => TargetKind::U32x2, // RG32_UINT / RG32_SINT
             109 => TargetKind::F32x4,
-            _ => TargetKind::Unorm8,
+            _ => {
+                let tex = vk_format_to_tex_format(vk_format) as u32;
+                match (is_srgb_tex_format(tex), is_bgra_tex_format(tex)) {
+                    (false, false) => TargetKind::Unorm8,
+                    (true, false) => TargetKind::Srgb8,
+                    (false, true) => TargetKind::Bgra8,
+                    (true, true) => TargetKind::Bgra8Srgb,
+                }
+            }
         }
+    }
+
+    /// One of the 4-byte, 8-bit-per-channel kinds.
+    pub(crate) fn is_8bit(self) -> bool {
+        matches!(self, TargetKind::Unorm8 | TargetKind::Srgb8
+            | TargetKind::Bgra8 | TargetKind::Bgra8Srgb)
+    }
+
+    /// Stored sRGB-encoded (decoded to blend).
+    pub(crate) fn srgb(self) -> bool {
+        matches!(self, TargetKind::Srgb8 | TargetKind::Bgra8Srgb)
+    }
+
+    /// Stored with red and blue swapped.
+    pub(crate) fn bgra(self) -> bool {
+        matches!(self, TargetKind::Bgra8 | TargetKind::Bgra8Srgb)
     }
 
     /// Bytes one texel of this kind occupies.
     pub(crate) fn bytes(self) -> usize {
         match self {
-            TargetKind::Unorm8 | TargetKind::F32x1 | TargetKind::U32x1 => 4,
+            TargetKind::Unorm8 | TargetKind::Srgb8 | TargetKind::Bgra8
+            | TargetKind::Bgra8Srgb | TargetKind::F32x1 | TargetKind::U32x1 => 4,
             TargetKind::U32x2 => 8,
             TargetKind::F32x4 => 16,
             TargetKind::None => 0,
@@ -725,7 +758,7 @@ impl TargetKind {
 
     /// One of the 32-bit-per-channel kinds the fast paths don't handle.
     pub(crate) fn is_wide(self) -> bool {
-        !matches!(self, TargetKind::Unorm8)
+        !self.is_8bit()
     }
 
     /// A texel of this kind holding the raw `VkClearValue` words, or
@@ -735,7 +768,8 @@ impl TargetKind {
             TargetKind::F32x1 | TargetKind::U32x1 => 1,
             TargetKind::U32x2 => 2,
             TargetKind::F32x4 => 4,
-            TargetKind::Unorm8 | TargetKind::None => return None,
+            TargetKind::Unorm8 | TargetKind::Srgb8 | TargetKind::Bgra8
+            | TargetKind::Bgra8Srgb | TargetKind::None => return None,
         };
         Some(words[..n].iter().flat_map(|w| w.to_le_bytes()).collect())
     }
@@ -2525,6 +2559,7 @@ impl Tier2Backend {
         // The shader's own SPIR-V decides its table; the client's
         // derivative flag can only add quad re-execution.
         let table_use = self.registry.fs_table_use(fs_shader_id);
+        let fs_color_slots = self.registry.fs_color_slots(fs_shader_id);
         let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false)
             || table_use.is_some_and(|u| u.derivatives);
@@ -2893,6 +2928,7 @@ impl Tier2Backend {
                 primitive_id: t as u32,
                 fs_writes_depth,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 vs_storage_table: vs_ssbo_table.as_ref()
                     .map_or(0, |t| t.as_ptr() as usize),
@@ -2964,6 +3000,7 @@ impl Tier2Backend {
                 uses_derivatives: fs_derivatives,
                 sample_count,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 fs_main,
                 fs_const_color,
@@ -4194,6 +4231,7 @@ impl Tier2Backend {
         // The shader's own SPIR-V decides its table; the client's
         // derivative flag can only add quad re-execution.
         let table_use = self.registry.fs_table_use(fs_shader_id);
+        let fs_color_slots = self.registry.fs_color_slots(fs_shader_id);
         let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false)
             || table_use.is_some_and(|u| u.derivatives);
@@ -4445,6 +4483,7 @@ impl Tier2Backend {
                 primitive_id: prim_idx as u32,
                 fs_writes_depth,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 ..Default::default()
             };
@@ -4490,6 +4529,7 @@ impl Tier2Backend {
                 uses_derivatives: fs_derivatives,
                 sample_count,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 fs_main,
                 fs_const_color,
