@@ -464,18 +464,20 @@ impl Proc {
 pub type Minted = Box<dyn AsRawFd>;
 
 /// What a driver must report before the broker mints from it: it charges
-/// a reset to the client that caused it (bit 5) and keeps one account per
-/// client jail (bit 6).
-pub const ISOLATING_FEATURES: u32 = 1 << 5 | 1 << 6;
+/// a reset to the client that caused it (bit 5), keeps one account per
+/// client jail (bit 6), and lets no data cross between clients through the
+/// GPU's caches (bit 7).
+pub const ISOLATING_FEATURES: u32 = 1 << 5 | 1 << 6 | 1 << 7;
 
 /// Whether a driver reporting `features` keeps one client from taking the
-/// GPU from the others. Without either bit there is no minted device.
+/// GPU from the others or reading their data. Without every bit there is
+/// no minted device.
 pub fn isolates_clients(features: u32) -> Result<(), String> {
     if features & ISOLATING_FEATURES == ISOLATING_FEATURES {
         Ok(())
     } else {
         Err(format!(
-            "the GPU driver lacks charged resets or per-jail accounts (features {features:#x}): no minted device"
+            "the GPU driver lacks charged resets, per-jail accounts or isolated caches (features {features:#x}): no minted device"
         ))
     }
 }
@@ -510,7 +512,7 @@ pub fn wait_out_busy<T>(
 /// person `uid`. Refused when the driver does not isolate its clients.
 #[cfg(target_os = "freebsd")]
 pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
-    use atrium_gpu::amd::{GpuCtl, Quota, FEAT_ACCOUNT_PER_JAIL, FEAT_RESET_CHARGED};
+    use atrium_gpu::amd::{GpuCtl, Quota, FEAT_ACCOUNT_PER_JAIL, FEAT_CACHE_ISOLATED, FEAT_RESET_CHARGED};
     let quota = Quota {
         system_bytes: limits.bytes,
         max_queues: limits.queues,
@@ -524,7 +526,7 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
     // that keeps limits per descriptor and not per jail, lets one app take
     // the GPU from everyone. It is asked before anything is minted, and a
     // driver that does not answer is one that lacks them.
-    const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL);
+    const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL | FEAT_CACHE_ISOLATED);
     let caps = ctl.caps().map_err(|e| {
         io::Error::other(format!("the GPU driver does not say what it isolates ({e}): no minted device"))
     })?;
@@ -1187,7 +1189,7 @@ mod tests {
     fn a_driver_without_both_isolating_features_gets_no_mint() {
         assert!(isolates_clients(ISOLATING_FEATURES).is_ok());
         assert!(isolates_clients(ISOLATING_FEATURES | 0x1f).is_ok());
-        for lacking in [0, 1 << 5, 1 << 6, 0x1f, !ISOLATING_FEATURES] {
+        for lacking in [0, 1 << 5, 1 << 6, 1 << 7, 0x60, 0xa0, 0xc0, 0x1f, !ISOLATING_FEATURES] {
             let refusal = isolates_clients(lacking).unwrap_err();
             assert!(refusal.contains("no minted device"), "{refusal}");
         }

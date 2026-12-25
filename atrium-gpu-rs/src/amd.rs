@@ -71,6 +71,8 @@ pub const CLIENT_OWNER_UID: u32 = 0x4;
 /// CAP_FEATURES_V1 bits a broker checks before minting for apps.
 pub const FEAT_RESET_CHARGED: u32 = 1 << 5;
 pub const FEAT_ACCOUNT_PER_JAIL: u32 = 1 << 6;
+/// GPU caches carry no data between clients or from the CPU (rdna2 only so far).
+pub const FEAT_CACHE_ISOLATED: u32 = 1 << 7;
 
 pub const BOQ_SEALED: u32 = 0x1;
 pub const BOQ_LOST: u32 = 0x2;
