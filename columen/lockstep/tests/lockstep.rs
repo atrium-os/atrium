@@ -229,7 +229,7 @@ enum Op {
     /// through the Reply capability at the first address, then a
     /// receive at the endpoint with the same Reply object and a
     /// deadline.
-    ReplyRecv(A, A, u64),
+    ReplyRecv(A, A, u64, Option<A>),
     /// Among cores, by the thread the core runs: the `Send` trap on
     /// the capability at the address.
     SendAt(A),
@@ -4878,10 +4878,11 @@ impl World {
             // As the trap does it (`columen-kernel`'s `call.rs`): the
             // answer, whose `ReplyUsed` is not this thread's matter,
             // then the receive, whose outcome is the trap's.
-            Op::ReplyRecv(by, at, deadline) => (
+            Op::ReplyRecv(by, at, deadline, item) => (
                 KernelCall::ReplyRecv {
                     by,
                     at,
+                    item,
                     deadline,
                     budget: 4,
                     long,
@@ -4892,7 +4893,12 @@ impl World {
                         .thread_root(thread)?
                         .ok_or(columen_abi::Error::NotConfigured)?;
                     let reply = k.resolve(root, addr(by), columen_core::Reach::Use)?;
-                    let went = match k.reply(reply, &[], Some(tag), Some(thread)) {
+                    let whole = give(Give::Copy(Rights::ALL));
+                    let item = item
+                        .map(|a| k.resolve_item(root, addr(a), whole).map(|s| (s, whole)))
+                        .transpose()?;
+                    let items = item.as_slice();
+                    let went = match k.reply(reply, items, Some(tag), Some(thread)) {
                         Ok(_) => true,
                         Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
                         Err(e) => return Err(e),
@@ -5207,7 +5213,10 @@ impl World {
                 set(SECOND, addr(reply).raw());
                 set(TIMEOUT, deadline);
             }
-            Op::ReplyRecv(by, at, deadline) => {
+            Op::ReplyRecv(by, at, deadline, item) => {
+                let whole = Give::Copy(Rights::ALL);
+                let items = item.map(|a| (a, whole)).into_iter().collect();
+                named = Some((items, Vec::new(), Accept::ANY, 0));
                 set(TRAP, Trap::ReplyRecv.raw());
                 set(CAPABILITY, addr(by).raw());
                 set(SECOND, addr(at).raw());
@@ -5531,6 +5540,13 @@ impl World {
         if let (true, Op::Call(_, _, items, ..)) = (caps_by_trap, op) {
             tag.info |= (items.len() as u64) << 24;
         }
+        // An answer that carries a capability is a trap only of a
+        // thread with a buffer to name it in.
+        let carries = matches!(op, Op::ReplyRecv(.., Some(_)));
+        let answer_by_trap = carries && self.cored().traps && buffered.is_some();
+        if answer_by_trap {
+            tag.info |= 1 << 24;
+        }
         let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
         let on_reserve = self.actor.filter(|t| {
             let r = self.model.reserve_of(*t);
@@ -5538,6 +5554,7 @@ impl World {
         });
         let model_before = self.model.clone();
         let held_before = self.slots_where(|c| c.is_some());
+        let empty_before = self.slots_where(|c| c.is_none());
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -5577,6 +5594,7 @@ impl World {
         let by_trap = cored.traps
             && self.actor.is_some()
             && !method
+            && (!carries || answer_by_trap)
             && (caps_by_trap
                 || matches!(
                     op,
@@ -5591,6 +5609,7 @@ impl World {
             match op {
                 Op::Call(_, _, items, ..) => trap_seen(if items.is_empty() { 18 } else { 16 }),
                 Op::Recv(..) => trap_seen(17),
+                Op::ReplyRecv(.., Some(_)) => trap_seen(26),
                 Op::WaitUntil(..) => trap_seen(9),
                 Op::SendAt(..) => trap_seen(10),
                 Op::SignalAt(..) => trap_seen(11),
@@ -5653,6 +5672,18 @@ impl World {
             let narrow = matches!(op, Op::Call(.., a, _) | Op::Recv(.., a, _) if *a != Accept::ANY);
             if narrow && changed {
                 trap_seen(21);
+            }
+            // Two and three capabilities landed by one trap, and a
+            // call with two or more that was refused.
+            let landed = empty_before
+                .iter()
+                .filter(|s| held.slot_view(**s).is_ok_and(|v| v.cap.is_some()))
+                .count();
+            if landed >= 2 {
+                trap_seen(landed.min(3) + 21);
+            }
+            if matches!(op, Op::Call(_, _, items, ..) if items.len() >= 2) && k_answer.is_err() {
+                trap_seen(25);
             }
             if k_answer == Err("NotAccepted") {
                 trap_seen(22);
@@ -12255,7 +12286,7 @@ fn message_calls_made_as_traps_come_to_what_the_model_says() {
     );
     assert!(w.dispatch(1, server));
     assert_eq!(
-        by(&mut w, 1, Op::ReplyRecv(reply, ep, 0)),
+        by(&mut w, 1, Op::ReplyRecv(reply, ep, 0, None)),
         JoinOutcome::Done
     );
     assert_eq!(w.cored().hw.late, 1);
@@ -12934,7 +12965,7 @@ fn answer_from_elsewhere() {
     assert!(w.dispatch(2, third));
     let late = w.cored().hw.late;
     assert_eq!(
-        by(&mut w, 2, Op::ReplyRecv(reply, ep, 0)),
+        by(&mut w, 2, Op::ReplyRecv(reply, ep, 0, None)),
         JoinOutcome::Waiting
     );
     // A trap's status is the thread's to read when the trap is
@@ -13030,7 +13061,7 @@ fn a_queued_fault_report_is_received_by_a_handler_on_its_reserve() {
         // The answer gives the time back; the faulter goes on with
         // no answer, and the handler is on its reserve again.
         assert_eq!(
-            by(&mut w, 1, Op::ReplyRecv(reply, ep, 0)),
+            by(&mut w, 1, Op::ReplyRecv(reply, ep, 0, None)),
             JoinOutcome::Done
         );
         w.settle();
@@ -15023,6 +15054,11 @@ fn faults_where_time_is_lent_made_as_traps_go_alike_in_both() {
 /// has a buffer those are traps: the capabilities given and the
 /// slots for those that come are named in the buffer, and the
 /// header counts those given.
+/// The world keeps three slots free, so that one message lands two
+/// capabilities and three, copies and gifts mixed; a call that
+/// names one source twice, or whose second or third capability is
+/// not accepted or cannot be handed over, is refused and nothing of
+/// it has gone.
 #[test]
 fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
@@ -15030,7 +15066,7 @@ fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
     assert!(
-        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22]
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
             .iter()
             .all(|n| seen[*n] > 0),
         "{seen:?}"
@@ -15089,8 +15125,10 @@ std::thread_local! {
     /// name only a slot for the answer's, and calls and receives
     /// after which other slots hold capabilities than before; of
     /// those the ones that accepted less than everything, and
-    /// calls refused because what they carry is not accepted.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 23]> = const { std::cell::Cell::new([0; 23]) };
+    /// calls refused because what they carry is not accepted; traps
+    /// after which two more slots hold a capability, and three; and
+    /// calls with two capabilities or more that were refused.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 27]> = const { std::cell::Cell::new([0; 27]) };
 }
 
 std::thread_local! {
@@ -15198,6 +15236,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // and on the faulter's own; and a lender whose deadline ended its
     // call while a thread on its time waited with a fault report.
     let mut fault_lent = [0u64; 6];
+    // Answers that carried a capability to a caller that waited for
+    // one: at all, after which another slot held a capability, and
+    // those that let the caller go with an error.
+    let mut answered_with = [0u64; 3];
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -15218,7 +15260,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 .collect()
         };
         let (far, near) = (empty(&w, c), empty(&w, b));
-        let free = [far[0], far[1], near[near.len() - 1]];
+        // Where capabilities travel the walk makes nothing: it uses
+        // the endpoint and a Reply object the world has in its root
+        // CNode, and the three slots stay free for what travels.
+        let caps = CAPS_TOO.get();
+        let free = if caps {
+            [slot(b, 0), slot(b, 1), near[near.len() - 1]]
+        } else {
+            [far[0], far[1], near[near.len() - 1]]
+        };
+        let rooms = [near[near.len() - 1], far[0], far[1]];
         let through = |s: SlotRef| A {
             via: (s.cnode == c).then_some(3),
             index: s.index,
@@ -15228,12 +15279,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             (Kind::Endpoint, vec![free[0]]),
             (Kind::Reply, vec![free[1], free[2]]),
         ];
-        // With a notification there is room for one Reply object,
-        // and so there is where capabilities travel: the slot is
-        // where those that come are put.
-        let caps = CAPS_TOO.get();
-        if bound || caps {
+        // With a notification there is room for one Reply object.
+        if bound {
             made[1].1.pop();
+        }
+        if caps {
+            made.clear();
         }
         // One notification, which the walk's waits and signals then
         // do find, most of the time.
@@ -15560,54 +15611,72 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 w.call_on(core, &op);
             } else if caps && rng.chance(35) && !w.cored().joined.is_waiting(core) {
                 // Capabilities in messages: a call that gives up
-                // to three (a copy of the endpoint, of the Reply
-                // object, of the frame, or whatever is in the spare
-                // slot, given away), a receive that names the spare
-                // slot and then others for those that come, and the
-                // spare slot emptied for the next.
-                let room = A {
-                    via: None,
-                    index: spare.index,
-                };
+                // to three, copies and gifts mixed and now and then
+                // the same slot twice; a receive that names up to
+                // three of the free slots for those that come; and
+                // a free slot emptied for the next.
+                let room = rooms.map(through);
                 let whole = Give::Copy(Rights::ALL);
+                let root = |index| A { via: None, index };
                 let pool = [
                     (ep, whole),
                     (through(free[1]), whole),
+                    (through(slot(c, 0)), whole),
+                    (root(2), Give::Move),
+                    (root(4), Give::Move),
+                    (root(2), whole),
+                    (room[0], Give::Move),
+                    (room[1], Give::Move),
+                    (room[2], Give::Move),
+                    (room[1], whole),
+                    // A page table that is installed is not given
+                    // away: the refusal comes after the receiver
+                    // was asked what it accepts, from the checks of
+                    // the handing over itself.
                     (
                         A {
-                            via: Some(3),
+                            via: Some(5),
                             index: 0,
                         },
-                        whole,
+                        Give::Move,
                     ),
-                    (room, Give::Move),
-                    (room, whole),
                 ];
                 let budget = [1, 2, 4, 4, 1000][rng.below(5)];
                 // (Among cores the caller is the thread the core runs.)
                 let anyone = ObjId(0);
-                let op = match rng.below(10) {
+                let full =
+                    |w: &World, s: SlotRef| w.model.slot_view(s).is_ok_and(|v| v.cap.is_some());
+                let op = match rng.below(13) {
                     0..=3 => {
-                        let items = (0..rng.below(4)).map(|_| pool[rng.below(5)]).collect();
-                        Op::Call(anyone, ep, items, vec![room], any_accept(&mut rng), budget)
+                        let items = (0..[0, 1, 2, 2, 3, 3][rng.below(6)])
+                            .map(|_| pool[rng.below(pool.len())])
+                            .collect();
+                        let into = vec![room[rng.below(3)]];
+                        Op::Call(anyone, ep, items, into, any_accept(&mut rng), budget)
                     }
                     4..=7 => {
                         // The one Reply object is answered through
-                        // first if it holds a caller, and the slot
+                        // first if it holds a caller, and the slots
                         // made room in as often as not.
                         let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
                         if reply.is_some_and(|c| w.model.held_by(c.obj).is_some()) {
                             w.call_on(core, &Op::Reply(free[1], Vec::new()));
                         }
-                        let full = w.model.slot_view(spare).is_ok_and(|v| v.cap.is_some());
-                        if full && rng.chance(60) {
-                            w.call_on(core, &Op::Delete(spare, 1000));
+                        for s in rooms {
+                            if full(&w, s) && rng.chance(75) {
+                                w.call_on(core, &Op::Delete(s, 1000));
+                            }
                         }
-                        let more = [through(free[0]), room, ep];
-                        let extra = if rng.chance(25) { rng.below(3) } else { 0 };
-                        let into = std::iter::once(room)
-                            .chain((0..extra).map(|_| more[rng.below(3)]))
+                        // Three slots, each once, from any of them
+                        // on; now and then one of them twice.
+                        let first = rng.below(3);
+                        let mut into: Vec<A> = (0..[1, 2, 3, 3][rng.below(4)])
+                            .map(|i| room[(first + i) % 3])
                             .collect();
+                        if rng.chance(8) {
+                            into.push(room[first]);
+                            into.truncate(3);
+                        }
                         Op::Recv(
                             anyone,
                             ep,
@@ -15617,10 +15686,35 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                             budget,
                         )
                     }
-                    _ => Op::Delete(spare, 1000),
+                    8 | 9 => Op::Delete(rooms[rng.below(3)], 1000),
+                    // An answer that carries a capability, and the
+                    // receive after it.
+                    _ => {
+                        let item = pool[rng.below(pool.len())].0;
+                        let until = [0, u64::MAX, w.model.now() + 3][rng.below(3)];
+                        Op::ReplyRecv(through(free[1]), ep, until, Some(item))
+                    }
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
-                w.call_on(core, &op);
+                // Whom an answer with a capability is for, and what
+                // slots hold one.
+                let reply = w.model.slot_view(free[1]).ok().and_then(|v| v.cap);
+                let caller = reply.and_then(|c| w.model.held_by(c.obj));
+                let caller =
+                    caller.filter(|c| matches!(w.model.wait_of(*c), Some(Wait::Answering { .. })));
+                let had = rooms.map(|s| full(&w, s));
+                let went = w.call_on(core, &op);
+                if let (Op::ReplyRecv(.., Some(_)), Some(c), Some(_)) = (&op, caller, went) {
+                    if w.model.wait_of(c).is_none() {
+                        answered_with[0] += 1;
+                        let landed = had != rooms.map(|s| full(&w, s));
+                        answered_with[1] += u64::from(landed);
+                        // The caller could not take it and is let
+                        // go with the error (C-K4-1).
+                        let refused = matches!(w.model.answer(c), Some(Err(_)));
+                        answered_with[2] += u64::from(refused);
+                    }
+                }
             } else if !bound
                 && !caps
                 && (hidden != 0 || queued)
@@ -15688,7 +15782,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                         // As often as not it only looks, and is
                         // refused when nobody waits.
                         let until = soon(&mut rng);
-                        Op::ReplyRecv(through(by), ep, if until % 2 == 0 { 0 } else { until })
+                        Op::ReplyRecv(
+                            through(by),
+                            ep,
+                            if until % 2 == 0 { 0 } else { until },
+                            None,
+                        )
                     }
                     _ => Op::Reply(replies[rng.below(2)], Vec::new()),
                 };
@@ -15833,6 +15932,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("faults where time is lent (on lent time, lent to the handler, handler on its reserve, lender's deadline on another core, on the faulter's, a lender timed out over a fault wait): {fault_lent:?}");
+    println!("answers with a capability (to a caller that waited, landed, caller let go with an error): {answered_with:?}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
@@ -15871,6 +15971,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     if only.is_none() && faults {
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
         assert!(gave_up > 0 && forgot > 0, "{gave_up} {forgot}");
+    }
+    if only.is_none() && CAPS_TOO.get() {
+        assert!(answered_with.iter().all(|n| *n > 0), "{answered_with:?}");
     }
     // (With capabilities the walk spends its steps on those.)
     if only.is_none() && longs && !CAPS_TOO.get() {

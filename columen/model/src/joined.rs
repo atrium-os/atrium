@@ -460,6 +460,10 @@ pub enum KernelCall {
     ReplyRecv {
         by: SlotAddr,
         at: SlotAddr,
+        /// A capability the answer carries, copied whole: its
+        /// address in the thread's root CNode, looked up after the
+        /// Reply capability's and before anything is done.
+        item: Option<SlotAddr>,
         deadline: u64,
         budget: u32,
         long: bool,
@@ -2964,25 +2968,28 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::ReplyRecv {
                 by,
                 at,
+                item,
                 deadline,
                 budget,
                 long,
             } => {
-                let found = self
+                let root = self
                     .running(core)
                     .and_then(|t| self.caps.thread_root(t))
-                    .ok_or(Error::NotConfigured)
-                    .and_then(|root| self.caps.resolve(root, by, Reach::Use));
-                let reply = match found {
-                    Ok(reply) => reply,
+                    .ok_or(Error::NotConfigured);
+                let found = root.and_then(|root| {
+                    let reply = self.caps.resolve(root, by, Reach::Use)?;
+                    let item = item
+                        .map(|item| self.caps.resolve(root, item, Reach::Use))
+                        .transpose()?;
+                    Ok((reply, item))
+                });
+                let (reply, item) = match found {
+                    Ok(found) => found,
                     Err(Error::Internal) => return Err(JoinError::Internal),
                     Err(e) => return Ok(JoinOutcome::Refused(e)),
                 };
-                let answer = KernelCall::Reply {
-                    reply,
-                    item: None,
-                    long,
-                };
+                let answer = KernelCall::Reply { reply, item, long };
                 let first = self.call_as_made(core, answer)?;
                 let went = matches!(first, JoinOutcome::Done | JoinOutcome::Waiting);
                 if !went && first != JoinOutcome::Refused(Error::ReplyUsed) {
