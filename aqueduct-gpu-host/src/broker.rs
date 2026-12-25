@@ -317,7 +317,7 @@ pub fn wait_out_busy<T>(
 }
 
 /// A GPU device descriptor for one client, from the control node,
-/// accounted to the jail the client runs in (0: the host). and to the
+/// accounted to the jail the client runs in (0: the host), and to the
 /// person `uid`. Refused when the driver does not isolate its clients.
 #[cfg(target_os = "freebsd")]
 pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
