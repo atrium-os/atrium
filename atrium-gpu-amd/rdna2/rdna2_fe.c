@@ -116,6 +116,7 @@ rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta)
  */
 struct rdna2_fe_bo {
 	struct rdna2_softc *sc;
+	struct rdna2_fe_bo *batch_next;	/* on sc->gl2_batch */
 	u_int	gpu;		/* 1 once a GPU VM has mapped its pages */
 	size_t	npages;
 	u_int	refs;
@@ -147,35 +148,184 @@ rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages)
 }
 
 /*
- * The pages go back to the system only after a GL2 write-back and
- * invalidate (rdna2_gl2_flush): a queue stopped by a ban, a reset or an
- * exit never ran its closing RELEASE_MEM, and a line of it left in GL2
- * could otherwise be written into the page after its next owner has it.
- * If the flush fails the pages are kept from the system for good
- * (gl2_kept_pages): a lost page is better than a page another client or
- * the kernel can find written.
+ * Make GL2 forget everything up to now: wait until a GL2 write-back and
+ * invalidate that started after this call has finished (one running for
+ * someone else that started earlier does not count), starting one if none
+ * is running. Concurrent callers share flushes. A GPU reset that finishes
+ * meanwhile counts too: it ends every GL2 line.
+ *
+ * 0: done. ETIMEDOUT: a flush timed out on a live KIQ. ENXIO: the device
+ * is dead, or stayed in a reset for 10 s. Lock order: callers may hold
+ * vm_sx or reset_sx (shared); a reset cannot start under the latter, and
+ * this waits for one only when it is not held.
+ */
+static int
+fe_gl2_sync(struct rdna2_softc *sc)
+{
+	u_int want, my, r0, waits = 0;
+	int err;
+
+	mtx_lock(&sc->gl2_mtx);
+	r0 = sc->gpu_resets;
+	want = sc->gl2_started + 1;
+	for (;;) {
+		if ((int)(sc->gl2_done - want) >= 0 || sc->gpu_resets != r0) {
+			mtx_unlock(&sc->gl2_mtx);
+			return (0);
+		}
+		if (sc->gl2_busy) {
+			msleep(&sc->gl2_done, &sc->gl2_mtx, 0, "rdna2gl2",
+			    hz / 10);
+			continue;
+		}
+		sc->gl2_busy = true;
+		my = ++sc->gl2_started;
+		mtx_unlock(&sc->gl2_mtx);
+		err = rdna2_gl2_flush_once(sc);
+		mtx_lock(&sc->gl2_mtx);
+		sc->gl2_busy = false;
+		if (err == 0)
+			sc->gl2_done = my;
+		wakeup(&sc->gl2_done);
+		if (err == 0 || sc->gpu_resets != r0)
+			continue;
+		/* A reset in progress: wait for it to end (bounded). */
+		if ((sc->recovering || err == ENXIO) && !sc->gpu_dead &&
+		    waits++ < 100) {
+			msleep(&sc->gl2_done, &sc->gl2_mtx, 0, "rdna2gl2",
+			    hz / 10);
+			continue;
+		}
+		mtx_unlock(&sc->gl2_mtx);
+		return (sc->gpu_dead ? ENXIO : err);
+	}
+}
+
+/*
+ * Pages whose flush failed are kept from the system for good: a lost page
+ * is better than one another client or the kernel finds written. Past
+ * RDNA2_GL2_KEPT_MAX the device is given up, so no client can make the
+ * kernel keep pages without bound.
+ */
+static void
+fe_gl2_keep(struct rdna2_softc *sc, size_t n, int err)
+{
+	u_long kept;
+
+	kept = atomic_fetchadd_long(&sc->gl2_kept_pages, n) + n;
+	device_printf(sc->dev, "fe: GL2 flush failed (%d): %zu pages kept "
+	    "from the system (%lu so far)\n", err, n, kept);
+	if (kept > RDNA2_GL2_KEPT_MAX && !sc->gpu_dead)
+		rdna2_recover_give_up(sc, "too many pages kept after GL2 "
+		    "flushes failed");
+}
+
+static void
+fe_bo_release(struct rdna2_fe_bo *bo)
+{
+	size_t i;
+
+	for (i = 0; i < bo->npages; i++)
+		if (bo->kva[i] != NULL)
+			contigfree(bo->kva[i], PAGE_SIZE, M_RDNA2FE);
+	free(bo, M_RDNA2FE);
+}
+
+static size_t
+fe_bo_pages(const struct rdna2_fe_bo *bo)
+{
+	size_t i, n = 0;
+
+	for (i = 0; i < bo->npages; i++)
+		n += bo->kva[i] != NULL;
+	return (n);
+}
+
+/*
+ * The pages of a BO a GPU VM has mapped go back to the system only after
+ * a GL2 write-back and invalidate (fe_gl2_sync): a queue stopped by a
+ * ban, a reset or an exit never ran its closing RELEASE_MEM, and a line of
+ * it left in GL2 could be written into the page after its next owner has
+ * it. By the time the last reference drops every GPU binding of the BO is
+ * unmapped and its TLB flushed (bindings and busy VMs hold references,
+ * fe/vm.rs), so a flush started now sees every line the BO will ever have.
+ * In a free batch (rdna2_fe_free_batch) the BO waits for the batch's one
+ * flush instead.
  */
 static void
 fe_bo_destroy(struct rdna2_fe_bo *bo)
 {
 	struct rdna2_softc *sc = bo->sc;
-	size_t i, n = 0;
 	int err;
 
-	for (i = 0; i < bo->npages; i++)
-		n += bo->kva[i] != NULL;
-	if (n != 0 && atomic_load_acq_int(&bo->gpu) && (err = rdna2_gl2_flush(sc)) != 0) {
-		atomic_add_long(&sc->gl2_kept_pages, n);
-		device_printf(sc->dev, "fe: GL2 flush failed (%d): %zu pages "
-		    "kept from the system (%lu so far)\n", err, n,
-		    sc->gl2_kept_pages);
+	if (!atomic_load_acq_int(&bo->gpu) || fe_bo_pages(bo) == 0 ||
+	    (sc->inject & RDNA2_INJECT_NO_CACHE) != 0) {
+		fe_bo_release(bo);
+		return;
+	}
+	mtx_lock(&sc->gl2_mtx);
+	if (sc->gl2_batch_td == curthread) {
+		bo->batch_next = sc->gl2_batch;
+		sc->gl2_batch = bo;
+		mtx_unlock(&sc->gl2_mtx);
+		return;
+	}
+	mtx_unlock(&sc->gl2_mtx);
+	if ((err = fe_gl2_sync(sc)) != 0) {
+		fe_gl2_keep(sc, fe_bo_pages(bo), err);
 		free(bo, M_RDNA2FE);
 		return;
 	}
-	for (i = 0; i < bo->npages; i++)
-		if (bo->kva[i] != NULL)
-			contigfree(bo->kva[i], PAGE_SIZE, M_RDNA2FE);
-	free(bo, M_RDNA2FE);
+	fe_bo_release(bo);
+}
+
+/*
+ * A free batch (fe/vm.rs, around freeing a VM's deferred pages): between
+ * begin (1) and end (0), BOs this thread frees wait on gl2_batch, and end
+ * frees them all after one flush. Begin returns 1 when it opened the batch
+ * (then end with 0), 0 when another thread holds it (then pass -1, a
+ * no-op; this thread's BOs flush one by one). The pages stay
+ * charged to nobody between the owner's drop and end, within this one
+ * call.
+ */
+int
+rdna2_fe_free_batch(struct rdna2_softc *sc, int begin)
+{
+	struct rdna2_fe_bo *list, *bo;
+	size_t n = 0;
+	int err;
+
+	if (begin < 0)
+		return (0);
+	mtx_lock(&sc->gl2_mtx);
+	if (begin) {
+		if (sc->gl2_batch_td != NULL) {
+			mtx_unlock(&sc->gl2_mtx);
+			return (0);
+		}
+		sc->gl2_batch_td = curthread;
+		mtx_unlock(&sc->gl2_mtx);
+		return (1);
+	}
+	KASSERT(sc->gl2_batch_td == curthread, ("rdna2 free batch"));
+	list = sc->gl2_batch;
+	sc->gl2_batch = NULL;
+	sc->gl2_batch_td = NULL;
+	mtx_unlock(&sc->gl2_mtx);
+	if (list == NULL)
+		return (0);
+	err = fe_gl2_sync(sc);
+	while ((bo = list) != NULL) {
+		list = bo->batch_next;
+		if (err != 0) {
+			n += fe_bo_pages(bo);
+			free(bo, M_RDNA2FE);
+		} else
+			fe_bo_release(bo);
+	}
+	if (n != 0)
+		fe_gl2_keep(sc, n, err);
+	return (0);
 }
 
 /* The Rust owner's reference; a mapping may hold the pages a while longer. */
@@ -310,11 +460,23 @@ fe_vm_new(struct rdna2_softc *sc, int *err)
 	return (vm);
 }
 
+/*
+ * The VM's table pages go back to the pool, and the next VM to take one
+ * must not walk a stale PDE or PTE of this one out of GL2: a flush before
+ * vm_sx is let go (pool pages are taken only under it). If the flush
+ * fails the device is given up: tables cannot be kept out of the pool.
+ */
 static void
 fe_vm_free(struct rdna2_softc *sc, void *vm)
 {
+	int err;
+
 	sx_xlock(&sc->vm_sx);
 	rdna2_vm_destroy(sc, vm);
+	if ((sc->inject & RDNA2_INJECT_NO_CACHE) == 0 && !sc->gpu_dead &&
+	    (err = fe_gl2_sync(sc)) != 0 && !sc->gpu_dead)
+		rdna2_recover_give_up(sc, "GL2 flush after freeing a VM's "
+		    "tables failed");
 	sx_xunlock(&sc->vm_sx);
 	free(vm, M_RDNA2FE);
 }
@@ -453,18 +615,23 @@ static int
 fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
     u_int vmid, uint32_t *seq)
 {
-	uint32_t ib[ACQUIRE_MEM_DW + 4];
+	uint32_t buf[ACQUIRE_MEM_DW + 4], *ib = buf;
+	u_int n = nitems(buf);
 
-	rdna2_pkt_acquire_all(ib);
-	rdna2_pkt_ib(ib + ACQUIRE_MEM_DW, va, dw, vmid);
+	rdna2_pkt_acquire_all(buf);
+	if ((sc->inject & RDNA2_INJECT_NO_CACHE) != 0) {
+		ib += ACQUIRE_MEM_DW;	/* the negative control: none */
+		n -= ACQUIRE_MEM_DW;
+	}
+	rdna2_pkt_ib(buf + ACQUIRE_MEM_DW, va, dw, vmid);
 	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
 	if (((struct rdna2_hq *)q)->gfx)
-		ib[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
+		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
 	((struct rdna2_hq *)q)->vmid = vmid;
 	mtx_lock(&sc->hq_mtx);
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
 	mtx_unlock(&sc->hq_mtx);
-	return (rdna2_hq_submit(sc, q, ib, nitems(ib), seq));
+	return (rdna2_hq_submit(sc, q, ib, n, seq));
 }
 
 static int
@@ -529,6 +696,16 @@ bool
 rdna2_fe_copy_on(struct rdna2_softc *sc)
 {
 	return (sc->copy_on);
+}
+
+/*
+ * FEAT_CACHE_ISOLATED holds: the upkeep is on (no RDNA2_INJECT_NO_CACHE)
+ * and no copy queue is offered (their GCR_REQ layout is unchecked).
+ */
+bool
+rdna2_fe_cache_isolated(struct rdna2_softc *sc)
+{
+	return ((sc->inject & RDNA2_INJECT_NO_CACHE) == 0 && !sc->copy_on);
 }
 
 static void *

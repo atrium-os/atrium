@@ -158,7 +158,20 @@ struct rdna2_softc {
 	bool			gpu_dead;
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
-	/* Client pages kept from the system: their GL2 flush failed. */
+	/*
+	 * GL2 write-back and invalidate for freed client pages (rdna2_fe.c
+	 * fe_gl2_sync): flushes are numbered as they start (gl2_started) and
+	 * gl2_done is the last to finish; one runs at a time (gl2_busy).
+	 * A thread in a free batch (gl2_batch_td) queues its BOs on
+	 * gl2_batch and frees them after one flush. gl2_kept_pages: pages
+	 * kept from the system because a flush timed out on a live KIQ.
+	 */
+	struct mtx		gl2_mtx;
+	u_int			gl2_started;
+	u_int			gl2_done;
+	bool			gl2_busy;
+	struct thread		*gl2_batch_td;
+	void			*gl2_batch;
 	u_long			gl2_kept_pages;
 	/*
 	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
@@ -248,6 +261,14 @@ struct rdna2_softc {
 #define RDNA2_INJECT_SDMA_HANG	0x10
 #define RDNA2_INJECT_SDMA_MARK	0x4a4e4721u
 #define RDNA2_INJECT_NO_DOORBELL 0x20	/* submits skip the doorbell */
+/*
+ * No cache upkeep for clients: no kernel ACQUIRE_MEM before client IBs, no
+ * GL2 flush before freed pages go back. The negative control for
+ * si_cache; FEAT_CACHE_ISOLATED is not reported while it is set.
+ */
+#define RDNA2_INJECT_NO_CACHE	0x40
+/* Pages kept after failed flushes before the device is given up. */
+#define RDNA2_GL2_KEPT_MAX	4096
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
@@ -323,7 +344,7 @@ int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
 int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
-int	rdna2_gl2_flush(struct rdna2_softc *sc);
+int	rdna2_gl2_flush_once(struct rdna2_softc *sc);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq);
@@ -408,6 +429,7 @@ void	rdna2_psp_stop(struct rdna2_softc *sc);
 void	rdna2_psp_unload(struct rdna2_softc *sc);
 int	rdna2_psp_reload(struct rdna2_softc *sc);
 int	rdna2_recover(struct rdna2_softc *sc, const char *why);
+void	rdna2_recover_give_up(struct rdna2_softc *sc, const char *why);
 bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
 
 static inline uint32_t

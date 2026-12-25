@@ -16,6 +16,15 @@
  *     BO of the same size and copies the same bytes out before writing
  *     anything: every word must be 0. SI_CACHE_FREES rounds (300).
  *  3. FEATURES_V1 has CACHE_ISOLATED.
+ *  4. Dirty lines of a killed queue never reach the next owner: A's IB
+ *     fills the start of every page, then waits forever (WAIT_REG_MEM on
+ *     a word that never changes), so its closing RELEASE_MEM never runs;
+ *     A closes its queue (the kernel kills it), then everything; B
+ *     allocates the same size and reads before writing: every word 0.
+ *     SI_CACHE_DIRTY rounds (20).
+ *
+ * The negative control: with kenv hw.atrium_rdna2.inject=0x40 (no kernel
+ * cache upkeep) 1, 2 and 4 must fail, and 3 too (the bit is withheld).
  *
  * Run as root with the client node attached (SI_DEV, default
  * /dev/atrium-gpu0). Exit 0 when all hold, 1 when one does not, 2 when it
@@ -366,6 +375,135 @@ out:
 	cl_close(&b);
 }
 
+#define WAIT_REG_MEM	0x3c
+/*
+ * A's hung IB: one fill (cl_run's, without its ACQUIRE_MEM) at the start
+ * of each of `pages` pages from `dst`, then WAIT_REG_MEM until the word at
+ * `never` equals 0xdeadbeef, which no one writes. Submitted without
+ * waiting.
+ */
+static int
+cl_hang(struct cl *c, uint64_t dst, int pages, uint32_t value,
+    uint64_t never)
+{
+	struct atrium_gpu_queue_submit s;
+	static uint32_t ib[1024];
+	uint64_t prm[4];
+	u_int i, n = 0;
+	int p;
+
+	if ((size_t)pages * IB_DW + 7 > sizeof(ib) / 4)
+		return (E2BIG);
+	for (p = 0; p < pages; p++) {
+		prm[0] = c->code_va + CODE_FILL;
+		prm[1] = 0;
+		prm[2] = dst + (uint64_t)p * 4096;
+		prm[3] = value;
+		memcpy(ib + n, siops_ib + ACQ_DW, IB_DW * 4);
+		for (i = 0; i < SIOPS_NPATCH; i++)
+			ib[n + siops_patch[i].dw - ACQ_DW] = (uint32_t)(prm[
+			    siops_patch[i].which] >> siops_patch[i].shift);
+		n += IB_DW;
+	}
+	ib[n++] = (3u << 30) | (5u << 16) | (WAIT_REG_MEM << 8);
+	ib[n++] = 3u | (1u << 4);		/* equal, memory */
+	ib[n++] = (uint32_t)never;
+	ib[n++] = (uint32_t)(never >> 32);
+	ib[n++] = 0xdeadbeefu;
+	ib[n++] = 0xffffffffu;
+	ib[n++] = 4;				/* poll interval */
+	if (bo_xfer(c->ib, ib, n * 4, 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	s.struct_size = sizeof(s);
+	s.blob_va = c->ib_va;
+	s.blob_size = (uint64_t)n * 4;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (0);
+}
+
+static void
+dirty_lines(int rounds, int pages)
+{
+	uint32_t out[SIOPS_N];
+	uint64_t a_va, b_va, out_va, sz = (uint64_t)pages * 4096;
+	struct cl a, b;
+	int abo, bbo, obo = -1, r = 0, dirty = 0, round, p, first = -1;
+	u_int i, wrong;
+	uint32_t mark;
+
+	if (cl_open(&b) != 0 || (obo = bo_alloc(4096)) < 0 ||
+	    vm_bind(b.vm, obo, 0, &out_va) != 0) {
+		check(0, "4 a killed queue's dirty lines stay away", "setup: %s",
+		    strerror(errno));
+		goto out;
+	}
+	for (round = 0; round < rounds && r == 0; round++) {
+		mark = 0xd1000000u | ((uint32_t)round & 0xffffffu);
+		if (cl_open(&a) != 0 || (abo = bo_alloc(sz)) < 0 ||
+		    vm_bind(a.vm, abo, 0, &a_va) != 0) {
+			r = errno;
+			cl_close(&a);
+			break;
+		}
+		/* Page 0's last word is the one the wait watches. */
+		r = cl_hang(&a, a_va, pages, mark, a_va + 4092);
+		usleep(50000);		/* the fills land in GL2; the wait spins */
+		close(a.q);		/* the kernel kills the hung queue */
+		a.q = -1;
+		close(abo);
+		cl_close(&a);
+		if (r != 0)
+			break;
+		if ((bbo = bo_alloc(sz)) < 0 ||
+		    vm_bind(b.vm, bbo, ATRIUM_GPU_BIND_READONLY, &b_va) != 0) {
+			r = errno;
+			break;
+		}
+		for (p = 0; p < pages && r == 0; p++) {
+			if ((r = cl_run(&b, 0, b_va + (uint64_t)p * 4096,
+			    out_va, 0)) != 0 ||
+			    bo_xfer(obo, out, sizeof(out), 0, 0) != 0) {
+				if (r == 0)
+					r = errno;
+				break;
+			}
+			for (i = 0, wrong = 0; i < SIOPS_N; i++)
+				wrong += out[i] != 0;
+			if (wrong != 0) {
+				dirty++;
+				if (first < 0) {
+					first = round;
+					printf("  round %d page %d: %u of 64 "
+					    "words not 0, word 0 %#x (A wrote "
+					    "%#x)\n", round, p, wrong, out[0],
+					    mark);
+				}
+			}
+		}
+		{
+			struct atrium_gpu_vm_unbind u;
+
+			memset(&u, 0, sizeof(u));
+			u.vm_fd = (uint32_t)b.vm;
+			u.bo_fd = (uint32_t)bbo;
+			if (ioctl(fd, ATRIUM_GPU_IOC_VM_UNBIND, &u) != 0 &&
+			    r == 0)
+				r = errno;
+		}
+		close(bbo);
+	}
+	check(r == 0 && dirty == 0, "4 a killed queue's dirty lines stay away",
+	    "%d rounds of %d x %d pages, %d pages read not 0, first round "
+	    "%d%s%s", round, rounds, pages, dirty, first, r ? ", " : "",
+	    r ? strerror(r) : "");
+out:
+	if (obo >= 0)
+		close(obo);
+	cl_close(&b);
+}
+
 static void
 features(void)
 {
@@ -410,6 +548,8 @@ main(void)
 	freed_pages(env_int("SI_CACHE_FREES", 300), env_int("SI_CACHE_PAGES",
 	    16));
 	features();
+	dirty_lines(env_int("SI_CACHE_DIRTY", 20), env_int("SI_CACHE_PAGES",
+	    16));
 	printf("si_cache: %s\n", bad ? "FAIL" : "PASS");
 	return (bad);
 }

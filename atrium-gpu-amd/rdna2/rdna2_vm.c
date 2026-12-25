@@ -35,7 +35,7 @@
  * invalidated) before every client IB on every queue, a write-back after
  * every one (the fence's RELEASE_MEM, or SDMA's GCR_REQ), and a GL2
  * write-back and invalidate before a client page goes back to the system
- * (rdna2_gl2_flush). UC (3) made the depth test non-deterministic on
+ * (rdna2_fe.c fe_gl2_sync). UC (3) made the depth test non-deterministic on
  * gfx1036 (the DB kept farther fragments at random pixels).
  */
 #define PTE_MTYPE_NV10_NC	(0ull << 48)

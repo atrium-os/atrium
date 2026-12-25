@@ -959,24 +959,35 @@ rdna2_pkt_acquire_all(uint32_t *p)
 }
 
 /*
- * Write GL2 back and invalidate it (and the caches above it), and wait:
- * an ACQUIRE_MEM on the KIQ, then its fence. After it no line of a page
- * can be written to memory later, so the page may go back to the system.
- * ENXIO when the KIQ is not running (a GPU reset in progress, or the
- * module stopping); ETIMEDOUT when the fence did not land. A GFX reset
- * drops GL2 with the rest of GFX, so lines from before one never land.
+ * One GL2 write-back and invalidate (and the caches above it): an
+ * ACQUIRE_MEM on the KIQ, then its fence, waited for asleep (at most 1 s)
+ * with hq_mtx dropped. ENXIO when the KIQ cannot take it (a GPU reset in
+ * progress, or the device dead or stopping); ETIMEDOUT when the fence did
+ * not land. The caller is fe_gl2_sync (rdna2_fe.c).
  */
 int
-rdna2_gl2_flush(struct rdna2_softc *sc)
+rdna2_gl2_flush_once(struct rdna2_softc *sc)
 {
-	uint32_t p[ACQUIRE_MEM_DW];
-	int err;
+	uint32_t p[ACQUIRE_MEM_DW], seq;
+	struct rdna2_hq *k;
+	u_int used;
 
 	rdna2_pkt_acquire_all(p);
 	mtx_lock(&sc->hq_mtx);
-	err = kiq_send(sc, p, nitems(p));
+	k = sc->kiq;
+	if (sc->recovering || sc->gpu_dead || k == NULL || !k->live) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENXIO);
+	}
+	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (used + nitems(p) + 8 >= HQ_RING_DW) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ETIMEDOUT);	/* the KIQ is not moving */
+	}
+	hq_put(sc, k, p, nitems(p));
+	seq = k->seq;
 	mtx_unlock(&sc->hq_mtx);
-	return (err);
+	return (rdna2_hq_wait(sc, k, seq, 1000));
 }
 
 /* gfx_v10_0_gfx_mqd_init, HQD reset values where amdgpu reads them. */

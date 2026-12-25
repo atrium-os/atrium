@@ -248,6 +248,15 @@ recover_dead(struct rdna2_softc *sc)
 	mtx_unlock(&sc->hq_mtx);
 }
 
+/* Give the device up (as a failed recovery does): `why` is printed. */
+void
+rdna2_recover_give_up(struct rdna2_softc *sc, const char *why)
+{
+	device_printf(sc->dev, "recover: %s: giving up; client work fails "
+	    "until detach\n", why);
+	recover_dead(sc);
+}
+
 /*
  * Reset GFX under the open clients and bring every engine back. From the
  * service task only. 0: done, the clients' queues run on. EIO: the device

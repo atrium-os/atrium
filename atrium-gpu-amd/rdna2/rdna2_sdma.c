@@ -292,14 +292,17 @@ ring_put(uint32_t v)
 
 /*
  * GCR_REQ over all memory (sdma_v5_2_ring_emit_mem_sync's packet: base and
- * limit 0, VMID 0), with control bits `gcr`.
+ * limit 0, VMID 0), with control bits `gcr`. The field layout is not yet
+ * checked against sdma_v5_2_pkt_open.h (PAYLOAD2: BASE_VA_47_32 in 15:0,
+ * GCR_CONTROL_15_0 in 31:16, as review recalls it), so FEAT_CACHE_ISOLATED
+ * is not reported while copy queues are on (rdna2_fe_cache_isolated).
  */
 static void
 emit_gcr(uint32_t gcr)
 {
 	ring_put(SDMA_HDR(SDMA_OP_GCR_REQ, 0));
 	ring_put(0);				/* BASE_VA_31_7 */
-	ring_put(gcr & 0xffffu);		/* GCR_CONTROL_15_0, BASE_VA_47_32 */
+	ring_put((gcr & 0xffffu) << 16);	/* GCR_CONTROL_15_0, BASE_VA_47_32 */
 	ring_put((gcr >> 16) & 0x7u);		/* GCR_CONTROL_18_16, LIMIT_VA_31_7 */
 	ring_put(0);				/* LIMIT_VA_47_32, VMID */
 }
