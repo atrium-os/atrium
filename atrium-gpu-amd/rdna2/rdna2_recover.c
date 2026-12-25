@@ -224,12 +224,19 @@ rdna2_recover_needed(struct rdna2_softc *sc, const char **why)
 	return (false);
 }
 
-/* Give up: nothing touches GC again; client work fails with EIO. */
+/*
+ * Give up: nothing touches GC again; client work fails with EIO. Bus
+ * mastering goes off first, so nothing the GPU still holds (GL2 lines of
+ * any client) can reach memory again; then pages parked for a GL2 flush
+ * may go back to the system.
+ */
 static void
 recover_dead(struct rdna2_softc *sc)
 {
 	u_int i;
 
+	pci_disable_busmaster(sc->dev);
+	atomic_thread_fence_rel();
 	sc->gpu_dead = true;
 	mtx_lock(&sc->inv_mtx);
 	sc->hub_wedged = true;		/* every flush fails at once */
@@ -246,6 +253,7 @@ recover_dead(struct rdna2_softc *sc)
 	sc->mec_on = false;
 	sc->db_on = false;
 	mtx_unlock(&sc->hq_mtx);
+	rdna2_fe_gl2_unpark(sc, true);
 }
 
 /*
@@ -343,8 +351,19 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	}
 	if (err == 0 && sc->gfxoff_on)
 		rdna2_gfxoff_rlc(sc, true);	/* the reset cleared it */
+	/*
+	 * That the reset dropped GL2 is not taken on trust: a flush on the
+	 * KIQ, now running again. Only a recovery that got this far counts
+	 * as a flush for a free waiting on one (gpu_resets_ok); parked pages
+	 * go back after fe_task's next flush (fe_gl2_drain).
+	 */
+	if (err == 0 && (err = rdna2_gl2_flush_once(sc, true)) != 0)
+		device_printf(sc->dev, "recover: the GL2 flush after the reset "
+		    "failed (%d)\n", err);
 	if (err != 0)
 		recover_dead(sc);
+	else
+		atomic_add_rel_int(&sc->gpu_resets_ok, 1);
 	sc->gpu_resets++;
 	if (!charged) {
 		for (i = nitems(sc->reset_ticks) - 1; i > 0; i--)

@@ -74,6 +74,16 @@ impl Deferred {
     }
 }
 
+/// Drop every deferred entry under one GL2 flush for all the pages freed
+/// (rdna2_fe_free_batch), not one flush a BO.
+fn free_batched(dev: Dev, d: &mut Deferred) {
+    // SAFETY: our device; the batch is ended below on this thread.
+    let opened = unsafe { sys::rdna2_fe_free_batch(dev.raw(), 1) };
+    d.clear();
+    // SAFETY: as above; 0 when another thread held the batch (a no-op).
+    unsafe { sys::rdna2_fe_free_batch(dev.raw(), if opened != 0 { 0 } else { -1 }) };
+}
+
 impl Drop for Deferred {
     fn drop(&mut self) {
         self.clear();
@@ -127,7 +137,7 @@ impl Drop for Vm {
     fn drop(&mut self) {
         // No queue holds us, so none can reach the deferred pages: free them, then the
         // tables and VMID.
-        sx_xlock(&self.deferred).clear();
+        free_batched(self.dev, &mut sx_xlock(&self.deferred));
         // SAFETY: from rdna2_fe_vm_new, freed only here.
         unsafe { sys::rdna2_fe_vm_free(self.dev.raw(), self.hw.as_ptr()) };
     }
@@ -157,7 +167,7 @@ impl Vm {
         if self.busy.load(Ordering::Acquire) == 0 {
             let mut d = sx_xlock(&self.deferred);
             if !d.is_empty() {
-                d.clear();
+                free_batched(self.dev, &mut d);
             }
         }
     }

@@ -445,7 +445,12 @@ fn query_caps(dev: super::Dev, q: &mut sys::atrium_gpu_caps_query) -> Result<()>
     c.put_words(sys::ATRIUM_GPU_CAP_ABI_VERSION as u32, &[2, 3])?;
     let vendor: &CStr = c"AMD";
     c.put(sys::ATRIUM_GPU_CAP_VENDOR as u32, vendor.to_bytes_with_nul())?;
-    c.put_words(sys::ATRIUM_GPU_CAP_FEATURES_V1 as u32, &[(sys::ATRIUM_GPU_FEAT_RESET_CHARGED | sys::ATRIUM_GPU_FEAT_ACCOUNT_PER_JAIL) as u32])?;
+    let mut feat = sys::ATRIUM_GPU_FEAT_RESET_CHARGED | sys::ATRIUM_GPU_FEAT_ACCOUNT_PER_JAIL;
+    // SAFETY: our device.
+    if unsafe { sys::rdna2_fe_cache_isolated(dev.raw()) } {
+        feat |= sys::ATRIUM_GPU_FEAT_CACHE_ISOLATED;
+    }
+    c.put_words(sys::ATRIUM_GPU_CAP_FEATURES_V1 as u32, &[feat as u32])?;
     // atrium_gpu_cap_address_space: va_base, va_size, va_align (u64 each).
     let (base, size, align) = (sys::RDNA2_FE_VA_BASE as u64, sys::RDNA2_FE_VA_SIZE as u64, 4096u64);
     c.put_words(sys::ATRIUM_GPU_CAP_ADDRESS_SPACE as u32, &[lo(base), hi(base), lo(size), hi(size), lo(align), hi(align)])?;

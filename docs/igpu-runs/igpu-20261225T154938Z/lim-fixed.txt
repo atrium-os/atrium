@@ -1,0 +1,28 @@
+module /boot/atrium/atrium_gpu_amd_rdna2.ko
+default: vms 4 then EDQUOT
+default: queues 8 then EDQUOT
+default: 256MiB BOs 4 then EDQUOT
+default: after freeing one, a BO ok
+asked: vm ok, second vm EDQUOT
+asked: queues 2 then EDQUOT
+asked: 4MiB BOs 2 then EDQUOT
+asked: syncobjs 1 then EDQUOT (objects cap 6: vm + 2 queues + 2 BOs)
+client node: vms 8 (not charged; VMIDs run out first) then Unknown error: -35
+mint: Invalid argument
+asking 33 queues: refused
+limprobe exit 0
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0xa0, went on 0, nested 0; canary 0xc0f0000 -> 0
+PASS: direct WRITE_DATA: the IB ran, the register kept 0
+nested IB with PRIV: submit ok, wait Input/output error; ran 0xa1, went on 0, nested 0; canary 0 -> 0x11110000
+PASS: nested IB with PRIV: the IB ran, the register kept 0x11110000
+si-privreg exit 0
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 286 ms (reset 1); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 stop: drain timed out, waves reset (60)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 would not stop; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 2); unlanded work fails with EIO, queues run on
+unloaded

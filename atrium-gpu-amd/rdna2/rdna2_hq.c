@@ -941,6 +941,57 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	return (ETIMEDOUT);
 }
 
+/*
+ * ACQUIRE_MEM over all memory with ACQUIRE_MEM_GCR_ALL
+ * (gfx_v10_0_emit_mem_sync): ACQUIRE_MEM_DW dwords at p.
+ */
+void
+rdna2_pkt_acquire_all(uint32_t *p)
+{
+	p[0] = PACKET3(PACKET3_ACQUIRE_MEM, 6);
+	p[1] = 0;		/* CP_COHER_CNTL */
+	p[2] = 0xffffffffu;	/* CP_COHER_SIZE */
+	p[3] = 0x00ffffffu;	/* CP_COHER_SIZE_HI */
+	p[4] = 0;		/* CP_COHER_BASE */
+	p[5] = 0;		/* CP_COHER_BASE_HI */
+	p[6] = 0x0000000au;	/* POLL_INTERVAL */
+	p[7] = ACQUIRE_MEM_GCR_ALL;
+}
+
+/*
+ * One GL2 write-back and invalidate (and the caches above it): an
+ * ACQUIRE_MEM on the KIQ, then its fence, waited for asleep (at most 1 s)
+ * with hq_mtx dropped. ENXIO when the KIQ cannot take it (a GPU reset in
+ * progress, or the device dead or stopping); ETIMEDOUT when the fence did
+ * not land. The callers are fe_gl2_sync (rdna2_fe.c) and, with
+ * in_recovery, rdna2_recover once the queues are back.
+ */
+int
+rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
+{
+	uint32_t p[ACQUIRE_MEM_DW], seq;
+	struct rdna2_hq *k;
+	u_int used;
+
+	rdna2_pkt_acquire_all(p);
+	mtx_lock(&sc->hq_mtx);
+	k = sc->kiq;
+	if ((sc->recovering && !in_recovery) || sc->gpu_dead || k == NULL ||
+	    !k->live) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENXIO);
+	}
+	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (used + nitems(p) + 8 >= HQ_RING_DW) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ETIMEDOUT);	/* the KIQ is not moving */
+	}
+	hq_put(sc, k, p, nitems(p));
+	seq = k->seq;
+	mtx_unlock(&sc->hq_mtx);
+	return (rdna2_hq_wait(sc, k, seq, 1000));
+}
+
 /* gfx_v10_0_gfx_mqd_init, HQD reset values where amdgpu reads them. */
 static void
 gq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)
@@ -1151,13 +1202,8 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    vtophys(sc->csb_page))) != 0)
 			goto fail;
 	}
-	if (sc->kiq == NULL) {
-		if ((err = hq_create(sc, &hq_kiq, 0, 0, 1)) != 0) {
-			device_printf(sc->dev, "hq: KIQ: %d\n", err);
-			goto fail;
-		}
-		sc->kiq = &hq_kiq;
-	}
+	if ((err = rdna2_hq_kiq_ensure(sc)) != 0)
+		goto fail;
 	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)
 		goto fail;
 	return (0);
@@ -1165,6 +1211,27 @@ fail:
 	mtx_lock(&sc->hq_mtx);
 	sc->gq_owner = NULL;
 	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
+/*
+ * The KIQ, made on first use (the graphics queue maps through it; every
+ * client queue needs it for the GL2 flushes of freed pages, fe_gl2_sync)
+ * and kept until detach. Callers hold reset_sx shared and GFX on.
+ */
+int
+rdna2_hq_kiq_ensure(struct rdna2_softc *sc)
+{
+	int err = 0;
+
+	sx_xlock(&sc->kiq_sx);
+	if (sc->kiq == NULL) {
+		if ((err = hq_create(sc, &hq_kiq, 0, 0, 1)) != 0)
+			device_printf(sc->dev, "hq: KIQ: %d\n", err);
+		else
+			sc->kiq = &hq_kiq;
+	}
+	sx_xunlock(&sc->kiq_sx);
 	return (err);
 }
 

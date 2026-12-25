@@ -449,6 +449,10 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->inv_mtx);
 	if (mtx_initialized(&sc->sdma_mtx))
 		mtx_destroy(&sc->sdma_mtx);
+	if (mtx_initialized(&sc->gl2_mtx))
+		mtx_destroy(&sc->gl2_mtx);
+	if (lock_initialized(&sc->kiq_sx.lock_object))
+		sx_destroy(&sc->kiq_sx);
 	if (lock_initialized(&sc->smu_sx.lock_object))
 		sx_destroy(&sc->smu_sx);
 	return (0);
@@ -465,6 +469,8 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
 	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);
 	mtx_init(&sc->sdma_mtx, "rdna2 sdma", NULL, MTX_DEF);
+	mtx_init(&sc->gl2_mtx, "rdna2 gl2", NULL, MTX_DEF);
+	sx_init(&sc->kiq_sx, "rdna2 kiq");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
@@ -546,6 +552,18 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_resets_ok", CTLFLAG_RD, &sc->gpu_resets_ok, 0,
+	    "of those, recoveries that succeeded (each with a GL2 flush)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_dead", CTLFLAG_RD, &sc->gpu_dead, 0,
+	    "the device was given up: client work fails until detach");
+	SYSCTL_ADD_ULONG(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gl2_parked_pages", CTLFLAG_RD, &sc->gl2_parked_pages,
+	    "freed client pages waiting for a GL2 flush");
 
 	/*
 	 * Stage 1 (kenv hw.atrium_rdna2.psp=N): 1 KM ring on the platform PSP

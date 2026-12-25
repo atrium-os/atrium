@@ -159,6 +159,28 @@ struct rdna2_softc {
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
 	/*
+	 * GL2 write-back and invalidate for freed client pages (rdna2_fe.c
+	 * fe_gl2_sync): flushes are numbered as they start (gl2_started) and
+	 * gl2_done is the last to finish; one runs at a time (gl2_busy).
+	 * A thread in a free batch (gl2_batch_td) queues its BOs on
+	 * gl2_batch and frees them after one flush. BOs whose flush could
+	 * not run (a reset in progress, or a flush timed out, which asks for
+	 * one) wait on gl2_parked, freed by the next good flush (fe_task) or
+	 * successful recovery, or once the device is dead with bus mastering
+	 * off. gpu_resets_ok counts recoveries that succeeded, each ending
+	 * with its own GL2 flush.
+	 */
+	struct mtx		gl2_mtx;
+	struct sx		kiq_sx;		/* making the KIQ */
+	u_int			gl2_started;
+	u_int			gl2_done;
+	bool			gl2_busy;
+	struct thread		*gl2_batch_td;
+	void			*gl2_batch;
+	void			*gl2_parked;
+	u_long			gl2_parked_pages;
+	u_int			gpu_resets_ok;
+	/*
 	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
 	 * gfx_holds is 0 the SMU may power GFX down; every path that touches
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
@@ -246,6 +268,14 @@ struct rdna2_softc {
 #define RDNA2_INJECT_SDMA_HANG	0x10
 #define RDNA2_INJECT_SDMA_MARK	0x4a4e4721u
 #define RDNA2_INJECT_NO_DOORBELL 0x20	/* submits skip the doorbell */
+/*
+ * No cache upkeep for clients: no kernel ACQUIRE_MEM before client IBs, no
+ * GL2 flush before freed pages go back. The negative control for
+ * si_cache; FEAT_CACHE_ISOLATED is not reported while it is set.
+ */
+#define RDNA2_INJECT_NO_CACHE	0x40
+/* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
+#define RDNA2_GL2_PARKED_MAX	65536ul
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
@@ -321,6 +351,10 @@ int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
 int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
+int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
+int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
+void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
+void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq);
 bool	rdna2_hq_done(struct rdna2_hq *q, uint32_t seq);
@@ -377,6 +411,11 @@ struct rdna2_vm {
 #define RDNA2_VM_X	(1ull << 4)
 #define RDNA2_VM_R	(1ull << 5)
 #define RDNA2_VM_W	(1ull << 6)
+/*
+ * Map the page MTYPE UC, not NC: for pages the kernel writes from the CPU
+ * and the GPU reads with no invalidate between (copy queues' IB slots).
+ */
+#define RDNA2_VM_UC	(1ull << 62)
 int	rdna2_vm_init(struct rdna2_softc *sc);
 void	rdna2_vm_fini(struct rdna2_softc *sc);
 int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);

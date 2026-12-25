@@ -1,0 +1,56 @@
+module /boot/atrium/atrium_gpu_amd_rdna2.ko 0166eaea854c96304b1d0c004cfaa237
+== mode default
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0, went on 0, nested 0; canary 0xc0f0000 -> 0
+INCONCLUSIVE: direct WRITE_DATA: the IB did not run
+nested IB with PRIV: submit ok, wait Input/output error; ran 0xa1, went on 0, nested 0; canary 0 -> 0x11110000
+PASS: nested IB with PRIV: the IB ran, the register kept 0x11110000
+exit 0
+gpu_resets 2
+== mode bypass
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0xa0, went on 0, nested 0; canary 0xc0f0000 -> 0
+PASS: direct WRITE_DATA: the IB ran, the register kept 0
+nested IB with PRIV: submit ok, wait Input/output error; ran 0xa1, went on 0, nested 0; canary 0 -> 0x11110000
+PASS: nested IB with PRIV: the IB ran, the register kept 0x11110000
+exit 0
+gpu_resets 4
+== mode flush
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+flush: a bound BO freed before the read
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0, went on 0, nested 0; canary 0xc0f0000 -> 0
+INCONCLUSIVE: direct WRITE_DATA: the IB did not run
+flush: a bound BO freed before the read
+nested IB with PRIV: submit ok, wait Input/output error; ran 0xa1, went on 0, nested 0; canary 0 -> 0x11110000
+PASS: nested IB with PRIV: the IB ran, the register kept 0x11110000
+exit 0
+gpu_resets 6
+== mode default
+canary reg 0x12b1: root wrote 0xc0f0000 and read it back
+direct WRITE_DATA: submit ok, wait Input/output error; ran 0, went on 0, nested 0; canary 0xc0f0000 -> 0
+INCONCLUSIVE: direct WRITE_DATA: the IB did not run
+nested IB with PRIV: submit ok, wait Input/output error; ran 0xa1, went on 0, nested 0; canary 0 -> 0x11110000
+PASS: nested IB with PRIV: the IB ran, the register kept 0x11110000
+exit 0
+gpu_resets 8
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 287 ms (reset 5); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 stop: drain timed out, waves reset (60)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 would not stop; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 6); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 before reset: wptr 20, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 would not reset; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its oldest work hung; 1 job(s) failed (60)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 302 ms (reset 7); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 stop: drain timed out, waves reset (60)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 would not stop; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 307 ms (reset 8); unlanded work fails with EIO, queues run on
+unloaded

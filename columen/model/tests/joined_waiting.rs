@@ -118,6 +118,7 @@ fn calls(gift: Option<bool>) -> Call {
         item: gift.map(|moved| (own(GIFT), moved)),
         into: own(BACK),
         more: [None; 2],
+        accept: columen_model::Accept::ANY,
         budget: BIG,
     }
 }
@@ -126,6 +127,7 @@ const RECV: Call = Call::Recv {
     reply: own(REPLY),
     into: own(IN),
     more: [None; 2],
+    accept: columen_model::Accept::ANY,
     budget: BIG,
 };
 const ANSWER: Call = Call::Reply {
@@ -890,6 +892,7 @@ fn crowd_call(n: usize, budget: u32) -> Call {
         item: None,
         into: own(INTO[n]),
         more: [None; 2],
+        accept: columen_model::Accept::ANY,
         budget,
     }
 }
@@ -899,6 +902,7 @@ fn crowd_recv(n: usize, budget: u32) -> Call {
         reply: own(REPLIES[n]),
         into: own(INTO[n]),
         more: [None; 2],
+        accept: columen_model::Accept::ANY,
         budget,
     }
 }
