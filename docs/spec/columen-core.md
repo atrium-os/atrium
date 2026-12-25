@@ -1235,7 +1235,14 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   take a thread that is not started or is in a fault's wait; the write drops
   the answer and the message of a thread that is not started (S-1f).
   `buffer_store` writes one word of a thread's buffer for an answer longer
-  than the registers. None of this is in the model.
+  than the registers. In the model and the lockstep walk since 2026-12-25.
+- **Registers on another core** (kernel spec §4.3b, 2026-12-25):
+  `bring_home` no longer answers `Busy` alone. It sets the core block's new
+  word `ASKED` (34; the entries start at 35) on the core that has the
+  registers and interrupts it, once; `serve_saying` clears the word and, if
+  the core runs no thread, unloads the registers into their thread, then
+  settles. `Kernel::asked` is for checkers. A write also clears the thread's
+  `KEPT` flag (C-IPC-6).
 
 ## 4k. A receiver bound to a notification (2026-12-25)
 

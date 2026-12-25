@@ -4444,7 +4444,8 @@ Review of 2de36fe (no High). Asked for and built:
     the server has none. Plants: the kernel leaves the
     deadline behind at the take, the model does, both do:
     all found (the third by the test's own assertions).
-    **Two lenders in a chain (not reviewed):**
+    **Two lenders in a chain (reviewed 2026-12-25 of
+    89f7677c: closed):**
     `a_server_two_calls_deep_takes_both_lenders_deadlines_along`.
     A client calls a passive server, which calls a second,
     with deadlines of 50 and 30; the time is put on core 1;
@@ -4805,7 +4806,52 @@ Review of 2de36fe (no High). Asked for and built:
     set and clear, which the reviewer asked for, is in
     `the_answer_of_a_call_that_waited_is_written_where_the_registers_are`
     (the plant that leaves the bit out fails it).
-    **Deadlines with capabilities (not reviewed).** The
+    **The registers' calls held to the model (2026-12-25,
+    not reviewed).** `Thread.ReadRegisters`,
+    `WriteRegisters` and `ReadFaults` are in the model
+    (`State::read_registers`, `write_registers`,
+    `read_faults`; joined calls of the same names) and in the
+    lockstep walk
+    `the_registers_of_stopped_threads_are_read_and_written_among_cores`
+    (three cores, handed threads and queues: 162 reads, 136
+    writes, 93 writes refused for their words, 71 reads of
+    faults, 23 calls answered `Busy`, all 23 made once the
+    asked cores had served). The reviewer's two conditions:
+    (1) `Busy` is never for good: the call sets a word in the
+    block of the core that has the registers and interrupts
+    it, once; that core's next serve saves them if it runs no
+    thread. The walk serves only cores the kernel says were
+    asked and fails if a `Busy` call names none or stays
+    `Busy` after four rounds. (2) What a write stored is
+    compared with the harness's own account of the cleaned
+    registers, and the write goes through
+    `columen_kernel::first::write_registers`. Directed tests:
+    `registers_loaded_on_another_core_come_home_when_that_core_serves`
+    (lockstep), `registers_on_another_core_come_home_when_it_serves`
+    and
+    `registers_are_the_owners_and_only_of_a_thread_that_does_not_run`
+    (model). **C-IPC-6 (Low, the author's, fixed):** a
+    write to a stopped thread dropped its answer and left the
+    flag that has `CAPS_KEPT` said with the next answer, so
+    the program the thread was made into would have been
+    told of an answer it never made; the write clears it, in
+    the model too. Plants, 12: no tell; asked and not
+    interrupted; interrupted every time; no cleaning;
+    refused words written; a serve that saves nothing; a
+    serve that stays asked; a serve that takes a running
+    thread's registers; the flag left; a running thread's
+    registers read; the calling core's own not saved: 11
+    found. **One escaped:** a served ask that does not
+    settle. It differs from the model only when the asked
+    core runs nothing, has not set its idle word and has
+    registers loaded with no record to answer, which with
+    queues is a core that stood down as many threads as one
+    look may; no world reaches that. Owed. Not in the walk:
+    a thread in a fault's wait whose registers are on
+    another core (the host test of the kernel crate covers
+    the fault's wait on one core).
+    **Deadlines with capabilities (reviewed 2026-12-25 of
+    359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and
     the walk gives one to three in eight of the calls and
     receives that carry or take capabilities: soon, or

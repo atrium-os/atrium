@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (34 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (35 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -181,6 +181,11 @@ enum Op {
     Configure(SlotRef, SlotRef, bool),
     Resume(SlotRef),
     Suspend(SlotRef),
+    /// `Thread.ReadRegisters`, `Thread.WriteRegisters` with the words
+    /// given, and `Thread.ReadFaults`: among cores only.
+    ReadRegisters(SlotRef),
+    WriteRegisters(SlotRef, [u64; 20]),
+    ReadFaults(SlotRef),
     /// Not a call: the kernel stops a thread that has no address space.
     Fault(ObjId),
     /// A revoke as the call of this thread.
@@ -526,6 +531,8 @@ struct World {
     devices: HashMap<u16, (u16, u64, u8)>,
     /// Whether the generator makes calls that wait.
     ipc: bool,
+    /// Whether the generator reads and writes threads' registers.
+    registers: bool,
     /// The words each thread carries, as the harness has it from who
     /// met whom: the model has no words. And how many messages were
     /// made, which every message says of itself.
@@ -950,6 +957,7 @@ impl World {
             sched,
             devices: HashMap::new(),
             ipc: false,
+            registers: false,
             queues: HashMap::new(),
             carried: HashMap::new(),
             messages: 0,
@@ -2007,6 +2015,9 @@ impl World {
             | Op::SetFaultEndpoint(..)
             | Op::BindNotification(..)
             | Op::Faulted
+            | Op::ReadRegisters(..)
+            | Op::WriteRegisters(..)
+            | Op::ReadFaults(..)
             | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
@@ -4736,6 +4747,82 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::ReadRegisters(thread) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::ReadRegisters { thread },
+                    Box::new(move |k: &mut K, hw: &mut Hw| {
+                        let mut words = [0u64; 20];
+                        k.read_registers(hw, t, &mut words)?;
+                        registers_seen(0);
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
+            // As a caller's write is made: by the kernel's own code
+            // for it, which makes the registers a thread's first. What
+            // it must refuse, and what must be stored of the rest, the
+            // harness says by itself: an address that is no user's in
+            // the instruction pointer, the stack pointer or a base is
+            // refused; of the flags a thread keeps those it may set,
+            // and has the two that are always set.
+            Op::WriteRegisters(thread, words) => {
+                use columen_hal::registers as r;
+                let t = self.name(thread);
+                let given = r::from_words(&words).unwrap();
+                let user = |n: usize| words[n] < 1 << 47;
+                let ok = user(16) && user(r::STACK) && user(18) && user(19);
+                let mut want = words;
+                want[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                let stopped = self.model.cap(thread).ok().flatten().map(|c| c.obj);
+                let home = stopped.and_then(|o| self.headers.get(&o.0)).copied();
+                (
+                    KernelCall::WriteRegisters { thread, ok },
+                    Box::new(move |k: &mut K, hw: &mut Hw| {
+                        match columen_kernel::first::write_registers(k, hw, t, &given)? {
+                            Ok(()) => assert!(ok, "{words:x?} were written"),
+                            Err(refused) => {
+                                assert!(!ok, "{words:x?} were refused: {refused:?}");
+                                registers_seen(2);
+                                return Err(columen_abi::Error::BadArgument.into());
+                            }
+                        }
+                        // What the thread keeps now is what it was
+                        // given, made a thread's: not what was given.
+                        let area = k.registers_at(home.unwrap()).unwrap();
+                        let stored: Vec<u64> = (0..20)
+                            .map(|n| k.mem().load(area.word(n).unwrap()).unwrap())
+                            .collect();
+                        assert_eq!(stored, want, "what a write of registers stored");
+                        registers_seen(1);
+                        registers_seen(if want == words { 7 } else { 6 });
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::ReadFaults(thread) => {
+                let t = self.name(thread);
+                let want = self
+                    .model
+                    .cap(thread)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| self.model.faults_of(c.obj));
+                (
+                    KernelCall::ReadFaults { thread },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let (at, count) = k.read_faults(t)?;
+                        let want = want.unwrap();
+                        assert_eq!(at, want.0.map(addr), "where a thread reports faults");
+                        assert_eq!(count, want.1, "the faults a thread has had");
+                        registers_seen(5);
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
             // The calls of a thread: the caller is the thread the core
             // runs, which the kernel reads from the core and the model
             // from what it says the core runs. In the shapes the joined
@@ -5528,6 +5615,51 @@ impl World {
         self.went(core, went, (thread, base))
     }
 
+    /// [`World::call_on`], and for a call that reads or writes a
+    /// thread's registers and is answered `Busy`: it is never so for
+    /// good. Another core has them loaded and has been asked for
+    /// them, by an interrupt; when the cores that were asked have
+    /// served, the call is made again, and within as many rounds as
+    /// a core can have records to answer first it is `Busy` no more.
+    fn call_for_registers(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
+        let of_registers = matches!(op, Op::ReadRegisters(..) | Op::WriteRegisters(..));
+        let asked = |w: &World| -> Vec<usize> {
+            (0..CORES)
+                .filter(|k| w.kernel.asked(*k as u32).unwrap())
+                .collect()
+        };
+        let mut before = (asked(self), self.cored().hw.interrupts);
+        let mut answer = self.call_on(core, op);
+        if !of_registers {
+            return answer;
+        }
+        for _ in 0..=CORES {
+            if answer != Some(JoinOutcome::Busy) {
+                return answer;
+            }
+            let now = asked(self);
+            assert!(
+                now.iter().any(|k| *k != core),
+                "{op:?} by core {core} is Busy and no core was asked"
+            );
+            // A core newly asked was interrupted for it.
+            if now.iter().any(|k| !before.0.contains(k)) {
+                assert!(self.cored().hw.interrupts > before.1, "asked and not told");
+            }
+            registers_seen(3);
+            for k in now {
+                assert!(self.serve(k), "core {k} was asked and had nothing to serve");
+                assert!(!self.kernel.asked(k as u32).unwrap());
+            }
+            before = (asked(self), self.cored().hw.interrupts);
+            answer = self.call_on(core, op);
+            if answer != Some(JoinOutcome::Busy) && answer.is_some() {
+                registers_seen(4);
+            }
+        }
+        panic!("{op:?} by core {core} stays Busy");
+    }
+
     fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
         // A core that waits makes no call, and neither does one that
         // has set its idle word.
@@ -5826,6 +5958,7 @@ impl World {
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
                     Op::IssueDevice(..) => "IssueDevice",
                     Op::IssueHandler { .. } => "IssueHandler",
+                    Op::ReadRegisters(..) | Op::WriteRegisters(..) => "registers",
                     other => panic!("Busy from {other:?}"),
                 };
                 *cored.seen.busy.entry(kind).or_default() += 1;
@@ -5834,7 +5967,12 @@ impl World {
         }
         // A refused call changed nothing, but for what a core does at
         // every exit: registers of a thread that is gone are dropped.
-        if m_answer.is_err() && cored.joined.registers(core) == registers_before && !cored.ready {
+        // And a call for registers that another core has loaded
+        // wrote that it asked for them.
+        let asks =
+            m == JoinOutcome::Busy && matches!(op, Op::ReadRegisters(..) | Op::WriteRegisters(..));
+        let same = cored.joined.registers(core) == registers_before;
+        if m_answer.is_err() && same && !cored.ready && !asks {
             assert!(
                 self.kernel == kernel_before,
                 "the kernel's memory changed on a refused {op:?}"
@@ -6113,6 +6251,11 @@ impl World {
                 "idle: {ctx}"
             );
             assert_eq!(hw.told[core], j.is_told(core), "told: {ctx}");
+            assert_eq!(
+                self.kernel.asked(core as u32).unwrap(),
+                j.is_asked(core),
+                "asked for its registers: {ctx}"
+            );
             // The timers: where each stands, what it is set for as
             // the kernel keeps it and as the hardware was told, and
             // who has been told to set it again.
@@ -7354,6 +7497,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SendAt(..)
             | Op::SignalAt(..)
             | Op::ReplyAsks(..)
+            | Op::ReadRegisters(..)
+            | Op::WriteRegisters(..)
+            | Op::ReadFaults(..)
             | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
@@ -7433,6 +7579,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::ReplyRecv(..)
         | Op::SendAt(..)
         | Op::SignalAt(..)
+        | Op::ReadRegisters(..)
+        | Op::WriteRegisters(..)
+        | Op::ReadFaults(..)
         | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
@@ -7662,6 +7811,50 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
         }
         .unwrap_or(S::ROOT_CNODE)
     };
+    // The registers of threads, where the walk is of them: read,
+    // written (now and then with an address no thread may have), and
+    // the count of faults read.
+    if w.registers && rng.chance(30) {
+        // Mostly of a thread that does not run, and so that there are
+        // such threads, one that may is stopped now and then.
+        let started = |c: columen_model::Cap| w.model.obj_view(c.obj).is_ok_and(|o| o.started);
+        let of = |on: bool| {
+            w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Thread && started(c) == on))
+        };
+        if rng.chance(20) {
+            if let Some(runs) = rng.pick(&of(true)) {
+                return Op::Suspend(runs);
+            }
+        }
+        let t = match rng.pick(&of(false)) {
+            Some(stopped) if rng.chance(75) => stopped,
+            _ => thread(rng),
+        };
+        return match rng.below(10) {
+            0..=3 => Op::ReadRegisters(t),
+            4..=8 => {
+                let mut words = [0u64; 20];
+                for word in &mut words {
+                    *word = rng.next() >> 17;
+                }
+                words[17] = rng.next();
+                // Flags that are a thread's as they are given.
+                if rng.chance(20) {
+                    words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                }
+                if rng.chance(25) {
+                    let which = [16, columen_hal::registers::STACK, 18, 19][rng.below(4)];
+                    words[which] = if rng.chance(30) {
+                        1 << 47
+                    } else {
+                        rng.next() | 1 << 47
+                    };
+                }
+                Op::WriteRegisters(t, words)
+            }
+            _ => Op::ReadFaults(t),
+        };
+    }
     match rng.below(100) {
         0..=11 => {
             let kind = [
@@ -11645,7 +11838,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
                 w.call_on(core, &op);
             } else {
                 let op = core_op(w, rng);
-                w.call_on(core, &op);
+                w.call_for_registers(core, &op);
             }
         }
         50..=64 => {
@@ -13129,6 +13322,26 @@ fn threads_go_between_their_queue_and_what_they_wait_in() {
 }
 
 fn threads_on_cores(serve_first: bool, ready: bool) {
+    threads_and_registers_on_cores(serve_first, ready, false);
+}
+
+/// The registers of threads that do not run, read and written from
+/// any core (kernel spec §4.3b): the model says who may, of which
+/// threads, and that a call which finds them loaded on another core
+/// is `Busy` until that core, asked by an interrupt, has served. What
+/// a write stored is compared with what the harness says a thread may
+/// keep of what was given.
+#[test]
+fn the_registers_of_stopped_threads_are_read_and_written_among_cores() {
+    for ready in [false, true] {
+        threads_and_registers_on_cores(false, ready, true);
+    }
+    let seen = REGISTERS_SEEN.get();
+    eprintln!("registers: {seen:?}");
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
+
+fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: bool) {
     const PER_WORLD: u64 = 400;
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
@@ -13149,6 +13362,7 @@ fn threads_on_cores(serve_first: bool, ready: bool) {
         // in the page.
         let mut w = trap_world((seed % 3 != 0).then_some(seed % 3 == 2)).0;
         w.cored.as_deref_mut().unwrap().serve_first = serve_first;
+        w.registers = registers;
         if ready {
             w.keep_queues();
         }
@@ -13228,6 +13442,102 @@ fn threads_on_cores(serve_first: bool, ready: bool) {
         assert!(total.trap_calls > 0 && total.trap_dispatches > 0);
         assert!(total.trap_faults > 0 && total.trap_no_page > 0);
     }
+}
+
+/// The registers of a thread that does not run, where a core that
+/// ran it still has them loaded (kernel spec §4.3b). A call on
+/// another core that comes for them is `Busy`, and never for good:
+/// it has that core asked, by an interrupt and once, and when the
+/// core serves they go home and the call is made. The calling core's
+/// own it saves there and then. What a write stores is the registers
+/// made a thread's, and words no thread may have are refused.
+#[test]
+fn registers_loaded_on_another_core_come_home_when_that_core_serves() {
+    let (mut w, a, ..) = run_world();
+    let t = slot(a, 0);
+    let header = w.headers[&object(&w, t).0].at().raw();
+    let mut words = [0u64; 20];
+    for (n, word) in (1u64..).zip(&mut words) {
+        *word = n << 12;
+    }
+    // Every flag: a thread keeps few of them.
+    words[17] = u64::MAX;
+    let interrupts = |w: &World| w.cored().hw.interrupts;
+    let registers = |w: &World, core: u32| w.kernel.running(core).unwrap().registers;
+    assert!(w.dispatch(1, t));
+    assert!(w.yield_core(1));
+    assert_eq!(registers(&w, 1), Some(header));
+    // Running, it has its registers: there are none to read.
+    assert_eq!(
+        by(&mut w, 0, Op::ReadRegisters(t)),
+        JoinOutcome::Refused(Error::NotReady)
+    );
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Done);
+    let told = interrupts(&w);
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert!(w.kernel.asked(1).unwrap());
+    assert_eq!(interrupts(&w), told + 1);
+    // Asked once: a second call, from any core, is `Busy` and sends
+    // nothing more.
+    assert_eq!(
+        by(&mut w, 2, Op::WriteRegisters(t, words)),
+        JoinOutcome::Busy
+    );
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert_eq!(interrupts(&w), told + 1);
+    // Words no thread may have are refused before that is looked at.
+    let mut bad = words;
+    bad[16] = 1 << 47;
+    assert_eq!(
+        by(&mut w, 2, Op::WriteRegisters(t, bad)),
+        JoinOutcome::Refused(Error::BadArgument)
+    );
+    let saved = w.cored().hw.saved;
+    assert!(w.serve(1));
+    assert_eq!(registers(&w, 1), None);
+    assert!(!w.kernel.asked(1).unwrap());
+    assert_eq!(w.cored().hw.saved, saved + 1);
+    // Nothing more to serve there.
+    assert!(!w.serve(1));
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Done);
+    // (The harness compares what was stored with the registers made
+    // a thread's.)
+    assert_eq!(
+        by(&mut w, 2, Op::WriteRegisters(t, words)),
+        JoinOutcome::Done
+    );
+    assert_eq!(interrupts(&w), told + 1);
+    assert_eq!(by(&mut w, 0, Op::ReadFaults(t)), JoinOutcome::Done);
+
+    // The calling core's own: saved by the call, with nobody asked.
+    assert_eq!(by(&mut w, 0, Op::Resume(t)), JoinOutcome::Done);
+    assert!(w.dispatch(2, t));
+    assert!(w.yield_core(2));
+    assert_eq!(by(&mut w, 2, Op::Suspend(t)), JoinOutcome::Done);
+    assert_eq!(registers(&w, 2), Some(header));
+    let saved = w.cored().hw.saved;
+    assert_eq!(by(&mut w, 2, Op::ReadRegisters(t)), JoinOutcome::Done);
+    assert_eq!(registers(&w, 2), None);
+    assert_eq!(w.cored().hw.saved, saved + 1);
+    assert_eq!(interrupts(&w), told + 1);
+    assert!((0..3).all(|core| !w.kernel.asked(core).unwrap()));
+
+    // A core that runs another thread by now is asked all the same,
+    // and has nothing of the stopped thread's: it only says so.
+    let (mut w, a, ..) = run_world();
+    let (t, other) = (slot(a, 0), slot(a, 1));
+    assert!(w.dispatch(1, t));
+    assert!(w.yield_core(1));
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    // Dispatching the other thread takes the registers off the core.
+    assert!(w.dispatch(1, other));
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Done);
+    assert!(w.kernel.asked(1).unwrap());
+    assert!(w.serve(1));
+    assert!(!w.kernel.asked(1).unwrap());
+    let other = w.headers[&object(&w, other).0].at().raw();
+    assert_eq!(registers(&w, 1), Some(other));
 }
 
 /// Review finding C41-1. A thread stopped by a call on another core
@@ -15521,6 +15831,23 @@ thread_local! {
     /// Whether the walk with long messages also makes the calls that
     /// carry capabilities.
     static CAPS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// What the calls for threads' registers came to: read, written
+    /// (and what was stored compared), refused for the words, `Busy`
+    /// with a core asked, made after that core served, the faults
+    /// read, written with flags that had to be cut, and with flags
+    /// that had not.
+    static REGISTERS_SEEN: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+
+fn registers_seen(which: usize) {
+    REGISTERS_SEEN.with(|seen| {
+        let mut all = seen.get();
+        all[which] += 1;
+        seen.set(all);
+    });
 }
 
 fn trap_seen(which: usize) {

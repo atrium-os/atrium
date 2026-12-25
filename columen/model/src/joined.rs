@@ -485,6 +485,21 @@ pub enum KernelCall {
     Suspend {
         thread: SlotRef,
     },
+    /// `Thread.ReadRegisters` (kernel spec §4.3b).
+    ReadRegisters {
+        thread: SlotRef,
+    },
+    /// `Thread.WriteRegisters`; `ok` is whether the machine lets a
+    /// thread have the words given, which is said before anything
+    /// else is looked at.
+    WriteRegisters {
+        thread: SlotRef,
+        ok: bool,
+    },
+    /// `Thread.ReadFaults` (kernel spec §4.3a).
+    ReadFaults {
+        thread: SlotRef,
+    },
     /// `Thread.Resume`.
     ResumeThread {
         thread: SlotRef,
@@ -1288,6 +1303,10 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// With queues: the interrupt that tells a core to look at its
     /// queue is on its way to it.
     told: [bool; K],
+    /// The cores asked for the registers they have loaded of a
+    /// thread they do not run, by a call on another core that came
+    /// for them: each saves them when it next serves.
+    asked: [bool; K],
     /// With queues: what each core's timer is set to; none is a
     /// timer that will not fire.
     armed: [Option<u64>; K],
@@ -1362,6 +1381,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             queues: false,
             idle: [Idle::Awake; K],
             told: [false; K],
+            asked: [false; K],
             armed: [None; K],
             retime: [false; K],
             since: [0; K],
@@ -1404,6 +1424,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     #[must_use]
     pub fn is_retimed(&self, core: usize) -> bool {
         self.retime.get(core).copied().unwrap_or(false)
+    }
+
+    /// Whether the core has been asked for the registers it has
+    /// loaded and has yet to serve.
+    #[must_use]
+    pub fn is_asked(&self, core: usize) -> bool {
+        self.asked.get(core).copied().unwrap_or(false)
     }
 
     /// Whether the interrupt that tells the core to look at its queue
@@ -1968,6 +1995,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 budget,
             } => caps.set_root(thread, cnode, budget),
             KernelCall::Suspend { thread } => done(caps.suspend(thread)),
+            KernelCall::ReadRegisters { thread } => done(caps.read_registers(thread).map(|_| ())),
+            KernelCall::WriteRegisters { thread, .. } => {
+                done(caps.write_registers(thread).map(|_| ()))
+            }
+            KernelCall::ReadFaults { thread } => done(caps.read_faults(thread).map(|_| ())),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
@@ -2661,6 +2693,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         *fpu = None;
                     }
                 }
+                // Asked for the registers it has loaded: if it runs
+                // no thread they are in no thread's use, and go home.
+                let asked = self.asked.get_mut(core).ok_or(JoinError::NotEnabled)?;
+                if core::mem::take(asked) {
+                    any = true;
+                    if run.is_none() {
+                        *fpu = None;
+                    }
+                }
                 if any {
                     Ok(JoinOutcome::Stepped)
                 } else {
@@ -3121,6 +3162,38 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .any(|r| r.iommu && r.names_group(usize::from(group)));
             if told && self.caps.may_issue(control, group).is_ok() {
                 return Ok(JoinOutcome::Busy);
+            }
+        }
+        // The registers of a thread that does not run are read and
+        // written where the thread keeps them. A core that ran it may
+        // still have them loaded: the calling core saves its own; one
+        // on another core is that core's to save, which is asked to
+        // (once), and until it has served the answer is `Busy` (kernel
+        // spec §4.3b; it is never `Busy` for good).
+        if let KernelCall::ReadRegisters { thread } | KernelCall::WriteRegisters { thread, .. } =
+            call
+        {
+            if matches!(call, KernelCall::WriteRegisters { ok: false, .. }) {
+                return Ok(JoinOutcome::Refused(Error::BadArgument));
+            }
+            let found = match call {
+                KernelCall::ReadRegisters { .. } => self.caps.read_registers(thread),
+                _ => self.caps.clone().write_registers(thread),
+            };
+            let t = match found {
+                Ok(t) => t,
+                Err(Error::Internal) => return Err(JoinError::Internal),
+                Err(e) => return Ok(JoinOutcome::Refused(e)),
+            };
+            for (k, loaded) in self.fpu.iter_mut().enumerate() {
+                if loaded.is_none_or(|(o, _)| o != t) {
+                    continue;
+                }
+                if k != core {
+                    *self.asked.get_mut(k).ok_or(JoinError::Internal)? = true;
+                    return Ok(JoinOutcome::Busy);
+                }
+                *loaded = None;
             }
         }
         let by = self.running(core);

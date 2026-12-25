@@ -620,3 +620,50 @@ fn every_short_sequence_of_calls_on_threads_keeps_every_invariant() {
     assert!(seen.refused > 0 && seen.given_up > 0 && seen.taken_over > 0);
     assert!(seen.finished > 0 && seen.started > 0);
 }
+
+/// The registers of a thread are its owner's to read and to write,
+/// and only of a thread that does not run on them (kernel spec
+/// §4.3b). The owner's write wins over an answer the thread has yet
+/// to take, and over what it was to be told beside it (rule S-1f,
+/// review finding C-IPC-6).
+#[test]
+fn registers_are_the_owners_and_only_of_a_thread_that_does_not_run() {
+    let mut s = running();
+    let (a, copy) = (obj(&s, A), root(FREE));
+    assert_eq!(s.read_registers(root(A)), Err(Error::NotReady));
+    assert_eq!(s.write_registers(root(A)), Err(Error::NotReady));
+    s.suspend(root(A)).unwrap();
+    assert_eq!(s.read_registers(root(A)), Ok(a));
+    // A copy is never the owner's; the owner's with one right does
+    // the one thing.
+    s.copy(root(A), copy, Rights::ALL).unwrap();
+    assert_eq!(s.read_registers(copy), Err(Error::NoRights));
+    assert_eq!(s.write_registers(copy), Err(Error::NoRights));
+    assert_eq!(s.read_faults(copy), Ok((None, 0)));
+    s.delete(copy, BIG).unwrap();
+    s.copy_owner(root(A), copy, Rights::REVOKE.union(Rights::READ))
+        .unwrap();
+    assert_eq!(s.read_registers(copy), Ok(a));
+    assert_eq!(s.write_registers(copy), Err(Error::NoRights));
+    s.delete(copy, BIG).unwrap();
+    s.copy_owner(root(A), copy, Rights::REVOKE.union(Rights::WRITE))
+        .unwrap();
+    assert_eq!(s.read_registers(copy), Err(Error::NoRights));
+    assert_eq!(s.read_faults(copy), Err(Error::NoRights));
+    assert_eq!(s.write_registers(copy), Ok(a));
+    s.delete(copy, BIG).unwrap();
+    // Other things, and nothing.
+    assert_eq!(s.read_registers(root(SPACE)), Err(Error::WrongKind));
+    assert_eq!(s.write_registers(root(TIME_A)), Err(Error::WrongKind));
+    assert_eq!(s.read_faults(root(SPACE)), Err(Error::WrongKind));
+    assert_eq!(s.read_registers(copy), Err(Error::EmptySlot));
+    assert_eq!(s.read_faults(copy), Err(Error::EmptySlot));
+    // What it had yet to be told is not for the program it is made
+    // into; a read leaves it.
+    s.say_kept(a, true).unwrap();
+    assert_eq!(s.read_registers(root(A)), Ok(a));
+    assert!(s.kept_of(a));
+    assert_eq!(s.write_registers(root(A)), Ok(a));
+    assert!(!s.kept_of(a));
+    s.check().unwrap();
+}

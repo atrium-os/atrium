@@ -1429,8 +1429,8 @@ impl<M: Mem> Kernel<M> {
     /// what is saved is old, and what is written there would be
     /// written over when that core saves (review finding C-H3d-8).
     /// The calling core saves its own now; registers on another core
-    /// are that core's to save, and until it has the answer is
-    /// `Busy`.
+    /// are that core's to save: it is asked to, by an interrupt, and
+    /// until it has served that the answer is `Busy`.
     ///
     /// # Errors
     /// `Busy`; a fault if a core's block does not read.
@@ -1446,6 +1446,12 @@ impl<M: Mem> Kernel<M> {
                 continue;
             }
             if self.caller != Some(core) {
+                // That core is asked for them, once: the interrupt
+                // has it serve, and it saves them then.
+                if self.block_word(block, cb::ASKED)? == 0 {
+                    self.set_block_word(block, cb::ASKED, 1)?;
+                    hw.interrupt(Self::bit(core)?);
+                }
                 return Err(columen_abi::Error::Busy.into());
             }
             self.set_registers(block, None)?;
@@ -1453,6 +1459,15 @@ impl<M: Mem> Kernel<M> {
             self.registers_left(core, me)?;
         }
         Ok(())
+    }
+
+    /// Whether the core has been asked for the registers it has
+    /// loaded and has yet to serve. For checkers.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn asked(&self, core: u32) -> Result<bool, Fault> {
+        Ok(self.block_word(self.block(core)?, cb::ASKED)? != 0)
     }
 
     /// The thread whose call this is: the one the calling core runs.
@@ -1892,8 +1907,9 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// [`Kernel::serve`], saying the two things apart: whether there
-    /// was a record to answer, and whether the core had set its idle
-    /// word and looked at its queue of ready threads again.
+    /// was a record to answer or registers were asked for, and whether
+    /// the core had set its idle word and looked at its queue of ready
+    /// threads again.
     ///
     /// # Errors
     /// As [`Kernel::serve`].
@@ -1912,10 +1928,24 @@ impl<M: Mem> Kernel<M> {
             self.set_block_word(own, cb::IDLE, 0)?;
         }
         let any = self.answer(core, hw)?;
-        if any || idle {
+        // Another core's call asked for the registers this one has
+        // loaded: if it runs no thread they are no thread's in use,
+        // and they go home.
+        let asked = self.block_word(own, cb::ASKED)? != 0;
+        if asked {
+            self.set_block_word(own, cb::ASKED, 0)?;
+            if self.run_of(own)?.is_none() {
+                if let Some((t, born)) = self.registers_of(own)? {
+                    self.set_registers(own, None)?;
+                    hw.unload_registers(&self.mem, core, self.thread_named(t, born)?);
+                    self.registers_left(core, (t, born))?;
+                }
+            }
+        }
+        if any || idle || asked {
             self.settle(Some(core), hw)?;
         }
-        Ok((any, idle))
+        Ok((any || asked, idle))
     }
 
     /// Hand the kernel what its cores run from now on
