@@ -335,6 +335,7 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
         max_syncobjs: limits.objects,
         ..Default::default()
     };
+<<<<<<< HEAD
     let ctl = GpuCtl::open()
         .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}")))?;
     // A driver that does not charge a reset to the app that caused it, or
@@ -349,6 +350,11 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
     // The person is named so that a reset their app causes is charged to
     // them, not to each of their jails in turn.
     let gpu = ctl.client_open_owned(jail, Some(uid), 0, 100, quota).map_err(|e| {
+=======
+    // The person is named so that a reset their app causes is charged to
+    // them, not to each of their jails in turn.
+    let gpu = GpuCtl::open().and_then(|ctl| ctl.client_open_owned(jail, Some(uid), 0, 100, quota)).map_err(|e| {
+>>>>>>> origin/main
         if e.raw_os_error() == Some(libc::EBUSY) {
             // Not retried here: the client is refused and may come back.
             io::Error::other(format!(
@@ -358,6 +364,17 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
             io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}"))
         }
     })?;
+<<<<<<< HEAD
+=======
+    // A driver that does not charge a reset to the app that caused it, or
+    // that keeps limits per descriptor and not per jail, lets one app take
+    // the GPU from everyone: no device from such a driver.
+    let features = gpu.caps()
+        .map_err(|e| io::Error::other(format!("uid {uid}, jail {jail}: reading the driver's features: {e}")))?
+        .features;
+    const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL);
+    isolates_clients(features).map_err(io::Error::other)?;
+>>>>>>> origin/main
     log::info!("broker: uid {uid}: device minted for jail {jail} ({limits})");
     Ok(Box::new(gpu))
 }
