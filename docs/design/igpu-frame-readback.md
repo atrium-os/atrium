@@ -201,6 +201,127 @@ write them directly. That needs a new BO import in the kernel and a page
 pin bound to the client's quota. It is not worth it until Option B's
 memcpy shows up in a profile.
 
+## Option A as planned (2026-12-25, reviewed)
+
+This is the work plan for Option A. The binding points above still apply,
+and everything here was agreed with the reviewer. Step 1's code waits on
+the game engine's timer, which separates the hand-over copies from the
+wait for frescod's end-of-frame answer. The saving is that split, not a
+fixed target.
+
+What exists already: frescod imports BOs for split renderers' retained
+outputs (`Msg::OutputImport`, `fresco_split::output_lease::OutputImportTable`,
+`GpuCompute::sync_retained_outputs`). `OP_SLOT_SET_SHM` plus
+`EV_SLOT_RELEASED` is the client pattern. RDNA4 has share export and
+import, and `share_surface_token` already exports. The ring of game
+surfaces uses the existing import table, not a new one.
+
+**Format.** The worker's last pass writes R8G8B8A8_UNORM bytes that are
+already sRGB-encoded (game engine f49c8b4). `OP_SLOT_SET_GPU` carries an
+`encoding` field, `srgb` or `linear`, for RGBA8 or BGRA8 bytes. frescod
+builds its sampling descriptor from it: `srgb` gives the hardware's sRGB
+format, so the sampler decodes. There are no mutable-format images and no
+second view, and any other value is refused.
+
+**Visibility across VMIDs.**
+- The producer's pass ends with the CB/DB flush to GL2 (compute IBs with
+  `wb_l2`), and `submit_ib` waits on its fence.
+- GL2 is physically tagged and shared by every VMID. frescod's reads hit
+  the same GL2 lines, or memory. NC mapping doesn't change that, and the
+  CPU never reads these pages.
+- frescod's GL0/GL1/GLV are invalidated by the kernel's ACQUIRE_MEM before
+  every client IB. An import therefore requires `FEAT_CACHE_ISOLATED`.
+- A never-written surface reads as zeros.
+
+**An early present.** The worker presents only after its fence wait.
+frescod never waits on a client fence. A client that presents early shows
+its own previous or torn pixels, in its own window only.
+
+**Which GPU frescod composites on.** Zero-copy needs frescod on the gpu
+renderer, on the game's device.
+- frescod tells a client at window open whether GPU surfaces are offered
+  and on which device (its `QUERY_CAPS` identity).
+- The broker places a game on that device where it can.
+- Where it can't, as on a machine whose display GPU is the R9700 and a
+  game on the iGPU, the client skips `OP_SLOT_SET_GPU` and keeps the
+  readback path. An import that still gets `EXDEV` falls back the same
+  way. That case stays as fast as today, no faster.
+- Making `gpu` the default renderer on the iGPU is Shankar's decision,
+  after step 5.
+
+**Accounting.**
+- An exported BO's pages stay charged to the producer's account until the
+  last reference drops, frescod's import included.
+- The account outlives its jail while any of its BOs does, so a new jail
+  never gets fresh quota on top.
+- frescod caps GPU surfaces at 3 per window and caps windows per
+  connection. The pinned total per client is then at most
+  windows × 3 × surface size.
+
+**A hang while frescod samples** is not charged to the surface's owner. A
+fetch through frescod's own in-bounds descriptor on pinned pages can't
+hang, so such a hang is a frescod or driver bug. It is attributed by
+`ran_gen` as everywhere else. frescod's queue is a system queue: the hang
+is logged, and frescod is never banned. frescod's queue gets high
+priority so a GPU hog can't starve compositing.
+
+### Steps
+
+1. **Kernel**, rdna2 front-end (the first piece of the shared crate) and
+   the same change on RDNA4:
+   - `BO_EXPORT_SHARE`.
+   - `BO_IMPORT_SHARE`, which gives an FREAD-only file. RDNA4 gives
+     FREAD|FWRITE today, and that changes too. A writable re-import is
+     refused.
+   - `BO_QUERY`, which reports the size from the kernel's own record.
+   - On an imported BO: `VM_BIND` forces READ_ONLY, there is no writable
+     `BO_MMAP_INFO`, and re-export is refused. A cross-device import gets
+     `EXDEV`.
+   - The reference count is checked for overflow. The GL2 flush stays at
+     the last drop.
+   - Check: `tests/si_share.c`, three runs, with `si_client_test`,
+     `si_quota` and `si_contain` still passing. It covers a second-process
+     import, a GPU store through the import faulting with its VMID, a
+     writable mmap, re-export and writable re-import being refused, the
+     size from the kernel, the pages outliving the producer, the charge
+     held to the last drop, and counts back to zero.
+2. **Executor and ICD:**
+   - `VK_KHR_external_memory_fd` (opaque fd).
+   - Exportable images only: linear, 1 mip, 1 layer, 1 sample, no DCC,
+     RGBA8 or BGRA8 UNORM or SRGB. Anything else gets
+     `VK_ERROR_FORMAT_NOT_SUPPORTED`. The host derives pitch and size.
+   - `vkGetMemoryFdKHR` returns the share fd over the ICD socket by
+     `atrium-fdpass`, with a few exports per client at most.
+   - Check: a loader example that exports, imports in a second process,
+     reads the pixels and has its write refused.
+3. **frescod:**
+   - `OP_SLOT_SET_GPU {slot, index 0..2, width, height, format, encoding}`
+     with one fd, served only by the gpu renderer. The compute renderer
+     answers `EOPNOTSUPP`.
+   - It goes into `OutputImportTable`, keyed by (connection, window). The
+     fd on the window owner's own connection is the authority.
+   - Imports bind with `BIND_READONLY`, and `sync_retained_outputs` gets
+     the same fix.
+   - The pitch is frescod's own. The `BO_QUERY` size must be at least
+     pitch × height, the window's size must match, and the format must be
+     on the allow-list.
+   - `OP_SLOT_PRESENT_GPU {slot, index, version}` sets the front surface.
+     `EV_SLOT_RELEASED` follows frescod's own compose fence.
+   - The fd is never passed on. A surface set on one (connection, window)
+     can't be presented on another.
+   - Check: unit tests for every refusal, both of the last two cases
+     included, and `FRESCOD_GPU_CHECK` 8/8.
+4. **Ludus worker** (the game engine thread, after steps 1 to 3): a ring of
+   three exportable images, presented by index. A refusal keeps today's
+   path.
+5. **Gate:** `ludus-igpu` with `FRESCOD_RENDERER=gpu`, 3 plays each way,
+   reporting the game engine's timer split before and after, the imports
+   in frescod's log, and a composite that matches the worker's frame. It
+   ends with negative tests: frescod writing to the surface, a present of
+   an unset index, an fd smaller than pitch × height, the producer killed
+   during a compose, another connection presenting the surface, and a
+   forced fallback that still draws.
+
 ## Recommendation
 
 1. Do Option A for games first. It removes the whole readback where the
