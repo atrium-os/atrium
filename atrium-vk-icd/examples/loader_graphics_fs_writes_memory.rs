@@ -635,7 +635,7 @@ fn main() -> std::process::ExitCode {
         println!("PASS: a memory-writing pixel shader ran for every fragment that then failed the depth test, and an early-tests one for none");
         0.into()
     } else {
-        eprintln!("FAIL: {bad} pixels wrong");
+        eprintln!("FAIL: {bad} pixels drawn, counters {counters:?} (want [{}, 0])", W * H);
         1.into()
     }
 }

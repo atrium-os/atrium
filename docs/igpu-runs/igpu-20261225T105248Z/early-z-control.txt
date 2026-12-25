@@ -1,0 +1,18 @@
+cc761e934f8ff5695df793612e145493
+0b53705eaf67fdaa18c9b26cf398bdba
+loader_graphics_fs_writes_memory | exit 1 | FAIL: 0 pixels wrong
+SWEEP: 0 of 1 exit 0, 1 do not
+unloaded
+counters: late-Z shader 0 (want 256), early-tests shader 0 (want 0); 0 pixels drawn (want 0)
+loader_graphics_fs_writes_memory | exit 0 | PASS: a memory-writing pixel shader ran for every fragment that then failed the depth test, and an early-tests one for none
+SWEEP: 1 of 1 exit 0, 0 do not
+unloaded
+counters: late-Z shader 256 (want 256), early-tests shader 0 (want 0); 0 pixels drawn (want 0)
+SWEEP: 61 of 64 exit 0, 3 do not
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation er
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pip
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation 
+SWEEP: 61 of 64 exit 0, 3 do not
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+a09c7c6ba2e7d8131f48afab67f41cfd

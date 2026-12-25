@@ -1491,7 +1491,14 @@ answers true for a store through a pointer of no known class and for
 SPIR-V that does not parse. A pipeline bind now also re-sends static
 depth bounds and blend constants. The guest's ICD (`libatrium_vk_icd.so`)
 must be linked without `Scrt1.o` (`cross-env.sh` adds it for binaries):
-with it every instance creation fails `ERROR_INCOMPATIBLE_DRIVER`.
+with it every instance creation fails `ERROR_INCOMPATIBLE_DRIVER`. Positive control
+(`igpu-20261225T105248Z`, a scratch broker whose `z_order()` gave
+EARLY_Z_THEN_LATE_Z to a memory-writing shader, not committed): the
+example fails with the late-Z counter at 0 of 256; the committed broker
+on the same boot gives 256. The parse runs under `catch_unwind` and
+answers true on a panic. `DYN_STATE_BITS` in the ICD is the one list of
+dynamic states a bind re-sends; the wave22 test fails for a row whose
+static value is not sent and for an `EXT_DYN*` constant with no row.
 
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
