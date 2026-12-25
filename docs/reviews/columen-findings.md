@@ -4294,10 +4294,38 @@ Review of 2de36fe (no High). Asked for and built:
     with ten times the per-entry bound of unservable callers
     ahead of a good caller, served within a bounded number of
     periods.
-    **Not tested:** the kernel proper at the depth limit itself
-    (the model is, with a chain of nine; the walk reaches two
-    deep and compares the depth word); a thread deleted while it
-    holds lent time, in the walk.
+    **Reviewed 2026-12-25 (of 60376f5a): no High; the gate in
+    force is the right state for main.** Asked and built: a host
+    test of the kernel at the depth limit and one more (3 of 3
+    plants); deletion of the holder in the walk; the walk counts
+    lending to a thread whose registers another core has, and
+    maps and unmaps in the servers' space. On the extended
+    registers: one owner word covers general and extended state,
+    saved and loaded together; the plant (take while another
+    core owns them) is found by the directed test of C-S1-2 and
+    by no walk, because every other path is a record answered
+    first or an idle core that has saved. **Not reviewed: these
+    answers.**
+    **C-L-5 (High, mine, found by the walk once it mixed in a
+    core's other calls; fixed, not reviewed):** a lender's
+    deadline followed the SchedContext when `Configure` moved
+    it, but the thread that has the time runs on where it ran;
+    the timer on the new core then ended the lender's call and
+    took the time from a thread another core was running, with
+    no record (`RunsStopped`). Was on main from 60376f5a, under
+    the C-L-3 gate. Now the deadlines follow the thread, at each
+    take. Old rule in both model and kernel: the walk fails;
+    either side alone: the walk fails.
+    **C-L-4 (Medium, the reviewer's, on the design of step 2;
+    OPEN):** with the reserve and no timeout message, a client
+    that cuts every call short makes the server finish each dead
+    request at the reserve's rate, and real callers queue behind
+    it: one client can throttle all to about that rate. Bound to
+    state: per dead request, at most its remaining work at the
+    reserve's rate. Closing it needs the timeout message or a
+    signal the server can poll. Until then: passive servers for
+    trusted cells, and for app cells only with the reserve sized
+    for it.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the

@@ -361,6 +361,7 @@ struct Seen {
     lent: u64,
     lent_deep: u64,
     lent_unheld: u64,
+    lent_away: u64,
     /// Of those a signal ended: the signaller's core was the
     /// receiver's own.
     heard_same_core: u64,
@@ -2732,6 +2733,15 @@ impl World {
                     self.seen.lent += u64::from(lent.is_some());
                     self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
                     self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
+                    // Lent to a thread whose registers another core
+                    // still has: this core waits for them.
+                    if let (Some(_), Some(holder), Some(c)) = (lent, o.sched, self.cored.as_deref())
+                    {
+                        let home = self.model.home_of(holder).map(usize::from);
+                        let away = (0..CORES)
+                            .any(|k| Some(k) != home && c.joined.registers(k) == Some(holder));
+                        self.seen.lent_away += u64::from(away);
+                    }
                     // Its budget and period, what is left of the
                     // budget, and until when it is out of time.
                     let id = ObjId(id);
@@ -13696,6 +13706,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     // And the addresses a new root CNode made a thread forget.
     let mut forgot = 0u64;
     let mut moved = 0u64;
+    let mut away = 0u64;
+    let mut forgot_pages = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
     // that were there, met by a caller, unbound while they waited,
     // let go as their notification or their Reply object went,
@@ -13843,7 +13855,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                 let had = named(&w).is_some();
                 w.call_on(core, &op);
                 forgot += u64::from(had && named(&w).is_none());
-            } else if passive && rng.chance(22) && !w.cored().joined.is_waiting(core) {
+            } else if passive && rng.chance(4) {
+                // Anything else a core may do, mappings made and
+                // removed in the servers' address space among it.
+                core_step(&mut w, &mut rng);
+            } else if passive && rng.chance(26) && !w.cored().joined.is_waiting(core) {
                 // Time taken from a thread, most often one that
                 // waits to receive, or given to one that has none.
                 let is = |kind: Kind| {
@@ -13893,7 +13909,23 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                         sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
                     })
                     .collect();
+                // A thread that has time lent to it.
+                let holder = all.iter().copied().find(|x| {
+                    let t = w
+                        .model
+                        .slot_view(*x)
+                        .ok()
+                        .and_then(|v| v.cap)
+                        .map(|c| c.obj);
+                    let sc = t.and_then(|t| w.model.sched_of(t));
+                    sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
+                });
                 let op = match (rng.below(10), theirs, rng.pick(&all), rng.pick(&times)) {
+                    // The holder of lent time deleted: the time is
+                    // nobody's until its lender's call ends.
+                    (8, ..) if holder.is_some() && rng.chance(30) => {
+                        Op::Delete(holder.unwrap_or(threads[0]), 1_000_000)
+                    }
                     // Lent time moved to another core: its lenders'
                     // deadlines go with it.
                     (9, ..) if !out.is_empty() => {
@@ -13908,7 +13940,18 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                     _ => Op::BindNotification(threads[0], None),
                 };
                 w.cored_mut().on = Some(rng.below(CORES) as u8);
-                w.call_on(core, &op);
+                // A deletion is made by whichever core has a thread
+                // to make it.
+                let cores = if matches!(op, Op::Delete(..)) {
+                    0..CORES
+                } else {
+                    core..core + 1
+                };
+                for core in cores {
+                    if w.call_on(core, &op).is_some() {
+                        break;
+                    }
+                }
             } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
                 // A signaller that is busy: bits are there before
                 // most receives.
@@ -14026,6 +14069,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
         lent.0 += w.seen.lent;
         lent.1 += w.seen.lent_deep;
         lent.2 += w.seen.lent_unheld;
+        away += w.seen.lent_away;
+        forgot_pages += {
+            let hw = &w.cored().hw;
+            hw.forgets + hw.space_forgets
+        };
         turns.0 += w.seen.heard_same_core;
         turns.1 += w.seen.heard_in_turn;
     }
@@ -14034,10 +14082,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
-    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}");
+    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, translations forgotten {forgot_pages}");
     if only.is_none() && passive {
         assert!(
-            lent.0 > 0 && lent.1 > 0 && moved > 0,
+            lent.0 > 0 && lent.1 > 0 && lent.2 > 0 && moved > 0 && away > 0 && forgot_pages > 0,
             "{lent:?}, moved {moved}"
         );
     }

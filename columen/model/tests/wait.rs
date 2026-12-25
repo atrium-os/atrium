@@ -2037,15 +2037,17 @@ fn a_passive_server_runs_on_its_callers_time() {
     assert_eq!(met.s.lent_through(w.reply), Some((ta, None)));
     assert!(met.s.can_run(b) && !met.s.can_run(a));
 
-    // The lender's deadline is kept on the core the lent time is on,
-    // and goes with it when that is moved: the timer that ends the
-    // call fires where the server runs (review finding C-L-1).
+    // The lender's deadline is kept on the core the lent time was on
+    // at the lending, and stays when the time is moved: the thread
+    // that has it runs on where it ran, and the timer that ends the
+    // call must fire there. It follows only when another core takes
+    // that thread (the joined model; review finding C-L-1).
     let mut s = met.s.clone();
     assert_eq!(s.timer_core(a), Some(0));
     s.configure_sched_on(S::sched_control_slot(), w.at(0), true, 2)
         .unwrap();
     s.check().unwrap();
-    assert_eq!((s.home_of(b), s.timer_core(a)), (Some(2), Some(2)));
+    assert_eq!((s.home_of(b), s.timer_core(a)), (Some(2), Some(0)));
 
     // The answer brings it back.
     let mut s = met.s.clone();

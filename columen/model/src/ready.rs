@@ -45,7 +45,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.configure_sched(control, sched, time)?;
         let scap = self.written(sched, Kind::SchedContext)?;
         self.obj_mut(scap.obj)?.core = core;
-        self.lenders_follow(scap.obj, core)
+        Ok(())
     }
 
     /// The core whose queue the thread joins when it is ready: the

@@ -1359,6 +1359,10 @@ impl<M: Mem> Kernel<M> {
             root: self.stamped(root)?,
         };
         self.set_run(block, Some(run))?;
+        // Lenders' deadlines follow the thread that has their time.
+        if let Some(s) = thread.sched(&self.mem, self.keys)? {
+            self.lenders_follow(s, core)?;
+        }
         // The registers of whatever ran here before are saved to its
         // thread, and this thread's are loaded.
         match self.registers_of(block)? {

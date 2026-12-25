@@ -2246,6 +2246,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // A period of its budget starts, if none runs, and the core
         // counts from now.
         self.caps.begins(t).map_err(|_| JoinError::Internal)?;
+        // Time that is lent: its lenders' deadlines are kept on the
+        // core that runs the thread that has it (kernel spec §6.2a).
+        if let Some(sched) = self.caps.sched_of(t) {
+            let on = u8::try_from(core).map_err(|_| JoinError::Internal)?;
+            self.caps
+                .lenders_follow(sched, on)
+                .map_err(|_| JoinError::Internal)?;
+        }
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
         *self.uncounted.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =

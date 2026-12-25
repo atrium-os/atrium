@@ -2161,11 +2161,14 @@ are not to be used with app cells.
   is bound to no other until its call ends (`AlreadyMapped`). The second rule
   keeps a lender's deadline where the lent time is, below.
 - **Deadlines and cores.** A lender's deadline is kept on the timer of the core
-  the lent SchedContext is on, and moves with it when `SchedControl.Configure`
-  moves the SchedContext (at most eight lenders). So the timer that ends a
+  that runs the thread which has the lent time: it is put on the
+  SchedContext's core at the lending, and moved (for at most eight lenders)
+  each time a core takes that thread to run. It does not move when
+  `SchedControl.Configure` moves the SchedContext, because the thread runs on
+  where it ran until it next leaves that core. So the timer that ends a
   lender's call fires on the core where the server runs on its time, and that
   core stops running the server in the same entry; no other core has to be
-  told (review finding C-L-1). Every other way a call ends is a call of some
+  told (review findings C-L-1 and C-L-5). Every other way a call ends is a call of some
   thread and goes through the records that stop a thread on another core.
 - **Limits of step 1.** (1) Nothing tells a server that the time it was lent
   is gone: it stops where it is. (2) The receiving half of a passive server's
@@ -2179,7 +2182,7 @@ are not to be used with app cells.
   which is out of time after its budget and goes on from the head of the queue
   in its next period.
 
-#### 6.2b The reserve: a passive server left without time (design note of 2026-12-25, step 2; not reviewed, not built)
+#### 6.2b The reserve: a passive server left without time (design note of 2026-12-25, step 2; reviewed, not built)
 
 Step 1 leaves a passive server dead in two cases, and any client can bring
 about either: (a) the receiving half of its `ReplyRecv` comes back
@@ -2192,7 +2195,7 @@ lend it any. The answer to both is one mechanism, and it needs no message.
 
 - **The reserve.** A thread may have a reserve: a SchedContext of its own that
   the kernel binds to it only when it is left without time in the middle of
-  something. `Thread.SetReserve` puts a child copy of the SchedContext
+  something. A new call of the thread object (to set its reserve; not in the ABI yet) puts a child copy of the SchedContext
   capability in a slot of the thread object (as its address space and root
   are held), so the cell that runs in the thread cannot change it. A
   SchedContext that is some thread's reserve is bound by no call and is never
@@ -2228,9 +2231,15 @@ lend it any. The answer to both is one mechanism, and it needs no message.
 - **What a client can still do.** Make the server finish one request on its
   reserve: the next callers wait for that request at the reserve's rate. That
   is the bounded inversion of §6.2 (one request), now at a slower rate chosen
-  by the supervisor. A server that must drop a dead request at once needs to
-  be told; the timeout message of §6.2 would do that and is left for a later
-  step, since nothing stays dead without it.
+  by the supervisor: per dead request, at most its remaining work at the
+  reserve's rate. A client that cuts every call short can so hold all clients
+  to about the reserve's rate (review finding C-L-4, Medium, open). A server
+  that must drop a dead request at once needs to be told; the timeout message
+  of §6.2, or a signal it can poll, would do that and is left for a later
+  step, since nothing stays dead without it. Until then a passive server is
+  for trusted cells, and for app cells only with a reserve sized for this.
+- **In the ABI.** A request finished on the reserve cannot call a passive
+  server; in cases (i) and (ii) it is dead already.
 - **A thread without a reserve** behaves as in step 1 and stays under the
   gate.
 - **Tests to write.** Model and kernel in lockstep with reserves in the

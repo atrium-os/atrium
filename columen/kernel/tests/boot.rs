@@ -6307,6 +6307,151 @@ mod first_cell {
         assert_eq!(w.b.kernel.held_by(held), Ok(None));
     }
 
+    /// The kernel at the depth limit of lending itself (kernel spec
+    /// §6.2a): eight passive servers in a row are each lent the
+    /// first caller's time; the call that would lend it to a ninth
+    /// is refused with `TooDeep` and changes nothing; from one step
+    /// back the same server is reached at depth eight.
+    #[test]
+    fn lending_ends_at_the_depth_limit_in_the_kernel() {
+        use columen_abi::x86_64::{SECOND, WORDS};
+        use columen_abi::ObjectType;
+        use columen_kernel::given;
+        const DEEP: usize = 8;
+        assert_eq!(columen_core::MAX_LEND_DEPTH, 8);
+        let mut w = runs();
+        let client = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(4 * (DEEP + 1));
+        // Server `i`: its thread, SchedContext, endpoint, Reply.
+        let of = |i: usize, what: usize| slots[4 * i + what];
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for i in 0..=DEEP {
+            for (what, kind) in [
+                ObjectType::Thread,
+                ObjectType::SchedContext,
+                ObjectType::Endpoint,
+                ObjectType::Reply,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let made = w.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(kind.raw()), 0, root(of(i, what))],
+                );
+                assert_eq!(made, 0, "{kind:?} {i}");
+            }
+            let (thread, sched) = (of(i, 0), of(i, 1));
+            for (on, method, words) in [
+                (
+                    control,
+                    Method::SchedControlConfigure,
+                    vec![root(sched), columen_abi::ENDLESS, 0, 0],
+                ),
+                (thread, Method::ThreadSetSpace, vec![root(space)]),
+                (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+                (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            ] {
+                assert_eq!(w.call(on, method, &words), 0, "{method:?} {i}");
+            }
+            let named = SlotName {
+                cnode: w.b.root,
+                index: thread,
+            };
+            given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        }
+        let object = |w: &Runs, at: u32| cap(&w.b, at).unwrap().object;
+        let server = |w: &Runs, i: usize| object(w, of(i, 0));
+        let time = |w: &Runs, t: Header| w.b.kernel.sched_of(t).unwrap();
+        let lent = time(&w, client).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let trap = |w: &mut Runs, trap: Trap, at: (u32, u32)| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(at.0)),
+                (SECOND, root(at.1)),
+                (TIMEOUT, u64::MAX),
+                (HEADER, MessageInfo::new(0x77, 0, 0).unwrap().raw()),
+            ];
+            for register in WORDS {
+                set.push((register, 0));
+            }
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+        };
+        let status = |w: &mut Runs, thread: Header| {
+            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
+            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
+            let r = w.hw.registers_mut().copied().unwrap();
+            r.general[usize::from(TRAP.raw())]
+        };
+
+        // Each server in turn has the core, receives and waits; then
+        // this thread has it again and takes the time of each.
+        trap(&mut w, Trap::Yield, (0, 0));
+        for i in 0..=DEEP {
+            let s = server(&w, i);
+            assert_eq!(on(&w), Some(s), "server {i}");
+            w.hw.depart(w.b.kernel.mem(), s).unwrap();
+            trap(&mut w, Trap::Recv, (of(i, 2), of(i, 3)));
+        }
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        for i in 0..=DEEP {
+            assert_eq!(w.call(of(i, 1), Method::SchedContextUnbind, &[]), 0);
+        }
+        // Down the row: the client calls the first, each calls the
+        // next.
+        for i in 0..DEEP {
+            trap(&mut w, Trap::Call, (of(i, 2), 0));
+            let s = server(&w, i);
+            assert_eq!(status(&mut w, s), 0, "server {i}");
+            assert_eq!(time(&w, s), Some(lent));
+            let depth = u64::try_from(i + 1).unwrap();
+            assert_eq!(
+                w.b.kernel.lent_of(lent),
+                Ok(Some((depth, object(&w, of(i, 3)))))
+            );
+            w.hw.depart(w.b.kernel.mem(), s).unwrap();
+        }
+        // The eighth has it and can lend it no further: its call is
+        // refused, it goes on, and the ninth waits as it did.
+        let (eighth, ninth) = (server(&w, DEEP - 1), server(&w, DEEP));
+        trap(&mut w, Trap::Call, (of(DEEP, 2), 0));
+        assert_eq!(status(&mut w, eighth), error(Error::TooDeep));
+        assert_eq!((time(&w, eighth), time(&w, ninth)), (Some(lent), None));
+        assert_eq!(
+            w.b.kernel.lent_of(lent),
+            Ok(Some((8, object(&w, of(DEEP - 1, 3)))))
+        );
+        assert_eq!(w.b.kernel.held_by(object(&w, of(DEEP, 3))), Ok(Some(ninth)));
+        assert_eq!(w.b.kernel.lent_through(object(&w, of(DEEP, 3))), Ok(None));
+        w.hw.depart(w.b.kernel.mem(), eighth).unwrap();
+        // It answers and waits: the seventh has the time at depth
+        // seven, and its call to the ninth is within the limit.
+        trap(&mut w, Trap::ReplyRecv, (of(DEEP - 1, 3), of(DEEP - 1, 2)));
+        let seventh = server(&w, DEEP - 2);
+        assert_eq!(status(&mut w, seventh), 0);
+        assert_eq!(
+            w.b.kernel.lent_of(lent),
+            Ok(Some((7, object(&w, of(DEEP - 2, 3)))))
+        );
+        w.hw.depart(w.b.kernel.mem(), seventh).unwrap();
+        trap(&mut w, Trap::Call, (of(DEEP, 2), 0));
+        assert_eq!(status(&mut w, ninth), 0);
+        assert_eq!((time(&w, ninth), time(&w, seventh)), (Some(lent), None));
+        assert_eq!(
+            w.b.kernel.lent_of(lent),
+            Ok(Some((8, object(&w, of(DEEP, 3)))))
+        );
+    }
+
     /// `Thread.ReadRegisters` and `Thread.WriteRegisters` by the trap
     /// (kernel spec §4.3b): the registers are in the caller's message
     /// buffer. A thread that may run is not read or written, but for

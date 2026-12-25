@@ -4723,6 +4723,14 @@ Kernel spec §4.3a, core spec §4j.
   thread without time).
 - The second boot case moves a thread between cores from one call to the
   next, which is the processor's business: run under KVM before main.
+- After the review (no High; four asks): host test
+  `lending_ends_at_the_depth_limit_in_the_kernel` through the traps (eight
+  servers in a row are lent the time, the ninth is refused with `TooDeep` and
+  nothing changes, and from one step back it is reached at depth eight; 3 of
+  3 planted faults). The walk deletes the holder of lent time, counts time
+  lent to a thread whose registers another core has, and maps and unmaps.
+  That last mix found C-L-5 (core spec §4l), fixed: kernel logic only, run
+  on the software machine.
 - Under KVM (5f654ff4, the box, three runs, 216 of 216 each, load 1 to 2;
   `committed-5f654ff4/`): both cases pass in every run and in each of the six
   boots that run the test program.

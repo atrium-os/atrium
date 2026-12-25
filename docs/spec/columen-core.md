@@ -1306,8 +1306,13 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
 - **`may_receive`.** A receive is allowed for a thread that lacks only a
   SchedContext.
 - **The lender's deadline.** `lend` leaves the lender's deadline on the core of
-  the SchedContext; `lenders_follow`, called when `configure_sched_on` moves a
-  SchedContext, moves the lenders' deadlines with it. `expire` on a core calls
+  the SchedContext; `lenders_follow`, called where a core takes a thread to
+  run (`take`, and the tests' `dispatch`; `run_thread` in the joined model),
+  moves the lenders' deadlines to that core. Not at `configure_sched_on`: a
+  thread whose time is moved runs on where it is (C-S1-2), and a timer on the
+  new core that ended a lender's call would take the time from a thread
+  another core runs, with no record (C-L-5; the joined model's `RunsStopped`
+  found it once the walk mixed in the other calls of a core). `expire` on a core calls
   `own_stops` before it settles what the core runs: the timer's entry may have
   taken the time from the thread this very core runs. The joined model's
   `Expire` step does the same, and its invariant `RunsStopped` is what found
@@ -1315,9 +1320,18 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
 - **Longest hold.** Each of the three walks is bounded by `MAX_LEND_DEPTH`.
 - **Not built.** The timeout message and the emergency SchedContext (step 2);
   `ReplyRecv` as one step of the joined model (the traps do it; the walk
-  replies and receives in two steps); a thread deleted while it holds lent
-  time is covered by the model's test, not by the walk (its count of
-  "lent, bound to nobody" is 0).
+  replies and receives in two steps).
+- **The walk** (`passive_servers_among_three_cores_go_alike_in_both`) must
+  see: time lent, lent two deep, lent and bound to nobody (the holder
+  deleted), lent time moved to another core, time lent to a thread whose
+  registers another core still had, and translations forgotten (it maps and
+  unmaps in the servers' address space among the rest).
+- **Registers and a change of core.** One word per core names the thread
+  whose registers it has, and the hardware layer saves and loads the general
+  and the extended registers together under it; `take` does not run a thread
+  whose registers another core has (C-S1-2). With lending that gate decides
+  only in the corner its own directed test builds: an idle core has saved,
+  and every other way is a record the old core answers first.
 
 ## 5. Order of building
 
