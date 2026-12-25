@@ -4481,6 +4481,8 @@ mod hw {
                     sw_mode: t.sw_mode,
                     samples: 1,
                     dcc: false,
+                    // The GPU blit takes float colour images only; HTILE is depth's.
+                    htile_va: None,
                     swizzle_override: None,
                 },
                 mip_w,
