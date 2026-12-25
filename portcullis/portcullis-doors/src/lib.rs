@@ -148,6 +148,13 @@ impl Doors {
                 format!("{jail} is running (jail {jid}): no new door to {service}")));
         }
         if let Some(at) = st.doors.iter().position(|d| d.service == svc && d.jail == jail) {
+            // A door not yet bound to a jail belongs to a launch of this
+            // name that is still under way: closing it would leave that
+            // jail without one.
+            if st.doors[at].jid.is_none() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+                    format!("{jail} is being started: no second door to {service}")));
+            }
             let old = st.doors.remove(at);
             eprintln!("doors: {jail}: its earlier door to {service} was left behind; closing it");
             Self::shut(&mut st, old);
@@ -349,9 +356,7 @@ fn fresh_listener(root: &Path, svc: &Service, dir: &Path, uid: u32) -> io::Resul
     // Closed to everyone until the socket has its owner and mode.
     std::fs::DirBuilder::new().mode_0700().create(dir)?;
     let made = (|| {
-        let listener = bind_in(dir, svc.socket)?;
-        std::os::unix::fs::chown(&socket, Some(uid), None)?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        let listener = bind_in(dir, svc.socket, uid)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
         Ok(listener)
     })();
@@ -363,13 +368,32 @@ fn fresh_listener(root: &Path, svc: &Service, dir: &Path, uid: u32) -> io::Resul
 }
 
 /// A listening socket named `name` in `dir`, bound relative to the
-/// directory: a jail's name can make the whole path longer than a socket
-/// address holds, and the directory is opened without following a link.
-fn bind_in(dir: &Path, name: &str) -> io::Result<UnixListener> {
+/// directory, owned by `uid` and open to nobody else: a jail's name can
+/// make the whole path longer than a socket address holds, and the
+/// directory is opened without following a link. Owner and mode are set
+/// through the same directory descriptor, on the name itself.
+fn bind_in(dir: &Path, name: &str, uid: u32) -> io::Result<UnixListener> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let at = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?;
+    let listener = bound_in(&at, name)?;
+    let c_name = std::ffi::CString::new(name).map_err(|_| refused(format!("{name:?}: not a socket's name")))?;
+    // SAFETY: c_name is a NUL-terminated string that lives through the
+    // call, and `at` is an open directory.
+    if unsafe { libc::fchownat(at.as_raw_fd(), c_name.as_ptr(), uid, u32::MAX, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fchmodat(at.as_raw_fd(), c_name.as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(listener)
+}
+
+/// A socket bound to `name` in the open directory `at`, listening.
+fn bound_in(at: &std::fs::File, name: &str) -> io::Result<UnixListener> {
+    use std::os::fd::AsRawFd;
     #[cfg(target_os = "freebsd")]
     {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -518,6 +542,17 @@ mod tests {
         doors.close("app");
         let wrong = [(GPU.to_string(), PathBuf::from("/atrium/sockets/aqueduct-gpu"))];
         assert!(doors.open_all("app", me(), &wrong).is_err(), "a jail that mounts another directory got a door");
+        // A one-shot instance whose door was left under its configuration's
+        // name, not its jail's: refused, never moved to fit.
+        let other = [(GPU.to_string(), root.join(GPU).join("app_cfg"))];
+        assert!(doors.open_all("app--1", me(), &other).is_err(), "a door under another name than the jail's was made");
+        assert!(!root.join(GPU).join("app_cfg").exists() && !root.join(GPU).join("app--1").exists());
+        // Two launches of one name at once: the second is refused and the
+        // first keeps its door.
+        doors.open(GPU, "twice", me()).unwrap();
+        assert!(doors.open(GPU, "twice", me()).is_err(), "a launch under way lost its door to a second");
+        assert!(root.join(GPU).join("twice").join("aqueduct-gpu.sock").exists());
+        doors.close("twice");
         assert!(doors.held().is_empty() && !right.exists());
         doors.open_all("plain", me(), &[]).unwrap();
         assert!(doors.held().is_empty());
