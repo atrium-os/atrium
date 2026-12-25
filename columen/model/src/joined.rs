@@ -104,7 +104,7 @@
 use crate::ipc::{Accept, Give};
 use crate::irq::MOST_CORES;
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, ABOVE};
-use crate::SlotAddr;
+use crate::{Reach, SlotAddr};
 
 /// Translations a core can hold.
 const TLB: usize = 2;
@@ -427,6 +427,23 @@ pub enum KernelCall {
         reply: SlotAddr,
         deadline: u64,
         budget: u32,
+    },
+    /// The `ReplyRecv` trap, by the thread the core runs (kernel spec
+    /// §6.1.2): the answer through the Reply capability at `by`, with
+    /// no capability, then the receive at `at`
+    /// with the same Reply object. One entry into the kernel: no
+    /// other core's step comes between the halves. An error of the
+    /// answer other than `ReplyUsed` refuses the whole. After an
+    /// answer that found nobody the outcome is the receive's. After
+    /// one that went the call is done, or preempted in its receive,
+    /// and never refused: the trap's status word says what the
+    /// receive was refused for, which this model does not carry.
+    ReplyRecv {
+        by: SlotAddr,
+        at: SlotAddr,
+        deadline: u64,
+        budget: u32,
+        long: bool,
     },
     /// `Thread.SetRoot`.
     SetRoot {
@@ -1913,6 +1930,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let thread = by.ok_or(Error::NotConfigured)?;
                 caps.faulted(thread, budget)
             }
+            // Made as its two halves by `call`.
+            KernelCall::ReplyRecv { .. } => Err(Error::Internal),
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
@@ -2902,7 +2921,69 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     }
 
     fn call(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
-        let outcome = self.call_as_made(core, call)?;
+        let outcome = match call {
+            // Two calls in one entry. The thread that made the trap
+            // makes the receive whatever the answer did to it: a
+            // server that ran on its caller's time has none after
+            // the answer, and waits all the same.
+            KernelCall::ReplyRecv {
+                by,
+                at,
+                deadline,
+                budget,
+                long,
+            } => {
+                let found = self
+                    .running(core)
+                    .and_then(|t| self.caps.thread_root(t))
+                    .ok_or(Error::NotConfigured)
+                    .and_then(|root| self.caps.resolve(root, by, Reach::Use));
+                let reply = match found {
+                    Ok(reply) => reply,
+                    Err(Error::Internal) => return Err(JoinError::Internal),
+                    Err(e) => return Ok(JoinOutcome::Refused(e)),
+                };
+                let answer = KernelCall::Reply {
+                    reply,
+                    item: None,
+                    long,
+                };
+                let first = self.call_as_made(core, answer)?;
+                let went = matches!(first, JoinOutcome::Done | JoinOutcome::Waiting);
+                if !went && first != JoinOutcome::Refused(Error::ReplyUsed) {
+                    return Ok(first);
+                }
+                let receive = KernelCall::RecvUntil {
+                    at,
+                    reply: by,
+                    deadline,
+                    budget,
+                };
+                // After an answer that went, a refused receive does
+                // not refuse the call: what the answer took from the
+                // threads other cores run is told to those cores.
+                // The receive itself takes nothing from them, so the
+                // record, if there is one, is the answer's, and says
+                // how the whole call ended.
+                match (first, self.call_as_made(core, receive)?) {
+                    (JoinOutcome::Waiting, JoinOutcome::Waiting) => {
+                        return Err(JoinError::Internal)
+                    }
+                    (JoinOutcome::Waiting, second) => {
+                        if second == JoinOutcome::Preempted {
+                            let record = self.records.get_mut(core).and_then(Option::as_mut);
+                            record.ok_or(JoinError::Internal)?.then = Progress::Preempted;
+                        }
+                        JoinOutcome::Waiting
+                    }
+                    (JoinOutcome::Done, JoinOutcome::Refused(_) | JoinOutcome::Busy) => {
+                        JoinOutcome::Done
+                    }
+                    (_, second) => second,
+                }
+            }
+            _ => self.call_as_made(core, call)?,
+        };
         self.bind_slots()?;
         Ok(outcome)
     }

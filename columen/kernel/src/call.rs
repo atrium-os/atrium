@@ -212,6 +212,11 @@ pub struct Pending {
     /// The call was `ReplyRecv` and its answer was delivered: an
     /// error after that is the receive half's.
     replied: bool,
+    /// What the receive half of such a `ReplyRecv` was refused for.
+    /// The call itself is not refused: the answer went, and what it
+    /// took from threads on other cores is told to them like any
+    /// call's work.
+    late: Option<Error>,
     /// The word the call answers with, for one that does.
     word: Option<u64>,
 }
@@ -704,7 +709,7 @@ fn make<M: Mem, H: Hardware>(
     hw: &mut H,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
-    (unknown, yields, replied): (&mut Option<u64>, &mut bool, &mut bool),
+    (unknown, yields, replied, late): (&mut Option<u64>, &mut bool, &mut bool, &mut Option<Error>),
     stands: impl FnOnce(&mut H, u16) -> bool,
     word: &mut Option<u64>,
 ) -> Result<Progress, Stop> {
@@ -850,13 +855,26 @@ fn make<M: Mem, H: Hardware>(
                 Err(Stop::Refused(Error::ReplyUsed)) => {}
                 Err(e) => return Err(e),
             }
-            k.recv_until(
+            let received = k.recv_until(
                 thread,
                 (at, by),
                 (slots.get(..named).ok_or(MISREAD)?, accept),
                 STEPS,
                 register(r, TIMEOUT),
-            )
+            );
+            // A receive refused after an answer that went does not
+            // refuse the call: the answer may have taken lent time
+            // from a thread that another core runs, and only after
+            // a call that was made are the other cores told to stop
+            // what they can no longer run. The status still says
+            // what the receive was refused for (C-L-10).
+            match received {
+                Err(Stop::Refused(e)) if *replied => {
+                    *late = Some(e);
+                    Ok(Progress::Done)
+                }
+                other => other,
+            }
         }
     }
 }
@@ -963,7 +981,7 @@ pub fn entered<M: Mem, C: Cpu>(
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
     let mut judged = Trapped::Call;
-    let (mut unknown, mut yields, mut replied) = (None, false, false);
+    let (mut unknown, mut yields, mut replied, mut late) = (None, false, false, None);
     let mut word = None;
     // Unsettled: the answer is written below while the registers of
     // the thread that called are still on the core, and only then
@@ -976,7 +994,7 @@ pub fn entered<M: Mem, C: Cpu>(
                 hw,
                 &registers,
                 &mut other,
-                (&mut unknown, &mut yields, &mut replied),
+                (&mut unknown, &mut yields, &mut replied, &mut late),
                 |hw: &mut Machine<C>, group| hw.path_stands(group),
                 &mut word,
             ),
@@ -994,6 +1012,7 @@ pub fn entered<M: Mem, C: Cpu>(
         unknown,
         yields,
         replied,
+        late,
         word,
     };
     match ran {
@@ -1107,6 +1126,7 @@ fn answer<M: Mem, C: Cpu>(
         unknown,
         yields,
         replied,
+        late,
         word,
     } = pending;
     let status = match ran {
@@ -1122,7 +1142,7 @@ fn answer<M: Mem, C: Cpu>(
         Ok(Ran::Done) => match judged {
             Trapped::Call => match unknown {
                 Some(number) => return Ok(Went::Fault(Why::NoSuchTrap(number))),
-                None => 0,
+                None => late.map_or(0, |e| u64::from(e.raw())),
             },
             Trapped::Fault => return Ok(Went::Fault(Why::TrapOutsideTrapPage)),
             Trapped::Dispatch(_) => return Ok(Went::Unbuilt("trap dispatch")),

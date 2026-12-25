@@ -225,6 +225,11 @@ enum Op {
     /// with the Reply object its capabilities name, with a deadline:
     /// nought only looks.
     RecvUntil(A, A, u64),
+    /// The `ReplyRecv` trap by the thread its core runs: the answer
+    /// through the Reply capability at the first address, then a
+    /// receive at the endpoint with the same Reply object and a
+    /// deadline.
+    ReplyRecv(A, A, u64),
     /// `SchedControl.Configure` with a budget, a period and a core.
     ConfigureBudget(SlotRef, SlotRef, u64, u64, u8),
 }
@@ -1984,6 +1989,7 @@ impl World {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::ReplyRecv(..)
             | Op::SetFaultEndpoint(..)
             | Op::BindNotification(..)
             | Op::Faulted
@@ -2278,7 +2284,7 @@ impl World {
                     self.copy_long(before, sender, t, tag);
                 }
                 (Some(Wait::Answering { .. }), None) if well(self, t) => {
-                    assert!(matches!(op, Op::Reply(..)), "{op:?}");
+                    assert!(matches!(op, Op::Reply(..) | Op::ReplyRecv(..)), "{op:?}");
                     next.insert(t.0, tag);
                     due.push(t);
                     self.seen.words_answered += 1;
@@ -2298,7 +2304,7 @@ impl World {
         }
         let receiver = match op {
             Op::Recv(t, ..) if !cored => Some(*t),
-            Op::Recv(..) | Op::RecvUntil(..) => self.actor,
+            Op::Recv(..) | Op::RecvUntil(..) | Op::ReplyRecv(..) => self.actor,
             _ => None,
         };
         if let (Some(t), Some(caller)) = (receiver.as_ref(), met) {
@@ -3686,6 +3692,9 @@ struct Hw {
     /// came with words.
     due: HashMap<u64, columen_core::Message>,
     words: u64,
+    /// `ReplyRecv` calls whose answer went and whose receive was
+    /// then refused.
+    late: u64,
     /// What `deliver` was asked to hand over since the last look: the
     /// thread, whether its answer was no error, and the words its
     /// object held for it. A thread that does not wait has its
@@ -4716,6 +4725,45 @@ impl World {
                 }),
                 Note::Nothing,
             ),
+            // As the trap does it (`columen-kernel`'s `call.rs`): the
+            // answer, whose `ReplyUsed` is not this thread's matter,
+            // then the receive, whose outcome is the trap's.
+            Op::ReplyRecv(by, at, deadline) => (
+                KernelCall::ReplyRecv {
+                    by,
+                    at,
+                    deadline,
+                    budget: 4,
+                    long,
+                },
+                Box::new(move |k: &mut K, hw: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    let root = k
+                        .thread_root(thread)?
+                        .ok_or(columen_abi::Error::NotConfigured)?;
+                    let reply = k.resolve(root, addr(by), columen_core::Reach::Use)?;
+                    let went = match k.reply(reply, &[], Some(tag), Some(thread)) {
+                        Ok(_) => true,
+                        Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
+                        Err(e) => return Err(e),
+                    };
+                    let received = k.recv_until(
+                        thread,
+                        (addr(at), addr(by)),
+                        (&[], accepts(Accept::ANY)),
+                        4,
+                        deadline,
+                    );
+                    match received {
+                        Err(columen_core::Stop::Refused(_)) if went => {
+                            hw.late += 1;
+                            Ok(CP::Done)
+                        }
+                        other => other,
+                    }
+                }),
+                Note::Nothing,
+            ),
             Op::RecvUntil(at, reply, deadline) => (
                 KernelCall::RecvUntil {
                     at,
@@ -4970,7 +5018,7 @@ impl World {
         // Among cores the calls that may be long are those the
         // joined model can be told so of.
         let sender = match op {
-            Op::CallUntil(..) | Op::SendNow(..) | Op::Reply(..) => self.actor,
+            Op::CallUntil(..) | Op::SendNow(..) | Op::Reply(..) | Op::ReplyRecv(..) => self.actor,
             _ => None,
         };
         let (mut tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
@@ -6538,6 +6586,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::ReplyRecv(..)
             | Op::ReplyAsks(..)
             | Op::Faulted
     );
@@ -6615,6 +6664,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::WaitUntil(..)
         | Op::CallUntil(..)
         | Op::RecvUntil(..)
+        | Op::ReplyRecv(..)
         | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
@@ -12121,6 +12171,72 @@ fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
     assert!(w.kernel.running(1).unwrap().thread.is_none());
 }
 
+/// Review finding C-L-10. A `ReplyRecv` whose answer takes lent time
+/// from a server that another core runs, and whose receive is then
+/// refused, is not a refused call: the other core is told to stop
+/// the server, and the core that made the call waits for it. (After
+/// a refused call the kernel proper tells no core anything, and the
+/// server would run on with no time until its core next came into
+/// the kernel.)
+#[test]
+fn an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused() {
+    let (mut w, a, _, c, _) = run_world();
+    let free: Vec<SlotRef> = (0..8)
+        .map(|i| slot(c, i))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    for (kind, dst) in [(Kind::Endpoint, free[0]), (Kind::Reply, free[1])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (client, server, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    let (client_id, server_id) = (object(&w, client), object(&w, server));
+    // The server waits to receive and has its time taken; the client
+    // calls, and the server runs on the client's time on core 1.
+    assert!(w.dispatch(1, server));
+    assert_eq!(
+        by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert_eq!(
+        by(&mut w, 2, Op::UnbindSched(slot(a, 3))),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(0, client));
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    let lent = w.model.sched_of(server_id).expect("the client's time");
+    assert!(w.model.lent_of(lent).is_some());
+    assert!(w.dispatch(1, server));
+    // A third thread answers for it and only looks for the next.
+    assert!(w.dispatch(2, third));
+    let late = w.cored().hw.late;
+    assert_eq!(
+        by(&mut w, 2, Op::ReplyRecv(reply, ep, 0)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.cored().hw.late, late + 1);
+    assert_eq!(w.kernel.record(2).unwrap().threads, 1);
+    assert_eq!(w.model.sched_of(client_id), Some(lent));
+    assert_eq!(w.model.sched_of(server_id), None);
+    assert!(w.model.lent_of(lent).is_none());
+    assert!(w.serve(1) && w.serve(0));
+    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    assert!(w.kernel.running(1).unwrap().thread.is_none());
+}
+
 /// A thread whose last capability goes while another core runs it is
 /// named in the record of the call and stays, object and memory, until
 /// that core has stopped running it and dropped its registers: the
@@ -13968,6 +14084,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // Receives that only looked, sent callers away and so were
     // preempted and not refused.
     let mut looked = 0u64;
+    // `ReplyRecv` that was done: at all, with an answer that went,
+    // by a server on lent time that then waits with none, and by one
+    // that met its next caller in the same entry and runs on.
+    let mut both = (0u64, 0u64, 0u64, 0u64);
     let mut reserve = (0u64, [0u64; 4]);
     let mut forgot_pages = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
@@ -14311,12 +14431,62 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                         Op::RecvUntil(at, reply, if queued && until % 2 == 0 { 0 } else { until })
                     }
                     8 if longs => Op::SendNow(free[0], Vec::new(), 4),
+                    // The answer and the next receive in one entry,
+                    // as a server makes them.
+                    // Mostly through a Reply object that holds a
+                    // caller, where there is one.
+                    8 | 9 if passive || rng.chance(50) => {
+                        let holds = |r: &&SlotRef| {
+                            let cap = w.model.slot_view(**r).ok().and_then(|v| v.cap);
+                            cap.is_some_and(|c| w.model.held_by(c.obj).is_some())
+                        };
+                        let any = replies[rng.below(2)];
+                        let by = match replies.iter().find(holds) {
+                            Some(r) if rng.chance(70) => *r,
+                            _ => any,
+                        };
+                        // As often as not it only looks, and is
+                        // refused when nobody waits.
+                        let until = soon(&mut rng);
+                        Op::ReplyRecv(through(by), ep, if until % 2 == 0 { 0 } else { until })
+                    }
                     _ => Op::Reply(replies[rng.below(2)], Vec::new()),
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                // What a `ReplyRecv` finds: the Reply object holding
+                // a caller, and the server on that caller's time.
+                let server = w.cored().joined.running(core);
+                let serving = match (&op, server) {
+                    (Op::ReplyRecv(by, ..), Some(t)) => {
+                        let slot = replies.iter().find(|r| through(**r) == *by);
+                        let reply = slot.and_then(|r| w.model.slot_view(*r).ok()?.cap);
+                        let held = reply.and_then(|c| w.model.held_by(c.obj));
+                        let lent = w.model.sched_of(t).and_then(|sc| w.model.lent_of(sc));
+                        Some((t, held, lent.is_some()))
+                    }
+                    _ => None,
+                };
                 let only_looks = matches!(op, Op::RecvUntil(_, _, until) if until <= now);
                 match w.call_on(core, &op) {
                     Some(JoinOutcome::Preempted) if only_looks => looked += 1,
+                    Some(JoinOutcome::Done) if serving.is_some() => {
+                        let Some((t, held, on_lent)) = serving else {
+                            unreachable!()
+                        };
+                        both.0 += 1;
+                        // The answer went, and the receive was made.
+                        let answered = held.is_some_and(|c| {
+                            !matches!(w.model.wait_of(c), Some(Wait::Answering { .. }))
+                        });
+                        both.1 += u64::from(answered);
+                        // A server that gave its caller's time back
+                        // waits for the next with none, or has met
+                        // the next and runs on that one's.
+                        let waits = matches!(w.model.wait_of(t), Some(Wait::Receiving { .. }));
+                        let timeless = w.model.sched_of(t).is_none();
+                        both.2 += u64::from(answered && on_lent && waits && timeless);
+                        both.3 += u64::from(answered && on_lent && !waits && !timeless);
+                    }
                     Some(JoinOutcome::Refused(Error::NotAccepted)) => long.4 += 1,
                     Some(JoinOutcome::Refused(Error::NotConfigured)) => long.5 += 1,
                     _ => {}
@@ -14444,8 +14614,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
     }
+    // Every walk answers and receives in one; with passive servers one
+    // of them then waits with no time of its own.
+    if only.is_none() {
+        assert!(both.0 > 0 && both.1 > 0, "{both:?}");
+        assert!(!passive || both.2 > 0, "{both:?}");
+    }
     // (The walk with a notification has no Reply object to spare.)
-    if only.is_none() && !bound {
+    // (Nor does the walk with faults come to it every time.)
+    if only.is_none() && !bound && !faults {
         assert!(looked > 0, "no receive that only looked sent a caller away");
     }
     // (The walk with faults spends its steps on those: the two

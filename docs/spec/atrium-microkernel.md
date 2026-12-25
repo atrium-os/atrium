@@ -1964,6 +1964,16 @@ several cores, and without timeouts or priorities).
   ended first, is not the server's error: the receive half is made all the
   same and the status is the receive's, without the flag (review finding
   C-L-6). A server's loop so needs no case for a caller that has gone.
+- Inside the kernel a `ReplyRecv` whose answer went is a call that was made,
+  whatever its receive comes to (as built 2026-12-25, finding C-L-10): the
+  answer may have taken lent time from a server that another core runs, and
+  the cores are told to stop what they can no longer run only after a call
+  that was made. Before, a receive refused in that state refused the whole
+  call for the kernel's books, no core was told, and the server ran on with
+  no time until its core next came into the kernel. The program sees no
+  difference: the status is the receive's error with `REPLIED`, as above.
+  The model of several cores has the trap as one call (`ReplyRecv` in
+  `joined.rs`), and the walks of three cores make it.
 
 The bound notification of `Recv` is §6.3a.
 

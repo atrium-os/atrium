@@ -4429,6 +4429,37 @@ Review of 2de36fe (no High). Asked for and built:
     the lender's deadline following (C-L-5). A fault report
     never answers an error after send-aways: `Preempted`
     passes through it.
+    **C-L-10 (Medium, mine; fixed 2026-12-25, not reviewed):**
+    found by putting `ReplyRecv` into the joined model as one
+    call and into the walks of three cores (it was two calls
+    there, so the walks never made the trap's own sequence). A
+    thread other than the server that holds lent time answers
+    through the Reply object, on another core than the one the
+    server runs on: the answer takes the time back. If the
+    receive half was then refused (`NotReady` for a receive
+    that only looks, a wrong endpoint capability), the trap
+    returned the refusal, and `run_unsettled` tells other cores
+    to stop what they can no longer run only after a call that
+    was made. So the server ran on with no SchedContext, on
+    nobody's time, until its core next entered the kernel. Any
+    cell with three threads and two cores could do it to
+    itself, for uncounted time. Fix in `columen/kernel/src/call.rs`:
+    after an answer that went the trap's call is made (`Ok`),
+    and the receive's error goes to the status word aside
+    (`Pending.late`), with `REPLIED` as before. Kernel spec
+    §6.1.2. Test
+    `an_answer_that_stops_a_thread_elsewhere_stands_when_its_receive_is_refused`
+    (lockstep, three cores): the old behaviour planted back
+    answers `NotReady` where the model waits for the other
+    core. Weak points: the lockstep closure repeats the trap's
+    few lines and does not run `call.rs` itself, whose hosts
+    tests have one core; the walks reached "answer stops a
+    thread elsewhere" once in a walk and never with a refused
+    receive, so the directed test is the only cover; the same
+    shape (work that takes from other cores, then a refusal)
+    was looked for in the other traps by reading only: `Call`,
+    `Send` and `Recv` answer `Preempted` after work (C-L-8),
+    and no other trap has two halves.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the
