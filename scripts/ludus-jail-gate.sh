@@ -592,7 +592,13 @@ if [ "$launch" = 1 ]; then
         cp -R bundle/assets "$tree/assets"
         install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
         printf '320 180 40 320\n' >"$tree/window"
-        printf '60 press right\n150 release right\n2400 end\n' >"$tree/autoplay"
+        # The game commits a frame only when something moved, and plays as
+        # fast as its frames are drawn: the ball is kept rolling to and
+        # fro for all 2400 frames, about half a minute of drawing.
+        awk 'BEGIN { for (f = 60; f + 240 <= 2400; f += 240) {
+                 print f, "press right"; print f + 120, "release right"
+                 print f + 120, "press left"; print f + 240, "release left" }
+             print 2400, "end" }' >"$tree/autoplay"
         manifest "$tree" "$game_r" "Ludus yard r" yard 256M fresco-socket
         printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
         seal "$tree" "$game_r" yard ludus-yard
@@ -872,7 +878,7 @@ POLICY
         case "$account" in
             [1-9]*:[1-9]*)
                 { timeout 60 bin/gpu-mint-exec "$account" /usr/bin/true; echo "same person: rc $?"
-                  timeout 60 bin/gpu-mint-exec "${account%%:*}:49991" /usr/bin/true; echo "another person: rc $?"; } >"$output/igpu-reset-mints.txt" 2>&1 || true ;;
+                  timeout 60 bin/gpu-mint-exec "5:49991" /usr/bin/true; echo "another person, another jail: rc $?"; } >"$output/igpu-reset-mints.txt" 2>&1 || true ;;
         esac
         wait "$played" || reset_rc=$?
         echo "play ended $(date -u +%T) rc $reset_rc" >>"$output/igpu-reset.txt"
