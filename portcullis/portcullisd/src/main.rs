@@ -898,7 +898,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 continue;
             }
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(bundle).cloned()) else {
+                .and_then(|p| p.workers.get(bundle).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 eprintln!("portcullisd: system worker {bundle} for {app} REFUSED: no system worker rule");
                 write_response(&mut writer, &refuse(format!("no system worker rule for {bundle}: it never runs as its caller")))?;
                 continue;
@@ -963,7 +963,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             };
             let extra_env: Vec<(String, String)> = sites.map(|s| (nuntius::sites::SITES_ENV.to_string(), s)).into_iter().collect();
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned()) else {
+                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 eprintln!("portcullisd: fetcher for {app} REFUSED: no system worker rule for {}", portcullis_ipc::NUNTIUS_APP);
                 write_response(&mut writer, &refuse(format!("no system worker rule for {}: the fetcher never runs as its caller", portcullis_ipc::NUNTIUS_APP)))?;
                 continue;
@@ -1013,7 +1013,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 }
             };
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned()) else {
+                .and_then(|p| p.workers.get(portcullis_ipc::NUNTIUS_APP).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 write_response(&mut writer, &refuse(format!("no system worker rule for {}", portcullis_ipc::NUNTIUS_APP)))?;
                 continue;
             };
@@ -1056,7 +1056,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                 continue;
             }
             let Some(rule) = Policy::load_system(std::path::Path::new(SYSTEM_PATH)).ok()
-                .and_then(|p| p.workers.get(portcullis_ipc::HOSPES_CDM_APP).cloned()) else {
+                .and_then(|p| p.workers.get(portcullis_ipc::HOSPES_CDM_APP).cloned().map(portcullis_policy::WorkerRule::without_descriptors)) else {
                 eprintln!("portcullisd: CDM for {app} REFUSED: no system worker rule for {}", portcullis_ipc::HOSPES_CDM_APP);
                 write_response(&mut writer, &refuse(format!("no system worker rule for {}: the CDM never runs as its caller", portcullis_ipc::HOSPES_CDM_APP)))?;
                 continue;
@@ -1715,13 +1715,7 @@ fn handle_exec_instance(
     /* A worker (WorkerCall) may get a few descriptors past its stdio, at 3,
      * 4, ... in its jail: what its app hands it (the Player's codec and CDM
      * sockets). Everything else takes exactly three. */
-    let most = if worker.is_some() {
-        3 + jaild::protocol::MAX_EXTRA_FDS
-    } else {
-        /* A system worker rule may allow its callers some too (the GPU
-         * broker's minted device for an executor). */
-        3 + rule.as_ref().map_or(0, |r| r.descriptors.min(jaild::protocol::MAX_EXTRA_FDS))
-    };
+    let most = portcullisd::provider::most_descriptors(worker.is_some(), rule.as_ref());
     let fds = match portcullis_ipc::recv_fds(reader.get_ref(), most) {
         Ok(v) => v,
         Err(e) => return write_response(writer, &Response::LaunchFailed {

@@ -202,6 +202,16 @@ pub struct WorkerRule {
     pub descriptors: usize,
 }
 
+impl WorkerRule {
+    /// The rule for a request whose caller the rule's `callers` did not
+    /// vouch for (a decoder or fetcher any entitled app may ask for):
+    /// `descriptors` is a promise about the rule's named callers alone.
+    pub fn without_descriptors(mut self) -> Self {
+        self.descriptors = 0;
+        self
+    }
+}
+
 /// Check one `(name, colour)` persona entry.
 pub fn check_persona_entry(name: &str, colour: &str) -> Result<(), PersonaError> {
     if !portcullis_peer::valid_person_persona(name) {

@@ -133,7 +133,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
         (cd "$root/portcullis/portcullisd" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin portcullisd) \
             >"$evidence/build-portcullisd.log" 2>&1 || gate_abort "portcullisd did not cross-build"
-        cp "$root/portcullis/portcullisd/target/$target/release/portcullisd" "$stage/jail/bin/"
+        cp "$root/portcullis/target/$target/release/portcullisd" "$stage/jail/bin/"
     fi
     show=${LUDUS_GUEST_SHOW:-0}
     if [ "$show" = 1 ]; then
