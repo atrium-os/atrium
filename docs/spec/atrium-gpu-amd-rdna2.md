@@ -1697,7 +1697,28 @@ formats of one size (RGBA8 to BGRA8) copied bytes and swapped channels. The
 blit runs on the CPU in the executor (read the source, convert, write the
 destination), as it did before for one format. `loader_graphics_blit_convert`
 checks RGBA32F to sRGB8 (nearest 1:1 and linear 2:1), RGBA16F to UNORM8
-(nearest 1:2), RGBA8 UINT to RGBA16 UINT and UNORM8 to RGBA32F.
+(nearest 1:2), RGBA8 UINT to RGBA16 UINT, UNORM8 to RGBA32F, and RGBA8
+200x200 to RGBA16F 100x100 linear, both tiled `SW_64KB_R_X` (a tiled image
+is read through the GPU detile and written through the retile path, and
+has one mip and one layer); `BLIT_TIME=1` also times a 1920x1080 RGBA32F
+to sRGB8 blit.
+
+The CPU blit is bounded per submit: `BLIT_TEXEL_BUDGET` = 2^30 texels,
+counting every source texel read (a whole source slice per region and
+layer) and each destination texel written, four times for a linear filter.
+Past it the submit fails. Ordinary work is far below it: a 3840x2160 linear
+blit counts 4 x 10^7, the whole mip chain of an 8192x8192 image built by
+linear blits in one submit 1.8 x 10^8; one 16384x16384 linear 2:1
+downscale counts 2^29. The destination buffer is taken with `try_reserve`,
+so an allocation that fails is an error, not an abort. The blit runs in the
+client's own executor process, under its jail's `memoryuse` (1 GiB) and
+`pcpu` (100) limits from the executor bundle's `[resources]`
+(`require_memory_limit`); it takes no lock shared with another client. A
+refused blit fails that `vkQueueSubmit` with `VK_ERROR_DEVICE_LOST` (the
+ICD's answer to any executor refusal of a checked submit); the device is
+not marked lost for later submits. Depth + stencil formats no longer
+advertise `BLIT_SRC`/`BLIT_DST` (Vulkan requires neither): the blit has no
+aspect and carries the depth plane only.
 
 #### Pages are mapped NC: the depth test was non-deterministic under UC
 

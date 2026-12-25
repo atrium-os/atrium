@@ -15,8 +15,6 @@
 
 use ash::vk;
 
-const W: u32 = 8;
-
 unsafe fn mem_type(inst: &ash::Instance, pd: vk::PhysicalDevice, bits: u32, want: vk::MemoryPropertyFlags) -> u32 {
     let mp = inst.get_physical_device_memory_properties(pd);
     (0..mp.memory_type_count)
@@ -100,18 +98,115 @@ fn val(x: u32, y: u32, c: u32) -> f32 {
     }
 }
 
+fn f16(h: u16) -> f32 {
+    let e = (h >> 10) & 0x1f;
+    let m = f32::from(h & 0x3ff);
+    match e {
+        0 => m / 1024.0 / 16384.0,
+        _ => (1.0 + m / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    }
+}
+
 struct Case {
     name: &'static str,
     src: vk::Format,
     sbytes: usize,
     dst: vk::Format,
     dbytes: usize,
+    sw: u32,
     dw: u32,
     filter: vk::Filter,
     put: fn(u32, u32, &mut [u8]),
     want: fn(u32, u32, u32) -> f32,
     read: fn(&[u8], u32) -> f32,
     tol: f32,
+}
+
+/// Wall time of one 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest, 1:1),
+/// submit to idle, after one untimed warm-up; three timed runs.
+fn time_full_screen(ctx: &Ctx) {
+    let (w, h) = (1920u32, 1080u32);
+    let mk = |format| {
+        // SAFETY: image creation on a live device with valid create infos.
+        unsafe {
+            let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage);
+            let img = ctx.dev.create_image(&info, None).expect("image");
+            let req = ctx.dev.get_image_memory_requirements(img);
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type(&ctx.inst, ctx.pd, req.memory_type_bits, vk::MemoryPropertyFlags::empty()));
+            let mem = ctx.dev.allocate_memory(&info, None).expect("image memory");
+            ctx.dev.bind_image_memory(img, mem, 0).expect("bind image");
+            (img, mem)
+        }
+    };
+    let (si, sm) = mk(vk::Format::R32G32B32A32_SFLOAT);
+    let (di, dm) = mk(vk::Format::R8G8B8A8_SRGB);
+    // SAFETY: command buffers recorded and submitted on a live device, each waited on.
+    unsafe {
+        let dev = &ctx.dev;
+        let cp = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(ctx.qf), None).expect("pool");
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let run = |first: bool| {
+            let cb = dev
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cp).command_buffer_count(1))
+                .expect("cb")[0];
+            dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+            if first {
+                let clear = vk::ClearColorValue { float32: [0.25, 0.5, 0.75, 1.0] };
+                let b = |img, to| {
+                    [vk::ImageMemoryBarrier::default()
+                        .image(img)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(to)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .subresource_range(range)]
+                };
+                let st = vk::PipelineStageFlags::TRANSFER;
+                dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, st, vk::DependencyFlags::empty(), &[], &[], &b(si, vk::ImageLayout::TRANSFER_DST_OPTIMAL));
+                dev.cmd_clear_color_image(cb, si, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &clear, &[range]);
+                let mut t = b(si, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                t[0] = t[0].old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                dev.cmd_pipeline_barrier(cb, st, st, vk::DependencyFlags::empty(), &[], &[], &t);
+                dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, st, vk::DependencyFlags::empty(), &[], &[], &b(di, vk::ImageLayout::TRANSFER_DST_OPTIMAL));
+            }
+            let blit = vk::ImageBlit {
+                src_subresource: layers,
+                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: w as i32, y: h as i32, z: 1 }],
+                dst_subresource: layers,
+                dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: w as i32, y: h as i32, z: 1 }],
+            };
+            dev.cmd_blit_image(cb, si, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, di, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::NEAREST);
+            dev.end_command_buffer(cb).expect("end");
+            let cbs = [cb];
+            let t0 = std::time::Instant::now();
+            dev.queue_submit(ctx.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).expect("submit");
+            dev.queue_wait_idle(ctx.queue).expect("wait idle");
+            let us = t0.elapsed().as_micros();
+            dev.free_command_buffers(cp, &cbs);
+            us
+        };
+        let warm = run(true);
+        let t: Vec<u128> = (0..3).map(|_| run(false)).collect();
+        println!("TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up {warm} us (with clear), runs {t:?} us");
+        dev.destroy_command_pool(cp, None);
+        for (i, m) in [(si, sm), (di, dm)] {
+            dev.destroy_image(i, None);
+            dev.free_memory(m, None);
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -136,6 +231,7 @@ fn main() -> std::process::ExitCode {
             sbytes: 16,
             dst: vk::Format::R8G8B8A8_SRGB,
             dbytes: 4,
+            sw: 8,
             dw: 8,
             filter: vk::Filter::NEAREST,
             put: |x, y, t| (0..4).for_each(|c| t[c * 4..c * 4 + 4].copy_from_slice(&val(x, y, c as u32).to_le_bytes())),
@@ -149,6 +245,7 @@ fn main() -> std::process::ExitCode {
             sbytes: 16,
             dst: vk::Format::R8G8B8A8_SRGB,
             dbytes: 4,
+            sw: 8,
             dw: 4,
             filter: vk::Filter::LINEAR,
             put: |x, y, t| (0..4).for_each(|c| t[c * 4..c * 4 + 4].copy_from_slice(&val(x, y, c as u32).to_le_bytes())),
@@ -165,6 +262,7 @@ fn main() -> std::process::ExitCode {
             sbytes: 8,
             dst: vk::Format::R8G8B8A8_UNORM,
             dbytes: 4,
+            sw: 8,
             dw: 16,
             filter: vk::Filter::NEAREST,
             put: |x, y, t| (0..4).for_each(|c| t[c * 2..c * 2 + 2].copy_from_slice(&half(val(x, y, c as u32)).to_le_bytes())),
@@ -178,6 +276,7 @@ fn main() -> std::process::ExitCode {
             sbytes: 4,
             dst: vk::Format::R16G16B16A16_UINT,
             dbytes: 8,
+            sw: 8,
             dw: 8,
             filter: vk::Filter::NEAREST,
             put: |x, y, t| t.copy_from_slice(&[x as u8 * 31, y as u8 * 29, 200 + x as u8, 255]),
@@ -191,12 +290,30 @@ fn main() -> std::process::ExitCode {
             sbytes: 4,
             dst: vk::Format::R32G32B32A32_SFLOAT,
             dbytes: 16,
+            sw: 8,
             dw: 8,
             filter: vk::Filter::NEAREST,
             put: |x, y, t| t.copy_from_slice(&[x as u8 * 32, y as u8 * 32, 255, 0]),
             want: |x, y, c| [x * 32, y * 32, 255, 0][c as usize] as f32 / 255.0,
             read: |b, c| f32::from_le_bytes(b[4 * c as usize..4 * c as usize + 4].try_into().unwrap()),
             tol: 1e-6,
+        },
+        Case {
+            name: "RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036)",
+            src: vk::Format::R8G8B8A8_UNORM,
+            sbytes: 4,
+            dst: vk::Format::R16G16B16A16_SFLOAT,
+            dbytes: 8,
+            sw: 200,
+            dw: 100,
+            filter: vk::Filter::LINEAR,
+            put: |x, y, t| t.copy_from_slice(&[(x % 251) as u8, (y % 241) as u8, ((x * 7 + y * 3) % 256) as u8, 255]),
+            want: |x, y, c| {
+                let p = |x: u32, y: u32| [(x % 251) as f32, (y % 241) as f32, ((x * 7 + y * 3) % 256) as f32, 255.0];
+                (0..4).map(|k| p(2 * x + k % 2, 2 * y + k / 2)[c as usize]).sum::<f32>() / 4.0 / 255.0
+            },
+            read: |b, c| f16(u16::from_le_bytes([b[2 * c as usize], b[2 * c as usize + 1]])),
+            tol: 1.0 / 512.0,
         },
     ];
 
@@ -212,17 +329,17 @@ fn main() -> std::process::ExitCode {
             println!("{}: not advertised, skipped", case.name);
             continue;
         }
-        let (si, sm) = ctx.image(case.src, W);
+        let (si, sm) = ctx.image(case.src, case.sw);
         let (di, dm) = ctx.image(case.dst, case.dw);
-        let sbytes = (W * W) as usize * case.sbytes;
+        let sbytes = (case.sw * case.sw) as usize * case.sbytes;
         let dbytes = (case.dw * case.dw) as usize * case.dbytes;
         let (ub, um, umap) = ctx.buf(sbytes as u64);
         let (rb, rm, rmap) = ctx.buf(dbytes as u64);
         // SAFETY: the upload mapping is `sbytes` long, not yet given to the GPU.
         let up = unsafe { std::slice::from_raw_parts_mut(umap, sbytes) };
-        for y in 0..W {
-            for x in 0..W {
-                let o = ((y * W + x) as usize) * case.sbytes;
+        for y in 0..case.sw {
+            for x in 0..case.sw {
+                let o = ((y * case.sw + x) as usize) * case.sbytes;
                 (case.put)(x, y, &mut up[o..o + case.sbytes]);
             }
         }
@@ -272,11 +389,11 @@ fn main() -> std::process::ExitCode {
             };
             barrier(si, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, A::empty(), A::TRANSFER_WRITE);
             barrier(di, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, A::empty(), A::TRANSFER_WRITE);
-            dev.cmd_copy_buffer_to_image(cb, ub, si, L::TRANSFER_DST_OPTIMAL, &region(W));
+            dev.cmd_copy_buffer_to_image(cb, ub, si, L::TRANSFER_DST_OPTIMAL, &region(case.sw));
             barrier(si, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, A::TRANSFER_WRITE, A::TRANSFER_READ);
             let blit = vk::ImageBlit {
                 src_subresource: layers,
-                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: W as i32, y: W as i32, z: 1 }],
+                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: case.sw as i32, y: case.sw as i32, z: 1 }],
                 dst_subresource: layers,
                 dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: case.dw as i32, y: case.dw as i32, z: 1 }],
             };
@@ -322,6 +439,9 @@ fn main() -> std::process::ExitCode {
                 ctx.dev.free_memory(m, None);
             }
         }
+    }
+    if std::env::var_os("BLIT_TIME").is_some() {
+        time_full_screen(&ctx);
     }
     unsafe {
         ctx.dev.destroy_device(None);

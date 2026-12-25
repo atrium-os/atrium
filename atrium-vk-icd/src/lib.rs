@@ -5434,10 +5434,11 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
         | F::BLIT_DST
         | F::TRANSFER_SRC
         | F::TRANSFER_DST;
+    // No BLIT for depth + stencil formats: the executor's blit carries one
+    // plane (depth) and no aspect, so a stencil blit would copy depth.
+    // Vulkan requires neither feature for these formats.
     let depth_stencil_features =
           F::DEPTH_STENCIL_ATTACHMENT
-        | F::BLIT_SRC
-        | F::BLIT_DST
         | F::TRANSFER_SRC
         | F::TRANSFER_DST;
 

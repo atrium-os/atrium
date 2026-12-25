@@ -3794,6 +3794,46 @@ pub(crate) fn blit_conversion(src: DirectImageKind, dst: DirectImageKind) -> Res
     }
 }
 
+/// The most texels one submit's blits may touch on the CPU: every source
+/// texel read, plus each destination texel written (four for a linear
+/// filter, which reads four source texels a texel). 2^30: a full mip chain
+/// of an 8192x8192 image built by linear blits in one submit counts about
+/// 1.8 x 10^8 (a sixth of it), a 3840x2160 full-screen linear blit
+/// 4 x 10^7, one 16384x16384 linear 2:1 downscale 2^29.
+pub(crate) const BLIT_TEXEL_BUDGET: u64 = 1 << 30;
+
+/// Charge `src_reads` whole `sw`x`sh` source reads and `dst_slices` slices
+/// of `reg`'s destination rectangle (clipped to `dw_img`x`dh_img`) to
+/// `used`; fail the submit past [`BLIT_TEXEL_BUDGET`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn charge_blit_budget(
+    used: &mut u64,
+    sw: u32,
+    sh: u32,
+    src_reads: u64,
+    reg: &ImageBlitRegion,
+    dw_img: u32,
+    dh_img: u32,
+    dst_slices: u64,
+    filter: u32,
+) -> Result<(), String> {
+    let span = |a: i32, b: i32, max: u32| -> u64 {
+        let lo = a.min(b).max(0) as u32;
+        let hi = a.max(b).max(0) as u32;
+        u64::from(hi.min(max).saturating_sub(lo.min(max)))
+    };
+    let dst = span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img) * span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
+    let weight = if filter == 1 { 4 } else { 1 };
+    let cost = (u64::from(sw) * u64::from(sh))
+        .saturating_mul(src_reads)
+        .saturating_add(dst.saturating_mul(dst_slices).saturating_mul(weight));
+    *used = used.saturating_add(cost);
+    if *used > BLIT_TEXEL_BUDGET {
+        return Err(format!("Blit work in one submit is over {BLIT_TEXEL_BUDGET} texels"));
+    }
+    Ok(())
+}
+
 /// Blit one region with optional `VK_FILTER_LINEAR` (`filter == 1`) bilinear sampling.
 /// `bpp` is the destination's pixel size; the source's comes from `src_kind`.
 #[allow(clippy::too_many_arguments)]
@@ -3850,7 +3890,9 @@ pub(crate) fn execute_blit_region_pixels_filtered(
         .checked_mul(dh as usize)
         .and_then(|n| n.checked_mul(bpp))
         .ok_or("Blit dst buffer size overflow")?;
-    let mut dst_buf = vec![0u8; dst_bytes];
+    let mut dst_buf = Vec::new();
+    dst_buf.try_reserve_exact(dst_bytes).map_err(|_| format!("Blit cannot allocate {dst_bytes} bytes"))?;
+    dst_buf.resize(dst_bytes, 0);
 
     let linear_kinds = if filter == 1 {
         match (src_kind, dst_kind) {

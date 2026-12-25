@@ -761,7 +761,7 @@ mod hw {
         copy_image_dst_extent, decode_ext_dyn_state3, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
-        execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
+        charge_blit_budget, execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
         has_push_ring_space, image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
         map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
         pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
@@ -6624,6 +6624,8 @@ mod hw {
             let mut comp_has_work = false;
             let mut comp_flushed = false;
             let mut comp_wrote_image = false;
+            // CPU blit work this submit (direct_wave_a::charge_blit_budget).
+            let mut blit_texels: u64 = 0;
             type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>, bool, bool);
             let mut last_compute_state: Option<ComputeStateKey> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
@@ -9480,6 +9482,10 @@ mod hw {
                                 if dz_min == dz_max || sz0 == sz1 {
                                     continue;
                                 }
+                                // Each destination slice reads one or two
+                                // whole source slices (a 2D source once).
+                                let src_reads = if src_depth == 1 { 1 } else { 2 * u64::from(dz_max - dz_min) };
+                                charge_blit_budget(&mut blit_texels, sw, sh, src_reads, reg, dw_img, dh_img, u64::from(dz_max - dz_min), filter)?;
                                 let cached_2d_src = if src_depth == 1 {
                                     Some(
                                         st.read_target_subresource_rect(
@@ -9578,6 +9584,11 @@ mod hw {
                                 if sz0 > sz1 || dz0 > dz1 || sz1 > 1 || dz1 > 1 {
                                     return Err("Blit 3D Z slice out of range for 2D image".into());
                                 }
+                                if reg.src_layer_count != reg.dst_layer_count {
+                                    return Err("Blit src and dst layer counts differ".into());
+                                }
+                                let n = u64::from(reg.src_layer_count);
+                                charge_blit_budget(&mut blit_texels, sw, sh, n, reg, dw_img, dh_img, n, filter)?;
                                 for layer_off in 0..reg.src_layer_count {
                                     let src_layer = reg.src_base_layer + layer_off;
                                     let dst_layer = reg.dst_base_layer + layer_off;
@@ -15175,6 +15186,28 @@ mod tests {
         assert!(blit_conversion(rgba8u, srgb8).is_err());
         assert!(blit_conversion(d32, rgba32f).is_err());
         assert_eq!(blit_conversion(d32, d32), Ok(BlitConversion::Raw));
+        // The per-submit budget: a 4K full-screen linear blit and an 8192²
+        // mip chain fit; 16384² linear downscales fit twice, not three times.
+        use super::super::direct_wave_a::{charge_blit_budget, BLIT_TEXEL_BUDGET};
+        let mut used = 0;
+        let r = |s: i32, d: i32| ImageBlitRegion { src_bounds: [0, 0, s, s], dst_bounds: [0, 0, d, d], ..reg(1, 1) };
+        charge_blit_budget(&mut used, 3840, 2160, 1, &ImageBlitRegion { dst_bounds: [0, 0, 3840, 2160], ..r(1, 1) }, 3840, 2160, 1, 1).unwrap();
+        let mut used = 0;
+        let mut s = 8192;
+        while s > 1 {
+            charge_blit_budget(&mut used, s as u32, s as u32, 1, &r(s, s / 2), (s / 2) as u32, (s / 2) as u32, 1, 1).unwrap();
+            s /= 2;
+        }
+        assert!(used < BLIT_TEXEL_BUDGET / 5, "{used}");
+        let mut used = 0;
+        // 2^29 each: the budget holds exactly two.
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap();
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap();
+        charge_blit_budget(&mut used, 16384, 16384, 1, &r(16384, 8192), 8192, 8192, 1, 1).unwrap_err();
+        // A destination rectangle outside the image costs nothing beyond its source read.
+        let mut used = 0;
+        charge_blit_budget(&mut used, 4, 4, 1, &ImageBlitRegion { dst_bounds: [-100, -100, 0, 0], ..r(4, 4) }, 4, 4, 1, 0).unwrap();
+        assert_eq!(used, 16);
     }
 
     #[test]
