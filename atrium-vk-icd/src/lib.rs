@@ -1575,10 +1575,14 @@ impl AtriumImageView {
 /// of a pass by one base layer. Both are legal Vulkan the driver doesn't do
 /// yet, so the command buffer fails to record rather than the device.
 fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String> {
-    let map = dev.image_views.lock().ok()?;
+    let Ok(map) = dev.image_views.lock() else {
+        return Some("the image view table is poisoned".into());
+    };
     let mut base: Option<u32> = None;
     for v in views.iter().filter(|&&v| v != 0) {
-        let iv = map.get(v)?;
+        let Some(iv) = map.get(v) else {
+            return Some(format!("a render pass attachment names view {v:#x}, which this device does not have"));
+        };
         if iv.base_mip_level != 0 {
             return Some(format!(
                 "a render pass attachment through a view of mip {}: drawing into a mip other than 0 is not supported yet",
