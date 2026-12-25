@@ -1526,3 +1526,27 @@ eviction) answer `EOPNOTSUPP`. On the iGPU, the gate passed 10/10 and
 Ludus passed both runs on minted fds, with no `client_open` failure in
 the broker log, and an unprivileged user could not open the node
 ([docs/igpu-runs/igpu-20261225T070000Z](../igpu-runs/igpu-20261225T070000Z/)).
+
+### Paired timings against RADV
+
+`rdna4_perf_parity_bench --skip-rt`, 3 counted runs per arm after a
+warm-up, gfx clock at 2200 MHz in both (`clk.txt`). Ours:
+`docs/igpu-runs/igpu-20261225T101038Z` (the iGPU passed to the guest,
+our kernel module and broker). RADV: `docs/igpu-runs/radv-20261225T112200Z`
+(the iGPU on host amdgpu, Mesa 26.2.4, `RADV RAPHAEL_MENDOCINO`). GPU
+medians:
+
+| Workload | Ours | RADV | |
+|---|---|---|---|
+| W1 calibration, 1024 | 1685 µs | 1755 µs | ours 4% faster |
+| W2 compute | 130.4 µs (257 GFLOPS) | 116.8 µs (287) | RADV 11% faster |
+| W5 sustained compute | 2059 µs (261 GFLOPS) | 1826 µs (294) | RADV 12% faster |
+| W3 graphics, 512x512, 1024 tris | 7813 µs | 1979 µs | RADV 3.9x faster |
+
+All workloads pass in both arms. W3 is 1024 overlapping triangles (about
+33 M pixels written, no depth, no blending): RADV writes about 17 Gpix/s,
+we write about 4.2. The likely causes, not yet measured: no DCC or RB+
+on our colour target, and our CB/DB setup per draw. That gap is the next
+performance item; the compute gap is the compiler's (as on the R9700
+before its parity work).
+
