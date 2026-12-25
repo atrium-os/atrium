@@ -601,7 +601,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             eprintln!("portcullisd: {app_id}'s settings pane for {person} in {persona} runs as {run_as}");
             let rule = portcullis_policy::WorkerRule {
                 callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
-                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP), descriptors: 0,
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(PANE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
@@ -645,7 +645,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             eprintln!("portcullisd: {app_id}'s {role} for {person} in {} runs as {run_as}", persona.as_deref().unwrap_or("personal"));
             let rule = portcullis_policy::WorkerRule {
                 callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
-                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP), descriptors: 0,
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(ROLE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(role_uid), None, None, false,
@@ -858,7 +858,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                       persona.as_deref().map(|p| format!(" ({p})")).unwrap_or_default());
             let rule = portcullis_policy::WorkerRule {
                 callers: Vec::new(), caller_apps: vec![app.clone()], run_as, per_instance: false,
-                concurrent: Some(WORKER_CALLS_PER_APP),
+                concurrent: Some(WORKER_CALLS_PER_APP), descriptors: 0,
             };
             handle_exec_instance(app, Some(instance), 32, (None, None, false), Some(rule), Vec::new(),
                                  &person, &user, &shared, &LIMITER, &mut writer, &reader, None, None, Some(worker.clone()),
@@ -1715,7 +1715,13 @@ fn handle_exec_instance(
     /* A worker (WorkerCall) may get a few descriptors past its stdio, at 3,
      * 4, ... in its jail: what its app hands it (the Player's codec and CDM
      * sockets). Everything else takes exactly three. */
-    let most = if worker.is_some() { 3 + jaild::protocol::MAX_EXTRA_FDS } else { 3 };
+    let most = if worker.is_some() {
+        3 + jaild::protocol::MAX_EXTRA_FDS
+    } else {
+        /* A system worker rule may allow its callers some too (the GPU
+         * broker's minted device for an executor). */
+        3 + rule.as_ref().map_or(0, |r| r.descriptors.min(jaild::protocol::MAX_EXTRA_FDS))
+    };
     let fds = match portcullis_ipc::recv_fds(reader.get_ref(), most) {
         Ok(v) => v,
         Err(e) => return write_response(writer, &Response::LaunchFailed {
@@ -1733,8 +1739,13 @@ fn handle_exec_instance(
     let mut it = fds.into_iter();
     let stdio = [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()];
     let mut extra_fds: Vec<OwnedFd> = it.collect();
+    if host_resolver.is_some() && !extra_fds.is_empty() {
+        return write_response(writer, &Response::LaunchFailed {
+            stage: "fdpass".into(),
+            message: "a worker that gets the host resolver takes no other descriptor".into(),
+        });
+    }
     if let Some(socket) = host_resolver {
-        debug_assert!(extra_fds.is_empty());
         extra_fds.push(socket);
         extra_env.push((nuntius::HOST_DNS_FD_ENV.into(), "3".into()));
     }

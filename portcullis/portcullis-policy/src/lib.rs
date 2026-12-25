@@ -194,6 +194,12 @@ pub struct WorkerRule {
     /// with the desktop for the same 64 slots.
     #[serde(default)]
     pub concurrent: Option<usize>,
+    /// How many descriptors past its stdio a caller of this rule may hand
+    /// the worker, which finds them at fd 3, 4, ... (the GPU broker's
+    /// minted device for an executor). Zero unless the rule says so; never
+    /// more than jaild passes on.
+    #[serde(default)]
+    pub descriptors: usize,
 }
 
 /// Check one `(name, colour)` persona entry.
@@ -1451,6 +1457,9 @@ run_as = "_navpage"
         assert!(!p.workers[ui].per_instance, "one uid for all unless asked");
         let q: Policy = toml::from_str("[workers.\"org.atrium.navigator.page\"]\ncallers = [\"_limen\"]\nrun_as = \"_navpage\"\nper_instance = true\n").unwrap();
         assert!(q.worker_rule_for("org.atrium.navigator.page", "_limen", None).unwrap().per_instance);
+        assert_eq!(q.workers["org.atrium.navigator.page"].descriptors, 0, "no descriptor past stdio unless the rule says so");
+        let g: Policy = toml::from_str("[workers.\"org.atrium.aqueduct.gpu-direct\"]\ncallers = [\"_aqueduct-gpu\"]\nrun_as = \"_aqueduct-gpu-app\"\ndescriptors = 1\n").unwrap();
+        assert_eq!(g.workers["org.atrium.aqueduct.gpu-direct"].descriptors, 1);
     }
 
     #[test]
@@ -1971,6 +1980,7 @@ mod kani_proofs {
             run_as: "_navui".into(),
             per_instance: false,
             concurrent: None,
+            descriptors: 0,
         };
         let mut caller_buf: [u8; 10] = kani::any();
         let caller = bounded_ascii_str(&mut caller_buf);

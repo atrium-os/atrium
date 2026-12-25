@@ -34,7 +34,7 @@ pub fn worker_rule(
             caller_apps: vec![],
             run_as: String::new(),
             per_instance: true,
-            concurrent: Some(PER_APP),
+            concurrent: Some(PER_APP), descriptors: 0,
         }));
     }
     Err(format!("no authorized Limen provider rule for {app}"))

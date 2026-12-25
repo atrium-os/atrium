@@ -128,6 +128,13 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # is older than the class.
     awk '/^\[sysfil\.profiles\.gpu-executor\]/ { on = 1 } on && /^$/ { exit } on' "$root/etc/jaild.policy.toml" >"$stage/jail/gpu-executor.profile"
     test -s "$stage/jail/gpu-executor.profile"
+    # With the GPU in the guest, the tree's launch broker too: the image's
+    # may be older than a worker rule's descriptors.
+    if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
+        (cd "$root/portcullis/portcullisd" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin portcullisd) \
+            >"$evidence/build-portcullisd.log" 2>&1 || gate_abort "portcullisd did not cross-build"
+        cp "$root/portcullis/portcullisd/target/$target/release/portcullisd" "$stage/jail/bin/"
+    fi
     show=${LUDUS_GUEST_SHOW:-0}
     if [ "$show" = 1 ]; then
         (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin frescod) \

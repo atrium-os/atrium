@@ -119,7 +119,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     if [ -s gpu-executor.profile ] && [ -f /etc/atrium/jaild.policy.toml ] &&
         ! grep -q '^\[sysfil\.profiles\.gpu-executor\]' /etc/atrium/jaild.policy.toml; then
         { echo; cat gpu-executor.profile; } >>/etc/atrium/jaild.policy.toml
-        service atrium-jaild status >/dev/null 2>&1 && service atrium-jaild restart >"$kit/restart-atrium-jaild.log" 2>&1
+        service atrium-jaild status >/dev/null 2>&1 && service atrium-jaild restart </dev/null >"$kit/restart-atrium-jaild.log" 2>&1 3>&-
         sleep 2
     fi
     # Installed but not started at boot: start the stack in its order.
@@ -167,7 +167,11 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         rm -f /atrium/sockets/portcullis/portcullis.sock
         # Detached from this shell's descriptors, or the session that ran the
         # gate would not end while the broker lives.
-        daemon -f -o /var/log/atrium/portcullisd-ludus.log /usr/local/bin/portcullisd </dev/null >/dev/null 2>&1 3>&-
+        # The kit's own, when it brings one: a guest image older than a
+        # worker rule's descriptors would refuse the executor its device.
+        launch_broker=/usr/local/bin/portcullisd
+        [ ! -x "$kit/bin/portcullisd" ] || launch_broker=$kit/bin/portcullisd
+        daemon -f -o /var/log/atrium/portcullisd-ludus.log "$launch_broker" </dev/null >/dev/null 2>&1 3>&-
         started="$started portcullisd"
         waited=0
         while [ ! -S /atrium/sockets/portcullis/portcullis.sock ] && [ "$waited" -lt 20 ]; do
@@ -417,6 +421,7 @@ POLICY
 callers = ["_aqueduct-gpu", "root"]
 run_as = "_aqueduct-gpu-app"
 concurrent = 64
+descriptors = 1
 POLICY
         install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
     fi

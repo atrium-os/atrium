@@ -1629,6 +1629,10 @@ run_as     = "_fresco-render"
 concurrent = 255
 ```
 
+- `descriptors = N` lets a caller of the rule hand the worker up to N descriptors past
+  its stdio, which the worker finds at fd 3, 4, ... (at most jaild's eight). Without it a
+  system worker takes exactly three. The GPU broker's rule for an executor that drives
+  the device says 1: the device descriptor the broker minted for that client.
 - Only a caller named in `callers` gets the rule; anyone else's worker runs as itself.
   A user's own policy file cannot delegate a uid: portcullisd reads `workers` from the
   system policy alone.
