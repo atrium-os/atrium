@@ -28,7 +28,13 @@
 #define PTE_VALID		(1ull << 0)
 #define PTE_SYSTEM		(1ull << 1)
 #define PTE_SNOOPED		(1ull << 2)
-#define PTE_MTYPE_NV10_UC	(3ull << 48)
+/*
+ * Leaf pages are MTYPE NC (0), as amdgpu maps GTT and APU memory: GL2
+ * caches them and the CP's acquire/release invalidates and writes back
+ * around each submission. UC (3) makes the depth test non-deterministic on
+ * gfx1036 (the DB keeps farther fragments at random pixels).
+ */
+#define PTE_MTYPE_NV10_NC	(0ull << 48)
 #define PTE_ADDR_MASK		0x0000fffffffff000ull
 
 static uint64_t
@@ -196,7 +202,7 @@ rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 	}
 	idx = (u_int)(va >> PAGE_SHIFT) & (PT_ENTRIES - 1);
 	pt_write(sc, page, idx, (uint64_t)pa | PTE_VALID | PTE_SYSTEM |
-	    PTE_SNOOPED | PTE_MTYPE_NV10_UC | prot);
+	    PTE_SNOOPED | PTE_MTYPE_NV10_NC | prot);
 	return (0);
 }
 

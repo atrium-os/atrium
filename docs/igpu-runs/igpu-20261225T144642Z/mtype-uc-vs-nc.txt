@@ -1,0 +1,158 @@
+##### mtype=3
+order 640x360:400: FAIL: 31 of 32 runs wrong, 31 differ from the first
+order 640x360:2000: FAIL: 32 of 32 runs wrong, 31 differ from the first
+order 256x256:400: FAIL: 32 of 32 runs wrong, 31 differ from the first
+order 1024x768:1000: FAIL: 32 of 32 runs wrong, 31 differ from the first
+W3 gpu_med_us=131.44
+W3 gpu_med_us=2071.58
+W3 gpu_med_us=2294.64
+W3 gpu_med_us=131.40
+W3 gpu_med_us=2075.78
+W3 gpu_med_us=2332.18
+W3 gpu_med_us=130.52
+W3 gpu_med_us=2065.48
+W3 gpu_med_us=2286.24
+yard redraw exit 0
+v50 sun redraw 0: colour_px=106 vis_px=106 on_edge=0 box=(176,220)-(287,243) maxdiff=0.6334
+v50 sun redraw 1: colour_px=99 vis_px=99 on_edge=0 box=(152,220)-(271,243) maxdiff=0.6334
+v50 sun redraw 2: colour_px=87 vis_px=87 on_edge=0 box=(172,220)-(271,243) maxdiff=0.6334
+v50 sun-map-kept redraw 0: colour_px=120 vis_px=120 on_edge=0 box=(120,220)-(279,235) maxdiff=0.6334
+v50 sun-map-kept redraw 1: colour_px=149 vis_px=149 on_edge=0 box=(112,220)-(271,235) maxdiff=0.6334
+v50 sun-map-kept redraw 2: colour_px=129 vis_px=129 on_edge=0 box=(152,220)-(279,235) maxdiff=0.6334
+v50 nosun redraw 0: colour_px=0 vis_px=211 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=252 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=214 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=233 vis_px=232 on_edge=1 box=(108,205)-(357,235) maxdiff=0.6334
+v100 sun redraw 1: colour_px=304 vis_px=304 on_edge=0 box=(108,220)-(271,235) maxdiff=0.6334
+v100 sun redraw 2: colour_px=208 vis_px=208 on_edge=0 box=(108,220)-(315,231) maxdiff=0.6334
+v100 sun-map-kept redraw 0: colour_px=94 vis_px=94 on_edge=0 box=(112,220)-(287,245) maxdiff=0.6334
+v100 sun-map-kept redraw 1: colour_px=105 vis_px=105 on_edge=0 box=(120,220)-(287,231) maxdiff=0.6334
+v100 sun-map-kept redraw 2: colour_px=119 vis_px=119 on_edge=0 box=(112,220)-(287,231) maxdiff=0.6334
+v100 nosun redraw 0: colour_px=0 vis_px=175 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=110 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=201 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 23734 25015 180937 180937 scene gpu_us: 1545.2 shadow gpu_us: 4346.9
+##### mtype=0
+order 640x360:400: PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 32 runs
+order 640x360:2000: PASS: 2000 overlapping rectangles at 640x360, the nearest at every pixel in all 32 runs
+order 256x256:400: PASS: 400 overlapping rectangles at 256x256, the nearest at every pixel in all 32 runs
+order 1024x768:1000: PASS: 1000 overlapping rectangles at 1024x768, the nearest at every pixel in all 32 runs
+W3 gpu_med_us=126.04
+W3 gpu_med_us=1981.22
+W3 gpu_med_us=2366.32
+W3 gpu_med_us=125.48
+W3 gpu_med_us=1966.80
+W3 gpu_med_us=2307.20
+W3 gpu_med_us=125.62
+W3 gpu_med_us=1972.94
+W3 gpu_med_us=2245.44
+yard redraw exit 0
+v50 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun-map-kept redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun-map-kept redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun-map-kept redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun-map-kept redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun-map-kept redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun-map-kept redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 23585 25129 166485 166485 scene gpu_us: 1441.2 shadow gpu_us: 4351.9
+##### mtype=3
+order 640x360:400: FAIL: 31 of 32 runs wrong, 31 differ from the first
+order 640x360:2000: FAIL: 32 of 32 runs wrong, 31 differ from the first
+order 256x256:400: FAIL: 32 of 32 runs wrong, 31 differ from the first
+order 1024x768:1000: FAIL: 32 of 32 runs wrong, 31 differ from the first
+W3 gpu_med_us=131.56
+W3 gpu_med_us=2072.38
+W3 gpu_med_us=2356.18
+W3 gpu_med_us=129.34
+W3 gpu_med_us=2044.54
+W3 gpu_med_us=2356.60
+W3 gpu_med_us=130.28
+W3 gpu_med_us=2056.80
+W3 gpu_med_us=2270.00
+yard redraw exit 0
+v50 sun redraw 0: colour_px=178 vis_px=178 on_edge=0 box=(108,220)-(287,235) maxdiff=0.6334
+v50 sun redraw 1: colour_px=237 vis_px=237 on_edge=0 box=(120,220)-(287,235) maxdiff=0.6334
+v50 sun redraw 2: colour_px=207 vis_px=207 on_edge=0 box=(120,220)-(315,235) maxdiff=0.6334
+v50 sun-map-kept redraw 0: colour_px=58 vis_px=58 on_edge=0 box=(158,220)-(315,245) maxdiff=0.6334
+v50 sun-map-kept redraw 1: colour_px=62 vis_px=62 on_edge=0 box=(152,220)-(251,239) maxdiff=0.6334
+v50 sun-map-kept redraw 2: colour_px=191 vis_px=191 on_edge=0 box=(112,220)-(263,239) maxdiff=0.6334
+v50 nosun redraw 0: colour_px=0 vis_px=201 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=201 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=143 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=276 vis_px=276 on_edge=0 box=(108,220)-(287,239) maxdiff=0.6334
+v100 sun redraw 1: colour_px=131 vis_px=131 on_edge=0 box=(112,220)-(267,239) maxdiff=0.6334
+v100 sun redraw 2: colour_px=215 vis_px=215 on_edge=0 box=(120,220)-(287,243) maxdiff=0.6334
+v100 sun-map-kept redraw 0: colour_px=232 vis_px=232 on_edge=0 box=(112,220)-(271,239) maxdiff=0.6334
+v100 sun-map-kept redraw 1: colour_px=255 vis_px=255 on_edge=0 box=(112,220)-(279,239) maxdiff=0.6334
+v100 sun-map-kept redraw 2: colour_px=232 vis_px=232 on_edge=0 box=(112,220)-(287,239) maxdiff=0.6334
+v100 nosun redraw 0: colour_px=0 vis_px=126 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=142 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=168 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 24037 25023 170219 170219 scene gpu_us: 1613.7 shadow gpu_us: 4350.2
+##### mtype=0
+order 640x360:400: PASS: 400 overlapping rectangles at 640x360, the nearest at every pixel in all 32 runs
+order 640x360:2000: PASS: 2000 overlapping rectangles at 640x360, the nearest at every pixel in all 32 runs
+order 256x256:400: PASS: 400 overlapping rectangles at 256x256, the nearest at every pixel in all 32 runs
+order 1024x768:1000: PASS: 1000 overlapping rectangles at 1024x768, the nearest at every pixel in all 32 runs
+W3 gpu_med_us=125.58
+W3 gpu_med_us=1971.80
+W3 gpu_med_us=2246.64
+W3 gpu_med_us=126.06
+W3 gpu_med_us=1980.92
+W3 gpu_med_us=2405.86
+W3 gpu_med_us=125.38
+W3 gpu_med_us=1967.56
+W3 gpu_med_us=2277.04
+yard redraw exit 0
+v50 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun-map-kept redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun-map-kept redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 sun-map-kept redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v50 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun-map-kept redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun-map-kept redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 sun-map-kept redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 0: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 1: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+v100 nosun redraw 2: colour_px=0 vis_px=0 on_edge=0 box=(18446744073709551615,18446744073709551615)-(0,0) maxdiff=0.0000
+yard frame-us 80 23331 24562 167951 167951 scene gpu_us: 1432.9 shadow gpu_us: 4347.8
+##### sweep, mtype=0
+hw.atrium_rdna2.mtype="0"
+  (GPU reset after loader_compute_depth_upload)
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compile
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render pass sample_count 1
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compi
+loader_graphics_tiled_colour | exit 1 | FAIL: 924146 values wrong
+loader_smoke | exit 0 | 
+rdna4_perf_parity_bench | exit 0 | HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+SWEEP: 64 of 68 exit 0, 4 do not
+unloaded
+##### sweep, mtype=3
+hw.atrium_rdna2.mtype="3"
+loader_graphics_depth_order | exit 1 | FAIL: 8 of 8 runs wrong, 7 differ from the first
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 vertex compile
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render pass sample_count 1
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 fragment compi
+loader_graphics_tiled_colour | exit 1 | FAIL: 924146 values wrong
+loader_smoke | exit 0 | 
+rdna4_perf_parity_bench | exit 0 | HEAP_CHECK pure_device_local_map=VK_ERROR_MEMORY_MAP_FAILED PASS
+SWEEP: 63 of 68 exit 0, 5 do not
+unloaded

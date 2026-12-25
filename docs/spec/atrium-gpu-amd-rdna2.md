@@ -336,7 +336,8 @@ with four table levels, as amdgpu lays it out with block size 9: PDB2
 covers bits 47:39, PDB1 38:30, PDB0 29:21 and the PTB 20:12. The tables
 are 4 KiB pages from a 32 MiB pool in the carve-out (+160 MiB), as amdgpu
 keeps them in VRAM. A PDE is the table's physical address with VALID; a
-leaf PTE maps a system page as valid, system, snooped and UC, plus the
+leaf PTE maps a system page as valid, system, snooped and NC (UC until
+2026-12-25: see "Pages are mapped NC"), plus the
 R/W/X the caller asks for. The VMID's context on both hubs is set as in
 `gfxhub_v2_1_setup_vmid_config`: depth 3, block size 0, retry off, every
 `*_FAULT_ENABLE_DEFAULT` bit, and the fault interrupts. Its
@@ -1682,3 +1683,39 @@ bytes, the last two ending one texel into the next block) and 65x33 and
 the channel width in the shader: an integer output the format cannot hold is
 undefined in Vulkan, and the RB clamps it.
 
+#### Pages are mapped NC: the depth test was non-deterministic under UC
+
+Redraws of one still Ludus snapshot differed on gfx1036 by 13 to 276 of
+230400 pixels, and not on radv. The pixels were inside one object where two
+of its surfaces lie about 0.2 m apart (never on triangle, tile or block
+edges); the farther surface won at random. Every switch of ours left it
+(linear colour, FP32 export, fast clear, deferred flush, the fast draw path,
+vertex reuse, a full idle between passes, the shadow map kept), and the
+build before tiled colour (`769081f`) had it too. Only `LATE_Z` nearly hid
+it, at a 21% cost in the scene pass. `loader_graphics_depth_order` shows it
+without Ludus: up to 2000 rectangles at distinct depths in one draw, depth
+test `GREATER`, the id of each into R32_UINT, every run compared with the
+CPU's answer and with the first run.
+
+The cause was the leaf PTEs' MTYPE. They were UC; amdgpu maps GTT and APU
+memory NC by default (`gmc_v10_0_get_vm_pte`). With NC GL2 caches the pages
+and the CP's acquire and release around each submission invalidate and
+write back, as for every other client of the pages. Over two alternating
+rounds of each (`igpu-20261225T144642Z`, `mtype-uc-vs-nc.txt`):
+
+| | UC | NC |
+| --- | --- | --- |
+| `loader_graphics_depth_order`, 4 sizes x 32 runs | 127 of 128 runs wrong | 128 of 128 exact |
+| Ludus redraws of v50 and v100 (sun, map kept, no sun; 3 each) | all 36 differ | all 36 identical |
+| Ludus scene pass, GPU | 1.55 / 1.61 ms | 1.44 / 1.43 ms |
+| Ludus shadow pass, GPU | 4.35 ms | 4.35 ms |
+| W3, GPU median of 3 | 2071 / 2065 µs | 1972 / 1968 µs |
+
+The `loader_*` sweep is 65 of 68 under NC (the three refused features), and
+the module's own checks pass on it (si_client_test 32/32, stage 7 SDMA,
+si_contain, cycle, power) with the gate 10/10 (`kmod-checks-nc.txt`). Why
+UC loses depth writes is not known: the DB's reads and writes of the same
+lines bypass GL2 under UC, and something in that path reorders them. NC is
+what amdgpu and radv run with, so nothing chases it further.
+`loader_graphics_depth_order` stays in the sweep as the check that repeated
+draws of a still scene match bit for bit.
