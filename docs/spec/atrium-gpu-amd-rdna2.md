@@ -1489,7 +1489,12 @@ side is built, not run (that card drives the host's display). The
 FrontFacing compiler fix changes R9700 code too (an I32 FrontFacing was
 the wave's mask there as well): the next R9700 reference run must include
 a front-facing shader (`loader_graphics_frontface`) and the control node's
-`QUERY_CAPS` (`ctlprobe`), neither of which has run on that card. The answer is a minted device fd (a
+`QUERY_CAPS` (`ctlprobe`), neither of which has run on that card. Since
+then it also owes: `loader_graphics_lod`, `_mipmap` and `_lod_clamp`
+(no record of them on the R9700), and the `LATE_Z` change of
+`4492f3953` (GFX12's `DB_SHADER_CONTROL.Z_ORDER` too): `loader_graphics_fragdepth`
+and a pixel shader that writes memory without early tests (no such example
+yet; write one before that run). The answer is a minted device fd (a
 `ClientFile`) that takes exactly the client node's calls. It counts as an
 open object, so the module will not detach under it. This is what the
 broker's `GpuCtl::client_open` hands a jailed executor as
