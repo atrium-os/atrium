@@ -22,11 +22,13 @@
 //! address spaces and objects ([`ClientLimits`], or
 //! `AQUEDUCT_GPU_CLIENT_LIMITS=BYTES,QUEUES,VMS,OBJECTS`).
 //!
-//! Minted mode must not be enabled in a shipped service until the driver
-//! resets only the queue at fault (today three faulting command buffers
-//! in a minute cost every client the GPU) and keeps one account per
-//! client jail (today the limits are per descriptor, and an app may hold
-//! [`MAX_WORKERS_PER_UID`] of them). Only check scripts set it.
+//! Minted mode must not be enabled in a shipped service yet; only check
+//! scripts set it. Two things are missing. Here: the broker must pass the
+//! client's uid at every mint (`CLIENT_OWNER_UID`), so that a reset one
+//! person's app causes is charged to that person and not to each of
+//! their jails in turn, and must refuse minted mode unless the driver
+//! reports both `FEAT_RESET_CHARGED` and `FEAT_ACCOUNT_PER_JAIL`. In the
+//! driver: copy queues are not yet covered by the charged reset.
 //!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.

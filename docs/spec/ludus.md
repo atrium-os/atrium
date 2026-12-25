@@ -1255,12 +1255,13 @@ What is still not as it will ship:
   has limits the broker states (1 GiB of buffers, 4 queues, 2 address
   spaces, 4096 objects), and the gate checks that the driver stops there
   (`si_quota`) and that a client's command buffer cannot write a
-  privileged register (`si_privreg`). Two things are missing in the
-  driver before a shipped service may set
-  `AQUEDUCT_GPU_WORKER_DEVICE=minted`: one account per client jail (the
-  limits are per descriptor, and one app may hold several), and a reset
-  of only the queue at fault (three faulting command buffers in a minute
-  cost every client the GPU).
+  privileged register (`si_privreg`). Two things are missing before a
+  shipped service may set `AQUEDUCT_GPU_WORKER_DEVICE=minted`. The broker
+  must pass the client's uid at every mint and refuse minted mode unless
+  the driver reports that it charges a reset to the app that caused it
+  and keeps one account per client jail (`FEAT_RESET_CHARGED`,
+  `FEAT_ACCOUNT_PER_JAIL`; the driver has both from `a4cf2a4f9`). And the
+  driver's charged reset does not yet cover copy queues.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
