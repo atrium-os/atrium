@@ -26,6 +26,18 @@ const MAX_CHECKED_RESOURCES: usize = 16384;
 const MAX_QUERY_POOLS_PER_SESSION: usize = 64;
 const MAX_QUERIES_PER_SESSION: u64 = 8192;
 
+/// The LOD bounds every backend clamps a sampler's LOD to: `[0, 1000]`
+/// (`VK_LOD_CLAMP_NONE` is 1000). Infinities clamp; NaN does not.
+pub(crate) fn clamp_sampler_lod(v: f32) -> f32 {
+    v.max(0.0).min(1000.0)
+}
+
+/// A sampler's LOD range is usable when neither bound is NaN and the
+/// clamped range is not empty.
+pub(crate) fn sampler_lod_range_ok(min_lod: f32, max_lod: f32) -> bool {
+    !min_lod.is_nan() && !max_lod.is_nan() && clamp_sampler_lod(min_lod) <= clamp_sampler_lod(max_lod)
+}
+
 fn validate_frame_caps(caps: u64, command_buf: &[u8]) -> Result<(), String> {
     if (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0 {
         return Ok(());
@@ -823,6 +835,12 @@ impl Session {
                 Some(req.sampler_id),
                 "native session resource quota",
             )?;
+            return Ok(());
+        }
+        // Vulkan allows infinite LOD bounds (the backends clamp them);
+        // a NaN one, or a range that is empty once clamped, is refused.
+        if !sampler_lod_range_ok(req.min_lod, req.max_lod) {
+            self.send_validation_err(OP_GPU_SAMPLER_CREATE, Some(req.sampler_id), "sampler LOD range is NaN or empty")?;
             return Ok(());
         }
         if let Err(diag) = self.backend.sampler_create_checked(req.sampler_id, &req) {
@@ -1796,6 +1814,18 @@ pub(crate) const _PIN_FENCE_RECORD: Option<FenceRecord> = None;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sampler_lod_ranges_clamp_infinities_and_refuse_nan() {
+        assert!(sampler_lod_range_ok(0.0, f32::INFINITY));
+        assert!(sampler_lod_range_ok(f32::NEG_INFINITY, 0.0));
+        assert!(sampler_lod_range_ok(f32::NEG_INFINITY, f32::INFINITY));
+        assert_eq!(clamp_sampler_lod(f32::INFINITY), 1000.0);
+        assert_eq!(clamp_sampler_lod(f32::NEG_INFINITY), 0.0);
+        for (lo, hi) in [(f32::NAN, 1.0), (0.0, f32::NAN), (2.0, 1.0), (f32::INFINITY, 0.0)] {
+            assert!(!sampler_lod_range_ok(lo, hi), "[{lo}, {hi}]");
+        }
+    }
+
     use super::*;
     use crate::StubBackend;
     use std::os::unix::net::UnixStream;

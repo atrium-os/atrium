@@ -118,10 +118,6 @@ impl ImageFormat {
         }
     }
 
-    const fn is_depth(self) -> bool {
-        matches!(self, Self::D16Unorm | Self::D32Sfloat)
-    }
-
     /// A depth format, or the one-channel colour format that views a depth
     /// surface's texels as plain bits (the retile and copy kernels store
     /// through R32/R16 views of a `SW_64KB_Z_X` depth image).

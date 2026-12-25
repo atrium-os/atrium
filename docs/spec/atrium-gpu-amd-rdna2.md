@@ -1453,6 +1453,21 @@ refused. `loader_graphics_stencil` and `_stencil_dynamic` tested stencil
 with no stencil attachment; they now render into a D32S8 one and pass. A
 stencil copy through an R8 view of the tiled plane is still refused.
 
+`igpu-20261225T103426Z` (59 of 62 exit 0; `exs.sh` now counts by exit
+status, so `loader_smoke` is in the total): `loader_graphics_stencil_faces`
+checks front and back faces with different ops in one pipeline, a 0x0f
+write mask over 0xff and depth_fail ZERO behind an occluder;
+`loader_graphics_depth_bias_dynamic` sets the bias with
+`vkCmdSetDepthBias` before binding a pipeline whose static constant is 0
+(the host merges dynamic state, set before or after a bind, into the
+pipeline state on every draw). Dynamic depth bias writes the PA_SU poly
+offset registers, at the same addresses on GFX10.3, with D32's encoding
+(-23 bits, float). gl_FragDepth exports MRTZ red (`SPI_SHADER_32_R`,
+`Z_EXPORT_ENABLE`); a sample-mask export is still refused. Samplers:
+infinite LOD bounds clamp to [0, 1000] (the GPU path to [0, 17]); a NaN
+bound, or an empty clamped range, is refused at `OP_GPU_SAMPLER_CREATE`
+with a validation error. Refused: fp16 (`half`), MSAA, PrimitiveId.
+
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root

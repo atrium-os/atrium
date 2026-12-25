@@ -1156,10 +1156,11 @@ pub(crate) fn build_sampler_desc_from_payload(
             other => Err(format!("unsupported sampler address mode {other}")),
         }
     };
-    if !req.min_lod.is_finite() || !req.max_lod.is_finite() {
-        return Err("non-finite sampler LOD bounds".into());
+    // Infinite bounds are legal (they clamp below); NaN is not.
+    if req.min_lod.is_nan() || req.max_lod.is_nan() {
+        return Err("NaN sampler LOD bounds".into());
     }
-    if req.min_lod > req.max_lod {
+    if req.min_lod.max(0.0).min(17.0) > req.max_lod.max(0.0).min(17.0) {
         return Err(format!(
             "sampler min_lod ({}) > max_lod ({})",
             req.min_lod, req.max_lod
@@ -1194,7 +1195,7 @@ pub(crate) fn build_sampler_desc_from_payload(
     } else {
         None
     };
-    let min_lod = req.min_lod.clamp(0.0, 17.0);
+    let min_lod = req.min_lod.max(0.0).min(17.0);
     let max_lod = req.max_lod.clamp(min_lod, 17.0);
     let parsed_mip = match req.mip_filter {
         0 => SamplerMipmapMode::Nearest,

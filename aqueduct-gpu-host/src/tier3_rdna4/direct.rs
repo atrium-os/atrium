@@ -13414,6 +13414,14 @@ mod tests {
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { compare_enable: 1, compare_op: 9, ..base_samp.clone() }).is_err());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 4.0, ..base_samp.clone() }).is_ok());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 17.0, ..base_samp.clone() }).is_err());
+        // Infinite LOD bounds are legal and clamp; NaN is refused.
+        assert_eq!(
+            build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: f32::NEG_INFINITY, max_lod: f32::INFINITY, ..base_samp.clone() }),
+            build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: 0.0, max_lod: 17.0, ..base_samp.clone() }),
+        );
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: 0.0, max_lod: f32::INFINITY, ..base_samp.clone() }).is_ok());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_lod: f32::NAN, ..base_samp.clone() }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_lod: f32::NAN, ..base_samp.clone() }).is_err());
         let white_border = build_sampler_desc_from_payload(&SamplerCreatePayload {
             address_modes: [3, 3, 3],
             border_color: 5,
