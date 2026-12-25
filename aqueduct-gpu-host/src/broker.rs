@@ -243,9 +243,9 @@ impl Proc {
                     }
                     // The driver holds a person back by uid, so a mint
                     // names the client's own: never root's, whose account
-                    // the host's own mints share, and never an unread one.
-                    if uid == 0 || uid == u32::MAX {
-                        return Err(io::Error::other(format!("uid {uid}: no minted device for root or an unread uid")));
+                    // the host's own mints share.
+                    if uid == 0 {
+                        return Err(io::Error::other("uid 0: no minted device for root"));
                     }
                     Some(mint_device(uid, jail, *limits)?)
                 } else {
@@ -466,7 +466,12 @@ pub fn run(socket: &Path, launch: WorkerLaunch) -> Result<()> {
             Ok(c) => c,
             Err(e) => { log::warn!("broker: accept: {e}"); continue; }
         };
-        let uid = peer_uid(&client).unwrap_or(u32::MAX);
+        // Every cap and every mint is per uid: a client whose uid cannot
+        // be read is dropped.
+        let Some(uid) = peer_uid(&client) else {
+            log::warn!("broker: REFUSED, the client's uid could not be read");
+            continue;
+        };
         {
             let mut l = live.lock().unwrap();
             let total: usize = l.values().sum();
