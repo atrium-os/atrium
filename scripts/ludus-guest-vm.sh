@@ -156,7 +156,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # driver's CPU backend, so frames are slow and the gate is given longer.
     own=0
     gate_seconds=700
-    if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ]; then
+    if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ] || [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
         own=1
         gate_seconds=2400
         for crate in aqueduct-gpu-host atrium-spv-compile; do
@@ -202,14 +202,62 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     vssh 'cat >/root/ludus-guest/jail.tar' <"$stage/jail.tar"
     got=$(vssh 'sha256 -q /root/ludus-guest/jail.tar && cd /root/ludus-guest && tar -xf jail.tar' | head -1)
     [ "$want" = "$got" ] || gate_abort "the jail kit did not arrive whole"
+    # With LUDUS_GUEST_DRIVER=igpu the guest was given a GPU (vfio) and is
+    # rebooted once into Atrium's kernel, where Atrium's own kernel driver
+    # takes it. The kernel, its modules, the driver module and the GPU's
+    # firmware are named by the caller (defaults: where girivs-ubuntu
+    # keeps them, docs/igpu-runs/igpu-20261225T055200Z/RECIPE.md).
+    igpu=0
+    if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ] && [ "$launch" = 1 ]; then
+        kernel=${LUDUS_IGPU_KERNEL:-$HOME/obj-amd64/home/user/freebsd-src/amd64.amd64/sys/ATRIUM-NODEBUG/kernel}
+        modules=${LUDUS_IGPU_MODULES:-$(dirname "$kernel")/modules}
+        kmod=${LUDUS_IGPU_KMOD:-$HOME/atrium/atrium-gpu-amd/out/amd64-ATRIUM-NODEBUG/atrium_gpu_amd_rdna2.ko}
+        firmware=${LUDUS_IGPU_FIRMWARE:-$HOME/atrium-vm-amd64/igpu-tools/fw}
+        [ -f "$kernel" ] && [ -f "$kmod" ] && [ -d "$firmware" ] ||
+            gate_abort "LUDUS_IGPU_KERNEL, LUDUS_IGPU_KMOD and LUDUS_IGPU_FIRMWARE must name the kernel, the driver module and the firmware"
+        mkdir "$stage/igpu" "$stage/igpu/kernel" "$stage/igpu/fw"
+        cp "$kernel" "$kmod" "$stage/igpu/kernel/"
+        # Every module built with that kernel: the jail stack mounts with
+        # some of them (nullfs is not in this kernel).
+        [ ! -d "$modules" ] || find "$modules" -name '*.ko' -exec cp {} "$stage/igpu/kernel/" \;
+        cp "$firmware"/*.bin "$stage/igpu/fw/"
+        ls "$stage/igpu/kernel" | wc -l >"$evidence/igpu-kernel-files.txt"
+        tar -C "$stage/igpu" -cf - kernel fw | vssh 'mkdir -p /boot/kernel.atrium /boot/firmware/amdgpu /root/igpu &&
+            tar -C /root/igpu -xf - && cp /root/igpu/kernel/* /boot/kernel.atrium/ && cp /root/igpu/fw/* /boot/firmware/amdgpu/ &&
+            chmod 555 /boot/kernel.atrium/* && rm -rf /root/igpu && echo staged' >"$evidence/igpu-stage.txt" 2>&1 ||
+            gate_abort "the kernel did not reach the guest (see $evidence/igpu-stage.txt)"
+        vssh 'pciconf -lv | grep -B1 -A3 -i "display\|vga"' >"$evidence/igpu-pci.txt" 2>&1 || true
+        vssh 'nextboot -k kernel.atrium >/dev/null && (sleep 1; reboot) >/dev/null 2>&1 &' >/dev/null 2>&1 || true
+        sleep 20
+        tries=0
+        until VSSH_CONNECT_TIMEOUT=5 vssh 'uname -v' 2>/dev/null | grep -q ATRIUM; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 40 ] || gate_abort "the guest did not come back on Atrium's kernel"
+            sleep 3
+        done
+        vssh 'uname -v; kenv hw.atrium_rdna2.psp=4; kenv hw.atrium_rdna2.gmc=1; kenv hw.atrium_rdna2.gfx=1; kenv hw.atrium_rdna2.client=1
+            kldload /boot/kernel.atrium/atrium_gpu_amd_rdna2.ko; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED
+            sleep 2; ls -l /dev/atrium-gpu0; kldstat; dmesg | tail -40' >"$evidence/igpu-attach.txt" 2>&1 || true
+        vssh 'test -c /dev/atrium-gpu0' || { tail -30 "$evidence/igpu-attach.txt"; gate_abort "Atrium's driver did not take the GPU"; }
+        # The services of the jail stack come back with the boot.
+        tries=0
+        until vssh 'service atrium-jaild status >/dev/null 2>&1 && service atrium-portcullisd-daemon status >/dev/null 2>&1'; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 20 ] || break
+            sleep 3
+        done
+        igpu=1
+    fi
     vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
+    [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg | tail -60' \
+        >"$evidence/igpu-detach.txt" 2>&1 || true
     vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
     where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"

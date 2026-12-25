@@ -1172,6 +1172,60 @@ session start); `moderamend` may ask portcullisd which jails run only with
 its `services.d` manifest installed; and neither refusal was logged by
 anyone. `forum-wm` now says once why a lease was refused.
 
+### 9.12 M4: the game in its jails on a GPU, through our own driver
+
+`sh scripts/cloud-vm.sh test ludus-igpu` is the gate of §9.11 with a GPU in
+the guest: the machine's integrated GPU (RDNA2, gfx1036), passed through
+with vfio. The guest is the same jail-stack image; after the unjailed
+checks it is rebooted once into Atrium's kernel (`ATRIUM-NODEBUG`, with its
+modules), Atrium's own kernel driver (`atrium_gpu_amd_rdna2.ko`) takes the
+GPU, and the gate runs. There is no Mesa on the path: the worker's Vulkan
+calls go through `atrium-vk-icd` to `aqueduct-gpu-host --backend
+rdna4-direct`, which compiles the three shaders with our compiler and
+draws on the GPU's graphics queue.
+
+Run on 2026-12-25 at `769081f` (the second of two runs): 12 host and 36
+guest checks ok. The launched game, in its jail, with its scene worker in a
+jail of its own, was drawn on the GPU in all three of its plays (adapter
+`atrium-vk-icd (amd:4609)`); the picture, the sound and the save are as on
+the CPU backend, and Game Mode came on full screen. Frame times in
+microseconds (frames; median, 95th, 99th, longest), host load about 2:
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched, 320x180 scene | 175: 13 533, 15 887, 17 322, 23 094 | 8 893 | 4 557 |
+| full screen, 1280x720 | 170: 13 408, 17 123, 18 222, 21 597 | 8 846 | 4 569 |
+| launched again | 178: 14 426, 17 028, 20 157, 23 697 | 9 670 | 4 636 |
+
+The first run's three plays had medians of 13 091, 13 192 and 13 062. So
+six plays in two guests agree on about 13 to 14 ms a frame, with no frame
+over 26 ms, against a median of about 180 ms on the CPU backend. The
+drawing part includes reading the frame back to the worker, and the
+showing part is the copy to the compositor, which composes on the CPU in
+this guest; neither is how a shipped frame will travel, so these are not
+product numbers either. Game Mode's lease still changes nothing here:
+the guest has our kernel now, but the gate does not yet point `moderamend`
+at Laminar.
+
+What is not as it will ship, each marked in the gate:
+
+- **The GPU executor is not jailed.** The iGPU driver has no control node
+  yet, so the broker cannot mint a device handle for a client, and
+  portcullisd's worker launch passes one descriptor only. For this stage
+  the broker runs as root and each executor is its child, which opens
+  `/dev/atrium-gpu0` (root, 0600) and enters Capsicum. No jail is given the
+  device: the game has no GPU handle and the worker reaches only the
+  driver's socket, as before.
+- **One graphics queue.** The iGPU driver gives out one at a time, so the
+  first stage's two games still draw on the CPU backend, and the launched
+  game's plays follow one another on the GPU.
+- **The CPU executor cannot start its compiler under the system call
+  filter.** Atrium's kernel filters jails' system calls, and the default
+  class has no fork; the executor starts `atrium-spv-compile` as a child,
+  so the first run drew two flat pictures and said nothing. The gate asks
+  for the `terminal` class for it, which a shipped executor must not. It
+  needs a class of its own, or to compile in its own process.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
