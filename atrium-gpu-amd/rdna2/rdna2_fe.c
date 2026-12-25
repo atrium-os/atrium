@@ -174,11 +174,13 @@ static int
 fe_gl2_sync(struct rdna2_softc *sc)
 {
 	u_int want, my, r0;
-	int err;
+	int err, deadline;
 
 	mtx_lock(&sc->gl2_mtx);
 	r0 = atomic_load_acq_int(&sc->gpu_resets_ok);
 	want = sc->gl2_started + 1;
+	/* Waiting on another caller's flush is bounded too (each flush is). */
+	deadline = ticks + 5 * hz;
 	for (;;) {
 		if ((int)(sc->gl2_done - want) >= 0 ||
 		    atomic_load_acq_int(&sc->gpu_resets_ok) != r0 ||
@@ -187,6 +189,12 @@ fe_gl2_sync(struct rdna2_softc *sc)
 			return (0);
 		}
 		if (sc->gl2_busy) {
+			if (ticks - deadline >= 0) {
+				mtx_unlock(&sc->gl2_mtx);
+				device_printf(sc->dev, "fe: gave up waiting 5 s "
+				    "for another GL2 flush; the pages are parked\n");
+				return (EAGAIN);
+			}
 			msleep(&sc->gl2_done, &sc->gl2_mtx, 0, "rdna2gl2",
 			    hz / 10);
 			continue;
@@ -441,6 +449,8 @@ fe_bo_pg_dtor(void *handle)
 {
 	struct fe_bo_map *m = handle;
 
+	/* The last keep frees the BO's pages, which may sleep. */
+	WITNESS_WARN(WARN_GIANTOK | WARN_SLEEPOK, NULL, "fe_bo_pg_dtor");
 	rdna2_rs_keep_drop(m->keep);
 	free(m, M_RDNA2FE);
 }
