@@ -1294,9 +1294,9 @@ What is still not as it will ship:
   said it was held back, the game stood still for 60.02 s and then drew
   to its end with all 2401 frames shown; a new client for that person was
   refused meanwhile and another person's was not. After the gate an older
-  module (md5 `5c89b79a…`) was loaded and refused a mint by name. No
-  shipped service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: turning
-  it on is the owner's decision.
+  module (md5 `5c89b79a…`) was loaded and refused a mint by name. At
+  that time no shipped service used the minted device; the next item is
+  how it became the default.
 - **A game outlasts the driver's hold.** After a reset charged to a
   game, the driver answers its executor's `QUEUE_SUBMIT` with `EBUSY`
   for up to 60 s. Every limit on the way from the game to that call is
@@ -1361,6 +1361,36 @@ What is still not as it will ship:
   is written to under the doors' lock with a 2 s limit, so a stalled
   broker can delay a launch by 2 s; a restarted broker is sent every
   door again.
+  A door not yet bound to a jail holds its name for at most 60 s, so a
+  launch that failed without closing it cannot block the app for good.
+  jaild answers jail id 0 for a jail it starts a program in, so the door
+  is bound to the kernel's id for the jail's name; once jaild answers the
+  real id the two must agree (owed).
+- **Caches.** The broker also requires `FEAT_CACHE_ISOLATED` (bit 7, the
+  required set is `0xe0`): the driver lets no data cross between clients
+  through the GPU's caches. Only the rdna2 module with the cache upkeep
+  sets it. The driver's own checks have no negative control that fails
+  on a module without the upkeep; the broker's refusal of such a module
+  by its feature bits is what the gate shows.
+- **As run, the shipped configuration** (2026-12-25, `65764e0`, guest
+  run igpu-17 on rdna2 md5 `0166eaea…`, read in the guest): 13 host
+  checks, 52 in the guest. The broker was started by the service
+  supervisor from the shipped service file with nothing set, in its jail
+  as uid 65014, and said it draws on the GPU. Only its jail was shown
+  the control node, also during a play. An app's door was its uid's
+  alone and read-only in its jail; root at that door was refused with
+  the owner named; a host asker and a second asker were refused the
+  doors; a restarted broker was sent the door again within 2 s and
+  served it; jaild refused a jail of another name that mounted the door
+  (`mount.source.door`); the door went with its jail and the broker
+  closed it. Four plays each got an executor on a device minted for the
+  worker's jail through its door, and each door closed with its jail.
+  The reset charged to a playing game held it 60.4 s and it drew to its
+  end. The previous module (md5 `e0d212cb…`, features `0x60`) was
+  refused for lacking isolated caches. Frame medians 13.5 to 13.9 ms
+  (one run; not a measurement). Evidence on girivs-ubuntu:
+  `~/atrium-vm/evidence/ludus-2026-12-25/igpu-17/`; the two runs before
+  it (igpu-15, igpu-16) found the door faults fixed here.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
