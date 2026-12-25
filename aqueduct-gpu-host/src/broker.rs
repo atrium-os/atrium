@@ -27,9 +27,13 @@
 //! client: the mint is refused. One person holds at most
 //! [`MAX_WORKERS_PER_UID`] jails' devices at once.
 //!
-//! Minted mode must not be enabled in a shipped service yet; only check
-//! scripts set it: after a reset the driver can still hold back an idle
-//! neighbour's queue.
+//! Which of the two a broker uses is chosen once, when it starts
+//! ([`choose_device`]): the GPU where its driver isolates its clients and
+//! minted descriptors have been proven ([`PROVEN_GPUS`]), the CPU executor
+//! otherwise, with the reason logged. `AQUEDUCT_GPU_WORKER_DEVICE=minted`
+//! insists on the GPU and `=cpu` on the CPU executor. A client is never
+//! moved from one to the other: where the GPU was chosen, a failed mint
+//! refuses the client.
 //!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
@@ -47,6 +51,75 @@ use anyhow::{Context, Result};
 
 /// The worker bundle the broker asks portcullisd for by default.
 pub const WORKER_APP: &str = "org.atrium.aqueduct.gpu";
+
+/// The bundle whose jails are the per-app executors on the GPU itself,
+/// each on a device descriptor minted for its client.
+pub const DEVICE_WORKER_APP: &str = "org.atrium.aqueduct.gpu-direct";
+
+/// The GPUs on which minted descriptors have been run through the gate
+/// (limits, charged resets, a held-back game): instruction set family and
+/// the architecture's revision, as the driver reports them. A driver for
+/// anything else is not asked for a client, whatever features it claims.
+pub const PROVEN_GPUS: &[(u32, u32)] = &[(4, 0x1036)];
+
+/// What the broker's workers draw with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chosen {
+    /// The GPU, each worker on a descriptor minted for its client.
+    Device,
+    /// The CPU executor, and why not the GPU.
+    Cpu(String),
+}
+
+/// Choose, once, when the broker starts. `asked` is
+/// `AQUEDUCT_GPU_WORKER_DEVICE`: unset takes the GPU when `probe` finds
+/// one whose driver isolates its clients and the CPU executor otherwise;
+/// `minted` insists on the GPU and is an error without it; `cpu` insists
+/// on the CPU executor and does not probe. There is no choice per client:
+/// once the GPU is chosen, a client whose mint fails is refused, never
+/// moved to the CPU.
+pub fn choose_device(asked: Option<&str>, probe: impl FnOnce() -> std::result::Result<(), String>) -> std::result::Result<Chosen, String> {
+    match asked {
+        Some("cpu") => Ok(Chosen::Cpu("AQUEDUCT_GPU_WORKER_DEVICE=cpu".into())),
+        Some("minted") => probe()
+            .map(|()| Chosen::Device)
+            .map_err(|why| format!("AQUEDUCT_GPU_WORKER_DEVICE=minted, but {why}")),
+        Some("") | None => Ok(probe().map_or_else(Chosen::Cpu, |()| Chosen::Device)),
+        Some(other) => Err(format!("AQUEDUCT_GPU_WORKER_DEVICE={other}: expected minted, cpu or unset")),
+    }
+}
+
+/// Whether minted descriptors have been proven on a GPU of this family
+/// and revision.
+pub fn proven_gpu(family: u32, revision: u32) -> bool {
+    PROVEN_GPUS.contains(&(family, revision))
+}
+
+/// Whether this machine has a GPU the broker may mint from: its control
+/// node opens, the driver says it isolates its clients, and the GPU is
+/// one minted descriptors were proven on.
+#[cfg(target_os = "freebsd")]
+pub fn probe_device() -> std::result::Result<(), String> {
+    use atrium_gpu::amd::{GpuCtl, ISA_AMD_RDNA2};
+    const _: () = assert!(PROVEN_GPUS[0].0 == ISA_AMD_RDNA2);
+    let ctl = GpuCtl::open().map_err(|e| format!("the GPU control node does not open ({e})"))?;
+    let caps = ctl.caps().map_err(|e| format!("the GPU driver does not say what it isolates ({e})"))?;
+    isolates_clients(caps.features)?;
+    if !proven_gpu(caps.isa_family, caps.isa_revision) {
+        return Err(format!(
+            "minted descriptors are not proven on this GPU ({}, family {}, revision {:#x})",
+            caps.isa_name, caps.isa_family, caps.isa_revision
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this machine has a GPU the broker may mint from: FreeBSD's
+/// driver only.
+#[cfg(not(target_os = "freebsd"))]
+pub fn probe_device() -> std::result::Result<(), String> {
+    Err("minting a GPU device descriptor needs the FreeBSD GPU driver".into())
+}
 
 /// Most workers alive at once.
 pub const MAX_WORKERS: usize = 64;
@@ -134,20 +207,25 @@ impl WorkerLaunch {
                 Ok(WorkerLaunch::Unconfined { exe, args: worker_args })
             }
             Some("") | None => {
+                let asked = std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok();
+                let device = match choose_device(asked.as_deref(), probe_device) {
+                    Ok(Chosen::Device) => true,
+                    Ok(Chosen::Cpu(why)) => {
+                        // Said aloud: a seat that draws on the CPU when it
+                        // has a GPU should be able to find out why.
+                        log::warn!("broker: workers draw on the CPU executor: {why}");
+                        false
+                    }
+                    Err(why) => anyhow::bail!("{why}"),
+                };
                 let app = std::env::var("AQUEDUCT_GPU_WORKER_APP").ok()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| WORKER_APP.to_string());
+                    .unwrap_or_else(|| if device { DEVICE_WORKER_APP } else { WORKER_APP }.to_string());
                 match portcullis_ipc::resolve_socket_path() {
                     Some(p) => log::info!("broker: workers are {app} jails from portcullisd ({p})"),
                     None => log::warn!("broker: portcullisd's socket is missing; \
                                         every client is refused until it is there"),
                 }
-                let device = match std::env::var("AQUEDUCT_GPU_WORKER_DEVICE").ok().as_deref() {
-                    Some("minted") => true,
-                    Some("") | None => false,
-                    Some(other) => anyhow::bail!(
-                        "AQUEDUCT_GPU_WORKER_DEVICE={other}: expected minted or unset"),
-                };
                 if device {
                     log::info!("broker: each worker gets a minted GPU device descriptor at fd 3");
                 }
@@ -342,10 +420,16 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
     // the GPU from everyone. It is asked before anything is minted, and a
     // driver that does not answer is one that lacks them.
     const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL);
-    let features = ctl.caps().map_err(|e| {
+    let caps = ctl.caps().map_err(|e| {
         io::Error::other(format!("the GPU driver does not say what it isolates ({e}): no minted device"))
-    })?.features;
-    isolates_clients(features).map_err(io::Error::other)?;
+    })?;
+    isolates_clients(caps.features).map_err(io::Error::other)?;
+    if !proven_gpu(caps.isa_family, caps.isa_revision) {
+        return Err(io::Error::other(format!(
+            "minted descriptors are not proven on this GPU ({}, family {}, revision {:#x}): no minted device",
+            caps.isa_name, caps.isa_family, caps.isa_revision
+        )));
+    }
     // The person is named so that a reset their app causes is charged to
     // them, not to each of their jails in turn.
     let gpu = ctl.client_open_owned(jail, Some(uid), 0, 100, quota).map_err(|e| {
@@ -519,6 +603,27 @@ fn release(live: &Mutex<HashMap<u32, usize>>, uid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gpu_is_the_default_only_where_it_is_proven_and_never_a_silent_fallback() {
+        let found = || Ok(());
+        let none = || Err("the GPU control node does not open (No such file or directory)".to_string());
+        // Unset: the GPU when there is one to mint from, else the CPU with the reason.
+        assert_eq!(choose_device(None, found), Ok(Chosen::Device));
+        assert_eq!(choose_device(Some(""), found), Ok(Chosen::Device));
+        assert!(matches!(choose_device(None, none), Ok(Chosen::Cpu(why)) if why.contains("does not open")));
+        // Insisting on the GPU without one is an error, not the CPU.
+        let refused = choose_device(Some("minted"), none).unwrap_err();
+        assert!(refused.contains("minted") && refused.contains("does not open"), "{refused}");
+        assert_eq!(choose_device(Some("minted"), found), Ok(Chosen::Device));
+        // Insisting on the CPU does not look at the GPU at all.
+        let chosen = choose_device(Some("cpu"), || -> std::result::Result<(), String> { panic!("probed") });
+        assert!(matches!(chosen, Ok(Chosen::Cpu(_))));
+        assert!(choose_device(Some("gpu"), found).is_err());
+        // The iGPU the gate ran on, and nothing else: not the R9700.
+        assert!(proven_gpu(4, 0x1036));
+        assert!(!proven_gpu(1, 0x1201) && !proven_gpu(4, 0x1035) && !proven_gpu(0, 0));
+    }
 
     #[test]
     fn a_driver_without_both_isolating_features_gets_no_mint() {
