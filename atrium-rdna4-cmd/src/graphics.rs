@@ -3714,6 +3714,37 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Fill a depth target's HTILE (GFX10.3) with `word`, before
+    /// `begin_render_pass`. The DB first writes back and drops its metadata
+    /// lines (`DB_CACHE_FLUSH_AND_INV`, `FLUSH_AND_INV_DB_META` after a
+    /// `PS_PARTIAL_FLUSH`), so no older line can land over the fill; the
+    /// `DMA_DATA` has `CP_SYNC`, so the CP waits for it before the next
+    /// packet; `acquire_all` follows, and `begin_render_pass` invalidates the
+    /// DB's metadata cache again.
+    pub fn htile_fill(&mut self, htile_va: u64, bytes: u64, word: u32) -> Result<&mut Self, &'static str> {
+        if !self.gfx10 {
+            return Err("htile_fill is for RDNA2 (gfx1036) only");
+        }
+        if self.in_render_pass || self.pass_ended {
+            return Err("htile_fill must be called before begin_render_pass");
+        }
+        if htile_va % crate::descriptors::GFX10_HTILE_ALIGN != 0
+            || bytes % crate::descriptors::GFX10_HTILE_ALIGN != 0
+            || !valid_va(htile_va, 4, bytes)
+        {
+            return Err("an HTILE fill needs an 8 KiB aligned VA and size");
+        }
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        const DB_CACHE_FLUSH_AND_INV: u32 = 42;
+        const FLUSH_AND_INV_DB_META: u32 = 44;
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+        self.g.packet(op::EVENT_WRITE, &[FLUSH_AND_INV_DB_META]);
+        self.g.0.dma_fill(htile_va, bytes, word);
+        self.g.0.acquire_all();
+        Ok(self)
+    }
+
     /// Emit a 64-bit GPU clock counter timestamp write (`RELEASE_MEM`,
     /// `BOTTOM_OF_PIPE_TS`, `DATA_SEL = 3`, `INT_SEL = 0`) to `va`.
     ///

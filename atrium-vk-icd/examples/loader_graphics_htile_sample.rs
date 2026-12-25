@@ -12,7 +12,9 @@
 //!
 //! Cases: `clear 1.0, LESS` and `clear 0.0, GREATER` (HTILE fast clears),
 //! `clear 0.5, GREATER` (texels written, HTILE expanded), and `clear 1.0,
-//! then vkCmdClearAttachments to 0.0, GREATER`. Each runs `RUNS` times and
+//! then vkCmdClearAttachments to 0.0, GREATER`; and two whose clears end
+//! inside tiles: a `vkCmdClearAttachments` rect after half the rectangles,
+//! and a second pass whose render area is part of the image. Each runs `RUNS` times and
 //! prints an FNV-1a hash of the read-back bits, which must not change with
 //! `ATRIUM_RDNA2_HTILE`. `HTILE_SAMPLE_SIZE=WxH` (default 1000x600, not a
 //! multiple of the 512x256 HTILE metablock), `HTILE_SAMPLE_RUNS` (default 3),
@@ -167,7 +169,26 @@ struct Case {
     clear: f32,
     /// `vkCmdClearAttachments` of the whole image to this before the draw.
     clear_attachments: Option<f32>,
+    /// `vkCmdClearAttachments` of `(x, y, w, h)` to the depth, after half
+    /// the rectangles.
+    clear_rect: Option<(u32, u32, u32, u32, f32)>,
+    /// A second pass whose render area is `(x, y, w, h)`, cleared to the
+    /// depth and drawing nothing.
+    clear_area: Option<(u32, u32, u32, u32, f32)>,
     op: vk::CompareOp,
+}
+
+impl Default for Case {
+    fn default() -> Self {
+        Case {
+            name: "",
+            clear: 1.0,
+            clear_attachments: None,
+            clear_rect: None,
+            clear_area: None,
+            op: vk::CompareOp::LESS,
+        }
+    }
 }
 
 struct Quad {
@@ -189,14 +210,28 @@ fn main() -> std::process::ExitCode {
     let runs = env_or("HTILE_SAMPLE_RUNS", 3);
     let nquads = env_or("HTILE_SAMPLE_QUADS", 200);
     let cases = [
-        Case { name: "clear 1.0, LESS", clear: 1.0, clear_attachments: None, op: vk::CompareOp::LESS },
-        Case { name: "clear 0.0, GREATER", clear: 0.0, clear_attachments: None, op: vk::CompareOp::GREATER },
-        Case { name: "clear 0.5, GREATER", clear: 0.5, clear_attachments: None, op: vk::CompareOp::GREATER },
+        Case { name: "clear 1.0, LESS", clear: 1.0, ..Case::default() },
+        Case { name: "clear 0.0, GREATER", clear: 0.0, op: vk::CompareOp::GREATER, ..Case::default() },
+        Case { name: "clear 0.5, GREATER", clear: 0.5, op: vk::CompareOp::GREATER, ..Case::default() },
         Case {
             name: "clear 1.0, ClearAttachments 0.0, GREATER",
             clear: 1.0,
             clear_attachments: Some(0.0),
             op: vk::CompareOp::GREATER,
+            ..Case::default()
+        },
+        // Rects that start and end inside 8x8 tiles and metablocks.
+        Case {
+            name: "clear 1.0, LESS, half drawn, ClearAttachments rect 0.25",
+            clear: 1.0,
+            clear_rect: Some((101, 53, (w / 2).max(1), (h / 2).max(1), 0.25)),
+            ..Case::default()
+        },
+        Case {
+            name: "clear 1.0, LESS, then a pass with a part render area cleared to 0.0",
+            clear: 1.0,
+            clear_area: Some((37, 19, (w * 2 / 3).max(1), (h * 3 / 5).max(1), 0.0)),
+            ..Case::default()
         },
     ];
 
@@ -363,6 +398,25 @@ fn main() -> std::process::ExitCode {
         )
     }
     .expect("depth render pass");
+    // The same, kept: what is outside a part render area stays.
+    let katt = [datt[0].initial_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let kdeps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        ddeps[0],
+    ];
+    let keep_rp = unsafe {
+        dev.create_render_pass(
+            &vk::RenderPassCreateInfo::default().attachments(&katt).subpasses(&dsub).dependencies(&kdeps),
+            None,
+        )
+    }
+    .expect("kept depth render pass");
     // Pass 2: sample the depth into R32_UINT.
     let catt = [vk::AttachmentDescription::default()
         .format(vk::Format::R32_UINT)
@@ -398,6 +452,7 @@ fn main() -> std::process::ExitCode {
         .expect("framebuffer")
     };
     let depth_fb = fb(depth_rp, depth.2);
+    let keep_fb = fb(keep_rp, depth.2);
     let sample_fb = fb(sample_rp, colour.2);
 
     let sampler = unsafe {
@@ -548,19 +603,36 @@ fn main() -> std::process::ExitCode {
     for (ci, case) in cases.iter().enumerate() {
         let start = case.clear_attachments.unwrap_or(case.clear);
         let mut best = vec![start; (w * h) as usize];
-        for q in &quads {
-            for y in q.y0..q.y1 {
-                for x in q.x0..q.x1 {
-                    let i = (y * w + x) as usize;
-                    let pass = match case.op {
-                        vk::CompareOp::LESS => q.depth < best[i],
-                        _ => q.depth > best[i],
-                    };
-                    if pass {
-                        best[i] = q.depth;
+        let draw = |best: &mut Vec<f32>, quads: &[Quad]| {
+            for q in quads {
+                for y in q.y0..q.y1 {
+                    for x in q.x0..q.x1 {
+                        let i = (y * w + x) as usize;
+                        let pass = match case.op {
+                            vk::CompareOp::LESS => q.depth < best[i],
+                            _ => q.depth > best[i],
+                        };
+                        if pass {
+                            best[i] = q.depth;
+                        }
                     }
                 }
             }
+        };
+        let fill = |best: &mut Vec<f32>, (x0, y0, rw, rh, d): (u32, u32, u32, u32, f32)| {
+            for y in y0..(y0 + rh).min(h) {
+                for x in x0..(x0 + rw).min(w) {
+                    best[(y * w + x) as usize] = d;
+                }
+            }
+        };
+        if let Some(r) = case.clear_rect {
+            draw(&mut best, &quads[..quads.len() / 2]);
+            fill(&mut best, r);
+        }
+        draw(&mut best, &quads);
+        if let Some(a) = case.clear_area {
+            fill(&mut best, a);
         }
         let want: Vec<u32> = best.iter().map(|d| d.to_bits()).collect();
         let mut hashes = Vec::new();
@@ -596,8 +668,44 @@ fn main() -> std::process::ExitCode {
                     let rect = [vk::ClearRect { rect: area, base_array_layer: 0, layer_count: 1 }];
                     dev.cmd_clear_attachments(cb, &att, &rect);
                 }
+                if let Some((x, y, rw, rh, d)) = case.clear_rect {
+                    dev.cmd_draw(cb, nquads / 2 * 6, 1, 0, 0);
+                    let att = [vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        color_attachment: 0,
+                        clear_value: vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 },
+                        },
+                    }];
+                    let rect = [vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: x as i32, y: y as i32 },
+                            extent: vk::Extent2D { width: rw.min(w - x), height: rh.min(h - y) },
+                        },
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }];
+                    dev.cmd_clear_attachments(cb, &att, &rect);
+                }
                 dev.cmd_draw(cb, nquads * 6, 1, 0, 0);
                 dev.cmd_end_render_pass(cb);
+                if let Some((x, y, rw, rh, d)) = case.clear_area {
+                    let c = [vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 } }];
+                    let part = vk::Rect2D {
+                        offset: vk::Offset2D { x: x as i32, y: y as i32 },
+                        extent: vk::Extent2D { width: rw.min(w - x), height: rh.min(h - y) },
+                    };
+                    dev.cmd_begin_render_pass(
+                        cb,
+                        &vk::RenderPassBeginInfo::default()
+                            .render_pass(keep_rp)
+                            .framebuffer(keep_fb)
+                            .render_area(part)
+                            .clear_values(&c),
+                        vk::SubpassContents::INLINE,
+                    );
+                    dev.cmd_end_render_pass(cb);
+                }
                 dev.cmd_begin_render_pass(
                     cb,
                     &vk::RenderPassBeginInfo::default().render_pass(sample_rp).framebuffer(sample_fb).render_area(area),
@@ -662,6 +770,8 @@ fn main() -> std::process::ExitCode {
         dev.destroy_descriptor_set_layout(dsl, None);
         dev.destroy_sampler(sampler, None);
         dev.destroy_framebuffer(depth_fb, None);
+        dev.destroy_framebuffer(keep_fb, None);
+        dev.destroy_render_pass(keep_rp, None);
         dev.destroy_framebuffer(sample_fb, None);
         dev.destroy_render_pass(depth_rp, None);
         dev.destroy_render_pass(sample_rp, None);

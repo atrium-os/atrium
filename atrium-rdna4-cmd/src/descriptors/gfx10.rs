@@ -386,6 +386,30 @@ mod tests {
         ] {
             assert_eq!(gfx10_htile_bytes(n, n), bytes, "{n}x{n}");
         }
+        // radv's sizes for images that end mid-metablock, thin and tiny
+        // ones (RADV_DEBUG=img, raphael_mendocino; radv gives 1x1 none).
+        for (w, h, bytes) in [
+            (8, 8, 8192),
+            (65, 33, 8192),
+            (257, 129, 8192),
+            (512, 256, 8192),
+            (513, 256, 16_384),
+            (512, 257, 16_384),
+            (640, 360, 32_768),
+            (1000, 600, 49_152),
+            (1920, 1080, 163_840),
+            (1921, 1081, 163_840),
+            (2049, 1023, 163_840),
+            (2048, 16, 32_768),
+            (16, 2048, 65_536),
+            (4096, 1, 65_536),
+            (1, 4096, 131_072),
+            (300, 4000, 131_072),
+            (4000, 300, 131_072),
+            (3840, 2160, 589_824),
+        ] {
+            assert_eq!(gfx10_htile_bytes(w, h), bytes, "{w}x{h}");
+        }
         // radv's DB clears for 1.0 and 0.0 (COMPUTE_USER_DATA_5 of its fill).
         assert_eq!(gfx10_htile_clear_word(1.0), Some(0xffff_fff0));
         assert_eq!(gfx10_htile_clear_word(0.0), Some(0));

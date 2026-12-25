@@ -1664,10 +1664,7 @@ mod hw {
                 return Ok(false);
             }
             if rect != (0, 0, t.width, t.height) {
-                return Err(format!(
-                    "depth image {} has HTILE: a partial depth clear is not implemented (ATRIUM_RDNA2_HTILE=0)",
-                    did.raw()
-                ));
+                return Err(format!("depth image {}: a partial HTILE clear belongs to the DB", did.raw()));
             }
             let word = match gfx10_htile_clear_word(depth) {
                 Some(word) => word,
@@ -1697,6 +1694,17 @@ mod hw {
 
         fn alloc_htile(&self, width: u32, height: u32) -> Option<TargetHtile> {
             use atrium_rdna4_cmd::descriptors::{gfx10_htile_bytes, GFX10_HTILE_ALIGN, GFX10_HTILE_EXPANDED};
+            // The host writes HTILE words through its mapping
+            // (`htile_host_clear`), which the GPU sees only because the
+            // kernel invalidates GL2 before every client IB.
+            static ISOLATED: OnceLock<bool> = OnceLock::new();
+            let isolated = *ISOLATED.get_or_init(|| {
+                self.vm.gpu().caps().is_ok_and(|c| c.features & atrium_gpu::amd::FEAT_CACHE_ISOLATED != 0)
+            });
+            if !isolated {
+                log::warn!("depth image {width}x{height}: no HTILE, the driver does not report FEAT_CACHE_ISOLATED");
+                return None;
+            }
             let bytes = gfx10_htile_bytes(width, height);
             let bo = self.vm.alloc(bytes.checked_add(GFX10_HTILE_ALIGN)?, BO_VRAM | BO_CPU_ACCESS).ok()?;
             let mut mapped = bo.mmap(true).ok()?;
@@ -5563,33 +5571,30 @@ mod hw {
                         if let Some((htile_va, htile_bytes)) = htile {
                             use atrium_rdna4_cmd::descriptors::{gfx10_htile_clear_word, GFX10_HTILE_EXPANDED};
                             if !is_full_rect {
-                                // Edge tiles would keep compressed data the
-                                // host fill can't see: that needs a
-                                // decompress pass first.
-                                return Err(format!(
-                                    "depth image {} has HTILE: a partial depth clear is not implemented (ATRIUM_RDNA2_HTILE=0)",
-                                    did.raw()
-                                ));
-                            }
-                            let builder = rp.rp_builder.as_mut().expect("rp_builder initialized");
-                            match gfx10_htile_clear_word(rp.depth_clear) {
-                                // A fast clear: every tile says "cleared",
-                                // the texels are left alone.
-                                Some(word) => {
-                                    builder
-                                        .dma_fill(htile_va, htile_bytes, word)
-                                        .map_err(|e| format!("rp.dma_fill(htile) failed: {e}"))?;
-                                    if let Some(h) = st.targets.get_mut(&did).and_then(|t| t.htile.as_mut()) {
-                                        h.clear_depth = rp.depth_clear;
+                                // Edge tiles may hold compressed data a fill
+                                // can't see: the DB clears the rect instead.
+                                Self::htile_db_clear(st, did, (cx, cy, cw, ch), rp.depth_clear)?;
+                            } else {
+                                let builder = rp.rp_builder.as_mut().expect("rp_builder initialized");
+                                match gfx10_htile_clear_word(rp.depth_clear) {
+                                    // A fast clear: every tile says "cleared",
+                                    // the texels are left alone.
+                                    Some(word) => {
+                                        builder
+                                            .htile_fill(htile_va, htile_bytes, word)
+                                            .map_err(|e| format!("rp.htile_fill failed: {e}"))?;
+                                        if let Some(h) = st.targets.get_mut(&did).and_then(|t| t.htile.as_mut()) {
+                                            h.clear_depth = rp.depth_clear;
+                                        }
                                     }
-                                }
-                                None => {
-                                    builder
-                                        .dma_fill(z_va, z_bytes, z_word)
-                                        .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
-                                    builder
-                                        .dma_fill(htile_va, htile_bytes, GFX10_HTILE_EXPANDED)
-                                        .map_err(|e| format!("rp.dma_fill(htile) failed: {e}"))?;
+                                    None => {
+                                        builder
+                                            .dma_fill(z_va, z_bytes, z_word)
+                                            .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
+                                        builder
+                                            .htile_fill(htile_va, htile_bytes, GFX10_HTILE_EXPANDED)
+                                            .map_err(|e| format!("rp.htile_fill failed: {e}"))?;
+                                    }
                                 }
                             }
                         } else if !z_dcc && is_full_rect && z_bytes >= 4 {
@@ -6125,6 +6130,107 @@ mod hw {
             } else {
                 Ok(None)
             }
+        }
+
+        /// Clear `rect` of a depth image that has HTILE to `depth` through
+        /// the DB, as radv clears part of one: a depth-only pass drawing the
+        /// fast-clear triangle with the test `ALWAYS`, writes on and the
+        /// scissor on `rect`, submitted at once. The DB keeps the HTILE in
+        /// step with the texels, which a host fill of a rect can't (tiles at
+        /// its edge may hold compressed data). The caller has submitted
+        /// everything before it; this returns once the clear has landed.
+        fn htile_db_clear(
+            st: &mut DirectState,
+            did: ResourceId,
+            rect: (u32, u32, u32, u32),
+            depth: f32,
+        ) -> Result<(), String> {
+            let (depth_att, htile, (w, h)) = {
+                let t = st.targets.get(&did).ok_or("HTILE clear: missing depth target")?;
+                let h = t.htile.as_ref().ok_or("HTILE clear: the image has no HTILE")?;
+                let format = t.kind.depth_format().ok_or("HTILE clear: not a depth image")?;
+                (
+                    DepthStencilAttachment {
+                        z_read_va: t.gpu_va(),
+                        z_write_va: t.gpu_va(),
+                        stencil_read_va: None,
+                        stencil_write_va: None,
+                        width: t.width,
+                        height: t.height,
+                        format,
+                        sample_count: 1,
+                    },
+                    atrium_rdna4_cmd::graphics::DepthHtile { va: h.va, clear_depth: h.clear_depth, decompress: false },
+                    (t.width, t.height),
+                )
+            };
+            let (x, y, cw, ch) = rect;
+            if cw == 0 || ch == 0 || x.checked_add(cw).is_none_or(|e| e > w) || y.checked_add(ch).is_none_or(|e| e > h) {
+                return Err("HTILE clear: the rect is outside the image".into());
+            }
+            if !depth.is_finite() {
+                return Err("HTILE clear: the depth is not finite".into());
+            }
+            let rings_va = st.ensure_rings_bo()?;
+            st.ensure_fast_clear_pipeline()?;
+            let (mut state, vs_abi, ps_abi) = {
+                let fc = st.fast_clear_pipeline.as_ref().ok_or("fast clear pipeline missing")?;
+                (fc.base_state.clone(), fc.vs_abi.clone(), fc.ps_abi.clone())
+            };
+            let mut vs_push = [0u8; MAX_PUSH_BYTES];
+            vs_push[16..20].copy_from_slice(&depth.clamp(0.0, 1.0).to_le_bytes());
+            let ps_push = [0u8; MAX_PUSH_BYTES];
+            // The slot this takes is free again once the clear has landed;
+            // earlier ones may belong to work not yet submitted.
+            let slot_before = st.fast_clear_slot;
+            let push_va = if vs_abi.inline_push_dwords == 0 || ps_abi.inline_push_dwords == 0 {
+                Some(st.write_fast_clear_push_slot_bytes(&ps_push, depth.clamp(0.0, 1.0), false)?)
+            } else {
+                None
+            };
+            state.vs_user_sgprs = build_vs_user_sgprs_with_push(
+                &vs_abi,
+                rings_va,
+                0,
+                0,
+                0,
+                &HashMap::new(),
+                None,
+                push_va,
+                &vs_push,
+                None,
+            )?;
+            state.ps_user_sgprs =
+                build_ps_user_sgprs_with_push(&ps_abi, 0, &HashMap::new(), None, push_va, &ps_push)?;
+            // No colour target: the PS's export goes nowhere.
+            state.blend_attachments = Vec::new();
+            state.depth_stencil.depth_test_enable = true;
+            state.depth_stencil.depth_write_enable = true;
+            state.depth_stencil.depth_compare_op = CompareOp::Always;
+            let mut b = RenderPassBuilder::new();
+            configure_rp_builder(&mut b, gfx_binning_for_pass(0, false));
+            b.set_depth_htile(Some(htile)).map_err(|e| format!("HTILE clear: {e}"))?;
+            b.begin_render_pass(&RenderPassDesc {
+                rings_va,
+                width: w,
+                height: h,
+                color_attachments: Vec::new(),
+                depth_stencil: Some(depth_att),
+                sample_count: 1,
+            })
+            .map_err(|e| format!("HTILE clear: begin_render_pass failed: {e}"))?;
+            b.set_pipeline(&state).map_err(|e| format!("HTILE clear: set_pipeline failed: {e}"))?;
+            b.set_viewport_scissor(Viewport::full(w, h), Scissor { x, y, width: cw, height: ch })
+                .map_err(|e| format!("HTILE clear: set_viewport_scissor failed: {e}"))?;
+            b.draw(3, 1, 0, 0).map_err(|e| format!("HTILE clear: draw failed: {e}"))?;
+            b.end_render_pass().map_err(|e| format!("HTILE clear: end_render_pass failed: {e}"))?;
+            let mut blob = Blob::default();
+            blob.dw = b.into_dwords().map_err(|e| format!("HTILE clear: {e}"))?;
+            blob.pad(8);
+            st.submit_ib(&blob.dw, ENGINE_GFX, true)?;
+            st.fast_clear_slot = slot_before;
+            log::debug!("depth image {}: HTILE clear of {cw}x{ch} at ({x}, {y}) to {depth} through the DB", did.raw());
+            Ok(())
         }
 
         fn flush_rp_builder(st: &mut DirectState, rp: &mut ActiveRenderPass) -> Result<(), String> {
@@ -7732,7 +7838,12 @@ mod hw {
                                                 }
                                                 _ => z.to_bits().to_le_bytes().to_vec(),
                                             };
-                                            if !st.htile_host_clear(did, (x0, y0, w, h), z, &z_bytes)? {
+                                            let partial_htile = st.targets.get(&did).is_some_and(|t| {
+                                                t.htile.is_some() && (x0, y0, w, h) != (0, 0, t.width, t.height)
+                                            });
+                                            if partial_htile {
+                                                Self::htile_db_clear(st, did, (x0, y0, w, h), z)?;
+                                            } else if !st.htile_host_clear(did, (x0, y0, w, h), z, &z_bytes)? {
                                                 for d_layer in d_start_layer..d_end_layer {
                                                     st.fill_target_layer_rect_bytes(
                                                         did,
@@ -11945,6 +12056,8 @@ mod hw {
                 && req.mip_levels == 1
                 && req.array_layers == 1
                 && req.depth == 1
+                // radv gives images under 8x8 pixels none.
+                && u64::from(req.width) * u64::from(req.height) >= 64
                 && req.usage & 0x20 != 0
                 && req.usage & !(0x20 | 0x04 | 0x40 | 0x80) == 0
                 && matches!(

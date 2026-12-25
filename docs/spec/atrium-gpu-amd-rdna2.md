@@ -1897,8 +1897,11 @@ That lets a fast clear write 8 KiB per 512x256 pixels instead of every texel,
 and lets the DB keep tiles compressed. Ludus's 4096² shadow map is cleared in
 full every frame. The switch defaults off until a guest run checks it.
 
-- **Which images.** gfx1036 only. D32 or D16 without stencil, with one sample,
-  one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
+- **Which images.** gfx1036 only, and only when the driver reports
+  `FEAT_CACHE_ISOLATED`: the host writes HTILE words through its mapping,
+  which the GPU sees only because the kernel invalidates GL2 before every
+  client IB. D32 or D16 without stencil, at least 8x8 pixels as radv, with
+  one sample, one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
   attachment, plus at most sampled, transient and input attachment, so no
   transfer, storage or host access ever reads or writes the texels behind
   the DB's back.
@@ -1916,20 +1919,43 @@ full every frame. The switch defaults off until a guest run checks it.
 - **Sampling.** A sampled view's descriptor gets `COMPRESSION_EN`,
   `META_PIPE_ALIGNED` and the HTILE address (`gfx10_set_htile_meta`, the same
   words as radv's descriptor). A storage view of such an image is refused.
+- **Size.** `gfx10_htile_bytes` is 8 KiB per started 512x256 pixels, at
+  8 KiB alignment. It matches radv's (addrlib's pipe-aligned Gfx10 HTILE)
+  size at 22 sizes, including ones that end mid-block (65x33, 1921x1081,
+  2049x1023), thin ones (4096x1, 1x4096) and 8x8. The test lists them.
 - **Clears.** A whole-image clear to 0.0 or 1.0 fills the HTILE with the
   clear word and leaves the texels alone. Any other whole-image value fills
-  the texels and expands the HTILE. `vkCmdClearAttachments` does the same on
-  the host after the work before it has landed.
-- **Not done yet.** A partial depth clear on such an image fails that
-  submission, because tiles at the rect's edge would keep compressed data a
-  host fill can't see. It needs the decompress pass, which is a draw with
-  `DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE` (`DepthHtile::decompress`, as
-  radv's expand). That has to land before the switch defaults on.
+  the texels and expands the HTILE. The fill (`RenderPassBuilder::htile_fill`)
+  first has the DB write back and drop its metadata lines, after a
+  `PS_PARTIAL_FLUSH`. Its `DMA_DATA` has `CP_SYNC`, `acquire_all` follows,
+  and the pass begins with another `FLUSH_AND_INV_DB_META`.
+  A whole-image `vkCmdClearAttachments` does the same on the host after the
+  work before it has landed.
+- **Part clears.** A load-op clear of a part render area, or a
+  `vkCmdClearAttachments` rect, goes through the DB, as radv does. Tiles at
+  the rect's edge may hold compressed data a fill can't see. The executor
+  (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
+  triangle with the test `ALWAYS`, writes on and the scissor on the rect.
+  `DepthHtile::decompress` (`DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE`, radv's
+  expand) is in the builder for a reader that doesn't know HTILE, but no
+  eligible image has one.
+- **To shader reads.** The end of a pass with HTILE flushes the DB, then
+  `FLUSH_AND_INV_DB_META`, then `CACHE_FLUSH_AND_INV` and `acquire_all`
+  (GL0, GL1 and GL2 invalidated), and the next IB starts with the kernel's
+  acquire. Input attachments get their descriptors from the same lookup as
+  sampled images, HTILE included.
+- **Lifetime.** Every submit waits on its own fence, so when an image is
+  destroyed no submit still uses its HTILE BO, which goes with it.
+- **Accepted.** A GPU reset in the middle of a pass can leave the texels and
+  the HTILE out of step. The result is wrong depth in that client's own image
+  only, and the next clear rights it.
 - **Check.** `loader_graphics_htile_sample` clears a 1000x600 D32 image
   (whose size is not a multiple of the metablock), draws 200 rectangles at
-  distinct depths and samples every pixel as bits. It has four cases: fast
-  clears to 1.0 and 0.0, a clear to 0.5, and a whole-image
-  `vkCmdClearAttachments`. On RADV (the R9700) every case is exact, with
-  hashes `ca2ff2593315b764`, `bc411d71f551daa2`, `96a6f076bfba3013` and
-  `bc411d71f551daa2`. The iGPU run has to give the same hashes with the
+  distinct depths and samples every pixel as bits. It has six cases: fast
+  clears to 1.0 and 0.0, a clear to 0.5, a whole-image
+  `vkCmdClearAttachments`, a `vkCmdClearAttachments` rect after half the
+  rectangles, and a second pass with a part render area. On RADV (the R9700)
+  every case is exact, with hashes `ca2ff2593315b764`, `bc411d71f551daa2`,
+  `96a6f076bfba3013`, `bc411d71f551daa2`, `d7169d33a7ed4755` and
+  `aeabbd2f60431a79`. The iGPU run has to give the same hashes with the
   switch off and on, and `loader_graphics_depth_order` has to stay exact.

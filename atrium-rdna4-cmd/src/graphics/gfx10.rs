@@ -961,6 +961,44 @@ mod tests {
     /// A D32 depth target in radv's gfx1036 layout (SW_64KB_Z_X, no
     /// HTILE) with a LESS test that writes.
     #[test]
+    fn gfx10_htile_fill_flushes_the_db_metadata_first() {
+        let mut b = RenderPassBuilder::new();
+        assert!(b.htile_fill(0x10_0000, 8192, 0).is_err()); // not gfx10
+        b.set_gfx10(true);
+        assert!(b.htile_fill(0x10_1000, 8192, 0).is_err()); // misaligned
+        assert!(b.htile_fill(0x10_0000, 4096, 0).is_err());
+        b.htile_fill(0x10_0000, 16384, 0xffff_fff0).unwrap();
+        b.set_depth_htile(Some(DepthHtile { va: 0x10_0000, clear_depth: 1.0, decompress: false })).unwrap();
+        let mut p = pass(1000, 600);
+        p.color_attachments = vec![];
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            width: 1000,
+            height: 600,
+            format: DepthStencilFormat::D32Sfloat,
+            ..DepthStencilAttachment::default()
+        });
+        b.begin_render_pass(&p).unwrap();
+        b.end_render_pass().unwrap();
+        let dw = b.into_dwords().unwrap();
+        let op_at = |i: usize| dw[i] >> 8 & 0xff;
+        let is_pkt = |i: usize| dw[i] >> 30 == 3;
+        let events: Vec<(usize, u32)> =
+            (0..dw.len() - 1).filter(|&i| is_pkt(i) && op_at(i) == 0x46).map(|i| (i, dw[i + 1] & 0x3f)).collect();
+        let dma = (0..dw.len()).find(|&i| is_pkt(i) && op_at(i) == 0x50).expect("DMA_DATA");
+        // DB_CACHE_FLUSH_AND_INV and FLUSH_AND_INV_DB_META before the fill ...
+        assert!(events.iter().any(|&(i, e)| i < dma && e == 42));
+        assert!(events.iter().any(|&(i, e)| i < dma && e == 44));
+        // ... CP_SYNC on it, the clear word, the whole size ...
+        assert_eq!(dw[dma + 1] >> 31, 1);
+        assert_eq!(dw[dma + 2], 0xffff_fff0);
+        assert_eq!(dw[dma + 6] & 0x3ff_ffff, 16384);
+        // ... and the DB's metadata invalidated again before the pass.
+        assert!(events.iter().filter(|&&(i, e)| i > dma && e == 44).count() >= 2);
+    }
+
+    #[test]
     fn gfx10_depth_htile_matches_radv() {
         // radv's 4096x4096 D32 shadow map (dumps-htile, clear 1.0): depth
         // at 0x8001_0020_0000, HTILE 64 MiB on.
