@@ -1,0 +1,23 @@
+fp16=1 W3_GRAPHICS size=512 tris=1024 cold_compile_us=1071.2 warm_compile_us=14.9 gpu_med_us=7828.74
+fp16=1 W3_GRAPHICS size=512 tris=1024 cold_compile_us=334.0 warm_compile_us=7.5 gpu_med_us=7828.74
+fp16=1 W3_GRAPHICS size=512 tris=1024 cold_compile_us=361.7 warm_compile_us=8.9 gpu_med_us=7828.86
+fp16=1 W3_GRAPHICS size=1024 tris=1024 cold_compile_us=295.6 warm_compile_us=5.7 gpu_med_us=30956.80
+fp16=1 W3_GRAPHICS size=1024 tris=1024 cold_compile_us=320.6 warm_compile_us=5.9 gpu_med_us=30964.56
+fp16=1 W3_GRAPHICS size=1024 tris=1024 cold_compile_us=314.4 warm_compile_us=5.8 gpu_med_us=30959.92
+   1 600
+  14 2200
+unloaded
+fp16=0 W3_GRAPHICS size=512 tris=1024 cold_compile_us=300.2 warm_compile_us=6.0 gpu_med_us=7815.58
+fp16=0 W3_GRAPHICS size=512 tris=1024 cold_compile_us=297.1 warm_compile_us=5.6 gpu_med_us=7813.74
+fp16=0 W3_GRAPHICS size=512 tris=1024 cold_compile_us=297.8 warm_compile_us=5.7 gpu_med_us=7815.66
+fp16=0 W3_GRAPHICS size=1024 tris=1024 cold_compile_us=288.7 warm_compile_us=5.6 gpu_med_us=30906.24
+fp16=0 W3_GRAPHICS size=1024 tris=1024 cold_compile_us=305.4 warm_compile_us=5.6 gpu_med_us=30900.64
+fp16=0 W3_GRAPHICS size=1024 tris=1024 cold_compile_us=419.4 warm_compile_us=9.0 gpu_med_us=30904.64
+SWEEP: 61 of 64 exit 0, 3 do not
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA4 
+loader_graphics_msaa | exit 101 | atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): pipeline sample_count 4 != render pass samp
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation error on op 0x0150 (resource None): RDNA
+SWEEP: 61 of 64 exit 0, 3 do not
+unloaded
+RDNA4_DIRECT_GATE: 10/10 ALL PASS
+a09c7c6ba2e7d8131f48afab67f41cfd

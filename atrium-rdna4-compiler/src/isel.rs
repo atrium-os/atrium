@@ -7336,7 +7336,7 @@ impl<'a> Isel<'a> {
             let src = [Some(O::R(r, 0)), Some(O::R(r, 1)), Some(O::R(r, 2)), Some(O::R(r, 3))];
             let tgt = TGT_PARAM0 + k as u8;
             self.exports.push((tgt, 0xf));
-            self.mi.push(MI::Export { tgt, src, done: false });
+            self.mi.push(MI::Export { tgt, src, done: false, compr: false });
         }
     }
 
@@ -7427,7 +7427,7 @@ impl<'a> Isel<'a> {
             self.salu("S_MOV_B32", O::Exec, vec![c]);
             let l_np = self.label();
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_np });
-            self.mi.push(MI::Export { tgt: TGT_PRIM, src: [Some(O::PV(0)), None, None, None], done: true });
+            self.mi.push(MI::Export { tgt: TGT_PRIM, src: [Some(O::PV(0)), None, None, None], done: true, compr: false });
             if self.abi.gs_prim_export {
                 // GFX12 GS_VGPR_COMP_CNT=1 delivers gs_prim_id in v1 for primitive lanes.
                 let prim_data = self.vreg(Class::V, 4);
@@ -7916,7 +7916,7 @@ impl<'a> Isel<'a> {
             }
         }
         // Exports: MRTZ (depth/sample_mask) first, then colours / position; the last is `done`.
-        let mut ex: Vec<(u8, [Option<O>; 4])> = vec![];
+        let mut ex: Vec<(u8, [Option<O>; 4], bool)> = vec![];
         if f.stage == Stage::Fragment {
             let depth_idx = f.outputs.iter().position(|o| matches!(o.kind, OutputKind::FragDepth));
             let mask_idx = f.outputs.iter().position(|o| matches!(o.kind, OutputKind::SampleMask));
@@ -7928,7 +7928,7 @@ impl<'a> Isel<'a> {
                 if let Some(mi) = mask_idx {
                     src[2] = Some(O::R(self.exp_regs[mi], 0));
                 }
-                ex.push((TGT_MRTZ, src));
+                ex.push((TGT_MRTZ, src, false));
             }
         }
         for (i, o) in f.outputs.iter().enumerate() {
@@ -7945,6 +7945,9 @@ impl<'a> Isel<'a> {
                 (st, k) => return unsup(format!("{k:?} output in a {st:?} shader")),
             };
             let mut src = [None; 4];
+            let compr = f.stage == Stage::Fragment
+                && (self.fused_fp16_exports.contains_key(&i)
+                    || matches!(o.kind, OutputKind::Location(n) if phys_export_slot(self.mrt_remap, n).is_some_and(|p| (self.fp16_export_mask & (1u8 << p)) != 0)));
             if let Some(&(rg, ba)) = self.fused_fp16_exports.get(&i) {
                 src[0] = Some(O::R(rg, 0));
                 src[1] = Some(O::R(ba, 0));
@@ -7975,20 +7978,20 @@ impl<'a> Isel<'a> {
                     src[c] = Some(O::R(self.exp_regs[i], c as u8));
                 }
             }
-            ex.push((tgt, src));
+            ex.push((tgt, src, compr));
         }
         if ex.is_empty() && f.stage == Stage::Fragment {
             // A pixel shader always exports; nothing enabled.
-            ex.push((0, [None; 4]));
+            ex.push((0, [None; 4], false));
         }
         if f.stage == Stage::Vertex && !ex.iter().any(|e| e.0 == TGT_POS0) {
             return Err(Error::Internal("vertex shader without a position output".into()));
         }
         let n = ex.len();
-        for (k, (tgt, src)) in ex.into_iter().enumerate() {
+        for (k, (tgt, src, compr)) in ex.into_iter().enumerate() {
             let mask = src.iter().enumerate().filter(|(_, x)| x.is_some()).fold(0u8, |m, (c, _)| m | 1 << c);
             self.exports.push((tgt, mask));
-            self.mi.push(MI::Export { tgt, src, done: k + 1 == n });
+            self.mi.push(MI::Export { tgt, src, done: k + 1 == n, compr });
         }
         if let (Stage::Vertex, Some(lane)) = (f.stage, lane_keep) {
             if self.gfx10 {

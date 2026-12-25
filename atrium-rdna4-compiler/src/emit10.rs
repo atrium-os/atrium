@@ -123,6 +123,7 @@ pub fn name10(n: &str) -> Option<&'static str> {
         "V_MAX_NUM_F32" => Some("V_MAX_F32"),
         "V_MIN_NUM_F64" => Some("V_MIN_F64"),
         "V_MAX_NUM_F64" => Some("V_MAX_F64"),
+        "V_CVT_PK_RTZ_F16_F32" => Some("V_CVT_PKRTZ_F16_F32"),
         _ => None,
     };
     let owned;
@@ -677,32 +678,61 @@ impl<'a> E<'a> {
             MI::Endpgm => self.sopp("S_ENDPGM", 0)?,
             MI::Scratch { .. } => return unsup("scratch"),
             MI::SendMsgRtnB64 { .. } => return unsup("s_sendmsg_rtn"),
-            MI::Export { tgt, src, done } => {
+            MI::Export { tgt, src, done, compr } => {
                 let regs: Vec<u16> = src.iter().flatten().flat_map(|x| self.regs(*x, 1)).collect();
                 self.wait_for(&regs)?;
                 let mut f: Vec<(&str, u64)> = vec![("TGT", *tgt as u64), ("DONE", *done as u64)];
-                // A pixel shader's last export (MRT0-7, MRTZ, NULL) carries
-                // the valid mask.
-                f.push(("VM", u64::from(*done && *tgt <= 9)));
-                let mut en = 0u64;
-                for (i, (x, name)) in src.iter().zip(["VSRC0", "VSRC1", "VSRC2", "VSRC3"]).enumerate() {
-                    let r = match x {
-                        Some(x) => {
-                            en |= 1 << i;
-                            let c = self.code(*x);
-                            if c < 256 {
-                                return Err(Error::Internal(format!("gfx1036: export source {x:?} is not a VGPR")));
+                if *compr {
+                    // Two VGPRs of f16 pairs: VSRC0 = RG, VSRC1 = BA, and
+                    // EN two bits per VGPR (ACO's compressed export).
+                    if src[2].is_some() || src[3].is_some() {
+                        return Err(Error::Internal("gfx1036: a compressed export has two sources".into()));
+                    }
+                    let mut en = 0u64;
+                    for (i, (x, name)) in src[..2].iter().zip(["VSRC0", "VSRC1"]).enumerate() {
+                        let r = match x {
+                            Some(x) => {
+                                en |= 3 << (2 * i);
+                                let c = self.code(*x);
+                                if c < 256 {
+                                    return Err(Error::Internal(format!("gfx1036: export source {x:?} is not a VGPR")));
+                                }
+                                c - 256
                             }
-                            c - 256
-                        }
-                        None => 0,
-                    };
-                    f.push((name, r as u64));
-                }
-                f.push(("EN", en));
-                self.enc("EXP", "ENC_EXP", &f)?;
-                if !regs.is_empty() {
-                    self.exports.push_back(regs);
+                            None => 0,
+                        };
+                        f.push((name, r as u64));
+                    }
+                    f.extend([("VSRC2", 0), ("VSRC3", 0), ("COMPR", 1), ("EN", en)]);
+                    f.push(("VM", u64::from(*done && *tgt <= 9)));
+                    self.enc("EXP", "ENC_EXP", &f)?;
+                    if !regs.is_empty() {
+                        self.exports.push_back(regs);
+                    }
+                } else {
+                    // A pixel shader's last export (MRT0-7, MRTZ, NULL) carries
+                    // the valid mask.
+                    f.push(("VM", u64::from(*done && *tgt <= 9)));
+                    let mut en = 0u64;
+                    for (i, (x, name)) in src.iter().zip(["VSRC0", "VSRC1", "VSRC2", "VSRC3"]).enumerate() {
+                        let r = match x {
+                            Some(x) => {
+                                en |= 1 << i;
+                                let c = self.code(*x);
+                                if c < 256 {
+                                    return Err(Error::Internal(format!("gfx1036: export source {x:?} is not a VGPR")));
+                                }
+                                c - 256
+                            }
+                            None => 0,
+                        };
+                        f.push((name, r as u64));
+                    }
+                    f.push(("EN", en));
+                    self.enc("EXP", "ENC_EXP", &f)?;
+                    if !regs.is_empty() {
+                        self.exports.push_back(regs);
+                    }
                 }
             }
             MI::Vintrp { name, vdst, vsrc, attr, chan } => {

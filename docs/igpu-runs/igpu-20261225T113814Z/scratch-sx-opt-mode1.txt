@@ -1,0 +1,15 @@
+tiled gpu_med_us=3871.58
+tiled gpu_med_us=3871.68
+tiled gpu_med_us=3871.46
+tiled+sxopt gpu_med_us=2619.14
+tiled+sxopt gpu_med_us=2546.74
+tiled+sxopt gpu_med_us=2555.48
+tiled+mode1 gpu_med_us=3871.70
+tiled+mode1 gpu_med_us=3871.56
+tiled+mode1 gpu_med_us=3871.86
+tiled+both gpu_med_us=2555.28
+tiled+both gpu_med_us=2559.82
+tiled+both gpu_med_us=2359.72
+linear+both gpu_med_us=7978.24
+linear+both gpu_med_us=7985.76
+linear+both gpu_med_us=7975.90

@@ -1564,6 +1564,34 @@ differs from ours for an RGBA8 UNORM target: the pixel shader exports
 `SPI_SHADER_FP16_ABGR` (we export `32_ABGR`, twice the export bits),
 `SX_PS_DOWNCONVERT` MRT0 `8_8_8_8` and `SX_BLEND_OPT_EPSILON` 6 (RB+;
 ours 0 and 0). The capture's own target is linear, as ours is, so linear
-colour is not shown to matter either. Our split waits for the next guest
-boot.
+colour is not shown to matter either.
+
+Our split (`igpu-20261225T113155Z/w3-split.txt`, same 8 points): also
+linear in pixels and nothing else, 4.3 Gpix/s (1.95 per clock), 3.95x
+radv's time at every point, 64² with 16384 triangles included (2013 vs
+559 µs). The gap is per pixel. Experiments (`igpu-20261225T113814Z`,
+3 runs each at 512², 1024 triangles; scratch builds were not committed):
+
+| Our state | W3 µs |
+|---|---|
+| as before: 32_ABGR export, linear colour | 7814 |
+| FP16_ABGR export (EXP COMPR) + RB+ down-conversion, linear | 7829 |
+| tiled colour (`COLOR_SW_MODE` 24, 25 or 27), 32_ABGR | 7750 |
+| tiled + FP16 + RB+ | 3871 |
+| tiled + FP16 + RB+ + `SX_MRTn_BLEND_OPT` blend-disabled | 2555 |
+| the same + radv's `PA_SC_MODE_CNTL_1` | 2360-2560 |
+| radv | 1979 (2136 without binning) |
+
+Each half alone gains nothing: RB+ needs both a 16-bit export and a
+tiled target, and with them the SX's blend bypass is worth another 1.5x.
+What remains is about binning (radv's own `nobinning` costs 8%).
+Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
+`V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
+them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and
+`SX_MRTn_BLEND_OPT` (`OPT_COMB_BLEND_DISABLED` for a target that does not
+blend) as radv sets them. They change nothing measurable on linear
+targets (7833 µs; sweep 61 of 64, gate 10/10,
+`sweep-sx-opt.txt`) and wait on tiled colour targets, which need the
+gfx10 swizzle in allocation, sampling and copies (and the D32 guard,
+which assumes a tiled gfx10 image is depth, changed with it).
 

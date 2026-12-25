@@ -1158,6 +1158,13 @@ mod hw {
         })
     }
 
+    /// FP16 colour exports (EXP COMPR) and RB+ on gfx1036; on unless
+    /// `ATRIUM_RDNA2_FP16_EXPORT=0` (for timing the 32-bit exports).
+    fn gfx10_fp16_export_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA2_FP16_EXPORT").map(|v| v != "0").unwrap_or(true))
+    }
+
     fn ps_fma_mix_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -6242,8 +6249,9 @@ mod hw {
                 if let Some(cid) = rp.color_ids[orig] {
                     if let Some(t) = st.targets.get(&cid) {
                         if let DirectImageKind::Color { cb_format, .. } = t.kind {
-                            if !target::is_gfx10() && cb_format.prefers_fp16_export()
+                            if cb_format.prefers_fp16_export()
                                 && (fs_f32_output_mask & (1u8 << (orig as u8))) != 0
+                                && (!target::is_gfx10() || gfx10_fp16_export_enabled())
                             {
                                 fp16_mask |= 1u8 << (phys as u8);
                             }
@@ -6265,7 +6273,7 @@ mod hw {
                 );
             }
             let want_ps_wave64 = ps_wave64_enabled();
-            let want_ps_fma_mix = ps_fma_mix_enabled() && fp16_mask != 0;
+            let want_ps_fma_mix = ps_fma_mix_enabled() && fp16_mask != 0 && !target::is_gfx10();
             let cached_variant = {
                 let p = st
                     .graphics_pipelines
@@ -6366,6 +6374,7 @@ mod hw {
             gfx_state.ps_lds_bytes = ps_lds_bytes;
             gfx_state.ps_scratch = ps_scratch;
             gfx_state.ps_fp16_export_mask = fp16_mask;
+            log::debug!("pixel shader colour exports: fp16 mask {fp16_mask:#x}, gfx10 {}", target::is_gfx10());
             gfx_state.ps_col_export_comps = ps_col_export_comps;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
             gfx_state.ps_sched_tune = ps_sched_tune_enabled();

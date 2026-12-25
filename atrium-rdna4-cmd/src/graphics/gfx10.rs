@@ -344,8 +344,13 @@ impl RenderPassBuilder {
         if s.ps_writes_sample_mask {
             return Err("pixel shader sample-mask exports are not implemented for RDNA2 (gfx1036) yet");
         }
-        if s.ps_fp16_export_mask != 0 {
-            return Err("FP16 colour exports are not implemented for RDNA2 (gfx1036) yet");
+        for i in 0..MAX_COLOR_ATTACHMENTS {
+            if s.ps_fp16_export_mask & (1 << i) != 0 {
+                let fmt = self.color_formats.get(i).copied().unwrap_or(ColorFormat::Unused);
+                if i >= self.num_color_attachments || !fmt.prefers_fp16_export() {
+                    return Err("ps_fp16_export_mask set for an unbound or incompatible color attachment");
+                }
+            }
         }
 
         let bias_en = u32::from(s.depth_stencil.depth_bias.is_some());
@@ -461,6 +466,13 @@ impl RenderPassBuilder {
         let mut target_mask = 0u32;
         let mut shader_mask = 0u32;
         let mut spi_col_fmt = 0u32;
+        let (mut sx_downconvert, mut sx_epsilon) = (0u32, 0u32);
+        // SX_MRTn_BLEND_OPT: COLOR_COMB_FCN and ALPHA_COMB_FCN
+        // OPT_COMB_BLEND_DISABLED for a target that does not blend, so RB+
+        // can bypass the blender (radv's value); no optimisation (0) for
+        // one that does.
+        const SX_BLEND_DISABLED: u32 = 6 << 8 | 6 << 24;
+        let mut sx_blend_opt = [SX_BLEND_DISABLED; 8];
         for i in 0..self.num_color_attachments {
             let fmt = self.color_formats.get(i).copied().unwrap_or(ColorFormat::Unused);
             let reg = r::CB_BLEND0_CONTROL + 4 * i as u32;
@@ -484,14 +496,27 @@ impl RenderPassBuilder {
                 0
             };
             self.g.reg(reg, val);
-            let spi = match (fmt.spi_shader_col_format(), s.ps_col_export_comps[i]) {
-                (0, _) => 0,
-                (1, 0 | 1) => 1,
-                (2, 0 | 1 | 2) => 2,
-                _ => 9,
+            if val != 0 {
+                sx_blend_opt[i] = 0;
+            }
+            let spi = if s.ps_fp16_export_mask & (1 << i) != 0 {
+                // FP16_ABGR (EXP COMPR), and RB+'s down-conversion of it.
+                sx_downconvert |= fmt.sx_ps_downconvert_fp16() << (4 * i);
+                sx_epsilon |= fmt.sx_blend_opt_epsilon_fp16() << (4 * i);
+                4
+            } else {
+                match (fmt.spi_shader_col_format(), s.ps_col_export_comps[i]) {
+                    (0, _) => 0,
+                    (1, 0 | 1) => 1,
+                    (2, 0 | 1 | 2) => 2,
+                    _ => 9,
+                }
             };
             spi_col_fmt |= spi << (4 * i);
         }
+        self.g.regs(r::SX_MRT0_BLEND_OPT, &sx_blend_opt);
+        self.g.reg(r::SX_PS_DOWNCONVERT, sx_downconvert);
+        self.g.reg(r::SX_BLEND_OPT_EPSILON, sx_epsilon);
         self.g.reg(r::CB_TARGET_MASK, target_mask);
         self.g.reg(r::CB_SHADER_MASK, shader_mask);
         self.g.reg(r::SPI_SHADER_COL_FORMAT, spi_col_fmt);
@@ -740,6 +765,47 @@ mod tests {
         // Nothing lands in a GFX12-only register: the GFX12 PS export
         // config is not GFX10 state.
         assert!(!regs.contains_key(&SPI_SHADER_GS_OUT_CONFIG_PS));
+    }
+
+    /// An FP16 export to an RGBA8 target: FP16_ABGR and RB+'s 8-bit
+    /// down-conversion, as radv's gfx1036 stream has them; a mask bit for a
+    /// target that has no FP16 path is refused.
+    #[test]
+    fn gfx10_fp16_export_turns_on_rb_plus() {
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.ps_fp16_export_mask = 1;
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::SPI_SHADER_COL_FORMAT], 4);
+        assert_eq!(regs[&r::SX_PS_DOWNCONVERT], 5);
+        assert_eq!(regs[&r::SX_BLEND_OPT_EPSILON], 6);
+        assert_eq!(regs[&r::SX_MRT0_BLEND_OPT], 0x0600_0600);
+
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.ps_fp16_export_mask = 2;
+        assert!(b.set_pipeline(&s).is_err());
+
+        // A blending target gets no SX blend optimisation.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let mut s = pipeline();
+        s.blend_attachments = vec![BlendAttachmentState { blend_enable: true, ..Default::default() }];
+        b.set_pipeline(&s).unwrap();
+        b.draw(3, 1, 0, 0).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_ne!(regs[&r::CB_BLEND0_CONTROL], 0);
+        assert_eq!(regs[&r::SX_MRT0_BLEND_OPT], 0);
+        assert_eq!(regs[&(r::SX_MRT0_BLEND_OPT + 4)], 0x0600_0600);
     }
 
     #[test]

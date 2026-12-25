@@ -778,8 +778,8 @@ pub fn compile_with_abi_fp16(
     if gfx10 && !matches!(f.stage, Stage::Compute | Stage::Vertex | Stage::Fragment) {
         return Err(Error::Unsupported(format!("{:?} shaders on gfx1036", f.stage)));
     }
-    if gfx10 && fp16_export_mask != 0 {
-        return Err(Error::Unsupported("16-bit colour exports on gfx1036 (EXP COMPR)".into()));
+    if gfx10 && o.ps_fma_mix && fp16_export_mask != 0 {
+        return Err(Error::Unsupported("V_FMA_MIX with DPP interpolation on gfx1036".into()));
     }
     if gfx10 && abi.gs_prim_export {
         return Err(Error::Unsupported("PrimitiveId export on gfx1036".into()));

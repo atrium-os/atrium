@@ -148,6 +148,10 @@ pub enum MI {
         src: [Option<O>; 4],
         /// Last export of the shader.
         done: bool,
+        /// Two VGPRs of packed 16-bit pairs (`SPI_SHADER_FP16_ABGR` and the
+        /// other 16-bit formats). GFX10 needs the `COMPR` bit for them;
+        /// GFX11+ exports them as two plain components.
+        compr: bool,
     },
     /// `buffer_store_b128` with an index (`idxen`): the attribute ring.
     BufStore {
