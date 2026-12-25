@@ -95,7 +95,7 @@ mode=0
     install -d -o root -g wheel -m 0755 /etc/atrium/services.d
     install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
 }
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 5 * igpu + 4 * mode))
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 7 * igpu + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -482,6 +482,22 @@ check "four distinct jails, the expected users, a memory ceiling each" 1 "$(said
 check "the first game was killed in mid-game" 1 "$(said 'game a killed')"
 check "the second game finished with the right result" 1 "$(said 'game b finished correctly')"
 check "every jail is gone afterwards" 1 "$(said 'all four jails are gone')"
+# A supervisor that stopped early has let go of its four jails without
+# seeing them go. They go when portcullisd reaps them; any still here after
+# a while is emptied, so that nothing of a failed first stage plays on
+# under the stages that follow, and what was left is kept.
+if [ "$(said 'all four jails are gone')" != 1 ]; then
+    waited=0
+    while jls name | grep -Eq 'org[-_.]atrium[-_.]ludus' && [ "$waited" -lt 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    jls jid name | awk '$2 ~ /org[-_.]atrium[-_.]ludus/' >"$output/jails-left.txt" 2>&1 || true
+    while read -r jid name; do
+        echo "  left behind by the first stage, emptied: $name"
+        pkill -9 -j "$jid" || true
+    done <"$output/jails-left.txt"
+fi
 if [ "$show" = 1 ]; then
     check "each scene was bound into its game's window" 1 "$(said 'both scenes bound')"
     check "a key was pressed at the compositor for the second game" 1 "$(said 'a key was pressed')"
@@ -563,6 +579,34 @@ if [ "$launch" = 1 ]; then
         HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
         /usr/local/bin/portcullis policy grant "$game_c" </dev/null >"$output/install/$game_c-grant.txt" 2>&1 ||
         gate_abort "the person's grant of $game_c failed: $(tail -1 "$output/install/$game_c-grant.txt")"
+
+    if [ "$igpu" = 1 ]; then
+        # The same game once more as a long play that never stands still:
+        # the one a reset is caused under, so that it is still drawing
+        # when the driver's five-second watchdog has fired and for the
+        # minute after.
+        game_r=org.atrium.ludus.yard-r
+        tree=$work/$game_r
+        install -d -m 0755 "$tree/bin"
+        install -m 0755 bin/ludus-yard "$tree/bin/yard"
+        cp -R bundle/assets "$tree/assets"
+        install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+        printf '320 180 40 320\n' >"$tree/window"
+        # The game commits a frame only when something moved, and plays as
+        # fast as its frames are drawn: the ball is kept rolling to and
+        # fro for all 2400 frames, about half a minute of drawing.
+        awk 'BEGIN { for (f = 60; f + 240 <= 2400; f += 240) {
+                 print f, "press right"; print f + 120, "release right"
+                 print f + 120, "press left"; print f + 240, "release left" }
+             print 2400, "end" }' >"$tree/autoplay"
+        manifest "$tree" "$game_r" "Ludus yard r" yard 256M fresco-socket
+        printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+        seal "$tree" "$game_r" yard ludus-yard
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            /usr/local/bin/portcullis policy grant "$game_r" </dev/null >"$output/install/$game_r-grant.txt" 2>&1 ||
+            gate_abort "the person's grant of $game_r failed: $(tail -1 "$output/install/$game_r-grant.txt")"
+    fi
 
     # The worker's rule becomes the one a seat has: limend starts it, as a
     # user of the game instance it serves.
@@ -791,6 +835,81 @@ POLICY
             tail -8 "$output/launch-mode.txt"
         } 2>/dev/null || true
     fi
+    if [ "$igpu" = 1 ]; then
+        # One more play, and in the middle of it a reset charged to the
+        # game: a probe on a descriptor minted for the same jail and
+        # person makes the driver reset the graphics engine. The driver
+        # then holds that person back for a minute; the executor waits
+        # that out and the play ends as a play does.
+        minted_before=$(grep -c 'device minted for jail' "$output/gpu-broker-igpu.log" || true)
+        reset_rc=0
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 300 /usr/local/bin/portcullis launch "$game_r" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
+        played=$!
+        waited=0
+        while [ "$(grep -c 'device minted for jail' "$output/gpu-broker-igpu.log" || true)" -le "$minted_before" ] &&
+            kill -0 "$played" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        # The probe starts only once the game has its scene and is
+        # committing frames to it.
+        waited=0
+        while ! grep -q '^scene [0-9][0-9]* on ' "$output/launch-reset.txt" && kill -0 "$played" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        account=$(sed -n 's/.*broker: uid \([0-9][0-9]*\): device minted for jail \([0-9][0-9]*\) .*/\2:\1/p' "$output/gpu-broker-igpu.log" | tail -1)
+        echo "account $account (mint lines before: $minted_before)" >"$output/igpu-reset.txt"
+        # When the reset came, to the second: the kernel's log has no
+        # clock of the wall, so its count of finished recoveries is watched.
+        resets_before=$(dmesg | grep -c 'recover: done' || true)
+        (
+            waited=0
+            while [ "$(dmesg | grep -c 'recover: done' || true)" -le "$resets_before" ] && [ "$waited" -lt 240 ]; do
+                sleep 0.5
+                waited=$((waited + 1))
+            done
+            # Was the game still playing, and its executor still there?
+            alive=0
+            ! kill -0 "$played" 2>/dev/null || alive=1
+            echo "reset seen $(date -u +%T) (recoveries before: $resets_before); play alive $alive; executors $(pgrep -f aqueduct-gpu-direct-worker | wc -l | tr -d ' ')" >"$output/igpu-reset-time.txt"
+        ) &
+        watcher=$!
+        echo "probe started $(date -u +%T)" >>"$output/igpu-reset.txt"
+        case "$account" in
+            [1-9]*:[1-9]*) timeout 120 bin/gpu-mint-exec "$account" "$kit/bin/si-privreg" >>"$output/igpu-reset.txt" 2>&1 || true ;;
+        esac
+        echo "probe ended $(date -u +%T)" >>"$output/igpu-reset.txt"
+        # Evidence only: what the driver logged, and what a new client of
+        # the same person and of another person is told right after.
+        dmesg | grep -E 'recover|charged' >"$output/igpu-reset-dmesg.txt" 2>&1 || true
+        case "$account" in
+            [1-9]*:[1-9]*)
+                { timeout 60 bin/gpu-mint-exec "$account" /usr/bin/true; echo "same person: rc $?"
+                  timeout 60 bin/gpu-mint-exec "5:49991" /usr/bin/true; echo "another person, another jail: rc $?"; } >"$output/igpu-reset-mints.txt" 2>&1 || true ;;
+        esac
+        wait "$played" || reset_rc=$?
+        echo "play ended $(date -u +%T) rc $reset_rc" >>"$output/igpu-reset.txt"
+        # An executor whose game gave up is still in its bounded wait for
+        # the driver: it ends by itself, and is given the time to.
+        waited=0
+        while pgrep -f aqueduct-gpu-direct-worker >/dev/null 2>&1 && [ "$waited" -lt 90 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        echo "executors gone after $waited s more" >>"$output/igpu-reset.txt"
+        kill "$watcher" 2>/dev/null || true
+        wait "$watcher" 2>/dev/null || true
+        cat "$output/igpu-reset-time.txt" >>"$output/igpu-reset.txt" 2>/dev/null || echo "reset not seen" >>"$output/igpu-reset.txt"
+        dmesg | grep -E 'recover|charged' >"$output/igpu-reset-dmesg-end.txt" 2>&1 || true
+        waited=0
+        while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
     pkill -x limend || true
     if [ "$sound" = 1 ]; then
         sleep 1
@@ -861,11 +980,21 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             "$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null |
                 grep -c 'atrium-vk-icd (amd:' || true)"
         check "each GPU executor was a jail from the broker (uid $igpu_broker_uid), on a descriptor minted for the client's jail with limits" \
-            "$igpu_broker_uid 1 $((2 + mode)) $((2 + mode)) 0" \
+            "$igpu_broker_uid 1 $((3 + mode)) $((3 + mode)) 0" \
             "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c 'each worker gets a minted GPU device descriptor' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]*: device minted for jail [1-9][0-9]* \(1073741824 bytes, 4 queues, 2 address spaces, 4096 objects\)$' "$output/gpu-broker-igpu.log" || true) $(grep -c 'REFUSED' "$output/gpu-broker-igpu.log" || true)"
         check "the executor's jail had no GPU node while it drew" "1 0" \
             "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
         [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
+        # The reset in the middle of the fourth play: it was caused on the
+        # game's own account, the executor was held back and said so, and
+        # the play still ended with every frame it committed on the screen.
+        grep -q 'play alive 1' "$output/igpu-reset.txt" ||
+            echo "  the play had ended before the reset came: the step below proves nothing about the executor"
+        check "a reset charged to the game came while it was playing, and the executor was held back" "1 1 1 1" \
+            "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'play alive 1' "$output/igpu-reset.txt" || true) $(grep -c "charged to jail ${account%%:*} .*uid ${account##*:}:" "$output/igpu-reset-dmesg-end.txt" || true) $(grep -c 'holding this client back' "$output/gpu-broker-igpu.log" | awk '{ print ($1 >= 1) }')"
+        check "the executor waited the hold out, drew again, and the play ended with every frame shown" "0 1 1 1" \
+            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt") $(awk '$1 == "commits" { print ($2 >= 2400) }' "$output/launch-reset.txt")"
+        [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-reset.txt" "$output/igpu-reset-mints.txt" "$output/igpu-reset-dmesg.txt"; tail -12 "$output/launch-reset.txt"; } 2>/dev/null || true
         # A descriptor minted with the broker's limits is held to them:
         # address spaces, queues and buffers each stop at the limit.
         quota_rc=0

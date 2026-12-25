@@ -467,6 +467,17 @@ fn main() -> Result<()> {
             format!("KEY {KEY_RIGHT} 1"),
         ])?;
         println!("LUDUS_GATE a key was pressed at the compositor with the second game's window on top");
+        // The second game stays where it is until the key is in its
+        // window: how long the compositor takes must not be part of the
+        // play. A key that never arrives ends the run here, saying so.
+        let pressed = Instant::now();
+        game_b.control.write_all(b"K?\n")?;
+        let said = control_line(&mut game_b.control, CALL_TIMEOUT)
+            .map_err(|e| fail(format!("the key did not reach the second game's window: {e}")))?;
+        if said != "seen key" {
+            return Err(fail(format!("{}: expected `seen key`, got {said:?}", game_b.name)).into());
+        }
+        println!("LUDUS_GATE the key reached the second game's window after {} ms", pressed.elapsed().as_millis());
         game_a.control.write_all(b"GO\n")?;
         game_b.control.write_all(b"GO\n")?;
     }

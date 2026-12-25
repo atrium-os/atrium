@@ -27,7 +27,10 @@ use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS
 const STATS: u16 = 8;
 const TIMES: u16 = 9;
 /// How long the worker may take to answer, or to read what it is sent.
-const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longer than the minute a GPU driver may hold a game's drawing back
+/// after a reset the game caused: the game stands still for that time and
+/// then goes on, it does not end.
+const STALL: std::time::Duration = std::time::Duration::from_secs(90);
 /// The most frame events read while waiting for one reply.
 const MAX_EVENTS_PER_REPLY: u32 = 4096;
 

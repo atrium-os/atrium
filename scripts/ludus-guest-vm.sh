@@ -264,6 +264,20 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         grep -qx "$kmod_md5" "$evidence/igpu-stage.txt" ||
             gate_abort "the driver module in the guest is not the one named ($kmod_md5; see $evidence/igpu-stage.txt)"
         echo "driver module $kmod $kmod_md5" >>"$evidence/igpu-stage.txt"
+        # Optionally an older driver module too, one that does not charge
+        # resets or keep per-jail accounts: loaded after the gate, to see
+        # the broker's mint refuse it.
+        old_kmod=${LUDUS_IGPU_OLD_KMOD:-}
+        if [ -n "$old_kmod" ]; then
+            [ -f "$old_kmod" ] || gate_abort "LUDUS_IGPU_OLD_KMOD names no file"
+            old_md5=$(md5sum "$old_kmod" | awk '{ print $1 }')
+            [ -z "${LUDUS_IGPU_OLD_KMOD_MD5:-}" ] || [ "$old_md5" = "$LUDUS_IGPU_OLD_KMOD_MD5" ] ||
+                gate_abort "the older driver module is $old_md5, not the $LUDUS_IGPU_OLD_KMOD_MD5 asked for"
+            [ "$old_md5" != "$kmod_md5" ] || gate_abort "the older driver module is the same file as the driver under test"
+            vssh 'mkdir -p /root/igpu-old && cat >/root/igpu-old/atrium_gpu_amd_rdna2.ko && md5 -q /root/igpu-old/atrium_gpu_amd_rdna2.ko' \
+                <"$old_kmod" >"$evidence/igpu-old-stage.txt" 2>&1 || gate_abort "the older driver module did not reach the guest"
+            grep -qx "$old_md5" "$evidence/igpu-old-stage.txt" || gate_abort "the older driver module in the guest is not the one named"
+        fi
         vssh 'pciconf -lv | grep -B1 -A3 -i "display\|vga"' >"$evidence/igpu-pci.txt" 2>&1 || true
         # An image older than the CPU executor's system call class gets it
         # from the tree; jaild reads it when the guest comes back.
@@ -292,14 +306,26 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     fi
     vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
-    [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg | tail -60' \
+    [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
+    old_driver=0
+    if [ "$igpu" = 1 ] && [ -n "${old_kmod:-}" ]; then
+        # The driver under test is unloaded; the older one takes the GPU
+        # and is asked for a client the way the broker asks.
+        VSSH_CONNECT_TIMEOUT=30 vssh 'kldstat -q -n atrium_gpu_amd_rdna2 && echo STILL-LOADED
+            kldload /root/igpu-old/atrium_gpu_amd_rdna2.ko; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED
+            sleep 2; ls /dev/atrium-gpu0ctl
+            cd /root/ludus-guest/jail && rc=0; timeout 60 bin/gpu-mint-exec 5:2000 /usr/bin/true || rc=$?; echo "mint-rc $rc"
+            devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg | tail -30' \
+            >"$evidence/igpu-old-driver.txt" 2>&1 || true
+        old_driver=1
+    fi
     vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
     where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 5 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 7 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -322,6 +348,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             check "what reached the sound device is silence before the game and its knock after" "sound ok" "$verdict"
             GATE_EXPECT=12
         fi
+    fi
+    if [ "$old_driver" = 1 ]; then
+        # Refused for the right reason: the node was there to ask, the
+        # mint tool said why, and nothing was minted.
+        check "a driver that does not isolate its clients gives no minted device" "1 2 1 0 0" \
+            "$(grep -c '^/dev/atrium-gpu0ctl$' "$evidence/igpu-old-driver.txt") $(sed -n 's/^mint-rc //p' "$evidence/igpu-old-driver.txt") $(grep -c -E '^gpu_mint_exec: .*(lacks charged resets or per-jail accounts|does not say what it isolates)' "$evidence/igpu-old-driver.txt") $(grep -c '^minted for jail' "$evidence/igpu-old-driver.txt") $(grep -c -E 'STILL-LOADED|ATTACH-FAILED' "$evidence/igpu-old-driver.txt")"
+        grep -E '^gpu_mint_exec|mint-rc' "$evidence/igpu-old-driver.txt" || true
+        GATE_EXPECT=$((GATE_EXPECT + 1))
     fi
 fi
 gate_end

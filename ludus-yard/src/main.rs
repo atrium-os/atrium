@@ -155,21 +155,26 @@ fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), Str
 }
 
 /// Tell whoever launched the game that it has reached `frame`, on standard
-/// output, and wait there for `GO`. Standard output is then a socket: this
-/// is how a gate holds a game still while it inspects its jail.
-fn hold(frame: u64) -> Result<(), String> {
+/// output, and wait there for an answer. Standard output is then a socket:
+/// this is how a gate holds a game still while it inspects its jail. `GO`
+/// lets the game go on (`false`); `K?` asks it to stay until a key has gone
+/// down in its window and to say so (`true`), after which the gate answers
+/// again without a new announcement.
+fn hold(frame: u64, announce: bool) -> Result<bool, String> {
     use std::io::{Read, Write};
     use std::os::fd::AsFd;
     let fd = std::io::stdout().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
     let mut control = std::os::unix::net::UnixStream::from(fd);
     control.set_read_timeout(Some(std::time::Duration::from_secs(120))).map_err(|e| format!("hold: {e}"))?;
-    writeln!(control, "holding {frame}").map_err(|e| format!("hold: {e}"))?;
+    if announce {
+        writeln!(control, "holding {frame}").map_err(|e| format!("hold: {e}"))?;
+    }
     let mut answer = [0u8; 3];
     control.read_exact(&mut answer).map_err(|e| format!("hold: {e}"))?;
-    if &answer == b"GO\n" {
-        Ok(())
-    } else {
-        Err("hold: expected GO".into())
+    match &answer {
+        b"GO\n" => Ok(false),
+        b"K?\n" => Ok(true),
+        _ => Err("hold: expected GO or K?".into()),
     }
 }
 
@@ -392,7 +397,33 @@ fn run() -> Result<(), String> {
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
     for frame in 0..last {
         if holds.contains(&frame) {
-            hold(frame)?;
+            let mut announce = true;
+            while hold(frame, announce)? {
+                announce = false;
+                // The gate has pressed a key at the compositor and wants
+                // to know it is here before the play goes on: a slow
+                // compositor must not decide how far the ball rolls.
+                let window = window.as_mut().ok_or("hold: there is no window for a key to reach")?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let mut seen = false;
+                while !seen {
+                    for (press, button) in window.happened()?.buttons {
+                        if press {
+                            game.input().press(button);
+                            seen = true;
+                        } else {
+                            game.input().release(button);
+                        }
+                    }
+                    if !seen {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("hold: no key reached the window".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                println!("seen key");
+            }
         }
         if let Some(ms) = pauses.get(&frame) {
             println!("pausing {frame}");

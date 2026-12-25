@@ -1283,14 +1283,44 @@ What is still not as it will ship:
   command buffer cannot write a privileged register, and that the reset
   this costs is charged to that client, whose next queue is refused
   (`si_privreg` on a minted descriptor: one pass, then `Device busy`).
-  Run at `bba8a86` on the driver of `1356df7cf` (module md5 `0b99997f…`,
-  read inside the guest): 12 host checks, 40 in the guest. That run did
-  not exercise the executor's wait (the driver held nothing back during a
-  play) or the broker's refusal (no older driver was loaded); host tests
-  beside the broker cover both. No shipped
-  service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: the driver should
-  first stop banning an idle neighbour's queue after a reset, and turning
+  The broker asks the control node for the driver's features before it
+  mints, so a driver that lacks them, or does not answer, is never asked
+  for a client; a client that is root, or whose uid cannot be read, gets
+  none either. Run at `c9dd578` on the driver of `6c2585ee0` (module md5
+  `a09c7c6b…`, read inside the guest): 13 host checks, 42 in the guest.
+  In that run a reset was caused on a playing game's own account
+  (`gpu-mint-exec JAIL:UID si-privreg` during a play that keeps the ball
+  rolling): the driver charged the game's jail and person, the executor
+  said it was held back, the game stood still for 60.02 s and then drew
+  to its end with all 2401 frames shown; a new client for that person was
+  refused meanwhile and another person's was not. After the gate an older
+  module (md5 `5c89b79a…`) was loaded and refused a mint by name. No
+  shipped service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: turning
   it on is the owner's decision.
+- **A game outlasts the driver's hold.** After a reset charged to a
+  game, the driver answers its executor's `QUEUE_SUBMIT` with `EBUSY`
+  for up to 60 s. Every limit on the way from the game to that call is
+  either longer than the hold or does not run during it:
+
+  | Where | Limit | During a hold |
+  |---|---|---|
+  | Game, waiting for its worker (`ludus-scene` `STALL`) | 90 s | waits; was 30 s, and the game ended (guest run igpu-13) |
+  | Worker, reading the game (`ludus-render` worker `STALL`) | 10 s per record begun | not running: the worker is in a draw |
+  | Worker, one pass (`PASS_TIMEOUT_NS`) | 30 s | not counted: the fence is asked for after the submit returns, and the executor answers at once |
+  | Vulkan client to executor (`aqueduct-gpu-client`) | none on the socket | blocks until the executor answers |
+  | Executor, a held submission (`wait_out_busy`) | 70 s, tries every 0.5 s | waits, then submits |
+  | Executor, a submission's fence (`WAIT_TIMEOUT_MS`) | 5 s | starts only once the submission is taken |
+  | Worker to compositor (`display` `WAIT`) | 10 s per exchange | no exchange in progress |
+  | limend, its scene worker | no heartbeat | nothing to miss |
+
+  The Vulkan client's 5 s waits are for binary semaphores and presenting,
+  which the worker does not use. A worker or executor that has really
+  gone closes its socket, and that ends the game at once whatever the
+  limit: on a build host the game ended 28 ms after its worker was killed.
+  A hold that a further charged reset lengthens past the executor's 70 s
+  ends the submission with the driver's refusal, and one that outlasts
+  the game's 90 s ends the play: accepted, since by then the game has
+  cost two resets within a minute and a half.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

@@ -241,6 +241,12 @@ impl Proc {
                     if jail == 0 {
                         return Err(io::Error::other(format!("uid {uid}: the client is not in a jail")));
                     }
+                    // The driver holds a person back by uid, so a mint
+                    // names the client's own: never root's, whose account
+                    // the host's own mints share.
+                    if uid == 0 {
+                        return Err(io::Error::other("uid 0: no minted device for root"));
+                    }
                     Some(mint_device(uid, jail, *limits)?)
                 } else {
                     None
@@ -329,9 +335,20 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
         max_syncobjs: limits.objects,
         ..Default::default()
     };
+    let ctl = GpuCtl::open()
+        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}")))?;
+    // A driver that does not charge a reset to the app that caused it, or
+    // that keeps limits per descriptor and not per jail, lets one app take
+    // the GPU from everyone. It is asked before anything is minted, and a
+    // driver that does not answer is one that lacks them.
+    const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL);
+    let features = ctl.caps().map_err(|e| {
+        io::Error::other(format!("the GPU driver does not say what it isolates ({e}): no minted device"))
+    })?.features;
+    isolates_clients(features).map_err(io::Error::other)?;
     // The person is named so that a reset their app causes is charged to
     // them, not to each of their jails in turn.
-    let gpu = GpuCtl::open().and_then(|ctl| ctl.client_open_owned(jail, Some(uid), 0, 100, quota)).map_err(|e| {
+    let gpu = ctl.client_open_owned(jail, Some(uid), 0, 100, quota).map_err(|e| {
         if e.raw_os_error() == Some(libc::EBUSY) {
             // Not retried here: the client is refused and may come back.
             io::Error::other(format!(
@@ -341,14 +358,6 @@ pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Mint
             io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}"))
         }
     })?;
-    // A driver that does not charge a reset to the app that caused it, or
-    // that keeps limits per descriptor and not per jail, lets one app take
-    // the GPU from everyone: no device from such a driver.
-    let features = gpu.caps()
-        .map_err(|e| io::Error::other(format!("uid {uid}, jail {jail}: reading the driver's features: {e}")))?
-        .features;
-    const _: () = assert!(ISOLATING_FEATURES == FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL);
-    isolates_clients(features).map_err(io::Error::other)?;
     log::info!("broker: uid {uid}: device minted for jail {jail} ({limits})");
     Ok(Box::new(gpu))
 }
@@ -460,7 +469,12 @@ pub fn run(socket: &Path, launch: WorkerLaunch) -> Result<()> {
             Ok(c) => c,
             Err(e) => { log::warn!("broker: accept: {e}"); continue; }
         };
-        let uid = peer_uid(&client).unwrap_or(u32::MAX);
+        // Every cap and every mint is per uid: a client whose uid cannot
+        // be read is dropped.
+        let Some(uid) = peer_uid(&client) else {
+            log::warn!("broker: REFUSED, the client's uid could not be read");
+            continue;
+        };
         {
             let mut l = live.lock().unwrap();
             let total: usize = l.values().sum();
