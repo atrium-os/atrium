@@ -4571,9 +4571,16 @@ Review of 2de36fe (no High). Asked for and built:
     The lockstep run asserts equal errors again for a call
     whose capability is not found. Plants: the old order in
     the kernel proper, and in the model, are each found by
-    the walks; `InvalidSlot` back in the trap is found by
-    nothing, since no test has a thread without a root CNode
-    make a trap (owed). As it was found: the `Call` trap looks its
+    the walks; `InvalidSlot` back in the trap was found by
+    nothing then. **Reviewed 2026-12-25 (of 9c2cbd43):
+    C-L-13 closed,** with a test asked for and added the same
+    day (not reviewed): a thread with an address space, a
+    trap page and time but no root CNode makes `Call`,
+    `Signal`, `Send`, `Recv` and `ReplyRecv` through the trap
+    code, and each answers `NotConfigured`
+    (`a_trap_of_a_thread_with_no_root_cnode_is_refused_for_that_first`
+    in the kernel crate's boot tests); with `InvalidSlot`
+    back in the traps it fails at `Call`. As it was found: the `Call` trap looks its
     capability up before anything else, to tell a message
     call from a method, so a call with a capability that is
     not found and a deadline of nought is refused for the
