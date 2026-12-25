@@ -1,0 +1,33 @@
+loader_graphics_blit_convert | exit 0 | PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+SWEEP: 1 of 1 exit 0, 0 do not
+unloaded
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 305925 us (with clear), runs [344134, 292747, 273027] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+loader_graphics_blit_convert | exit 0 | PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+SWEEP: 1 of 1 exit 0, 0 do not
+unloaded
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 359091 us (with clear), runs [280601, 279272, 281854] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+loader_graphics_blit_convert | exit 0 | PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+SWEEP: 1 of 1 exit 0, 0 do not
+unloaded
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 270237 us (with clear), runs [264256, 258995, 266812] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
