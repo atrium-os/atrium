@@ -181,6 +181,16 @@ One export mechanism with two uses:
   failure leaves the copy path, logged once per process.
 - `HOST_COHERENT` stays: `si_map_speed` found both directions clean with no
   flush (run 2026-12-26 04:29Z).
+- A jailed process gets no environment, so its bundle switches the direct
+  map on by holding the file `direct-map` at its root (beside `bin/`): the
+  app's bundle for the driver, `org.atrium.aqueduct.gpu-direct` for the
+  executor. Both must; either alone keeps the copy path.
+  `ATRIUM_VK_DIRECT_MAP=0` turns it off even where the file is. The ludus
+  gate puts the file in both with `LUDUS_GATE_DIRECT_MAP=1`
+  (`LUDUS_DIRECT_MAP=1` from `cloud-vm.sh test ludus-igpu`). The
+  `gpu-client` system call class allows `BO_EXPORT_MAP` (0xc0104160), an
+  ioctl on the client's own buffer that hands a map fd of that buffer and
+  nothing else.
 - Both sides say once on stderr when the direct path is taken (the ICD:
   "direct map on"; the executor: "a map fd went to a client"), and once when
   they fall back, so a run with the switch on can prove it did not test the

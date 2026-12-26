@@ -365,6 +365,9 @@ install -m 0644 shaders/*.spv "$tree/shaders/"
 # For a measurement only: the worker reads frames back both ways by turns
 # and says how long each took.
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 1 ] || : >"$tree/readback-compare"
+# With LUDUS_GATE_DIRECT_MAP=1 (iGPU only) the worker maps host-visible
+# memory from its executor's BO, and so does the executor's bundle below.
+[ "${LUDUS_GATE_DIRECT_MAP:-0}" != 1 ] || : >"$tree/direct-map"
 # Or, with 2: frames read back as shown only, and the parts of handing each
 # to the compositor timed (copies, the write, the wait for its answer).
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 2 ] || echo hand-over >"$tree/readback-compare"
@@ -448,6 +451,7 @@ if [ "$own" = 1 ]; then
         tree=$work/$gpu_direct
         install -d -m 0755 "$tree/bin"
         install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-direct-worker"
+        [ "${LUDUS_GATE_DIRECT_MAP:-0}" != 1 ] || : >"$tree/direct-map"
         manifest "$tree" "$gpu_direct" "GPU executor on the device (one per app)" aqueduct-gpu-direct-worker 1G "" 100
         printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
         # Its system call class: a renderer's, and the GPU client's ioctls.

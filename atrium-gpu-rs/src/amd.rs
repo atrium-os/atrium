@@ -1575,14 +1575,6 @@ impl<'a> Bo<'a> {
     /// [`BO_EXPORTABLE`] only): it mmaps read and write (never exec), refuses
     /// every ioctl, and its mappings keep the pages until their last unmap.
     pub fn export_map(&self) -> io::Result<std::os::fd::OwnedFd> {
-        #[repr(C)]
-        #[derive(Default)]
-        struct ExportMap {
-            struct_size: u32,
-            flags: u32,
-            out_map_fd: i32,
-            _pad: u32,
-        }
         let mut a = ExportMap { struct_size: std::mem::size_of::<ExportMap>() as u32, ..Default::default() };
         // SAFETY: `self.fd` is this BO's open fd and `a` matches the kernel's
         // `struct atrium_gpu_bo_export_map`.
@@ -2608,6 +2600,16 @@ pub fn gpu_reset(ctl: &GpuCtl) -> io::Result<()> {
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// `struct atrium_gpu_bo_export_map` (`BO_EXPORT_MAP`).
+#[repr(C)]
+#[derive(Default)]
+struct ExportMap {
+    struct_size: u32,
+    flags: u32,
+    out_map_fd: i32,
+    _pad: u32,
+}
+
 /// Every ioctl a client makes on its device descriptor: what Capsicum
 /// leaves on it. With [`CLIENT_OBJECT_IOCTLS`], and without the two of
 /// [`CLIENT_IOCTLS_NOT_FILTERED_IN`], it is the `gpu-client` system call
@@ -2638,14 +2640,16 @@ pub const CLIENT_IOCTLS_NOT_FILTERED_IN: [u64; 2] = [
 ];
 
 /// The ioctls a client makes on what the device gives it: a buffer's
-/// mapping, facts, seal and share; a queue in its VM; work on that queue.
-pub const CLIENT_OBJECT_IOCTLS: [u64; 6] = [
+/// mapping, facts, seal, share and map fd; a queue in its VM; work on that
+/// queue.
+pub const CLIENT_OBJECT_IOCTLS: [u64; 7] = [
     iowr(G, 71, std::mem::size_of::<BoMmapInfo>()),
     iowr(G, 72, std::mem::size_of::<BoQuery>()),
     iow(G, 75, std::mem::size_of::<BoSeal>()),
     iowr(G, 76, std::mem::size_of::<BoExportShare>()),
     iowr(G, 79, std::mem::size_of::<QueueCreate>()),
     iowr(G, 83, std::mem::size_of::<QueueSubmit>()),
+    iowr(G, 96, std::mem::size_of::<ExportMap>()),
 ];
 
 /// Restrict `device_fd` to client ABI ioctls and enter FreeBSD Capsicum capability mode.

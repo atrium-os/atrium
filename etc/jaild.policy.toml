@@ -1297,6 +1297,7 @@ ioctls = [
     "0xc010414d",   # BO_IMPORT_SHARE
     "0xc018414f",   # QUEUE_CREATE
     "0xc0404153",   # QUEUE_SUBMIT
+    "0xc0104160",   # BO_EXPORT_MAP (a map fd of the client's own buffer)
 ]
 
 # The per-app GPU executor that drives the device itself
