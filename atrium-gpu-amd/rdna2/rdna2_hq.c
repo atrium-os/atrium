@@ -662,12 +662,17 @@ rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
  * (the work between them reads failed: the safe side). hq_mtx held.
  */
 void
-rdna2_hq_dead_add(struct rdna2_hq *q, uint32_t lo, uint32_t hi)
+rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t lo,
+    uint32_t hi)
 {
 	u_int n = q->ndead;
 
 	if ((int32_t)(hi - lo) < 0)
 		return;
+	if ((sc->inject & RDNA2_INJECT_DEAD_WIDEN) != 0 && n > 0) {
+		q->dead[0].hi = hi;	/* the old way: one range, widened */
+		return;
+	}
 	if (n > 0 && (int32_t)(lo - (q->dead[n - 1].hi + 1)) <= 0) {
 		if ((int32_t)(hi - q->dead[n - 1].hi) > 0)
 			q->dead[n - 1].hi = hi;
@@ -712,7 +717,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 			continue;
 		fence = hq_wb(q)[WB_FENCE / 4];
 		if ((int32_t)(q->seq - fence) > 0)
-			rdna2_hq_dead_add(q, fence + 1, q->seq);
+			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 	}
 	rdna2_mec_enable(sc);
 	for (i = 0; i < nitems(sc->hq_live); i++) {
@@ -795,7 +800,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			uint32_t fence = hq_wb(q)[WB_FENCE / 4];
 
 			if ((int32_t)(q->seq - fence) > 0)
-				rdna2_hq_dead_add(q, fence + 1, q->seq);
+				rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 			hq_wb(q)[WB_FENCE / 4] = q->seq;
 			err2 = gq_program(sc, q);
 		}
@@ -819,8 +824,9 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		 */
 		uint32_t fence = hq_wb(q)[WB_FENCE / 4];
 
-		if ((int32_t)(q->seq - fence) > 0)
-			rdna2_hq_dead_add(q, fence + 1, q->seq);
+		if ((int32_t)(q->seq - fence) > 0 &&
+		    (sc->inject & RDNA2_INJECT_DEAD_NONE) == 0)
+			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 		hq_wb(q)[WB_FENCE / 4] = q->seq;
 		err = hq_program(sc, q);
 	}

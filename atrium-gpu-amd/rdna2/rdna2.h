@@ -350,6 +350,15 @@ struct rdna2_softc {
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
+/*
+ * The hq self-test's negative controls, each one old way of dead ranges:
+ * DEAD_WIDEN keeps one range and widens it over what landed between two
+ * resets; DEAD_NONE records none for a compute queue reset. (0x8000:
+ * rdna2-dummy-page's; 0x10000 to 0x40000: rdna2-copy-bound's; 0x80000:
+ * dummy_plant.)
+ */
+#define RDNA2_INJECT_DEAD_WIDEN	0x100000
+#define RDNA2_INJECT_DEAD_NONE	0x200000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -460,7 +469,8 @@ struct rdna2_hq {
 	}		dead[RDNA2_HQ_DEAD_N];
 };
 void	rdna2_mec_enable(struct rdna2_softc *sc);
-void	rdna2_hq_dead_add(struct rdna2_hq *q, uint32_t lo, uint32_t hi);
+void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t lo, uint32_t hi);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
 void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);
