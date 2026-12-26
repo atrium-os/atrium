@@ -101,10 +101,10 @@ clean_sh(struct rdna2_softc *sc, struct clean_ib *ib, uint32_t reg,
 static void
 clean_dispatch(struct rdna2_softc *sc, struct clean_ib *ib, uint64_t code,
     uint32_t rsrc1, uint32_t rsrc2, uint32_t threads, uint32_t groups,
-    uint64_t counter, uint32_t waves)
+    uint64_t counter, uint32_t waves, uint32_t spins)
 {
 	const uint32_t ud[4] = { (uint32_t)counter, (uint32_t)(counter >> 32),
-	    waves, CLEAN_SPINS };
+	    waves, spins };
 	const uint32_t pgm[2] = { (uint32_t)(code >> 8),
 	    (uint32_t)(code >> 40) };
 	const uint32_t rsrc[2] = { rsrc1, rsrc2 };
@@ -182,6 +182,7 @@ int
 rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	struct clean_ib ib;		/* 520 bytes of stack */
+	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0;
 	volatile uint32_t *cnt;
 	uint32_t seq;
 	int err;
@@ -201,13 +202,14 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	rdna2_pkt_acquire_all(ib.w);	/* no cached line of the counters */
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART, CLEAN_RSRC1(32, 1),
 	    CLEAN_RSRC2(65536), 256, CLEAN_WG, CLEAN_CODE_GART +
-	    CLEAN_DATA_OFF, CLEAN_WAVES_A);
+	    CLEAN_DATA_OFF, hang ? CLEAN_WAVES_A + 1 : CLEAN_WAVES_A,
+	    hang ? ~0u : CLEAN_SPINS);
 	/* The first dispatch's waves end before the second's start. */
 	ib_put(&ib, PACKET3(PACKET3_EVENT_WRITE, 0) | PACKET3_SHADER_COMPUTE);
 	ib_put(&ib, CS_PARTIAL_FLUSH | (4u << 8));
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
-	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B);
+	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B, CLEAN_SPINS);
 	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
 		for (u_int i = 0; i < CLEAN_IB_DW; i++)
 			ib_put(&ib, PACKET3(PACKET3_NOP, 0x3fff));

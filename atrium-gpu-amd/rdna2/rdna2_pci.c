@@ -621,6 +621,14 @@ rdna2_attach(device_t dev)
 	    "share, and leftovers may cross");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_faults", CTLFLAG_RD, &sc->clean_faults, 0,
+	    "cleans that failed (driver faults; 3 and no handover is tried)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_owed", CTLFLAG_RD, &sc->clean_owed, 0,
+	    "a clean failed: no handover until a GPU reset");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
 	    "live client shader queues of the owner holding the device");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),

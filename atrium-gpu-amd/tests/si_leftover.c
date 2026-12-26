@@ -19,9 +19,13 @@
  *   gpr:     the writer fills v1..v255 and s9..s105 with the marker; the
  *            reader stores v2..v255 and s9..s105 without writing them;
  *   gpr64-shared: the same in wave64 with SHARED_VGPR_CNT at its most.
- * Every wave also stores its HW_ID1. A case counts only if both its
+ * Every wave also stores its HW_ID1. A gpr case counts only if both its
  * writer and its reader passes ran on every SIMD (SI_LEFT_SIMDS, 4 on
- * gfx1036); otherwise it says INCONCLUSIVE.
+ * gfx1036). An lds pass is two workgroups of 64 KiB that wait until both
+ * are resident (si_leftover_gfx1036.h), so together they hold all 128 KiB
+ * of the WGP; an lds case counts only if every wave saw the other
+ * workgroup resident and both CUs ran writer and reader. Otherwise the
+ * case says INCONCLUSIVE.
  *
  * For each kind:
  *  1. Positive control: A writes, then A reads (same VMID). Reports
@@ -51,7 +55,10 @@
  *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
- *          no clean counted.
+ *          no clean counted;
+ *   hang:  (inject 0x800) each clean times out: EIO, one driver fault
+ *          more, a reset clears clean_owed and the device lives; after
+ *          three, a handover is refused at once (EIO).
  *
  * PASS means no leak in 2 to 4. Run as root with the client node attached
  * (SI_DEV, default /dev/atrium-gpu0). Exit 0: no leak, 1: a leak, 2:
@@ -121,7 +128,11 @@ static const struct kind {
 	    0x400c0000u | 63u, RSRC2(0), 0, 351 * 256, 15, INIT_W64 },
 };
 
-static int fd, bad, nwg, ncus, inconclusive;
+static int fd, bad, nwg, ncus, inconclusive, wg_env;
+/* lds kinds: waves that gave up waiting for the other workgroup. */
+static long apart;
+#define IS_LDS(k)	((k)->name[0] == 'l')
+#define RESIDENT_BIT	(1u << 24)	/* or-ed into HW_ID1 by the lds shaders */
 static int mint_fd(void);
 static const struct kind *K;	/* the kind under test */
 #define IDS_OFF		((uint64_t)nwg * REGION)
@@ -209,6 +220,11 @@ cl_ids(const uint32_t *ids, struct cus *m)
 		sa = (ids[i] >> 16) & 1;
 		wgp = (ids[i] >> 10) & 15;
 		cu = (ids[i] >> 8) & 3;		/* SIMD_ID */
+		/* LDS belongs to the CU (SIMDs 0-1, 2-3), shared in the WGP. */
+		if (IS_LDS(K)) {
+			cu >>= 1;
+			apart += (ids[i] & RESIDENT_BIT) == 0;
+		}
 		key = ((se * 2 + sa) * 16 + wgp) * 4 + cu;
 		m->bit[key / 64] |= 1ull << (key % 64);
 	}
@@ -245,6 +261,17 @@ cus_print(const char *what, const struct cus *m)
 static int
 covered(const char *what, const struct cus *w, const struct cus *r)
 {
+	if (IS_LDS(K)) {
+		/* Both CUs, every pass's two workgroups resident together. */
+		if (cus_count(w) >= 2 && cus_count(r) >= 2 && apart == 0)
+			return (1);
+		printf("INCONCLUSIVE: %s %s: the writer ran on %d CUs, the "
+		    "reader on %d, of 2; %ld waves not resident with the other "
+		    "workgroup\n", K->name, what, cus_count(w), cus_count(r),
+		    apart);
+		inconclusive = 1;
+		return (0);
+	}
 	if (cus_count(w) >= ncus && cus_count(r) >= ncus)
 		return (1);
 	printf("INCONCLUSIVE: %s %s: the writer ran on %d SIMDs, the reader on "
@@ -452,6 +479,7 @@ control(void)
 	long hits = -1, nz = 0;
 	int r;
 
+	apart = 0;
 	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
 	    cl_clear(&a) != 0) {
 		printf("SKIP: %s 1 control: setup: %s\n", K->name,
@@ -489,6 +517,7 @@ sequential(const char *what, uint32_t family, int rounds)
 	int r = 0, round;
 	uint32_t mark;
 
+	apart = 0;
 	for (round = 0; round < rounds && r == 0; round++) {
 		mark = 0x1eaa0000u | (uint32_t)round;
 		if (cl_open(&a, fd, family) != 0) {
@@ -545,6 +574,7 @@ concurrent(int ms)
 	pid_t child;
 	char go;
 
+	apart = 0;
 	if (pipe(pfd) != 0 || pipe(mfd) != 0) {
 		check(0, what, "pipe: %s", strerror(errno));
 		return;
@@ -575,6 +605,7 @@ concurrent(int ms)
 		    (t.tv_nsec - t0.tv_nsec) / 1000000 < ms);
 		printf("  %s 3: the writer ran %d passes\n", K->name, n);
 		(void)write(mfd[1], &cm, sizeof(cm));
+		(void)write(mfd[1], &apart, sizeof(apart));
 		_exit(0);
 	}
 	close(pfd[1]);
@@ -635,6 +666,12 @@ concurrent(int ms)
 	(void)waitpid(child, &status, 0);
 	if (read(mfd[0], &wm, sizeof(wm)) != sizeof(wm))
 		memset(&wm, 0, sizeof(wm));
+	else {
+		long ca = 0;
+
+		if (read(mfd[0], &ca, sizeof(ca)) == sizeof(ca))
+			apart += ca;
+	}
 	close(mfd[0]);
 	if (r == 0 && hits == 0 && !covered(what, &wm, &rm))
 		return;
@@ -847,6 +884,7 @@ excl_only(const char *mode)
 	long n, c0, c1;
 
 	K = &kinds[0];
+	nwg = 2;
 	if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
@@ -862,8 +900,37 @@ excl_only(const char *mode)
 		n = dev_sysctl("excl_n");
 		check(n == 0 && c1 == c0, "excl over: after it", "excl_n %ld, "
 		    "cleans %ld -> %ld, want 0 and none", n, c0, c1);
+	} else if (strcmp(mode, "hang") == 0) {
+		struct timespec t0;
+		long f, owed, dead, ms;
+		int k;
+
+		/* Each clean times out: a driver fault, never the new owner's. */
+		for (k = 1; k <= 3; k++) {
+			expect_err("excl hang: a handover whose clean hangs", EIO);
+			f = dev_sysctl("clean_faults");
+			check(f == k, "excl hang: counted as a driver fault",
+			    "clean_faults %ld, want %d", f, k);
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while ((owed = dev_sysctl("clean_owed")) == 1 &&
+			    ms_since(&t0) < 20000)
+				usleep(100000);
+			dead = dev_sysctl("gpu_dead");
+			check(owed == 0 && dead == 0, "excl hang: the reset "
+			    "clears it and the device lives", "clean_owed %ld, "
+			    "gpu_dead %ld after %ld ms", owed, dead,
+			    ms_since(&t0));
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		expect_err("excl hang: after 3 faults, no handover is tried", EIO);
+		ms = ms_since(&t0);
+		f = dev_sysctl("clean_faults");
+		dead = dev_sysctl("gpu_dead");
+		check(f == 3 && ms < 1000 && dead == 0, "excl hang: refused at "
+		    "once, the device lives", "clean_faults %ld, %ld ms, "
+		    "gpu_dead %ld", f, ms, dead);
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail or over\n", mode);
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, over or hang\n", mode);
 		return (2);
 	}
 	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : "PASS");
@@ -878,7 +945,7 @@ main(void)
 	size_t i;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	nwg = env_int("SI_LEFT_WG", 8);
+	wg_env = nwg = env_int("SI_LEFT_WG", 8);
 	ncus = env_int("SI_LEFT_SIMDS", 4);
 	if (nwg > 512 || (fd = open(dev, O_RDWR)) < 0) {
 		printf("SKIP: open %s: %s\n", dev, strerror(errno));
@@ -888,6 +955,8 @@ main(void)
 		return (excl_only(getenv("SI_LEFT_ONLY")));
 	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		K = &kinds[i];
+		/* lds: two workgroups a pass, resident together (128 KiB). */
+		nwg = IS_LDS(K) ? 2 : wg_env;
 		control();
 		sequential("2 one after the other, compute",
 		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE,

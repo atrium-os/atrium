@@ -829,6 +829,12 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
 		mtx_unlock(&sc->hq_mtx);
 		return (EBUSY);
 	}
+	/* Never a handover without a clean that worked (clean_owed). */
+	if (sc->excl_n == 0 && (sc->clean_owed ||
+	    sc->clean_faults >= RDNA2_CLEAN_FAULTS_MAX)) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EIO);
+	}
 	if (sc->excl && sc->excl_n != 0 && (sc->excl_kind != kind ||
 	    sc->excl_owner != owner)) {
 		mtx_unlock(&sc->hq_mtx);
@@ -884,14 +890,36 @@ fe_q_release(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_unlock(&sc->hq_mtx);
 }
 
-/* After a handover: clean the cores from the new queue (its ring if virtual). */
+/*
+ * After a handover: clean the cores from the new queue (its ring if
+ * virtual), before the queue is blamed on anyone. The last owner's queues
+ * all stopped cleanly (else a reset is owed and fe_q_hold said EBUSY), so
+ * a clean that fails is the driver's fault: not charged to the new owner
+ * (the queue's blame is still 0, so a stuck stop is anonymous), not on
+ * the give-up count (recover_driver), and no handover until a reset.
+ */
 static int
 fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 {
+	u_int n;
+	int err;
+
 	if (!handover)
 		return (0);
-	return (rdna2_clean_run(sc, q->ring != NULL ? q->ring : q) != 0 ?
-	    EIO : 0);
+	if ((err = rdna2_clean_run(sc, q->ring != NULL ? q->ring : q)) == 0)
+		return (0);
+	mtx_lock(&sc->hq_mtx);
+	n = ++sc->clean_faults;
+	sc->clean_owed = true;
+	sc->recover_driver = true;
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "clean: FAILED (%d), a driver fault (%u of %d): "
+	    "not charged to the new owner; no handover until a GPU reset%s\n",
+	    err, n, RDNA2_CLEAN_FAULTS_MAX, n >= RDNA2_CLEAN_FAULTS_MAX ?
+	    ", and none after it (detach to try again)" : "");
+	atomic_store_rel_int(&sc->recover_req, 1);
+	rdna2_fe_kick(sc, 0);
+	return (EIO);
 }
 
 static void *
@@ -920,11 +948,11 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			free(q, M_RDNA2FE);
 			return (NULL);
 		}
-		fe_q_blame(sc, q, blame, uid);
 		if ((*err = fe_q_clean(sc, q, handover)) != 0) {
 			fe_q_free(sc, q);
 			return (NULL);
 		}
+		fe_q_blame(sc, q, blame, uid);
 		return (q);
 	}
 	mtx_lock(&sc->hq_mtx);
@@ -963,11 +991,11 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			fe_q_free(sc, q);
 		return (NULL);
 	}
-	fe_q_blame(sc, q, blame, uid);
 	if ((*err = fe_q_clean(sc, q, handover)) != 0) {
 		fe_q_free(sc, q);
 		return (NULL);
 	}
+	fe_q_blame(sc, q, blame, uid);
 	return (q);
 }
 
@@ -1732,6 +1760,18 @@ rdna2_fe_start(struct rdna2_softc *sc)
 		return (err);
 	}
 	unit--;
+	/*
+	 * Unminted clients are trusted as the node's owner (one owner per
+	 * jail and uid, fe_q_hold): the node must be root's alone.
+	 */
+	if (sc->fe_cdev->si_mode != 0600 || sc->fe_cdev->si_uid != UID_ROOT ||
+	    sc->fe_cdev->si_gid != GID_WHEEL) {
+		device_printf(sc->dev, "fe: /dev/atrium-gpu%d is %o %u:%u, not "
+		    "0600 root:wheel; refused\n", unit, sc->fe_cdev->si_mode,
+		    sc->fe_cdev->si_uid, sc->fe_cdev->si_gid);
+		rdna2_fe_stop(sc);
+		return (EPERM);
+	}
 	a.mda_devsw = &rdna2_ctl_cdevsw;
 	if ((err = make_dev_s(&a, &sc->fe_ctl_cdev, "atrium-gpu%dctl",
 	    unit)) != 0) {

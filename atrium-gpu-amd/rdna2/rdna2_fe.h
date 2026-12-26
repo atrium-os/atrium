@@ -78,7 +78,7 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame,
 	    uint32_t uid, uint32_t owner_kind, uint64_t owner, int *err);
 #define	RDNA2_FE_EXCL_MINTED	1	/* owner: jail << 32 | uid */
-#define	RDNA2_FE_EXCL_NODE	2	/* owner: the VM maker's real uid */
+#define	RDNA2_FE_EXCL_NODE	2	/* owner: the VM maker's jail << 32 | ruid */
 /*
  * The jail or uid owed a GPU reset in the last minute (no new queue or
  * client), or with `mint`, mints are paused after too many charged resets.

@@ -125,9 +125,10 @@ pub struct Vm {
     charge: Charge,
     /// Who holds the shader cores while this VM's queues live (rdna2_fe_q_new), as a
     /// kind and an id that are compared together: a minted client's jail and person
-    /// (OWNER_MINTED, the jail's 32 bits above the uid's), else the real uid of the
-    /// process that made the VM (OWNER_NODE: it opened the root-only client node, or
-    /// was passed such an fd, so it is a system tool, not an app).
+    /// (OWNER_MINTED, the jail's 32 bits above the uid's), else the jail and real uid
+    /// of the process that made the VM (OWNER_NODE: it opened the client node, which
+    /// only root on the host and the services devfs shows it to can, or was passed
+    /// such an fd; a system tool or service, not an app).
     pub owner: (u32, u64),
     _count: ObjCount,
 }
@@ -199,7 +200,7 @@ pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
     // its own 32 bits; the kind keeps the two sorts of id apart.
     let owner = acct.map_or_else(
         // SAFETY: reads the current thread's credential.
-        || (OWNER_NODE, unsafe { sys::rdna2_fe_cur_ruid() } as u64),
+        || (OWNER_NODE, (unsafe { sys::rdna2_fe_cur_jail() } as u32 as u64) << 32 | unsafe { sys::rdna2_fe_cur_ruid() } as u64),
         |a| (OWNER_MINTED, (a.blame as u32 as u64) << 32 | a.uid as u64),
     );
     let mut err: c_int = 0;

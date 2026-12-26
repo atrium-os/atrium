@@ -15,6 +15,12 @@
  *	v_mov_b32 v2, s8
  *	global_store_dword v9, v2, s[2:3]
  *
+ * Both lds shaders begin resident together: every lane adds 1 to the
+ *   counter at dst + s1 - 16 (global_atomic_add, glc: the old value) and
+ *   polls it (glc dlc, s_sleep 1, at most 20000 times) until its group of
+ *   128 lanes, two 64-thread workgroups of 64 KiB LDS each, is complete;
+ *   s11 = 1 << 24 if so, else 0, or-ed into the HW_ID1 stored at the end.
+ *   Two such workgroups at once hold all 128 KiB of the WGP.
  * left_lds_writer: v1 = lane * 16; v2..v5 = s4; s0 times: ds_write_b128
  *   v1, v[2:5], v1 += 1024 (so s0 KiB of LDS); s_waitcnt lgkmcnt(0); the
  *   id; s_waitcnt_vscnt; s_endpgm.
@@ -28,19 +34,27 @@
  *   s9..s105 through v2 the same way; the id; s_endpgm. 351 registers,
  *   89856 bytes a workgroup.
  */
-static const uint32_t left_lds_writer[25] = {
+static const uint32_t left_lds_writer[50] = {
+	0x7e140281, 0x80899001, 0x7e160209, 0xdcc98000, 0x0c020a0b, 0xbf8c3f70,
+	0x2c181887, 0x4a181881, 0x34181887, 0xbe8a03ff, 0x00004e20, 0xdc319000,
+	0x0d02000b, 0xbf8c3f70, 0x7d82190d, 0xbf860006, 0xbf8e0001, 0x808a810a,
+	0xbf07800a, 0xbf85fff7, 0xbe8b0380, 0xbf820002, 0xbe8b03ff, 0x01000000,
 	0x34020084, 0x7e040204, 0x7e060204, 0x7e080204, 0x7e0a0204, 0xbe860300,
 	0xdb7c0000, 0x00000201, 0x4a0202ff, 0x00000400, 0x80868106, 0xbf078006,
-	0xbf85fff9, 0xbf8cc07f, 0xb908f817, 0x2c120085, 0x34121282, 0x8f078305,
-	0x80070107, 0x4a121207, 0x7e040208, 0xdc708000, 0x00020209, 0xbbfd0000,
-	0xbf810000,
+	0xbf85fff9, 0xbf8cc07f, 0xb908f817, 0x88080b08, 0x2c120085, 0x34121282,
+	0x8f078305, 0x80070107, 0x4a121207, 0x7e040208, 0xdc708000, 0x00020209,
+	0xbbfd0000, 0xbf810000,
 };
-static const uint32_t left_lds_reader[28] = {
+static const uint32_t left_lds_reader[53] = {
+	0x7e140281, 0x80899001, 0x7e160209, 0xdcc98000, 0x0c020a0b, 0xbf8c3f70,
+	0x2c181887, 0x4a181881, 0x34181887, 0xbe8a03ff, 0x00004e20, 0xdc319000,
+	0x0d02000b, 0xbf8c3f70, 0x7d82190d, 0xbf860006, 0xbf8e0001, 0x808a810a,
+	0xbf07800a, 0xbf85fff7, 0xbe8b0380, 0xbf820002, 0xbe8b03ff, 0x01000000,
 	0x34020084, 0x93070005, 0x8f078a07, 0x4a0c0207, 0xbe860300, 0xdbfc0000,
 	0x02000001, 0xbf8cc07f, 0xdc788000, 0x00020206, 0x4a0202ff, 0x00000400,
 	0x4a0c0cff, 0x00000400, 0x80868106, 0xbf078006, 0xbf85fff4, 0xb908f817,
-	0x2c120085, 0x34121282, 0x8f078305, 0x80070107, 0x4a121207, 0x7e040208,
-	0xdc708000, 0x00020209, 0xbbfd0000, 0xbf810000,
+	0x88080b08, 0x2c120085, 0x34121282, 0x8f078305, 0x80070107, 0x4a121207,
+	0x7e040208, 0xdc708000, 0x00020209, 0xbbfd0000, 0xbf810000,
 };
 static const uint32_t left_gpr_writer[363] = {
 	0xb908f817, 0x2c120085, 0x34121282, 0x8f078305, 0x80070107, 0x4a121207,

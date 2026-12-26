@@ -154,6 +154,16 @@ struct rdna2_softc {
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
 	 */
 	bool			excl;
+	/*
+	 * A clean that failed with the last owner's queues all stopped
+	 * cleanly is the driver's fault, not the new owner's: clean_owed
+	 * refuses every handover (EIO) until a reset, recover_driver keeps
+	 * that reset off the give-up count, and after RDNA2_CLEAN_FAULTS_MAX
+	 * of them no handover is tried again. hq_mtx.
+	 */
+	u_int			clean_faults;
+	bool			clean_owed;
+	bool			recover_driver;
 	uint32_t		excl_kind;
 	uint64_t		excl_owner;
 	u_int			excl_n;
@@ -319,6 +329,10 @@ struct rdna2_softc {
 #define RDNA2_INJECT_QNEW_FAIL	0x200
 /* The cleaner's IB is padded past its 128 dwords: the clean fails, EIO. */
 #define RDNA2_INJECT_CLEAN_OVER	0x400
+/* The cleaner waits for a wave that never comes: its fence times out. */
+#define RDNA2_INJECT_CLEAN_HANG	0x800
+/* Failed cleans (driver faults) after which no handover is tried. */
+#define RDNA2_CLEAN_FAULTS_MAX	3
 /* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
 #define RDNA2_GL2_PARKED_MAX	65536ul
 
