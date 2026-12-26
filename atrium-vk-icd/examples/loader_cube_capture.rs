@@ -15,7 +15,8 @@
 //!     fails the test at layer D, so colour layer C stays white and depth
 //!     layer D 0.1 (a pass that read another depth layer would draw green).
 //! Every texel of every layer of both images is read back: the other layers
-//! keep their bytes. 16 cases.
+//! keep their bytes. 16 cases; and 2 passes of two layers (colour 2-3, depth
+//! 0-1) that only clear, each image at its own layers.
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::Operand;
@@ -110,6 +111,9 @@ struct Case {
     d_layer: u32,
     /// Load the depth (layer D at 0.1) rather than clear it to 1.0.
     load_depth: bool,
+    /// The views' (and the pass's) layer count. A pass of 2 layers only
+    /// clears (a draw lands at the views' first layer only).
+    count: u32,
     start: Start,
 }
 
@@ -162,10 +166,12 @@ fn main() -> std::process::ExitCode {
         for start in [Start::RenderPass, Start::Dynamic] {
             for load_depth in [false, true] {
                 for (c_layer, d_layer) in [(2, 0), (1, 3), (3, 1)] {
-                    cases.push(Case { c_layers: 4, c_layer, d_layers: 4, d_layer, load_depth, start });
+                    cases.push(Case { c_layers: 4, c_layer, d_layers: 4, d_layer, load_depth, start, count: 1 });
                 }
-                cases.push(Case { c_layers: 6, c_layer: 4, d_layers: 1, d_layer: 0, load_depth, start });
+                cases.push(Case { c_layers: 6, c_layer: 4, d_layers: 1, d_layer: 0, load_depth, start, count: 1 });
             }
+            // Two layers: colour 2-3, depth 0-1, each cleared at its own.
+            cases.push(Case { c_layers: 4, c_layer: 2, d_layers: 4, d_layer: 0, load_depth: false, start, count: 2 });
         }
         // Colour layers, then depth layers, W*H texels each.
         let texels = W * H * (6 + 4);
@@ -240,14 +246,14 @@ fn main() -> std::process::ExitCode {
                 dev.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(img)
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(if c.count > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D })
                         .format(format)
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: aspect,
                             base_mip_level: 0,
                             level_count: 1,
                             base_array_layer: layer,
-                            layer_count: 1,
+                            layer_count: c.count,
                         }),
                     None,
                 )
@@ -289,7 +295,7 @@ fn main() -> std::process::ExitCode {
                 let v = [cview, dview];
                 let fb = dev
                     .create_framebuffer(
-                        &vk::FramebufferCreateInfo::default().render_pass(rp).attachments(&v).width(W).height(H).layers(1),
+                        &vk::FramebufferCreateInfo::default().render_pass(rp).attachments(&v).width(W).height(H).layers(c.count),
                         None,
                     )
                     .expect("framebuffer");
@@ -435,13 +441,15 @@ fn main() -> std::process::ExitCode {
                         .clear_value(dclear);
                     dev.cmd_begin_rendering(
                         cb,
-                        &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&ca).depth_attachment(&da),
+                        &vk::RenderingInfo::default().render_area(area).layer_count(c.count).color_attachments(&ca).depth_attachment(&da),
                     );
                 }
             }
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
-            dev.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
-            dev.cmd_draw(cb, 3, 1, 0, 0);
+            if c.count == 1 {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+                dev.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+                dev.cmd_draw(cb, 3, 1, 0, 0);
+            }
             match c.start {
                 Start::RenderPass => dev.cmd_end_render_pass(cb),
                 Start::Dynamic => dev.cmd_end_rendering(cb),
@@ -460,11 +468,12 @@ fn main() -> std::process::ExitCode {
             let host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
             dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host, &[], &[]);
             let name = format!(
-                "colour layer {} of {}, depth layer {} of {}, depth {}, {}",
+                "colour layer {} of {}, depth layer {} of {}, {} layer(s), depth {}, {}",
                 c.c_layer,
                 c.c_layers,
                 c.d_layer,
                 c.d_layers,
+                c.count,
                 if c.load_depth { "loaded" } else { "cleared" },
                 if matches!(c.start, Start::RenderPass) { "render pass" } else { "dynamic rendering" },
             );
@@ -483,9 +492,9 @@ fn main() -> std::process::ExitCode {
                     }
                 };
                 for l in 0..c.c_layers {
-                    let want = if l != c.c_layer {
+                    let want = if !(c.c_layer..c.c_layer + c.count).contains(&l) {
                         colour_initial(l)
-                    } else if c.load_depth {
+                    } else if c.load_depth || c.count > 1 {
                         WHITE
                     } else {
                         GREEN
@@ -493,7 +502,13 @@ fn main() -> std::process::ExitCode {
                     check(&format!("colour layer {l}"), l * W * H, want);
                 }
                 for l in 0..c.d_layers {
-                    let want = if l == c.d_layer && !c.load_depth { 0.25f32.to_bits() } else { depth_initial(c, l) };
+                    let want = if c.count > 1 && (c.d_layer..c.d_layer + c.count).contains(&l) {
+                        1.0f32.to_bits()
+                    } else if l == c.d_layer && !c.load_depth {
+                        0.25f32.to_bits()
+                    } else {
+                        depth_initial(c, l)
+                    };
                     check(&format!("depth layer {l}"), DEPTH_AT + l * W * H, want);
                 }
                 if wrong.is_empty() {

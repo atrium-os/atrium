@@ -14820,6 +14820,10 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                 .and_then(|views| views.get(&vh).map(|v| v.base_array_layer))
         })
         .unwrap_or(0);
+    // The depth view keeps its own base layer.
+    let dyn_depth_base = depth_view_handle
+        .and_then(|vh| dev.image_views.lock().ok().and_then(|views| views.get(&vh).map(|v| v.base_array_layer)))
+        .unwrap_or(dyn_view_base);
     cb.dynamic_rendering_color_views = color_view_handles;
     cb.dynamic_rendering_depth_view = depth_view_handle;
     let clear_params = BeginRpClearParams {
@@ -14891,17 +14895,25 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             layered_clears.retain(|a| a.aspect_mask != 1);
         }
         if layer_count > 1 && !layered_clears.is_empty() && area_w > 0 && area_h > 0 && area_x >= 0 && area_y >= 0 {
-            let _ = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
-                attachments: layered_clears,
-                rects: vec![aqueduct_gpu::ClearRect {
-                    x: area_x,
-                    y: area_y,
-                    width: area_w,
-                    height: area_h,
-                    base_array_layer: dyn_view_base.saturating_add(1),
-                    layer_count: layer_count - 1,
-                }],
-            });
+            // Layers 1.. of each attachment's view: colour from the colour
+            // views' base, depth and stencil from the depth view's own.
+            let (colour, depth): (Vec<_>, Vec<_>) = layered_clears.into_iter().partition(|a| a.aspect_mask & 1 != 0);
+            for (attachments, base) in [(colour, dyn_view_base), (depth, dyn_depth_base)] {
+                if attachments.is_empty() {
+                    continue;
+                }
+                let _ = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+                    attachments,
+                    rects: vec![aqueduct_gpu::ClearRect {
+                        x: area_x,
+                        y: area_y,
+                        width: area_w,
+                        height: area_h,
+                        base_array_layer: base.saturating_add(1),
+                        layer_count: layer_count - 1,
+                    }],
+                });
+            }
         }
     }
     })
