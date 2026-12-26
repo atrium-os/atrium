@@ -6,7 +6,7 @@
 //! `RADV_DEBUG=dumpibs` on gfx1036, and is the state the hand-built
 //! triangle test (`atrium-gpu-amd/tests/si_client_test.c`, `tri10_build`)
 //! drew pixel-exact with on the iGPU. What GFX10.3 does not have here yet
-//! (tiled or 4x colour targets, D24 stencil, indirect draws, wave64 PS,
+//! (tiled or 4x colour targets, D24 stencil, indirect draws,
 //! scratch, VS LDS) is
 //! refused by name, never emitted as GFX12 state.
 use super::regs10 as r;
@@ -454,9 +454,6 @@ impl RenderPassBuilder {
         if s.vs_lds_bytes != 0 {
             return Err("vertex shaders using LDS are not implemented for RDNA2 (gfx1036) yet");
         }
-        if !s.ps_wave32 {
-            return Err("wave64 pixel shaders are not implemented for RDNA2 (gfx1036) yet");
-        }
         if s.ps_primitive_id {
             return Err("gl_PrimitiveID in pixel shaders is not implemented for RDNA2 (gfx1036) yet");
         }
@@ -730,7 +727,8 @@ impl RenderPassBuilder {
         self.g.reg(r::SPI_SHADER_PGM_HI_PS, (s.ps_va >> 40) as u32);
         self.g.reg(
             r::SPI_SHADER_PGM_RSRC1_PS,
-            (s.ps_vgprs - 1) / 8 | 0xc0 << 12 | 1 << 21,
+            // VGPRS in granules of 8 for wave32, 4 for wave64 (radv).
+            (s.ps_vgprs - 1) / if s.ps_wave32 { 8 } else { 4 } | 0xc0 << 12 | 1 << 21,
         );
         self.g
             .reg(r::SPI_SHADER_PGM_RSRC2_PS, ps_user << 1 | ps_lds << 8);
@@ -747,9 +745,9 @@ impl RenderPassBuilder {
         if !cntls.is_empty() {
             self.g.regs(r::SPI_PS_INPUT_CNTL_0, &cntls);
         }
-        // NUM_INTERP, PS_W32_EN.
+        // NUM_INTERP, PS_W32_EN (clear for a wave64 pixel shader).
         self.g
-            .reg(r::SPI_PS_IN_CONTROL, (cntls.len() as u32 & 0x3f) | 1 << 15);
+            .reg(r::SPI_PS_IN_CONTROL, (cntls.len() as u32 & 0x3f) | u32::from(s.ps_wave32) << 15);
         // FRONT_FACE_ALL_BITS 0: the front-face VGPR is a float whose sign
         // says front, which the compiler tests with V_CMP_LT_F32 0 < f (as
         // RADV does); all bits would make it the integer 1, a denormal.
@@ -947,6 +945,29 @@ mod tests {
     /// An FP16 export to an RGBA8 target: FP16_ABGR and RB+'s 8-bit
     /// down-conversion, as radv's gfx1036 stream has them; a mask bit for a
     /// target that has no FP16 path is refused.
+    /// A wave64 pixel shader: PS_W32_EN clear and VGPRS in granules of 4,
+    /// as radv programs gfx1036 by default; wave32 keeps granules of 8.
+    #[test]
+    fn gfx10_wave64_pixel_shader() {
+        let regs_for = |wave32: bool, vgprs: u32| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            b.begin_render_pass(&pass(8, 8)).unwrap();
+            let mut s = pipeline();
+            s.ps_wave32 = wave32;
+            s.ps_vgprs = vgprs;
+            b.set_pipeline(&s).unwrap();
+            b.end_render_pass().unwrap();
+            decode(&b.into_dwords().unwrap()).0
+        };
+        let w64 = regs_for(false, 24);
+        assert_eq!(w64[&r::SPI_PS_IN_CONTROL] & 1 << 15, 0, "PS_W32_EN clear");
+        assert_eq!(w64[&r::SPI_SHADER_PGM_RSRC1_PS] & 0x3f, 5, "(24 - 1) / 4");
+        let w32 = regs_for(true, 24);
+        assert_eq!(w32[&r::SPI_PS_IN_CONTROL] & 1 << 15, 1 << 15);
+        assert_eq!(w32[&r::SPI_SHADER_PGM_RSRC1_PS] & 0x3f, 2, "(24 - 1) / 8");
+    }
+
     #[test]
     fn gfx10_in_pass_barrier_breaks_the_batch_and_waits_for_pixels() {
         let mut b = RenderPassBuilder::new();
@@ -1082,9 +1103,6 @@ mod tests {
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true);
         b.begin_render_pass(&pass(8, 8)).unwrap();
-        let mut s = pipeline();
-        s.ps_wave32 = false;
-        assert!(b.set_pipeline(&s).err().unwrap().contains("RDNA2"));
         b.set_pipeline(&pipeline()).unwrap();
         let e = b.draw_indirect(0x40_0000, 1, 16).err().unwrap();
         assert!(e.contains("RDNA2"));

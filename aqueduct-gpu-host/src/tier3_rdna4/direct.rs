@@ -1005,9 +1005,11 @@ mod hw {
     }
 
     fn ps_wave64_enabled() -> bool {
-        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        // gfx1036: wave64 pixel shaders, radv's default there, where the
+        // compiler finds them safe; `ATRIUM_RDNA2_PS_WAVE64=0` keeps wave32.
         if target::is_gfx10() {
-            return false;
+            static GFX10: OnceLock<bool> = OnceLock::new();
+            return *GFX10.get_or_init(|| !std::env::var("ATRIUM_RDNA2_PS_WAVE64").is_ok_and(|v| v == "0"));
         }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -7082,6 +7084,13 @@ mod hw {
             log::debug!("pixel shader colour exports: fp16 mask {fp16_mask:#x}, gfx10 {}", target::is_gfx10());
             gfx_state.ps_col_export_comps = ps_col_export_comps;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
+            if target::is_gfx10() && !gfx_state.ps_wave32 {
+                // The first few, so a run shows wave64 was used.
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    log::info!("gfx1036 pixel shader {ps_va:#x}: wave64, {ps_vgprs} VGPRs");
+                }
+            }
             gfx_state.ps_sched_tune = ps_sched_tune_enabled();
             let max_scratch_dwords = vs_scratch_dwords.max(ps_scratch_dwords);
             if max_scratch_dwords > 0 {

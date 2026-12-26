@@ -1598,7 +1598,15 @@ lines for `CHIP_RAPHAEL_MENDOCINO` and `pbb_max_alloc_count` = lines / 3
 every single-sample target on gfx1036 (one RB: its tag budgets stay under
 that floor), so the word does not depend on the attachments. A 4x pass would
 take the disabled word (4x passes are refused on gfx1036 for now, and
-radv's table picks smaller bins there, unchecked). A pipeline barrier
+radv's table picks smaller bins there, unchecked). Pixel shaders run wave64 where the compiler finds them straight-line and
+free of wave-size-dependent ops (`is_wave64_safe`, the same test as GFX12),
+as radv runs every gfx1036 pixel shader by default (branch
+`rdna2-wave64`; `ATRIUM_RDNA2_PS_WAVE64=0` keeps wave32): `PS_W32_EN`
+clear, `SPI_SHADER_PGM_RSRC1_PS.VGPRS` in granules of 4, `S_WQM_B64` on
+entry, and the gfx10 `V_INTERP_P1/P2` inputs unchanged. Compute and vertex
+shaders stay wave32. The executor logs its first eight wave64 pixel
+shaders (`gfx1036 pixel shader ...: wave64`). Ludus's scene shader has
+control flow, so it stays wave32. A pipeline barrier
 inside a pass (a subpass self-dependency) emits `BREAK_BATCH`,
 `PS_PARTIAL_FLUSH` and an L0/L1 invalidate on gfx1036, so a draw that
 reads what an earlier draw's pixel shader stored sees it in every bin
