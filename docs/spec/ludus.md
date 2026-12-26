@@ -2504,7 +2504,23 @@ where the normal map that needs them arrives.
 - The reference's path tracer (`frame_at`) still lights by the
   triangle's own normal: it and `shaded_at` are not to be compared on
   a mesh with normals.
-- **Not yet run** on our driver's CPU backend or on the iGPU.
+- **On the iGPU** (igpu-36, 2026-12-26, `47227c8b`, module md5
+  `3f6e8532…`): the `reference` file passes 19 of 19 in the jailed
+  gate, the smooth-normal tests with llvmpipe's numbers (305 pixels of
+  the batch of blocks) and nothing unreal from the squashed
+  placements; the 1080p play had a median frame of 26.4 ms (one run).
+  The gate as a whole was red there, 11 of 13 host and 49 of 60 guest
+  checks, for two reasons outside the GPU:
+  - our driver's CPU backend, which the gate's two supervised games
+    draw on, cannot compile the skinned scene vertex stage as it now is
+    (`atrium-spv-compile`, bespoke backend: "iced-x86: Only one label
+    per instruction is allowed"; the cranelift backend compiles it).
+    Open with the CPU renderer work; not worked round here.
+    `ludus-cpu-driver-check.sh` is 2 of 6 until it is fixed.
+  - the device tests `blend`, `rows` and `skin` made scene pipelines
+    without the normal their vertex stage reads. llvmpipe drew them;
+    our driver refuses such a pipeline, rightly. The tests now give
+    the normal (`5382827b`); not yet rerun on the iGPU.
 
 ## 10. Where it will not work
 
