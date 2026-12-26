@@ -1016,6 +1016,10 @@ excl_only(const char *mode)
 		    strerror(rb));
 		cl_close(&a);
 		cl_close(&b);
+		r0 = dev_sysctl("gpu_resets");
+		check(r0 == r1, "excl blame: closing A and B after the reset "
+		    "resets nothing more (work the reset dropped is finished)",
+		    "gpu_resets %ld -> %ld", r1, r0);
 		na = cl_open(&a2, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ? errno : 0;
 		nb = cl_open(&b2, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ? errno : 0;
 		cl_close(&a2);
