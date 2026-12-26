@@ -2268,7 +2268,7 @@ after the other on compute or on the graphics queue, or at the same time on
 compute ([run](../igpu-runs/igpu-20261226T133637Z-leftover/leftover.txt);
 the numbers are in the HANDOFF row). frescod composites on the CPU by
 default (`render_backend.rs`), so window pixels are exposed only with
-`FRESCOD_RENDERER=gpu`; app to app is exposed today. The fix
+`FRESCOD_RENDERER=gpu`, which is not safe with apps on the iGPU until this lands; app to app is exposed today. The fix
 ([design note](../design/rdna2-shared-gfx-queue.md) §0): a cleaner shader
 that clears all LDS of the WGP, every VGPR and SGPR, at each change of
 account, and one account owning the device at a time (the graphics ring
