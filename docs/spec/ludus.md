@@ -1931,6 +1931,138 @@ same play without the waver and with the mapping off had 50.2 ms. That
 is one play each, so it says the mapping matters and is not a
 measurement.
 
+### 9.19 M5, step 5 as built: particles
+
+An effect is an emitter: about a hundred bytes of numbers. Where each of
+its particles is at a given age is a closed formula of those numbers, so
+nobody keeps a particle. The game sends the emitter, and sends it again
+as it ages; the worker and the reference each call the same function
+and draw what it returns.
+
+**The record.** `EMITTER` (0x1017) carries `EmitterParams`: where
+particles are born, the emitter's age in seconds, how many are born a
+second, how long one lives, the axis and half angle of the cone of
+starting velocities, the least and greatest starting speed, gravity,
+side and colour with alpha at birth and at death, a texture or none,
+adding or covering, soft or square, a seed, and a ceiling on live
+particles. Setting the record again with a later age is how particles
+move. Every number is checked when the record arrives (finite, in
+range, `ceil(rate * lifetime)` no more than the ceiling, the ceiling no
+more than 4,096); the product is of the two floats as they are, so 150
+a second for 1.2 seconds needs a ceiling of 181. A node is charged 128
+bytes and a row of 52 for each particle of its ceiling, whatever its
+age, and a scene may hold 65,536 particles in all or the commit is
+refused for capacity.
+
+**The formula** (`fresco_3d::EmitterParams::live`). Particle `i` is born
+at `i / rate` and lives while `0 <= age - i / rate < lifetime`. Three
+numbers in [0, 1) come from a hash of the seed and `i`: one places its
+starting direction evenly over the cone's cap by the cosine of its angle
+from the axis, one turns it about the axis, one picks its speed. Its
+centre is the origin plus velocity times its age plus half gravity times
+its age squared; its side and its colour go straight from the birth
+values to the death values over its life; the colour is held to bytes,
+as a renderer holds it. The function returns at most the ceiling's
+particles, the newest if floats would make more. `drawn` gives them in
+the order they are drawn: as born for an adding emitter, the farthest in
+front of the eye first for a covering one.
+
+**What is drawn.** Each particle is a square of its side across the
+eye's line of sight, centred on it. Particles are drawn after everything
+opaque, emitters in the order of their node ids: hidden by anything
+nearer along the pixel's ray, hiding nothing, unlit, casting no shadow,
+and not a placement (the visibility a frame reports is the scene's
+without them). An adding particle's colour times its amount is added to
+what is behind it; a covering one is that plus what is behind times one
+less its amount. The amount is its alpha, which for a soft particle
+falls off as one less the squared distance from its centre, to nothing
+at the inscribed circle. A texture multiplies the colour (its top left
+at the square's top left as seen) and not the amount.
+
+**The device** gains blending pipelines (`PipelineDesc::blend`: add, or
+premultiplied over), which test depth and do not write it and leave the
+visibility and shown targets alone, and a show pass (`Pass::show`). The
+shown bytes are encoded by the scene's fragment stage, so nothing can be
+blended into them; a frame that particles were blended into is shown by
+one more draw that samples the finished colour and writes the shown
+bytes again. A device that cannot sample its colour target has no show
+pipeline: frames with particles can then be read for a check and not
+shown, and the renderer says so by name.
+
+**The renderer** computes each emitter's rows on the CPU from `drawn`
+(a row's three vectors are the square's side along the picture's right
+and up, and its centre relative to the eye; its tint is the particle's)
+into a rows buffer that always has the ceiling's rows, and draws the
+live ones as one instanced draw of a unit square. Only rows that differ
+are sent to the device. The particle pipelines and the two small meshes
+are made when a scene first has an emitter, so a device that cannot
+blend still draws every scene without one.
+
+**The game.** `ludus_scene::Scene::emitter`, `set_emitter`,
+`remove_emitter`. In the runtime an entity with a `Spray` is a source
+of particles: its `Transform` says where and turns the cone's axis, a
+running one ages a step each simulation step, and the draw step sends
+the emitter when its numbers differ from the worker's (`Link::sprays`
+counts them). `Game::emitter` makes one. The yard sprays from a model
+named `fountain` (`make-yard.py --fountain`; the yard without it is
+unchanged byte for byte).
+
+Departures from §9.13 as proposed:
+
+- The scene has no clock of its own: the age is in the record and the
+  game sends it. A game that stops committing has still particles.
+- The worker evaluates the formula on the CPU and sends rows, not in a
+  vertex shader: it reuses the batch path already proven on the iGPU
+  and needs no integer hashing of our shader compilers. An emitter's
+  4,096 particles at most are a few tens of microseconds of arithmetic.
+- The show pass was not in the proposal; it follows from the shown
+  bytes being encoded in the shader (§9.12).
+
+Checks (llvmpipe; `ludus-m1-check.sh` 20 items, `ludus-m2-check.sh` 19):
+
+- The formula against values worked by hand (a jet's heights, sides and
+  tints at four ages), a spray of 800 inside its cone and speeds and
+  the same every time, the drawing order, 14 kinds of bad record.
+- The record through a session: its charge, its capture, moved by
+  setting it again, refused for a small ceiling, a bad number, a
+  texture that is none, and for the scene's 65,537th particle.
+- The reference against values worked by hand: added to a surface and
+  to the environment, hidden behind a surface, over once and twice,
+  soft at its middle and near its edge.
+- The device (`tests/blend.rs`) against values worked by hand, and the
+  show pass's bytes against the encoded colour; planted, a blending
+  pipeline that writes depth, one that writes visibility and one that
+  does not test depth each fail it. Passes on Atrium's own driver with
+  its CPU backend as well.
+- The fixture: a soft adding fountain partly behind a card and textured
+  covering smoke beside it, at 0.3, 1 and 5 seconds, at 1280 by 720: 0
+  of 921,600 pixels differ from the reference, with 7,938, 32,597 and
+  69,537 touched by a particle; also on Atrium's own driver with its
+  CPU backend. Missing particles, and particles a twentieth of a second
+  late, are each noticed; planted, a texture upside down, soft drawn
+  square, covering particles in order of birth and a covering emitter
+  that adds each fail it. The same frame again uploads nothing.
+- A spray run by the game for 30 steps against its emitter set by hand
+  at half a second: 0 of 420 touched pixels differ (a twentieth of a
+  second behind, 447 do); 30 emitters sent, no placement and no commit
+  more; a stopped spray is not sent; a bad one ends the game by the
+  worker's refusal.
+- The yard's fountain over 300 steps: 300 emitters sent, 151 bytes a
+  step on the channel, no placement more, every commit shown.
+
+Limits of this step, on purpose:
+
+- Not run on the iGPU. The gate's `LUDUS_BIG_FIGURE=1` now cooks the
+  big play's yard with the waver and the fountain and counts two
+  checks (expect 13 host, 55 guest); blending and sampling the 32-bit
+  float colour target are both new to our GPU backend's use.
+- A covering emitter sorts its own particles; two emitters are drawn in
+  node order whatever their depths.
+- Colours are bytes: a particle cannot be brighter than one.
+- A texture gives colour and no alpha; the cooker makes no emitters
+  from a scene file, a game makes them.
+- An emitter stops ageing at a million seconds.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
