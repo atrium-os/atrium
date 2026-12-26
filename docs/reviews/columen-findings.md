@@ -5345,14 +5345,25 @@ Review of 2de36fe (no High). Asked for and built:
     which destroy servers that hold callers); the name not cleared
     at the departure; another word; the caller's buffer in place of
     the taker's; no count in the model; a count for a receiver's
-    wait in the model. Not done: the reviewer's plant "write to the
-    frame of the meeting" has nothing to plant against, since no
-    frame is kept; a test that retypes the old frame's memory into
-    another object (the test deletes the frame and reads the raw
-    memory); a root image case. The reviewer's point that no
-    message reaches the word holds by the bound of a long message
-    (word 233) and is checked by the harness, which compares all 512
-    words of every followed buffer after every message.
+    wait in the model. Reviewed at c884f6b4: built right; two Lows
+    asked for and done. (1) The test now makes the old buffer from
+    a small untyped object of its own, and after the delete makes a
+    frame from the same memory (the same place, asserted) that a
+    third thread takes as its buffer: that memory is unchanged when
+    the caller leaves and the server's new buffer has 1. The
+    reviewer's plant is written on purpose in the runner
+    (`meeting.py`: the buffer's frame kept in the Reply object's
+    spare word at the meeting, the hint written there): the test
+    fails, in the harness's own comparison of the hint word of the
+    third thread's buffer; the walk with long messages among cores
+    does not find it, no walk swaps a buffer and reuses its memory.
+    (2) The ABI asserts at compile time that the hint word lies
+    beyond the last message word and every word a message names;
+    the kernel's host test of long messages sends the largest
+    message, 240 words with every word set, as a call and as its
+    answer, into buffers whose hint words hold known values, and
+    both are as they were. Not done: a root image case (no trap
+    changed).
   - **C-B-9 (Low, the reviewer's; fixed, not reviewed).** With no
     budget on the lent time nor on the reserve, a server that a
     caller's deadline put back on its reserve kept the core it was

@@ -2474,7 +2474,7 @@ rate.
   2a9e94b7), and C-L-7 with it. What is left is the rule for the server in
   §6.2b, and the cost for a server that does not ask.
 
-#### 6.2d A hint that says "ask now" (as built 2026-12-26; design reviewed, build not yet)
+#### 6.2d A hint that says "ask now" (as built 2026-12-26; reviewed)
 
 §6.2c left a server to ask at its give-up points, one trap a question. A
 server that asks often pays for it on every request, and one that asks

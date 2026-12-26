@@ -5607,6 +5607,35 @@ mod first_cell {
             0
         );
 
+        // The largest message there is, every word set, as a call
+        // and as its answer: all 234 words beyond the registers go
+        // over, and the hint word of either buffer (kernel spec
+        // §6.2d), which is the kernel's alone, is what it was.
+        let out: Vec<u64> = (0..234).map(|i| 0xa000 + i).collect();
+        let back: Vec<u64> = (0..234).map(|i| 0xb000 + i).collect();
+        let were = [mine, theirs].map(|f| read(&w, f, buffer::MESSAGE, 234));
+        write(&w, mine, buffer::MESSAGE, &out);
+        write(&w, mine, buffer::HINT, &[0x52]);
+        write(&w, theirs, buffer::HINT, &[0x51]);
+        let hints = |w: &Runs| {
+            [
+                read(w, mine, buffer::HINT, 1),
+                read(w, theirs, buffer::HINT, 1),
+            ]
+        };
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (240, 0));
+        assert_eq!(has(&mut w, server), (0, header(240, 0), six));
+        assert_eq!(read(&w, theirs, buffer::MESSAGE, 234), out);
+        assert_eq!(hints(&w), [[0x52], [0x51]]);
+        write(&w, theirs, buffer::MESSAGE, &back);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (240, 0));
+        assert_eq!(has(&mut w, client).0, 0);
+        assert_eq!(read(&w, mine, buffer::MESSAGE, 234), back);
+        assert_eq!(hints(&w), [[0x52], [0x51]]);
+        // (The buffers as they were, for what follows.)
+        write(&w, mine, buffer::MESSAGE, &were[0]);
+        write(&w, theirs, buffer::MESSAGE, &were[1]);
+
         // What a call gives away is the server's from the meeting.
         // The deadline that ends the call afterwards does not bring
         // it back: the caller has `TimedOut` and the gift is in the
