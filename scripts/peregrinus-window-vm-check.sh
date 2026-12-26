@@ -1,0 +1,148 @@
+#!/bin/sh
+# Peregrinus on x86-64: an unmodified Windows program with a window runs as a
+# signed app in an enforcing jail of the `windows` class, draws through
+# frescod and receives a key press (peregrinus.md §10.12, step R3).
+#
+#   ARCH=amd64 WINRAWSYS=<winrawsys.exe> HOSPES_TRAP_KO=<hospes_trap.ko> \
+#       sh scripts/peregrinus-window-vm-check.sh
+#
+# Needs a running amd64 guest on a kernel.atrium with systrap(2), with the
+# jailed stack deployed and etc/jaild.policy.toml of this tree installed
+# (scripts/peregrinus-rawsys-vm-check.sh does both and should pass first).
+# The window program, its import libraries and the input probe are the ones
+# scripts/peregrinus-vm-gate.sh carries for the arm64 gate; this script cuts
+# them out of that file so that there is one copy.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/gate.sh"
+gate_begin peregrinus-window 12
+V="$ROOT/scripts/vssh"
+export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
+: "${WINRAWSYS:?winrawsys.exe (Vaahana tests/windows/winrawsys.c)}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
+got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
+has() { printf '%s\n' "$1" | grep -c -- "$2"; }
+T=x86_64-unknown-freebsd
+W="${PG_WORK:-$(mktemp -d)}"
+G="$ROOT/scripts/peregrinus-vm-gate.sh"
+
+set -- env   # dash passes no arguments to a sourced file
+. "$ROOT/scripts/cloud-vm.sh" >/dev/null 2>&1
+
+# The arm64 gate's sources, by their here-document markers.
+cut_out() { awk -v s="$1" -v e="$2" '$0 ~ s {on=1; next} on && $0==e {exit} on {print}' "$G"; }
+mkdir -p "$W/win" "$W/probe/src"
+cut_out 'kernel32.def" <<' DEF > "$W/win/kernel32.def"
+cut_out 'user32.def" <<' DEF > "$W/win/user32.def"
+cut_out 'win-x64-gui.c" <<' C > "$W/win/win-x64-gui.c"
+cut_out 'PROBE_DIR/src/main.rs" <<' RS > "$W/probe/src/main.rs"
+[ -s "$W/win/win-x64-gui.c" ] && [ -s "$W/probe/src/main.rs" ] || gate_abort "could not cut the window program and probe out of peregrinus-vm-gate.sh"
+cat > "$W/probe/Cargo.toml" <<TOML
+[package]
+name = "peregrinus-vm-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+fresco-client = { path = "$ROOT/fresco-client" }
+fresco-protocol = { path = "$ROOT/fresco-protocol" }
+libc = "0.2"
+peregrinus-bridge = { path = "$ROOT/peregrinus/peregrinus-bridge" }
+peregrinus-input = { path = "$ROOT/peregrinus/peregrinus-input" }
+peregrinus-manifest = { path = "$ROOT/peregrinus/peregrinus-manifest" }
+peregrinus-wire = { path = "$ROOT/peregrinus/peregrinus-wire" }
+portcullis-ipc = { path = "$ROOT/portcullis/portcullis-ipc" }
+portcullis-sig = { path = "$ROOT/portcullis/portcullis-sig" }
+serde_json = "1"
+TOML
+LLVM="${LLVM_BIN:-/usr/lib/llvm-19/bin}"
+( cd "$W/win" \
+  && "$LLVM/llvm-dlltool" -m i386:x86-64 -d kernel32.def -l kernel32.lib \
+  && "$LLVM/llvm-dlltool" -m i386:x86-64 -d user32.def -l user32.lib \
+  && "$LLVM/clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector \
+        -mno-stack-arg-probe -O2 -c win-x64-gui.c -o gui.obj \
+  && "$LLVM/lld-link" /subsystem:windows /entry:mainCRTStartup /nodefaultlib gui.obj kernel32.lib user32.lib \
+        /out:win-x64-gui.exe ) >"$W/win.log" 2>&1 || gate_abort "the Windows window program did not build ($W/win.log)"
+build() { (cd "$1" && shift && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --release --target $T "$@" >"$W/build.log" 2>&1) || gate_abort "build failed in $1 ($W/build.log)"; }
+build "$ROOT/frescod"
+build "$ROOT/peregrinus/peregrinus-pack"
+build "$ROOT/peregrinus/peregrinus-launch-static"
+build "$W/probe" --config "target.$T.linker=\"rust-lld\""
+
+S="$W/stage"; rm -rf "$S"; mkdir -p "$S"
+cp "$ROOT/frescod/target/$T/release/frescod" "$ROOT/peregrinus/peregrinus-pack/target/$T/release/peregrinus-pack" \
+   "$ROOT/peregrinus/peregrinus-launch-static/target/$T/release/launch" "$W/probe/target/$T/release/peregrinus-vm-probe" \
+   "$W/win/win-x64-gui.exe" "$WINRAWSYS" "$HOSPES_TRAP_KO" "$S/" || gate_abort "a built file is missing"
+cp "$WINRAWSYS" "$S/winrawsys.exe"; cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"
+tar -C "$S" -czf "$W/stage.tgz" .
+"$V" 'rm -rf /var/tmp/pgw && mkdir -p /var/tmp/pgw && cat > /var/tmp/pgw/s.tgz' < "$W/stage.tgz"
+
+P=/var/tmp/pgw
+"$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 frescod peregrinus-pack launch peregrinus-vm-probe
+  test -f /root/e2e-key.pem
+  kldstat -q -n hospes_trap && kldunload hospes_trap; kldload ./hospes_trap.ko
+  mkdir -p /atrium/sockets/fresco /atrium/sockets/fresco-activation $P/gui; chmod 777 $P/gui
+  pkill -x frescod || true; sleep 1
+  rm -f /atrium/sockets/fresco/fresco.sock /atrium/sockets/fresco-activation/fresco-activation.sock
+  env FRESCOD_SPLIT=0 FRESCOD_RENDERER=compute FRESCOD_HEADLESS_PNG=$P/gui/screen \
+      FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK=$P/gui/wm.sock \
+      FRESCOD_INPUT_SOCK=$P/gui/inject.sock FRESCOD_INJECT_ACTIVATION=1 \
+      FRESCOD_ACTIVATION_SOCK=/atrium/sockets/fresco-activation/fresco-activation.sock \
+      daemon -f -o $P/gui/frescod.log $P/frescod </dev/null
+  i=0; while [ \$i -lt 40 ] && ! test -S $P/gui/inject.sock; do sleep 1; i=\$((i+1)); done
+  test -S /atrium/sockets/fresco/fresco.sock; test -S $P/gui/inject.sock
+  chmod 666 /atrium/sockets/fresco/fresco.sock
+  ./peregrinus-pack app --id org.atrium.peregrinus.wingui --name 'Win GUI' --launch $P/launch \
+      --target windows-x86_64 --mode gui --linked-engine --entrypoint guest/app.exe \
+      --guest $P/win-x64-gui.exe --out wg --sign /root/e2e-key.pem
+  ./peregrinus-pack app --id org.atrium.peregrinus.winraw --name 'Win raw call' --launch $P/launch \
+      --target windows-x86_64 --mode cli --linked-engine --entrypoint guest/app.exe \
+      --guest $P/winrawsys.exe --out wr --sign /root/e2e-key.pem
+  for b in wg wr; do
+    id=\$(sed -n 's/^id = \"\\(.*\\)\"/\\1/p' \$b/atrium.toml | head -1)
+    opifex uninstall \$id >/dev/null 2>&1 || true
+    opifex install \$b && portcullis policy grant \$id
+  done
+  dmesg -c >/dev/null" > "$W/install.log" 2>&1 \
+    || gate_abort "setup failed in the guest: $(tail -2 "$W/install.log" | tr '\n' ' ')"
+ok "frescod up (headless), module loaded, two signed bundles packed with the engine linked in and installed"
+M=$(got "cat $P/wg/atrium.toml")
+check "the packed manifest asks for the windows class and fresco, and no shared runtime" "1 1 0" \
+    "$(has "$M" '^syscalls = "windows"') $(has "$M" '^graphics = "fresco"') $(has "$M" 'shared-runtime')"
+
+# Launch the window program, wait for its first paint, press Shift+A through
+# frescod's injector, and note the jail's filter mode while it runs.
+run_gui() { "$V" "cd $P; rm -f $1; : > gui/frescod.mark; wc -l < gui/frescod.log > gui/frescod.mark
+  (timeout 90 portcullis launch --no-prompt org.atrium.peregrinus.wingui > $1 2>&1 < /dev/null; echo \"rc=\$?\" >> $1) &
+  i=0; while [ \$i -lt 120 ]; do grep -q PAINT_OK $1 2>/dev/null && break; grep -q '^rc=' $1 2>/dev/null && break; sleep 0.5; i=\$((i+1)); done
+  if grep -q PAINT_OK $1; then
+    for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep wingui >> $1.jail
+    sleep 1; ./peregrinus-vm-probe inject $P/gui/inject.sock >> $1.inject 2>&1
+  fi
+  wait; tail -n +\$((\$(cat gui/frescod.mark)+1)) gui/frescod.log > $1.frescod" >/dev/null 2>&1; got "cat $P/$1"; }
+
+O=$(run_gui g1)
+check "the window paints (WM_PAINT, BeginPaint, FillRect, EndPaint)" 1 "$(has "$O" '^WIN_X64_GUI_PAINT_OK')"
+check "the key press reaches the program as WM_KEYDOWN" 1 "$(has "$O" '^WIN_X64_GUI_KEY_OK vk=0x41')"
+check "the program exits 0" 1 "$(has "$O" '^rc=0$')"
+check "frescod delivered that key to a window of this run" 1 "$(got "grep -c 'inject KEY 4 1 -> window [1-9]' $P/g1.frescod" | awk '{print ($1>0)}')"
+check "the jail ran with the filter enforcing (sysfil.mode 2)" 1 "$(got "grep -c '^mode=2 ' $P/g1.jail")"
+check "the kernel logged no refused call" 0 "$(got "dmesg | grep -c 'sysfil:.*denied'")"
+
+R=$("$V" "timeout 120 portcullis launch --no-prompt org.atrium.peregrinus.winraw > $P/r1 2>&1 < /dev/null; echo \"rc=\$?\" >> $P/r1; cat $P/r1" 2>/dev/null | tr -d '\r')
+check "under the same launcher a raw system call from Windows code is refused" "1 1 1" \
+    "$(has "$R" '^rawsys: status c0000002') $(has "$R" '^PASS rawsys') $(has "$R" '^rc=0$')"
+
+got 'kldunload hospes_trap' >/dev/null
+U=$(run_gui g2)
+check "module unloaded: the launcher refuses to start the window program" "1 0 0" \
+    "$(has "$U" 'has no system call trap') $(has "$U" 'PAINT_OK') $(has "$U" '^rc=0$')"
+got "kldload $P/hospes_trap.ko" >/dev/null
+O2=$(run_gui g3)
+check "module loaded again: paints, takes the key, exits 0" "1 1 1" \
+    "$(has "$O2" '^WIN_X64_GUI_PAINT_OK') $(has "$O2" '^WIN_X64_GUI_KEY_OK vk=0x41') $(has "$O2" '^rc=0$')"
+check "frescod is still running" 1 "$(got 'pgrep -x frescod | wc -l' | tr -d ' ')"
+got 'pkill -x frescod' >/dev/null
+gate_end

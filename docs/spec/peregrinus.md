@@ -569,6 +569,41 @@ a `need:` that mounts the overlay `noexec` for the Windows classes, which closes
 manifest's class replaces `networked`, so the two do not combine yet); loading
 `hospes_trap.ko` at boot in the image; arm64.
 
+### 10.12 The window program on x86-64 (as built 2026-12-26; R3's second half)
+
+An unmodified Windows program with a window runs as a signed, opifex-installed app through
+`portcullis launch`, in an enforcing jail of the `windows` class, on the amd64 kernel.atrium:
+it paints through frescod and receives a key press. Gate:
+`scripts/peregrinus-window-vm-check.sh`, 12 of 12 in the cloud amd64 guest. With R2 (§10.11)
+and the 7-Zip half (§10.10) that is R3 for the Windows lane.
+
+- **The engine is linked into `bin/launch` on x86-64.** Vaahana's native lane enters the
+  program with every register the program's own, so its entry code reaches its per-thread
+  state at a fixed offset from the thread pointer, and a shared object cannot hold that
+  (`libperegrinus.so` does not link: `R_X86_64_TPOFF32 ... cannot be used with -shared`).
+  `peregrinus/peregrinus-launch-static` compiles the runtime's sources as a plain library and
+  links them into `launch`. Consequences: there is no shared runtime bundle on x86-64
+  (`peregrinus-pack app --linked-engine` writes no `[[shared-runtime]]` and asks for
+  `syscalls = "windows"`), each app bundle carries the engine (13 MB), and an engine fix
+  reaches an app when the app is repacked, not when a runtime bundle is updated. arm64 keeps
+  `libperegrinus.so.1` (it translates, and its entry code has registers to spare).
+- **The launcher requires the trap.** `launch` sets `VAAHANA_SYSCALL_TRAP=require` before
+  anything else, so with `hospes_trap.ko` unloaded, or in a class without `systrap`, the
+  window program does not start (checked).
+- The bridge and frescod are unchanged: the engine speaks to the in-process bridge over
+  `VAAHANA_FENESTRA_SOCK` exactly as on arm64, and the app needs only `graphics = "fresco"`.
+- The static launcher is pinned to Vaahana 57ec2b8 (main after PR 167); `peregrinus-runtime`
+  for arm64 stays on 31d6c3b until someone reruns the arm64 gate on a newer one.
+
+Not checked here: frescod ran headless with the compute renderer, started by the script, not
+as the session's display server; clipboard (tabulad), audio, the worker isolation mode and
+`peregrinus-wrap` were not run on x86-64; the test program is the gate's own small one, not a
+shipped application; `cargo`'s licence audit could not reach its index from the cloud
+container, so the new crate's lock file was compared by hand with the runtime's (version
+bumps of the same crates, plus `ash`, `cc`, `find-msvc-tools`, `zlib-rs`, `tracing`,
+`pin-project-lite`, all MIT, Apache-2.0 or Zlib): run `python3 scripts/licence-audit.py
+peregrinus/peregrinus-launch-static` where the index is reachable.
+
 ## 11. If Columen replaces FreeBSD
 
 Asked by Shankar 2026-12-26: scope now what changes if Columen

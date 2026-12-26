@@ -196,11 +196,34 @@ pub fn pack_runtime(spec: &RuntimePackSpec) -> Result<RuntimeInfo, PackError> {
     Ok(info)
 }
 
+/// How the bundle's `bin/launch` gets the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeLink {
+    /// `bin/launch` loads `libperegrinus.so.1` from the shared runtime bundle.
+    Shared,
+    /// The engine is linked into `bin/launch` (`peregrinus-launch-static`): the x86-64 native
+    /// lane (peregrinus.md §10.12). Windows targets only; the app asks for the `windows`
+    /// system call class, with which the engine traps the program's own system calls.
+    Linked,
+}
+
 /// Render least-privilege `atrium.toml` text delegating `org.atrium.runtime.peregrinus`.
 ///
 /// - CLI mode requests only `syscalls = "app"` (no graphics, no network, no audio, no files).
 /// - GUI mode adds `graphics = "fresco"` (no network, no audio, no files).
 pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
+    render_app_atrium_toml_linked(spec, RuntimeLink::Shared)
+}
+
+/// [`render_app_atrium_toml`] for either way of getting the engine.
+pub fn render_app_atrium_toml_linked(spec: &AppPackSpec, link: RuntimeLink) -> Result<String, PackError> {
+    if link == RuntimeLink::Linked
+        && (spec.target != Target::WindowsX86_64 || spec.isolation != IsolationMode::InProcess)
+    {
+        return Err(PackError::Manifest(
+            "a linked engine is for in-process windows-x86_64 bundles only".into(),
+        ));
+    }
     if !is_valid_app_id(&spec.app_id) || spec.app_id.len() > 128 {
         return Err(PackError::Manifest(format!(
             "invalid app_id {:?}",
@@ -237,6 +260,12 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
              isolation = \"jail\"\n"
         }
     };
+    let (class, runtime_section) = match link {
+        RuntimeLink::Shared => ("app", format!(
+            "\n[[shared-runtime]]\nid = \"{RUNTIME_ID}\"\ncatalog = \"atrium\"\npublisher = \"platform\"\nabi = \"{}\"\n",
+            spec.runtime_abi)),
+        RuntimeLink::Linked => ("windows", String::new()),
+    };
     let toml_text = format!(
         "[app]\n\
          id = \"{id}\"\n\
@@ -245,20 +274,13 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
          entry = \"bin/launch\"\n\
          \n\
          [capabilities]\n\
-         syscalls = \"app\"\n\
+         syscalls = \"{class}\"\n\
          {graphics_line}\
-         \n\
-         [[shared-runtime]]\n\
-         id = \"{rt_id}\"\n\
-         catalog = \"atrium\"\n\
-         publisher = \"platform\"\n\
-         abi = \"{abi}\"\n\
+         {runtime_section}\
          {worker_section}",
         id = spec.app_id,
         name = spec.app_name,
         ver = spec.app_version,
-        rt_id = RUNTIME_ID,
-        abi = spec.runtime_abi,
     );
 
     let parsed = portcullis_toml::Manifest::from_str(&toml_text)
@@ -316,6 +338,11 @@ pub fn render_peregrinus_toml(spec: &AppPackSpec) -> Result<String, PackError> {
 /// `peregrinus.toml`, `bin/launch`, `guest/`, `content.index`, optional `atrium.sig`,
 /// optional `.insula` archive).
 pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackError> {
+    pack_app_linked(spec, RuntimeLink::Shared)
+}
+
+/// [`pack_app`] for either way of getting the engine.
+pub fn pack_app_linked(spec: &AppPackSpec, link: RuntimeLink) -> Result<portcullis_toml::Manifest, PackError> {
     if !spec.launch_bin.is_file() {
         return Err(PackError::Manifest(format!(
             "launch binary {} does not exist",
@@ -335,7 +362,7 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
             )));
         }
     }
-    let atrium_toml = render_app_atrium_toml(spec)?;
+    let atrium_toml = render_app_atrium_toml_linked(spec, link)?;
     let peregrinus_toml = render_peregrinus_toml(spec)?;
 
     if spec.out_dir.exists() {
