@@ -398,7 +398,7 @@ fn serve(
         evidence.record(true, h, p, scene.version, mesh_bytes)?;
         let oneway = matches!(
             h.op,
-            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | fresco_3d::DATA
+            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | fresco_3d::DATA | fresco_3d::ROWS
         );
         let expected_flags = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
         let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY
@@ -435,6 +435,10 @@ fn serve(
                 fresco_3d::LIMITS if p.is_empty() => Ok(scene.limits().to_wire().to_vec()),
                 fresco_3d::DATA => {
                     let _ = scene.data(p);
+                    continue;
+                }
+                fresco_3d::ROWS => {
+                    let _ = scene.rows(p);
                     continue;
                 }
                 control::OP_SCENE_NODE_CLEAR => {
@@ -1111,6 +1115,106 @@ mod tests {
 
         // A limits query takes no payload.
         assert_eq!(wire_rpc(&mut app, LIMITS, &[0], true), b"unsupported");
+        wire_rpc(&mut app, QUIT, &[], false);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn worker_wire_takes_new_rows_for_a_batch_and_refuses_rows_it_does_not_have() {
+        use fresco_3d::{
+            BatchParams, GeometryParams, MaterialParams, PhysicalCameraParams, PhysicalEnvironmentParams, BATCH,
+            CAMERA, ENVIRONMENT, GEOMETRY, MATERIAL, ROWS, STREAM_POSITIONS, STREAM_ROWS, STREAM_TRIANGLES,
+        };
+        use std::time::Duration;
+
+        let dir = TestDir::new();
+        let config = Config {
+            extensions: Extensions::default(),
+            path: dir.0.clone(),
+            token: [0x52; 16],
+            generation: 1,
+            limit: 1 << 20,
+            assets: None,
+        };
+        let evidence = Evidence::open(dir.0.clone()).unwrap();
+        let (mut app, worker) = UnixStream::pair().unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let t = std::thread::spawn(move || {
+            serve_socket(worker, Duration::from_secs(20), config, evidence).unwrap();
+        });
+        let handle: [u8; 24] = wire_rpc(&mut app, HELLO, &[], false).try_into().unwrap();
+
+        let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // A row that puts the mesh at (x, 0, 0), untinted.
+        let row = |x: f32| {
+            let mut row = floats(&[1., 0., 0., x, 0., 1., 0., 0., 0., 0., 1., 0.]);
+            row.extend_from_slice(&[255; 4]);
+            row
+        };
+        let rows = |node: u32, first: u32, rows: &[Vec<u8>]| {
+            let mut payload = node.to_le_bytes().to_vec();
+            payload.extend_from_slice(&first.to_le_bytes());
+            rows.iter().for_each(|row| payload.extend_from_slice(row));
+            payload
+        };
+        let send_rows = |app: &mut UnixStream, payload: &[u8]| {
+            let h = Header::new(CLASS_DISPLAY, ROWS, 0, u32::try_from(payload.len()).unwrap());
+            envelope::write_message(app, h, payload).unwrap();
+        };
+
+        wire_set(&mut app, 1, GEOMETRY, GeometryParams { vertices: 3, triangles: 1, streams: 0 });
+        wire_data(&mut app, 1, STREAM_POSITIONS, &floats(&[0., 0., 0., 0.1, 0., 0., 0., 0.1, 0.]));
+        wire_data(&mut app, 1, STREAM_TRIANGLES, &[0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+        wire_set(&mut app, 2, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 });
+        wire_set(&mut app, 3, BATCH, BatchParams { geometry: 1, material: 2, rows: 3 });
+        wire_data(&mut app, 3, STREAM_ROWS, &[row(0.1), row(0.3), row(0.5)].concat());
+        wire_set(&mut app, 4, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [1.; 3] });
+        wire_set(
+            &mut app,
+            5,
+            CAMERA,
+            PhysicalCameraParams {
+                origin: [0.5, 0.5, 1.],
+                lower_left: [0., 0., 0.],
+                horizontal: [1., 0., 0.],
+                vertical: [0., 1., 0.],
+            },
+        );
+        let ack = wire_commit(&mut app, &handle, 0, false);
+        assert_eq!(&ack[..8], &1u64.to_le_bytes());
+
+        // New rows for rows the batch has are a version like any other.
+        send_rows(&mut app, &rows(3, 1, &[row(0.4), row(0.6)]));
+        let ack = wire_commit(&mut app, &handle, 1, false);
+        assert_eq!(&ack[..8], &2u64.to_le_bytes());
+
+        // Each of these is refused at its commit, not dropped: rows for a
+        // node that is no batch, for a node that is not there, past the
+        // batch's last row, starting past it, a row cut short, and a row
+        // that is not a placement. The transaction after each is whole.
+        let mut flattened = row(0.2);
+        flattened[..4].copy_from_slice(&0f32.to_le_bytes());
+        let cut = rows(3, 0, &[row(0.2)]);
+        let refused = [
+            rows(1, 0, &[row(0.2)]),
+            rows(99, 0, &[row(0.2)]),
+            rows(3, 2, &[row(0.2), row(0.2)]),
+            rows(3, 3, &[row(0.2)]),
+            rows(3, u32::MAX, &[row(0.2), row(0.2)]),
+            cut[..cut.len() - 1].to_vec(),
+            rows(3, 0, &[flattened]),
+            rows(3, 0, &[]),
+            vec![3, 0, 0],
+        ];
+        for (i, payload) in refused.iter().enumerate() {
+            send_rows(&mut app, payload);
+            assert_eq!(wire_commit(&mut app, &handle, 2 + i as u64, true), b"invalid", "case {i}");
+            // Nothing of the refused transaction is left: the same version
+            // commits again with nothing staged, and goes no further.
+            send_rows(&mut app, &rows(3, 0, &[row(0.1)]));
+            let ack = wire_commit(&mut app, &handle, 2 + i as u64, false);
+            assert_eq!(&ack[..8], &(3 + i as u64).to_le_bytes(), "case {i}");
+        }
         wire_rpc(&mut app, QUIT, &[], false);
         t.join().unwrap();
     }

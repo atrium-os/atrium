@@ -25,6 +25,12 @@ layout(set = 0, binding = 1) uniform sampler2D shadow;
 layout(set = 1, binding = 0) uniform sampler2D base;
 layout(location = 0) in vec3 rel;
 layout(location = 1) in vec2 st;
+#ifdef ROWS
+// An instance's tint, and its number among the rows drawn: `d.id` is then
+// the placement number of row zero.
+layout(location = 2) flat in vec3 tint;
+layout(location = 3) flat in uint instance;
+#endif
 layout(location = 0) out vec4 colour;
 // x: the placement, counted from one so that zero is the environment.
 // y: the bits of the distance from the eye.
@@ -50,9 +56,15 @@ void main() {
         float lit_by_sun = s.z - f.shadow_bias.y <= nearest ? 1.0 : faded;
         light += f.sun_irradiance.rgb * cosine * lit_by_sun;
     }
-    vec4 lit = vec4(d.reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
+    vec3 reflectance = d.reflectance;
+    uint id = d.id;
+#ifdef ROWS
+    reflectance *= tint;
+    id += instance;
+#endif
+    vec4 lit = vec4(reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
     colour = lit;
-    visibility = uvec2(d.id, floatBitsToUint(length(rel)));
+    visibility = uvec2(id, floatBitsToUint(length(rel)));
     vec3 c = clamp(lit.rgb, 0.0, 1.0);
     vec3 curve = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
     shown = vec4(mix(12.92 * c, curve, step(vec3(0.0031308), c)), 1.0);

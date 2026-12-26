@@ -320,6 +320,35 @@ pub const ACCEPT: u16 = 6;
 /// Sent by the worker, unasked, when a frame for an accepted version is
 /// published: the version it shows and the count of such frames, as `u64`s.
 pub const FRAME: u16 = 7;
+/// Replace rows of a batch that is committed or staged: node id and first
+/// row (`u32` LE each), then whole rows. The commit publishes them.
+pub const ROWS: u16 = 10;
+/// [`ROWS`] header: node id and first row.
+pub const ROWS_HEADER: usize = 8;
+/// One geometry drawn with one material once for each of its rows. Its
+/// rows arrive in [`DATA`] records, stream [`STREAM_ROWS`], and must be
+/// complete before the commit.
+pub const BATCH: u32 = 0x1014;
+pub const STREAM_ROWS: u8 = 0;
+/// A row on the wire: twelve `f32` (three rows mapping [x, y, z, 1] to world
+/// metres), then a tint of four bytes, 0..=255 for 0..=1, that multiplies
+/// the material's colour (the fourth is kept and not used).
+pub const BATCH_ROW_BYTES: usize = 52;
+/// Rows one batch may hold.
+pub const MAX_BATCH_ROWS: u32 = 1 << 16;
+/// The joints of one pose: three rows of four `f32` each (48 bytes a
+/// joint) that take a mesh position [x, y, z, 1] to where that joint puts
+/// it, in the mesh's own space. They arrive in [`DATA`] records, stream
+/// [`STREAM_ROWS`], and a [`ROWS`] record replaces joints it already has.
+pub const POSE: u32 = 0x1015;
+pub const POSE_JOINT_BYTES: usize = 48;
+/// Joints one pose may hold, and so the joints a skin may name.
+pub const MAX_POSE_JOINTS: u32 = 256;
+/// A geometry with a skin, drawn with a material as a pose moves it: each
+/// vertex goes to the sum, over its four joints, of its weight for the
+/// joint times where the joint puts it; then the rows place it in the
+/// world.
+pub const SKINNED: u32 = 0x1016;
 /// A geometry loaded by content hash from the title's asset store.
 pub const GEOMETRY_ASSET: u32 = 0x100f;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
@@ -333,6 +362,11 @@ pub const STREAM_NORMALS: u8 = 2;
 pub const STREAM_UVS: u8 = 3;
 pub const HAS_NORMALS: u8 = 1;
 pub const HAS_UVS: u8 = 2;
+/// A skin: for each vertex four joint numbers, then four weights, a byte
+/// each, the weights summing to 255. Only a [`SKINNED`] record draws a
+/// geometry that has one.
+pub const STREAM_SKIN: u8 = 4;
+pub const HAS_SKIN: u8 = 4;
 /// Geometry triangles one scene may resolve to, counting each placement.
 pub const MAX_GEOMETRY_TRIANGLES: u32 = 1 << 20;
 
@@ -407,22 +441,38 @@ pub fn cook_geometry(
     normals: Option<&[[f32; 3]]>,
     uvs: Option<&[[f32; 2]]>,
 ) -> Result<Vec<u8>, &'static str> {
+    cook_skinned_geometry(positions, triangles, normals, uvs, None)
+}
+
+/// [`cook_geometry`] for a mesh that may have a skin ([`STREAM_SKIN`]). A
+/// mesh with one is format 2, which a reader of format 1 refuses.
+pub fn cook_skinned_geometry(
+    positions: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    uvs: Option<&[[f32; 2]]>,
+    skin: Option<&[[u8; 8]]>,
+) -> Result<Vec<u8>, &'static str> {
     let vertices = u32::try_from(positions.len()).map_err(|_| "capacity")?;
     let count = u32::try_from(triangles.len()).map_err(|_| "capacity")?;
     if normals.is_some_and(|n| n.len() != positions.len())
         || uvs.is_some_and(|u| u.len() != positions.len())
+        || skin.is_some_and(|s| s.len() != positions.len())
     {
         return Err("invalid");
     }
-    let streams = u32::from(normals.map_or(0, |_| HAS_NORMALS) | uvs.map_or(0, |_| HAS_UVS));
+    let streams = u32::from(
+        normals.map_or(0, |_| HAS_NORMALS) | uvs.map_or(0, |_| HAS_UVS) | skin.map_or(0, |_| HAS_SKIN),
+    );
     let mut out = COOKED_GEOMETRY_MAGIC.to_vec();
-    for word in [1, vertices, count, streams] {
+    for word in [if skin.is_some() { 2 } else { 1 }, vertices, count, streams] {
         out.extend_from_slice(&word.to_le_bytes());
     }
     out.extend(positions.iter().flatten().flat_map(|v| v.to_le_bytes()));
     out.extend(triangles.iter().flatten().flat_map(|v| v.to_le_bytes()));
     out.extend(normals.into_iter().flatten().flatten().flat_map(|v| v.to_le_bytes()));
     out.extend(uvs.into_iter().flatten().flatten().flat_map(|v| v.to_le_bytes()));
+    out.extend(skin.into_iter().flatten().flatten());
     Ok(out)
 }
 
@@ -612,6 +662,180 @@ pub struct ModelParams {
     pub world_from_mesh: [[f32; 4]; 3],
 }
 
+/// What a [`SKINNED`] record carries: a geometry with a skin, a material,
+/// the pose that moves it, and where the posed mesh is.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SkinnedParams {
+    pub geometry: u32,
+    pub material: u32,
+    pub pose: u32,
+    pub world_from_mesh: [[f32; 4]; 3],
+}
+
+/// The declaration a [`POSE`] record carries.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PoseParams {
+    pub joints: u32,
+}
+
+/// Three rows that take a mesh position [x, y, z, 1] to where a joint puts it.
+pub type Joint = [[f32; 4]; 3];
+
+/// A retained pose: its declaration and the joints received so far.
+#[derive(Clone, Debug)]
+pub struct Pose {
+    pub declared: PoseParams,
+    pub joints: Vec<Joint>,
+}
+
+impl Pose {
+    /// The declared size, charged in full when the record is staged.
+    fn charge(&self) -> Option<usize> {
+        128usize.checked_add(usize::try_from(self.declared.joints).ok()?.checked_mul(POSE_JOINT_BYTES)?)
+    }
+
+    fn complete(&self) -> bool {
+        self.joints.len() == self.declared.joints as usize
+    }
+
+    /// Whole joints from `bytes`, every number finite and no larger than a
+    /// position may be, or nothing.
+    fn parse(bytes: &[u8]) -> Result<Vec<Joint>, &'static str> {
+        if bytes.is_empty() || bytes.len() % POSE_JOINT_BYTES != 0 {
+            return Err("invalid");
+        }
+        let mut joints = Vec::with_capacity(bytes.len() / POSE_JOINT_BYTES);
+        for joint in bytes.chunks_exact(POSE_JOINT_BYTES) {
+            let mut rows = [[0f32; 4]; 3];
+            for (slot, chunk) in rows.iter_mut().flatten().zip(joint.chunks_exact(4)) {
+                let value = f32::from_le_bytes(chunk.try_into().map_err(|_| "invalid")?);
+                // `abs() <= bound` is false for a NaN.
+                if !(value.abs() <= 1e6) {
+                    return Err("invalid");
+                }
+                *slot = value;
+            }
+            joints.push(rows);
+        }
+        Ok(joints)
+    }
+
+    /// Append joints, in order, up to the declared count.
+    fn append(&mut self, stream: u8, bytes: &[u8]) -> Result<(), &'static str> {
+        if stream != STREAM_ROWS {
+            return Err("invalid");
+        }
+        let joints = Self::parse(bytes)?;
+        if joints.len() > (self.declared.joints as usize).saturating_sub(self.joints.len()) {
+            return Err("invalid");
+        }
+        self.joints.extend(joints);
+        Ok(())
+    }
+
+    /// Replace joints from `first`, all of which it already has.
+    fn write(&mut self, first: u32, bytes: &[u8]) -> Result<(), &'static str> {
+        let joints = Self::parse(bytes)?;
+        let first = usize::try_from(first).map_err(|_| "invalid")?;
+        let end = first.checked_add(joints.len()).ok_or("invalid")?;
+        self.joints.get_mut(first..end).ok_or("invalid")?.copy_from_slice(&joints);
+        Ok(())
+    }
+
+    fn to_wire(&self) -> Vec<u8> {
+        self.joints.iter().flatten().flatten().flat_map(|v| v.to_le_bytes()).collect()
+    }
+}
+
+/// The declaration a [`BATCH`] record carries.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BatchParams {
+    pub geometry: u32,
+    pub material: u32,
+    pub rows: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchRow {
+    pub world_from_mesh: [[f32; 4]; 3],
+    pub tint: [u8; 4],
+}
+
+impl BatchRow {
+    /// A row from its [`BATCH_ROW_BYTES`] bytes, placed as validly as any
+    /// instance: finite, bounded and not flattened.
+    fn from_wire(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; BATCH_ROW_BYTES] = bytes.try_into().ok()?;
+        let mut world_from_mesh = [[0f32; 4]; 3];
+        for (slot, chunk) in world_from_mesh.iter_mut().flatten().zip(bytes.chunks_exact(4)) {
+            *slot = f32::from_le_bytes(chunk.try_into().ok()?);
+        }
+        let placed = PhysicalInstanceParams {
+            surface: PhysicalSurfaceParams { mesh: 0, reflectance: [0.; 3] },
+            world_from_mesh,
+        };
+        let tint = bytes.get(48..)?.try_into().ok()?;
+        placed.valid().then_some(Self { world_from_mesh, tint })
+    }
+
+    pub fn to_wire(&self) -> [u8; BATCH_ROW_BYTES] {
+        let mut out = [0; BATCH_ROW_BYTES];
+        for (chunk, v) in out.chunks_exact_mut(4).zip(self.world_from_mesh.iter().flatten()) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        out[48..].copy_from_slice(&self.tint);
+        out
+    }
+}
+
+/// A retained batch: its declaration and the rows received so far.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub declared: BatchParams,
+    pub rows: Vec<BatchRow>,
+}
+
+impl Batch {
+    /// The declared size, charged in full when the record is staged.
+    fn charge(&self) -> Option<usize> {
+        128usize.checked_add(usize::try_from(self.declared.rows).ok()?.checked_mul(BATCH_ROW_BYTES)?)
+    }
+
+    fn complete(&self) -> bool {
+        self.rows.len() == self.declared.rows as usize
+    }
+
+    /// Whole rows from `bytes`, each valid, or nothing.
+    fn parse(bytes: &[u8]) -> Result<Vec<BatchRow>, &'static str> {
+        if bytes.is_empty() || bytes.len() % BATCH_ROW_BYTES != 0 {
+            return Err("invalid");
+        }
+        bytes.chunks_exact(BATCH_ROW_BYTES).map(|row| BatchRow::from_wire(row).ok_or("invalid")).collect()
+    }
+
+    /// Append rows, in order, up to the declared count.
+    fn append(&mut self, stream: u8, bytes: &[u8]) -> Result<(), &'static str> {
+        if stream != STREAM_ROWS {
+            return Err("invalid");
+        }
+        let rows = Self::parse(bytes)?;
+        if rows.len() > (self.declared.rows as usize).saturating_sub(self.rows.len()) {
+            return Err("invalid");
+        }
+        self.rows.extend(rows);
+        Ok(())
+    }
+
+    /// Replace rows from `first`, all of which it already has.
+    fn write(&mut self, first: u32, bytes: &[u8]) -> Result<(), &'static str> {
+        let rows = Self::parse(bytes)?;
+        let first = usize::try_from(first).map_err(|_| "invalid")?;
+        let end = first.checked_add(rows.len()).ok_or("invalid")?;
+        self.rows.get_mut(first..end).ok_or("invalid")?.copy_from_slice(&rows);
+        Ok(())
+    }
+}
+
 /// A retained mesh above the small-mesh caps.
 #[derive(Clone, Debug)]
 pub struct Geometry {
@@ -622,14 +846,43 @@ pub struct Geometry {
     pub triangles: Vec<[u32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// For each vertex of a skinned mesh, four joint numbers then four
+    /// weights that sum to 255.
+    pub skin: Vec<[u8; 8]>,
+    /// One more than the highest joint number the skin names with a weight.
+    pub joints: u32,
 }
 
 impl Geometry {
+    /// Where a pose puts vertex `i` of this skinned mesh, in mesh space:
+    /// the sum, joint by joint in the skin's order, of the weight over 255
+    /// times the joint's rows applied to the position. This is the rule a
+    /// renderer's vertex stage follows. `None` if the vertex, its skin or a
+    /// joint it names is not there.
+    pub fn posed(&self, i: usize, pose: &[Joint]) -> Option<[f32; 3]> {
+        let [x, y, z] = *self.positions.get(i)?;
+        let skin = self.skin.get(i)?;
+        let mut out = [0f32; 3];
+        for k in 0..4 {
+            let weight = f32::from(skin[4 + k]) / 255.0;
+            // A joint that holds nothing of the vertex need not exist.
+            let rows = match pose.get(usize::from(skin[k])) {
+                Some(rows) => rows,
+                None if skin[4 + k] == 0 => continue,
+                None => return None,
+            };
+            for (sum, [a, b, c, d]) in out.iter_mut().zip(rows) {
+                *sum += weight * (a * x + b * y + c * z + d);
+            }
+        }
+        Some(out)
+    }
+
     fn declare(declared: GeometryParams) -> Result<Self, &'static str> {
         if declared.vertices < 3
             || declared.triangles == 0
             || declared.triangles > MAX_GEOMETRY_TRIANGLES
-            || declared.streams & !(HAS_NORMALS | HAS_UVS) != 0
+            || declared.streams & !(HAS_NORMALS | HAS_UVS | HAS_SKIN) != 0
         {
             return Err("invalid");
         }
@@ -640,21 +893,28 @@ impl Geometry {
             triangles: Vec::new(),
             normals: Vec::new(),
             uvs: Vec::new(),
+            skin: Vec::new(),
+            joints: 0,
         };
         geometry.charge().ok_or("capacity")?;
         Ok(geometry)
     }
 
     /// Check and take a cooked geometry whose bytes already matched `hash`.
-    fn from_cooked(bytes: &[u8], hash: [u8; 32]) -> Result<Self, &'static str> {
+    pub fn from_cooked(bytes: &[u8], hash: [u8; 32]) -> Result<Self, &'static str> {
         let word = |at: usize| -> Option<u32> {
             Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
         };
-        if bytes.get(..8) != Some(COOKED_GEOMETRY_MAGIC.as_slice()) || word(8) != Some(1) {
+        if bytes.get(..8) != Some(COOKED_GEOMETRY_MAGIC.as_slice()) {
             return Err("invalid");
         }
+        let format = word(8).ok_or("invalid")?;
         let (vertices, triangles) = (word(12).ok_or("invalid")?, word(16).ok_or("invalid")?);
         let streams = u8::try_from(word(20).ok_or("invalid")?).map_err(|_| "invalid")?;
+        // Format 2 is a mesh with a skin, and nothing else is.
+        if format != if streams & HAS_SKIN != 0 { 2 } else { 1 } {
+            return Err("invalid");
+        }
         let mut geometry = Self::declare(GeometryParams { vertices, triangles, streams })?;
         let v = usize::try_from(vertices).map_err(|_| "capacity")?;
         let t = usize::try_from(triangles).map_err(|_| "capacity")?;
@@ -664,6 +924,7 @@ impl Geometry {
             (STREAM_TRIANGLES, true, t.checked_mul(12)),
             (STREAM_NORMALS, streams & HAS_NORMALS != 0, v.checked_mul(12)),
             (STREAM_UVS, streams & HAS_UVS != 0, v.checked_mul(8)),
+            (STREAM_SKIN, streams & HAS_SKIN != 0, v.checked_mul(8)),
         ] {
             if present {
                 let end = at.checked_add(len.ok_or("capacity")?).ok_or("capacity")?;
@@ -691,6 +952,9 @@ impl Geometry {
         if d.streams & HAS_UVS != 0 {
             per_vertex += 8;
         }
+        if d.streams & HAS_SKIN != 0 {
+            per_vertex += 8;
+        }
         128usize
             .checked_add(v.checked_mul(per_vertex)?)?
             .checked_add(t.checked_mul(12)?)
@@ -703,6 +967,7 @@ impl Geometry {
             && self.triangles.len() == t
             && self.normals.len() == if d.streams & HAS_NORMALS != 0 { v } else { 0 }
             && self.uvs.len() == if d.streams & HAS_UVS != 0 { v } else { 0 }
+            && self.skin.len() == if d.streams & HAS_SKIN != 0 { v } else { 0 }
     }
 
     /// Append whole elements to one stream, in order. Nothing is kept from a
@@ -745,6 +1010,31 @@ impl Geometry {
                 floats(&mut self.normals, v, bytes, f32s)
             }
             STREAM_UVS if d.streams & HAS_UVS != 0 => floats(&mut self.uvs, v, bytes, f32s),
+            STREAM_SKIN if d.streams & HAS_SKIN != 0 => {
+                if bytes.is_empty() || bytes.len() % 8 != 0 {
+                    return Err("invalid");
+                }
+                if bytes.len() / 8 > v.saturating_sub(self.skin.len()) {
+                    return Err("capacity");
+                }
+                let mut parsed = Vec::with_capacity(bytes.len() / 8);
+                let mut joints = self.joints;
+                for element in bytes.chunks_exact(8) {
+                    let skin: [u8; 8] = element.try_into().map_err(|_| "invalid")?;
+                    if skin[4..].iter().map(|w| u32::from(*w)).sum::<u32>() != 255 {
+                        return Err("invalid");
+                    }
+                    for k in 0..4 {
+                        if skin[4 + k] != 0 {
+                            joints = joints.max(u32::from(skin[k]) + 1);
+                        }
+                    }
+                    parsed.push(skin);
+                }
+                self.skin.extend(parsed);
+                self.joints = joints;
+                Ok(())
+            }
             STREAM_TRIANGLES => {
                 if bytes.is_empty() || bytes.len() % 12 != 0 {
                     return Err("invalid");
@@ -782,6 +1072,23 @@ pub struct GeometrySurface {
     /// The texture whose colour multiplies the surface's reflectance. The
     /// geometry then has UVs.
     pub texture: Option<Arc<Texture>>,
+    /// For a row of a batch. The rows of one batch follow one another in
+    /// row order, and share its geometry and texture.
+    pub batch: Option<InBatch>,
+    /// For a skinned model: the pose that moves its geometry's vertices
+    /// before the rows place them, and the pose's node. The pose has every
+    /// joint the geometry's skin names.
+    pub pose: Option<(u32, Arc<Pose>)>,
+}
+
+/// Which row of which batch a placement is, and what its reflectance was
+/// made of: the material's colour times the row's tint over 255.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InBatch {
+    pub node: u32,
+    pub row: u32,
+    pub base: [f32; 3],
+    pub tint: [u8; 4],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -865,37 +1172,98 @@ impl Snapshot {
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
         let mut geometry_triangles = 0u64;
-        for n in nodes.values() {
+        // What a model or a batch draws: its geometry, its material and
+        // the material's texture, which needs a geometry with UVs.
+        let drawn = |geometry: u32, material: u32| {
+            let (Some(Node::Geometry(g)), Some(Node::Material(material))) =
+                (nodes.get(&geometry), nodes.get(&material))
+            else {
+                return Err("invalid");
+            };
+            let texture = match material.base_colour_texture {
+                0 => None,
+                id => match nodes.get(&id) {
+                    Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => Some(t.clone()),
+                    _ => return Err("invalid"),
+                },
+            };
+            Ok((g, material.base_colour, texture))
+        };
+        // A geometry with a skin is drawn only as a skinned model: its
+        // vertices mean nothing until a pose moves them.
+        let unskinned = |g: &Arc<Geometry>| if g.declared.streams & HAS_SKIN == 0 { Ok(()) } else { Err("invalid") };
+        for (&id, n) in nodes {
             let (surface, transform) = match n {
                 Node::Mesh(_) | Node::Colour(_) | Node::Texture(_) | Node::Material(_) => continue,
                 Node::Model(model) => {
-                    let (Some(Node::Geometry(g)), Some(Node::Material(material))) =
-                        (nodes.get(&model.geometry), nodes.get(&model.material))
-                    else {
-                        return Err("invalid");
-                    };
-                    let texture = match material.base_colour_texture {
-                        0 => None,
-                        id => match nodes.get(&id) {
-                            Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => {
-                                Some(t.clone())
-                            }
-                            _ => return Err("invalid"),
-                        },
-                    };
+                    let (g, reflectance, texture) = drawn(model.geometry, model.material)?;
+                    unskinned(g)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
                     geometry.push(GeometrySurface {
                         geometry: g.clone(),
-                        surface: PhysicalSurfaceParams {
-                            mesh: model.geometry,
-                            reflectance: material.base_colour,
-                        },
+                        surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
                         world_from_mesh: Some(model.world_from_mesh),
                         texture,
+                        batch: None,
+                        pose: None,
                     });
+                    continue;
+                }
+                Node::Skinned(model) => {
+                    let (g, reflectance, texture) = drawn(model.geometry, model.material)?;
+                    let Some(Node::Pose(pose)) = nodes.get(&model.pose) else {
+                        return Err("invalid");
+                    };
+                    // Every joint the skin names is in the pose.
+                    if g.declared.streams & HAS_SKIN == 0 || !pose.complete() || g.joints > pose.declared.joints {
+                        return Err("invalid");
+                    }
+                    geometry_triangles += u64::from(g.declared.triangles);
+                    if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
+                        return Err("capacity");
+                    }
+                    geometry.push(GeometrySurface {
+                        geometry: g.clone(),
+                        surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
+                        world_from_mesh: Some(model.world_from_mesh),
+                        texture,
+                        batch: None,
+                        pose: Some((model.pose, pose.clone())),
+                    });
+                    continue;
+                }
+                Node::Pose(pose) => {
+                    if !pose.complete() {
+                        return Err("invalid");
+                    }
+                    continue;
+                }
+                Node::Batch(batch) => {
+                    if !batch.complete() {
+                        return Err("invalid");
+                    }
+                    let (g, base, texture) = drawn(batch.declared.geometry, batch.declared.material)?;
+                    unskinned(g)?;
+                    geometry_triangles +=
+                        u64::from(g.declared.triangles) * u64::from(batch.declared.rows);
+                    if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
+                        return Err("capacity");
+                    }
+                    for (number, row) in (0u32..).zip(&batch.rows) {
+                        // The tint as a shader reads it: a byte over 255.
+                        let reflectance = [0, 1, 2].map(|c| base[c] * (f32::from(row.tint[c]) / 255.0));
+                        geometry.push(GeometrySurface {
+                            geometry: g.clone(),
+                            surface: PhysicalSurfaceParams { mesh: batch.declared.geometry, reflectance },
+                            world_from_mesh: Some(row.world_from_mesh),
+                            texture: texture.clone(),
+                            batch: Some(InBatch { node: id, row: number, base, tint: row.tint }),
+                            pose: None,
+                        });
+                    }
                     continue;
                 }
                 Node::Geometry(g) => {
@@ -933,6 +1301,7 @@ impl Snapshot {
             let mesh = match nodes.get(&surface.mesh) {
                 Some(Node::Mesh(mesh)) => mesh,
                 Some(Node::Geometry(g)) => {
+                    unskinned(g)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
@@ -942,6 +1311,8 @@ impl Snapshot {
                         surface: surface.clone(),
                         world_from_mesh: transform.copied(),
                         texture: None,
+                        batch: None,
+                        pose: None,
                     });
                     continue;
                 }
@@ -1115,6 +1486,9 @@ enum Node {
     Texture(Arc<Texture>),
     Material(MaterialParams),
     Model(ModelParams),
+    Batch(Arc<Batch>),
+    Pose(Arc<Pose>),
+    Skinned(SkinnedParams),
     Camera(PhysicalCameraParams),
 }
 impl Node {
@@ -1124,6 +1498,8 @@ impl Node {
             Self::Mesh(m) => checked_mesh_charge(m.positions.len(), m.triangles.len()).unwrap_or(usize::MAX),
             Self::Geometry(g) => g.charge().unwrap_or(usize::MAX),
             Self::Texture(t) => t.charge(),
+            Self::Batch(b) => b.charge().unwrap_or(usize::MAX),
+            Self::Pose(p) => p.charge().unwrap_or(usize::MAX),
             _ => 128,
         }
     }
@@ -1187,6 +1563,31 @@ impl Node {
                 }
                 Self::Model(m)
             }
+            SKINNED => {
+                let m: SkinnedParams = decode_exact(&p.params)?;
+                let placed = PhysicalInstanceParams {
+                    surface: PhysicalSurfaceParams { mesh: m.geometry, reflectance: [0.; 3] },
+                    world_from_mesh: m.world_from_mesh,
+                };
+                if !placed.valid() {
+                    return Err("invalid");
+                }
+                Self::Skinned(m)
+            }
+            POSE => {
+                let declared: PoseParams = decode_exact(&p.params)?;
+                if !(1..=MAX_POSE_JOINTS).contains(&declared.joints) {
+                    return Err("invalid");
+                }
+                Self::Pose(Arc::new(Pose { declared, joints: Vec::new() }))
+            }
+            BATCH => {
+                let declared: BatchParams = decode_exact(&p.params)?;
+                if !(1..=MAX_BATCH_ROWS).contains(&declared.rows) {
+                    return Err("invalid");
+                }
+                Self::Batch(Arc::new(Batch { declared, rows: Vec::new() }))
+            }
             SUN => {
                 let sun: SunParams = decode_exact(&p.params)?;
                 if !sun.valid() {
@@ -1227,6 +1628,9 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             }
             Node::Material(m) => (MATERIAL, fresco_protocol::encode(m)),
             Node::Model(m) => (MODEL, fresco_protocol::encode(m)),
+            Node::Batch(b) => (BATCH, fresco_protocol::encode(&b.declared)),
+            Node::Pose(p) => (POSE, fresco_protocol::encode(&p.declared)),
+            Node::Skinned(m) => (SKINNED, fresco_protocol::encode(m)),
         };
         let payload = fresco_protocol::encode(&SceneNodeSetPayload {
             node_id: id,
@@ -1241,20 +1645,24 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             u32::try_from(payload.len()).map_err(|_| "output")?,
         );
         aqueduct::envelope::write_message(&mut raw, header, &payload).map_err(|_| "output")?;
-        if let Some(g) = match node {
+        let streams: Vec<(u8, Vec<u8>)> = match node {
             // A geometry from the store is recorded by its name alone.
-            Node::Geometry(g) if g.asset.is_none() => Some(g),
-            _ => None,
-        } {
-            let streams: [(u8, Vec<u8>); 4] = [
+            Node::Geometry(g) if g.asset.is_none() => vec![
                 (STREAM_POSITIONS, g.positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_TRIANGLES, g.triangles.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_NORMALS, g.normals.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_UVS, g.uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
-            ];
+                (STREAM_SKIN, g.skin.iter().flatten().copied().collect()),
+            ],
+            Node::Pose(p) => vec![(STREAM_ROWS, p.to_wire())],
+            Node::Batch(b) => vec![(STREAM_ROWS, b.rows.iter().flat_map(BatchRow::to_wire).collect())],
+            _ => Vec::new(),
+        };
+        {
             for (stream, bytes) in &streams {
-                // 4080 is a multiple of every element size and fits a record.
-                for chunk in bytes.chunks(4080) {
+                // 3744 is a multiple of every element size (a row's 52 and a
+                // joint's 48 too) and fits a record.
+                for chunk in bytes.chunks(3744) {
                     let mut payload = id.to_le_bytes().to_vec();
                     payload.push(*stream);
                     payload.extend_from_slice(chunk);
@@ -1445,11 +1853,47 @@ impl Session {
                 .ok_or("invalid")?;
             let stream = *payload.get(4).ok_or("invalid")?;
             let bytes = payload.get(DATA_HEADER..).ok_or("invalid")?;
-            let Some(Some(Node::Geometry(staged))) = self.edits.get_mut(&id) else {
-                return Err("invalid");
+            match self.edits.get_mut(&id) {
+                // Staged geometry has one holder until its commit publishes it.
+                Some(Some(Node::Geometry(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                Some(Some(Node::Pose(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                _ => Err("invalid"),
+            }
+        })();
+        if let Err(e) = result {
+            self.failed = Some(e);
+        }
+        result
+    }
+
+    /// One [`ROWS`] record: replace rows a batch already has, or joints a
+    /// pose already has, staged in this transaction or committed. The
+    /// committed one is untouched until the commit; its copy is staged and
+    /// charged like any edit.
+    pub fn rows(&mut self, payload: &[u8]) -> Result<(), &'static str> {
+        let result = (|| {
+            if let Some(e) = self.failed {
+                return Err(e);
+            }
+            let word = |at: usize| {
+                payload.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("invalid")
             };
-            // Staged geometry has one holder until its commit publishes it.
-            Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes)
+            let (id, first) = (word(0)?, word(4)?);
+            let bytes = payload.get(ROWS_HEADER..).ok_or("invalid")?;
+            if !self.edits.contains_key(&id) {
+                let copy = match self.active.get(&id) {
+                    Some(Node::Batch(held)) => Node::Batch(Arc::new(Batch::clone(held))),
+                    Some(Node::Pose(held)) => Node::Pose(Arc::new(Pose::clone(held))),
+                    _ => return Err("invalid"),
+                };
+                self.stage(id, Some(copy))?;
+            }
+            match self.edits.get_mut(&id) {
+                Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
+                Some(Some(Node::Pose(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
+                _ => Err("invalid"),
+            }
         })();
         if let Err(e) = result {
             self.failed = Some(e);
@@ -2393,7 +2837,7 @@ mod geometry_tests {
             GeometryParams { vertices: 2, triangles: 1, streams: 0 },
             GeometryParams { vertices: 3, triangles: 0, streams: 0 },
             GeometryParams { vertices: 3, triangles: MAX_GEOMETRY_TRIANGLES + 1, streams: 0 },
-            GeometryParams { vertices: 3, triangles: 1, streams: 4 },
+            GeometryParams { vertices: 3, triangles: 1, streams: 8 },
         ] {
             let mut s = Session::new(MAX_SCENE_BYTES).unwrap();
             assert_eq!(set(&mut s, 1, GEOMETRY, bad), Err("invalid"));
@@ -2656,6 +3100,363 @@ mod geometry_tests {
         // sRGB 188 is half of full linear light, to within a byte's step.
         assert!((srgb_to_linear(188) - 0.5).abs() < 0.01);
         assert_eq!((srgb_to_linear(0), srgb_to_linear(255)), (0., 1.));
+    }
+
+    #[test]
+    fn a_batch_is_its_rows_as_placements_and_takes_new_rows_only_at_a_commit() {
+        let store = Store::new("batch");
+        let quad = store.put(&cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, None).unwrap());
+        // Row `i`: the quad at a tenth of its size, `i` to the right, tinted.
+        let row = |i: u32, tint: [u8; 4]| BatchRow {
+            world_from_mesh: [[0.1, 0., 0., i as f32], [0., 0.1, 0., 0.], [0., 0., 0.1, 0.]],
+            tint,
+        };
+        let wire = |rows: &[BatchRow]| rows.iter().flat_map(BatchRow::to_wire).collect::<Vec<u8>>();
+        let send = |s: &mut Session, id: u32, bytes: &[u8]| {
+            let mut payload = id.to_le_bytes().to_vec();
+            payload.push(STREAM_ROWS);
+            payload.extend_from_slice(bytes);
+            s.data(&payload)
+        };
+        let write = |s: &mut Session, id: u32, first: u32, bytes: &[u8]| {
+            let mut payload = [id.to_le_bytes(), first.to_le_bytes()].concat();
+            payload.extend_from_slice(bytes);
+            s.rows(&payload)
+        };
+        let rows: Vec<BatchRow> = (0..100).map(|i| row(i, [255, (i * 2) as u8, 0, 255])).collect();
+
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 4, BATCH, BatchParams { geometry: 1, material: 3, rows: 100 }).unwrap();
+        // In two records, as a long batch arrives.
+        send(&mut s, 4, &wire(&rows[..60])).unwrap();
+        send(&mut s, 4, &wire(&rows[60..])).unwrap();
+        s.commit(0, |_, snapshot, graph, _| {
+            assert_eq!(snapshot.geometry.len(), 100);
+            for (i, placed) in (0u32..).zip(&snapshot.geometry) {
+                let tint = [255, (i * 2) as u8, 0, 255];
+                assert_eq!(placed.batch, Some(InBatch { node: 4, row: i, base: [0.5; 3], tint }));
+                assert_eq!(placed.world_from_mesh, Some(rows[i as usize].world_from_mesh));
+                let green = 0.5 * (f32::from((i * 2) as u8) / 255.0);
+                assert_eq!(placed.surface.reflectance, [0.5, green, 0.]);
+            }
+            // The capture carries the declaration and every row.
+            assert!(graph.len() > 100 * BATCH_ROW_BYTES, "{}", graph.len());
+            Ok(())
+        })
+        .unwrap();
+
+        // Rows written to the committed batch show only after a commit.
+        let moved = row(7, [0, 0, 255, 255]);
+        write(&mut s, 4, 40, &wire(&[moved, moved])).unwrap();
+        s.commit(1, |_, snapshot, _, _| {
+            assert_eq!(snapshot.geometry.len(), 100);
+            for i in [40, 41] {
+                assert_eq!(snapshot.geometry[i].world_from_mesh, Some(moved.world_from_mesh));
+                assert_eq!(snapshot.geometry[i].surface.reflectance, [0., 0., 0.5]);
+            }
+            assert_eq!(snapshot.geometry[39].world_from_mesh, Some(rows[39].world_from_mesh));
+            assert_eq!(snapshot.geometry[42].world_from_mesh, Some(rows[42].world_from_mesh));
+            Ok(())
+        })
+        .unwrap();
+
+        // Each of these fails its commit and leaves version 2 on show.
+        let refuse = |s: &mut Session, reason: &str| {
+            assert_eq!(s.commit(2, |_, _, _, _| panic!("bad batch drawn")), Err(reason));
+            assert_eq!(s.version, 2);
+        };
+        // Rows past the end, a row range that wraps, half a row, no rows.
+        assert_eq!(write(&mut s, 4, 99, &wire(&[moved, moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 4, u32::MAX, &wire(&[moved, moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 4, 0, &wire(&[moved])[..51]), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 4, 0, &[]), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // Rows for a node that is not a batch, or is not there.
+        assert_eq!(write(&mut s, 3, 0, &wire(&[moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 77, 0, &wire(&[moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A row that is not a number, one flattened to nothing, one a
+        // million and one metres away.
+        let mut bad = moved;
+        bad.world_from_mesh[1][3] = f32::NAN;
+        assert_eq!(write(&mut s, 4, 0, &wire(&[bad])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        bad.world_from_mesh = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 0., 0.]];
+        assert_eq!(write(&mut s, 4, 0, &wire(&[bad])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        bad.world_from_mesh = [[1., 0., 0., 1.000_001e6], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        assert_eq!(write(&mut s, 4, 0, &wire(&[bad])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A batch declared with no rows, with too many, or committed short.
+        assert_eq!(set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 0 }), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(
+            set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: MAX_BATCH_ROWS + 1 }),
+            Err("invalid")
+        );
+        refuse(&mut s, "invalid");
+        set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 3 }).unwrap();
+        send(&mut s, 5, &wire(&rows[..2])).unwrap();
+        refuse(&mut s, "invalid");
+        // More rows than declared; rows on another stream.
+        set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 3 }).unwrap();
+        assert_eq!(send(&mut s, 5, &wire(&rows[..4])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 1 }).unwrap();
+        let mut payload = 5u32.to_le_bytes().to_vec();
+        payload.push(1);
+        payload.extend_from_slice(&wire(&rows[..1]));
+        assert_eq!(s.data(&payload), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A batch naming a geometry that is not there.
+        set(&mut s, 5, BATCH, BatchParams { geometry: 99, material: 3, rows: 1 }).unwrap();
+        send(&mut s, 5, &wire(&rows[..1])).unwrap();
+        refuse(&mut s, "invalid");
+        // More rows than the grant holds: charged when declared.
+        assert_eq!(set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 2000 }), Err("capacity"));
+        refuse(&mut s, "capacity");
+        // The scene before all that is still the one held.
+        s.commit(2, |_, snapshot, _, _| {
+            assert_eq!(snapshot.geometry.len(), 100);
+            assert_eq!(snapshot.geometry[40].surface.reflectance, [0., 0., 0.5]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_batch_counts_every_row_against_the_triangle_limit() {
+        let store = Store::new("batch-triangles");
+        // 2,000 triangles a row: 525 rows pass the limit of 2^20.
+        let n = 1001u32;
+        let positions: Vec<[f32; 3]> = (0..=n).map(|i| [i as f32, (i % 2) as f32, 0.]).collect();
+        let triangles: Vec<[u32; 3]> = (0..2000).map(|i| [i % (n - 1), i % (n - 1) + 1, i % (n - 1) + 2]).collect();
+        let strip = store.put(&cook_geometry(&positions, &triangles, None, None).unwrap());
+        let place = BatchRow { world_from_mesh: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]], tint: [255; 4] };
+        for (rows, outcome) in [(525u32, Err("capacity")), (524, Ok(()))] {
+            let mut s = Session::new(1 << 20).unwrap();
+            s.set_assets(store.open());
+            view(&mut s);
+            set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: strip }).unwrap();
+            set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+            set(&mut s, 4, BATCH, BatchParams { geometry: 1, material: 3, rows }).unwrap();
+            for _ in 0..rows {
+                let mut payload = 4u32.to_le_bytes().to_vec();
+                payload.push(STREAM_ROWS);
+                payload.extend_from_slice(&place.to_wire());
+                s.data(&payload).unwrap();
+            }
+            assert_eq!(s.commit(0, |_, _, _, _| Ok(())).map(|_| ()), outcome, "{rows} rows");
+        }
+    }
+
+    /// Two joints: the first leaves the mesh where it is, the second
+    /// carries it `shift` along x.
+    fn joints(shift: f32) -> Vec<u8> {
+        [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [1., 0., 0., shift], [0., 1., 0., 0.], [0., 0., 1., 0.]]
+            .iter()
+            .flatten()
+            .flat_map(|v: &f32| v.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_skinned_model_is_its_mesh_where_its_pose_puts_it() {
+        let store = Store::new("skin");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        // The whole quad hangs on the second joint.
+        let held = store.put(
+            &cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&[[0, 1, 0, 0, 0, 255, 0, 0]; 4]))
+                .unwrap(),
+        );
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: held }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 4, POSE, PoseParams { joints: 2 }).unwrap();
+        data(&mut s, 4, STREAM_ROWS, &joints(2.0)).unwrap();
+        set(&mut s, 5, SKINNED, SkinnedParams { geometry: 1, material: 3, pose: 4, world_from_mesh: place }).unwrap();
+        // The quad spans x in [-2, 0] at rest; the view is 64 pixels over
+        // [-2, 2]. Carried two along x it is seen on the right alone.
+        let (left, right) = (32 * 64 + 16, 32 * 64 + 48);
+        let mut graph_len = 0;
+        s.commit(0, |_, snapshot, graph, _| {
+            graph_len = graph.len();
+            let (node, pose) = snapshot.geometry[0].pose.as_ref().unwrap();
+            assert_eq!((*node, pose.joints.len()), (4, 2));
+            let seen = render::primary_at(snapshot, 64, 64).unwrap();
+            assert_eq!((seen[left], seen[right].map(|s| s.0)), (None, Some(0)));
+            let lit = render::shaded_at(snapshot, 64, 64).unwrap();
+            assert_eq!((lit[left], lit[right]), ([1., 1., 1., 1.], [0.5, 0.5, 0.5, 1.]));
+            Ok(())
+        })
+        .unwrap();
+        // The skin went by its name and the pose in its 96 bytes.
+        assert!(graph_len < 700, "{graph_len}");
+
+        // New joints for a committed pose are a version of their own, and
+        // the one on show is not touched before its commit.
+        let mut payload = [4u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        payload.extend_from_slice(&joints(0.0)[48..]);
+        s.rows(&payload).unwrap();
+        s.commit(1, |_, snapshot, _, _| {
+            let seen = render::primary_at(snapshot, 64, 64).unwrap();
+            assert_eq!((seen[left].map(|s| s.0), seen[right]), (Some(0), None));
+            Ok(())
+        })
+        .unwrap();
+
+        // A vertex shared between joints lies between where each puts it,
+        // by weights over 255, summed in the skin's order.
+        let shared = store.put(
+            &cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&[[0, 1, 0, 0, 51, 204, 0, 0]; 4]))
+                .unwrap(),
+        );
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: shared }).unwrap();
+        let mut payload = [4u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        payload.extend_from_slice(&joints(2.5)[48..]);
+        s.rows(&payload).unwrap();
+        s.commit(2, |_, snapshot, _, _| {
+            let placed = &snapshot.geometry[0];
+            let pose = &placed.pose.as_ref().unwrap().1.joints;
+            let at = placed.geometry.posed(0, pose).unwrap();
+            let [x, y, z] = quad_positions()[0];
+            let want = (51.0f32 / 255.0) * x + (204.0f32 / 255.0) * (x + 2.5);
+            assert_eq!(at, [want, (51.0f32 / 255.0) * y + (204.0f32 / 255.0) * y, z * (51.0f32 / 255.0) + z * (204.0f32 / 255.0)]);
+            // Two along x, four fifths of the way: [-2, 0] becomes [0, 2].
+            let seen = render::primary_at(snapshot, 64, 64).unwrap();
+            assert_eq!((seen[left], seen[right].map(|s| s.0)), (None, Some(0)));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn skins_and_poses_are_refused_where_they_do_not_fit() {
+        let store = Store::new("skin-refused");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let skin = |skin: [u8; 8]| cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&[skin; 4])).unwrap();
+        let good = skin([0, 1, 0, 0, 100, 155, 0, 0]);
+        let held = store.put(&good);
+        let bare = store.put(&cook_geometry(&quad_positions(), &triangles, None, None).unwrap());
+        // Weights that do not sum to 255; a skin under the format of a
+        // mesh without one, and the other way round; a skin cut short.
+        let light = store.put(&skin([0, 1, 0, 0, 100, 154, 0, 0]));
+        let heavy = store.put(&skin([0, 1, 0, 0, 255, 255, 255, 255]));
+        let mut old = good.clone();
+        old[8] = 1;
+        let old = store.put(&old);
+        let mut new = cook_geometry(&quad_positions(), &triangles, None, None).unwrap();
+        new[8] = 2;
+        let new = store.put(&new);
+        let cut = store.put(&good[..good.len() - 1]);
+        // The third joint named with a weight, and named with none.
+        let third = store.put(&skin([0, 2, 0, 0, 100, 155, 0, 0]));
+        let unheld = store.put(&skin([0, 1, 200, 0, 100, 155, 0, 0]));
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+
+        let fresh = || {
+            let mut s = Session::new(65_536).unwrap();
+            s.set_assets(store.open());
+            view(&mut s);
+            set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+            s
+        };
+        for (i, hash) in [light, heavy, old, new, cut].into_iter().enumerate() {
+            let mut s = fresh();
+            assert_eq!(set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash }), Err("invalid"), "geometry {i}");
+        }
+        // A pose of no joints or of too many, and joints that are not numbers or too far.
+        let mut s = fresh();
+        assert_eq!(set(&mut s, 4, POSE, PoseParams { joints: 0 }), Err("invalid"));
+        let mut s = fresh();
+        assert_eq!(set(&mut s, 4, POSE, PoseParams { joints: MAX_POSE_JOINTS + 1 }), Err("invalid"));
+        for bad in [f32::NAN, f32::INFINITY, 1.000_001e6] {
+            let mut s = fresh();
+            set(&mut s, 4, POSE, PoseParams { joints: 2 }).unwrap();
+            assert_eq!(data(&mut s, 4, STREAM_ROWS, &joints(bad)), Err("invalid"), "{bad}");
+        }
+        // More joints than declared, part of a joint, another stream.
+        let mut s = fresh();
+        set(&mut s, 4, POSE, PoseParams { joints: 1 }).unwrap();
+        assert_eq!(data(&mut s, 4, STREAM_ROWS, &joints(0.0)), Err("invalid"));
+        let mut s = fresh();
+        set(&mut s, 4, POSE, PoseParams { joints: 2 }).unwrap();
+        assert_eq!(data(&mut s, 4, STREAM_ROWS, &joints(0.0)[..47]), Err("invalid"));
+        let mut s = fresh();
+        set(&mut s, 4, POSE, PoseParams { joints: 2 }).unwrap();
+        assert_eq!(data(&mut s, 4, STREAM_TRIANGLES, &joints(0.0)), Err("invalid"));
+
+        // What a commit refuses. Each case is the good scene with one thing wrong.
+        type Case<'a> = (&'a str, Box<dyn Fn(&mut Session) + 'a>);
+        let scene = |s: &mut Session, geometry: [u8; 32], declared: u32, sent: usize| {
+            set(s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: geometry }).unwrap();
+            set(s, 4, POSE, PoseParams { joints: declared }).unwrap();
+            let mut bytes = joints(1.0);
+            bytes.extend(joints(1.0));
+            data(s, 4, STREAM_ROWS, &bytes[..sent * 48]).unwrap();
+        };
+        let skinned = |s: &mut Session, geometry: u32, pose: u32| {
+            set(s, 5, SKINNED, SkinnedParams { geometry, material: 3, pose, world_from_mesh: place }).unwrap();
+        };
+        let cases: Vec<Case> = vec![
+            ("a pose short of a joint it declared", Box::new(|s| { scene(s, held, 2, 1); skinned(s, 1, 4); })),
+            ("a pose without a joint the skin names", Box::new(|s| { scene(s, third, 2, 2); skinned(s, 1, 4); })),
+            ("a skinned model of a mesh with no skin", Box::new(|s| { scene(s, bare, 2, 2); skinned(s, 1, 4); })),
+            ("a skinned model whose pose is not a pose", Box::new(|s| { scene(s, held, 2, 2); skinned(s, 1, 3); })),
+            ("a skinned model whose pose is not there", Box::new(|s| { scene(s, held, 2, 2); skinned(s, 1, 77); })),
+            ("a model of a mesh with a skin", Box::new(|s| {
+                scene(s, held, 2, 2);
+                set(s, 5, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: place }).unwrap();
+            })),
+            ("a batch of a mesh with a skin", Box::new(|s| {
+                scene(s, held, 2, 2);
+                set(s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 1 }).unwrap();
+                let row = BatchRow { world_from_mesh: place, tint: [255; 4] };
+                data(s, 5, STREAM_ROWS, &row.to_wire()).unwrap();
+            })),
+            ("a surface of a mesh with a skin", Box::new(|s| {
+                scene(s, held, 2, 2);
+                set(s, 5, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] }).unwrap();
+            })),
+        ];
+        for (what, wrong) in &cases {
+            let mut s = fresh();
+            wrong(&mut s);
+            assert_eq!(s.commit(0, |_, _, _, _| panic!("{what} was drawn")).map(|_| ()), Err("invalid"), "{what}");
+        }
+        // The controls: the good scene, a joint named with no weight that
+        // the pose lacks, and a pose with joints to spare.
+        for (what, geometry, declared) in [("good", held, 2), ("unheld", unheld, 2), ("spare", held, 4)] {
+            let mut s = fresh();
+            scene(&mut s, geometry, declared, declared as usize);
+            skinned(&mut s, 1, 4);
+            s.commit(0, |_, _, _, _| Ok(())).unwrap_or_else(|e| panic!("{what}: {e}"));
+            // New joints only for joints it has, whole, and numbers.
+            for (first, bytes) in [(declared, 48), (declared - 1, 96), (0, 47), (u32::MAX, 48), (0, 0)] {
+                let mut payload = [4u32.to_le_bytes(), first.to_le_bytes()].concat();
+                let mut both = joints(1.0);
+                both.extend(joints(1.0));
+                payload.extend_from_slice(&both[..bytes]);
+                assert_eq!(s.rows(&payload), Err("invalid"), "{what}: {bytes} bytes at {first}");
+                assert_eq!(s.commit(1, |_, _, _, _| panic!("drawn")).map(|_| ()), Err("invalid"));
+            }
+            let mut payload = [4u32.to_le_bytes(), 0u32.to_le_bytes()].concat();
+            payload.extend_from_slice(&joints(f32::NAN)[48..]);
+            assert_eq!(s.rows(&payload), Err("invalid"));
+            assert_eq!(s.commit(1, |_, _, _, _| panic!("drawn")).map(|_| ()), Err("invalid"));
+            s.commit(1, |_, _, _, _| Ok(())).unwrap();
+        }
     }
 
     #[test]

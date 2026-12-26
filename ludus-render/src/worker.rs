@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use aqueduct::{envelope, flag, Header};
-use fresco_3d::{Assets, Session, ACCEPT, DATA, FRAME, HELLO, LIMITS, MAX_RECORD, QUIT};
+use fresco_3d::{Assets, Session, ACCEPT, DATA, FRAME, HELLO, LIMITS, MAX_RECORD, QUIT, ROWS};
 use fresco_protocol::{control, SceneNodeClearPayload, CLASS_DISPLAY};
 
 use crate::device::{Device, Error};
@@ -179,7 +179,7 @@ pub fn serve<D: Device>(
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         };
-        let oneway = matches!(h.op, control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | DATA);
+        let oneway = matches!(h.op, control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | DATA | ROWS);
         let expected = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
         let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY || h.flags != expected {
             scene.invalidate();
@@ -213,6 +213,10 @@ pub fn serve<D: Device>(
                 }
                 DATA => {
                     let _ = scene.data(p);
+                    continue;
+                }
+                ROWS => {
+                    let _ = scene.rows(p);
                     continue;
                 }
                 LIMITS if p.is_empty() => Ok(scene.limits().to_wire().to_vec()),

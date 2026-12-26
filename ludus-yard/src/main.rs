@@ -224,6 +224,12 @@ fn run() -> Result<(), String> {
         if !handed {
             args.extend(["--saves".into(), "home".into(), "--sound".into(), "system".into()]);
         }
+        // A bundle that carries `crates` drops that many beside the course.
+        match std::fs::read_to_string(bundle.join("crates")) {
+            Ok(text) => args.extend(["--crates".into(), text.trim().to_string()]),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("crates: {e}")),
+        }
         let autoplay = bundle.join("autoplay");
         if autoplay.exists() {
             let text = String::from_utf8(read(&autoplay)?).map_err(|_| "autoplay is not text".to_string())?;
@@ -239,7 +245,7 @@ fn run() -> Result<(), String> {
     let mut pairs = args.chunks_exact(2);
     for pair in &mut pairs {
         let known =
-            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves", "--sound", "--camera"];
+            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves", "--sound", "--camera", "--crates"];
         if !known.contains(&pair[0].as_str()) || options.insert(&pair[0], &pair[1]).is_some() {
             return Err(format!("{}: not an option, or given twice", pair[0]));
         }
@@ -352,6 +358,31 @@ fn run() -> Result<(), String> {
         }
     };
     let opened_bytes = game.link().sent_bytes();
+    // A pile of small crates beside the course, as one batch: each a body
+    // that falls and comes to rest, and a row the worker draws.
+    let crates = match options.get("--crates") {
+        None => 0,
+        Some(n) => n.parse::<u32>().ok().filter(|n| (1..=10_000).contains(n)).ok_or("--crates takes 1 to 10000")?,
+    };
+    if crates != 0 {
+        let like = game.named("crate-a").ok_or("the level has no crate-a to pile up")?;
+        let model = index.models.iter().find(|m| m.name == "crate-a").ok_or("the level has no crate-a to pile up")?;
+        let scale = Vec3::from(model.scale) * 0.4;
+        let step = scale.max_element() * 2.6;
+        let rows: Vec<_> = (0..crates)
+            .map(|i| {
+                let (x, z, layer) = ((i % 8) as f32, (i / 8 % 8) as f32, (i / 64) as f32);
+                let at = Transform {
+                    translation: Vec3::new(2.0 + step * x, 1.0 + step * layer, -7.0 + step * z),
+                    rotation: Quat::from_rotation_y(i as f32 * 0.5),
+                    scale,
+                };
+                (at, [255 - (i * 29 % 120) as u8, 200 - (i * 53 % 150) as u8, 120 + (i * 17 % 100) as u8])
+            })
+            .collect();
+        game.batch(like, &rows, Some((ludus::index::Body::Dynamic, model.shape))).map_err(|e| e.to_string())?;
+        println!("crates {crates}");
+    }
 
     let ball = game.named("ball");
     // Where the level puts the ball: a restart goes back here.
@@ -589,6 +620,9 @@ fn run() -> Result<(), String> {
     println!("frames {last}");
     println!("commits {commits}");
     println!("placements {placements}");
+    if crates != 0 {
+        println!("rows {}", game.link().rows);
+    }
     println!("level-bytes {opened_bytes}");
     println!("move-bytes {}", sent - opened_bytes);
     println!("device-bytes-at-open {device_bytes}");
