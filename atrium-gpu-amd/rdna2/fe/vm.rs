@@ -737,9 +737,7 @@ impl BoFile {
             let (lo, hi) = (bind.va, bind.va.saturating_add(self.size));
             use super::queue::{Settled, charge_ring_head, settle, stop_copy_queues};
             let mut how = settle(vm.dev(), || vm.copying_overlaps(lo, hi), |s| vm.copying_has(s));
-            if how == Settled::Capped {
-                // SAFETY: plain read of the engine's fence.
-                let head = unsafe { sys::rdna2_fe_sdma_stuck(vm.dev().raw()) };
+            if let Settled::Capped(Some(head)) = how {
                 if vm.copying_has(head) {
                     how = Settled::Stuck;
                 } else {

@@ -145,6 +145,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -4608,14 +4609,64 @@ copy_mint(int ctl, int32_t jail, uint32_t uid)
 static char cbw[160];
 #define	CBW(w)	(snprintf(cbw, sizeof(cbw), "%s: %s", t, (w)), cbw)
 
-static void
-copy_blame_case(int moving)
+/* Keeps the shader cores busy (9e's second rate): job `a`, again and again. */
+static volatile int cb_busy_stop;
+static int cb_busy_runs;
+
+static void *
+cb_busy(void *arg)
 {
-	const char *t = moving ? "9e copy moving" : "9d copy behind";
+	struct job *j = arg;
+	int took;
+
+	while (!cb_busy_stop && job_submit(j, j->out_va) == 0 &&
+	    job_wait(j, 5000, &took) == 0)
+		cb_busy_runs++;
+	return (NULL);
+}
+
+static double
+cb_rate(int q, int so, uint64_t *v, uint64_t sva, uint64_t dva, int *err)
+{
+	struct atrium_gpu_copy_op o = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva,
+	    CB_BIG, 0);
+	struct timeval t0, t1;
+	int k, r = 0, ms;
+
+	gettimeofday(&t0, NULL);
+	for (k = 0; k < CB_SUBS && r == 0; k++)
+		r = copy_submit(q, &o, 1, 0, so, ++*v);
+	if (r == 0)
+		r = so_wait_val(so, *v, 30000);
+	gettimeofday(&t1, NULL);
+	ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
+	    (t1.tv_usec - t0.tv_usec) / 1000);
+	*err = r;
+	return (r == 0 && ms > 0 ? (double)(CB_SUBS * (CB_BIG >> 20)) * 1000 /
+	    ms : 0);
+}
+
+/*
+ * mode 0: 9d (inject SDMA_HANG), B behind A's hung copy; 1: 9e (inject
+ * SETTLE_SHORT), B behind A's moving copies, the head's owner charged;
+ * 2: 9f (inject SETTLE_NOHEAD), as 9e but the head never counts as stuck:
+ * one uncharged reset, nobody charged; 3: 9g (SETTLE_SHORT), no B: A closes
+ * its own queues with the work moving, and its own snapshot charges it.
+ */
+static void
+copy_blame_case(int mode, struct job *busy)
+{
+	static const char *const names[] = { "9d copy behind",
+	    "9e copy moving", "9f copy moving, head changing",
+	    "9g copy own close" };
+	const char *t = names[mode];
+	int moving = mode != 0, charged = mode != 2;
 	struct atrium_gpu_copy_op o;
 	struct timeval t0, t1;
-	uint32_t uA = 70000u + (uint32_t)getpid() % 10000u * 2u, uB = uA + 1;
-	int32_t jA = 3000 + getpid() % 10000 * 2, jB = jA + 1;
+	/* Fresh per run and per mode: a charge bans the jail and the uid. */
+	uint32_t uA = 70000u + (uint32_t)getpid() % 5000u * 8u +
+	    (uint32_t)mode * 2u, uB = uA + 1;
+	int32_t jA = 3000 + getpid() % 5000 * 8 + mode * 2, jB = jA + 1;
 	u_int c0, u0;
 	uint64_t sva = 0, dva = 0, bva = 0, v = 0;
 	int ctl, mA, mB, save = fd, vm = -1, sbo = -1, dbo = -1, so = -1;
@@ -4651,17 +4702,8 @@ copy_blame_case(int moving)
 	}
 	if (moving) {
 		/* The rate: one queue's 1 GiB, 8 x 128 MiB. */
-		o = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CB_BIG, 0);
-		gettimeofday(&t0, NULL);
-		for (k = 0; k < CB_SUBS && r == 0; k++)
-			r = copy_submit(q[0], &o, 1, 0, so, ++v);
-		if (r == 0)
-			r = so_wait_val(so, v, 30000);
-		gettimeofday(&t1, NULL);
-		ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
-		    (t1.tv_usec - t0.tv_usec) / 1000);
-		mbs = ms > 0 ? (double)(CB_SUBS * (CB_BIG >> 20)) * 1000 / ms :
-		    0;
+		mbs = cb_rate(q[0], so, &v, sva, dva, &r);
+		ms = mbs > 0 ? (int)(1024 * 1000 / mbs) : 0;
 		printf("INFO: %s: 1 GiB copied in %d ms (%.0f MiB/s); the "
 		    "engine's most, 16 GiB, would take %.1f s\n", t, ms, mbs,
 		    mbs > 0 ? 16384 / mbs : 0);
@@ -4670,8 +4712,46 @@ copy_blame_case(int moving)
 		    "30 s settle cap", "%s, %.0f MiB/s", r == 0 ? "ok" :
 		    strerror(r), mbs);
 		/* Under the 10 ms cap B must find A still moving. */
-		check(ms * CB_QUEUES >= 50, "9e copy moving: A's queued work "
-		    "outlasts the cap 5 times over", "%d ms a queue", ms);
+		check(ms * CB_QUEUES >= 50, CBW("A's queued work outlasts the "
+		    "cap 5 times over"), "%d ms a queue", ms);
+		if (mode == 1 && busy != NULL && busy->q >= 0) {
+			pthread_t th;
+			double mb2;
+			int r2;
+
+			cb_busy_stop = 0;
+			cb_busy_runs = 0;
+			if (pthread_create(&th, NULL, cb_busy, busy) == 0) {
+				mb2 = cb_rate(q[0], so, &v, sva, dva, &r2);
+				cb_busy_stop = 1;
+				(void)pthread_join(th, NULL);
+				printf("INFO: %s: with another client's compute "
+				    "job running (%d runs meanwhile): %.0f "
+				    "MiB/s (%s); 16 GiB would take %.1f s\n", t,
+				    cb_busy_runs, mb2, r2 == 0 ? "ok" :
+				    strerror(r2), mb2 > 0 ? 16384 / mb2 : 0);
+			}
+		}
+	}
+	if (mode == 3) {
+		c0 = rdna2_u32("copy_charges");
+		u0 = rdna2_u32("copy_uncharged");
+		o = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CB_BIG, 0);
+		for (i = 0; i < nq && r == 0; i++)
+			for (k = 0; k < CB_SUBS && r == 0; k++)
+				r = copy_submit(q[i], &o, 1, 0, -1, 0);
+		for (i = 0; i < nq; i++) {
+			close(q[i]);
+			q[i] = -1;
+		}
+		check(r == 0 && rdna2_u32("copy_charges") == c0 + 1 &&
+		    rdna2_u32("copy_charge_uid") == uA, CBW("A's own close at "
+		    "the cap, holding the head, is charged to A"), "%s; charges "
+		    "%u -> %u, uid %u (A %u)", strerror(r), c0,
+		    rdna2_u32("copy_charges"), rdna2_u32("copy_charge_uid"), uA);
+		check(rdna2_u32("copy_uncharged") == u0, CBW("no uncharged "
+		    "reset"), "%u -> %u", u0, rdna2_u32("copy_uncharged"));
+		goto out;
 	}
 	if (pipe(p1) != 0 || pipe(p2) != 0)
 		goto out;
@@ -4739,10 +4819,12 @@ copy_blame_case(int moving)
 	    "%s", r == 0 ? "signalled" : strerror(r));
 	check(ms < 30000, CBW("B's exit ended before the settle cap"),
 	    "%d ms", ms);
-	check(rdna2_u32("copy_charges") == c0 + 1 &&
-	    rdna2_u32("copy_charge_uid") == uA, CBW("one charge, to A"), "charges %u -> %u, last uid %u (A %u, B %u)", c0,
+	check(rdna2_u32("copy_charges") == c0 + (charged ? 1 : 0) &&
+	    (!charged || rdna2_u32("copy_charge_uid") == uA), charged ?
+	    CBW("one charge, to A") : CBW("no charge"), "charges %u -> %u, last uid %u (A %u, B %u)", c0,
 	    rdna2_u32("copy_charges"), rdna2_u32("copy_charge_uid"), uA, uB);
-	check(rdna2_u32("copy_uncharged") == u0, CBW("no uncharged reset"),
+	check(rdna2_u32("copy_uncharged") == u0 + (charged ? 0 : 1), charged ?
+	    CBW("no uncharged reset") : CBW("one uncharged reset"),
 	    "%u -> %u", u0, rdna2_u32("copy_uncharged"));
 	k = copy_mint(ctl, jB, uB);
 	check(k >= 0, CBW("B is not banned (it mints again)"), "%s",
@@ -4750,7 +4832,9 @@ copy_blame_case(int moving)
 	if (k >= 0)
 		close(k);
 	k = copy_mint(ctl, jA + 100000, uA);
-	check(k == -EBUSY, CBW("A is banned (its uid cannot mint)"), "%s",
+	check(charged ? k == -EBUSY : k >= 0, charged ?
+	    CBW("A is banned (its uid cannot mint)") :
+	    CBW("A is not banned (it mints again)"), "%s",
 	    k >= 0 ? "minted" : strerror(-k));
 	if (k >= 0)
 		close(k);
@@ -5034,9 +5118,14 @@ copy_queue(struct job *a)
 		value = 0;
 	}
 	if (getenv("SI_COPY_BEHIND") != NULL && *getenv("SI_COPY_BEHIND") == '1')
-		copy_blame_case(0);
-	if (getenv("SI_COPY_MOVING") != NULL && *getenv("SI_COPY_MOVING") == '1')
-		copy_blame_case(1);
+		copy_blame_case(0, NULL);
+	/* SI_COPY_MOVING=1 (9e then 9g), =2 (9f): see copy_blame_case. */
+	if (getenv("SI_COPY_MOVING") != NULL && *getenv("SI_COPY_MOVING") == '1') {
+		copy_blame_case(1, a);
+		copy_blame_case(3, NULL);
+	}
+	if (getenv("SI_COPY_MOVING") != NULL && *getenv("SI_COPY_MOVING") == '2')
+		copy_blame_case(2, NULL);
 	/* Close a queue with 9 MiB in flight, then copy on a new one. */
 	q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CQ_BIG, 0);

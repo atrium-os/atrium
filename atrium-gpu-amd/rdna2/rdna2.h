@@ -357,9 +357,14 @@ struct rdna2_softc {
  * VM's bindings (fe/vm.rs copy_claim): a client's copy can fault again, so
  * si_client_test checks the fault stays inside its VM. */
 #define RDNA2_INJECT_COPY_UNCHECKED 0x10000
-/* A settle wait's cap is 10 ms, not RDNA2_FE_SETTLE_MS: si_client_test
- * 9e reaches it behind copy work that is still moving. */
+/* A settle wait's cap is 10 ms, not RDNA2_FE_SETTLE_MS, and the ring head
+ * counts as stuck at once (RDNA2_FE_HEAD_MS 0): si_client_test 9e and 9g
+ * reach the cap behind copy work that is still moving, and it is charged
+ * to the head's owner. */
 #define RDNA2_INJECT_SETTLE_SHORT 0x20000
+/* As SETTLE_SHORT, but the head never counts as stuck: si_client_test 9f,
+ * the cap reached while the head keeps changing (reset uncharged). */
+#define RDNA2_INJECT_SETTLE_NOHEAD 0x40000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60

@@ -806,14 +806,23 @@ charged to the app only when the engine's read pointer has not moved for
 1 s and the oldest work not landed is the app's own (by sequence number,
 the rule `fe_cq_hang` uses); stuck on another app's work, it waits for
 that queue's own hang check. At the 30 s cap the reset is charged to the
-owner of the oldest work not landed (the ring head), if a live queue owns
-it (`charge_ring_head`); only work no live queue owns is reset uncharged
-(`copy_uncharged`). The cap is not reached by legitimate work: a submission
+owner of the oldest work not landed (the ring head) only if that one
+submission has been the head for 10 s (`RDNA2_FE_HEAD_MS`; a 256 MiB
+submission takes far less at any working rate), and a live queue owns it
+(`charge_ring_head`; a closing queue, already out of the queue list, goes by
+its own snapshot). If the head kept changing (everything moved, if slowly,
+say with graphics taking the bandwidth) or nobody live owns it, the reset is
+uncharged (`copy_uncharged`). The engine reset only marks the copy queues'
+work dead and kicks the service task; it never calls back into the Rust
+front end, so it cannot block on a queue lock a caller holds. The cap is not reached by legitimate work: a submission
 carries at most 256 MiB (`ATRIUM_GPU_COPY_MAX_BYTES`; the ICD splits larger
 copies) and a copy queue holds at most 1 GiB in flight (EAGAIN past it, as
 for a full ring), so the engine's 16 copy-queue slots hold at most 16 GiB,
 under 30 s at anything over 0.6 GB/s (si_client_test 9e measures the
-rate). So a normal exit loses nothing, and an app whose work queued behind
+rate, alone and with a compute client running). This holds because every
+copy queue feeds the one SDMA0 ring, which runs strictly in order: hardware
+queues per client (MES, or several SDMA rings) would break it, and the
+bound must then be redone. So a normal exit loses nothing, and an app whose work queued behind
 another's is never charged. Open: a teardown's wait can hold an exiting
 process up to 30 s; the follow-up is to leave the binding mapped with its
 pages kept and let a taskqueue settle, clear, flush and free it. Before this, such an access faulted,
@@ -825,10 +834,13 @@ which no Vulkan copy breaks; the ICD must never merge copy regions across
 buffers (sparse binding would need this revisited). `kenv hw.atrium_rdna2.inject=0x10000` skips the binding check so
 si_client_test (`SI_COPY_UNCHECKED=1`) can still show a copy fault stays in
 its VM. 9d (`SI_COPY_BEHIND=1`, inject SDMA_HANG) and 9e (`SI_COPY_MOVING=1`,
-inject 0x20000: a 10 ms cap) use two minted clients, A and B: B exits with
-work behind A's hung (9d) or still-moving (9e) copies, and exactly one
-reset is charged, to A's uid (`copy_charges`, `copy_charge_uid`); B mints
-again and A, banned, cannot; nothing is reset uncharged.
+inject 0x20000: a 10 ms cap and a head that counts at once) use two minted
+clients, A and B: B exits with work behind A's hung (9d) or still-moving
+(9e) copies, and exactly one reset is charged, to A's uid (`copy_charges`,
+`copy_charge_uid`); B mints again and A, banned, cannot; nothing is reset
+uncharged. 9g (same inject) has A close its own queues mid-copy: charged to
+A by its own snapshot. 9f (`SI_COPY_MOVING=2`, inject 0x40000: the head
+never counts) expects one uncharged reset and no charge.
 
 ### Doorbells for compute queues (2026-12-21)
 

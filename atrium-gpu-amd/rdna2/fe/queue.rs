@@ -263,9 +263,9 @@ impl Drop for Queue {
                 },
                 |s| mine.contains(&s),
             );
-            if how == Settled::Capped {
-                // SAFETY: plain read of the engine's fence.
-                let head = unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) };
+            // A closing queue has left fe.queues: its own ownership of the head comes from
+            // its snapshot, not charge_ring_head.
+            if let Settled::Capped(Some(head)) = how {
                 if mine.contains(&head) {
                     how = Settled::Stuck;
                 } else {
@@ -608,9 +608,11 @@ pub enum Settled {
     /// The engine made no progress for RDNA2_FE_STALL_MS, stuck on work of `ours`:
     /// stop and charge.
     Stuck,
-    /// RDNA2_FE_SETTLE_MS passed (the engine still moving, or stuck on another app's
-    /// work whose own hang check did not reset it): stop, uncharged.
-    Capped,
+    /// RDNA2_FE_SETTLE_MS passed with the engine still moving, or stuck on another
+    /// app's work whose own hang check did not reset it. `Some(head)`: one
+    /// submission, `head`, has been the oldest not landed for RDNA2_FE_HEAD_MS: its
+    /// owner is charged. None: the head kept changing; the reset is uncharged.
+    Capped(Option<u32>),
 }
 
 /// Wait, holding no lock (the service pass retires work and runs each queue's hang
@@ -621,17 +623,28 @@ pub fn settle(dev: Dev, mut pending: impl FnMut() -> bool, ours: impl Fn(u32) ->
     let mut w = sys::rdna2_fe_wait { last: 0, stall_ms: 0, total_ms: 0 };
     // SAFETY: plain call on our device with our own wait state.
     unsafe { sys::rdna2_fe_wait_begin(dev.raw(), &mut w) };
+    // SAFETY: plain reads of the device's settings and the engine's fence.
+    let head_ms = unsafe { sys::rdna2_fe_head_ms(dev.raw()) };
+    // SAFETY: as above.
+    let mut head = unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) };
+    let mut head_since = 0u32;
     loop {
         if !pending() {
             return Settled::Landed;
         }
         // SAFETY: plain read of the engine's fence.
-        if w.stall_ms >= sys::RDNA2_FE_STALL_MS as u32 && ours(unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) }) {
+        let h = unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) };
+        if h != head {
+            head = h;
+            head_since = w.total_ms;
+        }
+        if w.stall_ms >= sys::RDNA2_FE_STALL_MS as u32 && ours(h) {
             return Settled::Stuck;
         }
         // SAFETY: as above.
         if !unsafe { sys::rdna2_fe_wait_tick(dev.raw(), &mut w) } {
-            return Settled::Capped;
+            let aged = w.total_ms - head_since >= head_ms;
+            return Settled::Capped(aged.then_some(head));
         }
     }
 }

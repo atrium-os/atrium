@@ -1484,6 +1484,21 @@ fe_cq_stop(struct rdna2_softc *sc, void *p, bool charge)
 	atomic_add_int(&sc->copy_uncharged, 1);
 }
 
+/*
+ * How long one submission must stay the oldest not landed (the ring head)
+ * for a settle that reaches its cap to charge its owner (RDNA2_FE_HEAD_MS;
+ * the injects for si_client_test 9e to 9g change it).
+ */
+uint32_t
+rdna2_fe_head_ms(struct rdna2_softc *sc)
+{
+	if ((sc->inject & RDNA2_INJECT_SETTLE_NOHEAD) != 0)
+		return (UINT32_MAX);
+	if ((sc->inject & RDNA2_INJECT_SETTLE_SHORT) != 0)
+		return (0);
+	return (RDNA2_FE_HEAD_MS);
+}
+
 /* The sequence number of the oldest copy-engine work not landed. */
 uint32_t
 rdna2_fe_sdma_stuck(struct rdna2_softc *sc)
@@ -1773,8 +1788,8 @@ rdna2_fe_wait_tick(struct rdna2_softc *sc, struct rdna2_fe_wait *w)
 {
 	uint32_t r;
 
-	if (w->total_ms >= ((sc->inject & RDNA2_INJECT_SETTLE_SHORT) != 0 ?
-	    10 : RDNA2_FE_SETTLE_MS))
+	if (w->total_ms >= ((sc->inject & (RDNA2_INJECT_SETTLE_SHORT |
+	    RDNA2_INJECT_SETTLE_NOHEAD)) != 0 ? 10 : RDNA2_FE_SETTLE_MS))
 		return (false);
 	pause_sbt("rdna2cw", SBT_1MS, 0, 0);
 	w->total_ms++;
