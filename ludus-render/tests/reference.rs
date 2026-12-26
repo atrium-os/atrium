@@ -1659,6 +1659,21 @@ fn a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again() {
     let (ball, wrong, levels) = differing(&frame, &other);
     assert!((5..=6).contains(&levels) && wrong as f64 <= 0.002 * ball as f64, "{levels} levels, {wrong} of {ball} differ");
     assert!(differing(&frame, &snapshot).1 > ball / 4, "other numbers made no difference");
+
+    // A lamp before the ball: a stage is given the environment's light
+    // and the sun's, so the ball is as it was, in the frame and in the
+    // reference; the wall behind, the system's own surface, is lit.
+    let mut lamped = take(&other);
+    lamped.lights = vec![lamp([0.2, 0.0, 1.8], [400.; 3], 4.0)];
+    let lit = renderer.render(&lamped).unwrap();
+    let (ball, wrong, _) = differing(&lit, &lamped);
+    let same = (0..lit.colour.len())
+        .filter(|&i| lit.visibility[i].map(|s| s.0) == Some(1))
+        .all(|i| lit.colour[i] == frame.colour[i]);
+    let brighter = wall.iter().filter(|&&i| lit.colour[i][1] > frame.colour[i][1] + 0.05).count();
+    common::say(&format!("toon ball under a lamp: {wrong} of {ball} px differ; the wall brighter in {brighter} px"));
+    assert!(wrong as f64 <= 0.002 * ball as f64 && same, "{wrong} of {ball} differ; the ball unchanged: {same}");
+    assert!(brighter > 20_000, "the lamp lit {brighter} px of the wall");
 }
 
 /// A ball with texture coordinates (u round it, v from its top down) and
@@ -2413,4 +2428,116 @@ fn a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coo
     assert_eq!(refused(device, &PipelineDesc { own: true, ..good }), kind);
     assert_eq!(refused(device, &PipelineDesc { finish: true, ..good }), kind);
     device.create_pipeline(&good).unwrap();
+}
+
+fn lamp(position: [f32; 3], power: [f32; 3], range: f32) -> fresco_3d::LightParams {
+    fresco_3d::LightParams { position, power, range, spot: 0, direction: [0.; 3], cone: [0.; 2] }
+}
+
+fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone: [f32; 2]) -> fresco_3d::LightParams {
+    let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
+    fresco_3d::LightParams { spot: 1, direction: towards.map(|x| x / long), cone, ..lamp(position, power, range) }
+}
+
+#[test]
+fn point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them() {
+    let _alone = common::alone();
+    // A warm lamp among the balls, a blue one low on the left, a spot
+    // on the wall with a soft edge and one on the floor with a sharp one.
+    let lights = vec![
+        lamp([0.0, -0.2, 1.2], [60., 45., 30.], 3.0),
+        lamp([-1.3, -0.4, 0.9], [5., 10., 40.], 1.5),
+        spot([0.9, 0.9, 0.8], [-0.2, -0.3, -1.0], [80., 80., 70.], 6.0, [0.15, 0.3]),
+        spot([-0.5, 0.9, 0.6], [0.1, -1.0, -0.2], [30., 60., 30.], 4.0, [0.35, 0.35]),
+    ];
+    let (_, plain) = scenes().remove(1);
+    let (sheer, _) = sheer_scene();
+    let mut dim = sheer_scene().0;
+    dim.sun = None;
+    let cases = [
+        ("plain surfaces", rounded(&plain)),
+        ("finishes under the sun", finished_scene()),
+        ("finishes, cut out and blended", sheer),
+        ("the same without the sun", dim),
+    ];
+    for (name, dark) in cases {
+        let mut scene = take(&dark);
+        scene.lights = lights.clone();
+        let mut renderer = renderer();
+        let frame = renderer.render(&scene).unwrap();
+        // The same frame again holds its cells' texture: nothing is sent.
+        let again = renderer.render(&scene).unwrap();
+        drop(renderer);
+        let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+        let unlike = sheer_lighting(&frame, &scene, &dark).1;
+        // Each light alone is noticed: the frame against the reference
+        // of the scene without it.
+        let missed: Vec<usize> = (0..lights.len())
+            .map(|gone| {
+                let mut other = take(&scene);
+                other.lights.remove(gone);
+                sheer_lighting(&frame, &scene, &other).1
+            })
+            .collect();
+        common::say(&format!(
+            "lights, {name}: {wrong} of {compared} px differ; {unlike} unlike the scene unlit; without each light {missed:?}; a second frame sent {} bytes",
+            again.uploaded_bytes
+        ));
+        assert!(compared > WIDTH * HEIGHT / 4, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(unlike > 100_000, "{name}: the lights went unnoticed: {unlike}");
+        // The spots are aimed at the finish fixture's wall and floor,
+        // which the plain scene lacks.
+        let aimed = if name == "plain surfaces" { 2 } else { lights.len() };
+        assert!(missed.iter().take(aimed).all(|&px| px > 2_000), "{name}: a light went unnoticed: {missed:?}");
+        assert_eq!(again.uploaded_bytes, 0, "{name}: a frame like the last sent bytes");
+    }
+}
+
+#[test]
+fn a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it() {
+    let _alone = common::alone();
+    // Two hundred and fifty-six small lamps over a batch of blocks and
+    // its wall, in three colours; then forty in one place, more than a
+    // cell holds.
+    let mut scene = rounded(&crowd(6));
+    // The batch's blocks have a finish; the wall behind is plain.
+    for placed in scene.geometry.iter_mut().skip(1) {
+        placed.finish = Some(finish(0.3, 0.5));
+    }
+    let mut many = take(&scene);
+    many.lights = (0..256u32)
+        .map(|i| {
+            let (x, y) = ((i % 16) as f32, (i / 16) as f32);
+            let power = [[3., 1., 1.], [1., 3., 1.], [1., 1., 3.]][(i % 3) as usize];
+            lamp([-1.5 + 0.2 * x, -1.5 + 0.2 * y, 0.45 + 0.9 * ((i * 7 % 5) as f32 / 4.0)], power, 0.6)
+        })
+        .collect();
+    let mut crowded = take(&scene);
+    crowded.lights = (0..40u32).map(|i| lamp([0.2, 0.1, 1.9], [0.5 + i as f32; 3], 2.5)).collect();
+    for (name, lit, least) in [("256 lamps", many, 0usize), ("40 lamps in one place", crowded, 1)] {
+        let cells = fresco_3d::clusters(&lit);
+        let fullest = cells.cells.iter().map(Vec::len).max().unwrap();
+        let mut renderer = renderer();
+        let began = Instant::now();
+        let frame = renderer.render(&lit).unwrap();
+        let took = began.elapsed();
+        drop(renderer);
+        let (compared, wrong) = sheer_lighting(&frame, &lit, &lit);
+        let unlike = sheer_lighting(&frame, &lit, &scene).1;
+        // The crowded cells' cut is the reference's: the frame is not
+        // the picture of every lamp lighting every pixel in its range.
+        let mut strongest = take(&lit);
+        strongest.lights.truncate(8);
+        let fewer = sheer_lighting(&frame, &lit, &strongest).1;
+        common::say(&format!(
+            "lights, {name}: {wrong} of {compared} px differ; {unlike} unlike the scene unlit, {fewer} unlike its first eight lamps alone; fullest cell {fullest}, {} left out; first frame {} ms",
+            cells.left_out,
+            took.as_millis()
+        ));
+        assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(unlike > 100_000 && fewer > 50_000, "{name}: {unlike} unlike unlit, {fewer} unlike eight lamps");
+        assert!(cells.left_out >= least && (least == 0 || fullest == fresco_3d::MAX_CELL_LIGHTS), "{name}: fullest {fullest}, {} left out", cells.left_out);
+    }
 }

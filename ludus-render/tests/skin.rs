@@ -184,7 +184,7 @@ impl Rig {
 
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> Picture {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None, lights: None })
             .unwrap();
         self.device
             .render(&Pass {
@@ -194,6 +194,7 @@ impl Rig {
                 frame_constants: &frame_constants(),
                 draws: scene,
                 show: None,
+                lights: None,
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -343,6 +344,7 @@ fn joints_are_refused_where_they_do_not_fit() {
             frame_constants: &[],
             draws: &[draw],
             show: None,
+            lights: None,
         })
     };
     let (skins, strip) = (Some(rig.shadow_skin), rig.strip);

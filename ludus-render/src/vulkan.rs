@@ -8,7 +8,7 @@ use ash::vk;
 
 use crate::device::{Blend, JOINT_BYTES, MAX_JOINTS, OWN_BYTES, 
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
-    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, ROW_BYTES,
+    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, ROW_BYTES,
 };
 
 const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
@@ -141,6 +141,8 @@ pub struct Vulkan {
     set: vk::DescriptorSet,
     sampler: vk::Sampler,
     frame_constants: Buffer,
+    /// The uniform block of a scene pass's lights.
+    light_table: Buffer,
     targets: HashMap<u32, ShadowTarget>,
     /// One uniform block of joints, for each joints buffer's own set, and
     /// those sets by their buffer's id, each with the bytes of joints its
@@ -263,6 +265,7 @@ impl Vulkan {
             set: vk::DescriptorSet::null(),
             sampler: vk::Sampler::null(),
             frame_constants: Buffer::default(),
+            light_table: Buffer::default(),
             targets: HashMap::new(),
             joints_layout: vk::DescriptorSetLayout::null(),
             joints_sets: vk::DescriptorPool::null(),
@@ -677,12 +680,23 @@ impl Vulkan {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // The scene's lights and the cells they are sorted into.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 2 },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
         ];
         // SAFETY: the device is live, each create-info and the arrays it
@@ -732,18 +746,31 @@ impl Vulkan {
         );
         self.frame_constants = buffer;
         made?;
+        let mut buffer = Buffer::default();
+        let made = self.host_buffer(MAX_LIGHT_TABLE as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, &mut buffer);
+        self.light_table = buffer;
+        made?;
         let buffers = [vk::DescriptorBufferInfo {
             buffer: self.frame_constants.buffer,
             offset: 0,
             range: MAX_FRAME_CONSTANTS as u64,
         }];
-        let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(&buffers)];
-        // SAFETY: the set and the buffer are live and the write matches the
-        // layout's binding 0.
+        let tables =
+            [vk::DescriptorBufferInfo { buffer: self.light_table.buffer, offset: 0, range: MAX_LIGHT_TABLE as u64 }];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&buffers),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&tables),
+        ];
+        // SAFETY: the set and the buffers are live and the writes match
+        // the layout's bindings 0 and 2.
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
         let bindings: [_; GROUP] = std::array::from_fn(|binding| {
@@ -1165,11 +1192,36 @@ impl Vulkan {
                 image_view: target.image.view,
                 image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             }];
-            let writes = [vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&images)];
+            // The cells of the pass's lights, or the white texture for a
+            // pass whose stages read none.
+            let table = pass.lights.map_or(&[][..], |lights| lights.table);
+            if table.len() > MAX_LIGHT_TABLE {
+                return Err(Error::Invalid("light table size"));
+            }
+            let cells = match pass.lights {
+                Some(lights) => match self.textures.get(&lights.cells.0) {
+                    Some(texture) if texture.plain => texture.image.view,
+                    _ => return Err(Error::Invalid("a pass's cells texture")),
+                },
+                None => self.textures.get(&self.white).ok_or(Error::Device("no white texture".into()))?.image.view,
+            };
+            let cells = [vk::DescriptorImageInfo {
+                sampler: self.sampler,
+                image_view: cells,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&images),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&cells),
+            ];
             // SAFETY: no pass is outstanding, so the set is not in use; the
             // view and sampler are live and the image was left in the
             // read-only layout by the shadow pass that drew it. The uniform
@@ -1191,7 +1243,24 @@ impl Vulkan {
                     mapped.cast::<u8>(),
                     pass.frame_constants.len(),
                 );
+                // What the pass did not give reads as zeros: a stage is
+                // told of no lights by a block that ends before them.
+                std::ptr::write_bytes(
+                    mapped.cast::<u8>().add(pass.frame_constants.len()),
+                    0,
+                    MAX_FRAME_CONSTANTS - pass.frame_constants.len(),
+                );
                 self.device.unmap_memory(self.frame_constants.memory);
+                // The same of the lights' table, `MAX_LIGHT_TABLE` long,
+                // which the check above holds `table` within.
+                if !table.is_empty() {
+                    let mapped = self
+                        .device
+                        .map_memory(self.light_table.memory, 0, self.light_table.bytes, vk::MemoryMapFlags::empty())
+                        .map_err(failed("map light table"))?;
+                    std::ptr::copy_nonoverlapping(table.as_ptr(), mapped.cast::<u8>(), table.len());
+                    self.device.unmap_memory(self.light_table.memory);
+                }
             }
             vk::RenderPassBeginInfo::default()
                 .render_pass(self.render_pass)
@@ -2276,6 +2345,8 @@ impl Drop for Vulkan {
             self.device.destroy_render_pass(self.shadow_pass, None);
             self.device.destroy_buffer(self.frame_constants.buffer, None);
             self.device.free_memory(self.frame_constants.memory, None);
+            self.device.destroy_buffer(self.light_table.buffer, None);
+            self.device.free_memory(self.light_table.memory, None);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
             for buffer in [self.colour_out, self.visibility_out, self.shown_out] {

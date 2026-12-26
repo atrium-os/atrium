@@ -18,8 +18,32 @@ layout(set = 0, binding = 0) uniform Frame {
     // x: how far along the normal to step before the lookup, in metres.
     // y: how much nearer the sun a texel may be without casting a shadow.
     vec4 shadow_bias;
+#ifndef SURFACE
+    // The way the camera looks, length one.
+    vec4 forward;
+    // x, y: cells of the view across and down for each pixel; z: how
+    // many lights the scene has. With none, neither the lights' table
+    // nor their cells are read.
+    vec4 cells;
+#endif
 } f;
 layout(set = 0, binding = 1) uniform sampler2D shadow;
+// A game's own surface stage is not lit by the scene's lights: its
+// interface gives it the environment's light and the sun's, and admits
+// no loop.
+#ifndef SURFACE
+// The scene's lights, three rows each: where it is from the eye and its
+// range; its power over four pi and the cosine of its cone's inner
+// angle; the way a spot points and the cosine of its cone's outer angle
+// (a point light's two cosines are under any real one).
+layout(set = 0, binding = 2) uniform Lamps {
+    vec4 rows[768];
+} lamps;
+// The lights of each cell of the view (`fresco_3d::clusters`): a row of
+// nine texels a cell, the first's red their count and then four of
+// their numbers a texel, each a byte.
+layout(set = 0, binding = 3) uniform sampler2D sorted;
+#endif
 // The placement's base colour texture, or white. Level zero only: the
 // reference blends the four nearest texels and knows no smaller levels.
 layout(set = 1, binding = 0) uniform sampler2D base;
@@ -120,6 +144,75 @@ vec3 under_sky(vec3 base, float metallic, float roughness, vec3 n, vec3 v) {
     return base * (1.0 - metallic) + head_on * scale + vec3(bias);
 }
 #endif
+#ifndef SURFACE
+// What one light sends to this point (`LightParams::reaching` in the
+// reference): what a plane facing it receives, and the way to it.
+bool lamp(int number, out vec3 arriving, out vec3 to) {
+    vec4 placed = lamps.rows[3 * number];
+    vec4 power = lamps.rows[3 * number + 1];
+    vec4 pointed = lamps.rows[3 * number + 2];
+    to = placed.xyz - rel;
+    float squared = dot(to, to);
+    float far = sqrt(squared);
+    arriving = vec3(0.0);
+    if (!(far > 0.0 && far < placed.w)) {
+        return false;
+    }
+    to /= far;
+    float part = far / placed.w;
+    float left = clamp(1.0 - part * part * part * part, 0.0, 1.0);
+    float along = -dot(to, pointed.xyz);
+    float cone = 1.0;
+    if (along <= pointed.w) {
+        cone = 0.0;
+    } else if (along < power.w) {
+        float place = (along - pointed.w) / (power.w - pointed.w);
+        cone = place * place;
+    }
+    arriving = power.rgb * (left * left * cone / squared);
+    return true;
+}
+// The light of the lights of this pixel's cell: for a finish what the
+// surface sends on of each, for any other surface what arrives over pi.
+// Only a light before the side of the triangle the eye sees.
+#ifdef FINISH
+vec3 lamplight(vec3 n, vec3 facing, vec3 base, float metallic, float roughness, vec3 to_eye) {
+#else
+vec3 lamplight(vec3 n, vec3 facing) {
+#endif
+    vec3 sum = vec3(0.0);
+    if (!(f.cells.z > 0.0)) {
+        return sum;
+    }
+    float depth = dot(rel, f.forward.xyz);
+    float slice = clamp(floor(24.0 * log(max(depth, 1e-6) / 0.1) / log(10000.0)), 0.0, 23.0);
+    vec2 tile = min(floor(gl_FragCoord.xy * f.cells.xy), vec2(15.0, 8.0));
+    float row = (tile.x + 16.0 * (tile.y + 9.0 * slice) + 0.5) / 3456.0;
+    int count = int(textureLod(sorted, vec2(0.5 / 9.0, row), 0.0).r * 255.0 + 0.5);
+    for (int group = 0; group < 8; ++group) {
+        if (group * 4 >= count) {
+            break;
+        }
+        vec4 four = textureLod(sorted, vec2((float(group) + 1.5) / 9.0, row), 0.0) * 255.0 + 0.5;
+        for (int k = 0; k < 4; ++k) {
+            if (group * 4 + k >= count) {
+                break;
+            }
+            int number = int(k == 0 ? four.x : k == 1 ? four.y : k == 2 ? four.z : four.w);
+            vec3 arriving;
+            vec3 to;
+            if (lamp(number, arriving, to) && dot(facing, to) > 0.0) {
+#ifdef FINISH
+                sum += lit_by(base, metallic, roughness, n, to_eye, to) * arriving;
+#else
+                sum += arriving * (max(dot(n, to), 0.0) / 3.14159265358979);
+#endif
+            }
+        }
+    }
+    return sum;
+}
+#endif
 layout(location = 0) out vec4 colour;
 // x: the placement, counted from one so that zero is the environment.
 // y: the bits of the distance from the eye.
@@ -185,6 +278,9 @@ void main() {
         light += f.sun_irradiance.rgb * cosine * lit_by_sun;
 #endif
     }
+#if !defined(FINISH) && !defined(SURFACE)
+    light += lamplight(n, facing);
+#endif
     vec3 reflectance = d.reflectance;
     uint id = d.id;
 #ifdef ROWS
@@ -257,6 +353,7 @@ void main() {
     vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
     // The frame's sun is already divided by pi, for the plain surface.
     sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
+    sent += lamplight(n, facing, colour_here, metallic, roughness, to_eye);
     sent += glowing;
 #ifdef SHEER
     // A blended surface: its colour times how much of it is there, for

@@ -70,6 +70,8 @@ pub const MAX_DRAW_CONSTANTS: usize = 128;
 
 /// The largest block of per-pass constants every backend takes.
 pub const MAX_FRAME_CONSTANTS: usize = 256;
+/// The most bytes of a scene pass's table of lights.
+pub const MAX_LIGHT_TABLE: usize = 12288;
 
 /// A pipeline that draws indexed triangles of three-float positions, from
 /// both sides.
@@ -197,7 +199,7 @@ pub struct Pass<'a> {
     /// Colour where a scene pass draws nothing. Visibility is zero there.
     pub clear: [f32; 4],
     /// At most [`MAX_FRAME_CONSTANTS`] bytes for a scene pass's uniform
-    /// block; a shadow pass takes none.
+    /// block, the rest of which reads as zeros; a shadow pass takes none.
     pub frame_constants: &'a [u8],
     pub draws: &'a [Draw],
     /// After a scene pass's draws, write the shown colour again from the
@@ -205,6 +207,21 @@ pub struct Pass<'a> {
     /// scene pass with a blending draw needs it for what
     /// [`Readback::Shown`] reads to be the frame; `None` for a shadow pass.
     pub show: Option<&'a Draw>,
+    /// What a scene pass's stages read of the scene's lights; `None` for
+    /// a shadow pass and for a scene without lights, whose stages must
+    /// then be told so in the frame constants and read neither.
+    pub lights: Option<Lights<'a>>,
+}
+
+/// A scene pass's lights, for its stages at set 0.
+#[derive(Clone, Copy)]
+pub struct Lights<'a> {
+    /// At most [`MAX_LIGHT_TABLE`] bytes for the uniform block at binding
+    /// 2, `vec4[768]`.
+    pub table: &'a [u8],
+    /// A texture made by [`Device::create_texture_plain`], sampled at
+    /// binding 3 unfiltered, its bytes as plain numbers over 255.
+    pub cells: TextureId,
 }
 
 pub trait Device {

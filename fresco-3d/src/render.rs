@@ -681,7 +681,10 @@ fn shaded(
                         .map(|lamp| lamp.reaching(at))
                         .filter(|(arriving, to_light)| dot(facing, *to_light) > 0. && arriving.iter().any(|x| *x > 0.))
                         .collect();
-                    for (arriving, to_light) in &lamps {
+                    // A game's own surface stage is given the environment's
+                    // light and the sun's, and not these.
+                    let staged = placed(snapshot, tri).is_some_and(|placed| placed.stage.is_some());
+                    for (arriving, to_light) in lamps.iter().filter(|_| !staged) {
                         light = add(light, scale(*arriving, dot(n, *to_light).max(0.) / std::f32::consts::PI));
                     }
                     let (base, uv) = base_at(snapshot, tri, at);

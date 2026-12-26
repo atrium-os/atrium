@@ -150,6 +150,9 @@ const SKINNED_STRIDE: u32 = 40;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
+/// Texels in a cell's row of the lights' texture: its count, then
+/// `MAX_CELL_LIGHTS` numbers four a texel.
+const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
 const SHADOW_CONSTANTS: u32 = 64;
 /// A cut-out's shadow draw: the same, then how much of the surface is
 /// there, its cutoff and two zeros.
@@ -312,6 +315,12 @@ pub struct Renderer<D: Device> {
     finish: [Option<[PipelineId; 3]>; 5],
     /// The shadow pipelines of a cut-out: alone, for a batch, under a skin.
     cut_shadows: Option<[PipelineId; 3]>,
+    /// The texture of the cells' lights and the bytes it holds, kept
+    /// while a frame's would be the same.
+    cells: Option<(TextureId, Vec<u8>)>,
+    /// How many lights the last frame's crowded cells left out: said
+    /// when it changes.
+    lights_left_out: usize,
     /// How many blended objects the last frame left out as beyond
     /// `fresco_3d::MAX_BLENDED`: said when it changes.
     blended_left_out: usize,
@@ -716,9 +725,9 @@ fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin
 }
 
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
-fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>) -> Vec<u8> {
+fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, extent: (u32, u32)) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
-    let mut out = Vec::with_capacity(128);
+    let mut out = Vec::with_capacity(160);
     let vec4 = |out: &mut Vec<u8>, v: [f32; 4]| {
         for x in v {
             out.extend_from_slice(&x.to_le_bytes());
@@ -744,6 +753,45 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>) -> Vec<u8> {
             vec4(&mut out, [r, g, b, 0.]);
             out.resize(128, 0);
         }
+    }
+    // The way the camera looks, and the cells of the view a pixel: what
+    // a stage finds its cell's lights by.
+    let (_, _, [x, y, z]) = fresco_3d::facing(&snapshot.camera);
+    vec4(&mut out, [x, y, z, 0.]);
+    let [across, down, _] = fresco_3d::CELLS;
+    let lights = snapshot.lights.len().min(fresco_3d::MAX_LIGHTS);
+    vec4(&mut out, [across as f32 / extent.0 as f32, down as f32 / extent.1 as f32, lights as f32, 0.]);
+    out
+}
+
+/// The scene's lights as its stages read them: three rows of four
+/// floats each (`Lamps` in `shaders/scene.frag`), positions from the eye.
+fn light_table(snapshot: &Snapshot) -> Vec<u8> {
+    let eye = snapshot.camera.origin.map(f64::from);
+    let mut out = Vec::with_capacity(48 * snapshot.lights.len().min(fresco_3d::MAX_LIGHTS));
+    for light in snapshot.lights.iter().take(fresco_3d::MAX_LIGHTS) {
+        let from_eye: [f32; 3] = std::array::from_fn(|k| (f64::from(light.position[k]) - eye[k]) as f32);
+        let share = 1.0 / (4.0 * std::f32::consts::PI);
+        // A point light's cone is everywhere: cosines under any real one.
+        let (inner, outer) = if light.spot == 0 { (-2.0, -3.0) } else { (light.cone[0].cos(), light.cone[1].cos()) };
+        let rows = [
+            [from_eye[0], from_eye[1], from_eye[2], light.range],
+            [light.power[0] * share, light.power[1] * share, light.power[2] * share, inner],
+            [light.direction[0], light.direction[1], light.direction[2], outer],
+        ];
+        out.extend(rows.iter().flatten().flat_map(|x| x.to_le_bytes()));
+    }
+    out
+}
+
+/// The cells' lights as a texture's bytes: a row of nine texels a cell,
+/// the first's red the count, then four light numbers a texel.
+fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
+    let mut out = vec![0u8; cells.cells.len() * CELL_TEXELS as usize * 4];
+    for (row, lights) in out.chunks_exact_mut(CELL_TEXELS as usize * 4).zip(&cells.cells) {
+        let kept = lights.len().min(fresco_3d::MAX_CELL_LIGHTS);
+        row[0] = kept as u8;
+        row[4..4 + kept].copy_from_slice(&lights[..kept]);
     }
     out
 }
@@ -884,6 +932,8 @@ impl<D: Device> Renderer<D> {
             alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
             finish: [None; 5],
             cut_shadows: None,
+            cells: None,
+            lights_left_out: 0,
             blended_left_out: 0,
             groups: HashMap::new(),
             finishes: HashMap::new(),
@@ -1622,6 +1672,7 @@ impl<D: Device> Renderer<D> {
                         frame_constants: &[],
                         draws: &draws,
                         show: None,
+                        lights: None,
                     })?;
                     self.shadow_holds = reads;
                     self.shadow_drawn = true;
@@ -1754,13 +1805,45 @@ impl<D: Device> Renderer<D> {
                 _ => None,
             };
             draws.extend(sprayed);
+            // The scene's lights, sorted into the cells of this view.
+            let table = light_table(snapshot);
+            let cells = if snapshot.lights.is_empty() {
+                None
+            } else {
+                let sorted = fresco_3d::clusters(snapshot);
+                if sorted.left_out != self.lights_left_out {
+                    self.lights_left_out = sorted.left_out;
+                    if sorted.left_out > 0 {
+                        eprintln!(
+                            "ludus-render: {} lights left out of cells of the view that had more than {}",
+                            sorted.left_out,
+                            fresco_3d::MAX_CELL_LIGHTS
+                        );
+                    }
+                }
+                let texels = cell_texels(&sorted);
+                match &self.cells {
+                    Some((texture, held)) if *held == texels => Some(*texture),
+                    _ => {
+                        if let Some((old, _)) = self.cells.take() {
+                            self.device.destroy_texture(old);
+                        }
+                        let rows = u32::try_from(sorted.cells.len()).map_err(|_| Error::Invalid("cells"))?;
+                        uploaded += texels.len() as u64;
+                        let texture = self.device.create_texture_plain(CELL_TEXELS, rows, &texels)?;
+                        self.cells = Some((texture, texels));
+                        Some(texture)
+                    }
+                }
+            };
             self.device.render(&Pass {
                 pipeline: self.pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref()),
+                frame_constants: &frame_constants(snapshot, view.as_ref(), self.device.extent()),
                 draws: &draws,
                 show: show.as_ref(),
+                lights: cells.map(|cells| crate::device::Lights { table: &table, cells }),
             })
         })();
         for buffer in transient {
