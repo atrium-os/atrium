@@ -317,6 +317,8 @@ struct rdna2_softc {
 #define RDNA2_INJECT_NO_CLEAN	0x100
 /* The next client compute queue fails to be made, after its hold is taken. */
 #define RDNA2_INJECT_QNEW_FAIL	0x200
+/* The cleaner's IB is padded past its 128 dwords: the clean fails, EIO. */
+#define RDNA2_INJECT_CLEAN_OVER	0x400
 /* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
 #define RDNA2_GL2_PARKED_MAX	65536ul
 

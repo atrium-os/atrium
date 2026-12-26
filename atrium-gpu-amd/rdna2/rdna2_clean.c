@@ -207,6 +207,9 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
 	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B);
+	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
+		for (u_int i = 0; i < CLEAN_IB_DW; i++)
+			ib_put(&ib, PACKET3(PACKET3_NOP, 0x3fff));
 	if (ib.over) {
 		device_printf(sc->dev, "clean: the IB does not fit %zu dwords\n",
 		    nitems(ib.w));

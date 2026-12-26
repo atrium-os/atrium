@@ -35,6 +35,20 @@
  *     writes on a gfx queue and closes it; B gets the gfx queue and
  *     reads. This is how two apps share the iGPU's graphics queue today.
  *
+ * With SI_LEFT_ONLY, the device's one-owner rule instead (each its own
+ * attach; every case names the errno it expects, and a different one
+ * fails it):
+ *   excl:  two VMs of this process are two owners: B's queue waits about
+ *          3 s and gets EUSERS while A's lives, excl_n 1; once A's is
+ *          gone B's is made, one clean more; then a child with writers in
+ *          flight is killed and B's next queue is made (or EBUSY while a
+ *          reset is owed, or EIO from a clean that fell short) and reads
+ *          none of the child's marker;
+ *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
+ *          0, and the next queue is made;
+ *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
+ *          no clean counted.
+ *
  * PASS means no leak in 2 to 4. Run as root with the client node attached
  * (SI_DEV, default /dev/atrium-gpu0). Exit 0: no leak, 1: a leak, 2:
  * could not run, or a case did not cover every CU.
@@ -43,6 +57,7 @@
 #include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -615,6 +630,195 @@ concurrent(int ms)
 	    r ? strerror(r) : "");
 }
 
+static long
+dev_sysctl(const char *leaf)
+{
+	char name[96];
+	u_int v = 0;
+	size_t n = sizeof(v);
+
+	snprintf(name, sizeof(name), "dev.atrium_gpu_amd_rdna2.0.%s", leaf);
+	if (sysctlbyname(name, &v, &n, NULL, 0) != 0)
+		return (-1);
+	return ((long)v);
+}
+
+static long
+ms_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ((t.tv_sec - t0->tv_sec) * 1000 +
+	    (t.tv_nsec - t0->tv_nsec) / 1000000);
+}
+
+/* A queue open that should fail with `want`; any other errno fails too. */
+static void
+expect_err(const char *what, int want)
+{
+	struct cl c;
+	int r = 0;
+
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	cl_close(&c);
+	check(r == want, what, "errno %d (%s), want %d (%s)", r,
+	    r ? strerror(r) : "made", want, strerror(want));
+}
+
+static void
+expect_made(const char *what)
+{
+	struct cl c;
+	int r = 0;
+
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	cl_close(&c);
+	check(r == 0, what, "%s", r ? strerror(r) : "made");
+}
+
+static void
+excl_owners(void)
+{
+	struct cl a, b;
+	struct timespec t0;
+	long n, c0, c1, waited;
+	int r = 0;
+
+	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		check(0, "excl: A's queue", "%s", strerror(errno));
+		cl_close(&a);
+		return;
+	}
+	n = dev_sysctl("excl_n");
+	check(n == 1, "excl: excl_n with A's queue", "%ld, want 1", n);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	waited = ms_since(&t0);
+	cl_close(&b);
+	check(r == EUSERS && waited >= 2500 && waited <= 4500,
+	    "excl: B beside A (another owner)", "errno %d (%s) after %ld ms, "
+	    "want EUSERS after about 3000", r, r ? strerror(r) : "made",
+	    waited);
+	c0 = dev_sysctl("cleans");
+	cl_close(&a);
+	n = dev_sysctl("excl_n");
+	check(n == 0, "excl: excl_n once A's queue is gone", "%ld, want 0", n);
+	r = 0;
+	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	c1 = dev_sysctl("cleans");
+	cl_close(&b);
+	check(r == 0 && c1 == c0 + 1, "excl: B after A (a handover)",
+	    "%s, cleans %ld -> %ld, want one more", r ? strerror(r) : "made",
+	    c0, c1);
+}
+
+/* A busy owner killed: the next owner's queue reads none of its marker. */
+static void
+excl_killed(void)
+{
+	const char *dev = getenv("SI_DEV") != NULL ? getenv("SI_DEV") :
+	    "/dev/atrium-gpu0";
+	const char *what = "excl: B after a busy owner is killed";
+	struct cus rm = { { 0 } };
+	struct timespec t0;
+	struct cl b;
+	long h = -1, nz = 0;
+	int pfd[2], r, status;
+	pid_t child;
+	char go;
+
+	if (pipe(pfd) != 0) {
+		check(0, what, "pipe: %s", strerror(errno));
+		return;
+	}
+	if ((child = fork()) == 0) {
+		struct cl a;
+		int cfd = open(dev, O_RDWR);
+
+		close(pfd[0]);
+		if (cfd < 0 || cl_open(&a, cfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
+		    != 0)
+			_exit(2);
+		for (int k = 0; k < 16; k++)
+			(void)cl_pass(&a, 1, 0x1ecc0000u, 0);
+		(void)write(pfd[1], "g", 1);
+		for (;;)
+			pause();
+	}
+	close(pfd[1]);
+	if (child < 0 || read(pfd[0], &go, 1) != 1) {
+		check(0, what, "the writer did not start");
+		close(pfd[0]);
+		if (child > 0) {
+			kill(child, SIGKILL);
+			(void)waitpid(child, &status, 0);
+		}
+		return;
+	}
+	close(pfd[0]);
+	kill(child, SIGKILL);
+	(void)waitpid(child, &status, 0);
+	/* Its queue may still be stopping; then EUSERS. A reset owed: EBUSY. */
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do {
+		r = 0;
+		if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			r = errno;
+			cl_close(&b);
+			if (r == EUSERS || r == EBUSY)
+				usleep(200000);
+		}
+	} while ((r == EUSERS || r == EBUSY) && ms_since(&t0) < 10000);
+	if (r == EIO) {
+		check(1, what, "EIO: the clean fell short, nothing handed over");
+		return;
+	}
+	if (r != 0) {
+		check(0, what, "errno %d (%s), want made, or EIO", r,
+		    strerror(r));
+		return;
+	}
+	if (cl_clear(&b) == 0 && cl_pass(&b, 0, 0, 1) == 0)
+		h = cl_count(&b, 0x1ecc0000u, &nz, &rm);
+	cl_close(&b);
+	check(h == 0, what, "%ld words of the killed owner's marker "
+	    "(%ld not 0) after %ld ms", h, nz, ms_since(&t0));
+}
+
+static int
+excl_only(const char *mode)
+{
+	long n, c0, c1;
+
+	K = &kinds[0];
+	if (strcmp(mode, "excl") == 0) {
+		excl_owners();
+		excl_killed();
+	} else if (strcmp(mode, "fail") == 0) {
+		expect_err("excl fail: a queue refused after its hold", EIO);
+		n = dev_sysctl("excl_n");
+		check(n == 0, "excl fail: excl_n after it", "%ld, want 0", n);
+		expect_made("excl fail: the next queue");
+	} else if (strcmp(mode, "over") == 0) {
+		c0 = dev_sysctl("cleans");
+		expect_err("excl over: the cleaner's IB does not fit", EIO);
+		c1 = dev_sysctl("cleans");
+		n = dev_sysctl("excl_n");
+		check(n == 0 && c1 == c0, "excl over: after it", "excl_n %ld, "
+		    "cleans %ld -> %ld, want 0 and none", n, c0, c1);
+	} else {
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail or over\n", mode);
+		return (2);
+	}
+	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : "PASS");
+	return (bad ? 1 : 0);
+}
+
 int
 main(void)
 {
@@ -629,6 +833,8 @@ main(void)
 		printf("SKIP: open %s: %s\n", dev, strerror(errno));
 		return (2);
 	}
+	if (getenv("SI_LEFT_ONLY") != NULL)
+		return (excl_only(getenv("SI_LEFT_ONLY")));
 	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		K = &kinds[i];
 		control();
