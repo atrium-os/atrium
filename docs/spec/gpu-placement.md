@@ -300,10 +300,23 @@ an app at install:
 
 - **When:** an app is installed or updated, the OS's shader compiler
   changes, or a GPU model appears that the machine has not had before.
-- **What:** the app's SPIR-V for each proven GPU model on the machine. A
-  bundle may ship the list of pipeline states it uses (formats, blend,
-  vertex layouts; recorded by playing it, as Steam's Fossilize caches are)
-  so the compile covers whole pipelines, not shaders alone.
+- **What:** every shader the bundle holds, for each proven GPU model on
+  the machine, not only those on a list. A pipeline is shaders plus state
+  (vertex layout, attachment formats, blend, sample count, specialisation
+  constants), and the combinations cannot be read from the bundle, so the
+  compile is split the way RADV's fast-linked pipelines are: each shader
+  is compiled once to its full ISA with the state left open, and the
+  state-dependent parts are small prologs and epilogs (vertex fetch,
+  colour export) that the executor builds and links in microseconds when
+  the pipeline is made. So every shader is ready ahead; the list (the
+  pipeline states the app uses, shipped in the bundle or recorded by
+  earlier runs, as Steam's Fossilize caches are) adds fully optimised
+  whole-pipeline compiles for the states it names, which replace the
+  linked ones as they finish.
+- **Shaders not in the bundle.** Shaders a game builds at run time (a
+  translation layer turning another API's shaders into SPIR-V, generated
+  permutations, shaders packed in the game's own archives) cannot be found
+  ahead; they compile on first use and are recorded for the next run.
 - **Where it goes:** the same on-disk cache the executor uses (§6.3), keyed
   by GPU model, compiler version and pipeline.
 - **Who can write it.** The cache holds machine code the GPU runs, so the
@@ -337,8 +350,8 @@ game that stutters for no reason:
 
 - At launch, if Opifex has not finished an app's compile for the GPU the
   broker placed it on, Forum shows a launch sheet over the app's window:
-  "Preparing shaders for <GPU>", a progress bar (pipelines done of the
-  pipelines known: the bundle's list plus what earlier runs recorded), and
+  "Preparing shaders for <GPU>", a progress bar (the bundle's shaders
+  done of all of them, then the listed pipelines), and
   two choices, **Wait** (the default) and **Play now**, which says it may
   stutter until done.
 - Once the person is waiting, that app's compile jumps the queue and runs
