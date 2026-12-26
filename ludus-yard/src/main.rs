@@ -4,8 +4,12 @@
 //! ludus-yard                       (as a signed bundle's entry)
 //!
 //! The yard, on a development host. `--bundle` is what `ludus-cook` wrote:
-//! `scene.ludus` and `assets/`. The game reads the index and never opens an
-//! asset; the worker it starts (`--worker`, `--shaders`) loads them by hash.
+//! `scene.ludus` and `assets/`. The game reads the index, and of the assets
+//! only the clips its figures play; the worker it starts (`--worker`,
+//! `--shaders`) loads meshes and textures by hash.
+//!
+//! A level with a model named `waver` under a skin, and a clip `wave` for
+//! it, has it sway for as long as the game runs.
 //!
 //! With `--frames` the game runs that many simulation steps, one a frame,
 //! and stops; without, it runs by the wall clock until its input ends.
@@ -384,6 +388,22 @@ fn run() -> Result<(), String> {
         println!("crates {crates}");
     }
 
+    // The waver, where the level has one, sways from the first step on.
+    let waver = game.named("waver").filter(|e| game.app.world().get::<Rig>(*e).is_some());
+    if let Some(waver) = waver {
+        let assets = bundle.join("assets");
+        let clips = ludus::anim::Clips::load(&index, |hash| {
+            let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            read(&assets.join(name))
+        })?;
+        let wave = game.app.world().get::<Rig>(waver).and_then(|rig| clips.get(rig, "wave"));
+        let wave = wave.ok_or("the level has a waver and no clip `wave` for it")?;
+        let mut animator = Animator::default();
+        animator.play(wave, true);
+        game.app.world_mut().entity_mut(waver).insert(animator);
+        println!("waver 1");
+    }
+
     let ball = game.named("ball");
     // Where the level puts the ball: a restart goes back here.
     let start = ball.and_then(|ball| game.transform(ball)).map(|t| t.translation);
@@ -622,6 +642,9 @@ fn run() -> Result<(), String> {
     println!("placements {placements}");
     if crates != 0 {
         println!("rows {}", game.link().rows);
+    }
+    if waver.is_some() {
+        println!("joints {}", game.link().joints);
     }
     println!("level-bytes {opened_bytes}");
     println!("move-bytes {}", sent - opened_bytes);

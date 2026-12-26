@@ -42,6 +42,10 @@ mkdir "$stage/kit" "$stage/kit/shaders"
 python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring" >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring/yard.gltf" "$stage/kit/bundle" >"$evidence/cook.log" ||
     gate_abort "the yard did not cook"
+# The yard with its waver, for a big play that asks for one (LUDUS_BIG_FIGURE=1).
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure >/dev/null
+"$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-figure/yard.gltf" "$stage/kit/bundle-figure" >"$evidence/cook-figure.log" ||
+    gate_abort "the yard with its waver did not cook"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
 cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
 : >"$stage/kit/still.input"
@@ -236,7 +240,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     fi
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
-    cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/jail/"
+    cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/kit/bundle-figure" "$stage/jail/"
     cp "$root/scripts/lib/gate.sh" "$root/scripts/ludus-jail-gate.sh" "$stage/jail/"
     tar -C "$stage" -cf "$stage/jail.tar" jail
     want=$(sha256sum "$stage/jail.tar" | awk '{ print $1 }')
@@ -319,7 +323,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         done
         igpu=1
     fi
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
@@ -343,6 +347,8 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # The pile of crates is one more counted check, when the big play has one.
     crates=0
     [ -n "${LUDUS_BIG_PLAY:-}" ] && [ -n "${LUDUS_BIG_CRATES:-}" ] && crates=1
+    # And the waver's, when the big play has one.
+    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 1))
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then

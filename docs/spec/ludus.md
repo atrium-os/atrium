@@ -1897,7 +1897,8 @@ What was measured, on llvmpipe in the cloud container:
 | A cross-fade of half a second on the fixed step | Even at a quarter second, the old clip gone and the new whole at the end |
 | A clip played 30 steps through the runtime and the wire, against the arm bent an eighth turn by hand and drawn plain | 0 of 1,367 arm pixels differ; against the arm a tenth of a second behind, 388; two joints sent a step, 60 in all, and no placement |
 
-`ludus-m2-check.sh` has 18 items.
+`ludus-m2-check.sh` has 18 items; `ludus-cpu-driver-check.sh` passes 6 of
+6 with them on Atrium's own driver with its CPU backend.
 
 Limits of this step, on purpose:
 
@@ -1910,7 +1911,15 @@ Limits of this step, on purpose:
   give a layer some joints only, no root motion. A game that wants them
   sets layers and joints itself.
 - Clips are not compressed: 16 or 20 bytes a key.
-- The yard has no animated figure yet, so no guest run plays a clip.
+- No guest run has played a clip yet. The yard has a figure for it: the
+  fixture written with `--figure` adds a waver, a reed of three joints
+  swayed by a looping clip, which the yard plays whenever its level has
+  one (it reads the clip from its bundle's assets and prints `waver 1`
+  and the joints it sent). On the host a play of 300 steps sends 600
+  joints, 96 bytes a drawn frame to the device, and no placement the
+  plain yard does not send. The iGPU gate takes `LUDUS_BIG_FIGURE=1`
+  with `LUDUS_BIG_PLAY` and then counts one more check, that the waver
+  swayed on the GPU; that has not been run.
 
 ## 10. Where it will not work
 

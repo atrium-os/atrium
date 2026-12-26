@@ -38,6 +38,16 @@ fn main() -> ExitCode {
                 report.texture_bytes,
                 report.index.materials.len(),
             );
+            // Said only for a scene that has them, so that a scene without
+            // reads as it always did.
+            if !report.index.skins.is_empty() || !report.index.clips.is_empty() {
+                println!(
+                    "cooked {} skins, {} clips ({} bytes)",
+                    report.index.skins.len(),
+                    report.index.clips.len(),
+                    report.clip_bytes
+                );
+            }
             for note in &report.notes {
                 println!("left out: {note}");
             }
