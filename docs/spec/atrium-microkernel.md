@@ -2313,6 +2313,15 @@ both, and it needs no message.
   lends, where the reserve comes off first and the caller's time is lent as
   in step 1. A thread that makes a call of its own while on its reserve keeps
   it through that wait.
+- **A change of time is a new turn.** Whenever the time a thread runs on
+  becomes another SchedContext, the reserve in place of lent time or lent
+  time in place of the reserve, the core that runs it stops running it at
+  once, counts the old time up to that moment, and the thread waits its turn
+  in the queue of the core the new time is on. That holds with a budget and
+  without (review finding C-B-9). So a server that falls back to its reserve
+  runs behind the threads already waiting there, its timed-out caller among
+  them on a single core, and a reserve never keeps a core that only lent
+  time put its thread on.
 - **Never lent.** A reserve is not lent and is not counted as time a receiver
   has when lending is decided. A `Call` by a thread that runs on its reserve,
   meeting a receiver with no time at all, is refused at the meeting with the

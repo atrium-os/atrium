@@ -289,6 +289,9 @@ pub(crate) struct Run {
     pub(crate) thread: (u64, u64),
     pub(crate) space: (u64, u64),
     pub(crate) root: (u64, u64),
+    /// The SchedContext the thread was bound to when the core took
+    /// it.
+    pub(crate) sched: Option<(u64, u64)>,
 }
 
 /// A core's record, for whoever checks the kernel from outside.
@@ -1066,6 +1069,7 @@ impl<M: Mem> Kernel<M> {
             thread,
             space: self.pair(block, cb::RUN_SPACE)?.ok_or(corrupt)?,
             root: self.pair(block, cb::RUN_ROOT)?.ok_or(corrupt)?,
+            sched: self.pair(block, cb::RUN_SCHED)?,
         }))
     }
 
@@ -1075,7 +1079,8 @@ impl<M: Mem> Kernel<M> {
     pub(crate) fn set_run(&mut self, block: Phys, run: Run) -> Result<(), Fault> {
         self.set_pair(block, cb::RUN_THREAD, Some(run.thread))?;
         self.set_pair(block, cb::RUN_SPACE, Some(run.space))?;
-        self.set_pair(block, cb::RUN_ROOT, Some(run.root))
+        self.set_pair(block, cb::RUN_ROOT, Some(run.root))?;
+        self.set_pair(block, cb::RUN_SCHED, run.sched)
     }
 
     pub(crate) fn registers_of(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
@@ -1112,6 +1117,15 @@ impl<M: Mem> Kernel<M> {
         Ok(named.then_some(h))
     }
 
+    /// The SchedContext the thread is bound to, by header and birth
+    /// stamp.
+    pub(crate) fn bound_to(&self, t: Header) -> Result<Option<(u64, u64)>, Fault> {
+        match t.sched(&self.mem, self.keys)? {
+            Some(s) => Ok(Some(self.stamped(s)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Whether the thread can still run where the core runs it: the
     /// same thread object, able to run, with a capability to that
     /// address space, whose top table is still the one the core
@@ -1132,6 +1146,16 @@ impl<M: Mem> Kernel<M> {
         // to the core like a stop, so that it counts and sets its
         // timer by them (review finding C-T-5).
         if self.queues() && self.counted(t)? != self.count_of(core, self.block(core)?)? {
+            return Ok(false);
+        }
+        // And its time is the SchedContext the core took it with,
+        // budget or none: a thread whose time became another (lent
+        // time taken back from a server that goes on with its
+        // reserve, or lent to one that ran on its reserve) goes
+        // through a take, on the core that time is on (review
+        // finding C-B-9). The same SchedContext put on another core
+        // by its owner is no stop (C-S1-2).
+        if self.queues() && self.bound_to(t)? != r.sched {
             return Ok(false);
         }
         match s.top(&self.mem, self.keys)? {
@@ -1367,6 +1391,7 @@ impl<M: Mem> Kernel<M> {
             thread: me,
             space: self.stamped(space)?,
             root: self.stamped(root)?,
+            sched: self.bound_to(thread)?,
         };
         self.set_run(block, run)?;
         // Lenders' deadlines follow the thread that has their time.

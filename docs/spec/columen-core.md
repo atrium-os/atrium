@@ -1029,6 +1029,18 @@ as in the model: `BadArgument` for a budget above its period, a period above
 end, or none, and no budget (`unslice`). The hardware layer's `Configure` still
 calls the latter: the ABI changes with the hardware step.
 
+**The time a core took a thread with.** A core's block names, beside the thread it
+runs, the SchedContext that thread was bound to at the take (`RUN_SCHED`, words 35
+and 36; header and birth stamp, with a budget or without). `still_runs` is false
+where the thread is bound to another by now, so every place that asks it (entry and
+exit of a call, `stop_others`, `own_stops` at a timer's entry) sends the thread
+through `stand_down` and a take on the core the new time is on (C-B-9). The same
+SchedContext put on another core by its owner is no stop (C-S1-2). Before this only
+contexts with a budget were compared (`Counted`), and a thread that changed between
+two contexts without one ran on where it was. With queues the follow at the exit of
+`run_unsettled` (C-L-14) now finds nothing to move: a thread that was lent time in
+its own call has left the core; it still acts where a test hands a core its thread.
+
 **Where a core counts.** `Kernel::count`, the first thing in `settle`: once for
 everything a core does under the lock, as it leaves. A core that waits in a call
 counts when the call is over. What is charged is the context in the core's block,

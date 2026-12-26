@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (35 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (37 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -10888,7 +10888,8 @@ fn a_server_two_calls_deep_takes_both_lenders_deadlines_along() {
 /// the lent time. And with a budget on the lent time, on the reserve
 /// or on both (review question C-B-8): the core that ends the call
 /// counts the lent time up to that moment and not after, and the
-/// reserve from then on.
+/// reserve from then on. With no budget on either the server leaves
+/// that core all the same (C-B-9).
 #[test]
 fn a_server_three_calls_deep_takes_all_three_lenders_deadlines_along() {
     let (no, yes) = (false, true);
@@ -11033,20 +11034,14 @@ fn three_deep(reserve: bool, budgets: (bool, bool)) {
     let left = |w: &World, sched: Option<ObjId>| sched.and_then(|s| w.model.left_of(s));
     assert_eq!(left(&w, Some(lent)), budgets.0.then_some(180));
     let kept = w.model.reserve_of(t4);
-    if reserve && budgets == (false, false) {
-        // On its reserve, where neither time has a budget and there
-        // is nothing to count, it keeps the core it is on until it
-        // leaves it, as any thread whose time is put elsewhere does.
-        assert_eq!(runs(&w)[1], Some(t4));
-        assert!(w.yield_core(1));
-    }
     if reserve {
-        // With a budget on either, the core counts by other words
-        // from here on: it stops running the thread at once, with
-        // the whole of the reserve's budget left, and runs the
-        // second server. The core the reserve is on takes the
-        // third, and sets its timer for that budget's end only: no
-        // lender's deadline is the third server's to keep.
+        // Its time is another now, the reserve, with a budget or
+        // without: the core stops running the thread at once (review
+        // finding C-B-9), with the whole of the reserve's budget
+        // left, and runs the second server. The core the reserve is
+        // on takes the third, and sets its timer for that budget's
+        // end only: no lender's deadline is the third server's to
+        // keep.
         assert_eq!(runs(&w)[1], Some(t3));
         assert_eq!(w.model.sched_of(t4), kept);
         assert_eq!(w.model.turn_of(t4), Some((2, 0)));
@@ -11085,10 +11080,11 @@ fn three_deep(reserve: bool, budgets: (bool, bool)) {
 }
 
 /// A thread on its reserve that receives and meets a queued caller
-/// goes on at once on the caller's time, and no core takes it: the
-/// caller's deadline is on its core from the end of that receive
-/// (review finding C-L-14), and ends the call there. And with a
-/// caller that itself runs on lent time: both lenders' deadlines.
+/// has the caller's time from then on and is taken by the core that
+/// time is on, where the caller's deadline is and ends the call
+/// (review findings C-L-14 and C-B-9: it once ran on where it was,
+/// and the deadline was moved to it). And with a caller that itself
+/// runs on lent time: both lenders' deadlines.
 #[test]
 fn a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_core() {
     for deep in [false, true] {
@@ -11187,27 +11183,42 @@ fn a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_
             assert_eq!(w.model.timer_core(t1), Some(0));
             (here(0), here(1))
         };
-        // The receive meets it: the thread runs on, on that time, and
-        // every lender's deadline is where it runs.
+        // The receive meets it. Its time is the caller's now and no
+        // longer the reserve: it leaves its core (review finding
+        // C-B-9) and the core that time is on takes it, where every
+        // lender's deadline is already.
         assert_eq!(
             by(&mut w, core, Op::RecvUntil(at, reply, forever)),
             JoinOutcome::Done
         );
-        assert_eq!(w.cored().joined.running(core), Some(its));
+        assert_eq!(w.cored().joined.running(core), None);
         assert_eq!(w.model.sched_of(its), Some(lent));
-        let here_now = u8::try_from(core).ok();
-        if deep {
-            assert_eq!(timers(&w), (here_now, here_now));
+        assert_eq!(w.model.turn_of(its), Some((0, 0)));
+        // (Core 0 runs the third thread meanwhile, or nothing.)
+        if w.cored().joined.running(0).is_some() {
+            assert!(w.yield_core(0));
         } else {
-            assert_eq!(w.model.timer_core(t1), here_now);
+            assert!(w.take(0) || (w.halt(0) && w.serve(0)));
         }
-        // The deadline comes, on that core: the time goes back and
-        // the thread is on its reserve again.
+        assert_eq!(w.cored().joined.running(0), Some(its));
+        if deep {
+            assert_eq!(timers(&w), (Some(0), Some(0)));
+        } else {
+            assert_eq!(w.model.timer_core(t1), Some(0));
+        }
+        // The deadline comes, on that core: the time goes back, the
+        // thread is on its reserve again and leaves this core for
+        // the one its reserve is on.
         w.advance(30);
         let timed_out = w.cored().seen.timed_out;
-        assert!(w.expire(core));
+        assert!(w.expire(0));
         assert_eq!(w.cored().seen.timed_out, timed_out + 1);
         assert_eq!(w.model.sched_of(its), Some(reserve));
+        assert_ne!(w.cored().joined.running(0), Some(its));
+        assert_eq!(
+            w.model.turn_of(its).map(|(on, _)| usize::from(on)),
+            Some(core)
+        );
         assert!(w.model.sched_of(if deep { t2 } else { t1 }) == Some(lent));
         w.settle();
     }

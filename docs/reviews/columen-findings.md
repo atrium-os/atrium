@@ -5320,11 +5320,41 @@ Review of 2de36fe (no High). Asked for and built:
     and it ends there 5 counts later. Three planted faults, each
     found by this test: no comparison of what was counted in
     `still_runs` (6 tests fail), none in the model's `runs` (6), no
-    `own_stops` at `expire` (11). Where neither time has a budget
-    there is nothing to count and the server keeps the core until it
-    leaves it, the rule for any thread whose time is put elsewhere
-    (C-S1-2); a thread with no budget is bounded by nothing on any
-    core, which is what handing out such time means.
+    `own_stops` at `expire` (11). Closed by the reviewer; what was
+    left, the stay where neither time has a budget, is C-B-9.
+  - **C-B-9 (Low, the reviewer's; fixed, not reviewed).** With no
+    budget on the lent time nor on the reserve, a server that a
+    caller's deadline put back on its reserve kept the core it was
+    on, where its reserve is not, until it left it: only contexts
+    with a budget were compared (`Counted`), and the second server,
+    with the lent time back on that time's own core, waited behind
+    it. Time without an end comes from SchedControl only, hence Low.
+    Fix, as the reviewer proposed: a core's block names the
+    SchedContext its thread was bound to at the take (`RUN_SCHED`),
+    `still_runs` is false where the thread is bound to another now,
+    budget or none, and the joined model's `Run` has the same and
+    its `runs` compares it. C-S1-2 stays what it says: the same
+    context put elsewhere by its owner is no stop. What changes
+    beside the stay: a thread on its reserve that meets a lending
+    caller in its receive no longer runs on where it is with the
+    lender's deadline moved to it (C-L-14), it is taken by the core
+    the lent time is on, where that deadline is already; and a
+    server whose time changes waits its turn behind the threads in
+    that queue (on one core, behind the callers it sent away and its
+    timed-out caller). Three host tests of the kernel that read
+    statuses in the old order follow the new one. Tests: the
+    three-lender test's run with a reserve and no budget (the
+    server leaves core 1 at the deadline) and the C-L-14 test,
+    rewritten. Plants: no comparison in `still_runs`, and none in
+    the model's `runs`: 9 lockstep tests fail for each (those two
+    and seven walks), and one host test of the kernel for the
+    first. A third, `RUN_SCHED` not cleared at a stand down, changes
+    nothing: the words are read only while the block names a thread
+    and are written at every take. Said plainly: the follow at the
+    exit of `run_unsettled` now moves nothing in a world with queues
+    and is kept for worlds where a test hands a core its thread.
+    Gate, and the boot under Vaahana 218 of 218 (software machine;
+    kernel logic only, no processor behaviour).
   - **C-B-7 (Medium, the reviewer's, on its reading of
     6be9147a; reproduced and built 2026-12-26, not
     reviewed): the same at the end of a core's own call.**
