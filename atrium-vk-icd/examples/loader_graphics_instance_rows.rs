@@ -333,8 +333,14 @@ fn main() -> std::process::ExitCode {
     // Ludus's crate: a cube of 8 shared corners (x, y, z, u, v; stride 20)
     // and 36 UINT32 indices. Seen along z, its front and back faces cover
     // the cell and its sides are edge-on.
-    let cube: Vec<u8> = (0..8u32)
-        .flat_map(|k| [(k & 1) as f32, (k >> 1 & 1) as f32, (k >> 2) as f32, 0.0, 0.0])
+    // 8 corners far off the target, then the cube: draws bind it 160
+    // bytes in, and the vertexOffset pass binds it at 0 with vertexOffset
+    // 8, so an offset ignored draws nothing on the target.
+    let cube: Vec<u8> = (0..16u32)
+        .flat_map(|k| {
+            let far = if k < 8 { 50.0 } else { 0.0 };
+            [(k & 1) as f32 + far, (k >> 1 & 1) as f32 + far, (k >> 2 & 1) as f32, 0.0, 0.0]
+        })
         .flat_map(|f| f.to_le_bytes())
         .collect();
     let faces: [u32; 36] = [
@@ -590,7 +596,9 @@ fn main() -> std::process::ExitCode {
     // draws over equal shares of the instances in `shape` (6: the indexed
     // quad, 3: the triangle, 24: the mesh), then the target read back.
     // Returns the pixels and the rows as the GPU read them.
+    // `shape` 37: the cube at vertexOffset 8 (its second copy).
     let draw = |vb: vk::Buffer, draws: u32, shape: u32| -> (Vec<u32>, Vec<u8>) {
+        let vertex_offset = if shape == 37 { 8 } else { 0 };
         unsafe {
             dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
             dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
@@ -604,7 +612,7 @@ fn main() -> std::process::ExitCode {
             let at = |z: f32| [vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: z, max_depth: z }];
             if depth && ludus {
                 dev.cmd_set_viewport(cb, 0, &at(WALL_Z));
-                dev.cmd_bind_vertex_buffers(cb, 0, &[kvb, wvb], &[0, 0]);
+                dev.cmd_bind_vertex_buffers(cb, 0, &[kvb, wvb], &[160, 0]);
                 dev.cmd_bind_index_buffer(cb, kib, 0, vk::IndexType::UINT32);
                 dev.cmd_draw_indexed(cb, 36, 1, 0, 0, 0);
             } else if depth {
@@ -620,18 +628,20 @@ fn main() -> std::process::ExitCode {
             // Ludus's mode draws its cube in every pass.
             let shape = if ludus { 36 } else { shape };
             let corner_vb = match shape { 3 => tvb, 24 => mvb, 36 => kvb, _ => cvb };
-            dev.cmd_bind_vertex_buffers(cb, 0, &[corner_vb, vb], &[0, 0]);
+            let corner_at = if shape == 36 && vertex_offset == 0 { 160 } else { 0 };
+            dev.cmd_bind_vertex_buffers(cb, 0, &[corner_vb, vb], &[corner_at, 0]);
             if shape == 36 {
                 dev.cmd_bind_index_buffer(cb, kib, 0, vk::IndexType::UINT32);
             } else {
                 dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
             }
-            let share = rows.div_ceil(draws);
-            for k in 0..draws {
+            // `draws` past 1000 names the share: 1128 is draws of 128.
+            let share = if draws > 1000 { draws - 1000 } else { rows.div_ceil(draws) };
+            for k in 0..rows.div_ceil(share) {
                 let first = k * share;
                 let n = share.min(rows.saturating_sub(first));
                 if n > 0 && shape == 36 {
-                    dev.cmd_draw_indexed(cb, 36, n, 0, 0, first);
+                    dev.cmd_draw_indexed(cb, 36, n, 0, vertex_offset, first);
                 } else if n > 0 && shape == 6 {
                     dev.cmd_draw_indexed(cb, 6, n, 0, 0, first);
                 } else if n > 0 {
@@ -701,6 +711,12 @@ fn main() -> std::process::ExitCode {
     let (vb, vmem) = kept.expect("a buffer");
     for shape in [6, 3, 24] {
         report(format!("split: {rows} instances of {shape} vertices in four draws by firstInstance"), draw(vb, 4, shape), &ids, &host);
+    }
+    if ludus {
+        // The reviewer's case: draws of 128 instances (firstInstance 0,
+        // 128, 256, ...), and the cube at vertexOffset 8.
+        report(format!("{rows} instances of the cube in draws of 128"), draw(vb, 1128, 36), &ids, &host);
+        report(format!("{rows} instances of the cube at vertexOffset 8"), draw(vb, 1, 37), &ids, &host);
     }
 
     // rewrite: one row at a time, then 64 rows in their own maps.

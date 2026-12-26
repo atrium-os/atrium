@@ -51,10 +51,6 @@ impl RenderPassBuilder {
         self
     }
 
-    /// A diagnostic for the depth tests: `db_render_override` goes in
-    /// `DB_RENDER_OVERRIDE` of every pass (0, the default, leaves the
-    /// hierarchical tests to the DB; 0x2a forces HiZ and HiS off), and
-    /// `late_z` makes every draw `Z_ORDER` `LATE_Z`.
     /// A diagnostic for the geometry engine: `GE_CNTL.BREAK_WAVE_AT_EOI`
     /// (no wave holds two instances), `VGT_REUSE_OFF` (no vertex reuse),
     /// and `VGT_SHADER_STAGES_EN.VS_W32_EN`, which radv also sets for an
@@ -66,6 +62,10 @@ impl RenderPassBuilder {
         self
     }
 
+    /// A diagnostic for the depth tests: `db_render_override` goes in
+    /// `DB_RENDER_OVERRIDE` of every pass (0, the default, leaves the
+    /// hierarchical tests to the DB; 0x2a forces HiZ and HiS off), and
+    /// `late_z` makes every draw `Z_ORDER` `LATE_Z`.
     pub fn set_gfx10_db_tests(&mut self, db_render_override: u32, late_z: bool) -> &mut Self {
         self.gfx10_db_render_override = db_render_override;
         self.gfx10_late_z = late_z;
