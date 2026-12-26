@@ -1005,11 +1005,13 @@ mod hw {
     }
 
     fn ps_wave64_enabled() -> bool {
-        // gfx1036: wave64 pixel shaders, radv's default there, where the
-        // compiler finds them safe; `ATRIUM_RDNA2_PS_WAVE64=0` keeps wave32.
+        // gfx1036: wave64 pixel shaders where the compiler finds them safe
+        // only with `ATRIUM_RDNA2_PS_WAVE64=1`: W3 gained 0.6% and Ludus's
+        // passes measured 3-4% slower (overlapping ranges), so wave32 stays
+        // the default though radv's is wave64.
         if target::is_gfx10() {
             static GFX10: OnceLock<bool> = OnceLock::new();
-            return *GFX10.get_or_init(|| !std::env::var("ATRIUM_RDNA2_PS_WAVE64").is_ok_and(|v| v == "0"));
+            return *GFX10.get_or_init(|| std::env::var("ATRIUM_RDNA2_PS_WAVE64").is_ok_and(|v| v == "1"));
         }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
