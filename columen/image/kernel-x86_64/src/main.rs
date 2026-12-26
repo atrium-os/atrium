@@ -36,7 +36,7 @@ use columen_kernel::others::{self, Expect};
 use columen_kernel::trap::{self, trap, Entry, Places, Told, Trapped};
 use columen_kernel::{Booted, Facts, Platform};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// One core's hardware as the kernel proper drives it.
 type Hw = columen_hal::x86_64::Machine<Core>;
@@ -337,6 +337,13 @@ struct Wake {
     /// Why it is left out, if it is, as the boot information says
     /// it (`columen_abi::boot::left`), written before it says so.
     why: AtomicU32,
+    /// The exchange of time counters (`others::Apart`): the started
+    /// processor counts `asks` up, the core that started it writes
+    /// its own count into `theirs` and then the same number into
+    /// `answers`.
+    asks: AtomicU32,
+    answers: AtomicU32,
+    theirs: AtomicU64,
     /// Its number, as the firmware lists the processors, and its
     /// number at its interrupt controller.
     number: u32,
@@ -357,6 +364,10 @@ struct Wake {
     /// The pages for its own state.
     own: u64,
 }
+
+/// How often a started processor looks for the answer of one
+/// exchange of time counters before it gives the comparison up.
+const STEP_LOOKS: u32 = 1 << 24;
 
 /// What [`Wake::said`] holds.
 mod said {
@@ -552,6 +563,9 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                 Wake {
                     said: AtomicU32::new(0),
                     why: AtomicU32::new(0),
+                    asks: AtomicU32::new(0),
+                    answers: AtomicU32::new(0),
+                    theirs: AtomicU64::new(0),
                     number,
                     id,
                     direct: local.hw.cpu().direct(),
@@ -627,6 +641,13 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                             break;
                         }
                         _ => {}
+                    }
+                    // It asks what this core's time counter says,
+                    // to set its own beside it.
+                    let asked = wake.asks.load(Ordering::Acquire);
+                    if asked != wake.answers.load(Ordering::Relaxed) {
+                        wake.theirs.store(local.hw.cpu().time(), Ordering::Release);
+                        wake.answers.store(asked, Ordering::Release);
                     }
                     if !wait.goes_on(local.hw.cpu().time()) {
                         claim_stop(serial, Some(local.number));
@@ -786,14 +807,45 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             },
         )
     });
-    // A smoke image leaves the third processor out whatever it is,
-    // to show what becomes of one: it says so, is reset, and the
-    // first program is told.
+    // A smoke image has the third processor read its time counter
+    // a hundredth of a second ahead of what it says, to show what
+    // becomes of a processor that is out of step, and of one that
+    // is left out: it says so, is reset, and the first program is
+    // told.
     #[cfg(feature = "smoke-left")]
-    let arrived = if wake.number == 2 {
-        arrived.map(|_| Err(others::Left::OtherRegisters(0)))
+    let shift = if wake.number == 2 {
+        facts.time.map_or(1 << 24, |(hz, _)| hz / 100)
     } else {
-        arrived
+        0
+    };
+    #[cfg(not(feature = "smoke-left"))]
+    let shift = 0u64;
+    // Its time counter beside the boot processor's, which waits for
+    // this one and answers: out of step by more than a 65536th of
+    // a second it is left out (review finding C-T-14).
+    let mut apart = others::Apart::new();
+    let arrived = match arrived {
+        Some(Ok(arrived)) => {
+            'exchanges: for ask in 1..=others::STEP_EXCHANGES {
+                let before = machine.core.time().wrapping_add(shift);
+                wake.asks.store(ask, Ordering::Release);
+                let mut looks = 0u32;
+                while wake.answers.load(Ordering::Acquire) != ask {
+                    looks = looks.saturating_add(1);
+                    if looks > STEP_LOOKS {
+                        break 'exchanges;
+                    }
+                    core::hint::spin_loop();
+                }
+                let theirs = wake.theirs.load(Ordering::Acquire);
+                apart.exchange(before, theirs, machine.core.time().wrapping_add(shift));
+            }
+            let bound = facts
+                .time
+                .map_or(u64::MAX, |(hz, _)| hz / others::STEP_PART);
+            Some(apart.in_step(bound).map(|()| arrived))
+        }
+        other => other,
     };
     let mut serial = Serial::resume(machine.core.io(), COM1);
     // The line is this processor's while it starts: the core that
@@ -844,6 +896,22 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                 .and_then(|_| k.is_idle(local.number))
                 .and_then(|idle| idle.then_some(()).ok_or(columen_core::Fault::BadAddress(0)));
             if started.is_ok() {
+                serial.text("columen: processor ");
+                serial.decimal(u64::from(local.number));
+                let step = apart.step();
+                if step == 0 {
+                    serial.text("'s time counter is in step with the boot processor's, as far as ");
+                    serial.decimal(apart.may_be());
+                    serial.text(" counts say\n");
+                } else {
+                    serial.text("'s time counter is out of step: the boot processor's is ");
+                    serial.text(if step > 0 { "ahead" } else { "behind" });
+                    serial.text(" by ");
+                    serial.decimal(step.unsigned_abs());
+                    serial.text(" counts at least, and by ");
+                    serial.decimal(apart.may_be());
+                    serial.text(" at most\n");
+                }
                 serial.text("columen: processor ");
                 serial.decimal(u64::from(local.number));
                 serial.text(" runs, number ");
@@ -1995,6 +2063,15 @@ fn finish(local: &mut Local) -> ! {
             counts
         })
     };
+    // By how much a core's time counter was seen behind another's
+    // since they started: every count is read under the kernel's
+    // lock, so none lies below an earlier one on a machine whose
+    // counters are in step.
+    #[cfg(feature = "test")]
+    let back = local
+        .lock()
+        .ok()
+        .map(|shared| shared.booted.kernel.went_back());
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
@@ -2092,6 +2169,25 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(";");
             }
             serial.text(" no more\n");
+        }
+        if let Some(back) = back {
+            let most = local
+                .facts
+                .time
+                .map_or(u64::MAX, |(hz, _)| hz / others::STEP_PART * 2);
+            if back > most {
+                serial.text("columen: TEST FAILED a core's time counter was ");
+                serial.decimal(back);
+                serial.text(
+                    " counts behind another's, more than twice the bound of a started processor\n",
+                );
+            } else {
+                serial.text(
+                    "columen: TEST no core's time counter was seen behind another's by more than ",
+                );
+                serial.decimal(back);
+                serial.text(" counts\n");
+            }
         }
         if let Some((early, by, far, late)) = early {
             // How late the kernel ended a wait or a budget at most:

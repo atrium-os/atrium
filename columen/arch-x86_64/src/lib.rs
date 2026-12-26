@@ -197,12 +197,26 @@ impl Core {
         (ok != 0).then_some(value)
     }
 
-    /// The processor's count of time since it was reset.
+    /// The processor's count of time since it was reset, read in
+    /// its place among the instructions around it: the processor
+    /// may run `RDTSC` before a load that comes earlier has
+    /// finished, or after a store that comes later has begun, and a
+    /// reading set beside another processor's, or beside a timer's
+    /// count, would then say another moment than the code does
+    /// (review finding C-T-15). `LFENCE` before it waits for
+    /// everything earlier, and after it holds back everything
+    /// later.
     #[must_use]
     pub fn time(&self) -> u64 {
+        let (low, high): (u32, u32);
         // SAFETY: RDTSC reads a counter into two registers and
-        // touches nothing else; in ring 0 it cannot be refused.
-        unsafe { core::arch::x86_64::_rdtsc() }
+        // touches nothing else, and LFENCE changes nothing; in ring
+        // 0 neither can be refused, and every x86-64 processor has
+        // both.
+        unsafe {
+            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+        }
+        u64::from(high) << 32 | u64::from(low)
     }
 
     /// Whether this core takes interrupts now: the flag in its flags

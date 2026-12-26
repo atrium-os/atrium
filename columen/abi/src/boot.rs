@@ -415,7 +415,8 @@ pub mod left {
     /// It has more memory type ranges than are compared.
     pub const RANGES: u8 = 5;
     /// The firmware left a register otherwise than on the boot
-    /// processor.
+    /// processor, or its time counter is out of step with that
+    /// one's.
     pub const UNLIKE: u8 = 6;
     /// Its memory type ranges were written as the boot processor's
     /// and did not take.
