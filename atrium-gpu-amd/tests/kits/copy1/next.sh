@@ -11,6 +11,8 @@
 #      hung and reset again: both hangs read failed, the work between reads done. Then its two negative controls, each
 #      the old way: 0x100000 (one widened range) must read the work between FAILED; 0x200000 (no range for a compute
 #      reset) must read the first hang DONE. Last, after every gated copy check, so it cannot weaken them.
+#   7. module M, the merged main tree (rdna2-dummy-main): the dummy-page plant control (inject 0x80000), case 8, and
+#      the aperture probe, gated on si-leftover's GATE tokens, so the exact merged code has run once.
 # Gated on si-client-test's own PASS/FAIL lines for case 9 only; sections 10-28 skipped. Verdict: the exit status.
 sysctl debug.debugger_on_panic=0 kern.panic_reboot_wait_time=0 >/dev/null 2>&1
 attach() { kenv hw.atrium_rdna2.psp=4 >/dev/null; kenv hw.atrium_rdna2.gmc=${2:-1} >/dev/null; kenv hw.atrium_rdna2.gfx=1 >/dev/null
@@ -19,7 +21,7 @@ attach() { kenv hw.atrium_rdna2.psp=4 >/dev/null; kenv hw.atrium_rdna2.gmc=${2:-
 detach() { devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; sleep 1; kldunload atrium_gpu_amd_rdna2 2>/dev/null
   dmesg -c >> /root/out/dmesg-all.txt; }
 mkdir -p /root/out; rm -f /root/out/dmesg-all.txt; dmesg -c >> /root/out/dmesg-all.txt
-GATE_N=17 RAN=0 FAILS=0
+GATE_N=22 RAN=0 FAILS=0
 ck() { RAN=$((RAN+1)); if eval "$2"; then echo "gate ok: $1"; else echo "gate FAIL: $1"; FAILS=$((FAILS+1)); fi; }
 SKIP=10,11,12,17,18,19,20,21,22,23,24,25,26,27,28
 ct() { n=$1; shift; env SI_SKIP=$SKIP SI_SKIPHANG=1 "$@" timeout ${T:-300} /root/si-client-test > /root/out/$n.txt 2>&1; R=$?
@@ -64,10 +66,22 @@ ck "6 R the module" '[ "$(md5 -q /root/mod-R.ko)" = "$(md5 -q /boot/atrium/atriu
 ck "6 both hangs read failed, the work between done, and the self-test passed" 'grep -a -q "dead ranges after a second reset: 0; the first hang failed, the work between done, the second hang failed (2 range" /root/out/dead-new.txt && grep -a -q "queue check (stage 5b): passed" /root/out/dead-new.txt'
 ck "6 control 0x100000 (one widened range): the work between reads FAILED, the self-test fails" 'grep -a -q "the work between FAILED" /root/out/dead-widen.txt && grep -a -q "queue check (stage 5b): FAILED" /root/out/dead-widen.txt'
 ck "6 control 0x200000 (no range for a compute reset): the first hang reads DONE, the self-test fails" 'grep -a -q "B.s hung work READS DONE" /root/out/dead-none.txt && grep -a -q "the first hang DONE" /root/out/dead-none.txt && grep -a -q "queue check (stage 5b): FAILED" /root/out/dead-none.txt'
+echo "===== 7. module M (the merged main tree): plant, case 8, the aperture"
+cp /root/mod-M.ko /boot/atrium/atrium_gpu_amd_rdna2.ko; echo "module M $(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)"
+ck "7 M the module" '[ "$(md5 -q /root/mod-M.ko)" = "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" ]'
+tok() { grep -a -c -E "^GATE $1 $2\$" /root/out/$3.txt; }
+sl() { n=$1; shift; env "$@" timeout 90 /root/si-leftover > /root/out/$n.txt 2>&1; echo "-- $n: exit $?"; grep -a -E '^(FAIL|RESULT|GATE)' /root/out/$n.txt; }
+attach 0x80000 1 1; sl m-plant SI_LEFT_ONLY=plant; detach
+ck "7 the plant is counted, then zeroed" '[ "$(tok plant-count PASS m-plant)" = 1 ] && [ "$(tok plant-zeroed PASS m-plant)" = 1 ]'
+attach 0 1 1; sl m-dummy SI_LEFT_ONLY=dummy; detach
+ck "7 case 8: the control lands, then B reads none" '[ "$(tok d8-control PASS m-dummy)" = 1 ] && [ "$(tok d8-none PASS m-dummy)" = 1 ]'
+attach 0 1 1; sl m-aperture SI_LEFT_ONLY=aperture SI_AP_ABOVE=1; detach
+ck "7 aperture: both controls, and no target reached" '[ "$(tok ap-control-first PASS m-aperture)" = 1 ] && [ "$(tok ap-control-second PASS m-aperture)" = 1 ] && [ "$(tok ap-reach FAIL m-aperture)" = 0 ] && [ "$(tok ap-reach PASS m-aperture)" = 6 ]'
+ck "7 aperture: the code BO target's clear lands now (next26 had EINVAL), and past the end faults" '! grep -a -q "clear failed" /root/out/m-aperture.txt && grep -a -q "^RESULT: aperture: its own code BO (recorded), MC 0x[0-9a-f]*: landed" /root/out/m-aperture.txt && [ "$(tok ap-above-faults PASS m-aperture)" = 1 ]'
 dmesg >> /root/out/dmesg-all.txt
 NW=$(grep -a -i -c -E 'lock order reversal|sleeping with|panic|failed to assert|mtx_assert' /root/out/dmesg-all.txt)
 grep -a -i -E 'lock order reversal|sleeping with|panic' /root/out/dmesg-all.txt | head -8
 NA=$(grep -a -c 'fe: client node' /root/out/dmesg-all.txt)
-ck "witness: no reversal, assert or panic, in a log that holds every attach" '[ "$NW" = 0 ] && [ "$NA" -ge 12 ]'
+ck "witness: no reversal, assert or panic, in a log that holds every attach" '[ "$NW" = 0 ] && [ "$NA" -ge 15 ]'
 echo "gate: $RAN of $GATE_N checks ran, $FAILS failed"; echo "next.sh done"
 [ "$RAN" = "$GATE_N" ] && [ "$FAILS" = 0 ]
