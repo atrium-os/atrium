@@ -2539,7 +2539,7 @@ where the normal map that needs them arrives.
 
 ### 9.24 M5.1, step 2 as built: a material with a finish
 
-Not on main; in review. Built: the contract, the reference, the device
+On main since 2026-12-26, reviewed. Built: the contract, the reference, the device
 renderer, the cooker, the game API and texture levels.
 
 - **The record.** `FINISH` (`0x101a`, `FinishParams`) is a material of
