@@ -1,0 +1,92 @@
+attached, inject 0
+module md5 3f6e8532cbe55ecd62d3d156ab052241, executor ad71854bd317d0c0c932b108621d4072, driver dc58ef09eea51884dc6dee9d169bca37, rows example 3ebc320bbfc2cc015e6df4d36e91b8cd
+===== 1. instance rows with Ludus's depth
+-- rows depth-htile run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows depth-htile run 2: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows depth-htile run 3: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 3, refused: 0
+-- rows depth-nohtile run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows depth-nohtile run 2: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows depth-nohtile run 3: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 0, refused: 0
+-- rows depth-nohiz run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1, refused: 0
+-- rows depth-latez run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1, refused: 0
+-- rows nodepth run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1, refused: 0
+-- rows behind-wall run 1: exit 1 | FAIL: 12 of 12 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wro
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wro
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wr
+WRONG: rewrite of row 6948 alone (52 bytes at 361296): drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 1526 alone (52 bytes at 79352): drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 5607 alone (52 bytes at 291564): drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 329 alone (52 bytes at 17108): drawn 10000 wrong (one run of rows): 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ...; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 1, refused: 0
+===== 2. Ludus batch tests
+-- ludus batch default run 1: exit 101, HTILEs made 4, 
+779 pixels disagree
+1251 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.55s
+-- ludus batch nohtile run 1: exit 101, HTILEs made 0, 
+1104 pixels disagree
+1042 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.42s
+-- ludus batch nohiz run 1: exit 101, HTILEs made 4, depth tests: DB_RENDER_OVERRIDE 0x2a, late Z false (a diagnostic)
+1106 pixels disagree
+1093 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.57s
+-- ludus batch latez run 1: exit 101, HTILEs made 4, depth tests: DB_RENDER_OVERRIDE 0x0, late Z true (a diagnostic)
+1616 pixels disagree
+1215 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+-- ludus batch nofp16 run 1: exit 101, HTILEs made 4, 
+1121 pixels disagree
+1143 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.44s
+-- ludus batch default run 2: exit 101, HTILEs made 4, 
+1110 pixels disagree
+1176 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+-- ludus batch nohtile run 2: exit 101, HTILEs made 0, 
+1221 pixels disagree
+1208 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.39s
+-- ludus batch nohiz run 2: exit 101, HTILEs made 4, depth tests: DB_RENDER_OVERRIDE 0x2a, late Z false (a diagnostic)
+1633 pixels disagree
+1225 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.39s
+-- ludus batch latez run 2: exit 101, HTILEs made 4, depth tests: DB_RENDER_OVERRIDE 0x0, late Z true (a diagnostic)
+1223 pixels disagree
+1325 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.42s
+-- ludus batch nofp16 run 2: exit 101, HTILEs made 4, 
+932 pixels disagree
+1030 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.39s
+-- ludus batch default run 3: exit 101, HTILEs made 4, 
+1099 pixels disagree
+1162 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+-- ludus batch nohtile run 3: exit 101, HTILEs made 0, 
+after a row moved, 767 pixels disagree
+1366 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.98s
+-- ludus batch nohiz run 3: exit 101, HTILEs made 4, depth tests: DB_RENDER_OVERRIDE 0x2a, late Z false (a diagnostic)
+499 pixels disagree
+1485 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+-- ludus batch latez run 3: exit 101, HTILEs made 4, depth tests: DB_RENDER_OVERRIDE 0x0, late Z true (a diagnostic)
+884 pixels disagree
+1478 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+-- ludus batch nofp16 run 3: exit 101, HTILEs made 4, 
+563 pixels disagree
+1558 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.44s
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
