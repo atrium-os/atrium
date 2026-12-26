@@ -2114,9 +2114,14 @@ Limits of this step, on purpose:
   run before: it varies), and after one row is rewritten in place 540
   pixels still show the old row. llvmpipe and our driver's CPU backend
   show 35 and about 104 for the same frames. Rows written to the rows
-  buffer do not all reach the GPU before the draw; whether that is the
-  directly mapped memory, the driver's cache upkeep or something else
-  is with the GPU driver work, and the tests stay as they are. The
+  buffer do not all reach the GPU before the draw. It is not the directly
+  mapped memory, primitive binning or tiled colour: the GPU driver
+  thread ran the two tests with each off and they failed alike (102 to
+  660 and 1,035 to 1,664 wrong pixels;
+  `docs/igpu-runs/igpu-20261226T104735Z-gqheld`). Its best fit, not
+  proven, is a cache invalidate missing in the executor between a host
+  write to the rows buffer and the vertex fetch. The fault is the GPU
+  driver work's to fix, and the tests stay as they are, red there. The
   yard's 500 crates draw in the play, where no check compares pixels.
 - Run igpu-31 before it failed for a reason of the tests' own: one
   opened a second device with its first still open, and the iGPU gives
