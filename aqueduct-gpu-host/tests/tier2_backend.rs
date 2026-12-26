@@ -3966,3 +3966,121 @@ fn tier2_backend_a_short_bind_descriptors_is_ignored_whole() {
     assert_eq!(texel_words(&px, 16, 8, 3, 3), vec![1.0f32.to_bits(); 4],
         "a write of the short body landed");
 }
+
+/// `out = Σ texture(s_k, (0.5, 0.5))` over `images`, each a combined image
+/// sampler at its `(set, binding)`.
+fn build_sample_sets_fs(images: &[(u32, u32)]) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let v2 = b.type_vector(f32t, 2);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let simg = b.type_sampled_image(img);
+    let ptr_simg = b.type_pointer(None, StorageClass::UniformConstant, simg);
+    let vars: Vec<u32> = images.iter().map(|&(set, binding)| {
+        let v = b.variable(ptr_simg, None, StorageClass::UniformConstant, None);
+        b.decorate(v, Decoration::DescriptorSet, vec![Operand::LiteralBit32(set)]);
+        b.decorate(v, Decoration::Binding, vec![Operand::LiteralBit32(binding)]);
+        v
+    }).collect();
+    let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
+    let out = b.variable(ptr_out, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let uv = b.constant_composite(v2, vec![half, half]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let mut sum = None;
+    for &v in &vars {
+        let si = b.load(simg, None, v, None, vec![]).unwrap();
+        let c = b.image_sample_implicit_lod(v4, None, si, uv, None, vec![]).unwrap();
+        sum = Some(match sum { None => c, Some(s) => b.f_add(v4, None, s, c).unwrap() });
+    }
+    b.store(out, sum.unwrap(), None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    let mut iface = vars.clone();
+    iface.push(out);
+    b.entry_point(ExecutionModel::Fragment, main, "main", iface);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Images are told apart by set: set 0 binding 1 (red), and set 1
+/// bindings 0 (green) and 1 (blue), each read once and summed, give white
+/// with no alpha. Set 1's binding 1 must not take set 0's binding 1's
+/// place, and binding set 1 after set 0 keeps set 0's image.
+#[test]
+fn tier2_backend_sampled_images_are_told_apart_by_set() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_fullscreen_tri_vs()).expect("vs");
+    let fs_id = registry.register(&build_sample_sets_fs(&[(0, 1), (1, 0), (1, 1)])).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let target = ResourceId::new(IdNamespace::IcdRuntime, 0xF701);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF702);
+    let sampler = ResourceId::new(IdNamespace::IcdRuntime, 0xF703);
+    let red = ResourceId::new(IdNamespace::IcdRuntime, 0xF704);
+    let green = ResourceId::new(IdNamespace::IcdRuntime, 0xF705);
+    let blue = ResourceId::new(IdNamespace::IcdRuntime, 0xF706);
+    backend.image_created(target, 8, 8);
+    backend.set_image_format(target, R32G32B32A32_SFLOAT);
+    for (id, texel) in [(red, [255u8, 0, 0, 0]), (green, [0, 255, 0, 0]), (blue, [0, 0, 255, 0])] {
+        backend.image_created(id, 1, 1);
+        backend.set_image_format(id, 37); // R8G8B8A8_UNORM
+        backend.image_write_pixels(id, 4, &texel).expect("texel");
+    }
+    backend.sampler_created(sampler, 0, 0, 0, [0; 3], 1.0, 0.0, 0.0, 0, 0);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+
+    // {set, count, then per write: binding, COMBINED_IMAGE_SAMPLER (1),
+    // buffer 0, image, sampler, offset, range}.
+    let bind = |set: u32, writes: &[(u32, ResourceId)]| {
+        let mut d = Vec::new();
+        d.extend_from_slice(&set.to_le_bytes());
+        d.extend_from_slice(&(writes.len() as u32).to_le_bytes());
+        for &(binding, image) in writes {
+            for w in [binding, 1, 0, image.raw(), sampler.raw()] {
+                d.extend_from_slice(&w.to_le_bytes());
+            }
+            d.extend_from_slice(&0u64.to_le_bytes());
+            d.extend_from_slice(&0u64.to_le_bytes());
+        }
+        d
+    };
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&target.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push(FrameOp::BindDescriptors, &bind(0, &[(1, red)])).unwrap();
+    fb.push(FrameOp::BindDescriptors, &bind(1, &[(0, green), (1, blue)])).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF707), 1, fb.as_bytes());
+
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    let px = backend.read_image_pixels(target).unwrap();
+    for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+        let got: Vec<f32> = texel_words(&px, 16, 8, x, y).into_iter().map(f32::from_bits).collect();
+        assert_eq!(got, vec![1.0, 1.0, 1.0, 0.0], "colour at ({x},{y})");
+    }
+}
