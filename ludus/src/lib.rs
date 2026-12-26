@@ -40,7 +40,8 @@ pub use physics::{Body, Physics};
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Rig, Row, Simulate, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Rig, Row, Simulate, Spray, View};
+    pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
     pub use bevy_math::{Quat, Vec3};
@@ -94,6 +95,53 @@ impl Row {
     }
     pub fn row(&self) -> u32 {
         self.row
+    }
+}
+
+/// An entity that is a source of particles. Its `Transform` is where they
+/// are born and which way the spray's axis is turned; `params` is the rest
+/// (its `origin`, `age` and `texture` are not read). While it runs, every
+/// simulation step ages it a step, and a frame sends the emitter's few
+/// numbers, never a particle: the worker works out where each one is.
+#[derive(Component, Clone, Debug)]
+pub struct Spray {
+    emitter: ludus_scene::Emitter,
+    pub params: ludus_scene::EmitterParams,
+    /// Whether steps age it. A stopped spray keeps the particles it has,
+    /// where they are.
+    pub running: bool,
+    /// Steps it has run.
+    steps: u64,
+    /// What the worker has.
+    sent: ludus_scene::EmitterParams,
+}
+impl Spray {
+    /// Seconds it has run.
+    pub fn age(&self) -> f32 {
+        // An emitter's age ends at a million seconds; it stays there.
+        ((self.steps as f64 / TICK_RATE) as f32).min(1e6)
+    }
+    /// Begin again from no particles.
+    pub fn restart(&mut self) {
+        self.steps = 0;
+    }
+    /// The emitter as the worker should have it for an entity at `at`.
+    fn now(&self, at: &Transform) -> ludus_scene::EmitterParams {
+        ludus_scene::EmitterParams {
+            origin: at.translation.to_array(),
+            direction: (at.rotation * Vec3::from_array(self.params.direction)).to_array(),
+            age: self.age(),
+            ..self.params.clone()
+        }
+    }
+}
+
+/// Age every running spray by one step.
+fn spray(mut sprays: Query<&mut Spray>) {
+    for mut spray in &mut sprays {
+        if spray.running {
+            spray.steps = spray.steps.saturating_add(1);
+        }
     }
 }
 
@@ -282,6 +330,8 @@ pub struct Link {
     pub rows: u64,
     /// Joints sent, in all.
     pub joints: u64,
+    /// Emitters sent again, in all.
+    pub sprays: u64,
     /// Placements sent, in all and in the last frame that sent any.
     pub placements: u64,
     pub last_placements: u64,
@@ -310,6 +360,7 @@ fn draw(
     mut moved: Query<(&mut Drawn, &Transform), Changed<Transform>>,
     rows: Query<(&Row, &Transform), Or<(Changed<Transform>, Changed<Row>)>>,
     mut rigs: Query<(&mut Rig, &Transform), Or<(Changed<Transform>, Changed<Rig>)>>,
+    mut sprays: Query<(&mut Spray, &Transform), Or<(Changed<Transform>, Changed<Spray>)>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -394,6 +445,17 @@ fn draw(
             }
             rig.sent = now;
         }
+        // An emitter whose numbers are not the worker's goes whole: it is
+        // a hundred bytes or so.
+        for (mut spray, transform) in &mut sprays {
+            let now = spray.now(transform);
+            if now != spray.sent {
+                link.scene.set_emitter(spray.emitter, &now)?;
+                link.sprays += 1;
+                rows_sent = true;
+                spray.sent = now;
+            }
+        }
         let mut staged = sent != 0 || rows_sent || std::mem::take(&mut link.staged);
         if let Some(view) = view.filter(|v| link.view != Some(**v)) {
             link.scene.set_camera(&view.camera())?;
@@ -443,6 +505,7 @@ impl Game {
         app.init_resource::<Input>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
         app.add_systems(FixedUpdate, anim::animate.in_set(Simulate::Animate));
+        app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
         app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));
@@ -455,6 +518,7 @@ impl Game {
             staged: false,
             rows: 0,
             joints: 0,
+            sprays: 0,
             placements: 0,
             last_placements: 0,
             commits: 0,
@@ -547,6 +611,40 @@ impl Game {
             entities.push(entity.id());
         }
         Ok(entities)
+    }
+
+    /// A source of particles at `at`, running from now: a new entity with
+    /// its `Transform` and its [`Spray`]. The next frame commits it; the
+    /// worker refuses that commit, and the game ends, if `params` is out
+    /// of range (see `EmitterParams`).
+    pub fn emitter(
+        &mut self,
+        at: Transform,
+        params: ludus_scene::EmitterParams,
+        texture: Option<ludus_scene::Texture>,
+    ) -> Result<Entity, ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let mut spray = Spray {
+            // Replaced below, once the scene has made it.
+            sent: params.clone(),
+            emitter: {
+                let first = ludus_scene::EmitterParams {
+                    origin: at.translation.to_array(),
+                    direction: (at.rotation * Vec3::from_array(params.direction)).to_array(),
+                    age: 0.0,
+                    ..params.clone()
+                };
+                let mut link = world.resource_mut::<Link>();
+                let emitter = link.scene.emitter(&first, texture)?;
+                link.staged = true;
+                emitter
+            },
+            params,
+            running: true,
+            steps: 0,
+        };
+        spray.sent = spray.now(&at);
+        Ok(world.spawn((at, spray)).id())
     }
 
     pub fn transform(&self, entity: Entity) -> Option<Transform> {

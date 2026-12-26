@@ -807,3 +807,140 @@ fn a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time() {
     println!("the same against the arm a tenth of a second behind: {stale} differ");
     assert!(stale > 60, "a clip a tenth of a second behind went unnoticed ({stale})");
 }
+
+/// A worker as [`worker`] makes one, which also hands back the colour of
+/// its last frame.
+fn coloured(store: &Store) -> (Scene, mpsc::Receiver<Vec<[f32; 4]>>) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let assets = Assets::new(std::fs::File::open(&store.0).unwrap().into());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders")))
+            .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
+        let device = Vulkan::new(320, 180).expect("a Vulkan adapter");
+        let mut renderer = Renderer::new(device, &files.shaders(), 1024).unwrap();
+        let mut last = Vec::new();
+        let config = Config { token: [7; 16], generation: 1, grant: 4 << 20, assets: Some(assets) };
+        serve(theirs, config, &mut renderer, |_, frame| {
+            last = frame.colour.clone();
+            Ok(())
+        })
+        .unwrap();
+        tx.send(last).unwrap();
+    });
+    (Scene::connect(ours).unwrap(), rx)
+}
+
+#[test]
+fn a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers() {
+    let store = Store::new("spray");
+    let geometry = store.put(&cube());
+    let params = EmitterParams {
+        // Not read: the entity's Transform says where and which way.
+        origin: [99.0; 3],
+        age: 99.0,
+        rate: 120.0,
+        lifetime: 1.0,
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.25,
+        speed: [3.0, 4.0],
+        gravity: [0.0, -6.0, 0.0],
+        size: [0.15, 0.4],
+        colour: [[1.0, 0.8, 0.3, 1.0], [1.0, 0.2, 0.0, 0.0]],
+        texture: 0,
+        blend: BLEND_ADD,
+        soft: true,
+        seed: 21,
+        ceiling: 120,
+    };
+    let at = Transform::from_xyz(-3.0, 0.3, 2.0).with_rotation(Quat::from_rotation_z(0.3));
+    const STEPS: u32 = 30;
+
+    // The ball falls through all of this, so every frame commits.
+    let (scene, drawn) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let spray = game.emitter(at, params.clone(), None).unwrap();
+    for _ in 0..STEPS {
+        game.frame().unwrap();
+    }
+    let (sprays, placements, commits) = (game.link().sprays, game.link().placements, game.link().commits);
+    assert_eq!(game.app.world().get::<Spray>(spray).unwrap().age(), 0.5);
+    // One step, one emitter sent: its numbers, and never a particle.
+    assert_eq!(sprays, u64::from(STEPS));
+    let bytes = game.link().last_bytes;
+    assert!(bytes < 400, "a frame with a moving ball and a spray put {bytes} bytes on the channel");
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same play without a spray; before its last frame the emitter is
+    // put into the scene by hand, at the age the spray had reached.
+    let by_hand = |age: f32| {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+        for _ in 1..STEPS {
+            game.frame().unwrap();
+        }
+        let turned = [-(0.3f32.sin()), 0.3f32.cos(), 0.0];
+        let emitter = EmitterParams { origin: [-3.0, 0.3, 2.0], direction: turned, age, ..params.clone() };
+        game.link_mut().scene().emitter(&emitter, None).unwrap();
+        game.frame().unwrap();
+        let counts = (game.link().placements, game.link().commits);
+        game.quit().unwrap();
+        (seen.recv_timeout(Duration::from_secs(60)).unwrap(), counts)
+    };
+    let (expected, counts) = by_hand(0.5);
+    // A spray costs no placement and no commit of its own.
+    assert_eq!((placements, commits), counts);
+    let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()
+    };
+    let (bare, _) = {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+        for _ in 0..STEPS {
+            game.frame().unwrap();
+        }
+        game.quit().unwrap();
+        (seen.recv_timeout(Duration::from_secs(60)).unwrap(), ())
+    };
+    let touched = differ(&expected, &bare);
+    let wrong = differ(&drawn, &expected);
+    let (late, _) = by_hand(0.45);
+    let stale = differ(&drawn, &late);
+    println!("a spray against its emitter set by hand: {touched} px touched by particles, {wrong} differ; a twentieth of a second behind: {stale} differ");
+    assert!(touched > 300, "particles touch only {touched} pixels");
+    assert!(wrong * 100 <= touched, "{wrong} pixels differ from the emitter set by hand");
+    assert!(stale * 4 > touched, "an emitter a twentieth of a second behind went unnoticed ({stale})");
+
+    // A stopped spray is not sent again, and keeps its age.
+    let (scene, frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let spray = game.emitter(at, params.clone(), None).unwrap();
+    for _ in 0..5 {
+        game.frame().unwrap();
+    }
+    game.app.world_mut().get_mut::<Spray>(spray).unwrap().running = false;
+    for _ in 0..5 {
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().sprays, 5);
+    assert_eq!(game.app.world().get::<Spray>(spray).unwrap().age(), 5.0 / 60.0);
+    // Moved, it goes once more: where it is belongs to its numbers.
+    game.app.world_mut().get_mut::<Transform>(spray).unwrap().translation.x = -2.0;
+    game.frame().unwrap();
+    assert_eq!(game.link().sprays, 6);
+    game.quit().unwrap();
+    frames.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // An emitter out of range ends the game at its first frame, by the
+    // worker's refusal.
+    let (scene, frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    game.emitter(at, EmitterParams { ceiling: 100, ..params }, None).unwrap();
+    let refused = game.frame().unwrap_err();
+    println!("an emitter whose ceiling is too small: {refused}");
+    drop(game);
+    frames.recv_timeout(Duration::from_secs(60)).unwrap();
+}

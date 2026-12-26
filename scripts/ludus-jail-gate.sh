@@ -159,8 +159,9 @@ case ${LUDUS_GATE_BIG_CRATES:-} in
     pile=1
     ;;
 esac
-# The yard's waver in the big play (LUDUS_GATE_BIG_FIGURE=1 with
-# LUDUS_GATE_BIG_PLAY) is one more check: a clip played on the GPU.
+# The yard's waver and fountain in the big play (LUDUS_GATE_BIG_FIGURE=1
+# with LUDUS_GATE_BIG_PLAY) are two more checks: a clip played on the GPU,
+# and particles drawn there.
 figure=0
 case ${LUDUS_GATE_BIG_FIGURE:-0} in
 0) ;;
@@ -168,7 +169,7 @@ case ${LUDUS_GATE_BIG_FIGURE:-0} in
     [ "$igpu" = 1 ] && [ -n "${LUDUS_GATE_BIG_PLAY:-}" ] ||
         gate_abort "LUDUS_GATE_BIG_FIGURE needs the iGPU stage and LUDUS_GATE_BIG_PLAY"
     [ -f bundle-figure/scene.ludus ] || gate_abort "LUDUS_GATE_BIG_FIGURE needs the kit's bundle-figure"
-    figure=1
+    figure=2
     ;;
 *) gate_abort "LUDUS_GATE_BIG_FIGURE takes 0 or 1, not $LUDUS_GATE_BIG_FIGURE" ;;
 esac
@@ -1369,8 +1370,12 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
             timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
         echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
-        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
-        if [ "$figure" = 1 ]; then
+        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints|fountain|sprays)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        if [ "$figure" != 0 ]; then
+            # The fountain sprayed on the GPU: its emitter sent every step
+            # of the play's 600, each frame blended and shown.
+            check "the yard's fountain sprays on the GPU" "0 1 1 600 1" \
+                "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "fountain" { f = $2 } $1 == "sprays" { n = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print f + 0, n + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
             # The waver swayed by its cooked clip, on the GPU: two joints
             # of its three sent every step of the play's 600, and the last
             # version committed was shown.

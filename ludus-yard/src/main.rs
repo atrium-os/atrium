@@ -8,6 +8,7 @@
 //! only the clips its figures play; the worker it starts (`--worker`,
 //! `--shaders`) loads meshes and textures by hash.
 //!
+//! A level with a model named `fountain` gets a spray of particles from it.
 //! A level with a model named `waver` under a skin, and a clip `wave` for
 //! it, has it sway for as long as the game runs.
 //!
@@ -404,6 +405,32 @@ fn run() -> Result<(), String> {
         println!("waver 1");
     }
 
+    // The fountain, where the level has one, sprays from the first step on.
+    let fountain = game.named("fountain").and_then(|e| game.transform(e));
+    if let Some(basin) = fountain {
+        let water = EmitterParams {
+            // The spray's Transform says where and which way.
+            origin: [0.0; 3],
+            age: 0.0,
+            rate: 90.0,
+            lifetime: 1.5,
+            direction: [0.0, 1.0, 0.0],
+            spread: 0.2,
+            speed: [3.5, 4.5],
+            gravity: [0.0, -6.0, 0.0],
+            size: [0.08, 0.25],
+            colour: [[0.5, 0.7, 1.0, 0.9], [0.2, 0.3, 0.8, 0.0]],
+            texture: 0,
+            blend: BLEND_ADD,
+            soft: true,
+            seed: 1,
+            ceiling: 135,
+        };
+        let at = Transform::from_translation(basin.translation + Vec3::new(0.0, 0.15, 0.0));
+        game.emitter(at, water, None).map_err(|e| e.to_string())?;
+        println!("fountain 1");
+    }
+
     let ball = game.named("ball");
     // Where the level puts the ball: a restart goes back here.
     let start = ball.and_then(|ball| game.transform(ball)).map(|t| t.translation);
@@ -645,6 +672,9 @@ fn run() -> Result<(), String> {
     }
     if waver.is_some() {
         println!("joints {}", game.link().joints);
+    }
+    if fountain.is_some() {
+        println!("sprays {}", game.link().sprays);
     }
     println!("level-bytes {opened_bytes}");
     println!("move-bytes {}", sent - opened_bytes);

@@ -42,10 +42,11 @@ mkdir "$stage/kit" "$stage/kit/shaders"
 python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring" >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring/yard.gltf" "$stage/kit/bundle" >"$evidence/cook.log" ||
     gate_abort "the yard did not cook"
-# The yard with its waver, for a big play that asks for one (LUDUS_BIG_FIGURE=1).
-python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure >/dev/null
+# The yard with its waver and its fountain, for a big play that asks for
+# them (LUDUS_BIG_FIGURE=1).
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-figure/yard.gltf" "$stage/kit/bundle-figure" >"$evidence/cook-figure.log" ||
-    gate_abort "the yard with its waver did not cook"
+    gate_abort "the yard with its waver and fountain did not cook"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
 cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
 : >"$stage/kit/still.input"
@@ -347,8 +348,8 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # The pile of crates is one more counted check, when the big play has one.
     crates=0
     [ -n "${LUDUS_BIG_PLAY:-}" ] && [ -n "${LUDUS_BIG_CRATES:-}" ] && crates=1
-    # And the waver's, when the big play has one.
-    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 1))
+    # And the waver's and the fountain's, when the big play has them.
+    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 2))
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then

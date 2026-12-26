@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 18
+gate_begin ludus-m2 19
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -93,6 +93,9 @@ ran "animations cook to clips, two clips blend to values worked by hand, and a c
     clips_move_on_loop_or_hold_and_cross_fade_by_the_clock
     a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time
     the_waver_sways_by_its_cooked_clip_and_costs_its_joints"
+ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
+    a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
+    the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step"
 ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
     a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "

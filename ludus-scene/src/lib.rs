@@ -23,6 +23,8 @@ use fresco_3d::{
 };
 pub use fresco_3d::MAX_BATCH_ROWS;
 pub use fresco_3d::{Joint, MAX_POSE_JOINTS};
+pub use fresco_3d::{EmitterParams, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES};
+use fresco_3d::EMITTER;
 use fresco_3d::{PoseParams, SkinnedParams, POSE, POSE_JOINT_BYTES, SKINNED};
 pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
 use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
@@ -141,6 +143,13 @@ impl Model {
     pub fn material(&self) -> Material {
         self.material
     }
+}
+
+/// A source of particles in the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Emitter {
+    node: u32,
+    texture: u32,
 }
 
 /// What a long-lived worker has done for this scene so far.
@@ -429,6 +438,28 @@ impl Scene {
     }
 
     /// Remove a pose. Every model drawn under it must go in the same commit.
+    /// A source of particles (see [`EmitterParams`]); `texture`, if any,
+    /// multiplies their colour. The worker refuses the commit if a number
+    /// is out of range or the ceiling is too small for the rate and the
+    /// lifetime.
+    pub fn emitter(&mut self, params: &EmitterParams, texture: Option<Texture>) -> Result<Emitter> {
+        let node = self.node()?;
+        let emitter = Emitter { node, texture: texture.map_or(0, |t| t.0) };
+        self.set_emitter(emitter, params)?;
+        Ok(emitter)
+    }
+
+    /// The emitter as `params` now describe it: a later age moves its
+    /// particles. The handle's texture is kept; `params.texture` is not
+    /// read.
+    pub fn set_emitter(&mut self, emitter: Emitter, params: &EmitterParams) -> Result<()> {
+        self.set(emitter.node, EMITTER, &EmitterParams { texture: emitter.texture, ..params.clone() })
+    }
+
+    pub fn remove_emitter(&mut self, emitter: Emitter) -> Result<()> {
+        self.clear(emitter.node)
+    }
+
     pub fn remove_pose(&mut self, pose: Pose) -> Result<()> {
         self.clear(pose.node)
     }

@@ -582,3 +582,32 @@ fn the_waver_sways_by_its_cooked_clip_and_costs_its_joints() {
     assert!(differ > 150, "the waver changed {differ} pixels of the last frame");
     println!("the waver: {} joints sent, {joints} bytes to the device, {differ} pixels of the last frame", count("joints"));
 }
+
+#[test]
+fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
+    let dir = Dir::new("fountain");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "fountain", &["--fountain"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let sprayed = play(&dir.0, &bundle, "sprayed", "");
+    let count = |name: &str| *sprayed.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!(count("fountain"), 1);
+    assert!(!plain.counts.contains_key("fountain") && !plain.counts.contains_key("sprays"));
+    // Three hundred steps: the emitter's numbers once a step, and no
+    // placement the plain yard does not send.
+    assert_eq!(count("sprays"), 300);
+    assert_eq!(count("placements"), plain.counts["placements"]);
+    assert_eq!(sprayed.at["ball"], plain.at["ball"]);
+    assert_eq!(count("commits"), 301);
+    assert_eq!(count("shown"), count("commits"));
+    // A step costs the channel the emitter's record and a commit: far
+    // less than one particle row each for the 135 that are alive.
+    let moved = (count("move-bytes") - plain.counts["move-bytes"]) / 300;
+    assert!((60..400).contains(&moved), "a step of the fountain put {moved} bytes on the channel");
+    // The basin and its water are in the picture.
+    let differ = sprayed.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    assert!(differ > 150, "the fountain changed {differ} pixels of the last frame");
+    println!("the fountain: {} emitters sent, {moved} bytes a step, {differ} pixels of the last frame", count("sprays"));
+}
