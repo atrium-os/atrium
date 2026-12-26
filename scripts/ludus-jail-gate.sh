@@ -173,7 +173,27 @@ case ${LUDUS_GATE_BIG_FIGURE:-0} in
     ;;
 *) gate_abort "LUDUS_GATE_BIG_FIGURE takes 0 or 1, not $LUDUS_GATE_BIG_FIGURE" ;;
 esac
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure))
+# The renderer's own device tests, each file's as a jailed app that draws
+# on the GPU through its door (LUDUS_GATE_FIXTURES=1, iGPU stage): a check
+# for each line of the kit's fixtures.txt, which names a file of tests and
+# how many it has.
+fixtures=0
+case ${LUDUS_GATE_FIXTURES:-0} in
+0) ;;
+1)
+    [ "$igpu" = 1 ] || gate_abort "LUDUS_GATE_FIXTURES needs the iGPU stage"
+    [ -s fixtures.txt ] || gate_abort "LUDUS_GATE_FIXTURES needs the kit's fixtures.txt"
+    while read -r name tests; do
+        case "$name" in *[!a-z]* | '') gate_abort "fixtures.txt names '$name'" ;; esac
+        case "$tests" in *[!0-9]* | '' | 0*) gate_abort "fixtures.txt gives $name '$tests' tests" ;; esac
+        [ -x "bin/ludus-fixture-$name" ] || gate_abort "the kit lacks bin/ludus-fixture-$name"
+        fixtures=$((fixtures + 1))
+    done <fixtures.txt
+    [ "$fixtures" -ge 1 ] && [ "$fixtures" -le 8 ] || gate_abort "fixtures.txt has $fixtures lines"
+    ;;
+*) gate_abort "LUDUS_GATE_FIXTURES takes 0 or 1, not $LUDUS_GATE_FIXTURES" ;;
+esac
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1401,6 +1421,46 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         cp "$broker_log" "$output/gpu-broker-big.log" 2>/dev/null || true
         [ "$big_rc" = 0 ] || tail -8 "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play limend said: /'
         [ "$big_rc" = 0 ] || tail -5 "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play said: /'
+    fi
+    if [ "$fixtures" != 0 ]; then
+        # Each file of the renderer's device tests is an app of its own:
+        # the test program, the shaders, and the worker's driver. It is
+        # launched by a person like any app, and its only way to the GPU
+        # is its door. Its tests run one at a time and say which adapter
+        # they drew on.
+        fixture_seconds=${LUDUS_GATE_FIXTURE_SECONDS:-1500}
+        while read -r name tests; do
+            fix=org.atrium.ludus.fixture-$name
+            tree=$work/$fix
+            install -d -m 0755 "$tree/bin" "$tree/shaders" "$tree/tmp" "$tree/usr/local/share/vulkan/icd.d"
+            install -m 0755 "bin/ludus-fixture-$name" "$tree/bin/fixture-$name"
+            install -m 0644 shaders/*.spv "$tree/shaders/"
+            cp -R "$work/$worker/lib" "$tree/lib"
+            cp "$work/$worker/usr/local/share/vulkan/icd.d/"*.json "$tree/usr/local/share/vulkan/icd.d/"
+            manifest "$tree" "$fix" "Ludus renderer tests ($name)" "fixture-$name" 2048M vulkan-socket 400
+            seal "$tree" "$fix" "fixture-$name" "ludus-fixture-$name"
+            /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+                HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+                /usr/local/bin/portcullis policy grant "$fix" </dev/null >"$output/install/$fix-grant.txt" 2>&1 ||
+                gate_abort "the person's grant of $fix failed: $(tail -1 "$output/install/$fix-grant.txt")"
+            fix_rc=0
+            /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+                HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+                timeout "$fixture_seconds" /usr/local/bin/portcullis launch "$fix" </dev/null >"$output/fixture-$name.txt" 2>&1 3>&- || fix_rc=$?
+            echo "LUDUS_GATE fixture-$name: exit $fix_rc, $(grep -c '' "$output/fixture-$name.txt") lines"
+            grep -E '^(adapter:|test result:|test .* (ok|FAILED)$|fountain aged|cloud:)|panicked at' "$output/fixture-$name.txt" |
+                sort -u | head -60 | sed "s/^/LUDUS_GATE fixture-$name /"
+            check "the renderer's $name tests pass on the GPU in a jail" "0 $tests 0 1" \
+                "$fix_rc $(sed -n 's/^test result: ok\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' "$output/fixture-$name.txt" | head -1) $(grep -c '^adapter: atrium-vk-icd (amd:' "$output/fixture-$name.txt" | awk '{ print ($1 >= 1) + 0 }')"
+            [ "$fix_rc" = 0 ] || tail -12 "$output/fixture-$name.txt" | sed "s/^/LUDUS_GATE fixture-$name said: /"
+        done <fixtures.txt
+        # Their executors end with them.
+        waited=0
+        while ps -axo ucomm | grep -q -E '^(aqueduct-gpu-worker|aqueduct-gpu-direct)' && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        cp "$broker_log" "$output/gpu-broker-fixtures.log" 2>/dev/null || true
     fi
     stop_broker
     cp "$output/gpu-supervisor.log" "$output/gpu-supervisor-end.log" 2>/dev/null || true

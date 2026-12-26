@@ -1967,6 +1967,18 @@ particles, the newest if floats would make more. `drawn` gives them in
 the order they are drawn: as born for an adding emitter, the farthest in
 front of the eye first for a covering one.
 
+**What it may cost to fill.** The count of particles is bounded by the
+record; the pixels they cover are bounded when they are drawn, since a
+scene may ask for thousands of particles each larger than the view and
+the GPU that blends them is shared. A particle is drawn no larger than a
+quarter of the view's longer edge where it is (`MAX_PARTICLE_VIEW`), and
+not at all at or behind the eye. The particles of a scene together cover
+at most eight views (`MAX_SCENE_FILL`, counting each square whole,
+whether or not it is in the picture): beyond that the farthest from the
+eye are left out, whichever emitter's they are. Both are part of the
+formula's side (`drawn`, and `fresco_3d::sprayed` for a scene), so the
+reference and every renderer leave out and shrink the same particles.
+
 **What is drawn.** Each particle is a square of its side across the
 eye's line of sight, centred on it. Particles are drawn after everything
 opaque, emitters in the order of their node ids: hidden by anything
@@ -1986,10 +1998,11 @@ shown bytes are encoded by the scene's fragment stage, so nothing can be
 blended into them; a frame that particles were blended into is shown by
 one more draw that samples the finished colour and writes the shown
 bytes again. A device that cannot sample its colour target has no show
-pipeline: frames with particles can then be read for a check and not
-shown, and the renderer says so by name.
+pipeline: a frame read for a check has its particles there, a frame
+read as shown is the scene's without them, the renderer counts such
+frames (`Renderer::unshown`) and the worker says so once in its log.
 
-**The renderer** computes each emitter's rows on the CPU from `drawn`
+**The renderer** computes each emitter's rows on the CPU from `sprayed`
 (a row's three vectors are the square's side along the picture's right
 and up, and its centre relative to the eye; its tint is the particle's)
 into a rows buffer that always has the ceiling's rows, and draws the
@@ -2023,6 +2036,19 @@ Checks (llvmpipe; `ludus-m1-check.sh` 20 items, `ludus-m2-check.sh` 19):
 - The formula against values worked by hand (a jet's heights, sides and
   tints at four ages), a spray of 800 inside its cone and speeds and
   the same every time, the drawing order, 14 kinds of bad record.
+- The bound: 4,000 particles a kilometre across are each drawn a quarter
+  of the view's width where they are and cover a ninth of it; of
+  sixteen such emitters (64,000 particles) 71 or 72 are drawn, the
+  nearest, covering eight views and no more; a small particle keeps
+  its size, a scene under the bound loses nothing, nothing behind the
+  eye is drawn. Planted, no shrinking, no budget, keeping the farthest
+  and drawing behind the eye each fail it. On a device, a cloud of a
+  thousand such particles in the fountain's scene: 104 of 1,164 drawn,
+  the widest 1.33 m, 195,537 pixels touched, 0 of 921,600 differ from
+  the reference.
+- A device that cannot sample its colour target (a stand-in): read for
+  a check the emitter is drawn; read as shown the pass has no particle
+  draw and no show draw, and the frame is counted.
 - The record through a session: its charge, its capture, moved by
   setting it again, refused for a small ceiling, a bad number, a
   texture that is none, and for the scene's 65,537th particle.
@@ -2054,8 +2080,17 @@ Limits of this step, on purpose:
 
 - Not run on the iGPU. The gate's `LUDUS_BIG_FIGURE=1` now cooks the
   big play's yard with the waver and the fountain and counts two
-  checks (expect 13 host, 55 guest); blending and sampling the 32-bit
-  float colour target are both new to our GPU backend's use.
+  checks; blending and sampling the 32-bit float colour target are both
+  new to our GPU backend's use. `LUDUS_FIXTURES=1` cross-builds the
+  renderer's four files of device tests (`reference`, `blend`, `rows`,
+  `skin`: 20 tests, the fountain and the cloud among them) and the gate
+  runs each as a jailed app of its own, launched by a person, drawing
+  through its door, one check a file (expect 13 host, 59 guest with
+  both). The tests run one at a time whatever the harness is told and
+  say their adapter. This stage has not run yet either.
+- The reference's `shaded_at` tries every particle at every pixel. It
+  is for checks; a service that drew a client's scene with it would
+  need the same budget on that work.
 - A covering emitter sorts its own particles; two emitters are drawn in
   node order whatever their depths.
 - Colours are bytes: a particle cannot be brighter than one.

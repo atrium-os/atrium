@@ -4,6 +4,8 @@
 //! against the same mesh skinned on the CPU by the same rule and drawn
 //! unskinned. Needs `sh shaders/build.sh` first.
 
+mod common;
+
 use ludus_render::device::{
     BufferId, BufferUse, Device, Draw, Pass, PipelineDesc, PipelineId, TargetId, JOINT_BYTES, MAX_JOINTS,
 };
@@ -17,9 +19,9 @@ const LEAN: f32 = 0.5;
 const EDGE: usize = 24;
 
 fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
+    let path = common::shaders().join(format!("{name}.spv"));
     let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
+        .unwrap_or_else(|e| panic!("{}: {e}; run `sh ludus-render/shaders/build.sh`", path.display()));
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
 }
 
@@ -131,6 +133,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let mut device = Vulkan::new(SIDE, SIDE).expect("a Vulkan adapter");
+        common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, skin: bool| {
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
@@ -255,6 +258,7 @@ fn differ(a: &Picture, b: &Picture) -> usize {
 
 #[test]
 fn a_skinned_strip_is_the_strip_moved_by_hand_and_follows_its_joints() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let rest = [STILL, STILL];
     let pose = rig.device.create_buffer(BufferUse::Joints, &joint_bytes(&rest)).unwrap();
@@ -296,6 +300,7 @@ fn a_skinned_strip_is_the_strip_moved_by_hand_and_follows_its_joints() {
 
 #[test]
 fn joints_are_refused_where_they_do_not_fit() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let two = joint_bytes(&[STILL, STILL]);
     // A table is whole joints, at least one and at most the limit.

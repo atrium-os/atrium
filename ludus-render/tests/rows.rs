@@ -4,6 +4,8 @@
 //! against the same picture drawn one placement at a time. Needs
 //! `sh shaders/build.sh` first.
 
+mod common;
+
 use ludus_render::device::{
     BufferId, BufferUse, Device, Draw, Pass, PipelineDesc, PipelineId, Rows, TargetId, ROW_BYTES,
 };
@@ -14,9 +16,9 @@ const SIDE: u32 = 256;
 const LEAN: f32 = 0.5;
 
 fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
+    let path = common::shaders().join(format!("{name}.spv"));
     let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
+        .unwrap_or_else(|e| panic!("{}: {e}; run `sh ludus-render/shaders/build.sh`", path.display()));
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
 }
 
@@ -99,6 +101,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let mut device = Vulkan::new(SIDE, SIDE).expect("a Vulkan adapter");
+        common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, rows| {
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
@@ -205,6 +208,7 @@ fn placements() -> Vec<Placed> {
 
 #[test]
 fn a_batch_is_drawn_as_its_placements_one_at_a_time_and_follows_its_rows() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let mut placed = placements();
     let bytes: Vec<u8> = placed.iter().flat_map(Placed::row).collect();
@@ -253,6 +257,7 @@ fn a_batch_is_drawn_as_its_placements_one_at_a_time_and_follows_its_rows() {
 
 #[test]
 fn rows_are_refused_where_they_do_not_fit() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let bytes: Vec<u8> = placements().iter().flat_map(Placed::row).collect();
     assert!(rig.device.create_buffer(BufferUse::Rows, &bytes[..ROW_BYTES as usize + 1]).is_err());

@@ -5,6 +5,8 @@
 //! pixel is judged against a value worked by hand. Needs
 //! `sh shaders/build.sh` first.
 
+mod common;
+
 use ludus_render::device::{
     Blend, BufferId, BufferUse, Device, Draw, Pass, PipelineDesc, PipelineId, Readback, Rows, TargetId, ROW_BYTES,
 };
@@ -13,9 +15,9 @@ use ludus_render::vulkan::Vulkan;
 const SIDE: u32 = 128;
 
 fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
+    let path = common::shaders().join(format!("{name}.spv"));
     let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
+        .unwrap_or_else(|e| panic!("{}: {e}; run `sh ludus-render/shaders/build.sh`", path.display()));
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
 }
 
@@ -63,6 +65,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let mut device = Vulkan::new(SIDE, SIDE).expect("a Vulkan adapter");
+        common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, constants, rows, blend, show| {
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
@@ -186,6 +189,7 @@ const BLUE: [u8; 4] = [0, 0, 255, 102]; // (0, 0, 0.4), alpha 0.4
 
 #[test]
 fn a_blending_pipeline_adds_to_what_is_drawn_and_hides_nothing() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let wall = lit(WALL);
     // Red in front of the wall on the left half, reaching past the wall's
@@ -223,6 +227,7 @@ fn a_blending_pipeline_adds_to_what_is_drawn_and_hides_nothing() {
 
 #[test]
 fn the_show_pass_shows_the_finished_colour() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let wall = lit(WALL);
     let rows = [row([-0.4, 0.0, 0.0], 0.5, RED)];
