@@ -783,7 +783,12 @@ note, for the review:
   time is on; there is no home field of the thread and no "core that resumed it". Time
   is handed out for a core, so whoever holds the SchedControl decides where a thread
   runs, and a test image needs no call of its own to put a thread on a second core. A
-  thread whose time moves joins the other core's queue at the tail.
+  thread whose time moves joins the other core's queue at the tail. And a thread
+  whose SchedContext becomes another (lent time in place of its reserve, or the
+  other way) joins the tail of the queue of its new time's core, also when that is
+  the core it ran on: a change of time is a new turn. If it kept its turn a thread
+  could hold a core by bringing such changes about itself, since a receive cut
+  short is in a server's own hands (C-B-9; review of 2505818e).
 - *The address space is not part of "can run".* A thread is queued by `can_run` alone
   (a capability, resumed, not waiting, time), which only ever changes one thread at a
   time. Whether its address space has a top table is looked at when the thread is at

@@ -1704,11 +1704,15 @@ impl<M: Mem> Kernel<M> {
             if !self.still_runs(core, r)? {
                 self.stand_down(core, hw, r)?;
             } else if let Some(t) = self.thread_named(r.thread.0, r.thread.1)? {
-                // It runs on, and may have had time lent to it in
-                // this call (a server that answered and met its next
-                // caller): no core takes it, so the lenders' deadlines
-                // follow here, as when a core takes a thread (review
-                // finding C-L-14).
+                // It runs on. Where a core was handed its thread
+                // (no queues), it may have had time lent to it in
+                // this call and no core takes it: the lenders'
+                // deadlines follow here (review finding C-L-14).
+                // With queues such a thread has left the core above
+                // (its SchedContext is another, C-B-9) and the take
+                // moves them, so this finds nothing to move there.
+                // It is not dead code: direct dispatch reaches it,
+                // and the model's `LenderElsewhere` tells its loss.
                 if let Some(s) = t.sched(&self.mem, self.keys)? {
                     self.lenders_follow(s, core)?;
                 }
