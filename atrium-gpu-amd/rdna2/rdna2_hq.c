@@ -136,25 +136,50 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
     bool clients)
 {
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
+	int32_t blame = q->blame;
+	uint32_t uid = q->blame_uid;
+	bool ran = q->ran_gen == sc->gpu_resets + 1;
 
+	mtx_assert(&sc->hq_mtx, MA_OWNED);	/* q->own's lifetime */
+	/*
+	 * The shared ring is no one client's: its oldest submission that did
+	 * not land is what stuck it, and that one's owner owes the reset.
+	 */
+	if (q->own != NULL) {
+		uint32_t next = hq_wb(q)[WB_FENCE / 4] + 1;
+		const struct rdna2_hq_own *o;
+
+		/*
+		 * A GPU reset dropped (fence, dead_hi] and left the fence: that
+		 * work never runs again, so it cannot be what is stuck now.
+		 */
+		if (q->dead && (int32_t)(next - q->dead_lo) >= 0 &&
+		    (int32_t)(q->dead_hi - next) >= 0)
+			next = q->dead_hi + 1;
+		o = &q->own[next % RDNA2_HQ_OWN];
+		blame = 0;
+		if ((int32_t)(q->seq - next) >= 0 && o->seq == next) {
+			blame = o->blame;
+			uid = o->uid;
+			ran = true;
+		}
+	}
 	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
-	if (!clients || q->blame == 0)
+	if (!clients || blame == 0)
 		sc->recover_anon = true;
 	else {
 		u_int i;
 
-		bool ran = q->ran_gen == sc->gpu_resets + 1;
-
 		for (i = 0; i < sc->nculprits; i++)
-			if (sc->culprit[i].jail == q->blame &&
-			    sc->culprit[i].uid == q->blame_uid)
+			if (sc->culprit[i].jail == blame &&
+			    sc->culprit[i].uid == uid)
 				break;
 		/* Room for every queue there is: a culprit is never dropped. */
 		if (i == nitems(sc->culprit))
 			sc->culprits_more = true;
 		else if (i == sc->nculprits) {
-			sc->culprit[i].jail = q->blame;
-			sc->culprit[i].uid = q->blame_uid;
+			sc->culprit[i].jail = blame;
+			sc->culprit[i].uid = uid;
 			sc->culprit[i].ran = ran;
 			sc->nculprits++;
 		} else
@@ -508,9 +533,23 @@ rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
  * Queue `n` dwords and a fence after them; *seq gets the fence's number.
  * ENOSPC when the ring has no room (the caller waits on an earlier fence).
  */
+/* Every submission in flight on a ring has a slot of q->own (n >= 1). */
+CTASSERT(HQ_RING_DW / 9 < RDNA2_HQ_OWN);
+
 int
 rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
     const uint32_t *dw, u_int n, uint32_t *seq)
+{
+	return (rdna2_hq_submit_own(sc, q, dw, n, seq, 0, RDNA2_NO_UID));
+}
+
+/*
+ * The same, on the shared graphics ring: the submission is recorded as
+ * blame's (jail tag) and uid's, under the lock that numbers it.
+ */
+int
+rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
+    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame, uint32_t uid)
 {
 	volatile uint32_t *wb = hq_wb(q);
 	u_int used;
@@ -529,8 +568,19 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 		mtx_unlock(&sc->hq_mtx);
 		return (ENOSPC);
 	}
+	if (n == 0) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EINVAL);
+	}
 	hq_put(sc, q, dw, n);
 	*seq = q->seq;
+	if (q->own != NULL) {
+		struct rdna2_hq_own *o = &q->own[q->seq % RDNA2_HQ_OWN];
+
+		o->seq = q->seq;
+		o->blame = blame;
+		o->uid = uid;
+	}
 	mtx_unlock(&sc->hq_mtx);
 	return (0);
 }
@@ -699,6 +749,13 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		(void)rdna2_rlc_safe_mode(sc, false);
 		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
 		err2 = gq_unmap(sc, q, 1);
+		if (err2 == 0 && q->own != NULL &&
+		    (sc->inject & RDNA2_INJECT_RING_STUCK) != 0) {
+			sc->inject &= ~RDNA2_INJECT_RING_STUCK;
+			device_printf(sc->dev, "hq: inject: this shared ring "
+			    "reset fails\n");
+			err2 = ETIMEDOUT;
+		}
 		if (err2 != 0)
 			hq_mark_bad(sc, q, "would not reset", true);
 		else {
