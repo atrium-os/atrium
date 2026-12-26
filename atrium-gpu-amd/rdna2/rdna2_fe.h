@@ -29,6 +29,7 @@ int	rdna2_fe_priv_driver(void);	/* priv_check(curthread, PRIV_DRIVER) */
  * real uid: devfs checked that uid against the node's owner and mode then. */
 int	rdna2_fe_caller_opened_rw(void);
 int32_t	rdna2_fe_cur_jail(void);
+uint32_t rdna2_fe_cur_ruid(void);
 void	*rdna2_fe_state(struct rdna2_softc *sc);
 /* Client objects, counted by kind (rdna2_fe_obj). */
 #define RDNA2_FE_VM	0u
@@ -69,8 +70,15 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
  * blame, uid: the jail and person a reset this queue causes is charged to
  * (0 and 0xffffffff: none, a kernel or client-node queue).
  */
+/*
+ * owner_kind, owner: who the queue's work is for (fe/vm.rs Vm::owner). With exclusivity
+ * on (sc->excl), only one owner's shader queues are live at once: another
+ * owner waits up to RDNA2_EXCL_WAIT_MS, then gets EUSERS.
+ */
 void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame,
-	    uint32_t uid, int *err);
+	    uint32_t uid, uint32_t owner_kind, uint64_t owner, int *err);
+#define	RDNA2_FE_EXCL_MINTED	1	/* owner: jail << 32 | uid */
+#define	RDNA2_FE_EXCL_NODE	2	/* owner: the VM maker's jail << 32 | ruid */
 /*
  * The jail or uid owed a GPU reset in the last minute (no new queue or
  * client), or with `mint`, mints are paused after too many charged resets.

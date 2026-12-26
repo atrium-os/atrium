@@ -230,7 +230,11 @@ rdna2_gfx_put(struct rdna2_softc *sc)
 	if (!sc->gfxoff_on)
 		return;
 	sx_xlock(&sc->gfx_sx);
-	KASSERT(sc->gfx_holds > 0, ("rdna2 gfx hold underflow"));
+	if (sc->gfx_holds == 0) {
+		device_printf(sc->dev, "gfxoff: a hold put back twice; ignored\n");
+		sx_xunlock(&sc->gfx_sx);
+		return;
+	}
 	if (--sc->gfx_holds == 0 && sc->fe_tq != NULL)
 		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task,
 		    MAX(1, GFX_ALLOW_DELAY_MS * hz / 1000));

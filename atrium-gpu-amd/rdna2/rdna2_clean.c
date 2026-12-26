@@ -1,0 +1,335 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2_clean.c — the cleaner: before a queue passes to another owner, a
+ * kernel dispatch on it clears what shaders leave behind on the shader
+ * cores, which nothing else clears between VMIDs on gfx1036 (si_leftover;
+ * docs/design/rdna2-shared-gfx-queue.md §0, §3): all LDS of the WGP, every
+ * VGPR and every SGPR. Two dispatches, VMID 0, code and counters in GART
+ * pages (rdna2_clean_gfx1036.h), each sized to fill the shader cores
+ * exactly, with every wave resident at once (each waits on its dispatch's
+ * counter until all are in), so they hold every slot together:
+ *
+ *   1. CLEAN_WG workgroups of 256 threads (8 waves) in WGP mode, each with
+ *      64 KiB of LDS (the most one may have) and 256 VGPRs: on gfx1036's
+ *      one WGP (4 SIMD32 of 1024 VGPRs, 128 KiB of LDS), 4 waves a SIMD,
+ *      the whole VGPR file and LDS. Each zeroes its LDS, VGPRs and SGPRs.
+ *   2. After a CS_PARTIAL_FLUSH, CLEAN_WG workgroups of 1024 threads (32
+ *      waves) with 8 VGPRs: 16 waves a SIMD, every wave slot, each zeroing
+ *      s0..s105, VCC and M0.
+ *
+ * It runs on a kernel compute queue of its own (rdna2_clean_handover),
+ * after a WAIT_REG_MEM on the graphics ring's last fence when that ring
+ * runs on across owners. The fence after it is an end-of-pipe RELEASE_MEM
+ * (rdna2_hq.c hq_put), waited for before the new owner's queue is handed
+ * back, so the new owner's first job follows it.
+ * A counter short of its waves means they did not all fit at once (the
+ * device is not the shape above, or another client's waves held slots):
+ * the clean fails, EIO. It runs only when no other client queue is live
+ * (rdna2_fe.c), after the last owner's queues stopped. Whether it covers
+ * every physical register and byte of LDS is si_leftover's to show (the
+ * cleaner on, and RDNA2_INJECT_NO_CLEAN as its control). Shared VGPRs
+ * (SHARED_VGPR_CNT) come from the same file; si_leftover's wave64 reader
+ * checks them.
+ */
+#include "rdna2.h"
+#include "rdna2_gc.h"
+#include "rdna2_clean_gfx1036.h"
+
+#include <vm/vm.h>
+#include <vm/pmap.h>
+
+#define CLEAN_CODE_GART		0x00620000ull	/* code, code, counters */
+#define CLEAN_SGPR_OFF		0x1000u
+#define CLEAN_DATA_OFF		0x2000u
+#define CLEAN_WG		2		/* workgroups a dispatch */
+#define CLEAN_WAVES_A		(CLEAN_WG * 256 / 32)
+#define CLEAN_WAVES_B		(CLEAN_WG * 1024 / 32)
+#define CLEAN_SPINS		20000		/* a wave's looks, about 20 ms */
+#define CLEAN_MS		100
+
+CTASSERT(sizeof(clean_vgpr_lds) <= CLEAN_SGPR_OFF);
+CTASSERT(sizeof(clean_sgpr) <= PAGE_SIZE);
+
+/* gc_10_3_0_offset.h, segment 0. */
+#define COMPUTE_START_X		0x1ba4
+#define COMPUTE_PGM_LO		0x1bac
+#define COMPUTE_PGM_RSRC1	0x1bb2
+#define COMPUTE_RESOURCE_LIMITS	0x1bb5
+#define COMPUTE_STATIC_THREAD_MGMT_SE0 0x1bb6
+#define COMPUTE_TMPRING_SIZE	0x1bb8
+#define COMPUTE_PGM_RSRC3	0x1bc8
+#define COMPUTE_USER_DATA_0	0x1be0
+#define PACKET3_EVENT_WRITE	0x46
+#define CS_PARTIAL_FLUSH	7
+/* RSRC1: VGPRS (8-register granules), FLOAT_MODE 0xc0, WGP_MODE, MEM_ORDERED. */
+#define CLEAN_RSRC1(granules, wgp) \
+	(((granules) - 1u) | (0xc0u << 12) | ((uint32_t)(wgp) << 29) | \
+	 0x40000000u)
+/* RSRC2: 4 user SGPRs, TIDIG X only; LDS_SIZE in 512-byte units. */
+#define CLEAN_RSRC2(lds)	(4u << 1 | ((lds) / 512u) << 15)
+/* COMPUTE_DISPATCH_INITIATOR: SHADER_EN, FORCE_START_AT_000, ORDER_MODE,
+ * CS_W32_EN. */
+#define CLEAN_INITIATOR		(0x1u | 0x4u | 0x40u | 0x8000u)
+
+/* The cleaner's IB, written through ib_put, which never passes `cap`. */
+#define CLEAN_IB_DW		128
+struct clean_ib {
+	uint32_t	w[CLEAN_IB_DW];
+	u_int		n;
+	bool		over;	/* a write did not fit: the IB is not run */
+};
+
+static void
+ib_put(struct clean_ib *ib, uint32_t v)
+{
+	if (ib->n < nitems(ib->w))
+		ib->w[ib->n++] = v;
+	else
+		ib->over = true;
+}
+
+static void
+clean_sh(struct rdna2_softc *sc, struct clean_ib *ib, uint32_t reg,
+    const uint32_t *v, u_int n)
+{
+	u_int i;
+
+	/* The shader-type bit: the ME (a graphics ring) takes these as CS. */
+	ib_put(ib, PACKET3(PACKET3_SET_SH_REG, n) | PACKET3_SHADER_COMPUTE);
+	ib_put(ib, sc->ip.gc.base[0] + reg - SET_SH_REG_START);
+	for (i = 0; i < n; i++)
+		ib_put(ib, v[i]);
+}
+
+static void
+clean_dispatch(struct rdna2_softc *sc, struct clean_ib *ib, uint64_t code,
+    uint32_t rsrc1, uint32_t rsrc2, uint32_t threads, uint32_t groups,
+    uint64_t counter, uint32_t waves, uint32_t spins)
+{
+	const uint32_t ud[4] = { (uint32_t)counter, (uint32_t)(counter >> 32),
+	    waves, spins };
+	const uint32_t pgm[2] = { (uint32_t)(code >> 8),
+	    (uint32_t)(code >> 40) };
+	const uint32_t rsrc[2] = { rsrc1, rsrc2 };
+	const uint32_t zero1[1] = { 0 }, all2[2] = { ~0u, ~0u };
+	const uint32_t start[6] = { 0, 0, 0, threads, 1, 1 };
+
+	clean_sh(sc, ib, COMPUTE_PGM_LO, pgm, 2);
+	clean_sh(sc, ib, COMPUTE_PGM_RSRC1, rsrc, 2);
+	clean_sh(sc, ib, COMPUTE_PGM_RSRC3, zero1, 1);
+	clean_sh(sc, ib, COMPUTE_RESOURCE_LIMITS, zero1, 1);
+	clean_sh(sc, ib, COMPUTE_STATIC_THREAD_MGMT_SE0, all2, 2);
+	clean_sh(sc, ib, COMPUTE_TMPRING_SIZE, zero1, 1);
+	clean_sh(sc, ib, COMPUTE_START_X, start, 6);
+	clean_sh(sc, ib, COMPUTE_USER_DATA_0, ud, 4);
+	ib_put(ib, PACKET3(PACKET3_DISPATCH_DIRECT, 3) | PACKET3_SHADER_COMPUTE);
+	ib_put(ib, groups);
+	ib_put(ib, 1);
+	ib_put(ib, 1);
+	ib_put(ib, CLEAN_INITIATOR);
+}
+
+/*
+ * The waves above fill one WGP of 4 SIMD32, each with 1024 VGPRs a lane
+ * and 16 wave slots, and 128 KiB of LDS. The GC table (the part as built,
+ * before harvesting) must say exactly that: on a larger part they would
+ * all fit and leave the rest uncleaned. A harvested part is smaller, and
+ * then the waves do not all fit (the counters fall short).
+ */
+static int
+clean_shape(struct rdna2_softc *sc)
+{
+	const struct rdna2_gc_info *g = &sc->gcinfo;
+
+	if (sc->gcinfo_ok && g->num_se == 1 && g->num_sa_per_se == 1 &&
+	    g->num_wgp0_per_sa + g->num_wgp1_per_sa == 1 &&
+	    g->num_gprs == 1024 && g->max_waves_per_simd == 16 &&
+	    g->lds_size_kib == 64)
+		return (0);
+	device_printf(sc->dev, "clean: the device is not the shape the cleaner "
+	    "fills (GC table %s: %u SE, %u SA a SE, %u+%u WGP a SA, %u VGPRs, "
+	    "%u waves a SIMD, %u KiB LDS a CU): the queue is not handed over\n",
+	    sc->gcinfo_ok ? "read" : "missing", g->num_se, g->num_sa_per_se,
+	    g->num_wgp0_per_sa, g->num_wgp1_per_sa, g->num_gprs,
+	    g->max_waves_per_simd, g->lds_size_kib);
+	return (EIO);
+}
+
+/* The code pages, made and mapped on first use, kept until detach. */
+static int
+clean_code(struct rdna2_softc *sc)
+{
+	int err, i;
+
+	if (sc->clean_page[0] != NULL)
+		return (0);
+	for (i = 0; i < 3; i++) {
+		sc->clean_page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF,
+		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+		if ((err = rdna2_gart_map(sc, CLEAN_CODE_GART + i * PAGE_SIZE,
+		    vtophys(sc->clean_page[i]))) != 0)
+			return (err);
+	}
+	memcpy(sc->clean_page[0], clean_vgpr_lds, sizeof(clean_vgpr_lds));
+	memcpy(sc->clean_page[1], clean_sgpr, sizeof(clean_sgpr));
+	wmb();
+	return (0);
+}
+
+/*
+ * Clean the shader cores from queue `q` (VMID 0) and wait for it. 0 when
+ * it ran, or when RDNA2_INJECT_NO_CLEAN (the control) skips it; an error
+ * when it did not land: the caller must not hand the queue over.
+ */
+int
+rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	struct clean_ib ib;		/* 520 bytes of stack */
+	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0 &&
+	    sc->clean_hangs < RDNA2_CLEAN_HANGS;
+	sbintime_t t0 = getsbinuptime();
+	u_int ms;
+	volatile uint32_t *cnt;
+	uint64_t gva;
+	uint32_t seq, gseq;
+	int err;
+
+	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) != 0)
+		return (0);
+	if ((err = clean_shape(sc)) != 0)
+		return (err);
+	if ((err = clean_code(sc)) != 0)
+		return (err);
+	memset(&ib, 0, sizeof(ib));
+	cnt = sc->clean_page[2];
+	cnt[0] = 0;
+	cnt[1] = 0;
+	wmb();
+	/*
+	 * The graphics ring's last fence first: the last owner's graphics
+	 * work is all done before the clean starts. Stopped queues have
+	 * none; the shared ring (gfx_share) runs on across owners.
+	 */
+	mtx_lock(&sc->hq_mtx);
+	if (!q->gfx && q->ring == NULL &&
+	    rdna2_hq_fence(sc, sc->gq_ring, &gva, &gseq)) {
+		ib_put(&ib, PACKET3(PACKET3_WAIT_REG_MEM, 5));
+		ib_put(&ib, 5u | 1u << 4);	/* >=, memory, ME */
+		ib_put(&ib, (uint32_t)gva);
+		ib_put(&ib, (uint32_t)(gva >> 32));
+		ib_put(&ib, gseq);
+		ib_put(&ib, ~0u);
+		ib_put(&ib, 4);
+	}
+	mtx_unlock(&sc->hq_mtx);
+	if (ib.n + ACQUIRE_MEM_DW <= nitems(ib.w)) {
+		rdna2_pkt_acquire_all(ib.w + ib.n);	/* no cached counter */
+		ib.n += ACQUIRE_MEM_DW;
+	} else
+		ib.over = true;
+	clean_dispatch(sc, &ib, CLEAN_CODE_GART, CLEAN_RSRC1(32, 1),
+	    CLEAN_RSRC2(65536), 256, CLEAN_WG, CLEAN_CODE_GART +
+	    CLEAN_DATA_OFF, hang ? CLEAN_WAVES_A + 1 : CLEAN_WAVES_A,
+	    hang ? ~0u : CLEAN_SPINS);
+	/* The first dispatch's waves end before the second's start. */
+	ib_put(&ib, PACKET3(PACKET3_EVENT_WRITE, 0) | PACKET3_SHADER_COMPUTE);
+	ib_put(&ib, CS_PARTIAL_FLUSH | (4u << 8));
+	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
+	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
+	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B, CLEAN_SPINS);
+	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
+		for (u_int i = 0; i < CLEAN_IB_DW; i++)
+			ib_put(&ib, PACKET3(PACKET3_NOP, 0x3fff));
+	if (hang) {
+		sc->clean_hangs++;
+		device_printf(sc->dev, "clean: inject: this clean hangs (%u of "
+		    "%d)\n", sc->clean_hangs, RDNA2_CLEAN_HANGS);
+	}
+	if (ib.over) {
+		device_printf(sc->dev, "clean: the IB does not fit %zu dwords\n",
+		    nitems(ib.w));
+		return (EIO);
+	}
+	if ((err = rdna2_hq_submit(sc, q, ib.w, ib.n, &seq)) != 0 ||
+	    (err = rdna2_hq_wait(sc, q, seq, CLEAN_MS)) != 0) {
+		rmb();
+		device_printf(sc->dev, "clean: the cleaner did not land (%d) on "
+		    "%s; waves in: %u of %u, then %u of %u; the queue is not "
+		    "handed over\n", err, q->gfx ? "the graphics ring" :
+		    "a kernel compute queue", cnt[0], CLEAN_WAVES_A, cnt[1],
+		    CLEAN_WAVES_B);
+		return (err);
+	}
+	rmb();
+	if (cnt[0] != CLEAN_WAVES_A || cnt[1] != CLEAN_WAVES_B) {
+		device_printf(sc->dev, "clean: waves resident at once %u of %u "
+		    "and %u of %u: the queue is not handed over\n", cnt[0],
+		    CLEAN_WAVES_A, cnt[1], CLEAN_WAVES_B);
+		return (EIO);
+	}
+	ms = (u_int)((getsbinuptime() - t0) / SBT_1MS);
+	if (ms > sc->clean_ms_max)
+		sc->clean_ms_max = ms;
+	sc->cleans++;
+	return (0);
+}
+
+/*
+ * The handover's clean, on a kernel compute queue (VMID 0) made on a free
+ * MEC slot for it and stopped after: the graphics pipe keeps back part of
+ * the shader cores for itself, so there the waves do not all fit at once
+ * (run igpu-20261226T160451Z, and RDNA2_INJECT_CLEAN_ON_GQ to see it).
+ * LDS and the register files are the CU's, shared by both pipes, so this
+ * cleans for a graphics queue's next owner too. Exclusivity
+ * (rdna2_fe.c) means no other owner's waves are live.
+ */
+int
+rdna2_clean_handover(struct rdna2_softc *sc)
+{
+	const u_int n = RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES;
+	struct rdna2_hq *cq;
+	u_int slot;
+	int err;
+
+	mtx_lock(&sc->hq_mtx);
+	for (slot = 1; slot < n; slot++)
+		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0)
+			break;
+	if (slot == n) {
+		mtx_unlock(&sc->hq_mtx);
+		device_printf(sc->dev, "clean: no MEC slot free for the "
+		    "cleaner\n");
+		return (EBUSY);
+	}
+	sc->hq_slots |= 1u << slot;
+	mtx_unlock(&sc->hq_mtx);
+	cq = malloc(sizeof(*cq), M_DEVBUF, M_WAITOK | M_ZERO);
+	/* Slot k is pipe k % 4, queue k / 4, as rdna2_fe.c's. */
+	err = rdna2_hq_create(sc, cq, slot % RDNA2_HQ_PIPES,
+	    slot / RDNA2_HQ_PIPES);
+	if (err == 0)
+		err = rdna2_clean_run(sc, cq);
+	else
+		device_printf(sc->dev, "clean: the cleaner's queue was not made "
+		    "(%d)\n", err);
+	rdna2_hq_stop(sc, cq);		/* no-op when it was not made */
+	rdna2_hq_free(cq);
+	mtx_lock(&sc->hq_mtx);
+	sc->hq_slots &= ~(1u << slot);	/* hq_bad keeps it if it stuck */
+	mtx_unlock(&sc->hq_mtx);
+	free(cq, M_DEVBUF);
+	return (err);
+}
+
+void
+rdna2_clean_free(struct rdna2_softc *sc)
+{
+	int i;
+
+	for (i = 0; i < 3; i++)
+		if (sc->clean_page[i] != NULL) {
+			contigfree(sc->clean_page[i], PAGE_SIZE, M_DEVBUF);
+			sc->clean_page[i] = NULL;
+		}
+}

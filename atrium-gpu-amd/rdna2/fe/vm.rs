@@ -123,6 +123,13 @@ pub struct Vm {
     deferred: SxLock<Deferred>,
     /// On the minting client's account, if any; queues made on this VM charge it too.
     charge: Charge,
+    /// Who holds the shader cores while this VM's queues live (rdna2_fe_q_new), as a
+    /// kind and an id that are compared together: a minted client's jail and person
+    /// (OWNER_MINTED, the jail's 32 bits above the uid's), else the jail and real uid
+    /// of the process that made the VM (OWNER_NODE: it opened the client node, which
+    /// only root on the host and the services devfs shows it to can, or was passed
+    /// such an fd; a system tool or service, not an app).
+    pub owner: (u32, u64),
     _count: ObjCount,
 }
 
@@ -182,9 +189,20 @@ impl Vm {
     }
 }
 
+/// Owner kinds (Vm::owner, RDNA2_FE_EXCL_* in rdna2_fe.h).
+const OWNER_MINTED: u32 = sys::RDNA2_FE_EXCL_MINTED as u32;
+const OWNER_NODE: u32 = sys::RDNA2_FE_EXCL_NODE as u32;
+
 /// VM_CREATE: a new VM fd.
 pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
     let charge = Charge::take(acct, Cost { bytes: 0, queues: 0, vms: 1, objs: 1 })?;
+    // The jail's bits go through u32, so a negative tag (a jail-less mint) fills only
+    // its own 32 bits; the kind keeps the two sorts of id apart.
+    let owner = acct.map_or_else(
+        // SAFETY: reads the current thread's credential.
+        || (OWNER_NODE, (unsafe { sys::rdna2_fe_cur_jail() } as u32 as u64) << 32 | unsafe { sys::rdna2_fe_cur_ruid() } as u64),
+        |a| (OWNER_MINTED, (a.blame as u32 as u64) << 32 | a.uid as u64),
+    );
     let mut err: c_int = 0;
     // SAFETY: plain call; NULL with err set on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_vm_new(dev.raw(), &mut err) })
@@ -208,6 +226,7 @@ pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
             busy: AtomicU32::new(0),
             deferred: SxLock::new(Deferred::new()),
             charge,
+            owner,
             _count: ObjCount::new(dev, sys::RDNA2_FE_VM as u32),
         },
         M_WAITOK,

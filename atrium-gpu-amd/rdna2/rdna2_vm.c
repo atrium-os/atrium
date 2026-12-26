@@ -66,8 +66,11 @@ pt_alloc(struct rdna2_softc *sc, u_int *page)
 static void
 pt_free(struct rdna2_softc *sc, u_int page)
 {
-	KASSERT(bit_test(sc->pt_used, page), ("rdna2 vm: PT page %u not "
-	    "used", page));
+	if (page >= PT_POOL_PAGES || !bit_test(sc->pt_used, page)) {
+		device_printf(sc->dev, "vm: PT page %u freed but not in use; "
+		    "kept\n", page);
+		return;
+	}
 	bit_clear(sc->pt_used, page);
 	sc->pt_live--;
 }

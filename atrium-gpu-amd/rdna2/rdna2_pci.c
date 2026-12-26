@@ -61,7 +61,7 @@ rdna2_is_amd_display(device_t dev)
  */
 static int
 rdna2_read_discovery(struct resource *regs, struct rdna2_ip_info *ip,
-    uint32_t *vram_mib)
+    uint32_t *vram_mib, struct rdna2_gc_info *gc, bool *gc_ok)
 {
 	uint32_t memsize, *buf;
 	uint64_t addr;
@@ -85,6 +85,9 @@ rdna2_read_discovery(struct resource *regs, struct rdna2_ip_info *ip,
 	}
 	err = atrium_rdna2_discovery_parse((const uint8_t *)buf,
 	    DISCOVERY_SIZE, ip);
+	if (gc != NULL)
+		*gc_ok = err == 0 && atrium_rdna2_gc_info((const uint8_t *)buf,
+		    DISCOVERY_SIZE, gc) == 0;
 	free(buf, M_RDNA2);
 	if (err != 0)
 		return (ENXIO);
@@ -112,7 +115,7 @@ rdna2_probe(device_t dev)
 	regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
 	if (regs == NULL)
 		return (ENXIO);
-	err = rdna2_read_discovery(regs, &ip, &mib);
+	err = rdna2_read_discovery(regs, &ip, &mib, NULL, NULL);
 	bus_release_resource(dev, SYS_RES_MEMORY, rid, regs);
 	if (err != 0 || !rdna2_gc_is_ours(&ip))
 		return (ENXIO);
@@ -443,6 +446,7 @@ rdna2_detach(device_t dev)
 		rdna2_gmc_stop(sc);
 	rdna2_cp_free(sc);
 	rdna2_gq_free(sc);
+	rdna2_clean_free(sc);
 	rdna2_sdma_free(sc);
 	if (sc->regs != NULL)
 		rdna2_psp_stop(sc);
@@ -515,7 +519,8 @@ rdna2_attach(device_t dev)
 			device_printf(dev, "no doorbell BAR; queues poll\n");
 	}
 	/* Probe saw GC 10.3; the softc gets its own copy of the table. */
-	if (rdna2_read_discovery(sc->regs, &sc->ip, &sc->vram_mib) != 0 ||
+	if (rdna2_read_discovery(sc->regs, &sc->ip, &sc->vram_mib,
+	    &sc->gcinfo, &sc->gcinfo_ok) != 0 ||
 	    !rdna2_gc_is_ours(&sc->ip)) {
 		device_printf(dev, "IP discovery changed since probe\n");
 		rdna2_detach(dev);
@@ -524,6 +529,15 @@ rdna2_attach(device_t dev)
 	device_printf(dev, "%u MiB VRAM carve-out, %u IP instances\n",
 	    sc->vram_mib, sc->ip.nips);
 	rdna2_ip_print(sc, "GC", &sc->ip.gc);
+	if (sc->gcinfo_ok)
+		device_printf(dev, "GC table 1.%u: %u SE, %u SA a SE, %u+%u WGP "
+		    "a SA, %u VGPRs a lane, %u waves a SIMD, %u KiB LDS a CU\n",
+		    sc->gcinfo.version_minor, sc->gcinfo.num_se,
+		    sc->gcinfo.num_sa_per_se, sc->gcinfo.num_wgp0_per_sa,
+		    sc->gcinfo.num_wgp1_per_sa, sc->gcinfo.num_gprs,
+		    sc->gcinfo.max_waves_per_simd, sc->gcinfo.lds_size_kib);
+	else
+		device_printf(dev, "no GC table: the cleaner will refuse\n");
 	rdna2_ip_print(sc, "PSP", &sc->ip.mp0);
 	rdna2_ip_print(sc, "SMU", &sc->ip.mp1);
 	rdna2_ip_print(sc, "SMUIO", &sc->ip.smuio);
@@ -564,6 +578,49 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
+	{
+		int share = 0;
+
+		int excl = 1;
+
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.gfx_share", &share);
+		sc->gq_share = share != 0;
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.excl", &excl);
+		sc->excl = excl != 0;
+	}
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "excl", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->excl, 0,
+	    "1 (the default; kenv hw.atrium_rdna2.excl at attach): one owner's "
+	    "shader queues at a time, the cleaner between owners; 0 lets owners "
+	    "share, and leftovers may cross");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_faults", CTLFLAG_RD, &sc->clean_faults, 0,
+	    "cleans that failed since attach (driver faults)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_owed", CTLFLAG_RD, &sc->clean_owed, 0,
+	    "a clean failed and none has landed since: the cores are not "
+	    "known clean");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_reset", CTLFLAG_RD, &sc->clean_reset, 0,
+	    "a failed clean's GPU reset is not done: no handover");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_ms_max", CTLFLAG_RD, &sc->clean_ms_max, 0,
+	    "the slowest clean that landed, in ms (it is given CLEAN_MS)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
+	    "live client shader queues of the owner holding the device");
+	/* Read-only: kenv hw.atrium_rdna2.gfx_share at attach, until tested. */
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfx_share", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->gq_share, 0,
+	    "1: client graphics queues share one kernel ring (off by default; "
+	    "kenv hw.atrium_rdna2.gfx_share at attach only, untested)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
@@ -577,6 +634,10 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "cleans", CTLFLAG_RD, &sc->cleans, 0,
+	    "cleaner runs that landed (rdna2_clean.c)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets_ok", CTLFLAG_RD, &sc->gpu_resets_ok, 0,

@@ -104,7 +104,7 @@ pub extern "C" fn rdna2_rs_fe_new(_sc: *mut sys::rdna2_softc) -> *mut c_void {
     );
     // SAFETY: boxed, never moves again.
     unsafe {
-        sx_init(Pin::new_unchecked(&fe.queues), c"rdna2fe");
+        sx_init(Pin::new_unchecked(&fe.queues), c"rdna2fe queues");
         sx_init(Pin::new_unchecked(&fe.accounts), c"rdna2acct");
     }
     Box::into_raw(fe).cast()
