@@ -146,10 +146,30 @@ reading them. Two ways, checked in this order:
 - amdgpu's answer is a *cleaner shader*, run between jobs of different
   processes when `enforce_isolation` is on. It clears LDS and GPRs
   ([kernel docs](https://docs.kernel.org/gpu/amdgpu/process-isolation.html)).
-- We'd do the same: a kernel-owned gfx1036 compute shader, dispatched on
-  the graphics ring in VMID 0 at each switch. It fills every CU with
-  workgroups that zero all their LDS and all their VGPRs and SGPRs.
-  Cost to be measured (expected tens of µs).
+- We do the same: a kernel-owned gfx1036 compute shader in VMID 0 at
+  each handover (`rdna2_clean.c`). It fills every CU with workgroups
+  that zero all their LDS and all their VGPRs and SGPRs, every wave
+  resident at once (each waits on a counter until all are in).
+- It runs on a kernel compute queue made on a free MEC slot for the
+  clean and stopped after (`rdna2_clean_handover`), whatever the new
+  queue's kind. On the graphics ring it timed out on almost every
+  handover (run igpu-20261226T160451Z-excl): the graphics pipe seems to
+  keep part of the shader cores for itself, so the waves never all fit.
+  Inject 0x1000 runs it there the old way and logs how many waves got
+  in. LDS and the register files belong to the CU and both pipes share
+  them, so a clean from the MEC covers a graphics queue's next owner too.
+- Order: the clean IB starts with a WAIT_REG_MEM on the graphics ring's
+  last fence when that ring runs on across owners (gfx_share). The new
+  owner's queue is handed back only after the clean's end-of-pipe fence
+  landed, so the new owner's first job follows it.
+- Open: the parameter cache. A PS reads attributes at the offsets
+  `SPI_PS_INPUT_CNTL` names, which the client sets, so it may read past
+  what its VS exported into what the last owner's VS left. The compute
+  cleaner does not touch it. `si_leftover` case 7 tests it; if it leaks,
+  the fix is a kernel draw at the handover that exports zeros to every
+  parameter. GDS does not apply (clients get none).
+- Cost: `clean_ms_max` (sysctl), the slowest clean that landed. Under
+  1 ms on the MEC so far.
 - The same leak may exist between compute queues of different clients,
   which run side by side; §0 tests it first.
 
@@ -285,3 +305,6 @@ exist, and the review. Each boot needs Shankar's yes.
 - One job per turn (no 2 ms budget for now).
 - The cleaner runs between jail accounts only.
 - The compute leak has its own HANDOFF row.
+- The cleaner runs on a kernel compute queue of its own, not the
+  graphics ring (2026-12-26, after the graphics ring could not hold all
+  of its waves at once).
