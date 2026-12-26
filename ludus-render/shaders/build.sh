@@ -8,4 +8,8 @@ for src in *.vert *.frag; do
     "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
     # The same stage for a batch: each instance placed by its row.
     "$glslang" --quiet -V --target-env vulkan1.0 -DROWS -o "${src%.*}.rows.${src##*.}.spv" "$src"
+    # The same vertex stage for a skinned mesh: each vertex moved by its joints.
+    case $src in *.vert)
+        "$glslang" --quiet -V --target-env vulkan1.0 -DSKIN -o "${src%.*}.skin.vert.spv" "$src" ;;
+    esac
 done

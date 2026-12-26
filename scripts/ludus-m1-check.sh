@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 16
+gate_begin ludus-m1 17
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -80,6 +80,9 @@ ran "a batch is seen, lit and shadowed as the reference sees its rows, ten thous
     a_batch_counts_every_row_against_the_triangle_limit
     a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
     ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them"
+ran "a skinned mesh is the mesh moved by hand by the same joints, follows a rewrite, and joints are refused where they do not fit" "
+    a_skinned_strip_is_the_strip_moved_by_hand_and_follows_its_joints
+    joints_are_refused_where_they_do_not_fit"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

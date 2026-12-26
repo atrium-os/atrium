@@ -24,6 +24,18 @@ layout(location = 5) in vec4 row_tint;
 layout(location = 2) flat out vec3 tint;
 layout(location = 3) flat out uint instance;
 #endif
+#ifdef SKIN
+// A skinned vertex: up to four joints move it, by weights that sum to one.
+// Three rows a joint take a mesh position to where that joint puts it.
+layout(location = 6) in uvec4 joint;
+layout(location = 7) in vec4 weight;
+layout(set = 2, binding = 0) uniform Pose {
+    vec4 rows[768];
+} pose;
+vec3 put(uint j, vec4 p) {
+    return vec3(dot(pose.rows[3u * j], p), dot(pose.rows[3u * j + 1u], p), dot(pose.rows[3u * j + 2u], p));
+}
+#endif
 void main() {
     st = uv;
     vec4 p = vec4(position, 1.0);
@@ -31,6 +43,10 @@ void main() {
     p = vec4(dot(row0, p), dot(row1, p), dot(row2, p), 1.0);
     tint = row_tint.rgb;
     instance = uint(gl_InstanceIndex);
+#endif
+#ifdef SKIN
+    p = vec4(weight.x * put(joint.x, p) + weight.y * put(joint.y, p) + weight.z * put(joint.z, p)
+        + weight.w * put(joint.w, p), 1.0);
 #endif
     rel = vec3(dot(d.rel0, p), dot(d.rel1, p), dot(d.rel2, p));
     gl_Position = d.clip_from_mesh * p;

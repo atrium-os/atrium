@@ -110,6 +110,7 @@ impl Rig {
                     uv_offset: fragment.is_some().then_some(12),
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows,
+                    skin: None,
                 })
                 .unwrap()
         };
@@ -128,7 +129,7 @@ impl Rig {
     }
 
     fn draw(&self, constants: Vec<u8>, pipeline: Option<PipelineId>, rows: Option<Rows>) -> Draw {
-        Draw { vertices: self.vertices, indices: self.indices, index_count: 6, constants, texture: None, pipeline, rows }
+        Draw { vertices: self.vertices, indices: self.indices, index_count: 6, constants, texture: None, pipeline, rows, joints: None }
     }
 
     /// Shadow pass then scene pass of `draws` (shadow, scene), and what the scene pass left.
@@ -271,6 +272,7 @@ fn rows_are_refused_where_they_do_not_fit() {
         texture: None,
         pipeline,
         rows,
+        joints: None,
     };
     let range = |first, count| Some(Rows { buffer: rows, first, count });
     assert!(pass(draw(Some(rig.shadow_rows), range(0, count))).is_ok());

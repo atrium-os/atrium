@@ -520,6 +520,7 @@ impl<D: Device> Renderer<D> {
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
             rows: false,
+            skin: None,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
@@ -528,6 +529,7 @@ impl<D: Device> Renderer<D> {
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
+            skin: None,
         })?;
         let rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.scene_rows_vertex,
@@ -536,6 +538,7 @@ impl<D: Device> Renderer<D> {
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
             rows: true,
+            skin: None,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_rows_vertex,
@@ -544,6 +547,7 @@ impl<D: Device> Renderer<D> {
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
             rows: true,
+            skin: None,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
@@ -860,6 +864,7 @@ impl<D: Device> Renderer<D> {
                                 texture: None,
                                 pipeline: unit.rows.map(|_| self.shadow_rows_pipeline),
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
+                                joints: None,
                             }
                         })
                         .collect(),
@@ -907,6 +912,7 @@ impl<D: Device> Renderer<D> {
                     texture: textured[unit.first],
                     pipeline: unit.rows.map(|_| self.rows_pipeline),
                     rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
+                                joints: None,
                 });
             }
             self.device.render(&Pass {

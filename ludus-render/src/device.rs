@@ -41,9 +41,18 @@ pub enum BufferUse {
     /// 32-bit indices.
     Index,
     /// Rows read once an instance by a pipeline that takes rows
-    /// ([`ROW_BYTES`] each). The one kind that can be rewritten.
+    /// ([`ROW_BYTES`] each). Rewritten in place, as joints are.
     Rows,
+    /// The joints of one pose, read by a pipeline that skins: 1 to
+    /// [`MAX_JOINTS`] of [`JOINT_BYTES`] each, three rows of four floats
+    /// that take a mesh position (p, 1) to where that joint puts it.
+    /// Rewritten in place, as rows are.
+    Joints,
 }
+
+pub const JOINT_BYTES: u32 = 48;
+/// The most joints one draw is skinned by.
+pub const MAX_JOINTS: u32 = 256;
 
 /// One instance's row: three rows of four floats that place the mesh (a
 /// position p goes to the three dot products with (p, 1)), then a tint of
@@ -84,6 +93,13 @@ pub struct PipelineDesc<'a> {
     /// locations 2, 3 and 4 and its tint at location 5. Every draw with
     /// this pipeline names rows.
     pub rows: bool,
+    /// Where in a vertex its skin is, eight bytes: four joint numbers, then
+    /// four weights, each 0..=255 for 0..=1. The vertex stage reads them at
+    /// locations 6 (unsigned) and 7 (normalised) and the draw's joints as
+    /// `vec4[3 * MAX_JOINTS]`, three rows a joint, in the uniform block at
+    /// set 2, binding 0. Every draw with this pipeline names joints, and
+    /// the pipeline takes no rows.
+    pub skin: Option<u32>,
 }
 
 /// The instances of one draw: `count` rows of a [`BufferUse::Rows`] buffer
@@ -109,6 +125,10 @@ pub struct Draw {
     /// Drawn once for each row, by a pipeline that takes rows; `None` for
     /// one that takes none.
     pub rows: Option<Rows>,
+    /// The [`BufferUse::Joints`] buffer a pipeline that skins reads; `None`
+    /// for one that does not. A joint number past the buffer's joints
+    /// reads zeros.
+    pub joints: Option<BufferId>,
 }
 
 pub struct Pass<'a> {
@@ -131,11 +151,11 @@ pub trait Device {
     fn extent(&self) -> (u32, u32);
     /// A vertex or index buffer holds `bytes` until it is destroyed, and an
     /// id is never given out twice. The renderer's kept shadow map relies
-    /// on both. A [`BufferUse::Rows`] buffer is the exception, rewritten by
-    /// [`Device::write_buffer`]: whoever keeps something drawn from rows
-    /// counts their writes.
+    /// on both. [`BufferUse::Rows`] and [`BufferUse::Joints`] buffers are
+    /// the exception, rewritten by [`Device::write_buffer`]: whoever keeps
+    /// something drawn from them counts their writes.
     fn create_buffer(&mut self, usage: BufferUse, bytes: &[u8]) -> Result<BufferId>;
-    /// Replace the bytes of a [`BufferUse::Rows`] buffer from `offset`.
+    /// Replace the bytes of a rows or joints buffer from `offset`.
     /// The range lies inside the buffer and no pass is outstanding.
     fn write_buffer(&mut self, _buffer: BufferId, _offset: u64, _bytes: &[u8]) -> Result<()> {
         Err(Error::Invalid("this device rewrites no buffer"))
