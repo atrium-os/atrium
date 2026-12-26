@@ -1833,6 +1833,74 @@ Limits of this step, on purpose:
   there (with the CPU renderer's thread; not worked around here). The
   iGPU has not been tried.
 
+### 9.18 M5, step 4 as built: animation
+
+An animation is sampled in the game's process (D9) by Ludus's own code
+(D10). The worker and the wire know nothing of it: what leaves the game
+is the pose of §9.17, the joints that moved.
+
+- **The clip** (`ludus_scene::clip`, magic `LUDUSCLP`). A cooked blob
+  named by its hash, like a mesh, but read by the game and never by the
+  worker. It holds the number of joints of the skin it moves, a duration
+  and tracks: for one joint, its translation, rotation or scale as keys,
+  stepped or straight between keys. A rotation between two keys goes the
+  shorter way, as the mean of the two quaternions brought back to length
+  one. It is read as hostile bytes: counts are bounded by the bytes left
+  before anything is allocated, times must rise within the duration,
+  rotations must be unit, scales not flat, tracks in order with none
+  twice, and nothing may be left over. The scene index names each clip
+  with its skin and hash (format 2, §9.17).
+- **The cooker.** A glTF animation becomes one clip for each cooked skin
+  it moves a joint of. Tracks are keyed by the cooked joint numbers and
+  relative to the cooked parents: where nodes were folded into a joint
+  (§9.17), their placement is applied to the joint's keys, and a joint
+  under a node scaled unevenly is refused because keys cannot hold that.
+  Cubic-spline channels are sampled 60 times a second into straight
+  runs, and the report says so. A channel that moves a node that is no
+  joint of a cooked skin, or morph weights, is left out and named.
+- **Playing** (`ludus::anim`). `Clips::load` reads a level's clips
+  through a function the game gives it, and takes a clip only if its
+  bytes hash to its name and it was cooked for a skin of that size. An
+  `Animator` beside a `Rig` holds up to eight layers, each a clip with a
+  time, a speed, a weight, whether it loops, and a fade. `play` starts
+  one clip alone; `cross_fade` brings one in over a time while the rest
+  go out; a game may also set layers and weights itself. The system in
+  `Simulate::Animate`, between the game's own systems and physics, moves
+  every layer on by the fixed step and sets the rig's joints. A rig
+  whose animator plays nothing is left for the game to pose.
+- **The blend.** For layers with weights that sum to *W*, each joint's
+  translation and scale are the mean weighted by *w/W* of where each
+  layer puts it (its track's value, or the joint's rest where the clip
+  has no track), and its rotation is the same mean of quaternions, each
+  taken on the side of the sphere the first layer's is on, at length
+  one. With no weight the skin rests. This is a mean, not a chain of
+  slerps: it does not depend on the order of the layers.
+
+What was measured, on llvmpipe in the cloud container:
+
+| Check | Result |
+|---|---|
+| A track's value between keys | Step holds; a rotation half way to a quarter turn is an eighth exactly, a quarter of the way the angle of the mean (not a sixteenth); a key written on the sphere's far side is no turn |
+| The arm fixture's two animations through the cooker | `bend`: the elbow's keys as written, as joint 1. `wave`: four tracks in order; the spline 31 keys over half a second with 5/32 of the rise at a quarter of the time; the rig's metre and the spacer's 1.2 m in the keys below them |
+| Two clips blended 3 to 1 | The elbow at (1.2, 0.05, 0) and turned 0.37696 rad, the values worked by hand; 0.3 to 0.1 gives the same |
+| A cross-fade of half a second on the fixed step | Even at a quarter second, the old clip gone and the new whole at the end |
+| A clip played 30 steps through the runtime and the wire, against the arm bent an eighth turn by hand and drawn plain | 0 of 1,367 arm pixels differ; against the arm a tenth of a second behind, 388; two joints sent a step, 60 in all, and no placement |
+
+`ludus-m2-check.sh` has 18 items.
+
+Limits of this step, on purpose:
+
+- A clip started in a step is first seen one step in: the layers move
+  on, then pose.
+- Rotations between keys are the normalised mean, not a slerp, so a
+  turn between two keys far apart is not at constant speed. Cooked
+  splines are 60 keys a second, where it cannot be seen.
+- No events on a clip's timeline, no additive layers, no masks that
+  give a layer some joints only, no root motion. A game that wants them
+  sets layers and joints itself.
+- Clips are not compressed: 16 or 20 bytes a key.
+- The yard has no animated figure yet, so no guest run plays a clip.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
