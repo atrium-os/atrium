@@ -157,15 +157,17 @@ clean_shape(struct rdna2_softc *sc)
 }
 
 /*
- * The code pages, made and mapped on first use, kept until detach. The
- * GART is flushed after they are mapped: a translation the hubs cached
- * for these addresses before (an earlier attach's pages, freed since)
- * would send the cleaner's fetches and counters elsewhere, and its waves
- * would never see each other arrive. All or nothing: on an error no page
- * is kept, so the next clean maps them again.
+ * The code pages: made and mapped once, at attach (rdna2_clean_prepare,
+ * root's), so no client can choose when or after what they are mapped,
+ * and kept until detach (a GPU reset leaves them). Map, flush, use: the
+ * PTEs are written through the BAR, so until the GART flush (HDP, then
+ * both hubs' TLBs) the cleaner's fetches and counter writes may still go
+ * by the unmapped entries, to the dummy page, and its waves never see
+ * each other arrive (run igpu-20261226T175606Z-cleanflake, round A). All
+ * or nothing: on an error no page is kept.
  */
 static int
-clean_code(struct rdna2_softc *sc)
+clean_code(struct rdna2_softc *sc, bool flush)
 {
 	int err = 0, i;
 
@@ -182,7 +184,8 @@ clean_code(struct rdna2_softc *sc)
 		    sizeof(clean_vgpr_lds));
 		memcpy(sc->clean_page[1], clean_sgpr, sizeof(clean_sgpr));
 		wmb();
-		err = rdna2_gart_flush(sc);
+		if (flush)
+			err = rdna2_gart_flush(sc);
 	}
 	if (err != 0) {
 		device_printf(sc->dev, "clean: its pages were not mapped (%d)\n",
@@ -190,6 +193,18 @@ clean_code(struct rdna2_softc *sc)
 		rdna2_clean_free(sc);
 	}
 	return (err);
+}
+
+/* At attach, before any client node exists. */
+int
+rdna2_clean_prepare(struct rdna2_softc *sc)
+{
+	if ((sc->inject & RDNA2_INJECT_CLEAN_LATE) != 0) {
+		device_printf(sc->dev, "clean: inject: its pages are mapped at "
+		    "the first clean, with no flush after\n");
+		return (0);
+	}
+	return (clean_code(sc, true));
 }
 
 /*
@@ -214,8 +229,15 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		return (0);
 	if ((err = clean_shape(sc)) != 0)
 		return (err);
-	if ((err = clean_code(sc)) != 0)
-		return (err);
+	if (sc->clean_page[2] == NULL) {
+		if ((sc->inject & RDNA2_INJECT_CLEAN_LATE) == 0) {
+			device_printf(sc->dev, "clean: its pages were not mapped "
+			    "at attach\n");
+			return (EIO);
+		}
+		if ((err = clean_code(sc, false)) != 0)
+			return (err);
+	}
 	memset(&ib, 0, sizeof(ib));
 	cnt = sc->clean_page[2];
 	cnt[0] = 0;
@@ -341,13 +363,28 @@ rdna2_clean_handover(struct rdna2_softc *sc)
 void
 rdna2_clean_free(struct rdna2_softc *sc)
 {
+	bool live = sc->gmc_on;
 	int i;
 
+	/*
+	 * Dummy, flush, free: no cached translation may name a page given
+	 * back. At detach the hubs and bus mastering are already off
+	 * (rdna2_gmc_stop), so nothing on the GPU can reach the pages.
+	 */
 	for (i = 0; i < 3; i++)
-		if (sc->clean_page[i] != NULL) {
-			/* The GART no longer names a page given back. */
+		if (live && sc->clean_page[i] != NULL)
 			(void)rdna2_gart_map(sc, CLEAN_CODE_GART + i * PAGE_SIZE,
 			    sc->dummy_pa);
+	if (live && rdna2_gart_flush(sc) != 0) {
+		/* The hub is wedged: keep the pages (a leak) sooner than free them. */
+		device_printf(sc->dev, "clean: the GART flush failed: its pages "
+		    "are kept\n");
+		for (i = 0; i < 3; i++)
+			sc->clean_page[i] = NULL;
+		return;
+	}
+	for (i = 0; i < 3; i++)
+		if (sc->clean_page[i] != NULL) {
 			contigfree(sc->clean_page[i], PAGE_SIZE, M_DEVBUF);
 			sc->clean_page[i] = NULL;
 		}

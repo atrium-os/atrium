@@ -347,6 +347,9 @@ struct rdna2_softc {
 /* The shared graphics ring's first reset fails: a GPU reset is owed, and
  * whom it is charged to shows (si_leftover SI_LEFT_ONLY=blame). */
 #define RDNA2_INJECT_RING_STUCK	0x2000
+/* The cleaner's pages are mapped the old way: at the first clean, with no
+ * GART flush after (the negative control for rdna2_clean_prepare). */
+#define RDNA2_INJECT_CLEAN_LATE	0x4000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -473,6 +476,7 @@ int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);
+int	rdna2_clean_prepare(struct rdna2_softc *sc);
 #define RDNA2_NO_UID	0xffffffffu
 /* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);

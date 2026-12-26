@@ -1788,6 +1788,11 @@ rdna2_fe_start(struct rdna2_softc *sc)
 		return (ENXIO);
 	if ((err = rdna2_vm_init(sc)) != 0)
 		return (err);
+	/*
+	 * The cleaner's pages, before any client can open the node. If they
+	 * are not mapped, every handover's clean fails (closed: no queue).
+	 */
+	(void)rdna2_clean_prepare(sc);
 	sx_init(&sc->vm_sx, "rdna2 vm");
 	sx_init(&sc->reset_sx, "rdna2 reset");
 	sc->fe_state = rdna2_rs_fe_new(sc);
