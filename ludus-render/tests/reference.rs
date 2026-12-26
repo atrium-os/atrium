@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fresco_3d::{
-    primary_at, shaded_at, SunParams, Texture, Geometry, GeometryParams, GeometrySurface, PhysicalCameraParams,
+    primary_at, shaded_at, InBatch, SunParams, Texture, Geometry, GeometryParams, GeometrySurface, PhysicalCameraParams,
     PhysicalEnvironmentParams, PhysicalSurfaceParams, Snapshot,
 };
 use fresco_protocol::mesh::MeshParams;
 use ludus_render::device::Device;
 use ludus_render::vulkan::Vulkan;
-use ludus_render::{Frame, Renderer, Shaders};
+use ludus_render::{Frame, Renderer};
 
 const WIDTH: usize = 1280;
 const HEIGHT: usize = 720;
@@ -20,19 +20,12 @@ const HEIGHT: usize = 720;
 /// silhouette or an intersection, where the two break the tie differently.
 const TOLERATED: f64 = 0.0002;
 
-fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
-    assert_eq!(bytes.len() % 4, 0);
-    bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
-}
 
 fn renderer() -> Renderer<Vulkan> {
-    let (vertex, fragment, shadow) = (spirv("scene.vert"), spirv("scene.frag"), spirv("shadow.vert"));
+    let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders")))
+        .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
     let device = Vulkan::new(WIDTH as u32, HEIGHT as u32).expect("a Vulkan adapter");
-    let shaders =
-        Shaders { scene_vertex: &vertex, scene_fragment: &fragment, shadow_vertex: &shadow };
+    let shaders = files.shaders();
     Renderer::new(device, &shaders, 4096).unwrap()
 }
 
@@ -48,6 +41,8 @@ fn geometry(positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Arc<Geometry>
         triangles,
         normals: Vec::new(),
         uvs: Vec::new(),
+        skin: Vec::new(),
+        joints: 0,
     })
 }
 
@@ -113,6 +108,8 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         surface: PhysicalSurfaceParams { mesh: 0, reflectance: [grey, grey * 0.5, 1.0 - grey] },
         world_from_mesh: rows,
         texture: None,
+        batch: None,
+        pose: None,
     }
 }
 
@@ -259,6 +256,8 @@ fn card() -> Arc<Geometry> {
         triangles: vec![[0, 1, 2], [0, 2, 3]],
         normals: Vec::new(),
         uvs: vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+        skin: Vec::new(),
+        joints: 0,
     })
 }
 
@@ -289,6 +288,8 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
             surface: PhysicalSurfaceParams { mesh: 0, reflectance },
             world_from_mesh: Some(rows),
             texture: texture.cloned(),
+            batch: None,
+        pose: None,
         }
     };
     Snapshot {
@@ -370,6 +371,8 @@ fn take(s: &Snapshot) -> Snapshot {
                 surface: g.surface.clone(),
                 world_from_mesh: g.world_from_mesh,
                 texture: g.texture.clone(),
+                batch: g.batch,
+                pose: g.pose.clone(),
             })
             .collect(),
         camera: s.camera.clone(),
@@ -728,4 +731,343 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     let brightest = before.iter().map(|c| c[0]).fold(0.0, f32::max);
     assert!(before.iter().any(|c| c[0] < 0.9 * brightest), "nothing on the wall was in shadow to begin with");
     assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
+}
+
+/// A wall and, over it, `side` by `side` small blocks as one batch (node 9),
+/// each with its own turn, height and tint.
+fn crowd(side: u32) -> Snapshot {
+    let block = geometry(
+        (0..8).map(|c| [0, 1, 2].map(|a| if c >> a & 1 == 1 { 0.5 } else { -0.5 })).collect(),
+        vec![
+            [0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
+            [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5],
+        ],
+    );
+    let base = [0.9, 0.8, 0.7];
+    let mut placements = vec![placed(&grid(8, |_, _| 0.0), 0.6, Some([[4., 0., 0., 0.], [0., 4., 0., 0.], [0., 0., 1., 0.]]))];
+    for row in 0..side * side {
+        let (x, y) = ((row % side) as f32, (row / side) as f32);
+        let step = 2.4 / side as f32;
+        let (sin, cos) = (row as f32 * 0.37).sin_cos();
+        let size = step * 0.45;
+        let tint = [(row * 37 % 256) as u8, (255 - row * 11 % 200) as u8, (row * 91 % 256) as u8, 255];
+        placements.push(GeometrySurface {
+            geometry: block.clone(),
+            surface: PhysicalSurfaceParams {
+                mesh: 0,
+                reflectance: std::array::from_fn(|c| base[c] * f32::from(tint[c]) / 255.0),
+            },
+            world_from_mesh: Some([
+                [size * cos, -size * sin, 0., -1.2 + step * (x + 0.5)],
+                [size * sin, size * cos, 0., -1.2 + step * (y + 0.5)],
+                [0., 0., size, 1.0 + 0.3 * (row as f32 * 0.61).sin()],
+            ]),
+            pose: None,
+            texture: None,
+            batch: Some(InBatch { node: 9, row, base, tint }),
+        });
+    }
+    Snapshot {
+        surfaces: vec![],
+        geometry: placements,
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
+        sun: Some(sun([0.5, 0.3, 1.0])),
+    }
+}
+
+/// The same scene with every row a model of its own.
+fn apart(s: &Snapshot) -> Snapshot {
+    let mut s = take(s);
+    for placement in &mut s.geometry {
+        placement.batch = None;
+    }
+    s
+}
+
+#[test]
+fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
+    let mut renderer = renderer();
+    // As many blocks as leave the shadows' edges within what the lighting
+    // comparison tolerates: drawn one by one they differ by the same count.
+    let mut snapshot = crowd(24);
+    let rows = 24 * 24;
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let in_view = (1..=rows).filter(|id| reference.iter().flatten().any(|(seen, _)| seen == id)).count();
+    assert!(in_view > rows as usize * 9 / 10, "only {in_view} rows are in view");
+
+    let first = renderer.render(&snapshot).unwrap();
+    // The wall, one block and the rows: nothing a row more.
+    let wall = &snapshot.geometry[0].geometry;
+    let block = &snapshot.geometry[1].geometry;
+    let meshes = ((wall.positions.len() + block.positions.len()) * 20
+        + (wall.triangles.len() + block.triangles.len()) * 12) as u64;
+    assert_eq!(first.uploaded_bytes, meshes + u64::from(rows) * 52);
+    let wrong = disagreements(&first, &reference);
+    let (compared, differ, unlit) = lighting(&first, &snapshot);
+    println!(
+        "a batch of {rows}: {in_view} rows in view, {wrong} px disagree ({:.4}%), {compared} compared, {unlit} unlit, {differ} differ ({:.3}%)",
+        wrong as f64 * 100.0 / reference.len() as f64,
+        differ as f64 * 100.0 / compared as f64
+    );
+    assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
+    assert!(unlit > compared / 50 && unlit < compared * 49 / 50, "{unlit} of {compared}");
+    assert!(differ as f64 <= LIGHT_TOLERATED * compared as f64, "{differ} of {compared} pixels differ");
+
+    // Drawn one model at a time, the picture is the same one.
+    let one_by_one = renderer.render(&apart(&snapshot)).unwrap();
+    let other = first.visibility.iter().zip(&one_by_one.visibility).filter(|(a, b)| a.map(|v| v.0) != b.map(|v| v.0)).count();
+    assert!(other as f64 <= TOLERATED * reference.len() as f64, "{other} pixels see another placement");
+    let back = renderer.render(&snapshot).unwrap();
+    assert_eq!(back.uploaded_bytes, u64::from(rows) * 52, "the rows left with their batch");
+
+    // Nothing changed: nothing sent. One row moved and tinted: that row
+    // alone is sent, and what is seen, its colour and its shadow follow.
+    assert_eq!(renderer.render(&snapshot).unwrap().uploaded_bytes, 0);
+    let moved = &mut snapshot.geometry[1 + 500];
+    let rows_of = moved.world_from_mesh.as_mut().unwrap();
+    rows_of[0][3] += 0.5;
+    rows_of[2][3] = 2.2;
+    let tint = [255, 20, 20, 255];
+    moved.batch.as_mut().unwrap().tint = tint;
+    moved.surface.reflectance = [0.9, 0.8 * 20.0 / 255.0, 0.7 * 20.0 / 255.0];
+    let after = renderer.render(&snapshot).unwrap();
+    assert_eq!(after.uploaded_bytes, 52);
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    assert!(reference.iter().flatten().filter(|(id, _)| *id == 501).count() > 50, "the moved row is out of view");
+    let wrong = disagreements(&after, &reference);
+    assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "after a row moved, {wrong} pixels disagree");
+    let (compared, differ, _) = lighting(&after, &snapshot);
+    assert!(differ as f64 <= LIGHT_TOLERATED * compared as f64, "after a row moved, {differ} of {compared} differ");
+    // A row moved inside the batch's box leaves every draw's constants as
+    // they were: only the rows differ, and the kept shadow map must not
+    // survive that. A renderer that never saw the earlier rows says what
+    // the frame should be.
+    let inside = &mut snapshot.geometry[1 + 300].world_from_mesh.as_mut().unwrap();
+    inside[0][3] += 0.04;
+    inside[2][3] = if inside[2][3] > 1.0 { 0.85 } else { 1.15 };
+    let kept = renderer.render(&snapshot).unwrap();
+    assert_eq!(kept.uploaded_bytes, 52);
+    let fresh = self::renderer().render(&snapshot).unwrap();
+    let apart = |a: &Frame, b: &Frame| {
+        a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
+    };
+    let differ = apart(&kept, &fresh);
+    assert!(differ <= 8, "{differ} pixels are lit by rows that have gone");
+    assert!(apart(&after, &fresh) > 200, "the row's move is too small to show");
+    // The comparison does notice a row left where it was.
+    let stale = disagreements(&back, &reference);
+    assert!(stale as f64 > 5.0 * TOLERATED * reference.len() as f64, "a row that stayed went unnoticed ({stale})");
+    let (compared, differ, _) = lighting(&back, &snapshot);
+    println!("the frame before the move against the scene after it: {differ} of {compared} differ in light");
+}
+
+#[test]
+fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
+    let mut renderer = renderer();
+    let mut snapshot = crowd(100);
+    snapshot.sun = None;
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let in_view = (1..=10_000).filter(|id| reference.iter().flatten().any(|(seen, _)| seen == id)).count();
+    assert!(in_view > 9_000, "only {in_view} crates are in view");
+
+    let first = renderer.render(&snapshot).unwrap();
+    let wall = &snapshot.geometry[0].geometry;
+    let meshes = ((wall.positions.len() + 8) * 20 + (wall.triangles.len() + 12) * 12) as u64;
+    assert_eq!(first.uploaded_bytes, meshes + 10_000 * 52, "one crate's mesh and 52 bytes a crate");
+    let mut times = Vec::new();
+    let mut frame = first;
+    for _ in 0..3 {
+        let start = Instant::now();
+        frame = renderer.render(&snapshot).unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(frame.uploaded_bytes, 0);
+    }
+    let wrong = disagreements(&frame, &reference);
+    println!(
+        "10,000 crates: {in_view} in view, {wrong} px disagree ({:.4}%), frame ms {:.1} {:.1} {:.1} (render and readback, not a product number)",
+        wrong as f64 * 100.0 / reference.len() as f64, times[0], times[1], times[2]
+    );
+    assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
+    // Each crate is its own tint over the material's colour.
+    let env = snapshot.environment.radiance;
+    for (px, seen) in frame.colour.iter().zip(&frame.visibility) {
+        if let Some((id, _)) = seen {
+            let r = snapshot.geometry[*id as usize].surface.reflectance;
+            let want = [r[0] * env[0], r[1] * env[1], r[2] * env[2]];
+            assert!((0..3).all(|c| (px[c] - want[c]).abs() <= 1e-6), "placement {id}: {px:?} for {want:?}");
+        }
+    }
+
+    // One crate in ten thousand moves: its row is all that is sent.
+    snapshot.geometry[1 + 5_050].world_from_mesh.as_mut().unwrap()[2][3] = 2.0;
+    let moved = renderer.render(&snapshot).unwrap();
+    assert_eq!(moved.uploaded_bytes, 52);
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let wrong = disagreements(&moved, &reference);
+    assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "after a crate moved, {wrong} pixels disagree");
+    assert!(disagreements(&frame, &reference) > 20, "a crate that stayed went unnoticed");
+}
+
+type Rows = [[f32; 4]; 3];
+
+const REST: Rows = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+
+/// `a` after `b`.
+fn after(a: &Rows, b: &Rows) -> Rows {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum::<f32>() + if j == 3 { a[i][3] } else { 0. })
+    })
+}
+
+/// A turn of `degrees` about the axis through `[at, 0, 0]` along y, or
+/// along z: positive towards the eye for y.
+fn turn(degrees: f32, at: f32, about_z: bool) -> Rows {
+    let (s, c) = degrees.to_radians().sin_cos();
+    if about_z {
+        [[c, -s, 0., at - c * at], [s, c, 0., -s * at], [0., 0., 1., 0.]]
+    } else {
+        [[c, 0., -s, at - c * at], [0., 1., 0., 0.], [s, 0., c, -s * at]]
+    }
+}
+
+/// An arm along x from -1.2 to 1.2, 0.3 thick, in rings a tenth apart: its
+/// shoulder end held by joint 0, the rest by joint 1 with the two blended
+/// across the elbow at x = 0, and the last of it, past x = 0.7, by joint 2.
+fn arm() -> Arc<Geometry> {
+    const RINGS: u32 = 24;
+    let (mut positions, mut skin, mut triangles) = (Vec::new(), Vec::new(), Vec::new());
+    for ring in 0..=RINGS {
+        let x = -1.2 + 2.4 * ring as f32 / RINGS as f32;
+        let hand = (255.0 * ((x - 0.7) / 0.2).clamp(0., 1.)).round() as u8;
+        let fore = (f32::from(255 - hand) * ((x + 0.3) / 0.6).clamp(0., 1.)).round() as u8;
+        for (y, z) in [(-0.15, -0.15), (0.15, -0.15), (0.15, 0.15), (-0.15, 0.15)] {
+            positions.push([x, y, z]);
+            skin.push([0, 1, 2, 0, 255 - hand - fore, fore, hand, 0]);
+        }
+        if ring > 0 {
+            let (a, b) = ((ring - 1) * 4, ring * 4);
+            for side in 0..4 {
+                let next = (side + 1) % 4;
+                triangles.push([a + side, a + next, b + next]);
+                triangles.push([a + side, b + next, b + side]);
+            }
+        }
+    }
+    let end = RINGS * 4;
+    triangles.extend([[0, 2, 1], [0, 3, 2], [end, end + 1, end + 2], [end, end + 2, end + 3]]);
+    Arc::new(Geometry {
+        declared: GeometryParams {
+            vertices: positions.len() as u32,
+            triangles: triangles.len() as u32,
+            streams: fresco_3d::HAS_SKIN,
+        },
+        asset: None,
+        positions,
+        triangles,
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        skin,
+        joints: 3,
+    })
+}
+
+/// Two arms over a wall under one pose, the second smaller and lower, with
+/// the elbow and the wrist turned as given.
+fn arms(arm: &Arc<Geometry>, wall: &Arc<Geometry>, joints: [Rows; 3]) -> Snapshot {
+    let pose = Arc::new(fresco_3d::Pose { declared: fresco_3d::PoseParams { joints: 3 }, joints: joints.to_vec() });
+    let posed = |grey: f32, rows: Rows| GeometrySurface { pose: Some((7, pose.clone())), ..placed(arm, grey, Some(rows)) };
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            placed(wall, 0.7, Some([[3., 0., 0., 0.], [0., 2., 0., 0.], [0., 0., 1., -0.4]])),
+            posed(0.8, [[1., 0., 0., -0.3], [0., 1., 0., 0.7], [0., 0., 1., 0.3]]),
+            posed(0.3, [[0.6, 0., 0., 0.4], [0., 0.6, 0., -0.7], [0., 0., 0.6, 0.2]]),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
+        sun: Some(sun([0.5, 0.7, 0.6])),
+    }
+}
+
+#[test]
+fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
+    let mut renderer = renderer();
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let bent = |elbow: f32, wrist: f32| {
+        let fore = turn(elbow, 0., false);
+        [REST, fore, after(&fore, &turn(wrist, 0.8, true))]
+    };
+    let compare = |name: &str, frame: &Frame, snapshot: &Snapshot| {
+        let reference = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+        for id in [1, 2] {
+            let seen = reference.iter().flatten().filter(|(seen, _)| *seen == id).count();
+            assert!(seen > 2000, "{name}: only {seen} pixels of arm {id} are in view");
+        }
+        let wrong = disagreements(frame, &reference);
+        let (compared, differ, unlit) = lighting(frame, snapshot);
+        println!(
+            "{name}: {wrong} px disagree ({:.4}%), {compared} compared, {unlit} unlit, {differ} differ ({:.3}%)",
+            wrong as f64 * 100.0 / reference.len() as f64,
+            differ as f64 * 100.0 / compared as f64
+        );
+        assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{name}: {wrong} pixels disagree");
+        assert!(unlit > compared / 50 && unlit < compared * 49 / 50, "{name}: {unlit} of {compared}");
+        assert!(differ as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {differ} of {compared} pixels differ");
+        reference
+    };
+
+    // At rest: the two meshes once, the arm's with its skin, and one pose
+    // for both arms.
+    let rest = arms(&arm, &wall, bent(0., 0.));
+    let first = renderer.render(&rest).unwrap();
+    let meshes = (wall.positions.len() * 20 + arm.positions.len() * 28 + (wall.triangles.len() + arm.triangles.len()) * 12) as u64;
+    assert_eq!(first.uploaded_bytes, meshes + 3 * 48);
+    compare("an arm at rest", &first, &rest);
+    assert_eq!(renderer.render(&rest).unwrap().uploaded_bytes, 0);
+
+    // Bent at the elbow, the wrist turned: the two joints that moved are
+    // sent, and nothing of the mesh.
+    let half = arms(&arm, &wall, bent(60., 40.));
+    let second = renderer.render(&half).unwrap();
+    assert_eq!(second.uploaded_bytes, 2 * 48);
+    let reference = compare("an arm bent 60 degrees", &second, &half);
+    // The comparison does notice an arm left as it was.
+    let stale = disagreements(&first, &reference);
+    assert!(stale as f64 > 5.0 * TOLERATED * reference.len() as f64, "an arm that stayed went unnoticed ({stale})");
+
+    // Folded back on itself, where the blend across the elbow pinches the
+    // mesh: the same pinch as the reference's.
+    let folded = arms(&arm, &wall, bent(170., -30.));
+    let third = renderer.render(&folded).unwrap();
+    assert_eq!(third.uploaded_bytes, 2 * 48);
+    compare("an arm folded 170 degrees", &third, &folded);
+
+    // The hand alone put back where it rests: every joint still lies in
+    // the box the others give, so each draw's constants stay as they were
+    // and only the joints differ. The kept shadow map must not survive
+    // that: a renderer that never saw the earlier pose says what the frame
+    // should be.
+    let fore = turn(60., 0., false);
+    let before = arms(&arm, &wall, [REST, fore, fore]);
+    let was = renderer.render(&before).unwrap();
+    let now = arms(&arm, &wall, [REST, fore, REST]);
+    let kept = renderer.render(&now).unwrap();
+    assert_eq!(kept.uploaded_bytes, 48);
+    let fresh = self::renderer().render(&now).unwrap();
+    let apart = |a: &Frame, b: &Frame| {
+        a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
+    };
+    let differ = apart(&kept, &fresh);
+    assert!(differ <= 8, "{differ} pixels are lit by a pose that has gone");
+    assert!(apart(&was, &fresh) > 200, "the hand's move is too small to show");
+    compare("an arm with its hand at rest", &kept, &now);
+
+    // A pose that carries the arms far from where they rest, towards the
+    // sun: their shadows are still where the reference has them, so the
+    // sun's view is fitted to the posed mesh and not to the mesh.
+    let away: Rows = [[1., 0., 0., 0.8], [0., 1., 0., -0.5], [0., 0., 1., 1.6]];
+    let lifted = arms(&arm, &wall, [away, after(&away, &fore), after(&away, &fore)]);
+    let frame = renderer.render(&lifted).unwrap();
+    compare("an arm carried off by its pose", &frame, &lifted);
 }

@@ -10,4 +10,4 @@ mod scene;
 pub mod vulkan;
 pub mod worker;
 
-pub use scene::{SHADOW_DISTANCE, Frame, Renderer, Shaders};
+pub use scene::{Frame, Renderer, ShaderFiles, Shaders, SHADOW_DISTANCE};

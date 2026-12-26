@@ -393,6 +393,8 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M3 | The same demo on an Atrium guest under Vaahana: signed bundle, game jail, worker jail, Pergola HUD over the viewport, gamepad, Lyra sound, a save | Jail and uid attestation for both jails; the save lands in the persona's key group; a second game is unaffected by killing the first |
 | M4 | A first small playable game on the R9700 through our driver | Frame-time percentiles from at least three runs; Game Mode on; no GPU handle in the game jail |
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
+| M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
+| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
 | M6 | An editor hosted in Artifex | Separate proposal |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
@@ -1516,6 +1518,321 @@ What is still not as it will ship:
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
 
+### 9.13 M5: characters and effects, the design
+
+Accepted 2026-12-26 (D9 to D11). Nothing here is built until a step's
+as-built section says so. The game still holds no GPU object: a crowd is
+a batch record, a character is a model with a skin and a pose the game
+edits, an effect is an emitter described by numbers, a custom look is a
+validated stage from the signed bundle.
+
+- **Instance batches.** A `BATCH` record names a model and carries rows
+  of placement and tint (12 floats and 4 bytes, 52 bytes a row) in the
+  bounded data chunks; the game edits a range of rows. One instanced draw
+  per batch in the scene pass and one in the shadow pass, rows in a
+  device buffer patched in place. A batch casts as one box. The oracle
+  expands a batch into its instances. Fixture: 10,000 crates against the
+  reference, and the same scene as 10,000 models gives the same picture.
+- **Skins and poses.** Geometry blob version 2 adds four joint numbers
+  and four weights a vertex (weights are bytes that sum to 255). A skin
+  blob holds the joint count, parents and inverse binds. A model may name
+  a skin; a `POSE` record carries its joint transforms, 48 bytes a joint.
+  Linear blend skinning in the vertex shader of both passes; the oracle
+  skins on the CPU by the same rule. A pose is read by the shadow pass,
+  so the kept map's key takes the pose's version. Fixture: a jointed arm
+  in three poses, one with a joint turned 170°.
+- **Animation (D9, D10).** The cooker writes clips: per joint, keyed
+  translation, rotation and scale, step or linear; cubic-spline tracks
+  are resampled at cook time and the cooker says so. `ludus` plays a
+  clip, blends clips by weight and cross-fades, on the fixed step, with
+  normalised quaternion interpolation. Fixture: two clips blended at
+  fixed times against values worked by hand, then frames against the
+  reference.
+- **Particles.** An `EMITTER` record: place, rate, lifetime, a cone of
+  starting velocities, gravity, size and colour at birth and death, a
+  texture, a blend mode, a seed, a ceiling on live particles. A
+  particle's place is a closed formula of its seed and age, so the worker
+  keeps no particle state and the oracle evaluates the same formula.
+  Camera-facing quads, one instanced draw an emitter, depth-tested and
+  not depth-written, after the opaque scene; additive first, alpha
+  sorted within one emitter. No collision, lighting or shadows from
+  particles. Fixture: a fountain at three times.
+- **A game's own surface stage.** SPIR-V in the bundle with a declared
+  interface (base colour, normal, UV, arriving light, time, up to 16
+  floats of its own) and one colour out; a material names it by hash.
+  Admitted under the extension policy
+  ([which games may activate an extension](fresco-rendering-stack.md#which-games-may-activate-an-extension));
+  refused whole for a loop without a constant bound, a write to memory
+  or a resource the interface does not name. It cannot move vertices or
+  write depth. Its judge is the same SPIR-V on the CPU backend. Fixture:
+  a toon ramp on the yard's ball.
+- **Device interface.** It gains instanced draws with per-instance rows,
+  buffers changed in place (the kept map's rule that a buffer never
+  changes gets a version for these), a table of joint transforms the
+  vertex shader reads, and blending with depth test without depth write.
+  Step 1 checks each on the CPU backend and the iGPU.
+- **Limits.** At most 256 joints a skin; joint numbers checked against
+  the skin at load; a pose carries exactly the skin's joint count; every
+  float finite and in range; rows, poses and live particles charged to
+  the grant with negotiated ceilings; pose and row bytes a commit
+  bounded; a custom stage that fails a check is refused by name.
+- **Met when** all five fixtures pass in the jailed iGPU gate and the
+  yard plays there with a batch, an animated figure and an emitter, with
+  the frame time measured three times beside M4's.
+- **Not in M5:** morph targets, inverse kinematics, ragdolls, cloth,
+  per-instance culling and level of detail, skinning in a compute pass,
+  animation sampled in the worker, custom vertex or post stages, the
+  full material model, point and spot lights, cascaded shadows.
+
+### 9.14 After M5: where each thing left out of it lands
+
+Written at Shankar's word, 2026-12-26. M5.1 and M5.2 are milestones in
+the table above; the rest are follow-ups with the measurement that
+starts them. Nothing here is ruled out except where it says so.
+
+| Left out of M5 | Lands in | What starts it |
+|---|---|---|
+| Full material model: metallic, roughness, normal maps, occlusion, emission, alpha modes (§4.2) | **M5.1** | Next after M5: real game art needs it before anything else here |
+| Point and spot lights, with range and cone (§4.2) | **M5.1** | With the material model: clustered lights, per §5.2 |
+| Shadows past the shadow distance (cascades, or a second coarser map) | **M5.1** | A level that needs shadows beyond the fitted map's 20 m |
+| Morph targets | **M5.2** | A game with faces; a cooked blob of position deltas and a weights record beside the pose |
+| Inverse kinematics | **M5.2** | Runtime only, on M5's poses; foot placement first |
+| Ragdolls | **M5.2** | rapier's joints driving M5's pose records |
+| Per-instance culling and level of detail on the GPU | The scene kernel, §5.5 stage 1 (D8) | A scene where drawing every row of a batch costs measured frame time |
+| Skinning in one compute pass for both passes | A follow-up to M5's skins | A timing in which skinning twice (scene and shadow) shows |
+| Animation sampled in the worker (clip, time, weights on the wire) | A follow-up to M5's animation (D9) | A game near a hundred animated characters, where pose bytes a frame matter |
+| Custom vertex and post-processing stages | After M5's surface stage | The surface stage's admission checks proven on a guest; a vertex stage also needs the shadow pass to run it |
+| Cloth | Not planned | Only if a game asks: costly and rarely essential |
+
+M5.1's parts are each judged by the reference renderer, which already
+traces the full material and any light; M5.2's by fixtures worked by
+hand (a morph at three weights, a two-bone reach, a chain at rest).
+
+### 9.15 M5, step 1 as built: what batches need of a device
+
+The device interface (`ludus-render/src/device.rs`) has what a batch
+draws with, and the Vulkan backend implements it:
+
+- **Rows.** A `BufferUse::Rows` buffer holds 52-byte rows: three rows of
+  four floats that place the mesh, then a four-byte tint. A pipeline made
+  with `rows: true` reads one row an instance (locations 2 to 5, a second
+  vertex binding at instance rate), and a draw names `Rows { buffer,
+  first, count }`. A draw is checked before anything is recorded: rows
+  only for a pipeline that takes them, the range inside the buffer, at
+  least one row.
+- **Rewriting.** `write_buffer` replaces bytes of a rows buffer in place,
+  inside its bounds, and of no other kind of buffer. Vertex and index
+  buffers still never change, which the kept shadow map relies on;
+  whoever keeps something drawn from rows counts their writes.
+- **Two pipelines in a pass.** A draw may name its own pipeline, of the
+  pass's kind, so models and batches share one scene pass and one shadow
+  pass.
+- **Shaders.** The batch stages are the model stages compiled with
+  `-DROWS` (`scene.rows.vert`, `scene.rows.frag`, `shadow.rows.vert`): the
+  row places the vertex in the batch's space, which the draw's constants
+  then treat as a mesh's; the tint multiplies the reflectance; the
+  visibility number is the draw's plus the instance's.
+
+`tests/rows.rs` draws a ground, a raised square that shadows it and four
+small squares twice, as one instanced draw and one placement at a time,
+and requires the same colour and the same visibility number at every
+pixel; then part of the rows, a row rewritten, and both kinds of pipeline
+in one pass; a second test tries each refusal. `ludus-m1-check.sh` counts
+both.
+
+| Driver | Result |
+|---|---|
+| llvmpipe (cloud container) | Both pass |
+| Atrium's own, CPU backend | Refusals pass. The picture test fails: colours and positions agree, but 1,305 of 65,536 pixels carry the visibility number of the row before or after. Row zero is never wrong and the error is always one, which is what interpolating an integer's bits as a float would give: the backend does not seem to honour `flat` on a varying. With the driver's thread. |
+| Atrium's own, iGPU | Not yet run |
+
+### 9.16 M5, step 2 as built: batches
+
+A batch is one geometry with one material, drawn once for each of its
+rows. It is one node of the scene, so ten thousand crates cost one of the
+260 nodes a scene may hold, where ten thousand models could not exist.
+
+- **The record** (`fresco-3d`). `BATCH` (0x1014) names a geometry, a
+  material and a number of rows, 1 to 65,536, fixed for the batch's life.
+  Its rows arrive in `DATA` records (stream 0), 52 bytes each: twelve
+  floats that place the mesh in the world, then a four-byte tint that
+  multiplies the material's colour. A row is checked as a model's
+  placement is (finite, bounded, not flattened), and a batch is complete
+  only with all its rows. The new operation `ROWS` (10: node, first row,
+  whole rows) replaces rows the batch already has, in a staged copy the
+  commit publishes; it cannot add rows or reach past the end. A batch is
+  charged 128 bytes and 52 a row against the scene's grant, and every row
+  counts its mesh's triangles against the triangle limit.
+- **What it means.** A snapshot holds a batch as its rows, one placement
+  each, in row order, where the batch's node stands among the models.
+  The reference renderers therefore need nothing new, and a batch is by
+  definition the picture of as many models.
+- **The renderer** (`ludus-render/src/scene.rs`). The rows of one batch
+  are one draw in the scene pass and one in the shadow pass, with the
+  `-DROWS` stages and a rows buffer on the device. The buffer is created
+  when the batch first appears or its length changes; after that only the
+  span from the first changed row to the last is written. The kept shadow
+  map's key holds, for each batch draw, the rows buffer, their count and a
+  version that every write changes, since rows are the one thing a device
+  rewrites. For the sun's view a batch is one box, the union of its rows'
+  boxes, so a batch that reaches into the view is drawn whole into the
+  shadow map. The visibility number of row *i* is the batch's first
+  placement number plus *i*, as if the rows were models.
+- **The game side.** `ludus_scene::Scene::batch`, `set_rows` and
+  `remove_batch`; in the runtime `Game::batch(like, rows, body)` makes one
+  entity a row with a `Transform`, a `Row` (batch, row number, tint) and
+  a body if asked, and the draw step sends each run of neighbouring rows
+  that changed as one `ROWS` record, counted in `Link::rows`. The yard
+  takes `--crates N` and drops a pile of N small crates, each a falling
+  body, as one batch.
+
+What was measured, on llvmpipe in the cloud container (the driver in the
+table is what matters; times there are not product numbers):
+
+| Check | Result |
+|---|---|
+| 576 blocks in one batch against the reference, 1280x720, sunlit | 565 in view; 35 pixels differ in what is seen (0.004%), 0.39% in light (drawn one model at a time: the same count) |
+| The same frame from models and from the batch | Same placement at every pixel within the visibility tolerance |
+| A row moved inside the batch's box | 52 bytes to the device; the frame equals a fresh renderer's (with the rows version left out of the shadow key: 275 pixels lit by a row that had gone) |
+| 10,000 crates in one batch against the reference | 9,668 in view; 104 of 921,600 pixels differ (0.011%, tolerance 0.02%); 520,000 bytes of rows; one crate moved: 52 bytes |
+| 10,000 crates through the game runtime and the wire | 520,000 bytes of rows and under 3% of headers; one moved crate 52 bytes and its header; three neighbours and one apart: two records |
+| 196 crates as a batch and as 196 models, through the runtime | Same picture within one pixel in 5,000 |
+| The yard with `--crates 200` | Every crate falls and is sent as rows only; the level's own placements and the ball's path are those of a play without the pile |
+
+`ludus-m1-check.sh` had 16 items and `ludus-m2-check.sh` 16 at this step;
+both passed on llvmpipe.
+
+Limits of this step, on purpose:
+
+- A batch's rows are written to the device as one span, first changed row
+  to last. Two crates far apart in a large batch rewrite what lies
+  between. Runs, as the wire already sends, are the change to make if a
+  measurement asks for it.
+- New rows for a committed batch are staged in a copy of the whole
+  batch, made at the first `ROWS` record of a commit: 52 bytes a row, so
+  3.4 MB for a batch of 65,536. It is charged to the grant like any
+  staged edit and is within the budget, but rewriting a few rows of a
+  very large batch every frame is not free on the worker's side.
+- A batch casts and is culled as one box. Per-row culling is the scene
+  kernel's (§9.14).
+- A row cannot be removed, only moved or the whole batch replaced.
+- A batch has no texture coordinates of its own per row and one material.
+- On Atrium's own driver, the iGPU has run it and the CPU backend has
+  not: that backend fails step 1's picture test on the visibility number
+  (§9.15), which this step uses the same way.
+
+On the iGPU through our own driver (guest run igpu-29, 2026-12-26, branch
+`8f19127`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`): the
+jailed gate passed, 53 guest checks, with the big play at 1920 by 1080
+dropping a pile of 500 crates (`LUDUS_BIG_CRATES=500`): one batch, 56,000
+rows sent over 601 commits, every commit shown, the play's exit 0. Frames
+in that play had a median of 50.2 ms, of which drawing 38.3 ms and
+showing 11.8 ms. That is one play with the direct host mapping off, where
+reading a 1080p frame back was measured at about 27 ms (§9.12), so it is
+not a measurement of batches; the play without a pile was not run beside
+it. The host side printed 12 of 13 because it still expected 52 guest
+checks; it now counts the pile's check when the big play has one.
+
+### 9.17 M5, step 3 as built: skins and poses
+
+A skinned model is a mesh whose vertices each follow up to four joints.
+The joints of one character are a pose: a table of placements that the
+game rewrites and the renderer reads in its vertex stage. Posing a
+character sends its joints, 48 bytes each, and never a vertex.
+
+- **The rule.** A vertex with joints *j0..j3* and weights *w0..w3*
+  (bytes that sum to 255) is drawn at the sum of *w/255* times joint
+  *j*'s three rows applied to its position. A joint's rows are its
+  final placement in the mesh's space: where the joint is, through its
+  parents, times its inverse bind. The scene contract knows nothing of
+  skeletons; whoever writes the pose has already multiplied them out.
+  `fresco_3d::Geometry::posed` is the rule in code, and the reference
+  renderers draw a skinned model by it.
+- **The records** (`fresco-3d`). A geometry may carry a skin stream
+  (`HAS_SKIN`, stream 4: eight bytes a vertex); cooked, such a mesh is
+  geometry format 2, which a reader of format 1 refuses. `POSE` (0x1015)
+  declares 1 to 256 joints, which arrive by `DATA` and are rewritten in
+  place by `ROWS`, as a batch's rows are. `SKINNED` (0x1016) names a
+  geometry, a material, a pose and a placement for the whole. A geometry
+  with a skin can be drawn only by `SKINNED`, and its pose must have
+  every joint the skin names with a weight. Joints are checked as
+  numbers (finite, within a million), not as placements: a joint may
+  flatten or mirror what it holds. A mesh's positions are held to a
+  million either way too, when they are cooked and when they are loaded,
+  so a posed vertex is at most a few times 10^12 from the origin and a
+  placed one 10^19: far inside a float, which is why neither the rule nor
+  the box the renderer fits to a pose can reach infinity.
+- **The device** (`ludus-render`). A buffer use `Joints` (a uniform
+  block of 256 joints at set 2, always its full size on the device and
+  zero past the pose's own joints), a pipeline flag for the skin's two
+  vertex attributes, and a joints buffer named by a draw. The scene and
+  shadow vertex stages are built a third time with `-DSKIN`.
+- **The renderer.** A mesh with a skin is held as 28-byte vertices. A
+  pose is one buffer for every model drawn under it, written from the
+  first joint that differs to the last. The kept shadow map's key holds
+  each skinned draw's joints buffer and a version every write changes.
+  For the sun's view a skinned model's box is the union, over the joints
+  its skin names, of where each joint puts the mesh's own box: a vertex
+  is a weighted mean of those, so it lies inside.
+- **The cooker.** A glTF node with a skin cooks to a model under that
+  skin. The mesh's `JOINTS_0` and `WEIGHTS_0` become the skin stream,
+  the weights brought to bytes that sum to 255 by largest remainder; the
+  skin becomes joints in the scene index (format 2, written only for a
+  scene with a skin): name, parent, rest placement relative to the
+  parent, inverse bind. Joints are put in an order where every parent
+  comes first, and the vertices renumbered to match. Nodes between two
+  joints, or above the first, are folded into the joint below them. As
+  glTF has it, the mesh node's own placement counts for nothing. A joint
+  placement that shears, a vertex held by no joint, a body on a skinned
+  model and more than 256 joints are refused; influences past four a
+  vertex are left out and named in the report.
+- **The game side.** `ludus_scene::Scene::pose`, `set_joints`,
+  `skinned`, `place_skinned`. In the runtime a model under a skin is an
+  entity with a `Transform` for the whole and a `Rig`: one `Transform`
+  for each joint, relative to its parent, at rest when the level opens.
+  A game's system (and, from step 4, an animation) sets them; the draw
+  step multiplies them out and sends each run of neighbouring joints
+  whose rows changed, counted in `Link::joints`.
+
+Two departures from the design in §9.13. The skin is not a blob of its
+own: only the game reads a skeleton, so it is in the scene index, and the
+worker never sees one. And a pose need not have exactly the skin's joint
+count: it must have every joint the skin names with a weight, so one pose
+can serve meshes bound to parts of one skeleton.
+
+What was measured, on llvmpipe in the cloud container:
+
+| Check | Result |
+|---|---|
+| A skinned strip on the device against the same strip moved on the CPU and drawn plain | No pixel differs in three poses, one a turn of 170° |
+| Two arms under one pose against the reference, 1280x720, sunlit: at rest, bent 60°, folded 170°, the hand alone put back, carried 1.6 m towards the sun by the pose | At most 1 pixel differs in what is seen; 0.01% to 0.09% in light (tolerance 0.5%) |
+| A pose rewritten | 48 bytes a joint that changed to the device, nothing of the mesh |
+| Joints changed with every draw's constants the same | The frame equals a fresh renderer's; with the joints left out of the shadow key, or their version not bumped, 37,640 pixels are lit by a pose that had gone |
+| The rest box used for the sun's view | 0.57% of pixels differ in light on the carried pose, which fails |
+| The arm fixture through the cooker | Joints in parent-first order from a child-first skin, the two nodes that are no joints folded in, the mesh at rest where it was drawn, a quarter turn of the elbow puts the hand end where the arithmetic says |
+| A rig posed through the runtime and the wire against the mesh bent by hand and drawn plain | 0 of 1,217 arm pixels differ (left straight: 1,153 differ); the elbow turned costs two joints in one record, the hand one, a turn set again nothing |
+
+`ludus-m1-check.sh` has 18 items and `ludus-m2-check.sh` 17; both pass on
+llvmpipe.
+
+Limits of this step, on purpose:
+
+- Skinning is linear blend in the vertex stage, so a joint turned far
+  pinches the mesh at the blend (the folded arm does, and matches the
+  reference doing the same). Dual quaternions are not planned.
+- A model has one pose and a pose at most 256 joints. Many characters in
+  one draw, and skinning in a compute pass, are M5.2's (§9.14).
+- A skinned model has no body, and its joints do not collide. Ragdolls
+  are M5.2's.
+- Normals are not skinned because nothing reads vertex normals yet; the
+  lighting is from the drawn surface.
+- A skinned mesh is not a batch: one draw a character.
+- Not yet run on Atrium's own driver. Its CPU backend draws the skinned
+  strip in the right place and the wrong colour: a uniform block at set
+  2 in the vertex stage replaces the fragment stage's block at set 0
+  there (with the CPU renderer's thread; not worked around here). The
+  iGPU has not been tried.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
@@ -1532,6 +1849,7 @@ What is still not as it will ship:
 ## 11. Decisions
 
 D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages the same day.
+D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 
 | | Question | Recommendation |
 |---|---|---|
@@ -1543,3 +1861,6 @@ D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages th
 | D6 | First real-time technique | **Raster first**, ray-traced shadows and reflections as a later tier; the path tracer stays the reference |
 | D7 | Game code language at the start | **Rust**, with the C ABI for `ludus-scene`; scripting later |
 | D8 | GPU-side scene kernel (§5.5) | **Stage 1 now** (event-driven passes over an edit ring); **stage 2** (resident kernel put to sleep and woken by the driver) built and measured once CWSR is armed |
+| D9 | Where animation is sampled | **In the game process**: the game sends a finished pose per character per frame; sampling in the worker (clip, time, weights) is a later crowd path and leaves pose records valid |
+| D10 | The animation code | **Our own sampler and blender** in `ludus` on `glam`; `bevy_animation` would bring Bevy's asset and reflection crates |
+| D11 | Order of M5 | Driver check, **batches**, skins and poses, animation, particles, the custom stage last |

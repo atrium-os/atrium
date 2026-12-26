@@ -1766,11 +1766,6 @@ mod hw {
                 if mip >= t.mip_levels.max(1) {
                     return Err(format!("{role} attachment view {raw} starts at mip {mip}, past its image's"));
                 }
-                if t.tiled_64kb {
-                    return Err(format!(
-                        "{role} attachment view {raw} starts at mip {mip} of a tiled image: only a linear image's mips are drawn into"
-                    ));
-                }
                 if !target::is_gfx10() {
                     return Err(format!(
                         "{role} attachment view {raw} starts at mip {mip}: drawing into a mip above 0 is done on gfx1036 only"
@@ -3210,14 +3205,15 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target write layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode))
+                    let (mip_w, mip_h) = t.mip_extent(mip_level)?;
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode, (mip_level, t.mip_levels.max(1)), (mip_w, mip_h)))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode)) = tiled_plane {
-                if dst_x.checked_add(w).is_none_or(|e| e > t_w)
-                    || dst_y.checked_add(h).is_none_or(|e| e > t_h)
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode, mip, (mip_w, mip_h))) = tiled_plane {
+                if dst_x.checked_add(w).is_none_or(|e| e > mip_w)
+                    || dst_y.checked_add(h).is_none_or(|e| e > mip_h)
                 {
                     return Err("target write subrect out of bounds".into());
                 }
@@ -3260,6 +3256,7 @@ mod hw {
                     surface_bytes,
                     dcc,
                     sw_mode,
+                    mip,
                     dst_x,
                     dst_y,
                     w,
@@ -3411,14 +3408,15 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target read layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode))
+                    let (mip_w, mip_h) = t.mip_extent(mip_level)?;
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode, (mip_level, t.mip_levels.max(1)), (mip_w, mip_h)))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode)) = tiled_plane {
-                if src_x.checked_add(w).is_none_or(|e| e > t_w)
-                    || src_y.checked_add(h).is_none_or(|e| e > t_h)
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode, mip, (mip_w, mip_h))) = tiled_plane {
+                if src_x.checked_add(w).is_none_or(|e| e > mip_w)
+                    || src_y.checked_add(h).is_none_or(|e| e > mip_h)
                 {
                     return Err("target read subrect out of bounds".into());
                 }
@@ -3434,6 +3432,7 @@ mod hw {
                     surface_bytes,
                     dcc,
                     sw_mode,
+                    mip,
                     src_x,
                     src_y,
                     w,
@@ -3563,12 +3562,13 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target clear layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, bpp, t.layout.one_layer_bytes, t.dcc))
+                    let (mip_w, mip_h) = t.mip_extent(mip_level)?;
+                    Some((layer_va, mip_w, mip_h, bpp, t.layout.one_layer_bytes, t.dcc, t.mip_levels))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, bpp, layer_bytes, dcc)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, bpp, layer_bytes, dcc, mip_levels)) = tiled_plane {
                 if pixel.len() != bpp as usize {
                     return Err("clear pixel byte size mismatch".into());
                 }
@@ -3577,7 +3577,9 @@ mod hw {
                 {
                     return Err("clear rect out of bounds".into());
                 }
-                if !dcc && x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 {
+                // A fill of the layer's bytes covers every mip: only for a
+                // whole one-mip image.
+                if !dcc && x == 0 && y == 0 && w == t_w && h == t_h && mip_levels <= 1 {
                     let uniform_word = match bpp {
                         8 if pixel[..4] == pixel[4..8] => {
                             Some(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]))
@@ -3893,6 +3895,7 @@ mod hw {
                 layer_bytes,
                 false,
                 SW_MODE_64KB_2D,
+                (0, 1),
                 x,
                 y,
                 w,
@@ -3959,6 +3962,7 @@ mod hw {
                 layer_bytes,
                 false,
                 SW_MODE_64KB_2D,
+                (0, 1),
                 x,
                 y,
                 w,
@@ -4043,6 +4047,7 @@ mod hw {
                 layer_bytes,
                 false,
                 SW_MODE_64KB_2D,
+                (0, 1),
                 x,
                 y,
                 w,
@@ -4068,6 +4073,9 @@ mod hw {
                     t.samples,
                     id.raw()
                 ));
+            }
+            if t.tiled_64kb {
+                return Err(format!("subresource CPU fill on tiled target {}: its texels are swizzled", id.raw()));
             }
             let (sub_off, dst_pitch_u32, mip_w, mip_h) = image_subresource_offset(
                 &t.layout,
@@ -4670,6 +4678,9 @@ mod hw {
             surface_bytes: u64,
             dcc: bool,
             sw_mode: u32,
+            // (mip, mip count): a tiled image's levels are placed by the
+            // hardware from mip 0's extent and the count.
+            mip: (u32, u32),
             x: u32,
             y: u32,
             w: u32,
@@ -4742,9 +4753,9 @@ mod hw {
                 pitch_bytes: 0,
                 format: fmt,
                 view_type: ImageViewType::Tex2D,
-                base_level: 0,
-                last_level: 0,
-                mip_levels: 1,
+                base_level: mip.0,
+                last_level: mip.0,
+                mip_levels: mip.1,
                 array_layers: 1,
                 base_array_layer: 0,
                 byte_size: Some(surface_bytes),
@@ -4815,6 +4826,7 @@ mod hw {
             surface_bytes: u64,
             dcc: bool,
             sw_mode: u32,
+            mip: (u32, u32),
             src_x: u32,
             src_y: u32,
             w: u32,
@@ -4830,6 +4842,7 @@ mod hw {
                 surface_bytes,
                 dcc,
                 sw_mode,
+                mip,
                 src_x,
                 src_y,
                 w,
@@ -4868,6 +4881,7 @@ mod hw {
             surface_bytes: u64,
             dcc: bool,
             sw_mode: u32,
+            mip: (u32, u32),
             dst_x: u32,
             dst_y: u32,
             w: u32,
@@ -4919,6 +4933,7 @@ mod hw {
                 surface_bytes,
                 dcc,
                 sw_mode,
+                mip,
                 dst_x,
                 dst_y,
                 w,
@@ -6084,7 +6099,16 @@ mod hw {
                     };
                     let layer = rp.layer()?;
                     let mip = rp.base_mip;
-                    let (att_va, att_w, att_h, mip_pitch) = if mip != 0 {
+                    let (att_va, att_w, att_h, mip_pitch) = if t.tiled_64kb && t.mip_levels > 1 {
+                        // A tiled image's mips: the CB takes the image's
+                        // address, mip 0's extent and the mip count, and
+                        // places the level itself (one layer: tiled images
+                        // with mips have one).
+                        if t.array_layers != 1 || layer != 0 {
+                            return Err(format!("colour attachment {} is a layered tiled image with mips", cid.raw()));
+                        }
+                        (t.gpu_va(), t.width, t.height, 0)
+                    } else if mip != 0 {
                         // A linear image's mip: its own rows, at its own
                         // offset, the level's extent as laid out (each side
                         // shifted down, rounded up). The gfx10 CB has no
@@ -6092,7 +6116,7 @@ mod hw {
                         // which must then give the level's pitch; the GFX12
                         // one takes any 256-byte multiple.
                         if t.tiled_64kb {
-                            return Err(format!("colour attachment {} mip {mip} of a tiled image", cid.raw()));
+                            return Err(format!("colour attachment {} mip {mip} of a one-mip tiled image", cid.raw()));
                         }
                         let (sub_off, w, h, pitch) = super::super::direct_wave_a::gfx10_colour_mip_rows(
                             &t.layout,
@@ -6144,6 +6168,8 @@ mod hw {
                         sample_count: t.samples,
                         tiled_64kb: t.tiled_64kb,
                         dcc: t.dcc,
+                        mip_level: if t.tiled_64kb { mip } else { 0 },
+                        mip_levels: if t.tiled_64kb { t.mip_levels.max(1) } else { 1 },
                     });
                 }
                 let depth_att = if let Some(did) = rp.depth_id {
@@ -9304,7 +9330,29 @@ mod hw {
                             }
                             _ => None,
                         };
-                        if let Some(word) = if dcc { None } else { dma_word } {
+                        if tiled_64kb && mip_levels > 1 {
+                            // A tiled image's mips are placed by the
+                            // hardware: each is cleared through its own view.
+                            flush_compute(
+                                st,
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut comp_flushed,
+                                &mut comp_wrote_image,
+                                &mut pending_compute_queries,
+                            )?;
+                            for r in &resolved {
+                                for mip in r.base_mip..r.mip_end {
+                                    let &(mw, mh) = layout
+                                        .mip_extents
+                                        .get(mip as usize)
+                                        .ok_or("ClearColorImage mip past the image's")?;
+                                    for layer in r.base_layer..r.layer_end {
+                                        st.fill_target_subresource_rect_bytes(iid, mip, layer, 0, 0, mw, mh, &pix)?;
+                                    }
+                                }
+                            }
+                        } else if let Some(word) = if dcc { None } else { dma_word } {
                             if samples == 4 || tiled_64kb {
                                 if logical_bytes >= 4 && logical_bytes % 4 == 0 {
                                     comp_blob.acquire_all();
@@ -12516,6 +12564,17 @@ mod hw {
                 req.usage,
                 footprint_sw_mode
             );
+            if tiled_64kb && req.mip_levels > 1 {
+                log::info!(
+                    "image {} {}x{} with {} mips: tiled, swizzle {}, a {}-byte chain",
+                    id.raw(),
+                    req.width,
+                    req.height,
+                    req.mip_levels,
+                    footprint_sw_mode,
+                    footprint.layout.total_bytes
+                );
+            }
             let layout = footprint.layout;
             let logical_bytes = layout.total_bytes;
             let alloc_sz = footprint.alloc_bytes;

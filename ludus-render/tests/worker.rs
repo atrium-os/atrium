@@ -16,19 +16,13 @@ use fresco_3d::{
 use fresco_protocol::{control, SceneNodeSetPayload, CLASS_DISPLAY};
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config, STATS};
-use ludus_render::{Renderer, Shaders};
+use ludus_render::Renderer;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 360;
 const MODELS: u32 = 20;
 const FRAMES: u64 = 300;
 
-fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
-    bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
-}
 
 struct Store(std::path::PathBuf);
 impl Store {
@@ -132,10 +126,10 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
     let assets = Assets::new(std::fs::File::open(&store.0).unwrap().into());
     let (last_tx, last_rx) = mpsc::channel();
     let served = std::thread::spawn(move || {
-        let (vertex, fragment, shadow) = (spirv("scene.vert"), spirv("scene.frag"), spirv("shadow.vert"));
+        let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders")))
+            .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
         let device = Vulkan::new(WIDTH as u32, HEIGHT as u32).expect("a Vulkan adapter");
-        let shaders =
-            Shaders { scene_vertex: &vertex, scene_fragment: &fragment, shadow_vertex: &shadow };
+        let shaders = files.shaders();
         let mut renderer = Renderer::new(device, &shaders, 4096).unwrap();
         let mut last = None;
         let config = Config { token, generation: 3, grant: 1 << 20, assets: Some(assets) };
@@ -227,6 +221,8 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
         triangles: vec![[0, 1, 2], [0, 2, 3]],
         normals: Vec::new(),
         uvs: uvs.to_vec(),
+        skin: Vec::new(),
+        joints: 0,
     };
     let (quad, texture) = (
         std::sync::Arc::new(quad),
@@ -240,6 +236,8 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
                 surface: fresco_3d::PhysicalSurfaceParams { mesh: 1, reflectance: [0.9; 3] },
                 world_from_mesh: Some(placement(i, FRAMES - 1)),
                 texture: Some(texture.clone()),
+                batch: None,
+                pose: None,
             })
             .collect(),
         camera: camera(),

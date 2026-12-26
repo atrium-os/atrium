@@ -146,7 +146,20 @@ mode=0
     install -d -o root -g wheel -m 0755 /etc/atrium/services.d
     install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
 }
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode))
+# A pile of crates in the big play (LUDUS_GATE_BIG_CRATES=N with
+# LUDUS_GATE_BIG_PLAY) is one more check: a batch drawn on the GPU.
+pile=0
+case ${LUDUS_GATE_BIG_CRATES:-} in
+'') ;;
+*[!0-9]* | 0* | ??????*) gate_abort "LUDUS_GATE_BIG_CRATES takes 1 to 10000, not $LUDUS_GATE_BIG_CRATES" ;;
+*)
+    [ "$LUDUS_GATE_BIG_CRATES" -le 10000 ] || gate_abort "LUDUS_GATE_BIG_CRATES takes 1 to 10000, not $LUDUS_GATE_BIG_CRATES"
+    [ "$igpu" = 1 ] && [ -n "${LUDUS_GATE_BIG_PLAY:-}" ] ||
+        gate_abort "LUDUS_GATE_BIG_CRATES needs the iGPU stage and LUDUS_GATE_BIG_PLAY"
+    pile=1
+    ;;
+esac
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -871,6 +884,7 @@ if [ "$launch" = 1 ]; then
         cp -R bundle/assets "$tree/assets"
         install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
         printf '%s %s 0 0\n' "${big%x*}" "${big#*x}" >"$tree/window"
+        [ "$pile" = 0 ] || printf '%s\n' "$LUDUS_GATE_BIG_CRATES" >"$tree/crates"
         awk 'BEGIN { for (f = 60; f + 240 <= 600; f += 240) {
                  print f, "press right"; print f + 120, "release right"
                  print f + 120, "press left"; print f + 240, "release left" }
@@ -1340,7 +1354,14 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
             timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
         echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
-        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        if [ "$pile" = 1 ]; then
+            # The pile fell as rows of one batch, on the GPU, and the last
+            # version committed was shown: every crate's row was sent again
+            # at least ten times while it fell.
+            check "a pile of $LUDUS_GATE_BIG_CRATES crates is drawn as one batch on the GPU" "0 1 $LUDUS_GATE_BIG_CRATES 1 1" \
+                "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk -v want="$LUDUS_GATE_BIG_CRATES" '$1 == "crates" { n = $2 } $1 == "rows" { r = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print n + 0, (r >= 10 * want) + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
+        fi
         # Its worker says its timings as it ends, in limend's log.
         waited=0
         while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do

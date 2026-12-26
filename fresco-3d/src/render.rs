@@ -340,7 +340,11 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
     for (placement, placed) in (first..).zip(&snapshot.geometry) {
         let g = &placed.geometry;
         let at = |i: u32| -> Option<V> {
-            let [x, y, z] = *g.positions.get(i as usize)?;
+            // A pose moves the vertex first, by the published rule.
+            let [x, y, z] = match &placed.pose {
+                Some((_, pose)) => g.posed(i as usize, &pose.joints)?,
+                None => *g.positions.get(i as usize)?,
+            };
             Some(match &placed.world_from_mesh {
                 Some(rows) => rows.map(|[a, b, c, d]| a * x + b * y + c * z + d),
                 None => [x, y, z],

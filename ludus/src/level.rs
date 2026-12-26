@@ -7,7 +7,7 @@ use ludus_scene::index::{self, Index};
 use ludus_scene::{Environment, Scene, Sun};
 
 use crate::physics::Physics;
-use crate::{placement, Drawn, View};
+use crate::{joint_rows, placement, Drawn, Rig, View};
 
 pub struct Level;
 
@@ -18,7 +18,8 @@ fn at_index<T>(entries: &[T], at: u32) -> Option<&T> {
 impl Level {
     /// Name every asset of `index` to the worker, place every model, and
     /// spawn an entity for each with its `Transform`, its name if it has
-    /// one, and its body if it has one. Nothing is committed here.
+    /// one, and its body if it has one. A model under a skin gets a pose
+    /// of its own, at rest, and a [`Rig`]. Nothing is committed here.
     pub(crate) fn build(
         index: &Index,
         scene: &mut Scene,
@@ -56,6 +57,7 @@ impl Level {
             scene.set_camera(&view.camera())?;
             world.insert_resource(view);
         }
+        let skins: Vec<std::sync::Arc<index::Skin>> = index.skins.iter().cloned().map(std::sync::Arc::new).collect();
         for model in &index.models {
             let (Some(geometry), Some(material)) =
                 (at_index(&geometries, model.geometry), at_index(&materials, model.material))
@@ -67,8 +69,18 @@ impl Level {
                 rotation: Quat::from_array(model.rotation),
                 scale: Vec3::from(model.scale),
             };
-            let drawn = scene.model(*geometry, *material, placement(&transform))?;
-            let mut entity = world.spawn((transform, Drawn::new(drawn, &transform)));
+            let mut entity = match model.skin {
+                None => {
+                    let drawn = scene.model(*geometry, *material, placement(&transform))?;
+                    world.spawn((transform, Drawn::new(drawn, &transform)))
+                }
+                Some(skin) => {
+                    let skin = at_index(&skins, skin).ok_or(ludus_scene::Error::Protocol(LACKS))?;
+                    let pose = scene.pose(&joint_rows(skin, &[]))?;
+                    let drawn = scene.skinned(*geometry, *material, pose, placement(&transform))?;
+                    world.spawn((transform, Rig::new(drawn, pose, skin.clone(), &transform)))
+                }
+            };
             if !model.name.is_empty() {
                 entity.insert(Name::new(model.name.clone()));
             }

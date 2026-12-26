@@ -1,5 +1,6 @@
-//! The cooker against the yard fixture (written by `fixtures/make-yard.py`,
-//! which needs `python3`) and against small scenes built here.
+//! The cooker against the yard and arm fixtures (written by
+//! `fixtures/make-yard.py` and `make-arm.py`, which need `python3`) and
+//! against small scenes built here.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -219,4 +220,123 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     }
     let why = refused(attempt(&|doc| doc["buffers"][0]["uri"] = json!("data:application/octet-stream;base64,AAAA")));
     assert!(why.contains("shorter than the scene says"), "{why}");
+}
+
+fn arm(dir: &Path) -> PathBuf {
+    let script = format!("{}/fixtures/make-arm.py", env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new("python3").arg(script).arg(dir).status().expect("python3");
+    assert!(status.success());
+    dir.join("arm.gltf")
+}
+
+#[test]
+fn a_skin_cooks_to_joints_in_order_and_a_mesh_that_rests_where_it_was_drawn() {
+    let dir = Dir::new("arm");
+    let source = arm(&dir.0);
+    let report = cook(&source, &dir.0.join("out"), &Options::default()).unwrap();
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let index = &report.index;
+    assert_eq!(Index::decode(&std::fs::read(dir.0.join("out/scene.ludus")).unwrap()).unwrap(), *index);
+
+    // The skin listed hand, lower, upper: cooked, each parent comes first,
+    // and the nodes that are no joints are folded into the joint below.
+    let joints = &index.skins[0].joints;
+    let names: Vec<&str> = joints.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(names, ["upper", "lower", "hand"]);
+    assert_eq!(joints.iter().map(|j| j.parent).collect::<Vec<_>>(), [None, Some(0), Some(1)]);
+    for (joint, (at, rests)) in joints.iter().zip([([0., 1., 0.], 0.0), ([1.2, 0., 0.], 1.2), ([0.8, 0., 0.], 2.0)]) {
+        assert!(close(&joint.translation, &at), "{}: {:?}", joint.name, joint.translation);
+        assert!(close(&joint.rotation, &[0., 0., 0., 1.]) && close(&joint.scale, &[1.; 3]));
+        let bind = [[1., 0., 0., -rests], [0., 1., 0., -1.], [0., 0., 1., 0.]];
+        assert!(joint.inverse_bind.iter().zip(&bind).all(|(a, b)| close(a, b)), "{}: {:?}", joint.name, joint.inverse_bind);
+    }
+
+    // The model is under the skin, and its node's own placement is gone.
+    assert_eq!(index.models.len(), 1);
+    let model = &index.models[0];
+    assert_eq!((model.name.as_str(), model.skin, model.body), ("arm", Some(0), Body::None));
+    assert!(close(&model.translation, &[0.; 3]) && close(&model.scale, &[1.; 3]));
+
+    // Its mesh is format 2 and reads back with a skin that names the
+    // cooked joints: the shoulder end all joint 0, the far end all joint 2,
+    // the elbow shared, and every vertex's weights 255 in all.
+    let hash = index.geometries[model.geometry as usize];
+    let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let blob = std::fs::read(dir.0.join("out/assets").join(name)).unwrap();
+    assert_eq!(blob[8], 2);
+    let mesh = fresco_3d::Geometry::from_cooked(&blob, hash).unwrap();
+    assert_eq!((mesh.positions.len(), mesh.skin.len(), mesh.joints), (100, 100, 3));
+    assert_eq!(mesh.skin[0], [0, 0, 0, 0, 255, 0, 0, 0]);
+    assert_eq!(mesh.skin[99], [2, 0, 0, 0, 255, 0, 0, 0]);
+    // x = 1.2: the elbow's blend is half way. 127.5 each: the odd 255th
+    // goes to the joint the vertex names first.
+    assert_eq!(mesh.skin[12 * 4], [0, 1, 0, 0, 128, 127, 0, 0]);
+    assert!(mesh.skin.iter().all(|s| s[4..].iter().map(|w| u32::from(*w)).sum::<u32>() == 255));
+
+    // At rest each joint's rows are its place in the scene times its
+    // inverse bind, which is no move at all: the mesh rests where its
+    // author drew it. With the elbow turned a right angle about z the hand
+    // end, 1.2 m along x from the elbow, stands 1.2 m above it.
+    let rows = |turn: glam::Quat| {
+        let mut world: Vec<glam::Mat4> = Vec::new();
+        for (at, joint) in joints.iter().enumerate() {
+            let rotation = if at == 1 { turn } else { glam::Quat::from_array(joint.rotation) };
+            let local =
+                glam::Mat4::from_scale_rotation_translation(joint.scale.into(), rotation, joint.translation.into());
+            world.push(joint.parent.map_or(local, |p| world[p as usize] * local));
+        }
+        world
+            .iter()
+            .zip(joints)
+            .map(|(world, joint)| {
+                let b = &joint.inverse_bind;
+                let bind = glam::Mat4::from_cols_array_2d(&[b[0], b[1], b[2], [0., 0., 0., 1.]]).transpose();
+                let m = (*world * bind).transpose().to_cols_array_2d();
+                [m[0], m[1], m[2]]
+            })
+            .collect::<Vec<fresco_3d::Joint>>()
+    };
+    let rest = rows(glam::Quat::IDENTITY);
+    for at in 0..mesh.positions.len() {
+        assert!(close(&mesh.posed(at, &rest).unwrap(), &mesh.positions[at]), "vertex {at} moved at rest");
+    }
+    let bent = rows(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+    assert!(close(&mesh.posed(0, &bent).unwrap(), &mesh.positions[0]));
+    // The last ring's first corner rests at (2.4, 0.85, -0.15).
+    assert!(close(&mesh.posed(96, &bent).unwrap(), &[1.2 + 0.15, 1.0 + 1.2, -0.15]), "{:?}", mesh.posed(96, &bent));
+
+    // What a skin cannot hold is refused, by name.
+    let mut n = 0;
+    let mut attempt = |edit: &dyn Fn(&mut Value)| {
+        n += 1;
+        let at = dir.0.join(n.to_string());
+        std::fs::create_dir(&at).unwrap();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
+        edit(&mut doc);
+        std::fs::write(at.join("arm.gltf"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        cook(&at.join("arm.gltf"), &at.join("out"), &Options::default()).map(|r| r.index).map_err(|e| e.to_string())
+    };
+    let why = attempt(&|doc| doc["nodes"][5]["extras"] = json!({"ludus": {"body": "fixed", "shape": "box"}})).unwrap_err();
+    assert!(why.contains("a model under a skin has no body"), "{why}");
+    let why = attempt(&|doc| doc["nodes"][2]["matrix"] = json!([1, 0, 0, 0, 0.5, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])).unwrap_err();
+    assert!(why.contains("lower: its placement shears"), "{why}");
+    let why = attempt(&|doc| doc["skins"][0]["joints"] = json!([4, 3])).unwrap_err();
+    assert!(why.contains("2 joints and 3 inverse binds"), "{why}");
+    let why = attempt(&|doc| {
+        doc["skins"][0]["joints"] = json!([4, 3]);
+        doc["skins"][0].as_object_mut().unwrap().remove("inverseBindMatrices");
+    })
+    .unwrap_err();
+    assert!(why.contains("a vertex names a joint its skin lacks"), "{why}");
+    let why = attempt(&|doc| {
+        doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove("WEIGHTS_0");
+    })
+    .unwrap_err();
+    assert!(why.contains("names no joints or no weights"), "{why}");
+    // A skin with no inverse binds is bound where its mesh is drawn.
+    let unbound = attempt(&|doc| {
+        doc["skins"][0].as_object_mut().unwrap().remove("inverseBindMatrices");
+    })
+    .unwrap();
+    assert_eq!(unbound.skins[0].joints[2].inverse_bind, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
 }

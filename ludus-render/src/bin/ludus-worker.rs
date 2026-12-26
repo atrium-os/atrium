@@ -40,22 +40,12 @@ use std::path::Path;
 use ludus_render::display::Display;
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
-use ludus_render::{Renderer, Shaders};
+use ludus_render::Renderer;
 
 fn err(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-fn spirv(dir: &Path, name: &str) -> io::Result<Vec<u32>> {
-    let bytes = std::fs::read(dir.join(name))?;
-    if bytes.len() % 4 != 0 || bytes.len() > 1 << 20 {
-        return Err(err("shader is not SPIR-V"));
-    }
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-        .collect())
-}
 
 /// What a worker is told before it serves: whose it is, how much scene it
 /// may hold, and the title's cooked assets.
@@ -288,16 +278,11 @@ fn main() -> io::Result<()> {
         }
     };
 
-    let shaders = Path::new(need("--shaders")?);
-    let (vertex, fragment, shadow) = (
-        spirv(shaders, "scene.vert.spv")?,
-        spirv(shaders, "scene.frag.spv")?,
-        spirv(shaders, "shadow.vert.spv")?,
-    );
+    let shaders = ludus_render::ShaderFiles::read(Path::new(need("--shaders")?))?;
     let device = Vulkan::new(width, height).map_err(io::Error::other)?;
     let mut renderer = Renderer::new(
         device,
-        &Shaders { scene_vertex: &vertex, scene_fragment: &fragment, shadow_vertex: &shadow },
+        &shaders.shaders(),
         shadow_side,
     )
     .map_err(io::Error::other)?;
