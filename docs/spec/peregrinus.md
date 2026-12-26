@@ -598,11 +598,22 @@ and the 7-Zip half (§10.10) that is R3 for the Windows lane.
 Not checked here: frescod ran headless with the compute renderer, started by the script, not
 as the session's display server; clipboard (tabulad), audio, the worker isolation mode and
 `peregrinus-wrap` were not run on x86-64; the test program is the gate's own small one, not a
-shipped application; `cargo`'s licence audit could not reach its index from the cloud
-container, so the new crate's lock file was compared by hand with the runtime's (version
-bumps of the same crates, plus `ash`, `cc`, `find-msvc-tools`, `zlib-rs`, `tracing`,
-`pin-project-lite`, all MIT, Apache-2.0 or Zlib): run `python3 scripts/licence-audit.py
-peregrinus/peregrinus-launch-static` where the index is reachable.
+shipped application.
+
+Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-launch-static` says
+"1 lockfiles, 98 crate versions, 0 failing, 0 not checked" (2026-12-26). The crate's lock
+file is the runtime's plus `ash`; `peregrinus-pack/tests/engine_manifests_in_step.rs` keeps
+the two dependency lists and lock files in step.
+
+**Open: where the engine lives.** One engine per bundle is safe (the engine is on the app's
+side of the jail, I1) but a fix reaches an app only by repacking. Opifex's shared runtime
+bundles carry shared libraries only (names `lib*.so*`, placed in `usr/lib`, delivered by a
+catalog), so the engine as one shared executable needs that format extended. The other way
+is in Vaahana: keep the engine's per-thread state where a shared object can reach it without
+a relocation (a fixed offset from `%gs`, which the engine already points at the thread block
+it makes for the Windows program; about 30 uses in `rt/native/enter.rs`), after which
+x86-64 uses `libperegrinus.so.1` exactly as arm64 does. Until one is chosen: record the
+engine's revision and hash in each bundle so stale bundles can be listed and repacked.
 
 ## 11. If Columen replaces FreeBSD
 
