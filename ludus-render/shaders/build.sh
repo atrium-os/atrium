@@ -14,7 +14,10 @@ for src in *.vert *.frag; do
     # for a batch.
     case $src in scene.frag)
         "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -o scene.finish.frag.spv "$src"
-        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DROWS -o scene.finish.rows.frag.spv "$src" ;;
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DROWS -o scene.finish.rows.frag.spv "$src"
+        # And for a finish that names no texture, which reads none.
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -o scene.finish.bare.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -DROWS -o scene.finish.bare.rows.frag.spv "$src" ;;
     esac
     # The same vertex stage for a skinned mesh: each vertex moved by its joints.
     case $src in *.vert)

@@ -2701,6 +2701,14 @@ renderer, the cooker, the game API and texture levels.
   known; step 7's closing run measures it in three boots, and an
   opaque finish with no textures could take a shorter shader if the
   formula is the cost.
+- **A finish with no texture** (after the run above, for its frame
+  time) is drawn by fragment stages of its own
+  (`scene.finish.bare.frag.spv` and its batch form, 16 shader files in
+  all) that read no texture and work out no level: each of the five
+  would have read white. The picture is the same: the fixture's
+  surfaces without textures and with a white texel in every place are
+  0 pixels apart on llvmpipe, 65 of 322,536 off the reference either
+  way. Not yet timed on the iGPU.
 - **Not held to the formula:** the path tracer (`frame_at`, the picture
   of a worker without a device) traces a finish as the plain surface of
   its base colour.

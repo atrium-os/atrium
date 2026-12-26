@@ -1996,6 +1996,65 @@ fn a_finishs_textures_far_off_are_read_at_their_smaller_levels_as_the_reference_
 }
 
 #[test]
+fn a_finish_that_names_no_texture_is_drawn_as_one_whose_textures_are_all_white() {
+    let _alone = common::alone();
+    // The fixture's surfaces with their numbers and no texture at all,
+    // and the same with a white texel in every place: one picture.
+    let mut bare = finished_scene();
+    for placed in &mut bare.geometry {
+        placed.texture = None;
+        if let Some(finish) = &mut placed.finish {
+            finish.metallic_roughness = None;
+            finish.normal = None;
+            finish.occlusion = None;
+            finish.emissive_texture = None;
+            finish.metallic = 0.7;
+            finish.roughness = 0.35;
+            finish.emissive = [0.1, 0.05, 0.0];
+        }
+    }
+    let white = Arc::new(Texture { width: 1, height: 1, rgba: vec![255; 4], asset: [0; 32] });
+    let mut whites = take(&bare);
+    for placed in &mut whites.geometry {
+        placed.texture = Some(white.clone());
+        if let Some(finish) = &mut placed.finish {
+            finish.metallic_roughness = Some(white.clone());
+            finish.occlusion = Some(white.clone());
+            finish.emissive_texture = Some(white.clone());
+        }
+    }
+    let mut renderer = renderer();
+    let frame = renderer.render(&bare).unwrap();
+    drop(renderer);
+    let mut renderer = self::renderer();
+    let textured = renderer.render(&whites).unwrap();
+    drop(renderer);
+    // The bare one sent no texel; the other its white ones, in each
+    // reading they have.
+    assert!(textured.uploaded_bytes >= frame.uploaded_bytes + 8, "{} and {}", textured.uploaded_bytes, frame.uploaded_bytes);
+    let (compared, wrong) = finish_lighting(&frame, &bare, &bare);
+    let (_, wrong_textured) = finish_lighting(&textured, &whites, &whites);
+    let sun = bare.sun.as_ref().unwrap();
+    let scale = (0..3).map(|c| bare.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let apart = (0..frame.colour.len())
+        .filter(|&i| frame.visibility[i].is_some() && frame.visibility[i].map(|s| s.0) == textured.visibility[i].map(|s| s.0))
+        .filter(|&i| (0..3).any(|c| (frame.colour[i][c] - textured.colour[i][c]).abs() > LIGHT_ERROR * (scale + textured.colour[i][c].abs())))
+        .count();
+    // And the plain material's picture is another.
+    let mut plain = take(&bare);
+    plain.geometry.iter_mut().for_each(|placed| placed.finish = None);
+    let unlike = finish_lighting(&frame, &bare, &plain).1;
+    common::say(&format!(
+        "a finish with no texture: {compared} px compared, {wrong} differ; with white textures {wrong_textured} differ; the two frames {apart} apart; {unlike} unlike the plain material's"
+    ));
+    assert!(compared > WIDTH * HEIGHT / 4, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    assert!(wrong_textured as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong_textured} of {compared} pixels differ with white textures");
+    assert!(apart as f64 <= LIGHT_TOLERATED * compared as f64, "{apart} of {compared} pixels apart");
+    assert!(unlike as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "the finish went unnoticed");
+}
+
+#[test]
 fn a_texture_whose_levels_are_not_its_halves_is_refused() {
     let _alone = common::alone();
     let mut renderer = renderer();

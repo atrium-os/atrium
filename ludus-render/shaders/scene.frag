@@ -189,6 +189,15 @@ void main() {
     id += instance;
 #endif
 #ifdef FINISH
+#ifdef BARE
+    // A finish that names no texture: every texture would read white,
+    // so none is read and no level is worked out.
+    vec3 colour_here = reflectance;
+    float metallic = m.numbers.x;
+    float roughness = m.numbers.y;
+    float open = 1.0;
+    vec3 glowing = m.emissive.rgb;
+#else
     // How the coordinates change to the next pixel across and down.
     vec2 sx = dFdx(st);
     vec2 sy = dFdy(st);
@@ -227,12 +236,14 @@ void main() {
             }
         }
     }
-    vec3 to_eye = -normalize(rel);
     float open = 1.0 + m.numbers.w * (levelled(opening, st, sx, sy).r - 1.0);
+    vec3 glowing = m.emissive.rgb * levelled(glow, st, sx, sy).rgb;
+#endif
+    vec3 to_eye = -normalize(rel);
     vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
     // The frame's sun is already divided by pi, for the plain surface.
     sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
-    sent += m.emissive.rgb * levelled(glow, st, sx, sy).rgb;
+    sent += glowing;
     vec4 lit = vec4(sent, 1.0);
 #elif defined(SURFACE)
     vec4 lit = vec4(surface(Surface(reflectance * textureLod(base, st, 0.0).rgb, n, st, light), o.own), 1.0);

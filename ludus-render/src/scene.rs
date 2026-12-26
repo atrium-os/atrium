@@ -37,10 +37,13 @@ pub struct Shaders<'a> {
     /// (also under a skin) and for a batch.
     pub scene_finish_fragment: &'a [u32],
     pub scene_finish_rows_fragment: &'a [u32],
+    /// The finish stages for a finish that names no texture.
+    pub scene_finish_bare_fragment: &'a [u32],
+    pub scene_finish_bare_rows_fragment: &'a [u32],
 }
 
 /// The fourteen stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 14]);
+pub struct ShaderFiles([Vec<u32>; 16]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
@@ -61,8 +64,10 @@ impl ShaderFiles {
             "show.frag.spv",
             "scene.finish.frag.spv",
             "scene.finish.rows.frag.spv",
+            "scene.finish.bare.frag.spv",
+            "scene.finish.bare.rows.frag.spv",
         ];
-        let mut words: [Vec<u32>; 14] = Default::default();
+        let mut words: [Vec<u32>; 16] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
             let path = dir.join(name);
             let bytes = std::fs::read(&path)
@@ -76,7 +81,7 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment] =
             &self.0;
         Shaders {
             scene_vertex,
@@ -93,6 +98,8 @@ impl ShaderFiles {
             show_fragment,
             scene_finish_fragment,
             scene_finish_rows_fragment,
+            scene_finish_bare_fragment,
+            scene_finish_bare_rows_fragment,
         }
     }
 }
@@ -251,10 +258,12 @@ pub struct Renderer<D: Device> {
     textures: HashMap<(usize, Reading), (Arc<Texture>, TextureId, u64)>,
     /// The stages a finish's pipelines are made of when a scene first has
     /// one: the scene's vertex stage for a batch and under a skin, then
-    /// the two finish fragment stages.
-    finish_stages: [Vec<u32>; 4],
-    /// The pipelines of a finish: alone, for a batch, under a skin.
-    finish: Option<[PipelineId; 3]>,
+    /// the two finish fragment stages, then the two of a finish that
+    /// names no texture.
+    finish_stages: [Vec<u32>; 6],
+    /// The pipelines of a finish: alone, for a batch, under a skin; for
+    /// a finish with a texture, then for one with none.
+    finish: [Option<[PipelineId; 3]>; 2],
     /// The groups of textures finishes are drawn with, by their members,
     /// and the frame each was last drawn in.
     groups: HashMap<[Option<TextureId>; 5], (TextureId, u64)>,
@@ -812,8 +821,10 @@ impl<D: Device> Renderer<D> {
                 shaders.scene_skin_vertex.to_vec(),
                 shaders.scene_finish_fragment.to_vec(),
                 shaders.scene_finish_rows_fragment.to_vec(),
+                shaders.scene_finish_bare_fragment.to_vec(),
+                shaders.scene_finish_bare_rows_fragment.to_vec(),
             ],
-            finish: None,
+            finish: [None; 2],
             groups: HashMap::new(),
             finishes: HashMap::new(),
             frame: 0,
@@ -1082,11 +1093,19 @@ impl<D: Device> Renderer<D> {
         base: Option<&Arc<Texture>>,
         finish: &fresco_3d::Finish,
         uploaded: &mut u64,
-    ) -> Result<([PipelineId; 3], TextureId, BufferId)> {
-        let pipelines = match self.finish {
+    ) -> Result<([PipelineId; 3], Option<TextureId>, BufferId)> {
+        // A finish that names no texture is drawn by stages that read
+        // none: the same picture, since each would have read white.
+        let bare = base.is_none()
+            && finish.metallic_roughness.is_none()
+            && finish.normal.is_none()
+            && finish.occlusion.is_none()
+            && finish.emissive_texture.is_none();
+        let pipelines = match self.finish[usize::from(bare)] {
             Some(pipelines) => pipelines,
             None => {
-                let [rows_vertex, skin_vertex, fragment, rows_fragment] = &self.finish_stages;
+                let [rows_vertex, skin_vertex, textured, textured_rows, bare_fragment, bare_rows] = &self.finish_stages;
+                let (fragment, rows_fragment) = if bare { (bare_fragment, bare_rows) } else { (textured, textured_rows) };
                 let stages = [
                     (&self.scene_vertex, fragment, false, None, VERTEX_STRIDE),
                     (rows_vertex, rows_fragment, true, None, VERTEX_STRIDE),
@@ -1109,7 +1128,7 @@ impl<D: Device> Renderer<D> {
                         show: false,
                     })?;
                 }
-                self.finish = Some(made);
+                self.finish[usize::from(bare)] = Some(made);
                 made
             }
         };
@@ -1127,14 +1146,15 @@ impl<D: Device> Renderer<D> {
             }
         }
         let group = match self.groups.get_mut(&members) {
+            _ if bare => None,
             Some((group, seen)) => {
                 *seen = self.frame;
-                *group
+                Some(*group)
             }
             None => {
                 let group = self.device.create_texture_group(members)?;
                 self.groups.insert(members, (group, self.frame));
-                group
+                Some(group)
             }
         };
         let numbers = [
@@ -1485,7 +1505,7 @@ impl<D: Device> Renderer<D> {
                         indices: *indices,
                         index_count: *index_count,
                         constants: constants(&clip, if unit.rows.is_some() { &IDENTITY } else { &placed[unit.first].3 }, eye, *reflectance, id),
-                        texture: Some(group),
+                        texture: group,
                         pipeline: Some(match (unit.rows, unit.joints) {
                             (Some(_), _) => rows,
                             (None, Some(_)) => skin,
@@ -1759,6 +1779,8 @@ mod tests {
             show_fragment: &[],
             scene_finish_fragment: &[],
             scene_finish_rows_fragment: &[],
+            scene_finish_bare_fragment: &[],
+            scene_finish_bare_rows_fragment: &[],
         };
         let snapshot = Snapshot {
             surfaces: Vec::new(),
@@ -1823,6 +1845,8 @@ mod tests {
             show_fragment: &[],
             scene_finish_fragment: &[],
             scene_finish_rows_fragment: &[],
+            scene_finish_bare_fragment: &[],
+            scene_finish_bare_rows_fragment: &[],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {

@@ -124,6 +124,7 @@ ran "a material with a finish is lit by the published formula, with each texture
     a_textures_levels_are_halves_averaged_by_its_reading_and_read_between_by_their_footprint
     a_finishs_textures_far_off_are_read_at_their_smaller_levels_as_the_reference_reads_them
     a_texture_whose_levels_are_not_its_halves_is_refused
+    a_finish_that_names_no_texture_is_drawn_as_one_whose_textures_are_all_white
     a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
