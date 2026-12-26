@@ -6,4 +6,6 @@ cd "$(dirname "$0")"
 glslang=${GLSLANG:-glslangValidator}
 for src in *.vert *.frag; do
     "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
+    # The same stage for a batch: each instance placed by its row.
+    "$glslang" --quiet -V --target-env vulkan1.0 -DROWS -o "${src%.*}.rows.${src##*.}.spv" "$src"
 done

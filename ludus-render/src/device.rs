@@ -40,7 +40,15 @@ pub enum BufferUse {
     Vertex,
     /// 32-bit indices.
     Index,
+    /// Rows read once an instance by a pipeline that takes rows
+    /// ([`ROW_BYTES`] each). The one kind that can be rewritten.
+    Rows,
 }
+
+/// One instance's row: three rows of four floats that place the mesh (a
+/// position p goes to the three dot products with (p, 1)), then a tint of
+/// four bytes, each 0..=255 for 0..=1.
+pub const ROW_BYTES: u32 = 52;
 
 /// The largest block of per-draw constants every backend takes.
 pub const MAX_DRAW_CONSTANTS: usize = 128;
@@ -72,6 +80,19 @@ pub struct PipelineDesc<'a> {
     pub uv_offset: Option<u32>,
     /// Bytes of per-draw constants the stages read.
     pub draw_constants: u32,
+    /// The vertex stage reads an instance's row: its three placing rows at
+    /// locations 2, 3 and 4 and its tint at location 5. Every draw with
+    /// this pipeline names rows.
+    pub rows: bool,
+}
+
+/// The instances of one draw: `count` rows of a [`BufferUse::Rows`] buffer
+/// from row `first`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rows {
+    pub buffer: BufferId,
+    pub first: u32,
+    pub count: u32,
 }
 
 pub struct Draw {
@@ -82,6 +103,12 @@ pub struct Draw {
     pub constants: Vec<u8>,
     /// What a scene pipeline's fragment stage samples; white if `None`.
     pub texture: Option<TextureId>,
+    /// Drawn with this pipeline in place of the pass's; it must be of the
+    /// same kind (scene or shadow).
+    pub pipeline: Option<PipelineId>,
+    /// Drawn once for each row, by a pipeline that takes rows; `None` for
+    /// one that takes none.
+    pub rows: Option<Rows>,
 }
 
 pub struct Pass<'a> {
@@ -102,11 +129,17 @@ pub trait Device {
     fn name(&self) -> String;
     /// Width and height of the target in pixels.
     fn extent(&self) -> (u32, u32);
-    /// The buffer holds `bytes` until it is destroyed: there is no way to
-    /// rewrite one, and an id is never given out twice. The renderer's kept
-    /// shadow map relies on both; an operation that changed a buffer's
-    /// contents would have to change what `Renderer` compares.
+    /// A vertex or index buffer holds `bytes` until it is destroyed, and an
+    /// id is never given out twice. The renderer's kept shadow map relies
+    /// on both. A [`BufferUse::Rows`] buffer is the exception, rewritten by
+    /// [`Device::write_buffer`]: whoever keeps something drawn from rows
+    /// counts their writes.
     fn create_buffer(&mut self, usage: BufferUse, bytes: &[u8]) -> Result<BufferId>;
+    /// Replace the bytes of a [`BufferUse::Rows`] buffer from `offset`.
+    /// The range lies inside the buffer and no pass is outstanding.
+    fn write_buffer(&mut self, _buffer: BufferId, _offset: u64, _bytes: &[u8]) -> Result<()> {
+        Err(Error::Invalid("this device rewrites no buffer"))
+    }
     /// Unknown ids are ignored.
     fn destroy_buffer(&mut self, buffer: BufferId);
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId>;

@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 14
+gate_begin ludus-m1 15
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -72,6 +72,9 @@ ran "the fitted shadow map keeps its size in a turn, moves by texels, and draws 
     what_can_cast_into_the_map_is_drawn_and_nothing_else
     the_maps_radius_holds_through_noise_and_follows_a_real_change
     a_caster_that_runs_out_of_the_window_towards_the_sun_keeps_its_depth"
+ran "a batch's rows are drawn as its placements, follow a rewrite, and are refused where they do not fit" "
+    a_batch_is_drawn_as_its_placements_one_at_a_time_and_follows_its_rows
+    rows_are_refused_where_they_do_not_fit"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

@@ -1608,6 +1608,44 @@ M5.1's parts are each judged by the reference renderer, which already
 traces the full material and any light; M5.2's by fixtures worked by
 hand (a morph at three weights, a two-bone reach, a chain at rest).
 
+### 9.15 M5, step 1 as built: what batches need of a device
+
+The device interface (`ludus-render/src/device.rs`) has what a batch
+draws with, and the Vulkan backend implements it:
+
+- **Rows.** A `BufferUse::Rows` buffer holds 52-byte rows: three rows of
+  four floats that place the mesh, then a four-byte tint. A pipeline made
+  with `rows: true` reads one row an instance (locations 2 to 5, a second
+  vertex binding at instance rate), and a draw names `Rows { buffer,
+  first, count }`. A draw is checked before anything is recorded: rows
+  only for a pipeline that takes them, the range inside the buffer, at
+  least one row.
+- **Rewriting.** `write_buffer` replaces bytes of a rows buffer in place,
+  inside its bounds, and of no other kind of buffer. Vertex and index
+  buffers still never change, which the kept shadow map relies on;
+  whoever keeps something drawn from rows counts their writes.
+- **Two pipelines in a pass.** A draw may name its own pipeline, of the
+  pass's kind, so models and batches share one scene pass and one shadow
+  pass.
+- **Shaders.** The batch stages are the model stages compiled with
+  `-DROWS` (`scene.rows.vert`, `scene.rows.frag`, `shadow.rows.vert`): the
+  row places the vertex in the batch's space, which the draw's constants
+  then treat as a mesh's; the tint multiplies the reflectance; the
+  visibility number is the draw's plus the instance's.
+
+`tests/rows.rs` draws a ground, a raised square that shadows it and four
+small squares twice, as one instanced draw and one placement at a time,
+and requires the same colour and the same visibility number at every
+pixel; then part of the rows, a row rewritten, and both kinds of pipeline
+in one pass; a second test tries each refusal. `ludus-m1-check.sh` counts
+both (15 items).
+
+| Driver | Result |
+|---|---|
+| llvmpipe (cloud container) | Both pass |
+| Atrium's own, CPU backend | Refusals pass. The picture test fails: colours and positions agree, but 1,305 of 65,536 pixels carry the visibility number of the row before or after. Row zero is never wrong and the error is always one, which is what interpolating an integer's bits as a float would give: the backend does not seem to honour `flat` on a varying. With the driver's thread. |
+| Atrium's own, iGPU | Not yet run |
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

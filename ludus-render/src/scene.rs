@@ -430,6 +430,7 @@ impl<D: Device> Renderer<D> {
             vertex_stride: VERTEX_STRIDE,
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
+            rows: false,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
@@ -437,6 +438,7 @@ impl<D: Device> Renderer<D> {
             vertex_stride: VERTEX_STRIDE,
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
+            rows: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
@@ -665,6 +667,8 @@ impl<D: Device> Renderer<D> {
                                 index_count: *index_count,
                                 constants,
                                 texture: None,
+                                pipeline: None,
+                                rows: None,
                             }
                         })
                         .collect(),
@@ -699,6 +703,8 @@ impl<D: Device> Renderer<D> {
                     index_count: *index_count,
                     constants: constants(&clip, rows, eye, *reflectance, id),
                     texture: *texture,
+                    pipeline: None,
+                    rows: None,
                 });
             }
             self.device.render(&Pass {

@@ -8,7 +8,7 @@ use ash::vk;
 
 use crate::device::{
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
-    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS,
+    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, ROW_BYTES,
 };
 
 const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
@@ -62,6 +62,8 @@ struct Pipeline {
     constants: u32,
     /// Depth only, into a shadow target.
     shadow: bool,
+    /// Its vertex stage reads an instance's row.
+    rows: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -963,12 +965,42 @@ impl Vulkan {
                     &[],
                 );
             }
+            let pass_pipeline = pipeline;
+            let mut bound = None;
             for draw in pass.draws {
                 let (Some((vertices, _)), Some((indices, _))) =
                     (self.buffers.get(&draw.vertices.0), self.buffers.get(&draw.indices.0))
                 else {
                     continue;
                 };
+                let pipeline = match draw.pipeline {
+                    None => pass_pipeline,
+                    Some(own) => match self.pipelines.get(&own.0) {
+                        Some(own) => own,
+                        None => continue,
+                    },
+                };
+                if bound != draw.pipeline {
+                    bound = draw.pipeline;
+                    device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
+                    // A layout with other constants keeps no set bound.
+                    if !pipeline.shadow {
+                        device.cmd_bind_descriptor_sets(
+                            commands,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.layout,
+                            0,
+                            &[self.set],
+                            &[],
+                        );
+                    }
+                }
+                let mut instances = (0, 1);
+                if let Some(rows) = draw.rows {
+                    let Some((buffer, _)) = self.buffers.get(&rows.buffer.0) else { continue };
+                    device.cmd_bind_vertex_buffers(commands, 1, &[buffer.buffer], &[0]);
+                    instances = (rows.first, rows.count);
+                }
                 if !pipeline.shadow {
                     let named = draw.texture.map_or(self.white, |t| t.0);
                     let Some(texture) = self.textures.get(&named) else { continue };
@@ -990,7 +1022,7 @@ impl Vulkan {
                     0,
                     &draw.constants,
                 );
-                device.cmd_draw_indexed(commands, draw.index_count, 1, 0, 0, 0);
+                device.cmd_draw_indexed(commands, draw.index_count, instances.1, 0, 0, instances.0);
             }
             device.cmd_end_render_pass(commands);
             if split {
@@ -1117,7 +1149,11 @@ impl Device for Vulkan {
         let flags = match usage {
             BufferUse::Vertex => vk::BufferUsageFlags::VERTEX_BUFFER,
             BufferUse::Index => vk::BufferUsageFlags::INDEX_BUFFER,
+            BufferUse::Rows => vk::BufferUsageFlags::VERTEX_BUFFER,
         };
+        if usage == BufferUse::Rows && bytes.len() % ROW_BYTES as usize != 0 {
+            return Err(Error::Invalid("rows buffer size"));
+        }
         let id = self.id()?;
         let mut buffer = Buffer::default();
         let filled = self.host_buffer(size, flags, &mut buffer).and_then(|()| {
@@ -1140,6 +1176,28 @@ impl Device for Vulkan {
         }
         self.buffers.insert(id, (buffer, usage));
         Ok(BufferId(id))
+    }
+
+    fn write_buffer(&mut self, buffer: BufferId, offset: u64, bytes: &[u8]) -> Result<()> {
+        let Some((buffer, BufferUse::Rows)) = self.buffers.get(&buffer.0) else {
+            return Err(Error::Invalid("not a rows buffer"));
+        };
+        let size = u64::try_from(bytes.len()).map_err(|_| Error::Invalid("write size"))?;
+        if size == 0 || offset.checked_add(size).map_or(true, |end| end > buffer.bytes) {
+            return Err(Error::Invalid("write range"));
+        }
+        // SAFETY: the memory is host-visible, mapped nowhere else, and the
+        // range was checked to lie inside it; every pass is waited for
+        // before `render` returns, so nothing on the device reads it now.
+        unsafe {
+            let mapped = self
+                .device
+                .map_memory(buffer.memory, offset, size, vk::MemoryMapFlags::empty())
+                .map_err(failed("map buffer"))?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+            self.device.unmap_memory(buffer.memory);
+        }
+        Ok(())
     }
 
     fn destroy_buffer(&mut self, buffer: BufferId) {
@@ -1201,11 +1259,25 @@ impl Device for Vulkan {
                             .name(c"main"),
                     ];
                     let stages = if shadow { &stages[..1] } else { &stages[..] };
-                    let bindings = [vk::VertexInputBindingDescription::default()
-                        .binding(0)
-                        .stride(desc.vertex_stride)
-                        .input_rate(vk::VertexInputRate::VERTEX)];
-                    let attributes = [
+                    let bindings = [
+                        vk::VertexInputBindingDescription::default()
+                            .binding(0)
+                            .stride(desc.vertex_stride)
+                            .input_rate(vk::VertexInputRate::VERTEX),
+                        vk::VertexInputBindingDescription::default()
+                            .binding(1)
+                            .stride(ROW_BYTES)
+                            .input_rate(vk::VertexInputRate::INSTANCE),
+                    ];
+                    let bindings = if desc.rows { &bindings[..] } else { &bindings[..1] };
+                    let row = |location: u32, format, offset| {
+                        vk::VertexInputAttributeDescription::default()
+                            .location(location)
+                            .binding(1)
+                            .format(format)
+                            .offset(offset)
+                    };
+                    let mut attributes = vec![
                         vk::VertexInputAttributeDescription::default()
                             .location(0)
                             .binding(0)
@@ -1217,11 +1289,20 @@ impl Device for Vulkan {
                             .format(vk::Format::R32G32_SFLOAT)
                             .offset(desc.uv_offset.unwrap_or(0)),
                     ];
-                    let attributes =
-                        if desc.uv_offset.is_some() { &attributes[..] } else { &attributes[..1] };
+                    if desc.uv_offset.is_none() {
+                        attributes.truncate(1);
+                    }
+                    if desc.rows {
+                        attributes.extend([
+                            row(2, vk::Format::R32G32B32A32_SFLOAT, 0),
+                            row(3, vk::Format::R32G32B32A32_SFLOAT, 16),
+                            row(4, vk::Format::R32G32B32A32_SFLOAT, 32),
+                            row(5, vk::Format::R8G8B8A8_UNORM, 48),
+                        ]);
+                    }
                     let input = vk::PipelineVertexInputStateCreateInfo::default()
-                        .vertex_binding_descriptions(&bindings)
-                        .vertex_attribute_descriptions(attributes);
+                        .vertex_binding_descriptions(bindings)
+                        .vertex_attribute_descriptions(&attributes);
                     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
                     // Set when a pass is recorded: targets differ in size.
@@ -1283,7 +1364,7 @@ impl Device for Vulkan {
             Ok(pipeline) => {
                 self.pipelines.insert(
                     id,
-                    Pipeline { pipeline, layout, constants: desc.draw_constants, shadow },
+                    Pipeline { pipeline, layout, constants: desc.draw_constants, shadow, rows: desc.rows },
                 );
                 Ok(PipelineId(id))
             }
@@ -1436,7 +1517,30 @@ impl Device for Vulkan {
 impl Vulkan {
     /// A draw may name only live buffers of the right kind, an index count
     /// its index buffer holds, and constants of the pipeline's size.
-    fn check(&self, draw: &Draw, pipeline: &Pipeline) -> Result<()> {
+    fn check(&self, draw: &Draw, pass: &Pipeline) -> Result<()> {
+        let pipeline = match draw.pipeline {
+            None => pass,
+            Some(own) => {
+                let own = self.pipelines.get(&own.0).ok_or(Error::Invalid("a draw's pipeline"))?;
+                if own.shadow != pass.shadow {
+                    return Err(Error::Invalid("a draw's pipeline is not of its pass's kind"));
+                }
+                own
+            }
+        };
+        match (pipeline.rows, draw.rows) {
+            (false, None) => {}
+            (true, Some(rows)) => {
+                let Some((buffer, BufferUse::Rows)) = self.buffers.get(&rows.buffer.0) else {
+                    return Err(Error::Invalid("rows buffer"));
+                };
+                let end = u64::from(rows.first) + u64::from(rows.count);
+                if rows.count == 0 || end > buffer.bytes / u64::from(ROW_BYTES) {
+                    return Err(Error::Invalid("rows range"));
+                }
+            }
+            _ => return Err(Error::Invalid("rows for a pipeline that takes none, or none for one that does")),
+        }
         let Some((_, BufferUse::Vertex)) = self.buffers.get(&draw.vertices.0) else {
             return Err(Error::Invalid("vertex buffer"));
         };
