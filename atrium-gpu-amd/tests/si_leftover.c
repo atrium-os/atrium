@@ -61,6 +61,7 @@
  *          but the cores stay owed a clean; with three in 60 s a handover
  *          is refused at once (EIO); past the window the next handover's
  *          clean lands before its queue is let in;
+ *   one:   one ordinary handover (made, its clean landed);
  *   einval: (kenv gfx 0) a graphics queue refused with EINVAL, then a
  *          handover that cleans, x20;
  *   reset: the first handover after a GPU reset (sysctl recover) cleans
@@ -922,6 +923,15 @@ excl_only(const char *mode)
 		n = dev_sysctl("excl_n");
 		check(n == 0, "excl fail: excl_n after it", "%ld, want 0", n);
 		expect_made("excl fail: the next queue");
+	} else if (strcmp(mode, "one") == 0) {
+		/* One ordinary handover: the queue is made and its clean landed. */
+		long c0 = dev_sysctl("cleans"), c1;
+
+		expect_made("excl one: a handover");
+		c1 = dev_sysctl("cleans");
+		check(c1 == c0 + 1, "excl one: its clean landed", "cleans %ld -> "
+		    "%ld (the first since the attach: %s)", c0, c1,
+		    c0 == 0 ? "yes" : "no");
 	} else if (strcmp(mode, "einval") == 0) {
 		/*
 		 * (kenv gfx 0) A real refusal, not the inject: a graphics queue
@@ -1112,7 +1122,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, einval, reset, over, hang, blame or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, one, einval, reset, over, hang, blame or gq\n",
 		    mode);
 		return (2);
 	}
