@@ -332,6 +332,26 @@ and fills the cache as it goes; nothing is wrong, only slower for that run.
 The old model's entries stay until the cache needs room, so putting the old
 card back costs nothing.
 
+**Shown, never silent.** A person should see "compiling shaders", not a
+game that stutters for no reason:
+
+- At launch, if Opifex has not finished an app's compile for the GPU the
+  broker placed it on, Forum shows a launch sheet over the app's window:
+  "Preparing shaders for <GPU>", a progress bar (pipelines done of the
+  pipelines known: the bundle's list plus what earlier runs recorded), and
+  two choices, **Wait** (the default) and **Play now**, which says it may
+  stutter until done.
+- Once the person is waiting, that app's compile jumps the queue and runs
+  in the foreground class on every free core, on battery too: the person
+  asked for it.
+- Play now, or a pipeline nobody knew of (an app with no list, a new level),
+  compiles on first use; the executor counts those and Forum's status bar
+  shows a small "compiling shaders" item while any are running, so a
+  hitch has a visible cause. Each one is added to the app's recorded list,
+  so the next run's launch sheet covers it.
+- Opifex's background compiles show in its own status item (apps and
+  pipelines left), and the person can pause them.
+
 **A shader-compiler change** (an OS update with better optimisation) makes
 every cached entry stale. The executor never runs a stale entry: the key
 includes the compiler version. Opifex recompiles in the background; until
