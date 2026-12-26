@@ -51,6 +51,26 @@ impl RenderPassBuilder {
         self
     }
 
+    /// A pipeline barrier inside the pass (a subpass self-dependency):
+    /// `BREAK_BATCH` closes the binner's batch, so no later draw's pixels
+    /// in one bin run before the earlier draws' pixels in the others,
+    /// `PS_PARTIAL_FLUSH` waits for the earlier draws' pixel shaders, and
+    /// `acquire_l1` drops the shader caches so their writes are seen.
+    pub fn gfx10_in_pass_barrier(&mut self) -> Result<&mut Self, &'static str> {
+        if !self.gfx10 {
+            return Err("gfx10_in_pass_barrier is for RDNA2 (gfx1036) only");
+        }
+        if !self.in_render_pass || self.pass_ended {
+            return Err("gfx10_in_pass_barrier requires an active render pass");
+        }
+        const BREAK_BATCH: u32 = 14;
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        self.g.packet(op::EVENT_WRITE, &[BREAK_BATCH]);
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        self.g.0.acquire_l1();
+        Ok(self)
+    }
+
     /// Whether this builder emits GFX10.3 state.
     pub fn is_gfx10(&self) -> bool {
         self.gfx10
@@ -326,7 +346,9 @@ impl RenderPassBuilder {
         // budgets with one RB never exceed the 128x64 floor.
         // Binning off: DISABLE_BINNING_USE_NEW_SC, DISABLE_START_OF_PRIM,
         // FPOVS 63, OPTIMAL_BIN_SELECTION (radv_get_disabled_binning_state).
-        let binner = if self.gfx10_binning {
+        // Binning is single-sample only here: radv's bin-size table picks
+        // smaller bins at 4x, and that has not been checked on gfx1036.
+        let binner = if self.gfx10_binning && desc.sample_count == 1 {
             2 << 4 | 1 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28
         } else {
             2 | 1 << 18 | 63 << 19 | 1 << 27
@@ -879,6 +901,16 @@ mod tests {
         let (on, _) = decode(&b.into_dwords().unwrap());
         assert_eq!(on[&r::PA_SC_BINNER_CNTL_0], 0x19fc_00a0);
         assert_eq!(on[&r::PA_SC_BINNER_CNTL_1], 84 | 1023 << 16);
+        // 4x passes are refused on gfx1036 before any binning state; when
+        // they come, the binner takes the disabled word (gfx10_begin) until
+        // a radv 4x capture gives the bin size.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true).set_gfx10_binning(true);
+        let mut d = pass(8, 8);
+        d.sample_count = 4;
+        d.color_attachments[0].sample_count = 4;
+        d.color_attachments[0].pitch_bytes = 0;
+        assert!(b.begin_render_pass(&d).is_err());
         assert_eq!(regs[&r::VGT_PRIMITIVE_TYPE], 4);
         assert!(ops.contains(&op::DRAW_INDEX_AUTO));
         // Nothing lands in a GFX12-only register: the GFX12 PS export
@@ -889,6 +921,25 @@ mod tests {
     /// An FP16 export to an RGBA8 target: FP16_ABGR and RB+'s 8-bit
     /// down-conversion, as radv's gfx1036 stream has them; a mask bit for a
     /// target that has no FP16 path is refused.
+    #[test]
+    fn gfx10_in_pass_barrier_breaks_the_batch_and_waits_for_pixels() {
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true).set_gfx10_binning(true);
+        assert!(b.gfx10_in_pass_barrier().is_err(), "outside a pass");
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.gfx10_in_pass_barrier().unwrap();
+        b.end_render_pass().unwrap();
+        let dw = b.into_dwords().unwrap();
+        let ev = |e: u32| [3 << 30 | (op::EVENT_WRITE as u32) << 8, e];
+        let want: Vec<u32> = ev(14).into_iter().chain(ev(16 | 4 << 8)).collect();
+        let at = dw.windows(4).position(|w| w == want.as_slice()).expect("BREAK_BATCH then PS_PARTIAL_FLUSH");
+        let acq = dw[at + 4];
+        assert_eq!((acq >> 8) & 0xff, op::ACQUIRE_MEM as u32, "then ACQUIRE_MEM");
+        assert_eq!(dw[at + 11], 1 << 7 | 1 << 8 | 1 << 9, "GLK, GLV and GL1 invalidated");
+        let mut g12 = RenderPassBuilder::new();
+        assert!(g12.gfx10_in_pass_barrier().is_err(), "gfx10 only");
+    }
+
     #[test]
     fn gfx10_fp16_export_turns_on_rb_plus() {
         let mut b = RenderPassBuilder::new();

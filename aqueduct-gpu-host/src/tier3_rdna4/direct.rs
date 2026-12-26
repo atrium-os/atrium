@@ -7538,6 +7538,14 @@ mod hw {
                                 ));
                             }
                         };
+                        // Inside a pass (a subpass self-dependency) on
+                        // gfx1036: the earlier draws' pixels finish and land
+                        // before the later draws read, across bins.
+                        if target::is_gfx10() {
+                            if let Some(rb) = active_rp.as_mut().and_then(|rp| rp.rp_builder.as_mut()) {
+                                rb.gfx10_in_pass_barrier().map_err(|e| format!("in-pass barrier: {e}"))?;
+                            }
+                        }
                         if comp_has_work {
                             comp_blob.cs_partial_flush();
                             if pipeline_barrier_needs_l1_acquire(dst_stage, stream_nt_opt_enabled()) {

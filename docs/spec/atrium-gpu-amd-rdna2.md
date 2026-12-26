@@ -1593,7 +1593,14 @@ context and one persistent state a bin, so no batch breaks on state
 changes), and `PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT` 84 (256 parameter-cache
 lines / 3, less one). radv's `radv_gfx10_compute_bin_size` gives 128x64 for
 every single-sample target on gfx1036 (one RB: its tag budgets stay under
-that floor), so the word does not depend on the attachments.
+that floor), so the word does not depend on the attachments. A 4x pass would
+take the disabled word (4x passes are refused on gfx1036 for now, and
+radv's table picks smaller bins there, unchecked). A pipeline barrier
+inside a pass (a subpass self-dependency) emits `BREAK_BATCH`,
+`PS_PARTIAL_FLUSH` and an L0/L1 invalidate on gfx1036, so a draw that
+reads what an earlier draw's pixel shader stored sees it in every bin
+(`loader_graphics_pass_barrier`). Before this the in-pass barrier
+emitted nothing on either generation; GFX12 still emits nothing there.
 Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
 `V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
 them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and
