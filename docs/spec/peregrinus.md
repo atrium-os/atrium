@@ -832,7 +832,7 @@ What it took:
   object); the plain class refused the removal and the name stayed. The reasoning of
   §10.14 holds unchanged (names are per jail; `peregrinus-spawn-vm-check.sh` asserts it),
   and `windows-spawn` includes `windows`.
-- **Vaahana PR 171 (open), two faults in its file dialogs.** A dialog for which the
+- **Vaahana PR 171 (merged, main fcebafa), two faults in its file dialogs.** A dialog for which the
   program names no folder started in the current one, which for a bundle is the program's
   own read-only folder: Save there made AkelPad ask for "Administrator permission". It
   now starts in Documents (else the home) when the current folder cannot be written. And
