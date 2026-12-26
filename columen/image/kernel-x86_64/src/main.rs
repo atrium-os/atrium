@@ -240,6 +240,14 @@ struct Local {
     /// of a short one was not the kernel's.
     #[cfg(feature = "test")]
     held_work: (u64, u32),
+    /// The longest hold among the entries for which the kernel
+    /// zeroed a whole step or more, and among those for which it
+    /// zeroed nothing. The first is the kernel's own longest work;
+    /// a second as long as the first says that the time was the
+    /// machine's (a hypervisor that gives the guest its memory at
+    /// the first touch, or runs something else).
+    #[cfg(feature = "test")]
+    held_split: (u64, u64),
     /// The most words the kernel zeroed for any one entry from the
     /// program, whichever hold was the longest: a `Retype` zeroes a
     /// step a call (kernel spec §3.4a).
@@ -429,6 +437,19 @@ impl apic::Starter for Starting<'_> {
     }
     fn answered(&mut self) -> bool {
         self.wake.said.load(Ordering::Acquire) != 0
+    }
+}
+
+/// The longest holds of [`Local::held_split`] with one more entry:
+/// `zeroed` words and `held` counts.
+#[cfg(feature = "test")]
+fn split((step, nothing): (u64, u64), zeroed: u64, held: u64) -> (u64, u64) {
+    if zeroed >= columen_abi::ZERO_STEP / 8 {
+        (step.max(held), nothing)
+    } else if zeroed == 0 {
+        (step, nothing.max(held))
+    } else {
+        (step, nothing)
     }
 }
 
@@ -701,6 +722,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     held_by: (0, 0),
                     #[cfg(feature = "test")]
                     held_work: (0, 0),
+                    #[cfg(feature = "test")]
+                    held_split: (0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
                     #[cfg(feature = "test")]
@@ -1356,6 +1379,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_work: (0, 0),
                 #[cfg(feature = "test")]
+                held_split: (0, 0),
+                #[cfg(feature = "test")]
                 most_zeroed: 0,
                 #[cfg(feature = "test")]
                 open: [0; 3],
@@ -1737,6 +1762,7 @@ fn user(
         #[cfg(feature = "test")]
         {
             local.most_zeroed = local.most_zeroed.max(zeroed);
+            local.held_split = split(local.held_split, zeroed, now.wrapping_sub(since));
         }
         if now.wrapping_sub(since) > local.held {
             local.held = now.wrapping_sub(since);
@@ -1901,6 +1927,7 @@ fn user(
     #[cfg(feature = "test")]
     {
         local.most_zeroed = local.most_zeroed.max(zeroed);
+        local.held_split = split(local.held_split, zeroed, held);
     }
     if held > local.held {
         local.held = held;
@@ -2025,6 +2052,11 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes and looked for other cores' answers ");
         serial.decimal(u64::from(local.held_work.1));
         serial.text(" times\n");
+        serial.text("columen: TEST the lock was held for at most ");
+        serial.decimal(local.held_split.0);
+        serial.text(" counts by an entry that zeroed a whole step, and ");
+        serial.decimal(local.held_split.1);
+        serial.text(" by one that zeroed nothing\n");
         serial.text("columen: TEST no entry from the program had the kernel zero more than ");
         serial.decimal(local.most_zeroed.saturating_mul(8));
         serial.text(" bytes\n");

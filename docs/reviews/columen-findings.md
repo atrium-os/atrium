@@ -5464,6 +5464,33 @@ Review of 2de36fe (no High). Asked for and built:
     hint's "no birth check" by 8 walks), and one of C-B-8's that no
     longer applies because the model's code changed since. No
     difference, so no full rerun.
+    **Accepted 2026-12-26 (of 660c0245), three Lows, done.** (1)
+    The pin the T-1 reproducer was last run on is in
+    `columen/t1-checked-pin`, and the gate stops when
+    `rust-toolchain.toml` names another. The kernel image is built
+    with the flag too (`scripts/columen-image.sh`, the kernel's
+    build; seen in the compiler's command line on the box). (2) The
+    compiler check has fired once on purpose: the smoke image built
+    by stable 1.97 printed its own name, and the run failed that
+    one check and passed the other 220. (3) The plant runners are
+    in the project files (`kernel/plants/`, 36 scripts, set to the
+    pinned compiler); those of C-L-14 and C-R-5 are gone and are
+    to be written again from this register when that code is next
+    touched.
+    **Which hold is the kernel's.** The test image now also says
+    the longest hold among entries that zeroed a whole step and
+    among entries that zeroed nothing (smoke check 221). On the
+    software machine the first is about 208 thousand counts and the
+    second 2.2 to 2.9 million, so there the longest hold is not
+    zeroing at all; under KVM the split is owed and will say
+    whether the 0.13 ms entry is the kernel's work or the host
+    giving the guest its memory at the first touch (not known).
+    **One run not explained.** One smoke run of ten at this state,
+    on the software machine, had `FAILED` in the main boot's
+    output and passed everything else; the log was overwritten
+    before it was read, and nine runs since passed. The smoke run
+    now prints such lines. Open until it comes again or a cause is
+    found.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
