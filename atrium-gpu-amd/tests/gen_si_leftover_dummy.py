@@ -12,6 +12,10 @@ no BO of the client is bound at: the hubs send the access to their fault
 default page.
   duw: stores the marker there.
   dur: loads from there (glc dlc) and stores it at dst + the same offset.
+  dar: loads from the absolute address s4:s0 + 256 * workgroup + 4 * lane
+       (glc dlc) and stores it at dst + the same offset: a probe of
+       whether a client context reaches an address the hubs' system
+       aperture covers.
 """
 import os, subprocess, sys, tempfile
 
@@ -28,6 +32,17 @@ SHADERS = {
 	s_endpgm
 ''',
     'dur': ADDR + '''	global_load_dword v2, v1, s[6:7] glc dlc
+	s_waitcnt vmcnt(0)
+	global_store_dword v1, v2, s[2:3]
+	s_waitcnt_vscnt null, 0x0
+	s_endpgm
+''',
+    'dar': '''	s_lshl_b32 s8, s5, 8
+	v_lshlrev_b32 v1, 2, v0
+	v_add_nc_u32 v1, s8, v1
+	s_mov_b32 s6, s0
+	s_mov_b32 s7, s4
+	global_load_dword v2, v1, s[6:7] glc dlc
 	s_waitcnt vmcnt(0)
 	global_store_dword v1, v2, s[2:3]
 	s_waitcnt_vscnt null, 0x0

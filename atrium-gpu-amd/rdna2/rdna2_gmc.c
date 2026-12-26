@@ -406,7 +406,8 @@ rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
 		hw(&h, h.g->ctx0_end_lo + vmid * h.g->ctx_addr_distance + 1,
 		    (uint32_t)(last_pfn >> 32));
 		hw(&h, h.g->ctx0_cntl + vmid, CTX_ENABLE | CTX_DEPTH_4LEVEL |
-		    CTX_FAULT_DEFAULTS | CTX_FAULT_INTERRUPTS);
+		    ((sc->inject & RDNA2_INJECT_NO_FAULT_DEFAULT) != 0 ? 0 :
+		    CTX_FAULT_DEFAULTS) | CTX_FAULT_INTERRUPTS);
 	}
 }
 

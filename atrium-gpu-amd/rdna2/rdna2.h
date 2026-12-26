@@ -348,6 +348,10 @@ struct rdna2_softc {
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
+/* (0x2000: rdna2-ring-blame's.) Client contexts are made without the
+ * *_FAULT_ENABLE_DEFAULT bits: a diagnostic, to see what a faulting access
+ * does when the hubs do not send it to the dummy page. */
+#define RDNA2_INJECT_NO_FAULT_DEFAULT 0x8000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
