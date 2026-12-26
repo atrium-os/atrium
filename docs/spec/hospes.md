@@ -425,6 +425,20 @@ to four days. It needs the user's consent to download the two libraries (§14 de
   written in Rust per the 2026-11-10 kernel decision, upstreamable as FreeBSD's equivalent of
   Linux's syscall user dispatch. The `SIGSYS` handler answers `rt_sigaction` queries truthfully
   (our trap handler is visible, as Firefox's seccomp handler is, and Widevine runs there).
+  **Allow tables (2026-12-26, for Peregrinus §10.4; in review, not yet used by a shipped
+  host).** A process's table is one of two kinds for life. A *trap table* is the above:
+  `HOSPES_TRAP_ADD` ranges trap. An *allow table* is the reverse, for a host of foreign code
+  that can appear at any address: `HOSPES_TRAP_ALLOW_ADD` names text that may make system
+  calls (libc, libsys, rtld, the runtime, the signal trampoline), nothing traps while the
+  table is being built, and `HOSPES_TRAP_ALLOW_ONLY` seals it: from then on a syscall
+  instruction anywhere else raises `SIGSYS` and does not run. The sealing call must itself
+  come from an allowed range; a sealed table takes no more ranges and nothing unseals it.
+  `fork` gives the child a copy of a sealed allow table before it first runs (a trap table is
+  still not inherited); `exec` drops either kind, as before. The limit is still 16 ranges.
+  What it does not do: stop foreign code from *jumping into* allowed text (a call through
+  libc's `syscall()` is an ordinary FreeBSD call, held by sysfil and the jail). It is a
+  correctness guard against wrong-numbered raw calls, not the boundary. Guest check:
+  `hospes/kmod/vm/allow_only.c`, run by `scripts/hospes-k1-vm.sh test` (12 checks).
 - **R2. Anti-tamper checks.** The CDM may check `/proc/self/maps`, its own file, debugger
   presence, timing. Hospes answers consistently and has no debugger attached. If a check
   still fails it shows in H0 as a difference between Linux and Hospes, and we do not work

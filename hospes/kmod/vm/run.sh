@@ -28,6 +28,20 @@ if sh ./hospes-build.sh test $R $F; then pass "fixtures (with the probe and trap
 chmod -R a+rX . 
 if su -m nobody -c "$R trap $F/trap.so" 2>&1 | tail -1 | grep -q '^PASS'; then pass "trap.so as nobody"; else fail "trap.so as nobody"; fi
 
+# The allow table (HOSPES_TRAP_ALLOW_ADD, _ALLOW_ONLY): only registered text may call.
+if [ -x bin/allow_only ]; then
+    out=$(su -m nobody -c "$PWD/bin/allow_only" 2>&1)
+    if [ "$(echo "$out" | tail -1)" = "allow_only: 0 failed" ] && [ "$(echo "$out" | grep -c '^PASS')" -eq 12 ]; then
+        pass "allow table as nobody (12 checks)"
+    else
+        echo "$out"; fail "allow table"
+    fi
+elif [ "$ARCH" = x86_64 ]; then
+    fail "bin/allow_only missing"
+else
+    echo "note: the allow table test is amd64 only (its raw call is)"
+fi
+
 # 4. The module cannot unload while a process has a range table; it can once it exits.
 $R trap-hold $F/trap.so 2>/dev/null &
 hold=$!

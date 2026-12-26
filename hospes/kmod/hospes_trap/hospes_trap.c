@@ -52,6 +52,8 @@
 #define	HOSPES_TRAP_ADD		1
 #define	HOSPES_TRAP_LOCK	2
 #define	HOSPES_TRAP_COUNT	3
+#define	HOSPES_TRAP_ALLOW_ONLY	4
+#define	HOSPES_TRAP_ALLOW_ADD	5
 
 /* hospes_trap.rs; struct hospes_trap_table is Rust's `Table`. */
 struct hospes_trap_table;
@@ -61,6 +63,13 @@ int	hospes_trap_add(const struct hospes_trap_table *t, uintptr_t start,
 	    size_t len, uintptr_t user_max);
 void	hospes_trap_lock(const struct hospes_trap_table *t);
 uint32_t hospes_trap_count(const struct hospes_trap_table *t);
+int	hospes_trap_allow_add(const struct hospes_trap_table *t, uintptr_t start,
+	    size_t len, uintptr_t user_max);
+int	hospes_trap_allow_only(const struct hospes_trap_table *t,
+	    uintptr_t caller_pc);
+bool	hospes_trap_is_allow_only(const struct hospes_trap_table *t);
+void	hospes_trap_copy(const struct hospes_trap_table *to,
+	    const struct hospes_trap_table *from);
 
 static MALLOC_DEFINE(M_HOSPES_TRAP, "hospes_trap", "Hospes syscall trap ranges");
 
@@ -72,7 +81,8 @@ static MALLOC_DEFINE(M_HOSPES_TRAP, "hospes_trap", "Hospes syscall trap ranges")
 static u_int hospes_trap_live;
 static struct mtx hospes_trap_mtx;
 MTX_SYSINIT(hospes_trap, &hospes_trap_mtx, "hospes_trap", MTX_DEF);
-static eventhandler_tag hospes_trap_exec_tag, hospes_trap_exit_tag;
+static eventhandler_tag hospes_trap_exec_tag, hospes_trap_exit_tag,
+    hospes_trap_fork_tag;
 
 /* The Linux system call number, for si_syscall (the handler reads the
  * registers anyway). */
@@ -144,6 +154,40 @@ hospes_trap_exit(void *arg __unused, struct proc *p)
 	hospes_trap_free(p);
 }
 
+/*
+ * fork(2) gives the child no table (kern_fork.c), which is right for a
+ * table of trapped ranges: the child of a library host is the host's own
+ * code.  An allow-only table is the reverse: without it every address in the
+ * child could make system calls, so the child gets a copy before it first
+ * runs.  The copy is locked and allow-only like its source.
+ */
+static void
+hospes_trap_fork(void *arg __unused, struct proc *p1, struct proc *p2,
+    int flags __unused)
+{
+	struct hospes_trap_table *t, *fresh;
+
+	if (atomic_load_acq_ptr((uintptr_t *)&p1->p_systrap) == 0)
+		return;
+	fresh = malloc(hospes_trap_table_size(), M_HOSPES_TRAP,
+	    M_WAITOK | M_ZERO);
+	mtx_lock(&hospes_trap_mtx);
+	PROC_LOCK(p1);
+	t = p1->p_systrap;
+	if (t != NULL && hospes_trap_is_allow_only(t)) {
+		hospes_trap_copy(fresh, t);
+		hospes_trap_live++;
+		/* The child has not run yet: nothing reads this before us. */
+		atomic_store_rel_ptr((uintptr_t *)&p2->p_systrap,
+		    (uintptr_t)fresh);
+		fresh = NULL;
+	}
+	PROC_UNLOCK(p1);
+	mtx_unlock(&hospes_trap_mtx);
+	if (fresh != NULL)
+		free(fresh, M_HOSPES_TRAP);
+}
+
 struct hospes_trap_args {
 	register_t	op;
 	register_t	start;
@@ -160,6 +204,7 @@ sys_hospes_trap(struct thread *td, void *uap_)
 
 	switch (uap->op) {
 	case HOSPES_TRAP_ADD:
+	case HOSPES_TRAP_ALLOW_ADD:
 		fresh = NULL;
 		if (p->p_systrap == NULL)
 			fresh = malloc(hospes_trap_table_size(), M_HOSPES_TRAP,
@@ -178,7 +223,8 @@ sys_hospes_trap(struct thread *td, void *uap_)
 			t = fresh;
 			fresh = NULL;
 		}
-		error = hospes_trap_add(t, (uintptr_t)uap->start,
+		error = (uap->op == HOSPES_TRAP_ADD ? hospes_trap_add :
+		    hospes_trap_allow_add)(t, (uintptr_t)uap->start,
 		    (size_t)uap->len, VM_MAXUSER_ADDRESS);
 		if (error == 0 && t != p->p_systrap) {
 			hospes_trap_live++;
@@ -199,6 +245,18 @@ sys_hospes_trap(struct thread *td, void *uap_)
 			hospes_trap_lock(p->p_systrap);
 		PROC_UNLOCK(p);
 		return (0);
+	case HOSPES_TRAP_ALLOW_ONLY:
+		/*
+		 * Seal an allow table: its ranges become the only text that
+		 * may make system calls.  This call must come from one of
+		 * them, or the process could not make another.
+		 */
+		PROC_LOCK(p);
+		error = p->p_systrap == NULL ? EINVAL :
+		    hospes_trap_allow_only(p->p_systrap,
+		    TRAPF_PC(td->td_frame));
+		PROC_UNLOCK(p);
+		return (error);
 	case HOSPES_TRAP_COUNT:
 		t = (void *)atomic_load_acq_ptr((uintptr_t *)&p->p_systrap);
 		td->td_retval[0] = t == NULL ? 0 : hospes_trap_count(t);
@@ -225,6 +283,8 @@ hospes_trap_modevent(struct module *m __unused, int what, void *arg __unused)
 		    hospes_trap_exec, NULL, EVENTHANDLER_PRI_ANY);
 		hospes_trap_exit_tag = EVENTHANDLER_REGISTER(process_exit,
 		    hospes_trap_exit, NULL, EVENTHANDLER_PRI_ANY);
+		hospes_trap_fork_tag = EVENTHANDLER_REGISTER(process_fork,
+		    hospes_trap_fork, NULL, EVENTHANDLER_PRI_ANY);
 		atomic_store_rel_ptr((uintptr_t *)&systrap_hook,
 		    (uintptr_t)hospes_trap_hook);
 		printf("hospes_trap: syscall %d\n", hospes_trap_offset);
@@ -239,6 +299,7 @@ hospes_trap_modevent(struct module *m __unused, int what, void *arg __unused)
 		mtx_unlock(&hospes_trap_mtx);
 		EVENTHANDLER_DEREGISTER(process_exec, hospes_trap_exec_tag);
 		EVENTHANDLER_DEREGISTER(process_exit, hospes_trap_exit_tag);
+		EVENTHANDLER_DEREGISTER(process_fork, hospes_trap_fork_tag);
 		return (0);
 	default:
 		return (EOPNOTSUPP);

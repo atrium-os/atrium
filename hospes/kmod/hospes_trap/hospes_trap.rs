@@ -8,6 +8,13 @@
  * text). A system call instruction executed inside one does not run: the
  * kernel raises SIGSYS instead (hospes_trap.c, <sys/systrap.h>).
  *
+ * The other kind of table is an allow table: its ranges name the only text
+ * that may make system calls (libc, rtld, a runtime's own text), and once it
+ * is sealed an instruction anywhere else raises SIGSYS. That is for a host
+ * of foreign code that can appear at any address (Peregrinus's Windows
+ * lane): the callers it trusts are few and fixed, the code it does not is
+ * not. A table is one kind for life; sealing locks it and nothing unseals.
+ *
  * The table is append-only: a range is written, then the count is published
  * with release order, so the syscall path reads it without a lock. The
  * caller serialises additions (the process lock). Nothing here allocates,
@@ -38,12 +45,34 @@ pub struct Table {
     count: AtomicU32,
     locked: AtomicU32,
     ranges: [Range; MAX_RANGES],
+    /// TRAP_INSIDE, ALLOW_BUILDING or ALLOW_SEALED. Last, so the layout
+    /// before it is what the first version had.
+    allow_only: AtomicU32,
 }
 
+/// The ranges trap (a library host). A zeroed table is this.
+const TRAP_INSIDE: u32 = 0;
+/// An allow table whose host is still adding its callers: nothing traps.
+const ALLOW_BUILDING: u32 = 1;
+/// The ranges are the only callers allowed.
+const ALLOW_SEALED: u32 = 2;
+
 impl Table {
-    /// Was the system call whose instruction ends just before `pc` (the
-    /// address the thread returns to) made from inside a registered range?
+    /// Must the system call whose instruction ends just before `pc` (the
+    /// address the thread returns to) trap? Made from inside a registered
+    /// range of a trap table, or, once an allow table is sealed, from
+    /// outside all of its ranges. An allow table still being built traps
+    /// nothing: the host is registering its own callers.
     pub fn hit(&self, pc: usize) -> bool {
+        // Read before the count: the state changes after the last range.
+        match self.allow_only.load(Ordering::Acquire) {
+            TRAP_INSIDE => self.inside(pc),
+            ALLOW_SEALED => !self.inside(pc),
+            _ => false,
+        }
+    }
+
+    fn inside(&self, pc: usize) -> bool {
         let n = (self.count.load(Ordering::Acquire) as usize).min(MAX_RANGES);
         let Some(at) = pc.checked_sub(1) else { return false };
         self.ranges[..n]
@@ -51,9 +80,67 @@ impl Table {
             .any(|r| at >= r.start.load(Ordering::Relaxed) && at < r.end.load(Ordering::Relaxed))
     }
 
-    /// Add `[start, start + len)`; `user_max` is the end of user space. The
-    /// caller holds the process lock. Returns 0 or an errno.
+    /// Add `[start, start + len)` to an allow table: text that may still
+    /// make system calls once the table is sealed. The first one makes an
+    /// empty table an allow table; a table that already has trap ranges is
+    /// refused, as is one that is sealed. The caller holds the process lock.
+    pub fn allow_add(&self, start: usize, len: usize, user_max: usize) -> i32 {
+        match self.allow_only.load(Ordering::Relaxed) {
+            TRAP_INSIDE if self.count.load(Ordering::Relaxed) == 0 && self.locked.load(Ordering::Relaxed) == 0 => {
+                self.allow_only.store(ALLOW_BUILDING, Ordering::Release);
+            }
+            ALLOW_BUILDING => {}
+            _ => return EPERM,
+        }
+        self.push(start, len, user_max)
+    }
+
+    /// Seal an allow table: from now on its ranges are the only callers
+    /// allowed, and it takes no more. `caller_pc` is where this very call
+    /// returns to: it must be inside a range, or the process could never
+    /// call again (not even to exit). Sealing twice is not an error. The
+    /// caller holds the process lock. 0 or an errno.
+    pub fn allow_only(&self, caller_pc: usize) -> i32 {
+        match self.allow_only.load(Ordering::Relaxed) {
+            ALLOW_SEALED => return 0,
+            ALLOW_BUILDING => {}
+            _ => return EPERM,
+        }
+        if !self.inside(caller_pc) {
+            return EINVAL;
+        }
+        self.locked.store(1, Ordering::Relaxed);
+        self.allow_only.store(ALLOW_SEALED, Ordering::Release);
+        0
+    }
+
+    pub fn is_allow_only(&self) -> bool {
+        self.allow_only.load(Ordering::Acquire) == ALLOW_SEALED
+    }
+
+    /// Make `self` (zeroed, not yet published) a copy of `from`, for a
+    /// forked child. The caller holds the parent's process lock.
+    pub fn copy_from(&self, from: &Table) {
+        let n = (from.count.load(Ordering::Acquire) as usize).min(MAX_RANGES);
+        for (to, r) in self.ranges[..n].iter().zip(from.ranges[..n].iter()) {
+            to.start.store(r.start.load(Ordering::Relaxed), Ordering::Relaxed);
+            to.end.store(r.end.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.locked.store(from.locked.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.allow_only.store(from.allow_only.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.count.store(n as u32, Ordering::Release);
+    }
+
+    /// Add `[start, start + len)` to a trap table; `user_max` is the end of
+    /// user space. The caller holds the process lock. Returns 0 or an errno.
     pub fn add(&self, start: usize, len: usize, user_max: usize) -> i32 {
+        if self.allow_only.load(Ordering::Relaxed) != TRAP_INSIDE {
+            return EPERM;
+        }
+        self.push(start, len, user_max)
+    }
+
+    fn push(&self, start: usize, len: usize, user_max: usize) -> i32 {
         if self.locked.load(Ordering::Relaxed) != 0 {
             return EPERM;
         }
@@ -112,6 +199,26 @@ mod ffi {
     pub extern "C" fn hospes_trap_count(t: &Table) -> u32 {
         t.count()
     }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hospes_trap_allow_add(t: &Table, start: usize, len: usize, user_max: usize) -> i32 {
+        t.allow_add(start, len, user_max)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hospes_trap_allow_only(t: &Table, caller_pc: usize) -> i32 {
+        t.allow_only(caller_pc)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hospes_trap_is_allow_only(t: &Table) -> bool {
+        t.is_allow_only()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hospes_trap_copy(to: &Table, from: &Table) {
+        to.copy_from(from)
+    }
 }
 
 #[cfg(test)]
@@ -119,7 +226,7 @@ mod tests {
     use super::*;
 
     fn empty() -> Table {
-        Table { count: AtomicU32::new(0), locked: AtomicU32::new(0), ranges: core::array::from_fn(|_| Range { start: AtomicUsize::new(0), end: AtomicUsize::new(0) }) }
+        Table { count: AtomicU32::new(0), locked: AtomicU32::new(0), ranges: core::array::from_fn(|_| Range { start: AtomicUsize::new(0), end: AtomicUsize::new(0) }), allow_only: AtomicU32::new(0) }
     }
 
     #[test]
@@ -155,5 +262,68 @@ mod tests {
         t.lock();
         assert_eq!(t.add(0x2000, 0x10, 1 << 47), EPERM);
         assert!(t.hit(0x1008));
+    }
+
+    #[test]
+    fn an_allow_table_traps_everything_else_once_sealed() {
+        let t = empty();
+        assert_eq!(t.allow_add(0x1000, 0x100, 1 << 47), 0);
+        // Being built: nothing traps, inside or outside.
+        assert!(!t.hit(0x1001));
+        assert!(!t.hit(0x5000));
+        assert_eq!(t.allow_add(0x8000, 0x100, 1 << 47), 0);
+        // The call that seals must itself come from an allowed range.
+        assert_eq!(t.allow_only(0x5000), EINVAL);
+        assert!(!t.is_allow_only());
+        assert!(!t.hit(0x5000));
+        assert_eq!(t.allow_only(0x1010), 0);
+        assert!(t.is_allow_only());
+        // Inside the ranges: runs. Anywhere else, the null page included: traps.
+        assert!(!t.hit(0x1001));
+        assert!(!t.hit(0x8100));
+        assert!(t.hit(0x1000));
+        assert!(t.hit(0x5000));
+        assert!(t.hit(0));
+        assert!(t.hit(usize::MAX));
+        // Sealed: no more ranges of either kind, and sealing again changes nothing.
+        assert_eq!(t.allow_add(0x5000, 0x10, 1 << 47), EPERM);
+        assert_eq!(t.add(0x5000, 0x10, 1 << 47), EPERM);
+        assert_eq!(t.allow_only(0x5000), 0);
+        assert!(t.hit(0x5000));
+    }
+
+    #[test]
+    fn a_table_is_one_kind_for_life() {
+        let trap = empty();
+        assert_eq!(trap.add(0x1000, 0x100, 1 << 47), 0);
+        assert_eq!(trap.allow_add(0x2000, 0x100, 1 << 47), EPERM);
+        assert_eq!(trap.allow_only(0x1010), EPERM);
+        assert!(trap.hit(0x1010));
+        assert!(!trap.is_allow_only());
+
+        let allow = empty();
+        assert_eq!(allow.allow_add(0x1000, 0x100, 1 << 47), 0);
+        assert_eq!(allow.add(0x2000, 0x100, 1 << 47), EPERM);
+        assert!(!allow.hit(0x2010));
+
+        let locked = empty();
+        locked.lock();
+        assert_eq!(locked.allow_add(0x1000, 0x100, 1 << 47), EPERM);
+        // An empty table cannot be sealed: nothing could call afterwards.
+        assert_eq!(empty().allow_only(0x1010), EPERM);
+    }
+
+    #[test]
+    fn a_copy_traps_as_its_source() {
+        let t = empty();
+        assert_eq!(t.allow_add(0x1000, 0x100, 1 << 47), 0);
+        assert_eq!(t.allow_only(0x1010), 0);
+        let c = empty();
+        c.copy_from(&t);
+        assert!(c.is_allow_only());
+        assert_eq!(c.count(), 1);
+        assert!(!c.hit(0x1001));
+        assert!(c.hit(0x5000));
+        assert_eq!(c.allow_add(0x5000, 0x10, 1 << 47), EPERM);
     }
 }
