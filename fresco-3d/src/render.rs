@@ -122,6 +122,74 @@ fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
     }
 }
 
+/// The normal a finish's normal texture turns `n` to at `uv` on `tri`:
+/// the texture's red along the triangle's own direction of growing u,
+/// made square to `n`; its green along the direction square to both that
+/// lies towards shrinking v (up the image); its blue along `n`. `n`
+/// itself where the triangle's texture coordinates span no area or the
+/// result is no direction. A fragment stage finds the same two
+/// directions from how position and coordinates change across the screen.
+fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2]) -> V {
+    let Some(texture) = &finish.normal else { return n };
+    let [uv0, uv1, uv2] = tri.uv;
+    let (du1, dv1, du2, dv2) = (uv1[0] - uv0[0], uv1[1] - uv0[1], uv2[0] - uv0[0], uv2[1] - uv0[1]);
+    let det = du1 * dv2 - du2 * dv1;
+    // Towards growing u and growing v, a metre for each unit of them.
+    let along = scale(sub(scale(tri.e1, dv2), scale(tri.e2, dv1)), 1. / det);
+    let down = scale(sub(scale(tri.e2, du1), scale(tri.e1, du2)), 1. / det);
+    let t = sub(along, scale(n, dot(n, along)));
+    let long = dot(t, t).sqrt();
+    if !(long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1) {
+        return n;
+    }
+    let t = scale(t, 1. / long);
+    let b = cross(n, t);
+    let b = if dot(b, down) > 0. { scale(b, -1.) } else { b };
+    let [x, y, z, _] = texture.sample_plain(uv);
+    let (x, y, z) = ((x * 2. - 1.) * finish.normal_scale, (y * 2. - 1.) * finish.normal_scale, z * 2. - 1.);
+    let turned = add(add(scale(t, x), scale(b, y)), scale(n, z));
+    let long = dot(turned, turned).sqrt();
+    if !(long > 1e-6 && long < 1e6) {
+        return n;
+    }
+    scale(turned, 1. / long)
+}
+
+/// What a placement with a finish sends to the eye along `-dir` from a
+/// point with texture coordinates `uv`, lit by the normal `n`: the sun's
+/// part by [`crate::shade::Matter::lit`] where `sun` says it arrives,
+/// the environment's by [`crate::shade::Matter::under_sky`] dimmed by
+/// the occlusion texture, and what the surface sends of itself.
+fn finished(
+    tri: &Triangle,
+    finish: &crate::Finish,
+    base: V,
+    n: V,
+    uv: [f32; 2],
+    dir: V,
+    env: V,
+    sun: Option<&crate::SunParams>,
+) -> V {
+    let measures = finish.metallic_roughness.as_ref().map_or([1.; 4], |t| t.sample_plain(uv));
+    let matter = crate::shade::Matter {
+        base,
+        metallic: finish.metallic * measures[2],
+        roughness: finish.roughness * measures[1],
+    };
+    let n = mapped_normal(tri, n, finish, uv);
+    let to_eye = scale(dir, -1.);
+    let open = finish
+        .occlusion
+        .as_ref()
+        .map_or(1., |t| 1. + finish.occlusion_strength * (t.sample_plain(uv)[0] - 1.));
+    let mut colour = scale(mul(matter.under_sky(n, to_eye), env), open);
+    if let Some(sun) = sun {
+        colour = add(colour, mul(matter.lit(n, to_eye, sun.direction), sun.irradiance));
+    }
+    let glow = finish.emissive_texture.as_ref().map_or(finish.emissive, |t| mul(finish.emissive, t.sample(uv)));
+    add(colour, glow)
+}
+
 /// What a surface stage is given where a ray meets a placement it draws
 /// (the `Surface` of `ludus-render/shaders/scene.frag`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -336,10 +404,16 @@ pub const MAX_EXTENT: usize = 4096;
 /// sun is behind the triangle or behind `n`.
 fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
     let cos = dot(n, sun.direction);
-    if cos <= 0. || dot(facing, sun.direction) <= 0. || accel.nearest(o, sun.direction).is_some() {
+    if cos <= 0. || !sun_reaches(accel, sun, o, facing) {
         return [0.; 3];
     }
     scale(sun.irradiance, cos / std::f32::consts::PI)
+}
+
+/// Whether the sun's light arrives at `o` on a triangle facing `facing`:
+/// the sun is in front of the triangle and nothing stands in the way.
+fn sun_reaches(accel: &Accel, sun: &crate::SunParams, o: V, facing: V) -> bool {
+    dot(facing, sun.direction) > 0. && accel.nearest(o, sun.direction).is_none()
 }
 
 /// The lighting a real-time renderer is checked against, through the centre
@@ -347,7 +421,8 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
 /// nothing in the way, plus the sun with its exact shadow. A surface is
 /// lit by its mesh's normals, blended across each triangle, and by the
 /// triangle's own where the mesh gives none; both on the eye's side. No
-/// light bounces.
+/// light bounces. A placement with a finish is lit by the same normal,
+/// turned by its normal texture, through [`crate::shade::Matter`].
 /// Then the scene's particles, each emitter's in the order they are drawn,
 /// where nothing opaque is nearer along the pixel's ray.
 ///
@@ -404,9 +479,16 @@ pub fn shaded_as(
                         light = add(light, sunlight(&accel, sun, o, n, facing));
                     }
                     let (base, uv) = base_at(snapshot, tri, at);
-                    match placed(snapshot, tri).and_then(|placed| placed.stage.as_ref()) {
+                    let placement = placed(snapshot, tri);
+                    match placement.and_then(|placed| placed.stage.as_ref()) {
                         Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
-                        None => mul(base, light),
+                        None => match placement.and_then(|placed| placed.finish.as_ref()) {
+                            Some(finish) => {
+                                let sun = snapshot.sun.as_ref().filter(|sun| sun_reaches(&accel, sun, o, facing));
+                                finished(tri, finish, base, n, uv, dir, env, sun)
+                            }
+                            None => mul(base, light),
+                        },
                     }
                 }
             };
@@ -547,7 +629,10 @@ pub fn primary_at(
 }
 
 /// Render `width` by `height` pixels. Pixel centres sample the camera's image
-/// plane, so every extent shows the same field of view.
+/// plane, so every extent shows the same field of view. A placement with
+/// a finish or a stage is traced as the plain scattering surface of its
+/// base colour: this is the picture of a worker without a device, and
+/// [`shaded_at`] is what a renderer is held to.
 pub fn frame_at(
     snapshot: &Snapshot,
     width: usize,

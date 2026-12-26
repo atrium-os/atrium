@@ -1068,6 +1068,11 @@ impl<D: Device> Renderer<D> {
     }
 
     fn draw(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        // No pipeline here follows the finish formula; a finish drawn as
+        // a plain material would be the wrong surface, shown as if right.
+        if snapshot.geometry.iter().any(|placed| placed.finish.is_some()) {
+            return Err(Error::Unsupported("a material with a finish"));
+        }
         self.frame += 1;
         let clip = clip_from_world(&snapshot.camera)?;
         let eye = snapshot.camera.origin;

@@ -114,6 +114,7 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         batch: None,
         pose: None,
         stage: None,
+        finish: None,
     }
 }
 
@@ -299,6 +300,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
             batch: None,
         pose: None,
         stage: None,
+        finish: None,
         }
     };
     Snapshot {
@@ -385,6 +387,7 @@ fn take(s: &Snapshot) -> Snapshot {
                 batch: g.batch,
                 pose: g.pose.clone(),
                 stage: g.stage.clone(),
+                finish: g.finish.clone(),
             })
             .collect(),
         camera: s.camera.clone(),
@@ -962,6 +965,7 @@ fn crowd(side: u32) -> Snapshot {
             ]),
             pose: None,
             stage: None,
+            finish: None,
             texture: None,
             batch: Some(InBatch { node: 9, row, base, tint }),
         });

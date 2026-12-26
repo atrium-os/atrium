@@ -373,6 +373,12 @@ pub const STAGE_ASSET: u32 = 0x1018;
 pub const STAGED: u32 = 0x1019;
 /// Stages one scene may hold.
 pub const MAX_SCENE_STAGES: usize = 16;
+/// A material of the metallic-roughness model: [`FinishParams`]. A model,
+/// a batch and a skinned model may name one where they would name a
+/// [`MATERIAL`], which stays the plain scattering surface it was.
+pub const FINISH: u32 = 0x101a;
+/// The most a finish's normal texture may be scaled by, either way.
+pub const MAX_NORMAL_SCALE: f32 = 16.0;
 pub const GEOMETRY_ASSET: u32 = 0x100f;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
 /// Its elements arrive in [`DATA`] records.
@@ -639,18 +645,30 @@ impl Texture {
     /// the four nearest texels are decoded from sRGB and then blended by
     /// distance. There are no smaller levels.
     pub fn sample(&self, uv: [f32; 2]) -> [f32; 3] {
+        let [r, g, b, _] = self.blended(uv, srgb_to_linear);
+        [r, g, b]
+    }
+
+    /// The texels at a UV as plain numbers, a byte over 255, blended as
+    /// [`Texture::sample`] blends: for a texture that holds measures
+    /// (roughness, a normal, occlusion) and not colour.
+    pub fn sample_plain(&self, uv: [f32; 2]) -> [f32; 4] {
+        self.blended(uv, |byte| f32::from(byte) / 255.0)
+    }
+
+    fn blended(&self, uv: [f32; 2], decode: fn(u8) -> f32) -> [f32; 4] {
         let (w, h) = (self.width as usize, self.height as usize);
         let x = uv[0] * self.width as f32 - 0.5;
         let y = uv[1] * self.height as f32 - 0.5;
         if !x.is_finite() || !y.is_finite() {
-            return [0.; 3];
+            return [0.; 4];
         }
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let wrap = |i: f32, n: usize| (i as i64).rem_euclid(n as i64) as usize;
-        let texel = |i: usize, j: usize| -> [f32; 3] {
+        let texel = |i: usize, j: usize| -> [f32; 4] {
             let at = (j * w + i) * 4;
-            std::array::from_fn(|c| srgb_to_linear(self.rgba.get(at + c).copied().unwrap_or(0)))
+            std::array::from_fn(|c| decode(self.rgba.get(at + c).copied().unwrap_or(0)))
         };
         let (i0, i1) = (wrap(x0, w), wrap(x0 + 1., w));
         let (j0, j1) = (wrap(y0, h), wrap(y0 + 1., h));
@@ -677,6 +695,66 @@ pub fn srgb_to_linear(byte: u8) -> f32 {
 pub struct MaterialParams {
     pub base_colour: [f32; 3],
     pub base_colour_texture: u32,
+}
+
+/// A surface of glTF 2.0's metallic-roughness model, lit by
+/// [`shade::Matter`]. Each texture is a texture node, or zero for none,
+/// and needs a geometry with UVs; all are read at the same coordinates.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct FinishParams {
+    /// Linear, each part in 0..=1; times the texture's colour.
+    pub base_colour: [f32; 3],
+    pub base_colour_texture: u32,
+    /// 0 for a dielectric, 1 for a metal; times the texture's blue.
+    pub metallic: f32,
+    /// 0 for a mirror, 1 for chalk; times the texture's green.
+    pub roughness: f32,
+    /// Read as plain numbers, not as colour.
+    pub metallic_roughness_texture: u32,
+    /// A normal in the surface's own frame, read as plain numbers: red
+    /// along the texture's width, green up the image, blue out of the
+    /// surface, each from -1 at 0 to 1 at 255.
+    pub normal_texture: u32,
+    /// Multiplies the normal texture's red and green; within
+    /// [`MAX_NORMAL_SCALE`] either way.
+    pub normal_scale: f32,
+    /// How much of the environment's light reaches the surface, in its
+    /// red, read as a plain number.
+    pub occlusion_texture: u32,
+    /// 0 leaves the occlusion texture out, 1 takes it whole.
+    pub occlusion_strength: f32,
+    /// Radiance the surface sends of itself, linear; times the texture's
+    /// colour.
+    pub emissive: [f32; 3],
+    pub emissive_texture: u32,
+}
+
+impl FinishParams {
+    fn valid(&self) -> bool {
+        let unit = |v: &f32| (0.0..=1.0).contains(v);
+        self.base_colour.iter().all(unit)
+            && unit(&self.metallic)
+            && unit(&self.roughness)
+            && self.normal_scale.abs() <= MAX_NORMAL_SCALE
+            && unit(&self.occlusion_strength)
+            && self.emissive.iter().all(|v| (0.0..=1e6).contains(v))
+    }
+}
+
+/// The finish of a placement in a resolved scene: [`FinishParams`]
+/// without the base colour, which the placement carries as its
+/// reflectance and texture, and with its textures found.
+#[derive(Clone, Debug)]
+pub struct Finish {
+    pub metallic: f32,
+    pub roughness: f32,
+    pub metallic_roughness: Option<Arc<Texture>>,
+    pub normal: Option<Arc<Texture>>,
+    pub normal_scale: f32,
+    pub occlusion: Option<Arc<Texture>>,
+    pub occlusion_strength: f32,
+    pub emissive: [f32; 3],
+    pub emissive_texture: Option<Arc<Texture>>,
 }
 
 /// Name a cooked surface stage in the title's asset store by its SHA-256,
@@ -1161,6 +1239,9 @@ pub struct GeometrySurface {
     /// For a model whose material is drawn by a stage. A renderer that
     /// cannot run the stage must not draw the placement as if it had none.
     pub stage: Option<Staged>,
+    /// For a placement whose material is a [`FINISH`]; without one it is
+    /// the plain scattering surface of a [`MATERIAL`].
+    pub finish: Option<Finish>,
 }
 
 /// Which row of which batch a placement is, and what its reflectance was
@@ -1279,28 +1360,42 @@ impl Snapshot {
             let Some(Node::Geometry(g)) = nodes.get(&geometry) else {
                 return Err("invalid");
             };
-            let (base_colour, base_colour_texture, stage) = match nodes.get(&material) {
-                Some(Node::Material(m)) => (m.base_colour, m.base_colour_texture, None),
+            let textured = |id: u32| match id {
+                0 => Ok(None),
+                id => match nodes.get(&id) {
+                    Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => Ok(Some(t.clone())),
+                    _ => Err("invalid"),
+                },
+            };
+            let (base_colour, base_colour_texture, stage, finish) = match nodes.get(&material) {
+                Some(Node::Material(m)) => (m.base_colour, m.base_colour_texture, None, None),
+                Some(Node::Finish(m)) => {
+                    let finish = Finish {
+                        metallic: m.metallic,
+                        roughness: m.roughness,
+                        metallic_roughness: textured(m.metallic_roughness_texture)?,
+                        normal: textured(m.normal_texture)?,
+                        normal_scale: m.normal_scale,
+                        occlusion: textured(m.occlusion_texture)?,
+                        occlusion_strength: m.occlusion_strength,
+                        emissive: m.emissive,
+                        emissive_texture: textured(m.emissive_texture)?,
+                    };
+                    (m.base_colour, m.base_colour_texture, None, Some(finish))
+                }
                 Some(Node::Staged(m)) => match nodes.get(&m.stage) {
                     Some(Node::Stage(stage)) => {
-                        (m.base_colour, m.base_colour_texture, Some(Staged { stage: stage.clone(), own: m.own }))
+                        (m.base_colour, m.base_colour_texture, Some(Staged { stage: stage.clone(), own: m.own }), None)
                     }
                     _ => return Err("invalid"),
                 },
                 _ => return Err("invalid"),
             };
-            let texture = match base_colour_texture {
-                0 => None,
-                id => match nodes.get(&id) {
-                    Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => Some(t.clone()),
-                    _ => return Err("invalid"),
-                },
-            };
-            Ok((g, base_colour, texture, stage))
+            Ok((g, base_colour, textured(base_colour_texture)?, stage, finish))
         };
         // What a batch or a skinned model draws: no stage draws those.
         let drawn = |geometry: u32, material: u32| match staged(geometry, material)? {
-            (g, base_colour, texture, None) => Ok((g, base_colour, texture)),
+            (g, base_colour, texture, None, finish) => Ok((g, base_colour, texture, finish)),
             _ => Err("unsupported"),
         };
         // A geometry with a skin is drawn only as a skinned model: its
@@ -1309,9 +1404,9 @@ impl Snapshot {
         for (&id, n) in nodes {
             let (surface, transform) = match n {
                 Node::Mesh(_) | Node::Colour(_) | Node::Texture(_) | Node::Material(_) => continue,
-                Node::Stage(_) | Node::Staged(_) => continue,
+                Node::Stage(_) | Node::Staged(_) | Node::Finish(_) => continue,
                 Node::Model(model) => {
-                    let (g, reflectance, texture, stage) = staged(model.geometry, model.material)?;
+                    let (g, reflectance, texture, stage, finish) = staged(model.geometry, model.material)?;
                     unskinned(g)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
@@ -1325,11 +1420,12 @@ impl Snapshot {
                         batch: None,
                         pose: None,
                         stage,
+                        finish,
                     });
                     continue;
                 }
                 Node::Skinned(model) => {
-                    let (g, reflectance, texture) = drawn(model.geometry, model.material)?;
+                    let (g, reflectance, texture, finish) = drawn(model.geometry, model.material)?;
                     let Some(Node::Pose(pose)) = nodes.get(&model.pose) else {
                         return Err("invalid");
                     };
@@ -1349,6 +1445,7 @@ impl Snapshot {
                         batch: None,
                         pose: Some((model.pose, pose.clone())),
                         stage: None,
+                        finish,
                     });
                     continue;
                 }
@@ -1377,7 +1474,7 @@ impl Snapshot {
                     if !batch.complete() {
                         return Err("invalid");
                     }
-                    let (g, base, texture) = drawn(batch.declared.geometry, batch.declared.material)?;
+                    let (g, base, texture, finish) = drawn(batch.declared.geometry, batch.declared.material)?;
                     unskinned(g)?;
                     geometry_triangles +=
                         u64::from(g.declared.triangles) * u64::from(batch.declared.rows);
@@ -1395,6 +1492,7 @@ impl Snapshot {
                             batch: Some(InBatch { node: id, row: number, base, tint: row.tint }),
                             pose: None,
                             stage: None,
+                            finish: finish.clone(),
                         });
                     }
                     continue;
@@ -1447,6 +1545,7 @@ impl Snapshot {
                         batch: None,
                         pose: None,
                         stage: None,
+                        finish: None,
                     });
                     continue;
                 }
@@ -1621,6 +1720,7 @@ enum Node {
     Sun(SunParams),
     Texture(Arc<Texture>),
     Material(MaterialParams),
+    Finish(FinishParams),
     Model(ModelParams),
     Batch(Arc<Batch>),
     Pose(Arc<Pose>),
@@ -1693,6 +1793,13 @@ impl Node {
                     return Err("invalid");
                 }
                 Self::Material(m)
+            }
+            FINISH => {
+                let m: FinishParams = decode_exact(&p.params)?;
+                if !m.valid() {
+                    return Err("invalid");
+                }
+                Self::Finish(m)
             }
             STAGED => {
                 let m: StagedParams = decode_exact(&p.params)?;
@@ -1784,6 +1891,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
                 (TEXTURE_ASSET, fresco_protocol::encode(&TextureAssetParams { hash: t.asset }))
             }
             Node::Material(m) => (MATERIAL, fresco_protocol::encode(m)),
+            Node::Finish(m) => (FINISH, fresco_protocol::encode(m)),
             Node::Stage(stage) => (
                 STAGE_ASSET,
                 fresco_protocol::encode(&StageAssetParams { hash: stage.asset, interface: STAGE_INTERFACE }),
@@ -3816,6 +3924,187 @@ mod geometry_tests {
         payload.extend_from_slice(&[255; 4]);
         s.data(&payload).unwrap();
         refuse(&mut s, "unsupported");
+    }
+
+    #[test]
+    fn a_finish_is_lit_by_the_published_formula_with_each_texture_in_its_place() {
+        let store = Store::new("finish");
+        // u grows with x, v shrinks as y grows: up the image is +y.
+        let uvs = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+        let quad = store.put(
+            &cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, Some(&uvs)).unwrap(),
+        );
+        let bare =
+            store.put(&cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, None).unwrap());
+        let four = |a: [u8; 4], b: [u8; 4]| cook_texture(4, 1, &[a, a, b, b].concat()).unwrap();
+        // Left: chalk, no metal. Right: half as rough, all metal. Red is
+        // not read.
+        let measures = store.put(&four([200, 255, 0, 255], [200, 128, 255, 255]));
+        // Left: straight out. Right: leaning towards growing u and up the
+        // image by the same amount.
+        let lean = store.put(&four([128, 128, 255, 255], [218, 218, 218, 255]));
+        // Left: open to the sky. Right: a quarter open.
+        let open = store.put(&four([255, 9, 9, 255], [64, 9, 9, 255]));
+        let glow = store.put(&four([255, 0, 0, 255], [0, 0, 255, 255]));
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let sun = SunParams { direction: [0.3, 0.4, 1.0], irradiance: [2.0, 1.5, 1.0] };
+        let towards = {
+            let long = sun.direction.iter().map(|x| x * x).sum::<f32>().sqrt();
+            sun.direction.map(|x| x / long)
+        };
+
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 902, SUN, sun.clone()).unwrap();
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        for (id, hash) in [(2, measures), (3, lean), (4, open), (5, glow)] {
+            set(&mut s, id, TEXTURE_ASSET, TextureAssetParams { hash }).unwrap();
+        }
+        let plain = FinishParams {
+            base_colour: [0.8, 0.5, 0.2],
+            base_colour_texture: 0,
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: 0,
+            normal_texture: 0,
+            normal_scale: 1.0,
+            occlusion_texture: 0,
+            occlusion_strength: 1.0,
+            emissive: [0.0; 3],
+            emissive_texture: 0,
+        };
+        set(&mut s, 6, MODEL, ModelParams { geometry: 1, material: 7, world_from_mesh: place }).unwrap();
+
+        // The quad spans x in [-2, 0] at z = 0; the view is 64 pixels
+        // over [-2, 2] seen from (0, 0, 2). Column 5 lies between the
+        // left pair of texels, column 24 between the right pair.
+        let seen_from = |column: usize| {
+            let at = [-2. + (column as f32 + 0.5) / 16., (1. - 32.5 / 64.) * 4. - 2., 0.];
+            let d = [0. - at[0], 0. - at[1], 2. - at[2]];
+            let long = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            d.map(|x| x / long)
+        };
+        let close = |got: [f32; 4], want: [f32; 3], what: &str| {
+            for k in 0..3 {
+                assert!((got[k] - want[k]).abs() <= 2e-4 * want[k].max(1.0), "{what}: {got:?} for {want:?}");
+            }
+        };
+        let add = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        let mul = |a: [f32; 3], b: [f32; 3]| [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+        let up = [0., 0., 1.];
+        let mut version = 0;
+        let mut shade = |s: &mut Session, finish: &FinishParams| {
+            set(s, 7, FINISH, finish.clone()).unwrap();
+            let mut lit = Vec::new();
+            s.commit(version, |_, snapshot, _, _| {
+                lit = render::shaded_at(snapshot, 64, 64).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            version += 1;
+            (lit[32 * 64 + 5], lit[32 * 64 + 24])
+        };
+
+        // Its own numbers alone: the environment is one from every side.
+        let matter = |metallic, roughness| shade::Matter { base: plain.base_colour, metallic, roughness };
+        let whole = |m: shade::Matter, n, column| {
+            add(m.under_sky(n, seen_from(column)), mul(m.lit(n, seen_from(column), towards), sun.irradiance))
+        };
+        let (left, right) = shade(&mut s, &plain);
+        close(left, whole(matter(1.0, 1.0), up, 5), "numbers alone, left");
+        close(right, whole(matter(1.0, 1.0), up, 24), "numbers alone, right");
+
+        // Roughness from green and metal from blue, times the numbers.
+        let (left, right) = shade(&mut s, &FinishParams { metallic_roughness_texture: 2, ..plain.clone() });
+        close(left, whole(matter(0.0, 1.0), up, 5), "measures, left");
+        close(right, whole(matter(1.0, 128.0 / 255.0), up, 24), "measures, right");
+        assert!((0..3).any(|k| (left[k] - whole(matter(1.0, 1.0), up, 5)[k]).abs() > 0.05), "the texture changed nothing");
+
+        // The normal texture: red along +x here, green along +y, at a
+        // scale of a half.
+        let (left, right) =
+            shade(&mut s, &FinishParams { normal_texture: 3, normal_scale: 0.5, ..plain.clone() });
+        let (x, z) = ((218.0f32 / 255.0 * 2.0 - 1.0) * 0.5, 218.0f32 / 255.0 * 2.0 - 1.0);
+        let long = (2.0 * x * x + z * z).sqrt();
+        let leaning = [x / long, x / long, z / long];
+        let straight = {
+            let (x, z) = ((128.0f32 / 255.0 * 2.0 - 1.0) * 0.5, 1.0f32);
+            let long = (2.0 * x * x + z * z).sqrt();
+            [x / long, x / long, z / long]
+        };
+        close(left, whole(matter(1.0, 1.0), straight, 5), "normal texture, left");
+        close(right, whole(matter(1.0, 1.0), leaning, 24), "normal texture, right");
+        // Green the other way up would lean it towards -y instead.
+        let wrong = whole(matter(1.0, 1.0), [leaning[0], -leaning[1], leaning[2]], 24);
+        assert!((0..3).any(|k| (right[k] - wrong[k]).abs() > 0.02), "green up or down cannot be told");
+
+        // Occlusion dims the environment's part alone, by its strength.
+        let (left, right) =
+            shade(&mut s, &FinishParams { occlusion_texture: 4, occlusion_strength: 0.5, ..plain.clone() });
+        close(left, whole(matter(1.0, 1.0), up, 5), "occlusion, left");
+        let m = matter(1.0, 1.0);
+        let dimmed = 1.0 + 0.5 * (64.0 / 255.0 - 1.0);
+        let want = add(
+            m.under_sky(up, seen_from(24)).map(|x| x * dimmed),
+            mul(m.lit(up, seen_from(24), towards), sun.irradiance),
+        );
+        close(right, want, "occlusion, right");
+
+        // What it sends of itself is added, the texture read as colour.
+        let (left, right) =
+            shade(&mut s, &FinishParams { emissive: [3.0, 2.0, 0.5], emissive_texture: 5, ..plain.clone() });
+        close(left, add(whole(m, up, 5), [3.0, 0.0, 0.0]), "glow, left");
+        close(right, add(whole(m, up, 24), [0.0, 0.0, 0.5]), "glow, right");
+
+        // A batch draws a finish too, its tint on the base colour.
+        let mut rows = Session::new(65_536).unwrap();
+        rows.set_assets(store.open());
+        view(&mut rows);
+        set(&mut rows, 902, SUN, sun.clone()).unwrap();
+        set(&mut rows, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut rows, 7, FINISH, plain.clone()).unwrap();
+        set(&mut rows, 6, BATCH, BatchParams { geometry: 1, material: 7, rows: 1 }).unwrap();
+        let mut payload = 6u32.to_le_bytes().to_vec();
+        payload.push(STREAM_ROWS);
+        for x in place.iter().flatten() {
+            payload.extend_from_slice(&x.to_le_bytes());
+        }
+        payload.extend_from_slice(&[255, 51, 0, 255]);
+        rows.data(&payload).unwrap();
+        rows.commit(0, |_, snapshot, _, _| {
+            let lit = render::shaded_at(snapshot, 64, 64).unwrap();
+            let tinted = shade::Matter { base: [0.8, 0.5 * (51.0 / 255.0), 0.0], metallic: 1.0, roughness: 1.0 };
+            close(lit[32 * 64 + 5], whole(tinted, up, 5), "a batch's row");
+            Ok(())
+        })
+        .unwrap();
+
+        // Each of these is refused and leaves the last version on show.
+        for bad in [
+            FinishParams { roughness: 1.5, ..plain.clone() },
+            FinishParams { metallic: -0.1, ..plain.clone() },
+            FinishParams { normal_scale: 17.0, ..plain.clone() },
+            FinishParams { normal_scale: f32::NAN, ..plain.clone() },
+            FinishParams { occlusion_strength: 2.0, ..plain.clone() },
+            FinishParams { emissive: [f32::INFINITY, 0.0, 0.0], ..plain.clone() },
+            FinishParams { base_colour: [1.5, 0.0, 0.0], ..plain.clone() },
+        ] {
+            assert_eq!(set(&mut s, 8, FINISH, bad), Err("invalid"));
+        }
+        let refuse = |s: &mut Session, reason: &str| {
+            assert_eq!(s.commit(version, |_, _, _, _| panic!("a bad finish drawn")), Err(reason));
+        };
+        refuse(&mut s, "invalid");
+        // A texture that is no texture node, and one on a mesh without
+        // coordinates to read it at.
+        set(&mut s, 8, FINISH, FinishParams { occlusion_texture: 1, ..plain.clone() }).unwrap();
+        set(&mut s, 9, MODEL, ModelParams { geometry: 1, material: 8, world_from_mesh: place }).unwrap();
+        refuse(&mut s, "invalid");
+        set(&mut s, 8, FINISH, FinishParams { normal_texture: 3, ..plain.clone() }).unwrap();
+        set(&mut s, 10, GEOMETRY_ASSET, GeometryAssetParams { hash: bare }).unwrap();
+        set(&mut s, 9, MODEL, ModelParams { geometry: 10, material: 8, world_from_mesh: place }).unwrap();
+        refuse(&mut s, "invalid");
     }
 
     #[test]
