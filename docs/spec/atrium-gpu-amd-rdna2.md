@@ -1693,7 +1693,12 @@ colour target into layer `l` is the image's base with
 driver offers no geometry shaders or `shaderOutputLayer`, so no shader picks
 another, and a multiview pass draws each view's layer apart). `ClearColorImage` of a layered tiled
 image clears each subresource through its own view. A resolve into one is
-refused (gfx1036 has no MSAA). `loader_tiled_layers_sample` samples every
+refused (gfx1036 has no MSAA). Depth layers (`SW_64KB_Z_X`) stay separate
+surfaces reached by moving the VA, which holds because nothing names a
+depth slice (the DB draws slice 0 of the layer's address, the depth
+descriptor refuses layers) and each layer is whole 64 KiB blocks (a debug
+assertion at image create); layered depth views must move depth to named
+layers too. `loader_tiled_layers_sample` samples every
 layer and mip through 2D, 2D-array and cube views after an upload,
 subresource clears and draws into a layer's mip; `loader_mip_render` draws
 into mips of layer 2 of 3.

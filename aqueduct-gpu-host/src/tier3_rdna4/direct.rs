@@ -12857,6 +12857,14 @@ mod hw {
                 }
                 st.htile_logged = st.htile_logged.saturating_add(1);
             }
+            // A gfx1036 depth layer (SW_64KB_Z_X) is its own surface, reached
+            // by moving the VA: nothing names a depth slice. That holds only
+            // while each layer is whole 64 KiB blocks.
+            debug_assert!(
+                !(target::is_gfx10() && tiled_64kb && matches!(kind, DirectImageKind::DepthStencil { .. }))
+                    || (layout.one_layer_bytes % 65_536 == 0 && stencil_one_layer_bytes % 65_536 == 0),
+                "a gfx1036 depth layer is not 64 KiB aligned"
+            );
             st.targets.insert(
                 id,
                 DirectTarget {
