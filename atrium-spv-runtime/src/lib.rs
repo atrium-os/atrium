@@ -982,7 +982,8 @@ unsafe fn read_at_lod(tex: &TexDesc, s: &SamplerDesc, lod: f32,
                       read: impl Fn(&TexDesc) -> [f32; 4]) -> [f32; 4] {
     let l = clamp_lod(s, lod);
     if s.mip_linear == 0 || !(l > 0.0) || tex.mip_count <= 1 || tex.mip_descs.is_null() {
-        return read(pick_tex_mip(tex, l.round() as i32));
+        // Vulkan's nearest level is ceil(lod + 0.5) - 1: a half rounds down.
+        return read(pick_tex_mip(tex, ((l + 0.5).ceil() - 1.0) as i32));
     }
     let l = l.min((tex.mip_count - 1) as f32);
     let low = l.floor();
@@ -2312,6 +2313,7 @@ compare_enable: 0, compare_op: 0,
         let blended = SamplerDesc { mip_linear: 1, ..samp };
         for (lod, nearest, linear) in [
             (0.25, [1.0, 0.0, 0.0, 1.0], [0.75, 0.0, 0.25, 1.0]),
+            (0.5, [1.0, 0.0, 0.0, 1.0], [0.5, 0.0, 0.5, 1.0]),
             (0.75, [0.0, 0.0, 1.0, 1.0], [0.25, 0.0, 0.75, 1.0]),
             (-1.0, [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
             (7.5, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]),

@@ -766,7 +766,8 @@ material set 1 bindings 0 to 4).
 explicit one) clamp the LOD to the sampler's `[minLod, maxLod]`, then a
 LINEAR sampler (`SamplerDesc::mip_linear`, from `mipmapMode`) blends the
 two levels the LOD lies between by its fraction and a NEAREST one reads
-the nearer. A LOD past the last level reads the last level, as Vulkan
+the nearer (level `ceil(lod + 0.5) - 1`, so a half rounds down, as
+Vulkan has it). A LOD past the last level reads the last level, as Vulkan
 clamps it to `levelCount - 1`; before, it read level 0, and a LINEAR
 sampler was read as NEAREST (Ludus's finish textures far off).
 
