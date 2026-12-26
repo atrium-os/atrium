@@ -73,7 +73,7 @@ void main() {
     // triangle's own for a mesh without (`lit_normal` in the reference).
     float len = length(lit);
     vec3 n = facing;
-    if (len > 0.5) {
+    if (len > 0.5 && len < 2.0) {
         n = lit / len;
         if (dot(n, facing) < 0.0) {
             n = -n;

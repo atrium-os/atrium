@@ -70,6 +70,12 @@ void main() {
     rel = vec3(dot(d.rel0, p), dot(d.rel1, p), dot(d.rel2, p));
     n = moved(d.rel0, d.rel1, d.rel2, n);
     float len = length(n);
-    lit = len > 0.0 ? n / len : vec3(0.0);
+    // No normal where the rows flatten it to nothing or carry it out of
+    // range (`MOVED_NORMAL` in the reference); a length that is not a
+    // number fails both tests.
+    lit = vec3(0.0);
+    if (len > 1e-18 && len < 1e18) {
+        lit = n / len;
+    }
     gl_Position = d.clip_from_mesh * p;
 }

@@ -72,13 +72,20 @@ fn lit_normal(tri: &Triangle, p: V, facing: V) -> V {
     let Some((b1, b2)) = within(tri, p) else { return facing };
     let [n0, n1, n2] = tri.normals;
     let n = add(n0, add(scale(sub(n1, n0), b1), scale(sub(n2, n0), b2)));
+    // Normals of length one blend to something between a half and one
+    // wherever they mean a direction; anything else, and anything not
+    // finite, is no normal.
     let long = dot(n, n).sqrt();
-    if !(long > 0.5) {
+    if !(long > 0.5 && long < 2.0) {
         return facing;
     }
     let n = scale(n, 1. / long);
     if dot(n, facing) < 0. { scale(n, -1.) } else { n }
 }
+
+/// The lengths between which a moved normal is still a direction; outside
+/// them, and where it is not finite, the vertex has no normal.
+pub const MOVED_NORMAL: (f32, f32) = (1e-18, 1e18);
 
 /// A mesh normal moved by three rows as a normal is: by the cofactors of
 /// the rows' turning and scaling part, so that it stays square to the
@@ -485,8 +492,10 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
                 Some(rows) => moved_normal(rows, n),
                 None => n,
             };
+            // No normal where the rows flatten it to nothing or carry
+            // it out of range.
             let long = dot(n, n).sqrt();
-            (long > 0.).then(|| scale(n, 1. / long))
+            (long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1).then(|| scale(n, 1. / long))
         };
         for idx in &g.triangles {
             let (Some(a), Some(b), Some(c)) = (at(idx[0]), at(idx[1]), at(idx[2])) else {

@@ -81,6 +81,7 @@ ran "a batch is seen, lit and shadowed as the reference sees its rows, ten thous
     a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
     a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it
     meshes_with_normals_are_lit_by_them_blended_as_the_reference_lights_them
+    a_normal_of_nothing_and_a_placement_squashed_flat_put_nothing_unreal_in_a_frame
     ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them"
 ran "a skinned mesh is the mesh moved by hand by the same joints, follows a rewrite, and joints are refused where they do not fit" "
     a_skinned_strip_is_the_strip_moved_by_hand_and_follows_its_joints

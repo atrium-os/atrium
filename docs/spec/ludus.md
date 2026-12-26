@@ -2472,8 +2472,14 @@ where the normal map that needs them arrives.
     corner, and blended between the corners.
   - At a pixel the blended normal is brought to length one again and
     turned to the side the triangle faces the eye from. Where the mesh
-    gives no normals (all zeros in the vertex), or the blend is shorter
-    than a half, the triangle's own normal is used: flat, as before.
+    gives no normals (all zeros in the vertex), or the blend's length
+    is not between a half and two, the triangle's own normal is used:
+    flat, as before. A moved normal whose length is not between 1e-18
+    and 1e18 counts as none. Both tests are ranges, so a length that is
+    not a number fails them and nothing not finite reaches a colour.
+  - A normal's parts are finite and at most 1,000 either way, checked
+    by the cooker and again when the worker loads the mesh
+    (`MAX_NORMAL`).
   - The sun reaches a point only where it is in front of the triangle
     itself as well as of that normal, and the shadow lookup steps off
     the surface along the triangle's normal. So a rounded mesh has no
@@ -2495,6 +2501,9 @@ where the normal map that needs them arrives.
   unlike the same meshes without normals. With the placement's rows
   applied to the normal as to a direction, the plant, 36,174 pixels of
   the balls differ and the test fails.
+- The reference's path tracer (`frame_at`) still lights by the
+  triangle's own normal: it and `shaded_at` are not to be compared on
+  a mesh with normals.
 - **Not yet run** on our driver's CPU backend or on the iGPU.
 
 ## 10. Where it will not work

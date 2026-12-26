@@ -898,6 +898,39 @@ fn meshes_with_normals_are_lit_by_them_blended_as_the_reference_lights_them() {
     }
 }
 
+#[test]
+fn a_normal_of_nothing_and_a_placement_squashed_flat_put_nothing_unreal_in_a_frame() {
+    let _alone = common::alone();
+    let mut balls = scenes().swap_remove(1).1;
+    balls.sun = Some(sun([0.5, 0.7, 0.6]));
+    let coarse = sphere(8, 12);
+    // Every normal zero: the mesh says it has normals and gives none.
+    let mut declared = coarse.declared.clone();
+    declared.streams |= fresco_3d::HAS_NORMALS;
+    let none = Arc::new(Geometry { declared, normals: vec![[0.0; 3]; coarse.positions.len()], ..(*coarse).clone() });
+    let flat = Snapshot { geometry: balls.geometry.iter().map(|p| GeometrySurface { geometry: coarse.clone(), ..p.clone() }).collect(), ..take(&balls) };
+    let zeroed = Snapshot { geometry: balls.geometry.iter().map(|p| GeometrySurface { geometry: none.clone(), ..p.clone() }).collect(), ..take(&balls) };
+    // Real normals under rows that squash one axis, then all three, to
+    // almost nothing: the second moves every normal out of range.
+    let mut squashed = rounded(&flat);
+    squashed.geometry[1].world_from_mesh = Some([[0.5, 0., 0., 0.9], [0., 0.5, 0., 0.2], [0., 0., 1e-30, 0.6]]);
+    squashed.geometry[2].world_from_mesh = Some([[1e-12, 0., 0., -1.8], [0., 1e-12, 0., -0.3], [0., 0., 1e-12, -0.5]]);
+    let mut renderer = renderer();
+    let plain = renderer.render(&flat).unwrap();
+    let frame = renderer.render(&zeroed).unwrap();
+    let unlike = frame.colour.iter().zip(&plain.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 1e-4)).count();
+    assert_eq!(unlike, 0, "a mesh whose normals are all zero is not drawn flat");
+    let frame = renderer.render(&squashed).unwrap();
+    drop(renderer);
+    let unreal = frame.colour.iter().flatten().filter(|x| !x.is_finite()).count();
+    assert_eq!(unreal, 0, "a squashed placement put numbers that are not finite in the frame");
+    let reference = shaded_at(&squashed, WIDTH, HEIGHT).unwrap();
+    assert!(reference.iter().flatten().all(|x| x.is_finite()), "the reference's frame has numbers that are not finite");
+    let (compared, wrong, _) = lighting(&frame, &squashed);
+    common::say(&format!("squashed placements: {compared} px compared, {wrong} differ, none unreal"));
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+}
+
 /// A wall and, over it, `side` by `side` small blocks as one batch (node 9),
 /// each with its own turn, height and tint.
 fn crowd(side: u32) -> Snapshot {

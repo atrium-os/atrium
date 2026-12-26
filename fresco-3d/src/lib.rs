@@ -383,6 +383,9 @@ pub const STREAM_TRIANGLES: u8 = 1;
 pub const STREAM_NORMALS: u8 = 2;
 pub const STREAM_UVS: u8 = 3;
 pub const HAS_NORMALS: u8 = 1;
+/// The largest part of a mesh's normal, either way. A normal need not be
+/// of length one; one of all zeros says the vertex has none.
+pub const MAX_NORMAL: f32 = 1e3;
 pub const HAS_UVS: u8 = 2;
 /// A skin: for each vertex four joint numbers, then four weights, a byte
 /// each, the weights summing to 255. Only a [`SKINNED`] record draws a
@@ -477,7 +480,7 @@ pub fn cook_skinned_geometry(
 ) -> Result<Vec<u8>, &'static str> {
     let vertices = u32::try_from(positions.len()).map_err(|_| "capacity")?;
     let count = u32::try_from(triangles.len()).map_err(|_| "capacity")?;
-    if normals.is_some_and(|n| n.len() != positions.len())
+    if normals.is_some_and(|n| n.len() != positions.len() || n.iter().flatten().any(|x| !(x.abs() <= MAX_NORMAL)))
         || uvs.is_some_and(|u| u.len() != positions.len())
         || skin.is_some_and(|s| s.len() != positions.len())
     {
@@ -1079,7 +1082,10 @@ impl Geometry {
         match stream {
             STREAM_POSITIONS => floats(&mut self.positions, v, bytes, f32s),
             STREAM_NORMALS if d.streams & HAS_NORMALS != 0 => {
-                floats(&mut self.normals, v, bytes, f32s)
+                // A normal is a direction: finite, and no longer than
+                // MAX_NORMAL a part, so that moving it cannot overflow.
+                let part = |chunk: &[u8]| f32s(chunk).filter(|x| x.abs() <= MAX_NORMAL);
+                floats(&mut self.normals, v, bytes, part)
             }
             STREAM_UVS if d.streams & HAS_UVS != 0 => floats(&mut self.uvs, v, bytes, f32s),
             STREAM_SKIN if d.streams & HAS_SKIN != 0 => {
