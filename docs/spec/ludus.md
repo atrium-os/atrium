@@ -2504,23 +2504,26 @@ where the normal map that needs them arrives.
 - The reference's path tracer (`frame_at`) still lights by the
   triangle's own normal: it and `shaded_at` are not to be compared on
   a mesh with normals.
-- **On the iGPU** (igpu-36, 2026-12-26, `47227c8b`, module md5
-  `3f6e8532…`): the `reference` file passes 19 of 19 in the jailed
-  gate, the smooth-normal tests with llvmpipe's numbers (305 pixels of
-  the batch of blocks) and nothing unreal from the squashed
-  placements; the 1080p play had a median frame of 26.4 ms (one run).
-  The gate as a whole was red there, 11 of 13 host and 49 of 60 guest
-  checks, for two reasons outside the GPU:
-  - our driver's CPU backend, which the gate's two supervised games
-    draw on, cannot compile the skinned scene vertex stage as it now is
-    (`atrium-spv-compile`, bespoke backend: "iced-x86: Only one label
-    per instruction is allowed"; the cranelift backend compiles it).
-    Open with the CPU renderer work; not worked round here.
-    `ludus-cpu-driver-check.sh` is 2 of 6 until it is fixed.
+- **As run** (2026-12-26, `922b8c75`, which holds main `9df2db0c5`):
+  on llvmpipe the M1 gate passes 22 of 22 and M2 20 of 20; on our
+  driver's CPU backend `ludus-cpu-driver-check.sh` passes the same
+  counts; on the iGPU the jailed gate passes in full (igpu-37, module
+  md5 `3f6e8532…`: 13 host and 60 guest checks, `reference` 19 of 19
+  with llvmpipe's numbers, `blend`, `rows` and `skin` 2 of 2 each), and
+  the 1080p play had a median frame of 26.8 ms against 24.9 before the
+  normals (one run, so not a measurement: the vertex is 12 bytes
+  larger and the vertex stage moves a normal).
+- **Found on the way** (igpu-36, the run before):
+  - our driver's CPU backend could not compile the skinned scene
+    vertex stage, drew a value equal at a triangle's three corners as
+    not quite constant, and read stray bytes for a vertex input a
+    pipeline did not name. All three were faults of the driver, fixed
+    there (main `9df2db0c5`), not worked round here.
   - the device tests `blend`, `rows` and `skin` made scene pipelines
     without the normal their vertex stage reads. llvmpipe drew them;
-    our driver refuses such a pipeline, rightly. The tests now give
-    the normal (`5382827b`); not yet rerun on the iGPU.
+    our driver refused them on the iGPU, rightly: Vulkan leaves such an
+    input undefined. The tests now give the normal, and the renderer's
+    own scene pipelines always name it.
 
 ## 10. Where it will not work
 
