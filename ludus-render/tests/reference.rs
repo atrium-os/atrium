@@ -410,6 +410,47 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
         .count()
 }
 
+/// Where a frame and the reference disagree, for whoever reads a failure:
+/// how many pixels see another object and how many the same one at
+/// another depth, the box around them, and the pairs seen most.
+fn disagreeing(frame: &Frame, reference: &[Option<(u32, f32)>]) -> String {
+    let (mut other, mut deep, mut worst) = (0usize, 0usize, 0.0f32);
+    let (mut low, mut high) = ([usize::MAX; 2], [0usize; 2]);
+    let mut pairs = std::collections::BTreeMap::<(i64, i64), usize>::new();
+    for (at, pair) in frame.visibility.iter().zip(reference).enumerate() {
+        let (seen, wanted) = match pair {
+            (None, None) => continue,
+            (Some((a, da)), Some((b, db))) if a == b => {
+                let off = (da - db).abs() / db.max(1.0);
+                if off <= 1e-3 {
+                    continue;
+                }
+                deep += 1;
+                worst = worst.max(off);
+                (i64::from(*a), i64::from(*b))
+            }
+            // -1: nothing is seen there.
+            (a, b) => (a.map_or(-1, |v| i64::from(v.0)), b.map_or(-1, |v| i64::from(v.0))),
+        };
+        if seen != wanted {
+            other += 1;
+        }
+        *pairs.entry((seen, wanted)).or_default() += 1;
+        let xy = [at % WIDTH, at / WIDTH];
+        for c in 0..2 {
+            low[c] = low[c].min(xy[c]);
+            high[c] = high[c].max(xy[c]);
+        }
+    }
+    let mut most: Vec<_> = pairs.iter().map(|(pair, n)| (*n, *pair)).collect();
+    most.sort_unstable_by(|a, b| b.cmp(a));
+    most.truncate(6);
+    format!(
+        "{other} px see another object, {deep} the same one at another depth (worst {worst:.4} of it); in x {}..={} y {}..={}; {} pairs of (seen, wanted), the most: {most:?}",
+        low[0], high[0], low[1], high[1], pairs.len()
+    )
+}
+
 #[test]
 fn every_fixture_scene_sees_what_the_reference_sees() {
     let _alone = common::alone();
@@ -833,6 +874,7 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
         wrong as f64 * 100.0 / reference.len() as f64,
         differ as f64 * 100.0 / compared as f64
     );
+    common::say(&format!("a batch of {rows} disagrees: {}", disagreeing(&first, &reference)));
     assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
     assert!(unlit > compared / 50 && unlit < compared * 49 / 50, "{unlit} of {compared}");
     assert!(differ as f64 <= LIGHT_TOLERATED * compared as f64, "{differ} of {compared} pixels differ");
@@ -871,7 +913,11 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
     inside[2][3] = if inside[2][3] > 1.0 { 0.85 } else { 1.15 };
     let kept = renderer.render(&snapshot).unwrap();
     assert_eq!(kept.uploaded_bytes, 52);
-    let fresh = self::renderer().render(&snapshot).unwrap();
+    // The first is closed before the second is opened: a GPU may give one
+    // client at a time its graphics queue.
+    drop(renderer);
+    let mut renderer = self::renderer();
+    let fresh = renderer.render(&snapshot).unwrap();
     let apart = |a: &Frame, b: &Frame| {
         a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
     };
@@ -912,6 +958,7 @@ fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
         "10,000 crates: {in_view} in view, {wrong} px disagree ({:.4}%), frame ms {:.1} {:.1} {:.1} (render and readback, not a product number)",
         wrong as f64 * 100.0 / reference.len() as f64, times[0], times[1], times[2]
     );
+    common::say(&format!("10,000 crates disagree: {}", disagreeing(&frame, &reference)));
     assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
     // Each crate is its own tint over the material's colour.
     let env = snapshot.environment.radiance;
@@ -1080,7 +1127,11 @@ fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
     let now = arms(&arm, &wall, [REST, fore, REST]);
     let kept = renderer.render(&now).unwrap();
     assert_eq!(kept.uploaded_bytes, 48);
-    let fresh = self::renderer().render(&now).unwrap();
+    // The first is closed before the second is opened: a GPU may give one
+    // client at a time its graphics queue.
+    drop(renderer);
+    let mut renderer = self::renderer();
+    let fresh = renderer.render(&now).unwrap();
     let apart = |a: &Frame, b: &Frame| {
         a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
     };

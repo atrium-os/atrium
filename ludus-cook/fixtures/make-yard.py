@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the yard: a small glTF scene for the Ludus checks.
 
-    make-yard.py OUT_DIR [--figure] [--fountain]
+    make-yard.py OUT_DIR [--figure] [--fountain] [--toon]
 
 Writes yard.gltf, yard.bin and ground.png. It uses each way a glTF file
 holds data that the cooker reads: a buffer in a file, a buffer in a data
@@ -34,6 +34,10 @@ body. The yard without it is unchanged, byte for byte.
 With --fountain the yard also has a fountain: a low blue basin 0.8 m
 square at x = 5.5, z = 2, no body. It is a model like any other; a game
 that finds a model of that name sprays from it.
+
+With --toon the ball's red material is drawn by a surface stage of the
+yard's own: toon.surface.glsl, written beside the scene, which lights it
+in three flat steps with a blue dark side.
 """
 import base64, json, math, struct, sys, zlib
 from pathlib import Path
@@ -231,6 +235,13 @@ def main():
         scene_nodes.append(len(nodes))
         nodes.append({"name": "fountain", "mesh": post, "translation": [5.5, 0.1, 2], "scale": [0.4, 0.1, 0.4]})
 
+    red = {"name": "red", "doubleSided": True,
+           "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1], "metallicFactor": 0}}
+    if "--toon" in sys.argv[2:]:
+        # Three steps up to a light of 1.2; the darkest step tinted blue.
+        red["extras"] = {"ludus": {"stage": "toon.surface.glsl", "own": [3, 1.2, 0, 0, 0.1, 0.1, 0.5]}}
+        (out / "toon.surface.glsl").write_bytes((Path(__file__).parent / "toon.surface.glsl").read_bytes())
+
     gltf = {
         "asset": {"version": "2.0", "generator": "atrium ludus-cook/fixtures/make-yard.py"},
         "extensionsUsed": ["KHR_lights_punctual"],
@@ -244,8 +255,7 @@ def main():
         "materials": [
             {"name": "ground", "doubleSided": True,
              "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0}},
-            {"name": "red", "doubleSided": True,
-             "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1], "metallicFactor": 0}},
+            red,
             {"name": "orange", "doubleSided": True,
              "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.5, 0.1, 1], "metallicFactor": 0}},
             {"name": "blue", "doubleSided": True,

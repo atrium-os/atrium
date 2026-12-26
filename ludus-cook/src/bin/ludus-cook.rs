@@ -48,6 +48,9 @@ fn main() -> ExitCode {
                     report.clip_bytes
                 );
             }
+            if report.stages != 0 {
+                println!("cooked {} surface stages ({} bytes)", report.stages, report.stage_bytes);
+            }
             for note in &report.notes {
                 println!("left out: {note}");
             }

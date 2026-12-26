@@ -51,7 +51,7 @@ fn the_yard_cooks_to_what_its_author_wrote() {
     let dir = Dir::new("yard");
     let source = yard(&dir.0.join("src"));
     let out = dir.0.join("cooked");
-    let report = cook(&source, &out, &Options { environment: [0.1, 0.2, 0.3] }).unwrap();
+    let report = cook(&source, &out, &Options { environment: [0.1, 0.2, 0.3], ..Options::default() }).unwrap();
     let index = Index::decode(&std::fs::read(out.join("scene.ludus")).unwrap()).unwrap();
     assert_eq!(index, report.index);
     assert_eq!(report.notes, Vec::<String>::new(), "the yard uses nothing Ludus leaves out");
@@ -117,7 +117,7 @@ fn the_yard_cooks_to_what_its_author_wrote() {
 
     // The same input cooks to the same bytes.
     let again = dir.0.join("again");
-    cook(&source, &again, &Options { environment: [0.1, 0.2, 0.3] }).unwrap();
+    cook(&source, &again, &Options { environment: [0.1, 0.2, 0.3], ..Options::default() }).unwrap();
     assert_eq!(std::fs::read(out.join("scene.ludus")).unwrap(), std::fs::read(again.join("scene.ludus")).unwrap());
     let listing = |d: &Path| {
         let mut names: Vec<_> = std::fs::read_dir(d.join("assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -436,4 +436,83 @@ fn animations_cook_to_clips_keyed_for_the_cooked_joints() {
     })
     .unwrap();
     assert!(bare.clips.is_empty() && bare.skins.is_empty());
+}
+
+/// A triangle whose material is drawn by the surface function `surface`,
+/// written beside it as `look.glsl`, with `own` as its numbers.
+fn looked(dir: &Path, surface: &str, own: Value) -> PathBuf {
+    let path = triangle(dir, |doc| {
+        doc["materials"][0]["extras"] = json!({"ludus": {"stage": "look.glsl", "own": own}});
+    });
+    std::fs::write(dir.join("look.glsl"), surface).unwrap();
+    path
+}
+
+#[test]
+fn a_materials_surface_function_cooks_to_a_stage_a_worker_admits() {
+    let dir = Dir::new("stage");
+    let toon = std::fs::read_to_string(format!("{}/fixtures/toon.surface.glsl", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let out = dir.0.join("out");
+    let report = cook(&looked(&dir.0, &toon, json!([3, 1.2, 0, 0, 0.1, 0.1, 0.5])), &out, &Options::default()).unwrap();
+    assert_eq!((report.stages, report.index.looks.len()), (1, 1));
+    let look = report.index.looks[0];
+    assert_eq!(look.material, 0);
+    let mut own = [0.0f32; 16];
+    own[..7].copy_from_slice(&[3., 1.2, 0., 0., 0.1, 0.1, 0.5]);
+    assert_eq!(look.own, own);
+    // The stage is in the bundle under its hash, it is what a worker
+    // admits, and the index on disk names it.
+    let name: String = look.stage.iter().map(|b| format!("{b:02x}")).collect();
+    let stage = std::fs::read(out.join("assets").join(name)).unwrap();
+    assert_eq!(report.stage_bytes, stage.len() as u64);
+    fresco_3d::admit_stage(&stage).unwrap();
+    let index = Index::decode(&std::fs::read(out.join("scene.ludus")).unwrap()).unwrap();
+    assert_eq!(index.looks, report.index.looks);
+    // Nothing of the build is left in the bundle.
+    assert!(!out.join("stage.tmp").exists());
+    assert_eq!(std::fs::read_dir(out.join("assets")).unwrap().count(), 2);
+
+    // The yard with its toon ball: the red material alone has the look.
+    let yard_dir = Dir::new("stage-yard");
+    let script = format!("{}/fixtures/make-yard.py", env!("CARGO_MANIFEST_DIR"));
+    assert!(Command::new("python3").arg(script).arg(&yard_dir.0).arg("--toon").status().unwrap().success());
+    let report = cook(&yard_dir.0.join("yard.gltf"), &yard_dir.0.join("out"), &Options::default()).unwrap();
+    assert_eq!(report.index.looks.len(), 1);
+    let ball = report.index.models.iter().find(|m| m.name == "ball").unwrap();
+    assert_eq!(report.index.looks[0].material, ball.material);
+    assert_eq!(report.index.materials[ball.material as usize].base_colour, [0.8, 0.1, 0.1]);
+    // The same function, the same stage.
+    assert_eq!(report.index.looks[0].stage, look.stage);
+
+    // What cannot be a stage is refused, and the cook says why in the
+    // title's own terms.
+    let refused = |tag: &str, surface: &str, own: Value, options: &Options| {
+        let dir = Dir::new(tag);
+        let said = cook(&looked(&dir.0, surface, own), &dir.0.join("out"), options).unwrap_err().to_string();
+        assert!(!dir.0.join("out/stage.tmp").exists(), "{tag}: the build was left behind");
+        said
+    };
+    let plain = Options::default();
+    // A mistake on the function's second line is reported there.
+    let said = refused("stage-typo", "vec3 surface(Surface s, vec4 own[4]) {\n    return s.bas;\n}\n", json!([]), &plain);
+    assert!(said.contains("look.glsl: it does not compile") && said.contains(":2:"), "{said}");
+    let looping = "vec3 surface(Surface s, vec4 own[4]) {\n    vec3 c = s.base;\n    for (int i = 0; i < 4; i++) c *= 0.9;\n    return c;\n}\n";
+    let said = refused("stage-loop", looping, json!([]), &plain);
+    assert!(said.ends_with("look.glsl: no worker would run it: stage: a loop"), "{said}");
+    let discarding = "vec3 surface(Surface s, vec4 own[4]) {\n    if (s.uv.x > 0.5) discard;\n    return s.base;\n}\n";
+    let said = refused("stage-discard", discarding, json!([]), &plain);
+    assert!(said.ends_with("no worker would run it: stage: a discard"), "{said}");
+    let reaching = "layout(set = 2, binding = 0) uniform sampler2D other;\nvec3 surface(Surface s, vec4 own[4]) {\n    return texture(other, s.uv).rgb;\n}\n";
+    let said = refused("stage-reach", reaching, json!([]), &plain);
+    assert!(said.contains("no worker would run it: stage: "), "{said}");
+    let said = refused("stage-many", &toon, json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), &plain);
+    assert!(said.ends_with("a stage reads at most sixteen numbers, each a finite one"), "{said}");
+    let lacking = Options { glslang: "/nonexistent/glslangValidator".into(), ..Options::default() };
+    let said = refused("stage-tool", &toon, json!([]), &lacking);
+    assert!(said.contains("/nonexistent/glslangValidator"), "{said}");
+    // A function elsewhere than beside the scene is not read.
+    let dir = Dir::new("stage-away");
+    let path = triangle(&dir.0, |doc| doc["materials"][0]["extras"] = json!({"ludus": {"stage": "../look.glsl"}}));
+    let said = cook(&path, &dir.0.join("out"), &plain).unwrap_err().to_string();
+    assert!(said.contains("a path must stay inside the scene's directory"), "{said}");
 }

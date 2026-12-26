@@ -82,14 +82,22 @@ impl Drawn {
 }
 
 /// An entity whose model a game's own surface stage draws
-/// ([`Game::restage`]). `own` is the sixteen numbers the stage reads; a
+/// (a level's look for its material, or [`Game::restage`]). `own` is the sixteen numbers the stage reads; a
 /// frame in which they changed sends them, and nothing else of the look.
+/// Models a level gave one material share its look: new numbers on one
+/// of them are new numbers for all.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Look {
     staged: ludus_scene::Staged,
     pub own: [f32; 16],
     /// What the worker has.
     sent: [f32; 16],
+}
+impl Look {
+    /// A look the scene already has with these numbers.
+    pub(crate) fn new(staged: ludus_scene::Staged, own: [f32; 16]) -> Self {
+        Self { staged, own, sent: own }
+    }
 }
 
 /// An entity the worker draws as one row of a batch. Its `Transform` is
@@ -672,7 +680,7 @@ impl Game {
         let staged = link.scene.staged(base_colour, None, named, own)?;
         let model = link.scene.dress(drawn.model, staged.material(), placement(&at))?;
         link.staged = true;
-        world.entity_mut(entity).insert((Drawn { model, sent: placement(&at) }, Look { staged, own, sent: own }));
+        world.entity_mut(entity).insert((Drawn { model, sent: placement(&at) }, Look::new(staged, own)));
         Ok(())
     }
 

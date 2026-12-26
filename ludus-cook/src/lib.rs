@@ -26,7 +26,7 @@ use glam::{Mat4, Quat, Vec3};
 use gltf::khr_lights_punctual::Kind;
 use ludus_scene::clip::{self, Clip, Track};
 use ludus_scene::index::{
-    Body, Camera, ClipRef, Index, Joint, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
+    Body, Camera, ClipRef, Index, Joint, Look, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
 };
 
 /// The largest scene file, buffer or image the cooker will read.
@@ -50,12 +50,22 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct Options {
     /// What a ray that leaves the scene sees. glTF has no word for it.
     pub environment: [f32; 3],
+    /// The GLSL compiler a surface stage is built with: `glslangValidator`
+    /// by name or by path. Run only for a scene with a stage.
+    pub glslang: PathBuf,
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { environment: [0.25, 0.3, 0.4] }
+        Self { environment: [0.25, 0.3, 0.4], glslang: "glslangValidator".into() }
     }
 }
+
+/// The system's fragment stage, which a title's surface function is
+/// compiled into. A worker whose own differs in what a stage may touch
+/// refuses the result by its interface number.
+const SYSTEM_STAGE: &str = include_str!("../../ludus-render/shaders/scene.frag");
+/// The longest surface function, in bytes of GLSL.
+const MAX_SURFACE_SOURCE: usize = 64 * 1024;
 
 /// What a cook made.
 #[derive(Debug)]
@@ -64,6 +74,9 @@ pub struct Report {
     pub geometry_bytes: u64,
     pub texture_bytes: u64,
     pub clip_bytes: u64,
+    /// The stages of the title's own, cooked.
+    pub stages: u32,
+    pub stage_bytes: u64,
     /// Things the scene holds that were left out, one line each, in order.
     pub notes: Vec<String>,
 }
@@ -80,6 +93,23 @@ struct Extras {
 struct Physics {
     body: String,
     shape: String,
+}
+
+/// `{"ludus": {"stage": "toon.surface.glsl", "own": [3, 1.2]}}` in a
+/// material's `extras`: the material is drawn by the surface function in
+/// that file, beside the scene, which reads `own` (at most sixteen
+/// numbers; the rest are zero).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialExtras {
+    ludus: Option<Staged>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Staged {
+    stage: String,
+    #[serde(default)]
+    own: Vec<f32>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -123,6 +153,10 @@ struct Cook<'a> {
     images: BTreeMap<usize, u32>,
     /// glTF material index (or none) to material index.
     materials: BTreeMap<Option<usize>, u32>,
+    /// A surface function's file to its cooked stage's hash.
+    stages: BTreeMap<String, [u8; 32]>,
+    stage_bytes: u64,
+    glslang: &'a Path,
     /// Each glTF node's parent, and its placement relative to it.
     parents: Vec<Option<usize>>,
     locals: Vec<Mat4>,
@@ -292,6 +326,54 @@ impl Cook<'_> {
         Ok(at)
     }
 
+    /// Compile the surface function in `file` into the system's fragment
+    /// stage, and keep the result if a worker would admit it. Returns its
+    /// hash.
+    fn stage(&mut self, which: &str, file: &str) -> Result<[u8; 32]> {
+        if let Some(known) = self.stages.get(file) {
+            return Ok(*known);
+        }
+        let surface = resolve(self.base, file)?;
+        if surface.len() > MAX_SURFACE_SOURCE {
+            return refuse(format!("{which}: {file}: a surface function may be at most {MAX_SURFACE_SOURCE} bytes"));
+        }
+        let surface = String::from_utf8(surface).map_err(|_| Error(format!("{which}: {file}: not text")))?;
+        // In the cook's own directory, which nothing else writes.
+        let work = self.out.join("stage.tmp");
+        fs::create_dir(&work).map_err(|e| Error(format!("{}: {e}", work.display())))?;
+        let built = (|| {
+            let (source, module) = (work.join("stage.frag"), work.join("stage.spv"));
+            // What the compiler says of the title's lines, it says by their
+            // own numbers.
+            fs::write(&source, format!("{SYSTEM_STAGE}\n#line 1\n{surface}"))
+                .map_err(|e| Error(format!("{}: {e}", source.display())))?;
+            let ran = std::process::Command::new(&self.glslang)
+                .args(["--quiet", "-V", "--target-env", "vulkan1.0", "-DSURFACE", "-o"])
+                .arg(&module)
+                .arg(&source)
+                .output()
+                .map_err(|e| Error(format!("{which}: {file}: {}: {e}", self.glslang.display())))?;
+            if !ran.status.success() {
+                let said = String::from_utf8_lossy(&ran.stdout).into_owned() + &String::from_utf8_lossy(&ran.stderr);
+                return refuse(format!("{which}: {file}: it does not compile:\n{}", said.trim_end()));
+            }
+            read(&module)
+        })();
+        fs::remove_dir_all(&work).map_err(|e| Error(format!("{}: {e}", work.display())))?;
+        let built = built?;
+        // The worker's own check: what it would refuse is refused here,
+        // where the title's author reads why.
+        if let Err(why) = fresco_3d::admit_stage(&built) {
+            return refuse(format!("{which}: {file}: no worker would run it: {why}"));
+        }
+        let hash = self.store(&built)?;
+        if !self.stages.values().any(|known| *known == hash) {
+            self.stage_bytes += built.len() as u64;
+        }
+        self.stages.insert(file.to_owned(), hash);
+        Ok(hash)
+    }
+
     fn material(&mut self, material: &gltf::Material<'_>) -> Result<u32> {
         if let Some(known) = self.materials.get(&material.index()) {
             return Ok(*known);
@@ -326,6 +408,21 @@ impl Cook<'_> {
             base_colour: [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)],
             texture,
         });
+        let staged = match material.extras() {
+            Some(raw) => serde_json::from_str::<MaterialExtras>(raw.get())
+                .map_err(|e| Error(format!("{which}: extras: {e}")))?
+                .ludus,
+            None => None,
+        };
+        if let Some(staged) = staged {
+            let mut own = [0.0f32; 16];
+            if staged.own.len() > own.len() || staged.own.iter().any(|x| !x.is_finite()) {
+                return refuse(format!("{which}: a stage reads at most sixteen numbers, each a finite one"));
+            }
+            own[..staged.own.len()].copy_from_slice(&staged.own);
+            let stage = self.stage(&which, &staged.stage)?;
+            self.index.looks.push(Look { material: at, stage, own });
+        }
         self.materials.insert(material.index(), at);
         Ok(at)
     }
@@ -840,6 +937,7 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
             materials: Vec::new(),
             skins: Vec::new(),
             clips: Vec::new(),
+            looks: Vec::new(),
             models: Vec::new(),
         },
         geometries: BTreeMap::new(),
@@ -851,6 +949,9 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
         skins: BTreeMap::new(),
         joints: BTreeMap::new(),
         clip_bytes: 0,
+        stages: BTreeMap::new(),
+        stage_bytes: 0,
+        glslang: &options.glslang,
         geometry_bytes: 0,
         texture_bytes: 0,
         notes: Vec::new(),
@@ -881,6 +982,13 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
         geometry_bytes: cook.geometry_bytes,
         texture_bytes: cook.texture_bytes,
         clip_bytes: cook.clip_bytes,
+        stages: {
+            let mut distinct: Vec<_> = cook.stages.values().collect();
+            distinct.sort_unstable();
+            distinct.dedup();
+            entry(distinct.len())?
+        },
+        stage_bytes: cook.stage_bytes,
         notes: cook.notes,
     })
 }

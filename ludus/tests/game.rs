@@ -70,6 +70,7 @@ fn level(geometry: [u8; 32]) -> Index {
         textures: vec![],
         skins: vec![],
         clips: vec![],
+        looks: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -603,6 +604,7 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
             vec![]
         },
         clips: vec![],
+        looks: vec![],
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,
@@ -1027,6 +1029,25 @@ fn a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers() 
     assert!(touched > 300, "the stage changes only {touched} pixels");
     assert_eq!(wrong, 0, "{wrong} pixels differ from the stage set by hand");
     assert!(late * 4 > touched, "a look's new numbers went unnoticed ({late})");
+
+    // A level whose index gives the ball's material that look plays the
+    // same picture with no word from the game, and the ball has its Look.
+    let (scene, seen) = coloured(&store);
+    let mut index = level(geometry);
+    index.looks.push(index::Look { material: 1, stage, own: fewer });
+    let index = Index::decode(&index.encode().unwrap()).unwrap();
+    let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    assert_eq!(game.app.world().get::<Look>(ball).unwrap().own, fewer);
+    let ground = game.named("ground").unwrap();
+    assert!(game.app.world().get::<Look>(ground).is_none());
+    for _ in 0..STEPS {
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().looks, 0);
+    game.quit().unwrap();
+    let levelled = differ(&seen.recv_timeout(Duration::from_secs(60)).unwrap(), &expected);
+    assert_eq!(levelled, 0, "{levelled} pixels of a level's look differ from the stage set by hand");
 
     // A stage the title's store lacks ends the game at its next frame, as
     // any asset it lacks does.
