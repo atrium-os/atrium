@@ -1,0 +1,1153 @@
+module md5 187011ed66170340ad3eb5d681dc7403, si-leftover d8039bdfbef54a473aa2a3a4d26ef0b6; kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+===== A0. a fresh attach, no inject, then one ordinary handover x50 (is it the first clean since an attach?)
+-- A0 round 1: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 2: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 3: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 4: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 5: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 6: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 7: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 8: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 9: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 10: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 11: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 12: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 13: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 14: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 15: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 16: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 17: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 18: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 19: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 20: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 21: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 22: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 23: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 24: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 25: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 26: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 27: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 28: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 29: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 30: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 31: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 32: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 33: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 34: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 35: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 36: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 37: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 38: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 39: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 40: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 41: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 42: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 43: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 44: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 45: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 46: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 47: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 48: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 49: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+-- A0 round 50: cleans after attach 0
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+A0: 50 of 50 passed, 50 guarded
+gate ok: A0 guard, 50 rounds
+gate ok: A0 50 of 50 passed
+===== A. a queue refused after its hold, then the handover clean (inject 0x200) x50
+-- A round 1: cleans after attach 0
+-- round 1 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 2: cleans after attach 0
+-- A round 3: cleans after attach 0
+-- round 3 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 4: cleans after attach 0
+-- round 4 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 5: cleans after attach 0
+-- A round 6: cleans after attach 0
+-- round 6 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 292 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 7: cleans after attach 0
+-- round 7 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 8: cleans after attach 0
+-- round 8 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 292 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 9: cleans after attach 0
+-- round 9 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 291 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 10: cleans after attach 0
+-- round 10 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 11: cleans after attach 0
+-- round 11 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 12: cleans after attach 0
+-- round 12 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 13: cleans after attach 0
+-- round 13 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 14: cleans after attach 0
+-- round 14 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 291 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 15: cleans after attach 0
+-- round 15 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 16: cleans after attach 0
+-- round 16 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 17: cleans after attach 0
+-- round 17 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 18: cleans after attach 0
+-- A round 19: cleans after attach 0
+-- round 19 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 20: cleans after attach 0
+-- round 20 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 21: cleans after attach 0
+-- round 21 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 22: cleans after attach 0
+-- A round 23: cleans after attach 0
+-- round 23 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 24: cleans after attach 0
+-- round 24 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 25: cleans after attach 0
+-- round 25 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 26: cleans after attach 0
+-- round 26 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 27: cleans after attach 0
+-- A round 28: cleans after attach 0
+-- round 28 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 29: cleans after attach 0
+-- round 29 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 30: cleans after attach 0
+-- round 30 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 31: cleans after attach 0
+-- round 31 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 32: cleans after attach 0
+-- round 32 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 33: cleans after attach 0
+-- round 33 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 34: cleans after attach 0
+-- round 34 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 35: cleans after attach 0
+-- round 35 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 293 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 36: cleans after attach 0
+-- A round 37: cleans after attach 0
+-- A round 38: cleans after attach 0
+-- round 38 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 39: cleans after attach 0
+-- round 39 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 292 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 40: cleans after attach 0
+-- round 40 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 41: cleans after attach 0
+-- A round 42: cleans after attach 0
+-- round 42 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 43: cleans after attach 0
+-- round 43 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 44: cleans after attach 0
+-- A round 45: cleans after attach 0
+-- round 45 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 46: cleans after attach 0
+-- round 46 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 47: cleans after attach 0
+-- A round 48: cleans after attach 0
+-- round 48 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 49: cleans after attach 0
+-- round 49 failed:
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+FAIL: lds-cu excl fail: the next queue (Input/output error)
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60) on a kernel compute queue; waves in: 0 of 16, then 0 of 64; the queue is not handed over
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 the cleaner's: wptr 98, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ACTIVE 0x1
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_RPTR 0x30
+atrium_gpu_amd_rdna20: hq:   CP_HQD_PQ_WPTR 0x62
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_RPTR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_IB_CONTROL 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_HQ_STATUS0 0x8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_ERROR 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_DEQUEUE_STATUS 0
+atrium_gpu_amd_rdna20: hq: pipe 2 queue 0 stop: drain timed out, waves reset (0)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
+-- A round 50: cleans after attach 0
+A: 11 of 50 passed, 50 guarded
+gate ok: A guard, 50 rounds
+gate FAIL: A 50 of 50 passed
+===== B. a real refusal (EINVAL, kenv gfx 0), then a handover, x20
+kenv gfx 0
+PASS: lds-cu excl einval: a graphics queue refused (EINVAL), then a handover that cleans, x20 (20 EINVAL, 20 made, cleans +20, gpu_resets +0; want 20, 20, 20, 0)
+si_leftover einval: PASS
+atrium_gpu_amd_rdna20: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+gate ok: B guard
+gate ok: B einval x20: exit 0
+===== C. the first handover after a GPU reset x20
+C: 20 of 20 passed, 20 guarded
+gate ok: C guard, 20 rounds
+gate ok: C 20 of 20 passed
+===== M. main's module (b869741ee): the leak stages, cleaner on, under WITNESS
+module md5 5ca05baebdb15038cce3bb0e59f90fd7
+si-leftover exit 2
+PASS: lds-cu 2 one after the other, compute (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+PASS: lds-cu 3 at the same time, compute (34452 reader passes, 0 of 1128923136 words of the other process's marker, 0 not 0, writer exit 0)
+PASS: lds-cu 4 one after the other, graphics queue (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+PASS: lds-wgp 2 one after the other, compute (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+PASS: lds-wgp 3 at the same time, compute (34323 reader passes, 0 of 1124696064 words of the other process's marker, 0 not 0, writer exit 0)
+PASS: lds-wgp 4 one after the other, graphics queue (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+PASS: gpr 2 one after the other, compute (20 rounds, 0 of 3594240 words of A's marker in B's copies, 0 not 0)
+PASS: gpr 3 at the same time, compute (10584 reader passes, 0 of 1902071808 words of the other process's marker, 10498336 not 0, writer exit 0)
+PASS: gpr 4 one after the other, graphics queue (20 rounds, 0 of 3594240 words of A's marker in B's copies, 0 not 0)
+PASS: gpr64-shared 2 one after the other, compute (20 rounds, 0 of 3594240 words of A's marker in B's copies, 10160 not 0)
+INCONCLUSIVE: gpr64-shared 3 at the same time, compute: the writer ran on 0 SIMDs, the reader on 4, of 4
+PASS: gpr64-shared 4 one after the other, graphics queue (20 rounds, 0 of 3594240 words of A's marker in B's copies, 15280 not 0)
+PASS: lds-cu 5 a draw whose PS reads 32 parameters, then compute (10 rounds, 0 of 327680 words of A's marker in B's, 0 not 0)
+PASS: lds-cu 5 a draw whose PS writes 32 KiB of LDS, then compute (10 rounds, 0 of 327680 words of A's marker in B's, 0 not 0)
+PASS: gpr 5 a draw, then compute (10 rounds, 0 of 1797120 words of A's marker in B's, 0 not 0)
+PASS: gpr 6 compute, then a draw (10 rounds, 0 of 3169920 words of A's marker in B's, 1044 not 0)
+PASS: gpr 7 a draw, then a draw reading 32 parameters (10 rounds, 0 of 1597440 words of A's marker in B's, 1269760 not 0)
+gate ok: M guard
+gate ok: M main's module
+gate ok: M cases 2-7, cleaner on: exit 0, or 2 with gpr64-shared case 3 the only inconclusive case
+===== D. last: a stuck shared ring is charged once, to whose job stuck it (excl 0, gfx_share 1, inject 0x2008)
+excl 0, gfx_share 1
+si-leftover blame exit 0
+PASS: lds-cu excl blame: the stuck shared ring was reset (gpu_resets 0 -> 1; A Input/output error, B Input/output error)
+PASS: lds-cu excl blame: closing A and B after the reset resets nothing more (work the reset dropped is finished) (gpu_resets 1 -> 1)
+PASS: lds-cu excl blame: charged to A, whose job stuck the ring, not B behind it (A's next queue Device busy, B's made; want EBUSY and made)
+si_leftover blame: PASS
+charged resets: 1 (want 1)
+atrium_gpu_amd_rdna20: hq: inject: VMID 1's waves left
+atrium_gpu_amd_rdna20: hq: the graphics queue would not reset; a GPU reset is owed
+atrium_gpu_amd_rdna20: hq: inject: VMID 2's waves left
+atrium_gpu_amd_rdna20: hq: the graphics queue would not reset; a GPU reset is owed
+atrium_gpu_amd_rdna20: recover: the graphics queue would not stop or reset, charged to jail 0 (ban tag -1) uid -1: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: the graphics queue would not stop or reset; resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 297 ms (reset 1); unlanded work fails with EIO, queues run on
+gate ok: D blame: exit 0
+gate ok: D exactly one charged reset
+gate ok: D the branch module
+gate ok: D sharing on
+===== witness, whole run
+gate ok: witness: no reversal, assert or panic
+gate: 16 of 16 checks ran, 1 failed
+next.sh done
