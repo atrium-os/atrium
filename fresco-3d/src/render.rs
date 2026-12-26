@@ -50,17 +50,23 @@ struct Triangle {
 /// The reflectance of `tri` at the point `p` on it: its own, times its
 /// placement's texture there if it has one.
 fn reflectance(snapshot: &Snapshot, tri: &Triangle, p: V) -> V {
-    let texture = (tri.placement as usize)
-        .checked_sub(snapshot.surfaces.len())
-        .and_then(|i| snapshot.geometry.get(i))
-        .and_then(|placed| placed.texture.as_ref());
-    let Some(texture) = texture else { return tri.r };
+    base_at(snapshot, tri, p).0
+}
+
+/// The placement `tri` is of, if it is a geometry's.
+fn placed<'a>(snapshot: &'a Snapshot, tri: &Triangle) -> Option<&'a crate::GeometrySurface> {
+    (tri.placement as usize).checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i))
+}
+
+/// The reflectance of `tri` at `p`, and the texture coordinates there
+/// (zero for a triangle with none).
+fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
     let v = sub(p, tri.a);
     let (d00, d01, d11) = (dot(tri.e1, tri.e1), dot(tri.e1, tri.e2), dot(tri.e2, tri.e2));
     let (d20, d21) = (dot(v, tri.e1), dot(v, tri.e2));
     let denom = d00 * d11 - d01 * d01;
     if denom.abs() < 1e-30 {
-        return tri.r;
+        return (tri.r, [0.; 2]);
     }
     let (b1, b2) = ((d11 * d20 - d01 * d21) / denom, (d00 * d21 - d01 * d20) / denom);
     let [uv0, uv1, uv2] = tri.uv;
@@ -68,7 +74,24 @@ fn reflectance(snapshot: &Snapshot, tri: &Triangle, p: V) -> V {
         uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
         uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
     ];
-    mul(tri.r, texture.sample(uv))
+    match placed(snapshot, tri).and_then(|placed| placed.texture.as_ref()) {
+        Some(texture) => (mul(tri.r, texture.sample(uv)), uv),
+        None => (tri.r, uv),
+    }
+}
+
+/// What a surface stage is given where a ray meets a placement it draws
+/// (the `Surface` of `ludus-render/shaders/scene.frag`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceInputs {
+    /// The material's colour times its texture's there.
+    pub base: [f32; 3],
+    /// The triangle's normal, turned to face the eye, length one.
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// The light arriving: the environment's, and the sun's where it
+    /// reaches, over pi.
+    pub light: [f32; 3],
 }
 /// Möller–Trumbore distance along `d`, or `None` for a miss.
 fn hit_distance(t: &Triangle, o: V, d: V) -> Option<f32> {
@@ -278,10 +301,31 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V) -> V {
 /// of each pixel: the surface's reflectance times the environment with
 /// nothing in the way, plus the sun with its exact shadow. Flat shading from
 /// the triangle's own normal, turned to face the eye. No light bounces.
+/// Then the scene's particles, each emitter's in the order they are drawn,
+/// where nothing opaque is nearer along the pixel's ray.
+///
+/// A placement drawn by a game's own stage is `unsupported` here: the
+/// reference cannot run the stage. [`shaded_as`] takes a stand-in for it.
 pub fn shaded_at(
     snapshot: &Snapshot,
     width: usize,
     height: usize,
+) -> Result<Vec<[f32; 4]>, &'static str> {
+    if snapshot.geometry.iter().any(|placed| placed.stage.is_some()) {
+        return Err("unsupported");
+    }
+    shaded_as(snapshot, width, height, &|_, given| mul(given.base, given.light))
+}
+
+/// [`shaded_at`] for a scene with placements drawn by stages: `surface`
+/// stands in for each stage, and is asked for the colour a placement
+/// sends to the eye from what its stage would be given there. A check
+/// writes its stage a second time for this, in Rust.
+pub fn shaded_as(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+    surface: &dyn Fn(&crate::Staged, &SurfaceInputs) -> [f32; 3],
 ) -> Result<Vec<[f32; 4]>, &'static str> {
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
@@ -289,6 +333,9 @@ pub fn shaded_at(
     let accel = Accel::new(triangles(snapshot)?);
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
+    let (right, up, forward) = crate::facing(c);
+    let sprays: Vec<_> =
+        snapshot.emitters.iter().zip(crate::sprayed(snapshot.emitters.iter().map(|e| &e.params), c)).collect();
     Ok((0..width * height)
         .map(|pixel| {
             let u = ((pixel % width) as f32 + 0.5) / width as f32;
@@ -297,18 +344,53 @@ pub fn shaded_at(
                 add(sub(c.lower_left, c.origin), scale(c.horizontal, u)),
                 scale(c.vertical, v),
             ));
-            let Some((tri, t)) = accel.nearest(c.origin, dir) else {
-                return [env[0], env[1], env[2], 1.];
+            let hit = accel.nearest(c.origin, dir);
+            let mut colour = match hit {
+                None => env,
+                Some((tri, t)) => {
+                    let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
+                    let at = add(c.origin, scale(dir, t));
+                    let o = add(at, scale(n, 0.0002));
+                    let mut light = env;
+                    if let Some(sun) = &snapshot.sun {
+                        light = add(light, sunlight(&accel, sun, o, n));
+                    }
+                    let (base, uv) = base_at(snapshot, tri, at);
+                    match placed(snapshot, tri).and_then(|placed| placed.stage.as_ref()) {
+                        Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
+                        None => mul(base, light),
+                    }
+                }
             };
-            let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
-            let at = add(c.origin, scale(dir, t));
-            let o = add(at, scale(n, 0.0002));
-            let mut light = env;
-            if let Some(sun) = &snapshot.sun {
-                light = add(light, sunlight(&accel, sun, o, n));
+            // A particle's square lies across the eye's line of sight;
+            // the ray meets its plane where it has gone as far forward as
+            // the particle's centre is.
+            let along = dot(dir, forward);
+            for (emitter, particles) in &sprays {
+                for p in particles {
+                    let from_eye = sub(p.centre, c.origin);
+                    let t = dot(from_eye, forward) / along;
+                    if !(along > 0. && t > 0. && hit.map_or(true, |(_, opaque)| t < opaque) && p.size > 0.) {
+                        continue;
+                    }
+                    let on = sub(scale(dir, t), from_eye);
+                    let (x, y) = (dot(on, right) / p.size, dot(on, up) / p.size);
+                    if !(x.abs() < 0.5 && y.abs() < 0.5) {
+                        continue;
+                    }
+                    let uv = [x + 0.5, 0.5 - y];
+                    let amount = p.amount(emitter.params.soft, uv);
+                    let mut rgb = [0, 1, 2].map(|k| f32::from(p.tint[k]) / 255.0 * amount);
+                    if let Some(texture) = &emitter.texture {
+                        rgb = mul(rgb, texture.sample(uv));
+                    }
+                    colour = match emitter.params.blend {
+                        crate::BLEND_OVER => add(rgb, scale(colour, 1. - amount)),
+                        _ => add(rgb, colour),
+                    };
+                }
             }
-            let [r, g, b] = mul(reflectance(snapshot, tri, at), light);
-            [r, g, b, 1.]
+            [colour[0], colour[1], colour[2], 1.]
         })
         .collect())
 }
@@ -543,6 +625,7 @@ mod tests {
                 PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] },
             )],
             geometry: Vec::new(),
+            emitters: Vec::new(),
             camera: PhysicalCameraParams {
                 origin: [0., 0., 2.],
                 lower_left: [-1., -1., 1.],
@@ -552,6 +635,83 @@ mod tests {
             environment: PhysicalEnvironmentParams { radiance: [1.; 3] },
             sun: None,
         }
+    }
+
+    /// One particle of side one that stays where it is born, its colour
+    /// (0.2, 0, 0) and its alpha 0.4.
+    fn still(origin: [f32; 3], blend: u8, soft: bool) -> crate::Emitter {
+        crate::Emitter {
+            node: 9,
+            params: crate::EmitterParams {
+                origin,
+                age: 0.5,
+                rate: 1.0,
+                lifetime: 1.0,
+                direction: [0., 1., 0.],
+                spread: 0.0,
+                speed: [0.0; 2],
+                gravity: [0.0; 3],
+                size: [0.6; 2],
+                colour: [[0.2, 0.0, 0.0, 0.4]; 2],
+                texture: 0,
+                blend,
+                soft,
+                seed: 1,
+                ceiling: 1,
+            },
+            texture: None,
+        }
+    }
+
+    #[test]
+    fn particles_join_the_colour_behind_them_where_nothing_is_nearer() {
+        // The quad fills the left half of the picture with 0.5 under an
+        // environment of one. A particle half a metre in front of it at
+        // x = -1 is 1.5 m from the eye and 0.6 m across, so on the picture
+        // it is the square a fifth either side of -2/3 across and of the
+        // middle line.
+        const SIDE: usize = 300;
+        let at = |image: &[[f32; 4]], x: f32, y: f32| {
+            let (column, line) = (((x + 1.) * 0.5 * SIDE as f32) as usize, ((1. - y) * 0.5 * SIDE as f32) as usize);
+            image[line * SIDE + column]
+        };
+        let close = |got: [f32; 4], want: [f32; 3], what: &str| {
+            assert!((0..3).all(|k| (got[k] - want[k]).abs() < 2e-3), "{what}: {got:?}, not {want:?}");
+        };
+        let shade = |emitters: Vec<crate::Emitter>| {
+            shaded_at(&Snapshot { emitters, ..quad_scene() }, SIDE, SIDE).unwrap()
+        };
+        let image = shade(vec![
+            still([-1., 0., 0.5], crate::BLEND_ADD, false),
+            // Behind the quad, and the same square of the picture's other half.
+            still([-1.5, 1.5, -0.5], crate::BLEND_ADD, false),
+            still([1., 0., 0.5], crate::BLEND_ADD, false),
+        ]);
+        close(at(&image, -0.6, 0.0), [0.5 + 0.2 * 0.4, 0.5, 0.5], "added to the quad");
+        close(at(&image, -0.6, 0.5), [0.5; 3], "the quad beside the particle");
+        close(at(&image, -0.2, 0.0), [0.5; 3], "the quad past the particle's edge");
+        close(at(&image, -0.6, 0.6), [0.5; 3], "a particle behind the quad is hidden");
+        close(at(&image, 0.6, 0.0), [1.0 + 0.2 * 0.4, 1.0, 1.0], "added to the environment");
+        let image = shade(vec![still([-1., 0., 0.5], crate::BLEND_OVER, false)]);
+        close(at(&image, -0.6, 0.0), [0.2 * 0.4 + 0.5 * 0.6, 0.3, 0.3], "over the quad");
+        // Two that cover, the nearer listed first: the farther is drawn
+        // first within an emitter, but these are two emitters, drawn in
+        // the order they are listed.
+        let image = shade(vec![
+            still([-1., 0., 0.5], crate::BLEND_OVER, false),
+            still([-1., 0., 0.25], crate::BLEND_OVER, false),
+        ]);
+        let once = 0.08 + 0.5 * 0.6;
+        close(at(&image, -0.6, 0.0), [0.08 + once * 0.6, 0.3 * 0.6, 0.3 * 0.6], "over, twice");
+        // A soft one is all there at its centre and nearly gone at its edge.
+        let image = shade(vec![still([-1., 0., 0.5], crate::BLEND_ADD, true)]);
+        let (middle, edge) = (at(&image, -0.667, 0.0)[0] - 0.5, at(&image, -0.49, 0.0)[0] - 0.5);
+        assert!((middle - 0.08).abs() < 1e-3, "a soft particle's middle adds {middle}");
+        // The pixel at -0.49 has its middle at column 76.5 of 300, which
+        // is 0.8833 of the way out: 1 - 0.8833^2 of it is left.
+        let out = ((76.5f32 / 150. - 1.) + 2. / 3.) / 0.2;
+        assert!((out - 0.8833).abs() < 1e-3);
+        assert!((edge - 0.08 * (1.0 - out * out)).abs() < 1e-3, "a soft particle's edge adds {edge}");
     }
 
     #[test]

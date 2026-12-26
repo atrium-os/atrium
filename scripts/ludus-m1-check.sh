@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 18
+gate_begin ludus-m1 22
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -87,6 +87,30 @@ ran "a jointed arm is seen, lit and shadowed as the reference poses it, folded b
     a_skinned_model_is_its_mesh_where_its_pose_puts_it
     skins_and_poses_are_refused_where_they_do_not_fit
     a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it"
+ran "a blending pipeline adds to what is drawn, is hidden by what is nearer and hides nothing, and the show pass shows the finished colour" "
+    a_blending_pipeline_adds_to_what_is_drawn_and_hides_nothing
+    the_show_pass_shows_the_finished_colour"
+ran "a fountain and its smoke are where the formula puts them, and seen as the reference sees them at three ages" "
+    a_jet_is_where_the_formula_worked_by_hand_puts_it
+    a_spray_stays_in_its_cone_at_its_speeds_and_is_the_same_every_time
+    covering_particles_are_drawn_from_the_farthest
+    an_emitter_out_of_range_is_refused_and_has_no_particles
+    an_emitter_is_taken_charged_for_its_ceiling_and_moved_by_setting_it_again
+    particles_join_the_colour_behind_them_where_nothing_is_nearer
+    a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages"
+ran "what particles cover is bounded whatever their count and sizes, and a device that cannot show them shows the scene without them" "
+    what_particles_cover_is_bounded_whatever_their_count_and_sizes
+    particles_far_too_large_are_drawn_within_the_bound_as_the_reference_draws_them
+    a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it"
+ran "a game's own surface stage is admitted only within its interface, and a ball drawn by a toon stage is the stage written again" "
+    the_smallest_stage_is_admitted_and_its_own_numbers_are_read_by_constant_indices
+    a_stage_that_is_not_a_module_is_refused
+    a_stage_that_could_run_without_end_is_refused
+    work_is_counted_at_every_call_and_not_once_a_function
+    a_stage_that_reaches_past_its_interface_is_refused
+    a_stage_with_an_instruction_outside_the_list_is_refused
+    a_model_is_drawn_by_a_stage_from_the_titles_store_if_the_stage_is_admitted
+    a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

@@ -55,6 +55,10 @@ pub const MAX_ENTRIES: u32 = 65_536;
 pub const MAX_NAME: usize = 64;
 const FLAG_CAMERA: u32 = 1;
 const FLAG_SUN: u32 = 2;
+/// After the models: `u32 looks`, then each look as `u32 material`, its
+/// stage's hash and sixteen numbers. A reader from before looks refuses
+/// the flag.
+const FLAG_LOOKS: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Body {
@@ -96,6 +100,17 @@ pub struct Model {
     /// An index into [`Index::skins`]: the mesh is drawn where the skin's
     /// joints put it. Such a model has no body.
     pub skin: Option<u32>,
+}
+
+/// A material drawn by a surface stage of the title's own: the stage's
+/// SPIR-V by its hash (`fresco_3d::admit_stage` says what the worker
+/// takes), and the sixteen numbers it reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// An index into [`Index::materials`]; no two looks name the same.
+    pub material: u32,
+    pub stage: [u8; 32],
+    pub own: [f32; 16],
 }
 
 /// One joint of a skin.
@@ -160,6 +175,8 @@ pub struct Index {
     pub skins: Vec<Skin>,
     pub clips: Vec<ClipRef>,
     pub models: Vec<Model>,
+    /// The materials a stage of the title's own draws.
+    pub looks: Vec<Look>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -229,7 +246,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -277,6 +294,7 @@ impl Index {
             skins: Vec::new(),
             clips: Vec::new(),
             models: Vec::new(),
+            looks: Vec::new(),
         };
         for _ in 0..geometries {
             out.geometries.push(r.hash()?);
@@ -399,6 +417,22 @@ impl Index {
                 skin,
             });
         }
+        if flags & FLAG_LOOKS != 0 {
+            let looks = r.u32()?;
+            if looks == 0 || looks > materials {
+                return Err("index holds looks for materials it lacks");
+            }
+            for _ in 0..looks {
+                let look = Look { material: r.u32()?, stage: r.hash()?, own: r.floats()? };
+                if look.material >= materials || out.looks.iter().any(|l| l.material == look.material) {
+                    return Err("a look names a material the index lacks, or one that has a look");
+                }
+                out.looks.push(look);
+            }
+            if out.models.iter().any(|m| m.skin.is_some() && out.looks.iter().any(|l| l.material == m.material)) {
+                return Err("a model under a skin has no look");
+            }
+        }
         if !r.0.is_empty() {
             return Err("index has bytes left over");
         }
@@ -424,7 +458,8 @@ impl Index {
             out.extend_from_slice(&count(n)?.to_le_bytes());
         }
         let flags = if self.camera.is_some() { FLAG_CAMERA } else { 0 }
-            | if self.sun.is_some() { FLAG_SUN } else { 0 };
+            | if self.sun.is_some() { FLAG_SUN } else { 0 }
+            | if self.looks.is_empty() { 0 } else { FLAG_LOOKS };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -503,6 +538,14 @@ impl Index {
                 out.extend_from_slice(&m.skin.unwrap_or(NONE).to_le_bytes());
             }
         }
+        if !self.looks.is_empty() {
+            out.extend_from_slice(&count(self.looks.len())?.to_le_bytes());
+            for look in &self.looks {
+                out.extend_from_slice(&look.material.to_le_bytes());
+                out.extend_from_slice(&look.stage);
+                floats(&mut out, &look.own);
+            }
+        }
         Self::decode(&out)?;
         Ok(out)
     }
@@ -530,6 +573,7 @@ mod tests {
             ],
             skins: Vec::new(),
             clips: Vec::new(),
+            looks: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -633,6 +677,45 @@ mod tests {
         let mut greedy = bytes.clone();
         greedy[at..at + 4].copy_from_slice(&MAX_SKINS.to_le_bytes());
         assert_eq!(Index::decode(&greedy), Err("index holds too many skins"));
+    }
+
+    #[test]
+    fn a_look_is_kept_for_a_material_the_index_has_once_and_never_under_a_skin() {
+        let look = Look { material: 1, stage: [7; 32], own: std::array::from_fn(|i| i as f32) };
+        let mut index = sample();
+        let plain = index.encode().unwrap();
+        index.looks.push(look);
+        let bytes = index.encode().unwrap();
+        assert_eq!(Index::decode(&bytes).unwrap(), index);
+        // The look is all that was added, at the end, under its flag.
+        assert_eq!(bytes.len(), plain.len() + 4 + 4 + 32 + 64);
+        for len in plain.len()..bytes.len() {
+            assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut unflagged = bytes.clone();
+        unflagged[28] &= !4;
+        assert_eq!(Index::decode(&unflagged), Err("index has bytes left over"));
+        let mut flagged = plain.clone();
+        flagged[28] |= 4;
+        assert_eq!(Index::decode(&flagged), Err("index is cut short"));
+
+        let refused = |change: &dyn Fn(&mut Index)| {
+            let mut index = sample();
+            index.looks.push(look);
+            change(&mut index);
+            index.encode().unwrap_err()
+        };
+        const LACKS: &str = "a look names a material the index lacks, or one that has a look";
+        assert_eq!(refused(&|i| i.looks[0].material = 2), LACKS);
+        assert_eq!(refused(&|i| i.looks.push(Look { stage: [8; 32], ..i.looks[0] })), LACKS);
+        assert_eq!(refused(&|i| i.looks[0].own[15] = f32::INFINITY), "index holds a number out of range");
+        assert_eq!(
+            refused(&|i| {
+                i.looks.push(Look { material: 0, ..i.looks[0] });
+                i.looks.push(Look { material: 1, ..i.looks[0] });
+            }),
+            "index holds looks for materials it lacks"
+        );
     }
 
     #[test]

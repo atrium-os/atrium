@@ -4,6 +4,8 @@
 //! against the same mesh skinned on the CPU by the same rule and drawn
 //! unskinned. Needs `sh shaders/build.sh` first.
 
+mod common;
+
 use ludus_render::device::{
     BufferId, BufferUse, Device, Draw, Pass, PipelineDesc, PipelineId, TargetId, JOINT_BYTES, MAX_JOINTS,
 };
@@ -17,9 +19,9 @@ const LEAN: f32 = 0.5;
 const EDGE: usize = 24;
 
 fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
+    let path = common::shaders().join(format!("{name}.spv"));
     let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
+        .unwrap_or_else(|e| panic!("{}: {e}; run `sh ludus-render/shaders/build.sh`", path.display()));
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
 }
 
@@ -131,6 +133,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let mut device = Vulkan::new(SIDE, SIDE).expect("a Vulkan adapter");
+        common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, skin: bool| {
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
@@ -143,6 +146,9 @@ impl Rig {
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows: false,
                     skin: skin.then_some(20),
+                    blend: None,
+                    own: false,
+                    show: false,
                 })
                 .unwrap()
         };
@@ -169,12 +175,12 @@ impl Rig {
 
     fn ground(&self, constants: Vec<u8>) -> Draw {
         let (vertices, indices) = self.ground;
-        Draw { vertices, indices, index_count: 6, constants, texture: None, pipeline: None, rows: None, joints: None }
+        Draw { vertices, indices, index_count: 6, constants, texture: None, pipeline: None, rows: None, joints: None, own: None }
     }
 
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> Picture {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None })
             .unwrap();
         self.device
             .render(&Pass {
@@ -183,6 +189,7 @@ impl Rig {
                 clear: [0., 0., 0., 1.],
                 frame_constants: &frame_constants(),
                 draws: scene,
+                show: None,
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -201,6 +208,7 @@ impl Rig {
             pipeline: Some(pipeline),
             rows: None,
             joints: Some(pose),
+            own: None,
         };
         let shadow = [self.ground(mat4(&times(&SUN, &GROUND))), strip(mat4(&SUN), self.shadow_skin)];
         let scene = [
@@ -229,6 +237,7 @@ impl Rig {
             pipeline: None,
             rows: None,
             joints: None,
+            own: None,
         };
         let shadow = [self.ground(mat4(&times(&SUN, &GROUND))), strip(mat4(&SUN))];
         let scene = [
@@ -252,6 +261,7 @@ fn differ(a: &Picture, b: &Picture) -> usize {
 
 #[test]
 fn a_skinned_strip_is_the_strip_moved_by_hand_and_follows_its_joints() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let rest = [STILL, STILL];
     let pose = rig.device.create_buffer(BufferUse::Joints, &joint_bytes(&rest)).unwrap();
@@ -293,6 +303,7 @@ fn a_skinned_strip_is_the_strip_moved_by_hand_and_follows_its_joints() {
 
 #[test]
 fn joints_are_refused_where_they_do_not_fit() {
+    let _alone = common::alone();
     let mut rig = Rig::new();
     let two = joint_bytes(&[STILL, STILL]);
     // A table is whole joints, at least one and at most the limit.
@@ -319,6 +330,7 @@ fn joints_are_refused_where_they_do_not_fit() {
             pipeline,
             rows: None,
             joints,
+            own: None,
         };
         rig.device.render(&Pass {
             pipeline: rig.shadow,
@@ -326,6 +338,7 @@ fn joints_are_refused_where_they_do_not_fit() {
             clear: [0.; 4],
             frame_constants: &[],
             draws: &[draw],
+            show: None,
         })
     };
     let (skins, strip) = (Some(rig.shadow_skin), rig.strip);
@@ -348,6 +361,9 @@ fn joints_are_refused_where_they_do_not_fit() {
         draw_constants: 64,
         rows,
         skin,
+        blend: None,
+        own: false,
+        show: false,
     };
     assert!(rig.device.create_pipeline(&desc(true, Some(20))).is_err());
     assert!(rig.device.create_pipeline(&desc(false, Some(21))).is_err());

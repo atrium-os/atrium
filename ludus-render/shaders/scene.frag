@@ -31,6 +31,26 @@ layout(location = 1) in vec2 st;
 layout(location = 2) flat in vec3 tint;
 layout(location = 3) flat in uint instance;
 #endif
+#ifdef SURFACE
+// A game's own surface stage (docs/spec/ludus.md §9.20): this file with
+// the game's `surface` after it is the stage. What it is given, and
+// sixteen numbers of the game's own.
+struct Surface {
+    // The material's colour times its texture's here.
+    vec3 base;
+    // The surface's normal, turned to face the eye, length one.
+    vec3 normal;
+    vec2 uv;
+    // The light arriving here: the environment's, and the sun's where it
+    // reaches. Already divided by pi.
+    vec3 light;
+};
+layout(set = 3, binding = 0) uniform Own {
+    vec4 own[4];
+} o;
+// The colour the surface sends to the eye.
+vec3 surface(Surface s, vec4 own[4]);
+#endif
 layout(location = 0) out vec4 colour;
 // x: the placement, counted from one so that zero is the environment.
 // y: the bits of the distance from the eye.
@@ -62,7 +82,11 @@ void main() {
     reflectance *= tint;
     id += instance;
 #endif
+#ifdef SURFACE
+    vec4 lit = vec4(surface(Surface(reflectance * textureLod(base, st, 0.0).rgb, n, st, light), o.own), 1.0);
+#else
     vec4 lit = vec4(reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
+#endif
     colour = lit;
     visibility = uvec2(id, floatBitsToUint(length(rel)));
     vec3 c = clamp(lit.rgb, 0.0, 1.0);

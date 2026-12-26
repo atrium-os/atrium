@@ -7,7 +7,7 @@ use ludus_scene::index::{self, Index};
 use ludus_scene::{Environment, Scene, Sun};
 
 use crate::physics::Physics;
-use crate::{joint_rows, placement, Drawn, Rig, View};
+use crate::{joint_rows, placement, Drawn, Look, Rig, View};
 
 pub struct Level;
 
@@ -19,7 +19,9 @@ impl Level {
     /// Name every asset of `index` to the worker, place every model, and
     /// spawn an entity for each with its `Transform`, its name if it has
     /// one, and its body if it has one. A model under a skin gets a pose
-    /// of its own, at rest, and a [`Rig`]. Nothing is committed here.
+    /// of its own, at rest, and a [`Rig`]. A model whose material has a
+    /// look is drawn by that stage, and gets a [`Look`] with the level's
+    /// numbers. Nothing is committed here.
     pub(crate) fn build(
         index: &Index,
         scene: &mut Scene,
@@ -41,7 +43,29 @@ impl Level {
                 Some(at) => Some(*at_index(&textures, at).ok_or(ludus_scene::Error::Protocol(LACKS))?),
                 None => None,
             };
-            materials.push(scene.material(material.base_colour, texture)?);
+            materials.push((scene.material(material.base_colour, texture)?, None));
+        }
+        let mut stages: Vec<([u8; 32], ludus_scene::Stage)> = Vec::new();
+        for look in &index.looks {
+            let (Some(material), Some(slot)) =
+                (at_index(&index.materials, look.material), usize::try_from(look.material).ok().and_then(|at| materials.get_mut(at)))
+            else {
+                return Err(ludus_scene::Error::Protocol(LACKS));
+            };
+            let stage = match stages.iter().find(|(hash, _)| *hash == look.stage) {
+                Some((_, stage)) => *stage,
+                None => {
+                    let stage = scene.stage_asset(look.stage)?;
+                    stages.push((look.stage, stage));
+                    stage
+                }
+            };
+            let texture = match material.texture {
+                Some(at) => Some(*at_index(&textures, at).ok_or(ludus_scene::Error::Protocol(LACKS))?),
+                None => None,
+            };
+            let staged = scene.staged(material.base_colour, texture, stage, look.own)?;
+            *slot = (staged.material(), Some(Look::new(staged, look.own)));
         }
         scene.set_environment(&Environment { radiance: index.environment })?;
         if let Some(sun) = &index.sun {
@@ -71,13 +95,17 @@ impl Level {
             };
             let mut entity = match model.skin {
                 None => {
-                    let drawn = scene.model(*geometry, *material, placement(&transform))?;
-                    world.spawn((transform, Drawn::new(drawn, &transform)))
+                    let drawn = scene.model(*geometry, material.0, placement(&transform))?;
+                    let mut entity = world.spawn((transform, Drawn::new(drawn, &transform)));
+                    if let Some(look) = material.1 {
+                        entity.insert(look);
+                    }
+                    entity
                 }
                 Some(skin_index) => {
                     let skin = at_index(&skins, skin_index).ok_or(ludus_scene::Error::Protocol(LACKS))?;
                     let pose = scene.pose(&joint_rows(skin, &[]))?;
-                    let drawn = scene.skinned(*geometry, *material, pose, placement(&transform))?;
+                    let drawn = scene.skinned(*geometry, material.0, pose, placement(&transform))?;
                     world.spawn((transform, Rig::new(drawn, pose, skin.clone(), skin_index, &transform)))
                 }
             };

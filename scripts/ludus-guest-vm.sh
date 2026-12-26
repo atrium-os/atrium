@@ -42,10 +42,11 @@ mkdir "$stage/kit" "$stage/kit/shaders"
 python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring" >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring/yard.gltf" "$stage/kit/bundle" >"$evidence/cook.log" ||
     gate_abort "the yard did not cook"
-# The yard with its waver, for a big play that asks for one (LUDUS_BIG_FIGURE=1).
-python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure >/dev/null
+# The yard with its waver, its fountain and its toon ball, for a big play
+# that asks for them (LUDUS_BIG_FIGURE=1).
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain --toon >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-figure/yard.gltf" "$stage/kit/bundle-figure" >"$evidence/cook-figure.log" ||
-    gate_abort "the yard with its waver did not cook"
+    gate_abort "the yard with its waver, fountain and toon ball did not cook: $(tail -3 "$evidence/cook-figure.log")"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
 cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
 : >"$stage/kit/still.input"
@@ -241,6 +242,27 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
     cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/kit/bundle-figure" "$stage/jail/"
+    # The renderer's device tests as programs of the kit (LUDUS_FIXTURES=1,
+    # iGPU stage), and how many tests each file has, for the gate to
+    # expect.
+    if [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
+        # Time for them on top of the gate's own: a file's tests are
+        # stopped after 1500 s, and three of the four take seconds.
+        gate_seconds=$((gate_seconds + 1800))
+        [ "${LUDUS_GUEST_DRIVER:-}" = igpu ] || gate_abort "LUDUS_FIXTURES needs LUDUS_GUEST_DRIVER=igpu"
+        (cd "$root/ludus-render" && RUSTFLAGS="$cross" nice -n 19 cargo test --locked --release -j "$jobs" --target "$target" --no-run \
+            --test reference --test blend --test rows --test skin --message-format=json) \
+            >"$evidence/build-fixtures.json" 2>"$evidence/build-fixtures.log" ||
+            { tail -20 "$evidence/build-fixtures.log"; gate_abort "the renderer's tests did not cross-build"; }
+        : >"$stage/jail/fixtures.txt"
+        for name in reference blend rows skin; do
+            built=$(sed -n -E "s/.*\"name\":\"$name\".*\"executable\":\"([^\"]+)\".*/\1/p" "$evidence/build-fixtures.json" | tail -1)
+            [ -n "$built" ] && [ -x "$built" ] || gate_abort "no test program was built for $name"
+            cp "$built" "$stage/jail/bin/ludus-fixture-$name"
+            echo "$name $(grep -c '^#\[test\]' "$root/ludus-render/tests/$name.rs")" >>"$stage/jail/fixtures.txt"
+        done
+        cat "$stage/jail/fixtures.txt"
+    fi
     cp "$root/scripts/lib/gate.sh" "$root/scripts/ludus-jail-gate.sh" "$stage/jail/"
     tar -C "$stage" -cf "$stage/jail.tar" jail
     want=$(sha256sum "$stage/jail.tar" | awk '{ print $1 }')
@@ -323,7 +345,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         done
         igpu=1
     fi
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
@@ -347,8 +369,11 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # The pile of crates is one more counted check, when the big play has one.
     crates=0
     [ -n "${LUDUS_BIG_PLAY:-}" ] && [ -n "${LUDUS_BIG_CRATES:-}" ] && crates=1
-    # And the waver's, when the big play has one.
-    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 1))
+    # And the waver's, the fountain's and the toon ball's, when the big
+    # play has them.
+    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 3))
+    # And one for each file of the renderer's tests run in the guest.
+    [ "${LUDUS_FIXTURES:-0}" != 1 ] || crates=$((crates + 4))
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then

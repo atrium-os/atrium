@@ -9,8 +9,15 @@ use fresco_protocol::mesh::{MeshParams, MAX_TRIANGLES, MAX_VERTICES};
 use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
+mod emitter;
+mod stage;
 mod render;
-pub use render::{frame_at, primary_at, shaded_at, HEIGHT, MAX_EXTENT, WIDTH};
+pub use emitter::{
+    facing, sprayed, EmitterParams, Particle, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES, MAX_PARTICLE_VIEW,
+    MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
+};
+pub use stage::{admit as admit_stage, Stage, MAX_STAGE_BYTES, MAX_STAGE_WORK, STAGE_INTERFACE, STAGE_OWN_BYTES};
+pub use render::{frame_at, primary_at, shaded_as, shaded_at, SurfaceInputs, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
@@ -349,7 +356,22 @@ pub const MAX_POSE_JOINTS: u32 = 256;
 /// joint times where the joint puts it; then the rows place it in the
 /// world.
 pub const SKINNED: u32 = 0x1016;
+/// A source of particles: squares that face the eye, each where a closed
+/// formula of the record's numbers puts it ([`EmitterParams::live`]). They
+/// are drawn after everything else, hidden by what is nearer, hiding
+/// nothing, unlit and without shadows; emitters in the order of their node
+/// ids. Setting the record again with a later age moves them.
+pub const EMITTER: u32 = 0x1017;
 /// A geometry loaded by content hash from the title's asset store.
+/// A game's own surface stage, named in the title's asset store by its
+/// SHA-256 as a texture is: [`StageAssetParams`]. Its bytes are taken only
+/// if [`admit_stage`] takes them; the refusal is the check's own name.
+pub const STAGE_ASSET: u32 = 0x1018;
+/// A material drawn by a stage: [`StagedParams`]. A model may name one
+/// where it would name a material; a batch and a skinned model may not.
+pub const STAGED: u32 = 0x1019;
+/// Stages one scene may hold.
+pub const MAX_SCENE_STAGES: usize = 16;
 pub const GEOMETRY_ASSET: u32 = 0x100f;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
 /// Its elements arrive in [`DATA`] records.
@@ -651,6 +673,33 @@ pub fn srgb_to_linear(byte: u8) -> f32 {
 pub struct MaterialParams {
     pub base_colour: [f32; 3],
     pub base_colour_texture: u32,
+}
+
+/// Name a cooked surface stage in the title's asset store by its SHA-256,
+/// and say which interface it was cooked for.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StageAssetParams {
+    pub hash: [u8; 32],
+    pub interface: u32,
+}
+
+/// A material whose colour a stage works out: the material's own two
+/// numbers, which the stage is given as its base colour, the stage's node,
+/// and sixteen numbers the stage reads as its own. Setting the record
+/// again changes the numbers; the stage is not sent again.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct StagedParams {
+    pub base_colour: [f32; 3],
+    pub base_colour_texture: u32,
+    pub stage: u32,
+    pub own: [f32; 16],
+}
+
+/// The stage a placement is drawn by, and the numbers it reads as its own.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub stage: Arc<Stage>,
+    pub own: [f32; 16],
 }
 
 /// A geometry node drawn with a material node. Rows map [x, y, z, 1] to
@@ -1079,6 +1128,9 @@ pub struct GeometrySurface {
     /// before the rows place them, and the pose's node. The pose has every
     /// joint the geometry's skin names.
     pub pose: Option<(u32, Arc<Pose>)>,
+    /// For a model whose material is drawn by a stage. A renderer that
+    /// cannot run the stage must not draw the placement as if it had none.
+    pub stage: Option<Staged>,
 }
 
 /// Which row of which batch a placement is, and what its reflectance was
@@ -1162,32 +1214,64 @@ pub struct Snapshot {
     /// file: the captured graph carries it.
     #[serde(skip)]
     pub sun: Option<SunParams>,
+    /// The emitters, in the order they are drawn. Not part of the captured
+    /// scene file: the captured graph carries them.
+    #[serde(skip)]
+    pub emitters: Vec<Emitter>,
+}
+
+/// An emitter of a resolved scene.
+#[derive(Clone, Debug)]
+pub struct Emitter {
+    /// Its node, which tells a renderer one emitter from another.
+    pub node: u32,
+    pub params: EmitterParams,
+    pub texture: Option<Arc<Texture>>,
 }
 
 impl Snapshot {
     fn resolve(nodes: &Nodes) -> Result<Self, &'static str> {
         let (mut camera, mut environment) = (None, None);
         let mut sun = None;
+        let mut emitters = Vec::new();
+        let mut particles = 0u32;
         let mut surfaces = Vec::new();
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
         let mut geometry_triangles = 0u64;
         // What a model or a batch draws: its geometry, its material and
         // the material's texture, which needs a geometry with UVs.
-        let drawn = |geometry: u32, material: u32| {
-            let (Some(Node::Geometry(g)), Some(Node::Material(material))) =
-                (nodes.get(&geometry), nodes.get(&material))
-            else {
+        if nodes.values().filter(|n| matches!(n, Node::Stage(_))).count() > MAX_SCENE_STAGES {
+            return Err("capacity");
+        }
+        // The same, and the stage that draws the material if it has one.
+        let staged = |geometry: u32, material: u32| {
+            let Some(Node::Geometry(g)) = nodes.get(&geometry) else {
                 return Err("invalid");
             };
-            let texture = match material.base_colour_texture {
+            let (base_colour, base_colour_texture, stage) = match nodes.get(&material) {
+                Some(Node::Material(m)) => (m.base_colour, m.base_colour_texture, None),
+                Some(Node::Staged(m)) => match nodes.get(&m.stage) {
+                    Some(Node::Stage(stage)) => {
+                        (m.base_colour, m.base_colour_texture, Some(Staged { stage: stage.clone(), own: m.own }))
+                    }
+                    _ => return Err("invalid"),
+                },
+                _ => return Err("invalid"),
+            };
+            let texture = match base_colour_texture {
                 0 => None,
                 id => match nodes.get(&id) {
                     Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => Some(t.clone()),
                     _ => return Err("invalid"),
                 },
             };
-            Ok((g, material.base_colour, texture))
+            Ok((g, base_colour, texture, stage))
+        };
+        // What a batch or a skinned model draws: no stage draws those.
+        let drawn = |geometry: u32, material: u32| match staged(geometry, material)? {
+            (g, base_colour, texture, None) => Ok((g, base_colour, texture)),
+            _ => Err("unsupported"),
         };
         // A geometry with a skin is drawn only as a skinned model: its
         // vertices mean nothing until a pose moves them.
@@ -1195,8 +1279,9 @@ impl Snapshot {
         for (&id, n) in nodes {
             let (surface, transform) = match n {
                 Node::Mesh(_) | Node::Colour(_) | Node::Texture(_) | Node::Material(_) => continue,
+                Node::Stage(_) | Node::Staged(_) => continue,
                 Node::Model(model) => {
-                    let (g, reflectance, texture) = drawn(model.geometry, model.material)?;
+                    let (g, reflectance, texture, stage) = staged(model.geometry, model.material)?;
                     unskinned(g)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
@@ -1209,6 +1294,7 @@ impl Snapshot {
                         texture,
                         batch: None,
                         pose: None,
+                        stage,
                     });
                     continue;
                 }
@@ -1232,6 +1318,7 @@ impl Snapshot {
                         texture,
                         batch: None,
                         pose: Some((model.pose, pose.clone())),
+                        stage: None,
                     });
                     continue;
                 }
@@ -1239,6 +1326,21 @@ impl Snapshot {
                     if !pose.complete() {
                         return Err("invalid");
                     }
+                    continue;
+                }
+                Node::Emitter(params) => {
+                    let texture = match params.texture {
+                        0 => None,
+                        id => match nodes.get(&id) {
+                            Some(Node::Texture(t)) => Some(t.clone()),
+                            _ => return Err("invalid"),
+                        },
+                    };
+                    particles = particles.saturating_add(params.ceiling);
+                    if particles > MAX_SCENE_PARTICLES {
+                        return Err("capacity");
+                    }
+                    emitters.push(Emitter { node: id, params: params.clone(), texture });
                     continue;
                 }
                 Node::Batch(batch) => {
@@ -1262,6 +1364,7 @@ impl Snapshot {
                             texture: texture.clone(),
                             batch: Some(InBatch { node: id, row: number, base, tint: row.tint }),
                             pose: None,
+                            stage: None,
                         });
                     }
                     continue;
@@ -1313,6 +1416,7 @@ impl Snapshot {
                         texture: None,
                         batch: None,
                         pose: None,
+                        stage: None,
                     });
                     continue;
                 }
@@ -1340,6 +1444,7 @@ impl Snapshot {
             camera: camera.ok_or("invalid")?,
             environment: environment.ok_or("invalid")?,
             sun,
+            emitters,
         })
     }
 }
@@ -1420,6 +1525,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         camera,
         environment,
         sun: None,
+        emitters: Vec::new(),
     })
 }
 
@@ -1489,6 +1595,9 @@ enum Node {
     Batch(Arc<Batch>),
     Pose(Arc<Pose>),
     Skinned(SkinnedParams),
+    Emitter(EmitterParams),
+    Stage(Arc<Stage>),
+    Staged(StagedParams),
     Camera(PhysicalCameraParams),
 }
 impl Node {
@@ -1498,8 +1607,11 @@ impl Node {
             Self::Mesh(m) => checked_mesh_charge(m.positions.len(), m.triangles.len()).unwrap_or(usize::MAX),
             Self::Geometry(g) => g.charge().unwrap_or(usize::MAX),
             Self::Texture(t) => t.charge(),
+            Self::Stage(stage) => stage.charge(),
             Self::Batch(b) => b.charge().unwrap_or(usize::MAX),
             Self::Pose(p) => p.charge().unwrap_or(usize::MAX),
+            // What a renderer holds for its particles: a row each.
+            Self::Emitter(e) => 128usize.saturating_add((e.ceiling as usize).saturating_mul(BATCH_ROW_BYTES)),
             _ => 128,
         }
     }
@@ -1552,6 +1664,14 @@ impl Node {
                 }
                 Self::Material(m)
             }
+            STAGED => {
+                let m: StagedParams = decode_exact(&p.params)?;
+                let own = m.own.iter().all(|v| v.is_finite() && v.abs() <= 1e6);
+                if !m.base_colour.iter().all(|v| (0.0..=1.0).contains(v)) || !own || m.stage == 0 {
+                    return Err("invalid");
+                }
+                Self::Staged(m)
+            }
             MODEL => {
                 let m: ModelParams = decode_exact(&p.params)?;
                 let placed = PhysicalInstanceParams {
@@ -1587,6 +1707,13 @@ impl Node {
                     return Err("invalid");
                 }
                 Self::Batch(Arc::new(Batch { declared, rows: Vec::new() }))
+            }
+            EMITTER => {
+                let e: EmitterParams = decode_exact(&p.params)?;
+                if !e.valid() {
+                    return Err("invalid");
+                }
+                Self::Emitter(e)
             }
             SUN => {
                 let sun: SunParams = decode_exact(&p.params)?;
@@ -1627,10 +1754,16 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
                 (TEXTURE_ASSET, fresco_protocol::encode(&TextureAssetParams { hash: t.asset }))
             }
             Node::Material(m) => (MATERIAL, fresco_protocol::encode(m)),
+            Node::Stage(stage) => (
+                STAGE_ASSET,
+                fresco_protocol::encode(&StageAssetParams { hash: stage.asset, interface: STAGE_INTERFACE }),
+            ),
+            Node::Staged(m) => (STAGED, fresco_protocol::encode(m)),
             Node::Model(m) => (MODEL, fresco_protocol::encode(m)),
             Node::Batch(b) => (BATCH, fresco_protocol::encode(&b.declared)),
             Node::Pose(p) => (POSE, fresco_protocol::encode(&p.declared)),
             Node::Skinned(m) => (SKINNED, fresco_protocol::encode(m)),
+            Node::Emitter(e) => (EMITTER, fresco_protocol::encode(e)),
         };
         let payload = fresco_protocol::encode(&SceneNodeSetPayload {
             node_id: id,
@@ -1771,6 +1904,8 @@ impl Session {
                 Node::Geometry(self.asset(&p.params)?)
             } else if p.op_id == TEXTURE_ASSET {
                 Node::Texture(self.texture(&p.params)?)
+            } else if p.op_id == STAGE_ASSET {
+                Node::Stage(self.surface_stage(&p.params)?)
             } else {
                 Node::parse(p, self.binding.as_ref())?
             };
@@ -1836,6 +1971,29 @@ impl Session {
         let limit = u64::try_from(self.grant.saturating_add(COOKED_TEXTURE_HEADER))
             .map_err(|_| "capacity")?;
         Ok(Arc::new(Texture::from_cooked(&assets.load(&hash, limit)?, hash)?))
+    }
+
+    /// The stage named by a [`STAGE_ASSET`] record, shared, read as a
+    /// texture asset is and admitted by [`admit_stage`].
+    fn surface_stage(&self, params: &[u8]) -> Result<Arc<Stage>, &'static str> {
+        let StageAssetParams { hash, interface } = decode_exact(params)?;
+        if interface != STAGE_INTERFACE {
+            return Err("stage: cooked for another interface");
+        }
+        let held = self
+            .edits
+            .values()
+            .filter_map(Option::as_ref)
+            .chain(self.active.values())
+            .find_map(|node| match node {
+                Node::Stage(stage) if stage.asset == hash => Some(stage.clone()),
+                _ => None,
+            });
+        if let Some(stage) = held {
+            return Ok(stage);
+        }
+        let assets = self.assets.as_ref().ok_or("unavailable")?;
+        Ok(Arc::new(Stage::from_bytes(&assets.load(&hash, MAX_STAGE_BYTES as u64)?, hash)?))
     }
 
     /// One [`DATA`] record: append to a geometry declared earlier in this
@@ -3083,6 +3241,83 @@ mod geometry_tests {
     }
 
     #[test]
+    fn an_emitter_is_taken_charged_for_its_ceiling_and_moved_by_setting_it_again() {
+        let fountain = |age: f32, ceiling: u32| EmitterParams {
+            origin: [0., 1., 0.],
+            age,
+            rate: 10.0,
+            lifetime: 2.0,
+            direction: [0., 1., 0.],
+            spread: 0.3,
+            speed: [1.0, 2.0],
+            gravity: [0., -9.8, 0.],
+            size: [0.1, 0.3],
+            colour: [[1.0, 0.8, 0.2, 1.0], [1.0, 0.1, 0.0, 0.0]],
+            texture: 0,
+            blend: BLEND_ADD,
+            soft: true,
+            seed: 3,
+            ceiling,
+        };
+        let mut s = Session::new(1 << 20).unwrap();
+        view(&mut s);
+        let version = s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        let before = s.used();
+        set(&mut s, 60, EMITTER, fountain(0.55, 20)).unwrap();
+        let mut graph = Vec::new();
+        let version = s
+            .commit(version, |_, snapshot, bytes, _| {
+                assert_eq!(snapshot.emitters.len(), 1);
+                assert_eq!(snapshot.emitters[0].node, 60);
+                // Born at 0, 0.1 .. 0.5.
+                assert_eq!(snapshot.emitters[0].params.live().len(), 6);
+                graph = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        // Charged for every particle it may have, whatever its age.
+        assert_eq!(s.used() - before, 128 + 20 * BATCH_ROW_BYTES);
+        let sent = fresco_protocol::encode(&fountain(0.55, 20)).unwrap();
+        assert!(graph.windows(sent.len()).any(|w| w == sent), "the capture carries the record as sent");
+        // Set again, later: the same node, the same charge, more particles.
+        set(&mut s, 60, EMITTER, fountain(5.0, 20)).unwrap();
+        let version = s
+            .commit(version, |_, snapshot, _, _| {
+                assert_eq!(snapshot.emitters[0].params.live().len(), 20);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s.used() - before, 128 + 20 * BATCH_ROW_BYTES);
+
+        // Refused: a ceiling too small for the rate, a number out of
+        // range, a texture that is not one, and more than a scene may hold.
+        assert_eq!(set(&mut s, 61, EMITTER, fountain(0.0, 19)), Err("invalid"));
+        s.rollback();
+        assert_eq!(set(&mut s, 61, EMITTER, EmitterParams { rate: f32::NAN, ..fountain(0.0, 20) }), Err("invalid"));
+        s.rollback();
+        set(&mut s, 61, EMITTER, EmitterParams { texture: 60, ..fountain(0.0, 20) }).unwrap();
+        assert_eq!(s.commit(version, |_, _, _, _| panic!("an emitter drawn with no texture")), Err("invalid"));
+        s.rollback();
+        let mut big = Session::new(MAX_SCENE_BYTES).unwrap();
+        view(&mut big);
+        for id in 0..=MAX_SCENE_PARTICLES / MAX_EMITTER_PARTICLES {
+            set(&mut big, 100 + id, EMITTER, fountain(0.0, MAX_EMITTER_PARTICLES)).unwrap();
+        }
+        assert_eq!(big.commit(0, |_, _, _, _| panic!("too many particles drawn")), Err("capacity"));
+        // Without one of them the rest fit. Everything staged was rolled
+        // back, so it is set again.
+        big.rollback();
+        view(&mut big);
+        for id in 1..=MAX_SCENE_PARTICLES / MAX_EMITTER_PARTICLES {
+            set(&mut big, 100 + id, EMITTER, fountain(0.0, MAX_EMITTER_PARTICLES)).unwrap();
+        }
+        assert!(big.commit(0, |_, snapshot, _, _| {
+            assert_eq!(snapshot.emitters.len(), 16);
+            Ok(())
+        }).is_ok());
+    }
+
+    #[test]
     fn a_texture_samples_by_the_published_rule() {
         // Two texels: black on the left, white on the right.
         let t = Texture {
@@ -3457,6 +3692,100 @@ mod geometry_tests {
             assert_eq!(s.commit(1, |_, _, _, _| panic!("drawn")).map(|_| ()), Err("invalid"));
             s.commit(1, |_, _, _, _| Ok(())).unwrap();
         }
+    }
+
+    #[test]
+    fn a_model_is_drawn_by_a_stage_from_the_titles_store_if_the_stage_is_admitted() {
+        use crate::stage::tests::{i, stage, ENTRY_BLOCK};
+        let store = Store::new("stage");
+        let quad = store.put(&cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, None).unwrap());
+        let good = stage(&[], &[], &[], &[]);
+        let toon = store.put(&good);
+        let looping = store.put(&stage(&[], &[], &[], &[i(249, &[ENTRY_BLOCK])]));
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let own: [f32; 16] = std::array::from_fn(|k| k as f32);
+        let staged = |own: [f32; 16]| StagedParams { base_colour: [0.5; 3], base_colour_texture: 0, stage: 2, own };
+
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        let before = s.used();
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 2, STAGE_ASSET, StageAssetParams { hash: toon, interface: STAGE_INTERFACE }).unwrap();
+        set(&mut s, 3, STAGED, staged(own)).unwrap();
+        set(&mut s, 4, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: place }).unwrap();
+        let mut first = None;
+        s.commit(1, |_, snapshot, _, _| {
+            let drawn = snapshot.geometry[0].stage.as_ref().unwrap();
+            assert_eq!((drawn.stage.asset, drawn.own, drawn.stage.words.len()), (toon, own, good.len() / 4));
+            first = Some(drawn.stage.clone());
+            // The reference cannot run a stage, and says so; with a
+            // stand-in the quad is what the stand-in makes of what the
+            // stage is given: base 0.5 under an environment of one.
+            assert_eq!(render::shaded_at(snapshot, 64, 64).err(), Some("unsupported"));
+            let lit = render::shaded_as(snapshot, 64, 64, &|staged, given| {
+                assert_eq!((given.base, given.light, given.normal), ([0.5; 3], [1.; 3], [0., 0., 1.]));
+                [staged.own[1], given.base[0], given.light[2] * 0.25]
+            })
+            .unwrap();
+            assert_eq!(lit[32 * 64 + 5], [1., 0.5, 0.25, 1.]);
+            assert_eq!(lit[32 * 64 + 40], [1., 1., 1., 1.]); // past the quad
+            Ok(())
+        })
+        .unwrap();
+        // The stage is charged for its words.
+        let charged = s.used() - before;
+        assert!(charged >= good.len() + 128 && charged < good.len() + 2048, "{charged}");
+
+        // Its numbers set again are the same stage with other numbers.
+        set(&mut s, 3, STAGED, staged([7.; 16])).unwrap();
+        s.commit(2, |_, snapshot, _, _| {
+            let drawn = snapshot.geometry[0].stage.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&drawn.stage, first.as_ref().unwrap()));
+            assert_eq!(drawn.own, [7.; 16]);
+            Ok(())
+        })
+        .unwrap();
+        // The same asset named by a second node is not read again.
+        set(&mut s, 9, STAGE_ASSET, StageAssetParams { hash: toon, interface: STAGE_INTERFACE }).unwrap();
+        s.commit(3, |_, _, _, _| Ok(())).unwrap();
+
+        let refuse = |s: &mut Session, reason: &str| {
+            assert_eq!(s.commit(4, |_, _, _, _| panic!("a refused stage was drawn")), Err(reason));
+            assert_eq!(s.version, 4);
+        };
+        // A stage that is refused is refused by the check's own name.
+        let bad = StageAssetParams { hash: looping, interface: STAGE_INTERFACE };
+        assert_eq!(set(&mut s, 10, STAGE_ASSET, bad), Err("stage: a loop"));
+        refuse(&mut s, "stage: a loop");
+        let other = StageAssetParams { hash: toon, interface: STAGE_INTERFACE + 1 };
+        assert_eq!(set(&mut s, 10, STAGE_ASSET, other), Err("stage: cooked for another interface"));
+        refuse(&mut s, "stage: cooked for another interface");
+        let absent = StageAssetParams { hash: [3; 32], interface: STAGE_INTERFACE };
+        assert_eq!(set(&mut s, 10, STAGE_ASSET, absent), Err("unavailable"));
+        refuse(&mut s, "unavailable");
+        // Numbers that are none, and no stage named.
+        let mut none = own;
+        none[15] = f32::NAN;
+        assert_eq!(set(&mut s, 11, STAGED, staged(none)), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(set(&mut s, 11, STAGED, StagedParams { stage: 0, ..staged(own) }), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A staged material naming what is no stage.
+        set(&mut s, 11, STAGED, StagedParams { stage: 1, ..staged(own) }).unwrap();
+        set(&mut s, 12, MODEL, ModelParams { geometry: 1, material: 11, world_from_mesh: place }).unwrap();
+        refuse(&mut s, "invalid");
+        // A batch drawn by a stage: no stage draws rows.
+        set(&mut s, 13, BATCH, BatchParams { geometry: 1, material: 3, rows: 1 }).unwrap();
+        let mut payload = 13u32.to_le_bytes().to_vec();
+        payload.push(STREAM_ROWS);
+        for x in place.iter().flatten() {
+            payload.extend_from_slice(&x.to_le_bytes());
+        }
+        payload.extend_from_slice(&[255; 4]);
+        s.data(&payload).unwrap();
+        refuse(&mut s, "unsupported");
     }
 
     #[test]
