@@ -1575,23 +1575,28 @@ impl AtriumImageView {
 }
 
 /// Why a pass through these attachment views can't be recorded, if it
-/// can't: the executor draws into mip 0 only, and offsets every attachment
-/// of a pass by one base layer. Both are legal Vulkan the driver doesn't do
-/// yet, so the command buffer fails to record rather than the device.
+/// can't: the executor offsets every attachment of a pass by one base layer
+/// and one mip. Attachments at different layers or mips are legal Vulkan the
+/// driver doesn't do yet, so the command buffer fails to record rather than
+/// the device.
 fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String> {
     let Ok(map) = dev.image_views.lock() else {
         return Some("the image view table is poisoned".into());
     };
     let mut base: Option<u32> = None;
+    let mut mip: Option<u32> = None;
     for v in views.iter().filter(|&&v| v != 0) {
         let Some(iv) = map.get(v) else {
             return Some(format!("a render pass attachment names view {v:#x}, which this device does not have"));
         };
-        if iv.base_mip_level != 0 {
-            return Some(format!(
-                "a render pass attachment through a view of mip {}: drawing into a mip other than 0 is not supported yet",
-                iv.base_mip_level
-            ));
+        match mip {
+            Some(m) if m != iv.base_mip_level => {
+                return Some(format!(
+                    "render pass attachments through views of mips {m} and {}: one mip per pass is supported yet",
+                    iv.base_mip_level
+                ))
+            }
+            _ => mip = Some(iv.base_mip_level),
         }
         match base {
             Some(b) if b != iv.base_array_layer => {

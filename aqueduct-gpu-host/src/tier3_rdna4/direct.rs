@@ -1424,6 +1424,14 @@ mod hw {
     }
 
     impl DirectTarget {
+        /// The extent of `mip` (each side shifted down, at least 1).
+        fn mip_extent(&self, mip: u32) -> Result<(u32, u32), String> {
+            usize::try_from(mip)
+                .ok()
+                .and_then(|m| self.layout.mip_extents.get(m).copied())
+                .ok_or_else(|| format!("mip {mip} is past the image's {} mips", self.layout.mip_extents.len()))
+        }
+
         fn htile_va(&self) -> Option<u64> {
             self.htile.as_ref().map(|h| h.va)
         }
@@ -1726,25 +1734,20 @@ mod hw {
 
     impl DirectState {
         /// An attachment id as the client sent it: an image, or a view of
-        /// one. A view gives its image, its base layer and its layer count; a view of a mip
-        /// other than 0, or of a type that can't be drawn into, is refused
-        /// by name (the executor draws only into mip 0).
-        fn attachment_view(&self, raw: u32, role: &str) -> Result<(ResourceId, u32, Option<u32>), String> {
+        /// one. A view gives its image, its base layer, its layer count and
+        /// its mip; a view of a type that can't be drawn into, or of a depth
+        /// mip other than 0, is refused by name. A colour view of a mip above
+        /// 0 is drawn into that mip of a linear image.
+        fn attachment_view(&self, raw: u32, role: &str) -> Result<(ResourceId, u32, Option<u32>, u32), String> {
             let id = ResourceId(raw);
             let Some(v) = self.image_views.get(&id) else {
-                return Ok((id, 0, None));
+                return Ok((id, 0, None, 0));
             };
             if !matches!(
                 v.view_type,
                 WireImageViewType::Tex2D | WireImageViewType::Tex2DArray | WireImageViewType::Cube
             ) {
                 return Err(format!("{role} attachment view {raw} is not a 2D, 2D-array or cube view"));
-            }
-            if v.base_mip_level != 0 {
-                return Err(format!(
-                    "{role} attachment view {raw} starts at mip {}: drawing into a mip other than 0 is not supported",
-                    v.base_mip_level
-                ));
             }
             let t = self
                 .targets
@@ -1753,7 +1756,23 @@ mod hw {
             if v.base_array_layer.checked_add(v.layer_count).is_none_or(|e| e > t.array_layers.max(1)) {
                 return Err(format!("{role} attachment view {raw} layers past its image's"));
             }
-            Ok((v.image_id, v.base_array_layer, Some(v.layer_count)))
+            let mip = v.base_mip_level;
+            if mip != 0 {
+                if role != "colour" {
+                    return Err(format!(
+                        "{role} attachment view {raw} starts at mip {mip}: drawing into a depth mip other than 0 is not supported"
+                    ));
+                }
+                if mip >= t.mip_levels.max(1) {
+                    return Err(format!("{role} attachment view {raw} starts at mip {mip}, past its image's"));
+                }
+                if t.tiled_64kb {
+                    return Err(format!(
+                        "{role} attachment view {raw} starts at mip {mip} of a tiled image: only a linear image's mips are drawn into"
+                    ));
+                }
+            }
+            Ok((v.image_id, v.base_array_layer, Some(v.layer_count), mip))
         }
 
         /// An HTILE for a `width` x `height` depth image, every word
@@ -5034,6 +5053,9 @@ mod hw {
         /// count when the client sent it.
         base_layer: u32,
         base_layer_set: bool,
+        /// The mip the attachments' views start at (one per pass; 0 for a
+        /// whole image).
+        base_mip: u32,
         pass_layers: Option<u32>,
         /// The fewest layers any attachment's view has (None: every
         /// attachment is a whole image).
@@ -5066,7 +5088,14 @@ mod hw {
         /// Every attachment of a pass starts at one layer; a second one
         /// starting elsewhere is refused (the executor offsets all
         /// attachments of a pass by one layer).
-        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>) -> Result<(), String> {
+        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>, mip: u32) -> Result<(), String> {
+            if self.base_layer_set && self.base_mip != mip {
+                return Err(format!(
+                    "attachments start at mips {} and {mip}: one mip per pass is supported",
+                    self.base_mip
+                ));
+            }
+            self.base_mip = mip;
             if self.base_layer_set && self.base_layer != base {
                 return Err(format!(
                     "attachments start at layers {} and {base}: one base layer per pass is supported",
@@ -5343,6 +5372,7 @@ mod hw {
         fn can_use_fast_rb_clear(st: &DirectState, rp: &ActiveRenderPass) -> bool {
             if !gfx_fast_clear_enabled()
                 || rp.preserve
+                || rp.base_mip != 0
                 || rp.color_ids.len() != 1
                 || rp.multiview
                 || rp.sample_count > 1
@@ -5456,6 +5486,7 @@ mod hw {
                 || rp.pending_fast_clear
                 || rp.pending_mrt_fast_clear.is_some()
                 || rp.multiview
+                || rp.base_mip != 0
                 || rp.sample_count > 1
                 || !(2..=4).contains(&rp.color_ids.len())
                 || st.fast_clear_slot >= FAST_CLEAR_PUSH_SLOTS
@@ -5653,6 +5684,7 @@ mod hw {
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
             let fills_whole = |t: &DirectTarget| {
                 is_full_rect
+                    && rp.base_mip == 0
                     && t.width == rp.width
                     && t.height == rp.height
                     && (t.array_layers > 1 || t.mip_levels <= 1)
@@ -5713,10 +5745,10 @@ mod hw {
                                 .expect("rp_builder initialized")
                                 .dma_fill(bo_va, logical_bytes, word)
                                 .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
-                        } else if is_layered {
+                        } else if is_layered || rp.base_mip != 0 {
                             st.fill_target_subresource_rect_bytes(
                                 cid,
-                                0,
+                                rp.base_mip,
                                 clear_layer,
                                 cx,
                                 cy,
@@ -6022,14 +6054,47 @@ mod hw {
                         }
                     };
                     let layer = rp.layer()?;
-                    let att_va = if layer != 0 && t.array_layers > 1 {
+                    let mip = rp.base_mip;
+                    let (att_va, att_w, att_h, mip_pitch) = if mip != 0 {
+                        // A linear image's mip: its own rows, at its own
+                        // offset, the level's extent as laid out (each side
+                        // shifted down, rounded up). The gfx10 CB has no
+                        // pitch register and takes the pitch from that width,
+                        // which must then give the level's pitch; the GFX12
+                        // one takes any 256-byte multiple.
+                        let (sub_off, pitch, _, _) =
+                            image_subresource_offset(&t.layout, mip, layer, t.array_layers.max(1))?;
+                        let up = |d: u32| d.checked_sub(1).map(|d| (d >> mip) + 1).ok_or("empty image");
+                        let (w, h) = (up(t.width)?, up(t.height)?);
+                        let pitch_ok = if target::is_gfx10() {
+                            fmt.checked_aligned_pitch_bytes(w) == Some(pitch)
+                        } else {
+                            pitch % 256 == 0 && fmt.checked_aligned_pitch_bytes(w).is_some_and(|p| p <= pitch)
+                        };
+                        if t.tiled_64kb || !pitch_ok {
+                            return Err(format!(
+                                "colour attachment {} mip {mip}: its rows ({pitch} bytes) are not what the CB takes for {w} pixels",
+                                cid.raw()
+                            ));
+                        }
+                        let va = t.gpu_va().checked_add(sub_off).ok_or("colour mip attachment VA overflow")?;
+                        if va & 0xff != 0 {
+                            return Err(format!("colour attachment {} mip {mip} is not 256-byte aligned", cid.raw()));
+                        }
+                        (va, w, h, pitch)
+                    } else if layer != 0 && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
                             image_subresource_offset(&t.layout, 0, layer, t.array_layers)?;
-                        t.gpu_va()
-                            .checked_add(sub_off)
-                            .ok_or("multiview color attachment VA overflow")?
+                        (
+                            t.gpu_va()
+                                .checked_add(sub_off)
+                                .ok_or("multiview color attachment VA overflow")?,
+                            t.width,
+                            t.height,
+                            0,
+                        )
                     } else {
-                        t.gpu_va()
+                        (t.gpu_va(), t.width, t.height, 0)
                     };
                     // The gfx1036 CB writes a tiled colour target as
                     // SW_64KB_R_X: the image must have been allocated so.
@@ -6045,9 +6110,9 @@ mod hw {
                     }
                     color_atts.push(ColorAttachment {
                         va: att_va,
-                        width: t.width,
-                        height: t.height,
-                        pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
+                        width: att_w,
+                        height: att_h,
+                        pitch_bytes: if t.tiled_64kb { 0 } else if mip != 0 { mip_pitch } else { t.pitch_bytes },
                         format: fmt,
                         sample_count: t.samples,
                         tiled_64kb: t.tiled_64kb,
@@ -7518,10 +7583,12 @@ mod hw {
                         let parsed = parse_begin_render_pass(body)?;
                         let mut target_base = None;
                         let mut target_view_layers = None;
+                        let mut target_mip = 0;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
-                            let (tid, base, vl) = st.attachment_view(parsed.target_image_id, "colour")?;
+                            let (tid, base, vl, mip) = st.attachment_view(parsed.target_image_id, "colour")?;
                             target_base = Some(base);
                             target_view_layers = vl;
+                            target_mip = mip;
                             let t = st
                                 .targets
                                 .get(&tid)
@@ -7531,9 +7598,10 @@ mod hw {
                                     "BeginRenderPass target image is not a color attachment".into(),
                                 );
                             }
+                            let (tw, th) = t.mip_extent(mip)?;
                             if let Some((ax, ay, aw, ah)) = parsed.area {
-                                if ax.checked_add(aw).is_none_or(|e| e > t.width)
-                                    || ay.checked_add(ah).is_none_or(|e| e > t.height)
+                                if ax.checked_add(aw).is_none_or(|e| e > tw)
+                                    || ay.checked_add(ah).is_none_or(|e| e > th)
                                 {
                                     return Err(
                                         "BeginRenderPass renderArea exceeds target dimensions"
@@ -7541,7 +7609,7 @@ mod hw {
                                     );
                                 }
                             }
-                            (vec![Some(tid)], t.samples, t.width, t.height)
+                            (vec![Some(tid)], t.samples, tw, th)
                         } else if let Some(area) = parsed.area {
                             let (w, h) = super::extent_without_color(area)?;
                             (Vec::new(), 0, w, h)
@@ -7570,6 +7638,7 @@ mod hw {
                             multiview: false,
                             base_layer: target_base.unwrap_or(0),
                             base_layer_set: target_base.is_some(),
+                            base_mip: target_mip,
                             pass_layers: parsed.layer_count,
                             view_layers: target_view_layers,
                             rp_builder: None,
@@ -7607,8 +7676,8 @@ mod hw {
                                 rp.color_ids.push(None);
                                 continue;
                             }
-                            let (id, base, vl) = st.attachment_view(raw, "colour")?;
-                            rp.take_base_layer(base, vl)?;
+                            let (id, base, vl, mip) = st.attachment_view(raw, "colour")?;
+                            rp.take_base_layer(base, vl, mip)?;
                             let t = st
                                 .targets
                                 .get(&id)
@@ -7618,10 +7687,11 @@ mod hw {
                                     "color attachment {raw} does not have a color format"
                                 ));
                             }
-                            if !super::attachment_holds_extent((t.width, t.height), (rp.width, rp.height)) {
+                            let (tw, th) = t.mip_extent(mip)?;
+                            if !super::attachment_holds_extent((tw, th), (rp.width, rp.height)) {
                                 return Err(format!(
-                                    "color attachment {raw} ({}x{}) smaller than render pass ({}x{})",
-                                    t.width, t.height, rp.width, rp.height
+                                    "color attachment {raw} ({tw}x{th} at mip {mip}) smaller than render pass ({}x{})",
+                                    rp.width, rp.height
                                 ));
                             }
                             if rp.sample_count == 0 {
@@ -7644,8 +7714,8 @@ mod hw {
                         }
                         let cmd =
                             BindDepthAttachmentCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        let (did, base, vl) = st.attachment_view(cmd.image_id, "depth")?;
-                        rp.take_base_layer(base, vl)?;
+                        let (did, base, vl, mip) = st.attachment_view(cmd.image_id, "depth")?;
+                        rp.take_base_layer(base, vl, mip)?;
                         let t = st
                             .targets
                             .get(&did)
@@ -8084,7 +8154,7 @@ mod hw {
                                         if rp.multiview && array_layers > 1 {
                                             st.fill_target_subresource_rect_bytes(
                                                 cid,
-                                                0,
+                                                rp.base_mip,
                                                 rp.layer()?,
                                                 x0,
                                                 y0,
@@ -8092,6 +8162,12 @@ mod hw {
                                                 h,
                                                 &pix,
                                             )?;
+                                        } else if rp.base_mip != 0 {
+                                            for layer in rp.clear_rect_layers(r.base_array_layer, r.layer_count, array_layers) {
+                                                st.fill_target_subresource_rect_bytes(
+                                                    cid, rp.base_mip, layer, x0, y0, w, h, &pix,
+                                                )?;
+                                            }
                                         } else {
                                             for layer in rp.clear_rect_layers(r.base_array_layer, r.layer_count, array_layers) {
                                                 st.fill_target_layer_rect_bytes(
