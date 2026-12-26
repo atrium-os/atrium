@@ -786,7 +786,7 @@ has a row or stops the boot.
 | Q-8 | KVM, VMware and Hyper-V say the counter's rate in hypervisor leaf 0x4000_0010 (EAX, in kHz), where the highest hypervisor leaf (0x4000_0000 EAX) reaches it. | Taken before measuring, where the processor says it runs under a hypervisor: exact, and no 100 ms of boot. The measurement stays for the rest, and is still made once under a hypervisor on a test image to compare (one part in a thousand, else the boot says they differ). | host; the Ubuntu run under KVM |
 | Q-9 | CPUID leaf 0x16 (MHz, as printed on the box) may be off by as much as 1 %. | Not used, as before (never a guess). | host (already) |
 | Q-10 | The counter is only good for time where it is invariant (CPUID 0x8000_0007 EDX bit 8); under a hypervisor that bit may be absent though the counter is steady. | Invariance is on the required list already; a smoke image waives it. Under KVM the flag must be passed (`+invtsc`), which the run recipes do. No model list. | host, smoke (already) |
-| Q-11 | Counters of different processors may be out of step (firmware that writes the counter, or `TSC_ADJUST`). FreeBSD compares them across processors and demotes the counter. | Columen's waits read one processor's counter at both ends, so a step between processors cannot shorten or lengthen a wait. A started processor's `TSC_ADJUST` is read and said if it is not the boot processor's; nothing depends on it until there is a clock for programs (the scheduler's step). | host: said, not acted on |
+| Q-11 | Counters of different processors may be out of step (firmware that writes the counter, or `TSC_ADJUST`). FreeBSD compares them across processors and demotes the counter. | Columen's waits read one processor's counter at both ends, so a step between processors cannot shorten or lengthen a wait. The kernel's one time is the highest count any core has told it, so a core whose counter is behind ends its waits late by the step, never early, and a core that is ahead pushes the time on for all (review finding C-T-14). Not built: reading `TSC_ADJUST`, and a comparison of a started processor's counter with the boot processor's at its arrival that says the step in every boot. | not built |
 | Q-12 | The legacy interval timer (8254) is missing or dead on newer machines; FreeBSD no longer trusts it for calibration. | Never used. The power management timer by port, the hypervisor's leaf, or CPUID 0x15; else no rate, no further processors, said. HPET is the next source to add if a machine has none of those (hardware-reduced ACPI). | host (already) |
 
 **Processors that differ, and errata.** `amd64/amd64/initcpu.c`,
@@ -4374,7 +4374,9 @@ left out as before.
   made between the two, so that the rate comes out higher, never lower, and
   too high by no more than the two readings took of the whole. On a machine
   whose readings are slow the whole is longer than a hundredth of a second: as
-  long as makes the two readings an eighth of the tolerance (review finding
+  long as makes the two readings an eighth of the tolerance, and a tenth of a
+  second at most (C-T-13: a slow host does not make the boot seconds longer;
+  past that the measurements agree or the boot says they do not) (review finding
   C-F-4: with the count read once after the counter, an emulated machine's
   slow readings made the measurements differ by up to a quarter of a percent
   and started processors were left out). The three must be within one part in

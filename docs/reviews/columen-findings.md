@@ -5563,6 +5563,53 @@ Review of 2de36fe (no High). Asked for and built:
     side keeps the guest counter and the timer clock together.
     Logs: `~/atrium-vm/columen-h4/committed-05a349bb/` and
     `control-05a349bb-vs-29d602f5/` on the box.
+    The Vaahana thread's answer: under KVM both timers are KVM's
+    own, fired from the host's clock, and the guest's counter is
+    the hardware's with an offset, unscaled; the two disagree
+    while the host's clock is slewed (or the host has given up the
+    counter as its clock source, which it had not). The host's
+    time service is to be read on the next run on the box.
+    **C-T-13 (the reviewer's, Low; fixed, not reviewed).** The
+    wait of one measurement had no upper bound: on a host where a
+    reading takes 20 µs it was a third of a second, twelve times
+    and for each processor, and at a millisecond minutes, silently.
+    Now a tenth of a second at most (`columen_kernel::ONCE_MOST`);
+    a machine slower than that is measured over a tenth of a
+    second and its measurements agree or the boot says so (the
+    boot processor stops the boot, a started processor is left out
+    with the rate it measured). A timer that runs down within the
+    wait reads nought and is refused, as before; one that ends
+    just short of nought is a good measurement, since the timer
+    stops at nought and does not wrap. In a tenth of a second only
+    a timer of more than 42,000 million counts a second runs
+    down. Test:
+    `a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most`
+    (fails with the bound planted away: the wait is five times
+    that).
+    **C-T-14 (the reviewer's, Medium if true; answered: not the
+    cause of the early timers; a comparison of counters is owed).**
+    The question: deadlines are in one kernel time, each core's
+    timer is set against its own counter, and deadlines move
+    between cores; do counters that are out of step make a timer
+    early? No, as built. The kernel's time is the highest count
+    any core has told it (`Kernel::advance` takes the maximum),
+    and the interrupt path reads the firing core's own counter and
+    tells the kernel before `expire` judges "early". A timer set
+    by a count of the counter fires when that core's counter has
+    reached the count, so the time `expire` sees is at least the
+    count whatever the other cores' counters say. A core that is
+    behind ends a wait late by the step; a core that is ahead
+    pushes the time on for all. An early interrupt in that mode
+    is therefore the machine's: the timer fired before the core's
+    counter reached what was written. What is true in the
+    finding: nothing measures the step, and the hardware spec's
+    row Q-11 said `TSC_ADJUST` was read and said, which was never
+    built; the row is corrected. Owed: a comparison at a started
+    processor's arrival (the boot processor's count, the started
+    one's, the boot processor's again: a count that goes back is
+    a step of at least that much), printed in every boot, and a
+    bound past which the processor is left out; it needs a run
+    under KVM and, to test it, a Vaahana processor with an offset.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
