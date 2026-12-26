@@ -931,6 +931,65 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
     println!("the frame before the move against the scene after it: {differ} of {compared} differ in light");
 }
 
+/// A batch with parts of the draw left out, for narrowing a fault of a
+/// driver: each arm is compared with the reference of the same scene.
+/// The environment says what to leave out; with nothing set it is the
+/// crowd of 576 with its sun, drawn as it always is.
+///   LUDUS_PROBE_SIDE=N        N by N blocks (24; 100 is ten thousand)
+///   LUDUS_PROBE_ROWS=A,B,...  only the first A rows, then the first B, ...
+///   LUDUS_PROBE_NO_SUN=1      no sun: no shadow pass, no shadow lookup
+///   LUDUS_PROBE_NO_WALL=1     no wall: the batch alone in the pass
+///   LUDUS_PROBE_ONE_A_DRAW=1  one draw an instance, by its first instance
+///   LUDUS_PROBE_APART=1       each row a model of its own (no rows at all)
+#[test]
+fn a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it() {
+    let _alone = common::alone();
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    let side: u32 = std::env::var("LUDUS_PROBE_SIDE").ok().map_or(24, |v| v.parse().expect("LUDUS_PROBE_SIDE"));
+    assert!((1..=100).contains(&side), "LUDUS_PROBE_SIDE takes 1 to 100");
+    let all = side * side;
+    let counts: Vec<u32> = match std::env::var("LUDUS_PROBE_ROWS") {
+        Ok(list) => list.split(',').map(|n| n.parse().expect("LUDUS_PROBE_ROWS")).collect(),
+        Err(_) => vec![all],
+    };
+    let (no_sun, no_wall) = (set("LUDUS_PROBE_NO_SUN"), set("LUDUS_PROBE_NO_WALL"));
+    let (one_a_draw, apart_rows) = (set("LUDUS_PROBE_ONE_A_DRAW"), set("LUDUS_PROBE_APART"));
+    let mut worst = 0;
+    for rows in counts {
+        assert!((1..=all).contains(&rows), "LUDUS_PROBE_ROWS takes 1 to {all}");
+        let mut snapshot = crowd(side);
+        snapshot.geometry.truncate(1 + rows as usize);
+        if no_wall {
+            snapshot.geometry.remove(0);
+        }
+        if no_sun {
+            snapshot.sun = None;
+        }
+        if apart_rows {
+            snapshot = apart(&snapshot);
+        }
+        let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+        let mut renderer = renderer();
+        renderer.device_mut().one_instance_a_draw = one_a_draw;
+        // Twice: the second frame uploads nothing and draws the same.
+        let first = renderer.render(&snapshot).unwrap();
+        let again = renderer.render(&snapshot).unwrap();
+        assert_eq!(again.uploaded_bytes, 0);
+        let switches = format!(
+            "probe side {side} rows {rows} no-sun {} no-wall {} one-a-draw {} apart {}",
+            u8::from(no_sun), u8::from(no_wall), u8::from(one_a_draw), u8::from(apart_rows)
+        );
+        for (which, frame) in [("first", &first), ("again", &again)] {
+            let wrong = disagreements(frame, &reference);
+            common::say(&format!("{switches}: {which} frame {wrong} px disagree: {}", disagreeing(frame, &reference)));
+            worst = worst.max(wrong);
+        }
+        // One device at a time.
+        drop(renderer);
+    }
+    assert!(worst as f64 <= TOLERATED * (WIDTH * HEIGHT) as f64, "{worst} pixels disagree");
+}
+
 #[test]
 fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
     let _alone = common::alone();
