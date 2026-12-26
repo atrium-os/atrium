@@ -796,22 +796,28 @@ destination is not wholly inside one writable binding, is refused at submit
 with `EINVAL` (`fe/vm.rs` `copy_claim`, under the VM's range lock, which also
 holds the submission's ranges until it lands or fails). A client's own
 `VM_UNBIND` of a binding a pending copy reads or writes is refused with
-`EBUSY`. Teardown (the BO's last close, process exit) is never refused: it
-stops the VM's copy queues first (each waits at most 1 s for its work, else
-the engine is reset and charged; what did not land fails and the queue is
-lost), then clears the PTEs and flushes. Before this, such an access faulted,
+`EBUSY`. Teardown (the BO's last close, process exit) is never refused. It
+takes the binding out of the checked set (no new copy can name it), then
+waits, holding no lock, for the recorded submissions that use it to land
+(`fe/queue.rs` `settle`); only if they do not are the VM's copy queues
+stopped, and then the PTEs are cleared and flushed. A copy queue's close
+waits the same way for its own outstanding work. Such a wait ends a reset
+charged to the app only when the engine's read pointer has not moved for
+1 s and the oldest work not landed is the app's own (by sequence number,
+the rule `fe_cq_hang` uses); stuck on another app's work, it waits for
+that queue's own hang check; still moving after 30 s (or another app's
+hang never reset), the engine is reset uncharged (`copy_uncharged`). So a
+normal exit loses nothing, and an app whose work queued behind another's
+is never charged. Before this, such an access faulted,
 and the hubs send a faulting access to their fault-default page, which every
 VM shares (a channel between apps). Memory safety did not depend on it: the
 free order already kept unbound pages until the VM was idle. si_client_test
 9c checks the refusals and the `EBUSY`. Each request must fit in one binding,
 which no Vulkan copy breaks; the ICD must never merge copy regions across
-buffers (sparse binding would need this revisited). The teardown wait holds
-no front-end lock (`rdna2_fe_cq_vm_drain`), and a copy queue's stop waits
-while the engine's read pointer moves (up to 10 s), charging a reset only
-after 1 s with no progress, so a big copy still running at exit is not
-charged. `kenv hw.atrium_rdna2.inject=0x10000` skips the binding check so
+buffers (sparse binding would need this revisited). `kenv hw.atrium_rdna2.inject=0x10000` skips the binding check so
 si_client_test (`SI_COPY_UNCHECKED=1`) can still show a copy fault stays in
-its VM.
+its VM; `SI_COPY_BEHIND=1` (inject SDMA_HANG) checks that B, exiting with work
+behind A's hung copy, is not charged (`copy_charges`, `copy_charge_uid`).
 
 ### Doorbells for compute queues (2026-12-21)
 

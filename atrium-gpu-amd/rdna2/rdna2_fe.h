@@ -119,8 +119,19 @@ uint32_t rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid);
 #define RDNA2_FE_CQ_DEAD	2
 int	rdna2_fe_cq_state(struct rdna2_softc *sc, void *q, uint32_t seq);
 int	rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q, uint32_t head);
-void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q);
-bool	rdna2_fe_cq_vm_drain(struct rdna2_softc *sc, uint32_t vmid);
+void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q, bool charge);
+
+/* A settle wait (fe/queue.rs): the engine's progress, in 1 ms steps. */
+#define	RDNA2_FE_SETTLE_MS	30000	/* the cap */
+#define	RDNA2_FE_STALL_MS	1000	/* stuck: no progress this long */
+struct rdna2_fe_wait {
+	uint32_t	last;		/* SDMA0 read pointer */
+	uint32_t	stall_ms;	/* since it last moved */
+	uint32_t	total_ms;
+};
+void	rdna2_fe_wait_begin(struct rdna2_softc *sc, struct rdna2_fe_wait *w);
+bool	rdna2_fe_wait_tick(struct rdna2_softc *sc, struct rdna2_fe_wait *w);
+uint32_t rdna2_fe_sdma_stuck(struct rdna2_softc *sc);
 void	rdna2_fe_cq_free(struct rdna2_softc *sc, void *q);
 
 uint64_t rdna2_fe_irqs(struct rdna2_softc *sc, int *msi);

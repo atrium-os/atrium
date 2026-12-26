@@ -217,19 +217,46 @@ impl QState {
 impl Drop for Queue {
     fn drop(&mut self) {
         let fe = self.dev.fe();
-        let mut list = sx_xlock(&fe.queues);
-        let me = core::ptr::from_ref(self);
-        for slot in list.iter_mut() {
-            if slot.is_some_and(|p| core::ptr::eq(p.as_ptr(), me)) {
-                *slot = None;
+        // Out of the list first (no service pass sees it after this), and the list
+        // lock is not held across the wait below.
+        {
+            let mut list = sx_xlock(&fe.queues);
+            let me = core::ptr::from_ref(self);
+            for slot in list.iter_mut() {
+                if slot.is_some_and(|p| core::ptr::eq(p.as_ptr(), me)) {
+                    *slot = None;
+                }
             }
         }
         let mut st = sx_xlock(&self.state);
         if st.copy {
-            // SAFETY: from rdna2_fe_cq_new: stopped (its newest work finished, or the
-            // engine halted), so the engine no longer reads its window; what landed is
+            // Wait for its outstanding work with no lock held (settle), then stop: charged
+            // only if the engine was stuck on this queue's own work.
+            let mut seqs = [0u32; MAX_PENDING];
+            let n = st.len;
+            for (i, s) in seqs.iter_mut().enumerate().take(n) {
+                *s = st.ring[(st.head + i) % MAX_PENDING].as_ref().map_or(0, |p| p.seq);
+            }
+            let hw = st.hw;
+            drop(st);
+            let mine = &seqs[..n];
+            let dev = self.dev;
+            let how = settle(
+                dev,
+                || {
+                    mine.iter().any(|&s| {
+                        // SAFETY: our queue, live until rdna2_fe_cq_free below.
+                        let state = unsafe { sys::rdna2_fe_cq_state(dev.raw(), hw.as_ptr(), s) };
+                        state == sys::RDNA2_FE_CQ_PENDING as c_int
+                    })
+                },
+                |s| mine.contains(&s),
+            );
+            st = sx_xlock(&self.state);
+            // SAFETY: from rdna2_fe_cq_new: stopped (its work landed, or the engine was
+            // reset or halted), so the engine no longer reads its window; what landed is
             // signalled, the rest cancelled; then freed, only here.
-            unsafe { sys::rdna2_fe_cq_stop(self.dev.raw(), st.hw.as_ptr()) };
+            unsafe { sys::rdna2_fe_cq_stop(self.dev.raw(), st.hw.as_ptr(), how == Settled::Stuck) };
             st.retire(self.dev, &self.vm);
             st.fail_all(&self.vm, bindings::ECANCELED as c_int);
             // SAFETY: as above.
@@ -245,7 +272,6 @@ impl Drop for Queue {
             unsafe { sys::rdna2_fe_q_free(self.dev.raw(), st.hw.as_ptr()) };
         }
         drop(st);
-        drop(list);
         self.vm.idle();
     }
 }
@@ -551,15 +577,47 @@ unsafe extern "C" fn queue_ioctl(
     }
 }
 
-/// Stop every copy queue of `vm` (teardown of a binding a pending copy uses): each
-/// waits, at most 1 s, for its work to land, else the engine is reset (charged);
-/// what did not land fails, and the queue is lost. Then no copy of this VM reads or
-/// writes the binding when its PTEs go.
-pub fn stop_copy_queues(vm: &Vm) {
-    // First wait for the VM's copy work with no queue lock held (it lands, or the
-    // engine stops moving): then the stops below find it done and do not wait.
-    // SAFETY: plain call on our device.
-    let _ = unsafe { sys::rdna2_fe_cq_vm_drain(vm.dev().raw(), vm.vmid()) };
+/// How a settle wait ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Nothing it waited for is outstanding.
+    Landed,
+    /// The engine made no progress for RDNA2_FE_STALL_MS, stuck on work of `ours`:
+    /// stop and charge.
+    Stuck,
+    /// RDNA2_FE_SETTLE_MS passed (the engine still moving, or stuck on another app's
+    /// work whose own hang check did not reset it): stop, uncharged.
+    Capped,
+}
+
+/// Wait, holding no lock (the service pass retires work and runs each queue's hang
+/// check meanwhile), while `pending()`. The engine stuck on another app's work is not
+/// this caller's to charge: that queue's own hang check resets it (fe_cq_hang), and
+/// the wait goes on.
+pub fn settle(dev: Dev, mut pending: impl FnMut() -> bool, ours: impl Fn(u32) -> bool) -> Settled {
+    let mut w = sys::rdna2_fe_wait { last: 0, stall_ms: 0, total_ms: 0 };
+    // SAFETY: plain call on our device with our own wait state.
+    unsafe { sys::rdna2_fe_wait_begin(dev.raw(), &mut w) };
+    loop {
+        if !pending() {
+            return Settled::Landed;
+        }
+        // SAFETY: plain read of the engine's fence.
+        if w.stall_ms >= sys::RDNA2_FE_STALL_MS as u32 && ours(unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) }) {
+            return Settled::Stuck;
+        }
+        // SAFETY: as above.
+        if !unsafe { sys::rdna2_fe_wait_tick(dev.raw(), &mut w) } {
+            return Settled::Capped;
+        }
+    }
+}
+
+/// Stop every copy queue of `vm` (teardown of a binding whose copies did not land:
+/// the caller has settled). No wait: work still on the engine is dropped by a reset,
+/// charged to this VM's app only if `charge`; what did not land fails, and the queue
+/// is lost. Then no copy of this VM reads or writes the binding when its PTEs go.
+pub fn stop_copy_queues(vm: &Vm, charge: bool) {
     let list = sx_xlock(&vm.dev().fe().queues);
     for p in list.iter().flatten() {
         // SAFETY: registered queues are live until they take themselves out, under this lock.
@@ -568,8 +626,8 @@ pub fn stop_copy_queues(vm: &Vm) {
             continue;
         }
         let mut st = sx_xlock(&q.state);
-        // SAFETY: our live copy queue (stop is a bounded wait, idempotent).
-        unsafe { sys::rdna2_fe_cq_stop(q.dev.raw(), st.hw.as_ptr()) };
+        // SAFETY: our live copy queue (stop does not wait, and is idempotent).
+        unsafe { sys::rdna2_fe_cq_stop(q.dev.raw(), st.hw.as_ptr(), charge) };
         st.retire(q.dev, &q.vm);
         if st.len != 0 && !st.lost {
             st.lose(q.dev, &q.vm, "a binding its work used was closed");

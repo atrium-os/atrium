@@ -642,7 +642,7 @@ fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 
 static void	fe_q_free(struct rdna2_softc *sc, void *p);
 static void	fe_cq_free(struct rdna2_softc *sc, void *p);
-static void	fe_cq_stop(struct rdna2_softc *sc, void *p);
+static void	fe_cq_stop(struct rdna2_softc *sc, void *p, bool charge);
 
 /*
  * Queues: one HQD each, from MEC1's free slots (pipe 0 queue 0 is the
@@ -1428,6 +1428,8 @@ cq_reset_charged(struct rdna2_softc *sc, struct rdna2_cq *q)
 	if (wedged)
 		rdna2_sdma_wedge(sc);
 	rdna2_charge_copy(sc, q->blame, q->blame_uid, wedged);
+	sc->copy_charge_uid = q->blame_uid;
+	atomic_add_int(&sc->copy_charges, 1);
 }
 
 /*
@@ -1454,71 +1456,40 @@ fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
 }
 
 /*
- * Wait while busy(sc, arg) and the engine moves: false once its read
- * pointer has not moved for 1 s (stuck), or after 10 s in all. Progress
- * on the shared ring is progress: a copy the engine is still working
- * through is not stuck, and is not charged for being big.
- */
-static bool
-cq_wait_moving(struct rdna2_softc *sc, bool (*busy)(struct rdna2_softc *,
-    void *), void *arg)
-{
-	uint32_t r, last = rdna2_sdma_rptr(sc);
-	u_int stall = 0, total = 0;
-
-	while (busy(sc, arg)) {
-		if (stall >= 1000 || total >= 10000)
-			return (false);
-		DELAY(1000);
-		total++;
-		r = rdna2_sdma_rptr(sc);
-		stall = r != last ? 0 : stall + 1;
-		last = r;
-	}
-	return (true);
-}
-
-static bool
-cq_busy(struct rdna2_softc *sc, void *p)
-{
-	return (!cq_idle(sc, p));
-}
-
-/* Any copy queue of VMID `arg` has work on the engine. */
-static bool
-cq_vm_busy(struct rdna2_softc *sc, void *arg)
-{
-	struct rdna2_cq *q;
-	u_int s, vmid = (u_int)(uintptr_t)arg;
-	bool busy = false;
-
-	mtx_lock(&sc->sdma_mtx);
-	for (s = 0; s < nitems(sc->cq_live) && !busy; s++) {
-		if (sc->cq_live[s] == NULL)
-			continue;
-		q = __containerof(sc->cq_live[s], struct rdna2_cq, t);
-		busy = q->vm->vmid == vmid && q->t.any &&
-		    !rdna2_sdma_done(q->t.last) && !cq_dead(&q->t, q->t.last);
-	}
-	mtx_unlock(&sc->sdma_mtx);
-	return (busy);
-}
-
-/*
- * Stopped: the engine no longer reads the window. Wait for the newest
- * submission while the engine moves (cq_wait_moving); if it never lands,
- * reset the engine (which drops it), or halt it if that fails.
+ * Stopped: the engine no longer reads the window. No wait here: the
+ * caller has already waited (fe/queue.rs settle, holding no lock). Work
+ * still on the engine is dropped by a reset (halted if that fails),
+ * charged to q's app only if `charge` (the engine was stuck on q's own
+ * VM's work), else uncharged.
  */
 static void
-fe_cq_stop(struct rdna2_softc *sc, void *p)
+fe_cq_stop(struct rdna2_softc *sc, void *p, bool charge)
 {
 	struct rdna2_cq *q = p;
+	bool wedged;
 
-	if (!cq_wait_moving(sc, cq_busy, q)) {
-		device_printf(sc->dev, "fe: copy queue %u: work %#x did not "
-		    "finish at close\n", q->slot, q->t.last);
+	if (cq_idle(sc, q))
+		return;
+	device_printf(sc->dev, "fe: copy queue %u: work %#x did not finish "
+	    "at close (%s)\n", q->slot, q->t.last, charge ? "stuck on its "
+	    "own work: charged" : "uncharged");
+	if (charge) {
 		cq_reset_charged(sc, q);
+		return;
 	}
+	wedged = rdna2_sdma_reset(sc) != 0;
+	if (wedged)
+		rdna2_sdma_wedge(sc);
+	rdna2_charge_copy(sc, 0, 0, wedged);
+	atomic_add_int(&sc->copy_uncharged, 1);
+}
+
+/* The sequence number of the oldest copy-engine work not landed. */
+uint32_t
+rdna2_fe_sdma_stuck(struct rdna2_softc *sc)
+{
+	(void)sc;
+	return (rdna2_sdma_next());
 }
 
 static void
@@ -1527,7 +1498,7 @@ fe_cq_free(struct rdna2_softc *sc, void *p)
 	struct rdna2_cq *q = p;
 	u_int i;
 
-	fe_cq_stop(sc, q);
+	fe_cq_stop(sc, q, false);
 	if (q->slot != ~0u && q->page[RDNA2_FE_CQ_PAGES - 1] != NULL) {
 		sx_xlock(&sc->vm_sx);
 		for (i = 0; i < RDNA2_FE_CQ_PAGES; i++)
@@ -1766,10 +1737,10 @@ rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q, uint32_t head)
 }
 
 void
-rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q)
+rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q, bool charge)
 {
 	FE_GATE(sc);
-	fe_cq_stop(sc, q);
+	fe_cq_stop(sc, q, charge);
 	FE_UNGATE(sc);
 }
 
@@ -1781,21 +1752,37 @@ rdna2_fe_cq_free(struct rdna2_softc *sc, void *q)
 	FE_UNGATE(sc);
 }
 
+/* Start a settle wait: the engine's read pointer now. */
+void
+rdna2_fe_wait_begin(struct rdna2_softc *sc, struct rdna2_fe_wait *w)
+{
+	FE_GATE(sc);
+	w->last = sc->gpu_dead ? 0 : rdna2_sdma_rptr(sc);
+	FE_UNGATE(sc);
+	w->stall_ms = w->total_ms = 0;
+}
+
 /*
- * Wait (cq_wait_moving) for the copy work of VMID `vmid` to land, holding
- * no front-end lock: a binding a copy uses is being closed, and the
- * queues are stopped after. false: it did not land.
+ * One step of a settle wait, holding no lock across the sleep (a GPU
+ * recovery and the front end's service pass go on meanwhile): sleep 1 ms,
+ * then note whether the engine's read pointer moved. false: the wait is
+ * over its cap (RDNA2_FE_SETTLE_MS).
  */
 bool
-rdna2_fe_cq_vm_drain(struct rdna2_softc *sc, uint32_t vmid)
+rdna2_fe_wait_tick(struct rdna2_softc *sc, struct rdna2_fe_wait *w)
 {
-	bool done;
+	uint32_t r;
 
+	if (w->total_ms >= RDNA2_FE_SETTLE_MS)
+		return (false);
+	pause_sbt("rdna2cw", SBT_1MS, 0, 0);
+	w->total_ms++;
 	FE_GATE(sc);
-	done = sc->gpu_dead || cq_wait_moving(sc, cq_vm_busy,
-	    (void *)(uintptr_t)vmid);
+	r = sc->gpu_dead ? w->last : rdna2_sdma_rptr(sc);
 	FE_UNGATE(sc);
-	return (done);
+	w->stall_ms = r != w->last ? 0 : w->stall_ms + 1;
+	w->last = r;
+	return (true);
 }
 
 /* --- the service task --- */

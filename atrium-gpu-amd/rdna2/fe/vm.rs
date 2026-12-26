@@ -284,6 +284,16 @@ impl Vm {
         Ok(seq)
     }
 
+    /// A pending copy reads or writes [lo, hi).
+    pub fn copying_overlaps(&self, lo: u64, hi: u64) -> bool {
+        sx_xlock(&self.ranges).copying.iter().any(|&(a, b, _, _)| a < hi && lo < b)
+    }
+
+    /// `seq` is a pending copy submission of this VM's.
+    pub fn copying_has(&self, seq: u32) -> bool {
+        sx_xlock(&self.ranges).copying.iter().any(|&(_, _, _, s)| s == seq)
+    }
+
     /// Copy submission `seq` of queue `qid` landed or failed: its ranges are free.
     pub fn copy_release(&self, qid: usize, seq: u32) {
         let mut r = sx_xlock(&self.ranges);
@@ -670,13 +680,21 @@ impl Drop for BoFile {
             let pages = sx_xlock(&l.pages).take();
             drop(pages);
         }
-        let mut b = sx_xlock(&self.binds);
-        for slot in b.iter_mut() {
-            if let Some(bind) = slot.take() {
-                // Teardown: never refused.
-                let copying = bind.vm.range_remove(bind.va, self.size, false).unwrap_or(true);
-                self.take_out(bind, copying);
+        // Taken out under the lock, unmapped after it: take_out may wait for copies,
+        // and nobody binding or unbinding this BO meanwhile should wait with it.
+        let mut out: [Option<(Binding, bool)>; MAX_BIND] = [const { None }; MAX_BIND];
+        {
+            let mut b = sx_xlock(&self.binds);
+            for (slot, o) in b.iter_mut().zip(out.iter_mut()) {
+                if let Some(bind) = slot.take() {
+                    // Teardown: never refused.
+                    let copying = bind.vm.range_remove(bind.va, self.size, false).unwrap_or(true);
+                    *o = Some((bind, copying));
+                }
             }
+        }
+        for (bind, copying) in out.into_iter().flatten() {
+            self.take_out(bind, copying);
         }
     }
 }
@@ -709,11 +727,18 @@ impl BoFile {
     }
 
     /// Unmap one binding; hand the pages to the VM if it may still be using them.
-    /// `copying`: a pending copy uses it, so the VM's copy queues are stopped first
-    /// (their work lands, or the engine is reset and charged), before the PTEs go.
+    /// `copying`: a pending copy uses it. Its range is already out of the copy-checked
+    /// set, so no new copy can name it; wait (no lock held) for the copies that do to
+    /// land, and only if they do not, stop the VM's copy queues (charged only if the
+    /// engine was stuck on this VM's own work), all before the PTEs go.
     fn take_out(&self, bind: Binding, copying: bool) {
         if copying {
-            super::queue::stop_copy_queues(&bind.vm);
+            let vm = &bind.vm;
+            let (lo, hi) = (bind.va, bind.va.saturating_add(self.size));
+            let how = super::queue::settle(vm.dev(), || vm.copying_overlaps(lo, hi), |s| vm.copying_has(s));
+            if how != super::queue::Settled::Landed {
+                super::queue::stop_copy_queues(vm, how == super::queue::Settled::Stuck);
+            }
         }
         let n = self.npages();
         if let Err(e) = bind.vm.map(bind.va, None, n, 0) {

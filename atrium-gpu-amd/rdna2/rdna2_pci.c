@@ -636,6 +636,19 @@ rdna2_attach(device_t dev)
 	    "GFX resets under open clients");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "copy_charges", CTLFLAG_RD, &sc->copy_charges, 0,
+	    "copy-engine resets charged to an app");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "copy_charge_uid", CTLFLAG_RD, &sc->copy_charge_uid, 0,
+	    "the uid the last of them was charged to");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "copy_uncharged", CTLFLAG_RD, &sc->copy_uncharged, 0,
+	    "copy-engine resets at a close, charged to nobody (cap reached "
+	    "while the engine moved)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "cleans", CTLFLAG_RD, &sc->cleans, 0,
 	    "cleaner runs that landed (rdna2_clean.c)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

@@ -4510,6 +4510,20 @@ copy_listed(void)
 
 /* QUEUE_SUBMIT of `n` copy requests, signalling `so` to `value` (so < 0:
  * nothing). 0 or the errno. `bytes` != 0 overrides blob_size. */
+/* A counter of the rdna2 node (dev.atrium_gpu_amd_rdna2.0.<name>), or ~0u. */
+static u_int
+rdna2_u32(const char *name)
+{
+	char n[96];
+	u_int v;
+	size_t len = sizeof(v);
+
+	snprintf(n, sizeof(n), "dev.atrium_gpu_amd_rdna2.0.%s", name);
+	if (sysctlbyname(n, &v, &len, NULL, 0) != 0)
+		return (~0u);
+	return (v);
+}
+
 static int
 copy_submit(int q, const struct atrium_gpu_copy_op *ops, u_int n,
     uint64_t bytes, int so, uint64_t value)
@@ -4815,6 +4829,84 @@ copy_queue(struct job *a)
 		close(so);
 		so = syncobj();
 		value = 0;
+	}
+	/*
+	 * SI_COPY_BEHIND=1 (inject SDMA_HANG): B's copy work waits on the
+	 * shared engine behind A's hung copy, and B exits. B's close waits
+	 * for the engine and, finding it stuck on A's work, leaves the reset
+	 * to A's own hang check: exactly one charge, to A (uid 0), none to B
+	 * (uid 65534), and nothing reset uncharged.
+	 */
+	if (getenv("SI_COPY_BEHIND") != NULL &&
+	    *getenv("SI_COPY_BEHIND") == '1') {
+		struct timeval t0, t1;
+		u_int c0 = rdna2_u32("copy_charges");
+		u_int u0 = rdna2_u32("copy_uncharged");
+		int qa, soa, pfd[2], st = -1, cr = EIO, ms;
+		uint64_t va_ = 0;
+		pid_t pid;
+
+		qa = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		soa = syncobj();
+		o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 4096, 0x4a4e4721u);
+		r = qa < 0 || soa < 0 ? EBADF : copy_submit(qa, &o, 1, 0, soa,
+		    1);
+		if (r == 0 && pipe(pfd) == 0) {
+			gettimeofday(&t0, NULL);
+			pid = fork();
+			if (pid == 0) {
+				int v2, b2, q2b;
+
+				close(pfd[0]);
+				cr = setgid(65534) != 0 || setuid(65534) != 0 ?
+				    1000 + errno : 0;
+				v2 = cr != 0 ? -1 : vm_create();
+				b2 = v2 < 0 ? -1 : bo_alloc(4096, 0);
+				q2b = b2 < 0 || vm_bind(v2, b2, 0, &va_) != 0 ?
+				    -1 : queue_create2(v2,
+				    ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+				if (cr == 0)
+					cr = q2b < 0 ? 2000 + errno : copy_submit(
+					    q2b, (struct atrium_gpu_copy_op[]){
+					    cop(ATRIUM_GPU_COPY_OP_FILL, 0, va_,
+					    4096, 0x42u) }, 1, 0, -1, 0);
+				(void)write(pfd[1], &cr, sizeof(cr));
+				_exit(0);	/* its close is the test */
+			}
+			close(pfd[1]);
+			if (pid < 0 || read(pfd[0], &cr, sizeof(cr)) !=
+			    sizeof(cr))
+				cr = EIO;
+			close(pfd[0]);
+			if (pid > 0)
+				(void)waitpid(pid, &st, 0);
+			gettimeofday(&t1, NULL);
+			ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
+			    (t1.tv_usec - t0.tv_usec) / 1000);
+			r = so_wait_val(soa, 1, 15000);
+			check(cr == 0, "9d copy behind: B queued copy work "
+			    "behind A's hung copy", "B: %d", cr);
+			check(r == EIO, "9d copy behind: A's hung copy fails "
+			    "with EIO", "%s", r == 0 ? "signalled" :
+			    strerror(r));
+			check(ms < 30000, "9d copy behind: B's exit "
+			    "ended before the settle cap", "%d ms", ms);
+			check(rdna2_u32("copy_charges") == c0 + 1 &&
+			    rdna2_u32("copy_charge_uid") == 0, "9d copy behind: "
+			    "one charge, to A (uid 0), none to B", "charges "
+			    "%u -> %u, last uid %u", c0,
+			    rdna2_u32("copy_charges"),
+			    rdna2_u32("copy_charge_uid"));
+			check(rdna2_u32("copy_uncharged") == u0, "9d copy "
+			    "behind: no uncharged reset", "%u -> %u", u0,
+			    rdna2_u32("copy_uncharged"));
+		} else
+			check(0, "9d copy behind: A's hung copy submitted", "%s",
+			    strerror(r));
+		if (qa >= 0)
+			close(qa);
+		if (soa >= 0)
+			close(soa);
 	}
 	/* Close a queue with 9 MiB in flight, then copy on a new one. */
 	q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);

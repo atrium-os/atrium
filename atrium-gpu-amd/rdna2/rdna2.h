@@ -295,6 +295,9 @@ struct rdna2_softc {
 	struct mtx		sdma_mtx;	/* the SDMA0 ring */
 	bool			sdma_wedged;	/* halted: copy work fails */
 	u_int			sdma_resets;	/* engine resets after a hang */
+	u_int			copy_charges;	/* of those, charged to an app */
+	uint32_t		copy_charge_uid; /* the last one's uid */
+	u_int			copy_uncharged;	/* resets at a close, uncharged */
 	struct rdna2_cq_track	*cq_live[16];	/* by window slot, sdma_mtx */
 	bool			copy_on;	/* copy queues offered */
 	uint32_t		cq_slots;	/* kernel IB windows in use */
@@ -510,6 +513,7 @@ void	rdna2_sdma_restore(struct rdna2_softc *sc, bool was_on);
 int	rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on);	/* hq_mtx */
 bool	rdna2_sdma_done(uint32_t seq);
 uint32_t	rdna2_sdma_rptr(struct rdna2_softc *sc);
+uint32_t	rdna2_sdma_next(void);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
 void	rdna2_sdma_wedge(struct rdna2_softc *sc);
