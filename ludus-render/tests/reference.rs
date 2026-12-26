@@ -420,8 +420,9 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
 
 /// The disagreements that are not a matter of which side of an outline a
 /// pixel's centre fell: a pixel that sees an object the reference sees in
-/// none of the eight pixels around it either, or the same object at
-/// another depth. A correct rasteriser has none, whatever its edge rule.
+/// none of the eight pixels around it either, or the same object at a
+/// depth the reference sees it at in none of them. A correct rasteriser
+/// has none, whatever its edge rule.
 /// A fault that moves an object by one pixel is not counted here: the
 /// count of all disagreements and the tolerance asserted on it see that.
 fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
@@ -430,17 +431,22 @@ fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
     for (at, pair) in frame.visibility.iter().zip(reference).enumerate() {
         let seen = match pair {
             (None, None) => continue,
-            (Some((a, da)), Some((b, db))) if a == b => {
-                if (da - db).abs() > 1e-3 * db.max(1.0) {
-                    count += 1;
-                }
-                continue;
-            }
-            (seen, _) => seen.map(|(id, _)| id),
+            (Some((a, da)), Some((b, db))) if a == b && (da - db).abs() <= 1e-3 * db.max(1.0) => continue,
+            (seen, reference) => (*seen, seen.map(|s| s.0) == reference.map(|r| r.0)),
+        };
+        // Beside an outline the pixel sees what the reference sees in a
+        // pixel around it. An outline is also where one object is seen
+        // at two depths, as through a hole cut in its own front: there
+        // the depth must be a neighbour's too.
+        let (seen, same_object) = seen;
+        let alike = |other: Option<(u32, f32)>| match (seen, other) {
+            (None, None) => true,
+            (Some((a, da)), Some((b, db))) => a == b && (!same_object || (da - db).abs() <= 1e-3 * db.max(1.0)),
+            _ => false,
         };
         let (x, y) = (at as i64 % wide, at as i64 / wide);
         let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).any(|(nx, ny)| {
-            (0..wide).contains(&nx) && (0..high).contains(&ny) && reference[(ny * wide + nx) as usize].map(|(id, _)| id) == seen
+            (0..wide).contains(&nx) && (0..high).contains(&ny) && alike(reference[(ny * wide + nx) as usize])
         });
         if !near {
             count += 1;
