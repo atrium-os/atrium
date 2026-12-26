@@ -10,7 +10,7 @@ use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams, Texture};
 
 use crate::device::{
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
-    TargetId, ROW_BYTES, TextureId,
+    TargetId, JOINT_BYTES, ROW_BYTES, TextureId,
 };
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
@@ -23,10 +23,14 @@ pub struct Shaders<'a> {
     pub scene_rows_vertex: &'a [u32],
     pub scene_rows_fragment: &'a [u32],
     pub shadow_rows_vertex: &'a [u32],
+    /// The two vertex stages for a skinned mesh, each vertex moved by its
+    /// joints; its fragment stage is the scene's own.
+    pub scene_skin_vertex: &'a [u32],
+    pub shadow_skin_vertex: &'a [u32],
 }
 
-/// The six stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 6]);
+/// The eight stages as `shaders/build.sh` leaves them in a directory.
+pub struct ShaderFiles([Vec<u32>; 8]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
@@ -39,8 +43,10 @@ impl ShaderFiles {
             "scene.rows.vert.spv",
             "scene.rows.frag.spv",
             "shadow.rows.vert.spv",
+            "scene.skin.vert.spv",
+            "shadow.skin.vert.spv",
         ];
-        let mut words: [Vec<u32>; 6] = Default::default();
+        let mut words: [Vec<u32>; 8] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
             let path = dir.join(name);
             let bytes = std::fs::read(&path)
@@ -54,9 +60,18 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex] =
             &self.0;
-        Shaders { scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex }
+        Shaders {
+            scene_vertex,
+            scene_fragment,
+            shadow_vertex,
+            scene_rows_vertex,
+            scene_rows_fragment,
+            shadow_rows_vertex,
+            scene_skin_vertex,
+            shadow_skin_vertex,
+        }
     }
 }
 
@@ -65,6 +80,9 @@ impl ShaderFiles {
 const NEAR: f64 = 1e-3;
 /// A vertex: three floats of position, then two of texture coordinate.
 const VERTEX_STRIDE: u32 = 20;
+/// A vertex of a mesh with a skin: the same, then four joint numbers and
+/// four weights, a byte each.
+const SKINNED_STRIDE: u32 = 28;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
@@ -89,13 +107,13 @@ pub struct Frame {
     pub uploaded_bytes: u64,
 }
 
-/// A batch's rows on the device.
+/// A batch's rows, or a pose's joints, on the device.
 struct HeldRows {
     buffer: BufferId,
     /// What the buffer holds.
     bytes: Vec<u8>,
-    /// Changes whenever the buffer's contents do: a rows buffer is the one
-    /// kind a device rewrites, so what was drawn from it is known by this.
+    /// Changes whenever the buffer's contents do: rows and joints are what
+    /// a device rewrites, so what was drawn from them is known by this.
     version: u64,
     frame: u64,
 }
@@ -106,7 +124,15 @@ struct Unit {
     first: usize,
     /// The rows of a batch: buffer, how many, and their version.
     rows: Option<(BufferId, u32, u64)>,
+    /// The joints of a skinned model: buffer and their version.
+    joints: Option<(BufferId, u64)>,
 }
+
+/// Everything one draw of a shadow pass read: its buffers, index count,
+/// constants and texture, and for a batch or a skinned model its rows or
+/// joints with their version.
+type ShadowRead =
+    (BufferId, BufferId, u32, Vec<u8>, Option<TextureId>, Option<(BufferId, u32, u64)>, Option<(BufferId, u64)>);
 
 struct Held {
     /// Keeps the address that keys this entry from being reused.
@@ -125,6 +151,8 @@ pub struct Renderer<D: Device> {
     shadow_pipeline: PipelineId,
     rows_pipeline: PipelineId,
     shadow_rows_pipeline: PipelineId,
+    skin_pipeline: PipelineId,
+    shadow_skin_pipeline: PipelineId,
     shadow: TargetId,
     shadow_side: u32,
     /// Whether the shadow target holds a completed pass.
@@ -136,7 +164,7 @@ pub struct Renderer<D: Device> {
     /// whose every write changes the version here, and the renderer keeps
     /// its one device and shadow target for life, so equal draws leave the
     /// same map.
-    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>, Option<TextureId>, Option<(BufferId, u32, u64)>)>,
+    shadow_holds: Vec<ShadowRead>,
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
     /// How far from the eye shadows reach when everything placed is wider
@@ -149,6 +177,8 @@ pub struct Renderer<D: Device> {
     held: HashMap<usize, Held>,
     /// Rows on the device, by their batch's node.
     batches: HashMap<u32, HeldRows>,
+    /// Joints on the device, by their pose's node.
+    poses: HashMap<u32, HeldRows>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
@@ -437,6 +467,66 @@ fn constants(
     out
 }
 
+/// Keep `bytes`, whole elements of `size` bytes, in the device buffer that
+/// `held` has under `key`: made if there is none of that length, and
+/// otherwise rewritten from the first element that differs to the last.
+/// Returns the buffer and the version of its contents.
+#[allow(clippy::too_many_arguments)]
+fn hold<D: Device>(
+    device: &mut D,
+    held: &mut HashMap<u32, HeldRows>,
+    usage: BufferUse,
+    size: usize,
+    key: u32,
+    bytes: Vec<u8>,
+    frame: u64,
+    uploaded: &mut u64,
+) -> Result<(BufferId, u64)> {
+    match held.get_mut(&key).filter(|has| has.bytes.len() == bytes.len()) {
+        Some(has) => {
+            has.frame = frame;
+            let differs = |i: &usize| has.bytes[i * size..(i + 1) * size] != bytes[i * size..(i + 1) * size];
+            let count = bytes.len() / size;
+            if let Some(first) = (0..count).find(differs) {
+                let last = (0..count).rev().find(differs).unwrap_or(first);
+                let range = first * size..(last + 1) * size;
+                device.write_buffer(has.buffer, range.start as u64, &bytes[range.clone()])?;
+                *uploaded += range.len() as u64;
+                has.bytes = bytes;
+                has.version = frame;
+            }
+            Ok((has.buffer, has.version))
+        }
+        None => {
+            if let Some(old) = held.remove(&key) {
+                device.destroy_buffer(old.buffer);
+            }
+            let buffer = device.create_buffer(usage, &bytes)?;
+            *uploaded += bytes.len() as u64;
+            held.insert(key, HeldRows { buffer, bytes, version: frame, frame });
+            Ok((buffer, frame))
+        }
+    }
+}
+
+/// The box, in mesh space, of a skinned mesh under a pose: each vertex is
+/// a weighted mean of where its joints put it, so it lies in the box of
+/// where every joint the skin names puts the mesh's own box.
+fn posed_bounds(bounds: [[f32; 3]; 2], joints: &[fresco_3d::Joint]) -> [[f32; 3]; 2] {
+    let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for joint in joints {
+        for corner in 0..8 {
+            let p: [f32; 3] = std::array::from_fn(|a| bounds[(corner >> a) & 1][a]);
+            for (i, r) in joint.iter().enumerate() {
+                let at = r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+                low[i] = low[i].min(at);
+                high[i] = high[i].max(at);
+            }
+        }
+    }
+    [low, high]
+}
+
 /// One row as the device reads it: where the placement is, then its tint.
 fn row_bytes(placement: &fresco_3d::GeometrySurface, row: &fresco_3d::InBatch, out: &mut Vec<u8>) {
     let rows = placement.world_from_mesh.unwrap_or([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
@@ -466,12 +556,18 @@ fn bytes_of(values: impl Iterator<Item = [u8; 4]>) -> Vec<u8> {
 }
 
 /// Positions with their texture coordinates, or zeros where there are none.
-fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(positions.len() * VERTEX_STRIDE as usize);
+/// Vertices as the pipelines read them: a position and a texture
+/// coordinate, and for a mesh with a skin its eight bytes after them.
+fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], skin: &[[u8; 8]]) -> Vec<u8> {
+    let stride = if skin.is_empty() { VERTEX_STRIDE } else { SKINNED_STRIDE };
+    let mut out = Vec::with_capacity(positions.len() * stride as usize);
     for (i, p) in positions.iter().enumerate() {
         let uv = uvs.get(i).copied().unwrap_or([0.; 2]);
         for x in p.iter().chain(&uv) {
             out.extend_from_slice(&x.to_le_bytes());
+        }
+        if let Some(skin) = skin.get(i) {
+            out.extend_from_slice(skin);
         }
     }
     out
@@ -549,6 +645,24 @@ impl<D: Device> Renderer<D> {
             rows: true,
             skin: None,
         })?;
+        let skin_pipeline = device.create_pipeline(&PipelineDesc {
+            vertex: shaders.scene_skin_vertex,
+            fragment: Some(shaders.scene_fragment),
+            vertex_stride: SKINNED_STRIDE,
+            uv_offset: Some(12),
+            draw_constants: DRAW_CONSTANTS,
+            rows: false,
+            skin: Some(VERTEX_STRIDE),
+        })?;
+        let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
+            vertex: shaders.shadow_skin_vertex,
+            fragment: None,
+            vertex_stride: SKINNED_STRIDE,
+            uv_offset: None,
+            draw_constants: SHADOW_CONSTANTS,
+            rows: false,
+            skin: Some(VERTEX_STRIDE),
+        })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
             device,
@@ -556,7 +670,10 @@ impl<D: Device> Renderer<D> {
             shadow_pipeline,
             rows_pipeline,
             shadow_rows_pipeline,
+            skin_pipeline,
+            shadow_skin_pipeline,
             batches: HashMap::new(),
+            poses: HashMap::new(),
             shadow,
             shadow_side,
             shadow_drawn: false,
@@ -629,34 +746,27 @@ impl<D: Device> Renderer<D> {
     /// give its unit, the last one, their buffer.
     fn hold_rows(&mut self, node: u32, bytes: Vec<u8>, units: &mut [Unit], uploaded: &mut u64) -> Result<()> {
         let count = u32::try_from(bytes.len() / ROW_BYTES as usize).map_err(|_| Error::Invalid("rows"))?;
-        let frame = self.frame;
-        let same_size = self.batches.get(&node).is_some_and(|held| held.bytes.len() == bytes.len());
-        if same_size {
-            let held = self.batches.get_mut(&node).ok_or(Error::Invalid("rows"))?;
-            held.frame = frame;
-            // The first and last rows that differ, and all between.
-            let row = ROW_BYTES as usize;
-            let differs = |i: &usize| held.bytes[i * row..(i + 1) * row] != bytes[i * row..(i + 1) * row];
-            let rows = bytes.len() / row;
-            if let Some(first) = (0..rows).find(differs) {
-                let last = (0..rows).rev().find(differs).unwrap_or(first);
-                let range = first * row..(last + 1) * row;
-                self.device.write_buffer(held.buffer, range.start as u64, &bytes[range.clone()])?;
-                *uploaded += range.len() as u64;
-                held.bytes = bytes;
-                held.version = frame;
-            }
-        } else {
-            if let Some(old) = self.batches.remove(&node) {
-                self.device.destroy_buffer(old.buffer);
-            }
-            let buffer = self.device.create_buffer(BufferUse::Rows, &bytes)?;
-            *uploaded += bytes.len() as u64;
-            self.batches.insert(node, HeldRows { buffer, bytes, version: frame, frame });
-        }
-        let held = self.batches.get(&node).ok_or(Error::Invalid("rows"))?;
+        let held =
+            hold(&mut self.device, &mut self.batches, BufferUse::Rows, ROW_BYTES as usize, node, bytes, self.frame, uploaded)?;
         if let Some(unit) = units.last_mut() {
-            unit.rows = Some((held.buffer, count, held.version));
+            unit.rows = Some((held.0, count, held.1));
+        }
+        Ok(())
+    }
+
+    /// Put a pose's joints on the device, sending only what changed, and
+    /// give the unit of the model it moves, the last one, their buffer.
+    fn hold_pose(&mut self, node: u32, pose: &fresco_3d::Pose, units: &mut [Unit], uploaded: &mut u64) -> Result<()> {
+        // Two models may share a pose: its joints were seen to this frame.
+        let held = match self.poses.get(&node).filter(|held| held.frame == self.frame) {
+            Some(held) => (held.buffer, held.version),
+            None => {
+                let bytes = pose.joints.iter().flatten().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                hold(&mut self.device, &mut self.poses, BufferUse::Joints, JOINT_BYTES as usize, node, bytes, self.frame, uploaded)?
+            }
+        };
+        if let Some(unit) = units.last_mut() {
+            unit.joints = Some(held);
         }
         Ok(())
     }
@@ -702,7 +812,7 @@ impl<D: Device> Renderer<D> {
         let mut transient = Vec::new();
         let result = (|| {
             for (mesh, surface) in &snapshot.surfaces {
-                let vertices = vertices(&mesh.positions, &[]);
+                let vertices = vertices(&mesh.positions, &[], &[]);
                 let indices = bytes_of(
                     mesh.triangles.iter().flatten().map(|i| u32::from(*i).to_le_bytes()),
                 );
@@ -714,7 +824,7 @@ impl<D: Device> Renderer<D> {
                 let indices = self.device.create_buffer(BufferUse::Index, &indices)?;
                 transient.push(indices);
                 let bounds = bounds_of(mesh.positions.iter());
-                units.push(Unit { first: placed.len(), rows: None });
+                units.push(Unit { first: placed.len(), rows: None, joints: None });
                 placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
                 textured.push(None);
             }
@@ -724,7 +834,7 @@ impl<D: Device> Renderer<D> {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
                     let g = &placement.geometry;
-                    let vertices = vertices(&g.positions, &g.uvs);
+                    let vertices = vertices(&g.positions, &g.uvs, &g.skin);
                     let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
                     let index_count = u32::try_from(indices.len() / 4)
                         .map_err(|_| Error::Invalid("index count"))?;
@@ -763,7 +873,7 @@ impl<D: Device> Renderer<D> {
                         if let Some((node, bytes)) = open.take() {
                             self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
                         }
-                        units.push(Unit { first: placed.len(), rows: None });
+                        units.push(Unit { first: placed.len(), rows: None, joints: None });
                         let mut bytes = Vec::new();
                         row_bytes(placement, row, &mut bytes);
                         open = Some((row.node, bytes));
@@ -772,10 +882,18 @@ impl<D: Device> Renderer<D> {
                         if let Some((node, bytes)) = open.take() {
                             self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
                         }
-                        units.push(Unit { first: placed.len(), rows: None });
+                        units.push(Unit { first: placed.len(), rows: None, joints: None });
                     }
                 }
+                if let Some((node, pose)) = &placement.pose {
+                    self.hold_pose(*node, pose, &mut units, &mut uploaded)?;
+                }
                 let held = self.held.get(&key).ok_or(Error::Invalid("geometry"))?;
+                let named = usize::try_from(placement.geometry.joints).unwrap_or(usize::MAX);
+                let bounds = match &placement.pose {
+                    Some((_, pose)) => posed_bounds(held.bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
+                    None => held.bounds,
+                };
                 // A batch's draw carries its material's colour; each row's
                 // tint is in its row.
                 let reflectance = placement.batch.map_or(placement.surface.reflectance, |row| row.base);
@@ -784,7 +902,7 @@ impl<D: Device> Renderer<D> {
                     held.indices,
                     held.index_count,
                     rows,
-                    held.bounds,
+                    bounds,
                     reflectance,
                 ));
                 textured.push(match &placement.texture {
@@ -862,9 +980,13 @@ impl<D: Device> Renderer<D> {
                                 index_count: *index_count,
                                 constants,
                                 texture: None,
-                                pipeline: unit.rows.map(|_| self.shadow_rows_pipeline),
+                                pipeline: match (unit.rows, unit.joints) {
+                                    (Some(_), _) => Some(self.shadow_rows_pipeline),
+                                    (None, Some(_)) => Some(self.shadow_skin_pipeline),
+                                    (None, None) => None,
+                                },
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
-                                joints: None,
+                                joints: unit.joints.map(|(buffer, _)| buffer),
                             }
                         })
                         .collect(),
@@ -873,11 +995,14 @@ impl<D: Device> Renderer<D> {
                 // A draw's rows, with the version of what their buffer held.
                 let versions: HashMap<BufferId, (BufferId, u32, u64)> =
                     units.iter().filter_map(|u| u.rows).map(|r| (r.0, r)).collect();
-                let reads: Vec<_> = draws
+                let poses: HashMap<BufferId, (BufferId, u64)> =
+                    units.iter().filter_map(|u| u.joints).map(|j| (j.0, j)).collect();
+                let reads: Vec<ShadowRead> = draws
                     .iter()
                     .map(|d| {
                         let rows = d.rows.and_then(|r| versions.get(&r.buffer).copied());
-                        (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture, rows)
+                        let joints = d.joints.and_then(|j| poses.get(&j).copied());
+                        (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture, rows, joints)
                     })
                     .collect();
                 if self.shadow_drawn && reads == self.shadow_holds {
@@ -910,9 +1035,13 @@ impl<D: Device> Renderer<D> {
                     index_count: *index_count,
                     constants: constants(&clip, rows, eye, *reflectance, id),
                     texture: textured[unit.first],
-                    pipeline: unit.rows.map(|_| self.rows_pipeline),
+                    pipeline: match (unit.rows, unit.joints) {
+                        (Some(_), _) => Some(self.rows_pipeline),
+                        (None, Some(_)) => Some(self.skin_pipeline),
+                        (None, None) => None,
+                    },
                     rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
-                                joints: None,
+                    joints: unit.joints.map(|(buffer, _)| buffer),
                 });
             }
             self.device.render(&Pass {
@@ -934,6 +1063,13 @@ impl<D: Device> Renderer<D> {
             if !keep {
                 device.destroy_buffer(held.vertices);
                 device.destroy_buffer(held.indices);
+            }
+            keep
+        });
+        self.poses.retain(|_, joints| {
+            let keep = joints.frame == frame;
+            if !keep {
+                device.destroy_buffer(joints.buffer);
             }
             keep
         });
@@ -1047,6 +1183,8 @@ mod tests {
             scene_rows_vertex: &[],
             scene_rows_fragment: &[],
             shadow_rows_vertex: &[],
+            scene_skin_vertex: &[],
+            shadow_skin_vertex: &[],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {

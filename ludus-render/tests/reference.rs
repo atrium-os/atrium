@@ -41,6 +41,8 @@ fn geometry(positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Arc<Geometry>
         triangles,
         normals: Vec::new(),
         uvs: Vec::new(),
+        skin: Vec::new(),
+        joints: 0,
     })
 }
 
@@ -107,6 +109,7 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         world_from_mesh: rows,
         texture: None,
         batch: None,
+        pose: None,
     }
 }
 
@@ -253,6 +256,8 @@ fn card() -> Arc<Geometry> {
         triangles: vec![[0, 1, 2], [0, 2, 3]],
         normals: Vec::new(),
         uvs: vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+        skin: Vec::new(),
+        joints: 0,
     })
 }
 
@@ -284,6 +289,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
             world_from_mesh: Some(rows),
             texture: texture.cloned(),
             batch: None,
+        pose: None,
         }
     };
     Snapshot {
@@ -366,6 +372,7 @@ fn take(s: &Snapshot) -> Snapshot {
                 world_from_mesh: g.world_from_mesh,
                 texture: g.texture.clone(),
                 batch: g.batch,
+                pose: g.pose.clone(),
             })
             .collect(),
         camera: s.camera.clone(),
@@ -755,6 +762,7 @@ fn crowd(side: u32) -> Snapshot {
                 [size * sin, size * cos, 0., -1.2 + step * (y + 0.5)],
                 [0., 0., size, 1.0 + 0.3 * (row as f32 * 0.61).sin()],
             ]),
+            pose: None,
             texture: None,
             batch: Some(InBatch { node: 9, row, base, tint }),
         });
@@ -899,4 +907,167 @@ fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
     let wrong = disagreements(&moved, &reference);
     assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "after a crate moved, {wrong} pixels disagree");
     assert!(disagreements(&frame, &reference) > 20, "a crate that stayed went unnoticed");
+}
+
+type Rows = [[f32; 4]; 3];
+
+const REST: Rows = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+
+/// `a` after `b`.
+fn after(a: &Rows, b: &Rows) -> Rows {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum::<f32>() + if j == 3 { a[i][3] } else { 0. })
+    })
+}
+
+/// A turn of `degrees` about the axis through `[at, 0, 0]` along y, or
+/// along z: positive towards the eye for y.
+fn turn(degrees: f32, at: f32, about_z: bool) -> Rows {
+    let (s, c) = degrees.to_radians().sin_cos();
+    if about_z {
+        [[c, -s, 0., at - c * at], [s, c, 0., -s * at], [0., 0., 1., 0.]]
+    } else {
+        [[c, 0., -s, at - c * at], [0., 1., 0., 0.], [s, 0., c, -s * at]]
+    }
+}
+
+/// An arm along x from -1.2 to 1.2, 0.3 thick, in rings a tenth apart: its
+/// shoulder end held by joint 0, the rest by joint 1 with the two blended
+/// across the elbow at x = 0, and the last of it, past x = 0.7, by joint 2.
+fn arm() -> Arc<Geometry> {
+    const RINGS: u32 = 24;
+    let (mut positions, mut skin, mut triangles) = (Vec::new(), Vec::new(), Vec::new());
+    for ring in 0..=RINGS {
+        let x = -1.2 + 2.4 * ring as f32 / RINGS as f32;
+        let hand = (255.0 * ((x - 0.7) / 0.2).clamp(0., 1.)).round() as u8;
+        let fore = (f32::from(255 - hand) * ((x + 0.3) / 0.6).clamp(0., 1.)).round() as u8;
+        for (y, z) in [(-0.15, -0.15), (0.15, -0.15), (0.15, 0.15), (-0.15, 0.15)] {
+            positions.push([x, y, z]);
+            skin.push([0, 1, 2, 0, 255 - hand - fore, fore, hand, 0]);
+        }
+        if ring > 0 {
+            let (a, b) = ((ring - 1) * 4, ring * 4);
+            for side in 0..4 {
+                let next = (side + 1) % 4;
+                triangles.push([a + side, a + next, b + next]);
+                triangles.push([a + side, b + next, b + side]);
+            }
+        }
+    }
+    let end = RINGS * 4;
+    triangles.extend([[0, 2, 1], [0, 3, 2], [end, end + 1, end + 2], [end, end + 2, end + 3]]);
+    Arc::new(Geometry {
+        declared: GeometryParams {
+            vertices: positions.len() as u32,
+            triangles: triangles.len() as u32,
+            streams: fresco_3d::HAS_SKIN,
+        },
+        asset: None,
+        positions,
+        triangles,
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        skin,
+        joints: 3,
+    })
+}
+
+/// Two arms over a wall under one pose, the second smaller and lower, with
+/// the elbow and the wrist turned as given.
+fn arms(arm: &Arc<Geometry>, wall: &Arc<Geometry>, joints: [Rows; 3]) -> Snapshot {
+    let pose = Arc::new(fresco_3d::Pose { declared: fresco_3d::PoseParams { joints: 3 }, joints: joints.to_vec() });
+    let posed = |grey: f32, rows: Rows| GeometrySurface { pose: Some((7, pose.clone())), ..placed(arm, grey, Some(rows)) };
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            placed(wall, 0.7, Some([[3., 0., 0., 0.], [0., 2., 0., 0.], [0., 0., 1., -0.4]])),
+            posed(0.8, [[1., 0., 0., -0.3], [0., 1., 0., 0.7], [0., 0., 1., 0.3]]),
+            posed(0.3, [[0.6, 0., 0., 0.4], [0., 0.6, 0., -0.7], [0., 0., 0.6, 0.2]]),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
+        sun: Some(sun([0.5, 0.7, 0.6])),
+    }
+}
+
+#[test]
+fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
+    let mut renderer = renderer();
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let bent = |elbow: f32, wrist: f32| {
+        let fore = turn(elbow, 0., false);
+        [REST, fore, after(&fore, &turn(wrist, 0.8, true))]
+    };
+    let compare = |name: &str, frame: &Frame, snapshot: &Snapshot| {
+        let reference = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+        for id in [1, 2] {
+            let seen = reference.iter().flatten().filter(|(seen, _)| *seen == id).count();
+            assert!(seen > 2000, "{name}: only {seen} pixels of arm {id} are in view");
+        }
+        let wrong = disagreements(frame, &reference);
+        let (compared, differ, unlit) = lighting(frame, snapshot);
+        println!(
+            "{name}: {wrong} px disagree ({:.4}%), {compared} compared, {unlit} unlit, {differ} differ ({:.3}%)",
+            wrong as f64 * 100.0 / reference.len() as f64,
+            differ as f64 * 100.0 / compared as f64
+        );
+        assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{name}: {wrong} pixels disagree");
+        assert!(unlit > compared / 50 && unlit < compared * 49 / 50, "{name}: {unlit} of {compared}");
+        assert!(differ as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {differ} of {compared} pixels differ");
+        reference
+    };
+
+    // At rest: the two meshes once, the arm's with its skin, and one pose
+    // for both arms.
+    let rest = arms(&arm, &wall, bent(0., 0.));
+    let first = renderer.render(&rest).unwrap();
+    let meshes = (wall.positions.len() * 20 + arm.positions.len() * 28 + (wall.triangles.len() + arm.triangles.len()) * 12) as u64;
+    assert_eq!(first.uploaded_bytes, meshes + 3 * 48);
+    compare("an arm at rest", &first, &rest);
+    assert_eq!(renderer.render(&rest).unwrap().uploaded_bytes, 0);
+
+    // Bent at the elbow, the wrist turned: the two joints that moved are
+    // sent, and nothing of the mesh.
+    let half = arms(&arm, &wall, bent(60., 40.));
+    let second = renderer.render(&half).unwrap();
+    assert_eq!(second.uploaded_bytes, 2 * 48);
+    let reference = compare("an arm bent 60 degrees", &second, &half);
+    // The comparison does notice an arm left as it was.
+    let stale = disagreements(&first, &reference);
+    assert!(stale as f64 > 5.0 * TOLERATED * reference.len() as f64, "an arm that stayed went unnoticed ({stale})");
+
+    // Folded back on itself, where the blend across the elbow pinches the
+    // mesh: the same pinch as the reference's.
+    let folded = arms(&arm, &wall, bent(170., -30.));
+    let third = renderer.render(&folded).unwrap();
+    assert_eq!(third.uploaded_bytes, 2 * 48);
+    compare("an arm folded 170 degrees", &third, &folded);
+
+    // The hand alone put back where it rests: every joint still lies in
+    // the box the others give, so each draw's constants stay as they were
+    // and only the joints differ. The kept shadow map must not survive
+    // that: a renderer that never saw the earlier pose says what the frame
+    // should be.
+    let fore = turn(60., 0., false);
+    let before = arms(&arm, &wall, [REST, fore, fore]);
+    let was = renderer.render(&before).unwrap();
+    let now = arms(&arm, &wall, [REST, fore, REST]);
+    let kept = renderer.render(&now).unwrap();
+    assert_eq!(kept.uploaded_bytes, 48);
+    let fresh = self::renderer().render(&now).unwrap();
+    let apart = |a: &Frame, b: &Frame| {
+        a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
+    };
+    let differ = apart(&kept, &fresh);
+    assert!(differ <= 8, "{differ} pixels are lit by a pose that has gone");
+    assert!(apart(&was, &fresh) > 200, "the hand's move is too small to show");
+    compare("an arm with its hand at rest", &kept, &now);
+
+    // A pose that carries the arms far from where they rest, towards the
+    // sun: their shadows are still where the reference has them, so the
+    // sun's view is fitted to the posed mesh and not to the mesh.
+    let away: Rows = [[1., 0., 0., 0.8], [0., 1., 0., -0.5], [0., 0., 1., 1.6]];
+    let lifted = arms(&arm, &wall, [away, after(&away, &fore), after(&away, &fore)]);
+    let frame = renderer.render(&lifted).unwrap();
+    compare("an arm carried off by its pose", &frame, &lifted);
 }

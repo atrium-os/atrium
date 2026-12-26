@@ -221,6 +221,8 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
         triangles: vec![[0, 1, 2], [0, 2, 3]],
         normals: Vec::new(),
         uvs: uvs.to_vec(),
+        skin: Vec::new(),
+        joints: 0,
     };
     let (quad, texture) = (
         std::sync::Arc::new(quad),
@@ -235,6 +237,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
                 world_from_mesh: Some(placement(i, FRAMES - 1)),
                 texture: Some(texture.clone()),
                 batch: None,
+                pose: None,
             })
             .collect(),
         camera: camera(),
