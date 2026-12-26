@@ -347,6 +347,35 @@ aperture_canary_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 /*
+ * sysctl dummy_plant (root): write v (non-zero) to the first and last word
+ * of the hubs' fault-default page, as a faulting write would: the positive
+ * control of the check at every handover (clean_dummy_check), which must
+ * count it in dummy_dirty, log it and zero the page.
+ */
+static int
+dummy_plant_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	volatile uint32_t *d;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if (v == 0)
+		return (EINVAL);
+	if ((d = sc->dummy) == NULL)
+		return (ENXIO);
+	d[0] = v;
+	d[PAGE_SIZE / 4 - 1] = v;
+	wmb();
+	device_printf(sc->dev, "dummy page: %#x planted (sysctl dummy_plant)\n",
+	    v);
+	return (0);
+}
+
+/*
  * sysctl ctx_end_bad: the live client VMIDs whose context end on either
  * hub (GC, or MMHUB, which copy queues go through) is not the one they
  * were made with (after a reset, too); a negative
@@ -609,6 +638,12 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "power_sample", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    power_sample_sysctl, "I", "write 1: one SMU metrics sample");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dummy_plant", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc,
+	    0, dummy_plant_sysctl, "IU",
+	    "write a word to the fault-default page (the handover check's "
+	    "positive control)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "aperture_canary", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc,
