@@ -27,6 +27,16 @@
 //! and compares it with what the host wrote: rows the GPU copied right but
 //! drew wrong are not a stale-memory fault.
 //!
+//! `INSTANCE_ROWS_DEPTH=1` draws as Ludus's scene pass does: a D32_SFLOAT
+//! depth attachment cleared to 0.0 (reverse Z), compare GREATER, a wall
+//! over the whole target first at depth 0.0005, then the instances at
+//! 0.00061, so each instance beats the wall by about 1e-4 (two steps of the
+//! 14-bit HTILE Z range). The triangle passes draw the quad there, since
+//! the triangle's spill would lose to the instances it overlaps.
+//!
+//! `INSTANCE_ROWS_Z` moves the instances (behind the wall at 0.0004, every
+//! instance must be reported).
+//!
 //! `INSTANCE_ROWS` (default 10000), `INSTANCE_ROWS_FRESH` (default 6);
 //! `INSTANCE_ROWS_BREAK=n` spoils row n of each fresh buffer (a positive
 //! control: those passes must report row n).
@@ -46,6 +56,10 @@ const CH: u32 = 7;
 const COLS: u32 = W / CW;
 const STRIDE: usize = 52;
 const CLEAR_ID: u32 = 0xffff_ffff;
+const WALL_ID: u32 = 0xeeee_eeee;
+/// Ludus's depths (reverse Z, NEAR / w): the wall, then every instance.
+const WALL_Z: f32 = 0.000_50;
+const ROW_Z: f32 = 0.000_61;
 
 fn env_or(name: &str, default: u32) -> u32 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -212,6 +226,11 @@ fn describe(bad: &[u32]) -> String {
 fn main() -> std::process::ExitCode {
     let rows = env_or("INSTANCE_ROWS", 10_000).min(COLS * (H / CH));
     let fresh = env_or("INSTANCE_ROWS_FRESH", 6);
+    let depth = env_or("INSTANCE_ROWS_DEPTH", 0) == 1;
+    // `INSTANCE_ROWS_Z`: the instances' depth (a control: behind the wall,
+    // every instance must be reported).
+    let row_z = std::env::var("INSTANCE_ROWS_Z").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(ROW_Z);
+    println!("depth: {}", if depth { "D32, cleared to 0.0, GREATER, a wall at 0.0005 drawn first" } else { "none" });
 
     let entry = unsafe { ash::Entry::load() }.expect("libvulkan");
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
@@ -273,6 +292,13 @@ fn main() -> std::process::ExitCode {
     write(tmem, 0, &tri3);
     let (mvb, mmem) = buffer(mesh24.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
     write(mmem, 0, &mesh24);
+    // The wall: one instance over the whole target.
+    let mut wall = row(0, WALL_ID);
+    for (k, f) in [-1.0f32, -1.0, 2.0, 2.0].iter().enumerate() {
+        wall[k * 4..k * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    let (wvb, wmem) = buffer(STRIDE as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+    write(wmem, 0, &wall);
     let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     let (ib, imem) = buffer(indices.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
     write(imem, 0, &indices);
@@ -324,17 +350,76 @@ fn main() -> std::process::ExitCode {
         )
     }
     .expect("view");
+    // Ludus's scene depth: D32_SFLOAT, cleared to 0.0, not kept.
+    let dimg = unsafe {
+        dev.create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::D32_SFLOAT)
+                .extent(vk::Extent3D { width: W, height: H, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+            None,
+        )
+    }
+    .expect("depth image");
+    let dreq = unsafe { dev.get_image_memory_requirements(dimg) };
+    let dmem = unsafe {
+        dev.allocate_memory(
+            &vk::MemoryAllocateInfo::default().allocation_size(dreq.size).memory_type_index(memory_type(
+                &props,
+                dreq.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )),
+            None,
+        )
+    }
+    .expect("depth memory");
+    unsafe { dev.bind_image_memory(dimg, dmem, 0) }.expect("bind depth");
+    let dview = unsafe {
+        dev.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(dimg)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::D32_SFLOAT)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        )
+    }
+    .expect("depth view");
     let atts = [vk::AttachmentDescription::default()
         .format(vk::Format::R32_UINT)
         .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];
+        .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(vk::Format::D32_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)];
+    let atts = if depth { &atts[..] } else { &atts[..1] };
+    let dref = vk::AttachmentReference { attachment: 1, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
     let cref = [vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
-    let sub = [vk::SubpassDescription::default()
-        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(&cref)];
+    let mut sub0 = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&cref);
+    if depth {
+        sub0 = sub0.depth_stencil_attachment(&dref);
+    }
+    let sub = [sub0];
     let deps = [vk::SubpassDependency::default()
         .src_subpass(0)
         .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -343,13 +428,14 @@ fn main() -> std::process::ExitCode {
         .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
     let rp = unsafe {
-        dev.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&atts).subpasses(&sub).dependencies(&deps), None)
+        dev.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(atts).subpasses(&sub).dependencies(&deps), None)
     }
     .expect("render pass");
-    let views = [view];
+    let views_both = [view, dview];
+    let views = if depth { &views_both[..] } else { &views_both[..1] };
     let fb = unsafe {
         dev.create_framebuffer(
-            &vk::FramebufferCreateInfo::default().render_pass(rp).attachments(&views).width(W).height(H).layers(1),
+            &vk::FramebufferCreateInfo::default().render_pass(rp).attachments(views).width(W).height(H).layers(1),
             None,
         )
     }
@@ -385,6 +471,14 @@ fn main() -> std::process::ExitCode {
     let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: W, height: H } };
     let sc = [area];
     let vps = vk::PipelineViewportStateCreateInfo::default().viewports(&vp).scissors(&sc);
+    // The viewport is set per draw: its depth range places the wall and
+    // the instances (the shader's z is 0).
+    let dyn_states = [vk::DynamicState::VIEWPORT];
+    let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::GREATER);
     let rs = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let cba = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::R)];
@@ -397,9 +491,11 @@ fn main() -> std::process::ExitCode {
         .rasterization_state(&rs)
         .multisample_state(&ms)
         .color_blend_state(&cbs)
+        .dynamic_state(&dyn_info)
         .layout(layout)
         .render_pass(rp)
         .subpass(0);
+    let info = if depth { info.depth_stencil_state(&ds) } else { info };
     let pipe = unsafe { dev.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
         .map_err(|(_, e)| e)
         .expect("pipeline")[0];
@@ -410,7 +506,11 @@ fn main() -> std::process::ExitCode {
     }
     .expect("command buffer")[0];
     let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.expect("fence");
-    let clears = [vk::ClearValue { color: vk::ClearColorValue { uint32: [CLEAR_ID; 4] } }];
+    let clears_both = [
+        vk::ClearValue { color: vk::ClearColorValue { uint32: [CLEAR_ID; 4] } },
+        vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } },
+    ];
+    let clears = if depth { &clears_both[..] } else { &clears_both[..1] };
     let region = [vk::BufferImageCopy {
         buffer_offset: 0,
         buffer_row_length: 0,
@@ -441,10 +541,21 @@ fn main() -> std::process::ExitCode {
             dev.cmd_copy_buffer(cb, vb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: rows_bytes }]);
             dev.cmd_begin_render_pass(
                 cb,
-                &vk::RenderPassBeginInfo::default().render_pass(rp).framebuffer(fb).render_area(area).clear_values(&clears),
+                &vk::RenderPassBeginInfo::default().render_pass(rp).framebuffer(fb).render_area(area).clear_values(clears),
                 vk::SubpassContents::INLINE,
             );
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+            let at = |z: f32| [vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: z, max_depth: z }];
+            if depth {
+                dev.cmd_set_viewport(cb, 0, &at(WALL_Z));
+                dev.cmd_bind_vertex_buffers(cb, 0, &[cvb, wvb], &[0, 0]);
+                dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
+                dev.cmd_draw_indexed(cb, 6, 1, 0, 0, 0);
+            }
+            dev.cmd_set_viewport(cb, 0, &at(row_z));
+            // The triangle's spill would lose to the instances it overlaps
+            // at the same depth under GREATER: with depth it is the quad.
+            let shape = if depth && shape == 3 { 6 } else { shape };
             let corner_vb = match shape { 3 => tvb, 24 => mvb, _ => cvb };
             dev.cmd_bind_vertex_buffers(cb, 0, &[corner_vb, vb], &[0, 0]);
             dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
@@ -560,9 +671,12 @@ fn main() -> std::process::ExitCode {
         dev.destroy_framebuffer(fb, None);
         dev.destroy_render_pass(rp, None);
         dev.destroy_image_view(view, None);
+        dev.destroy_image_view(dview, None);
+        dev.destroy_image(dimg, None);
+        dev.free_memory(dmem, None);
         dev.destroy_image(img, None);
         dev.free_memory(img_mem, None);
-        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (rb, rbmem), (ib, imem), (ob, omem)] {
+        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (wvb, wmem), (rb, rbmem), (ib, imem), (ob, omem)] {
             dev.destroy_buffer(b, None);
             dev.free_memory(m, None);
         }
