@@ -22,9 +22,30 @@
 //!            translation 3×f32, rotation 4×f32, scale 3×f32,
 //!            u8 body, u8 shape, shape centre 3×f32, shape half extents 3×f32 }
 //! ```
+//!
+//! Format 2 is written for a scene with a skin, and is format 1 with two
+//! additions: the skins stand between the materials and the models, and
+//! each model ends with the skin it is drawn under.
+//!
+//! ```text
+//! u32 skins
+//! skins × { u32 joints (1 to 256),
+//!           joints × { u8 name length, name, u32 parent or NONE,
+//!                      translation 3×f32, rotation 4×f32, scale 3×f32,
+//!                      inverse bind 12×f32 (three rows of four) } }
+//! models × { as in format 1, then u32 skin or NONE }
+//! ```
+//!
+//! A joint's parent comes before it in its skin, so one pass from the first
+//! joint to the last places them all.
 
 pub const MAGIC: &[u8; 8] = b"LUDUSSCN";
 pub const FORMAT: u32 = 1;
+/// The format of a scene with a skin.
+pub const FORMAT_SKINS: u32 = 2;
+pub const MAX_SKINS: u32 = 4096;
+/// As many as a pose holds.
+pub const MAX_JOINTS: u32 = 256;
 pub const NONE: u32 = u32::MAX;
 pub const MAX_INDEX_BYTES: usize = 16 << 20;
 pub const MAX_ENTRIES: u32 = 65_536;
@@ -69,6 +90,33 @@ pub struct Model {
     pub scale: [f32; 3],
     pub body: Body,
     pub shape: Shape,
+    /// An index into [`Index::skins`]: the mesh is drawn where the skin's
+    /// joints put it. Such a model has no body.
+    pub skin: Option<u32>,
+}
+
+/// One joint of a skin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joint {
+    pub name: String,
+    /// An earlier joint of the same skin; without one the joint is placed
+    /// in the scene.
+    pub parent: Option<u32>,
+    /// Where the joint rests, relative to its parent.
+    pub translation: [f32; 3],
+    /// A unit quaternion, x y z w.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    /// Three rows that take a position of the mesh into the joint's own
+    /// space as the mesh was bound to it.
+    pub inverse_bind: [[f32; 4]; 3],
+}
+
+/// A skeleton and how a mesh is bound to it. A vertex's joint numbers count
+/// along `joints`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skin {
+    pub joints: Vec<Joint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +145,7 @@ pub struct Index {
     pub geometries: Vec<[u8; 32]>,
     pub textures: Vec<[u8; 32]>,
     pub materials: Vec<Material>,
+    pub skins: Vec<Skin>,
     pub models: Vec<Model>,
 }
 
@@ -161,7 +210,8 @@ impl Index {
         if r.take(8)? != MAGIC {
             return Err("not a scene index");
         }
-        if r.u32()? != FORMAT {
+        let format = r.u32()?;
+        if format != FORMAT && format != FORMAT_SKINS {
             return Err("scene index format is not known");
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
@@ -211,6 +261,7 @@ impl Index {
             geometries: Vec::new(),
             textures: Vec::new(),
             materials: Vec::new(),
+            skins: Vec::new(),
             models: Vec::new(),
         };
         for _ in 0..geometries {
@@ -231,6 +282,38 @@ impl Index {
                 _ => return Err("material names a texture the index lacks"),
             };
             out.materials.push(Material { base_colour, texture });
+        }
+        let skins = if format == FORMAT_SKINS { r.u32()? } else { 0 };
+        // A skin is at least 4 bytes and a joint 93.
+        if skins > MAX_SKINS || usize::try_from(skins).map_or(true, |n| n.saturating_mul(4) > r.0.len()) {
+            return Err("index holds too many skins");
+        }
+        for _ in 0..skins {
+            let joints = r.u32()?;
+            if joints == 0 || joints > MAX_JOINTS {
+                return Err("a skin holds from 1 to 256 joints");
+            }
+            let mut skin = Skin { joints: Vec::new() };
+            for at in 0..joints {
+                let len = usize::from(r.u8()?);
+                if len > MAX_NAME {
+                    return Err("joint name is too long");
+                }
+                let name = std::str::from_utf8(r.take(len)?).map_err(|_| "joint name is not text")?;
+                let parent = match r.u32()? {
+                    NONE => None,
+                    parent if parent < at => Some(parent),
+                    _ => return Err("a joint's parent comes before it"),
+                };
+                let (translation, rotation, scale): ([f32; 3], [f32; 4], [f32; 3]) =
+                    (r.floats()?, r.floats()?, r.floats()?);
+                if !unit(&rotation) || scale.iter().any(|s| s.abs() < 1e-6) {
+                    return Err("joint placement is out of range");
+                }
+                let inverse_bind = [r.floats()?, r.floats()?, r.floats()?];
+                skin.joints.push(Joint { name: name.to_owned(), parent, translation, rotation, scale, inverse_bind });
+            }
+            out.skins.push(skin);
         }
         for _ in 0..models {
             let len = usize::from(r.u8()?);
@@ -265,6 +348,14 @@ impl Index {
             if (body == Body::None) != (shape == Shape::None) {
                 return Err("a body needs a shape, and a shape a body");
             }
+            let skin = match if format == FORMAT_SKINS { r.u32()? } else { NONE } {
+                NONE => None,
+                skin if skin < skins => Some(skin),
+                _ => return Err("model names a skin the index lacks"),
+            };
+            if skin.is_some() && body != Body::None {
+                return Err("a model under a skin has no body");
+            }
             out.models.push(Model {
                 name: name.to_owned(),
                 geometry,
@@ -274,6 +365,7 @@ impl Index {
                 scale,
                 body,
                 shape,
+                skin,
             });
         }
         if !r.0.is_empty() {
@@ -293,7 +385,9 @@ impl Index {
             }
         };
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&FORMAT.to_le_bytes());
+        // A scene without a skin is written as it always was.
+        let skinned = !self.skins.is_empty() || self.models.iter().any(|m| m.skin.is_some());
+        out.extend_from_slice(&if skinned { FORMAT_SKINS } else { FORMAT }.to_le_bytes());
         for n in [self.geometries.len(), self.textures.len(), self.materials.len(), self.models.len()] {
             out.extend_from_slice(&count(n)?.to_le_bytes());
         }
@@ -323,6 +417,24 @@ impl Index {
             floats(&mut out, &m.base_colour);
             out.extend_from_slice(&m.texture.unwrap_or(NONE).to_le_bytes());
         }
+        if skinned {
+            out.extend_from_slice(&count(self.skins.len())?.to_le_bytes());
+        }
+        for skin in &self.skins {
+            out.extend_from_slice(&count(skin.joints.len())?.to_le_bytes());
+            for joint in &skin.joints {
+                let len = u8::try_from(joint.name.len()).map_err(|_| "joint name is too long")?;
+                out.push(len);
+                out.extend_from_slice(joint.name.as_bytes());
+                out.extend_from_slice(&joint.parent.unwrap_or(NONE).to_le_bytes());
+                floats(&mut out, &joint.translation);
+                floats(&mut out, &joint.rotation);
+                floats(&mut out, &joint.scale);
+                for row in &joint.inverse_bind {
+                    floats(&mut out, row);
+                }
+            }
+        }
         for m in &self.models {
             let len = u8::try_from(m.name.len()).map_err(|_| "model name is too long")?;
             out.push(len);
@@ -345,6 +457,9 @@ impl Index {
             out.push(kind);
             floats(&mut out, &centre);
             floats(&mut out, &half);
+            if skinned {
+                out.extend_from_slice(&m.skin.unwrap_or(NONE).to_le_bytes());
+            }
         }
         Self::decode(&out)?;
         Ok(out)
@@ -371,6 +486,7 @@ mod tests {
                 Material { base_colour: [1., 1., 1.], texture: Some(0) },
                 Material { base_colour: [0.8, 0.1, 0.1], texture: None },
             ],
+            skins: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -381,6 +497,7 @@ mod tests {
                     scale: [10., 0.5, 10.],
                     body: Body::Fixed,
                     shape: Shape::Box { centre: [0.; 3], half: [1.; 3] },
+                    skin: None,
                 },
                 Model {
                     name: "ball".into(),
@@ -391,6 +508,7 @@ mod tests {
                     scale: [0.5; 3],
                     body: Body::Dynamic,
                     shape: Shape::Ball { centre: [0.; 3], radius: 1. },
+                    skin: None,
                 },
                 Model {
                     name: String::new(),
@@ -401,9 +519,67 @@ mod tests {
                     scale: [1.; 3],
                     body: Body::None,
                     shape: Shape::None,
+                    skin: None,
                 },
             ],
         }
+    }
+
+    /// The sample with an arm of two joints, and a model drawn under it.
+    fn skinned() -> Index {
+        let mut index = sample();
+        let joint = |name: &str, parent| Joint {
+            name: name.into(),
+            parent,
+            translation: [0., 1., 0.],
+            rotation: [0., 0., 0., 1.],
+            scale: [1.; 3],
+            inverse_bind: [[1., 0., 0., 0.], [0., 1., 0., -1.], [0., 0., 1., 0.]],
+        };
+        index.skins.push(Skin { joints: vec![joint("upper", None), joint("lower", Some(0))] });
+        index.models[2].skin = Some(0);
+        index
+    }
+
+    #[test]
+    fn a_scene_with_a_skin_reads_back_and_one_without_is_written_as_before() {
+        let index = skinned();
+        let bytes = index.encode().unwrap();
+        assert_eq!(bytes[8], 2);
+        assert_eq!(Index::decode(&bytes).unwrap(), index);
+        for len in 0..bytes.len() {
+            assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        assert_eq!(sample().encode().unwrap()[8], 1);
+
+        let refused = |change: &dyn Fn(&mut Index)| {
+            let mut index = skinned();
+            change(&mut index);
+            index.encode().unwrap_err()
+        };
+        assert_eq!(refused(&|i| i.models[2].skin = Some(1)), "model names a skin the index lacks");
+        assert_eq!(refused(&|i| i.models[1].skin = Some(0)), "a model under a skin has no body");
+        assert_eq!(refused(&|i| i.skins[0].joints[1].parent = Some(1)), "a joint's parent comes before it");
+        assert_eq!(refused(&|i| i.skins[0].joints[0].parent = Some(0)), "a joint's parent comes before it");
+        assert_eq!(refused(&|i| i.skins[0].joints.clear()), "a skin holds from 1 to 256 joints");
+        assert_eq!(
+            refused(&|i| {
+                let joint = i.skins[0].joints[0].clone();
+                i.skins[0].joints = vec![joint; 257];
+            }),
+            "a skin holds from 1 to 256 joints"
+        );
+        assert_eq!(refused(&|i| i.skins[0].joints[0].rotation = [0.; 4]), "joint placement is out of range");
+        assert_eq!(refused(&|i| i.skins[0].joints[1].inverse_bind[2][3] = f32::INFINITY), "index holds a number out of range");
+        assert_eq!(refused(&|i| i.skins[0].joints[0].name = "n".repeat(65)), "joint name is too long");
+
+        // A count of skins far above what the bytes could hold allocates
+        // nothing: the skins begin after the materials.
+        let at = 8 + 4 + 20 + 12 + 36 + 24 + 2 * 32 + 32 + 2 * 16;
+        assert_eq!(bytes[at..at + 4], 1u32.to_le_bytes());
+        let mut greedy = bytes.clone();
+        greedy[at..at + 4].copy_from_slice(&MAX_SKINS.to_le_bytes());
+        assert_eq!(Index::decode(&greedy), Err("index holds too many skins"));
     }
 
     #[test]
@@ -455,7 +631,7 @@ mod tests {
         greedy[12..16].copy_from_slice(&(MAX_ENTRIES + 1).to_le_bytes());
         assert_eq!(Index::decode(&greedy), Err("index holds too many entries"));
         let mut other = bytes.clone();
-        other[8] = 2;
+        other[8] = 3;
         assert_eq!(Index::decode(&other), Err("scene index format is not known"));
     }
 }

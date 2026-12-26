@@ -340,7 +340,10 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    # The pile of crates is one more counted check, when the big play has one.
+    crates=0
+    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ -n "${LUDUS_BIG_CRATES:-}" ] && crates=1
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"

@@ -901,7 +901,7 @@ impl Geometry {
     }
 
     /// Check and take a cooked geometry whose bytes already matched `hash`.
-    fn from_cooked(bytes: &[u8], hash: [u8; 32]) -> Result<Self, &'static str> {
+    pub fn from_cooked(bytes: &[u8], hash: [u8; 32]) -> Result<Self, &'static str> {
         let word = |at: usize| -> Option<u32> {
             Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
         };
