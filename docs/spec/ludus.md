@@ -2013,8 +2013,8 @@ Departures from §9.13 as proposed:
   game sends it. A game that stops committing has still particles.
 - The worker evaluates the formula on the CPU and sends rows, not in a
   vertex shader: it reuses the batch path already proven on the iGPU
-  and needs no integer hashing of our shader compilers. An emitter's
-  4,096 particles at most are a few tens of microseconds of arithmetic.
+  and needs no integer hashing of our shader compilers. What it costs
+  the worker a frame has not been measured.
 - The show pass was not in the proposal; it follows from the shown
   bytes being encoded in the shader (§9.12).
 
