@@ -2083,7 +2083,8 @@ Limits of this step, on purpose:
   checks; blending and sampling the 32-bit float colour target are both
   new to our GPU backend's use. `LUDUS_FIXTURES=1` cross-builds the
   renderer's four files of device tests (`reference`, `blend`, `rows`,
-  `skin`: 20 tests, the fountain and the cloud among them) and the gate
+  `skin`: 21 tests, the fountain and the cloud among them, and one
+  that times choosing what a full scene of 64,000 particles draws) and the gate
   runs each as a jailed app of its own, launched by a person, drawing
   through its door, one check a file (expect 13 host, 59 guest with
   both). The tests run one at a time whatever the harness is told and

@@ -1168,6 +1168,39 @@ fn sprayed(frame: &Frame, snapshot: &Snapshot) -> (usize, usize, usize) {
     (compared, wrong, touched)
 }
 
+/// Not a device test: it is here to be timed where the device tests run.
+#[test]
+fn choosing_what_a_full_scene_of_particles_draws_is_timed() {
+    let _alone = common::alone();
+    let texture = painted(4, [1.0; 3]);
+    let snapshot = fountain(1.0, &texture);
+    // The most a scene may hold: sixteen emitters at their ceiling, every
+    // particle far too large, so that the budget sorts them all.
+    let mut full = snapshot.emitters[0].params.clone();
+    full.origin = [0.0, 0.0, 0.5];
+    full.rate = 1000.0;
+    full.lifetime = 4.0;
+    full.age = 10.0;
+    full.spread = 3.1;
+    full.speed = [0.0, 0.3];
+    full.gravity = [0.0; 3];
+    full.size = [1e3, 1e3];
+    full.ceiling = fresco_3d::MAX_EMITTER_PARTICLES;
+    let scene: Vec<_> = (0..16).map(|seed| fresco_3d::EmitterParams { seed, ..full.clone() }).collect();
+    let alive: usize = scene.iter().map(|e| e.live().len()).sum();
+    assert!(alive >= 63_900, "{alive} alive");
+    let mut micros = Vec::new();
+    let mut drawn = 0;
+    for _ in 0..3 {
+        let began = Instant::now();
+        let lists = fresco_3d::sprayed(&scene, &snapshot.camera);
+        micros.push(began.elapsed().as_micros());
+        drawn = lists.iter().map(Vec::len).sum();
+    }
+    common::say(&format!("sprayed-us {alive} alive {drawn} drawn: {} {} {}", micros[0], micros[1], micros[2]));
+    assert!((1..1000).contains(&drawn), "{drawn} drawn");
+}
+
 #[test]
 fn particles_far_too_large_are_drawn_within_the_bound_as_the_reference_draws_them() {
     let _alone = common::alone();
