@@ -669,12 +669,19 @@ impl Texture {
     /// and no less than one, to a single texel. A texel of a level is the
     /// mean of the two by two texels under it in the level before (the
     /// last row or column of an odd side is left out, and a side of one
-    /// is read twice). Colour is averaged as light and encoded again;
-    /// plain numbers and alpha are averaged as they are; each mean is
-    /// rounded to the nearest byte. Every renderer of a scene holds these
-    /// same bytes, so a file names level zero and nothing else.
+    /// is read twice). Plain numbers and alpha are averaged as bytes,
+    /// a half rounded up. Colour is averaged as light, the four added in
+    /// reading order, and the texel is the byte whose light is nearest
+    /// the mean, the darker of two as near. Every renderer of a scene
+    /// holds these same bytes, so a file names level zero and nothing
+    /// else.
     pub fn levels(&self, plain: bool) -> Levels {
         let light: [f32; 256] = std::array::from_fn(|byte| srgb_to_linear(byte as u8));
+        let nearest = |mean: f32| -> u8 {
+            let above = light.partition_point(|l| *l < mean).min(255);
+            let below = above.saturating_sub(1);
+            if mean - light[below] <= light[above] - mean { below as u8 } else { above as u8 }
+        };
         let mut levels = vec![(self.width, self.height, self.rgba.clone())];
         while let Some((w, h, below)) = levels.last() {
             let (w, h) = (*w as usize, *h as usize);
@@ -682,22 +689,49 @@ impl Texture {
                 break;
             }
             let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-            let mut next = Vec::with_capacity(nw * nh * 4);
-            for j in 0..nh {
-                for i in 0..nw {
-                    for c in 0..4 {
-                        let mut sum = 0.0f32;
-                        for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                            let (x, y) = ((2 * i + di).min(w - 1), (2 * j + dj).min(h - 1));
-                            let byte = below.get((y * w + x) * 4 + c).copied().unwrap_or(0);
-                            sum += if plain || c == 3 { f32::from(byte) / 255.0 } else { light[usize::from(byte)] };
-                        }
-                        let mean = sum / 4.0;
-                        let encoded = if plain || c == 3 { mean } else { linear_to_srgb(mean) };
-                        next.push((encoded * 255.0).round().clamp(0.0, 255.0) as u8);
+            let row = |j: usize, out: &mut [u8]| {
+                let rows = [2 * j, (2 * j + 1).min(h - 1)];
+                for (i, out) in out.chunks_exact_mut(4).enumerate() {
+                    let columns = [2 * i, (2 * i + 1).min(w - 1)];
+                    let under: [[u8; 4]; 4] = std::array::from_fn(|k| {
+                        let at = (rows[k / 2] * w + columns[k % 2]) * 4;
+                        std::array::from_fn(|c| below.get(at + c).copied().unwrap_or(0))
+                    });
+                    for (c, out) in out.iter_mut().enumerate() {
+                        *out = if plain || c == 3 {
+                            let sum: u32 = under.iter().map(|texel| u32::from(texel[c])).sum();
+                            ((sum + 2) / 4) as u8
+                        } else {
+                            let sum = under.iter().fold(0.0f32, |sum, texel| sum + light[usize::from(texel[c])]);
+                            nearest(sum / 4.0)
+                        };
                     }
                 }
-            }
+            };
+            let mut next = vec![0u8; nw * nh * 4];
+            // A large level's rows are shared out among a few threads:
+            // each texel is the same whoever makes it.
+            let hands = if nw * nh >= 1 << 16 {
+                std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+            } else {
+                1
+            };
+            let share = nh.div_ceil(hands).max(1);
+            std::thread::scope(|scope| {
+                for (part, out) in next.chunks_mut(share * nw * 4).enumerate() {
+                    let row = &row;
+                    let mut work = move || {
+                        for (j, out) in out.chunks_exact_mut(nw * 4).enumerate() {
+                            row(part * share + j, out);
+                        }
+                    };
+                    if hands == 1 {
+                        work();
+                    } else {
+                        scope.spawn(work);
+                    }
+                }
+            });
             levels.push((nw as u32, nh as u32, next));
         }
         Levels { plain, levels }
@@ -757,16 +791,6 @@ impl Levels {
         }
         let b = at(low + 1);
         std::array::from_fn(|k| a[k] * (1.0 - part) + b[k] * part)
-    }
-}
-
-/// The sRGB transfer function the other way: from light to its encoding.
-pub fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -4068,6 +4092,17 @@ mod geometry_tests {
         // The last column and row are left out of the level above.
         assert_eq!(plain.levels[1].2[4..], [128, 128, 100, 225]);
         assert_eq!(colour.levels[2].2, [188, 188, 100, 225]);
+        // A byte is its own nearest, and a mean between two bytes' light
+        // goes to the nearer: flat colour stays as it was at every level.
+        let flat = Texture { width: 4, height: 4, rgba: [7, 130, 251, 9].repeat(16), asset: [0; 32] };
+        for reading in [false, true] {
+            assert!(flat.levels(reading).levels.iter().all(|(_, _, t)| t.chunks(4).all(|texel| texel == [7, 130, 251, 9])));
+        }
+        // A texture of the largest side: thirteen levels, in bounded time.
+        let big = Texture { width: 4096, height: 4096, rgba: vec![90; 4096 * 4096 * 4], asset: [0; 32] };
+        let began = std::time::Instant::now();
+        assert_eq!(big.levels(false).levels.len(), 13);
+        eprintln!("levels of a 4096 square as colour: {:?}", began.elapsed());
 
         // One texel a pixel and less: level zero. Four texels: level two,
         // no more than the last. The longer of the two changes counts.

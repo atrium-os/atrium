@@ -33,6 +33,9 @@ fn shown_channel(linear: f32) -> f32 {
 const MAX_TEXTURE_SIDE: u32 = 4096;
 /// How many textures may exist at once.
 const MAX_TEXTURES: u32 = 1024;
+/// The most bytes of texels a device holds, every level of every texture
+/// counted: a texture that would pass it is refused.
+const MAX_TEXTURE_BYTES: u64 = 1 << 30;
 /// Joints buffers alive at once.
 const MAX_POSES: u32 = 256;
 /// Own-number buffers at once: a few materials a stage, a few stages.
@@ -90,6 +93,8 @@ struct Texture {
     set: vk::DescriptorSet,
     /// Read as plain numbers and not as colour.
     plain: bool,
+    /// The bytes of its texels, every level counted.
+    bytes: u64,
 }
 
 /// How many textures a draw's set names: the base colour and a finish's
@@ -148,6 +153,8 @@ pub struct Vulkan {
     texture_sets: vk::DescriptorPool,
     texture_sampler: vk::Sampler,
     textures: HashMap<u32, Texture>,
+    /// The bytes of texels the textures may hold between them.
+    texture_budget: u64,
     /// Each group's set, and the five textures it names.
     groups: HashMap<u32, (vk::DescriptorSet, [u32; GROUP])>,
     /// What a draw without a texture samples. Its id is never handed out.
@@ -262,6 +269,7 @@ impl Vulkan {
             texture_sets: vk::DescriptorPool::null(),
             texture_sampler: vk::Sampler::null(),
             textures: HashMap::new(),
+            texture_budget: MAX_TEXTURE_BYTES,
             groups: HashMap::new(),
             white: 0,
             colour_out: Buffer::default(),
@@ -888,6 +896,12 @@ impl Vulkan {
         Ok(())
     }
 
+    /// Lower the bytes of texels this device will hold (never raise
+    /// them): what a host with less to give, or a check, asks for.
+    pub fn limit_texture_bytes(&mut self, bytes: u64) {
+        self.texture_budget = self.texture_budget.min(bytes);
+    }
+
     /// Create a texture and its set, and fill it, waiting for the copy.
     fn texture(&mut self, width: u32, height: u32, rgba: &[u8], plain: bool) -> Result<u32> {
         self.texture_of(&[(width, height, rgba)], plain)
@@ -901,6 +915,10 @@ impl Vulkan {
         let count = u32::try_from(levels.len()).map_err(|_| Error::Invalid("texture levels"))?;
         let id = self.id()?;
         let size = levels.iter().map(|(_, _, texels)| texels.len() as u64).sum::<u64>();
+        let held = self.textures.values().map(|texture| texture.bytes).sum::<u64>();
+        if held.saturating_add(size) > self.texture_budget {
+            return Err(Error::Invalid("too many bytes of textures"));
+        }
         let mut image = Image::default();
         let mut staging = Buffer::default();
         let mut set = vk::DescriptorSet::null();
@@ -1034,11 +1052,11 @@ impl Vulkan {
         self.release(staging);
         match filled {
             Ok(()) => {
-                self.textures.insert(id, Texture { image, set, plain });
+                self.textures.insert(id, Texture { image, set, plain, bytes: size });
                 Ok(id)
             }
             Err(e) => {
-                self.release_texture(Texture { image, set, plain });
+                self.release_texture(Texture { image, set, plain, bytes: size });
                 Err(e)
             }
         }

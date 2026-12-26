@@ -2443,7 +2443,8 @@ sort is bounded as the particles' is.
   blending inside one mesh is not sorted.
 - Cut-out surfaces are drawn after the opaque ones: on the iGPU a
   shader that discards loses early depth rejection.
-- Texture levels are a new version of the cooked texture, not a flag:
+- (Replaced as built, §9.24: levels are made from the image by a
+  published rule and are not cooked.) Texture levels are a new version of the cooked texture, not a flag:
   an old reader refuses it by name. Levels are at most
   floor(log2(longest side)) + 1, each level's size follows from the
   header, and the blob's length must match exactly.
@@ -2630,9 +2631,11 @@ renderer, the cooker, the game API and texture levels.
   same texels. The rule: each level is half the one before in width
   and in height, rounded down and no less than one, down to a single
   texel; a texel is the mean of the two by two under it (the last row
-  or column of an odd side is left out); colour is averaged as light
-  and encoded again, plain numbers and alpha as they are, each mean
-  rounded to the nearest byte. An image held in both readings has a
+  or column of an odd side is left out); plain numbers and alpha are
+  averaged as bytes, a half rounded up; colour is averaged as light
+  (the four added in reading order) and the texel is the byte whose
+  light is nearest the mean, the darker of two as near, so the rule
+  has no power function to round differently on two machines. An image held in both readings has a
   set of levels for each. Only a finish reads levels: a plain
   material, a stage and a particle read the image alone as before, so
   no earlier picture moves. The level read (`Levels::level`) is the
@@ -2647,10 +2650,24 @@ renderer, the cooker, the game API and texture levels.
   block, on the triangle's plane, which is what a derivative is. There
   is no anisotropic reading: a floor seen along itself blurs across as
   well as along. Cost: a third more texture memory for a finish's
-  images, counted in the bytes a frame reports as sent, and the levels
-  are computed by the worker when the image is first drawn (a 4,096
-  texel square is some tenths of a second; cooking them is the
-  remedy if that shows in a load). `Device::create_texture_levels`
+  images, counted in the bytes a frame reports as sent and against a
+  budget: a device holds at most 1 GiB of texels, every level of every
+  texture counted, and refuses the texture that would pass it
+  (`Vulkan::limit_texture_bytes` lowers the budget). The levels are
+  made by the worker when a commit first names the image, which for a
+  level is its load: a 4,096 texel square, the largest, took 0.10 s on
+  four cores of the build container (rows shared among at most eight
+  threads) and smaller images in proportion. An image first named in
+  the middle of play costs that once, beside its upload. Owed if it
+  shows: make the levels off the frame's path and draw the image alone
+  until they are ready, at the price of frames that the reference does
+  not describe. The shader names a level from 0 to 12 whatever the
+  derivatives are (no number that is not one reaches `textureLod`).
+  The normal read from a smaller level is shorter than one and is made
+  one again after it is turned, as at level zero. Roughness is averaged
+  as it is, so a rough and smooth pattern far off is a little shinier
+  than its texels are together (Toksvig's or a like correction is not
+  made). `Device::create_texture_levels`
   refuses levels that are not the image's halves, more than halve the
   longer side to one, or of the wrong length. On llvmpipe a wall and a
   floor under images 256 texels a side, four across each card, with

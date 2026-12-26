@@ -2016,6 +2016,17 @@ fn a_texture_whose_levels_are_not_its_halves_is_refused() {
         let made = device.create_texture_levels(false, levels).unwrap();
         device.destroy_texture(made);
     }
+    // Bytes are counted, every level: with the white texture's four,
+    // the image and both its levels are seventy-six, too many for
+    // seventy-five; the image and one level fit, and then nothing more
+    // does until they are gone.
+    device.limit_texture_bytes(75);
+    assert_eq!(refused(device, &[(5, 3, &a), (2, 1, &b), (1, 1, &c)]), "too many bytes of textures");
+    let fits = device.create_texture_levels(true, &[(5, 3, &a), (2, 1, &b)]).unwrap();
+    assert_eq!(refused(device, &[(1, 1, &c)]), "too many bytes of textures");
+    device.destroy_texture(fits);
+    let after = device.create_texture_levels(true, &[(1, 1, &c)]).unwrap();
+    device.destroy_texture(after);
 }
 
 #[test]

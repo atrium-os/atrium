@@ -527,6 +527,7 @@ pub fn shaded_as(
 /// the image alone, whatever its footprint: not what a scene looks like,
 /// but what a check holds a frame against to show that its picture
 /// depends on the smaller levels.
+#[doc(hidden)]
 pub fn shaded_without_levels(snapshot: &Snapshot, width: usize, height: usize) -> Result<Vec<[f32; 4]>, &'static str> {
     if snapshot.geometry.iter().any(|placed| placed.stage.is_some()) {
         return Err("unsupported");

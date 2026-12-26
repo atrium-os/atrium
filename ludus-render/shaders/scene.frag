@@ -128,11 +128,17 @@ layout(location = 1) out vec4 shown;
 // base-two logarithm of the longer of the two changes of the coordinates
 // to the next pixel, counted in the image's texels; the image itself
 // where that is under one texel or no number (`Levels::level` in the
-// reference). The sampler holds the level to those the image has.
+// reference). The level named is a number from 0 to 12, whatever the
+// changes are (no image is longer than 4,096 texels), and the sampler
+// holds it to the levels the image has.
 vec4 levelled(sampler2D image, vec2 st, vec2 sx, vec2 sy) {
     vec2 size = vec2(textureSize(image, 0));
     float texels = max(length(sx * size), length(sy * size));
-    return textureLod(image, st, texels > 1.0 ? log2(texels) : 0.0);
+    float level = 0.0;
+    if (texels > 1.0) {
+        level = log2(min(texels, 4096.0));
+    }
+    return textureLod(image, st, clamp(level, 0.0, 12.0));
 }
 
 #endif
