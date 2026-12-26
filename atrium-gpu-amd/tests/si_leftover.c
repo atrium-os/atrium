@@ -52,6 +52,8 @@
  *          in flight is killed and the next queue is made (or EBUSY while
  *          a reset is owed, or EIO from a clean that fell short) and
  *          reads none of the child's marker;
+ *   dummy: case 8, A's store through an unmapped address, then B's
+ *          unmapped load (B reads 0; with inject 0x100 it reads A's);
  *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
@@ -101,11 +103,14 @@
 #include "si_ops_gfx1036.h"
 
 #include "si_leftover_gfx1036.h"
+#include "si_leftover_dummy_gfx1036.h"
 
 #define BIND_CODE	(ATRIUM_GPU_BIND_READONLY | ATRIUM_GPU_BIND_EXEC)
 #define LOOP_OFF	7936u		/* s_sleep 1; s_branch -2: never ends */
 static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
-#define CODE_BYTES	8192u
+#define CODE_BYTES	12288u
+#define DUW_OFF		8192u		/* case 8's shaders (256-byte aligned) */
+#define DUR_OFF		8448u
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -351,7 +356,11 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    bo_xfer(dev, c->code, __DECONST(void *, left_gpr_reader),
 	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_loop),
-	    sizeof(left_loop), LOOP_OFF, 1) != 0)
+	    sizeof(left_loop), LOOP_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_duw),
+	    sizeof(left_duw), DUW_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
+	    sizeof(left_dur), DUR_OFF, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -918,6 +927,57 @@ excl_only(const char *mode)
 	if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
+	} else if (strcmp(mode, "dummy") == 0) {
+		/*
+		 * Case 8, the fault-default page: A (this process) stores the
+		 * marker through an address no BO is bound at, which the hubs
+		 * send to their fault default page; then B (minted: another
+		 * owner, so a handover) loads from such an address. With the
+		 * handover's zeroing B reads none of it, and dummy_dirty says
+		 * the handover found A's words (the positive control). With
+		 * inject 0x100 (no clean, no zeroing) B reads them: the leak.
+		 */
+		static const struct kind dk = { "dummy", left_duw, left_dur,
+		    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF,
+		    RSRC1(1, 0), RSRC2(0), 0, 4096, 0, INIT_W32 };
+		const struct kind *k0 = K;
+		struct cl a, b;
+		uint32_t *w;
+		long d0, d1, hits = 0, nz = 0;
+		int bfd, i, ra, rb = -1;
+
+		K = &dk;
+		nwg = 16;			/* 16 x 256 bytes: the whole page */
+		d0 = dev_sysctl("dummy_dirty");
+		if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+		    (bfd = mint_fd()) < 0) {
+			check(0, "dummy: A's queue, mint B", "%s", strerror(errno));
+			K = k0;
+			return (2);
+		}
+		ra = cl_pass(&a, 1, 0x1d0d0001u, 1);	/* a fault may lose it */
+		cl_close(&a);
+		if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0 &&
+		    cl_clear(&b) == 0)
+			rb = cl_pass(&b, 0, 0, 1);
+		d1 = dev_sysctl("dummy_dirty");
+		if ((w = malloc(4096)) != NULL &&
+		    bo_xfer(b.dev, b.dst, w, 4096, 0, 0) == 0)
+			for (i = 0; i < 1024; i++) {
+				hits += w[i] == 0x1d0d0001u;
+				nz += w[i] != 0;
+			}
+		free(w);
+		cl_close(&b);
+		close(bfd);
+		K = k0;
+		printf("RESULT: dummy: A's store %s, B's load %s; the handover "
+		    "found the fault-default page written %ld time(s)\n",
+		    ra ? strerror(ra) : "landed", rb ? strerror(rb) : "landed",
+		    d1 - d0);
+		check(hits == 0, "dummy 8 A's words through an unmapped address, "
+		    "then B's unmapped load (another owner)", "%ld of 1024 words "
+		    "A's marker, %ld not 0", hits, nz);
 	} else if (strcmp(mode, "fail") == 0) {
 		expect_err("excl fail: a queue refused after its hold", EIO);
 		n = dev_sysctl("excl_n");
@@ -1122,7 +1182,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, one, einval, reset, over, hang, blame or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, fail, one, einval, reset, over, hang, blame or gq\n",
 		    mode);
 		return (2);
 	}
