@@ -1,0 +1,14 @@
+LUDUS_GATE big-play 1920x1080: exit 0, 28 lines
+LUDUS_GATE big-play scene 1798263899247373202 on atrium-vk-icd (amd:4150)
+LUDUS_GATE big-play frame-us 502 19887 22192 24127 57174
+LUDUS_GATE big-play draw-us 502 8903 9653 11219 28720
+LUDUS_GATE big-play show-us 502 11062 12613 14393 28454
+LUDUS_GATE big-play presented 502
+LUDUS_GATE big-play shown 601
+LUDUS_GATE big-play ludus-worker: hand-over-us frames 501 copy 1117 p10 1054 p90 1341 write 5081 p10 4688 p90 6085 wait 4811 p10 4455 p90 5114
+LUDUS_GATE big-play ludus-worker: shadow-map side 4096 drawn 406 kept 96
+LUDUS_GATE big-play ludus-worker: shown-frame R8G8B8A8_UNORM (sRGB-encoded by the shader) 1920x1080, 8294400 bytes read a frame
+LUDUS_GATE big-play ludus-worker: parts-us shadow 406 median 1618 p10 1537 p90 1704 scene 502 median 4255 p10 4188 p90 4349 copy 502 median 2135 p10 2052 p90 2375 read 502 median 905 p10 873 p90 1000
+ludus-jails: 52 ok, 0 failed
+atrium-vk-icd: direct map on: host-visible memory mapped from the executor's BO
+direct-map: a map fd went to a client (4096 bytes)
