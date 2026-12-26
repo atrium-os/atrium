@@ -206,6 +206,8 @@ rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 		page = child;
 	}
 	idx = (u_int)(va >> PAGE_SHIFT) & (PT_ENTRIES - 1);
+	if ((sc->inject & RDNA2_INJECT_VM_UC) != 0)
+		prot |= RDNA2_VM_UC;
 	pt_write(sc, page, idx, (uint64_t)pa | PTE_VALID | PTE_SYSTEM |
 	    PTE_SNOOPED | ((prot & RDNA2_VM_UC) != 0 ? PTE_MTYPE_NV10_UC :
 	    PTE_MTYPE_NV10_NC) | (prot & ~RDNA2_VM_UC));

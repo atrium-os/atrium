@@ -1148,9 +1148,50 @@ mod hw {
         *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
     }
 
+    /// gfx1036 depth-test diagnostics, off by default:
+    /// `ATRIUM_RDNA2_DB_OVERRIDE=<u32>` is every pass's `DB_RENDER_OVERRIDE`
+    /// (0x2a forces HiZ and HiS off), `ATRIUM_RDNA2_LATE_Z=1` makes every
+    /// draw `LATE_Z`. A jailed executor gets no environment, so there both
+    /// are off.
+    fn rdna2_db_tests() -> (u32, bool) {
+        static TESTS: OnceLock<(u32, bool)> = OnceLock::new();
+        *TESTS.get_or_init(|| {
+            let over = parse_u32_env("ATRIUM_RDNA2_DB_OVERRIDE").unwrap_or(0);
+            let late = std::env::var("ATRIUM_RDNA2_LATE_Z").is_ok_and(|v| v == "1");
+            if over != 0 || late {
+                log::warn!("depth tests: DB_RENDER_OVERRIDE {over:#x}, late Z {late} (a diagnostic)");
+            }
+            (over, late)
+        })
+    }
+
+    /// gfx1036 geometry-engine settings. Vertex reuse is off: with it,
+    /// indexed draws of shared-corner meshes lose instances (the RDNA2
+    /// spec, "Vertex reuse"). Diagnostics, all off by default:
+    /// `ATRIUM_RDNA2_GE_EOI=1` (`GE_CNTL.BREAK_WAVE_AT_EOI`),
+    /// `ATRIUM_RDNA2_REUSE_ON=1` (vertex reuse back on, to reproduce the
+    /// fault), `ATRIUM_RDNA2_VS_W32=1` (`VS_W32_EN`, as radv).
+    fn rdna2_ge_tests() -> (bool, bool, bool) {
+        static TESTS: OnceLock<(bool, bool, bool)> = OnceLock::new();
+        *TESTS.get_or_init(|| {
+            let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+            let t = (on("ATRIUM_RDNA2_GE_EOI"), !on("ATRIUM_RDNA2_REUSE_ON"), on("ATRIUM_RDNA2_VS_W32"));
+            if t.0 || !t.1 || t.2 {
+                log::warn!("geometry engine: break wave at EOI {}, reuse off {}, VS_W32_EN {} (a diagnostic)", t.0, t.1, t.2);
+            }
+            t
+        })
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_gfx10(target::is_gfx10());
         b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
+        if target::is_gfx10() {
+            let (over, late) = rdna2_db_tests();
+            b.set_gfx10_db_tests(over, late);
+            let (eoi, reuse_off, vs_w32) = rdna2_ge_tests();
+            b.set_gfx10_ge_tests(eoi, reuse_off, vs_w32);
+        }
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())

@@ -51,6 +51,29 @@ impl RenderPassBuilder {
         self
     }
 
+    /// Geometry-engine settings: `GE_CNTL.BREAK_WAVE_AT_EOI` (no wave
+    /// holds two instances; off by default), `VGT_REUSE_OFF` (on by
+    /// default: with vertex reuse, indexed draws of shared-corner meshes
+    /// lose instances on gfx1036, see the RDNA2 spec), and
+    /// `VGT_SHADER_STAGES_EN.VS_W32_EN`, which radv also sets for an NGG
+    /// wave32 vertex shader (off by default).
+    pub fn set_gfx10_ge_tests(&mut self, break_wave_at_eoi: bool, reuse_off: bool, vs_w32_en: bool) -> &mut Self {
+        self.gfx10_break_wave_at_eoi = break_wave_at_eoi;
+        self.gfx10_reuse_off = reuse_off;
+        self.gfx10_vs_w32_en = vs_w32_en;
+        self
+    }
+
+    /// A diagnostic for the depth tests: `db_render_override` goes in
+    /// `DB_RENDER_OVERRIDE` of every pass (0, the default, leaves the
+    /// hierarchical tests to the DB; 0x2a forces HiZ and HiS off), and
+    /// `late_z` makes every draw `Z_ORDER` `LATE_Z`.
+    pub fn set_gfx10_db_tests(&mut self, db_render_override: u32, late_z: bool) -> &mut Self {
+        self.gfx10_db_render_override = db_render_override;
+        self.gfx10_late_z = late_z;
+        self
+    }
+
     /// A pipeline barrier inside the pass (a subpass self-dependency):
     /// `BREAK_BATCH` closes the binner's batch, so no later draw's pixels
     /// in one bin run before the earlier draws' pixels in the others,
@@ -157,6 +180,8 @@ impl RenderPassBuilder {
         // parameter-cache lines / 3) when binning; MAX_PRIM_PER_BATCH 1023.
         g.reg(r::PA_SC_BINNER_CNTL_1, if self.gfx10_binning { 84 } else { 15 } | 1023 << 16);
         g.reg(r::PA_SC_NGG_MODE_CNTL, 512);
+        // 14 here; radv leaves it at its clear-state value on gfx10 (it
+        // made no difference to vertex reuse, run igpu-20261226T125047Z-reuse).
         g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, 14);
         g.reg(r::GE_MIN_VTX_INDX, 0);
         g.reg(r::GE_INDX_OFFSET, 0);
@@ -347,12 +372,13 @@ impl RenderPassBuilder {
             r::DB_RENDER_CONTROL,
             htile.map_or(0, |h| 1 << 5 | u32::from(h.decompress) << 6),
         );
-        g.reg(r::DB_RENDER_OVERRIDE, 0);
+        g.reg(r::DB_RENDER_OVERRIDE, self.gfx10_db_render_override);
         g.reg(r::DB_RENDER_OVERRIDE2, 0);
         g.reg(r::DB_DEPTH_CONTROL, 0);
         g.reg(r::DB_STENCIL_CONTROL, 0);
         g.reg(r::DB_COUNT_CONTROL, 0);
-        g.reg(r::DB_SHADER_CONTROL, 1 << 4); // EARLY_Z_THEN_LATE_Z
+        // EARLY_Z_THEN_LATE_Z, or LATE_Z (`set_gfx10_db_tests`).
+        g.reg(r::DB_SHADER_CONTROL, u32::from(!self.gfx10_late_z) << 4);
 
         g.reg(r::PA_SC_AA_CONFIG, 0);
         g.regs(r::PA_SC_AA_MASK_X0Y0_X1Y0, &[u32::MAX, u32::MAX]);
@@ -716,17 +742,17 @@ impl RenderPassBuilder {
         self.g.reg(r::PA_CL_VS_OUT_CNTL, 0);
         self.g.reg(r::VGT_GS_INSTANCE_CNT, 1 << 2);
         self.g.reg(r::VGT_PRIMITIVEID_EN, 0);
-        self.g.reg(r::VGT_REUSE_OFF, 0);
+        self.g.reg(r::VGT_REUSE_OFF, u32::from(self.gfx10_reuse_off));
         self.g.reg(r::GE_MAX_OUTPUT_PER_SUBGROUP, SUBGRP);
         self.g.reg(r::GE_NGG_SUBGRP_CNTL, 1); // PRIM_AMP_FACTOR 1
         self.g
             .reg(r::VGT_GS_ONCHIP_CNTL, SUBGRP | SUBGRP << 11 | SUBGRP << 22);
-        self.g.reg(r::GE_CNTL, SUBGRP | SUBGRP << 9);
+        self.g.reg(r::GE_CNTL, SUBGRP | SUBGRP << 9 | u32::from(self.gfx10_break_wave_at_eoi) << 18);
         // ES_EN REAL, PRIMGEN_EN, MAX_PRIMGRP_IN_WAVE 2, GS_W32_EN,
         // PRIMGEN_PASSTHRU_EN (the shader sends GS_ALLOC_REQ itself).
         self.g.reg(
             r::VGT_SHADER_STAGES_EN,
-            2 << 3 | 1 << 13 | 2 << 15 | 1 << 22 | 1 << 25,
+            2 << 3 | 1 << 13 | 2 << 15 | 1 << 22 | u32::from(self.gfx10_vs_w32_en) << 23 | 1 << 25,
         );
 
         // Pixel shader, wave32.
@@ -771,7 +797,7 @@ impl RenderPassBuilder {
             // sets them: else a pixel shader with no colour target written
             // and no depth export is never run.
             u32::from(s.ps_writes_depth)
-                | s.z_order() << 4
+                | if self.gfx10_late_z { 0 } else { s.z_order() << 4 }
                 | u32::from(s.ps_uses_kill) << 6
                 | u32::from(s.ps_writes_memory) * (1 << 9 | 1 << 10),
         );
@@ -956,6 +982,51 @@ mod tests {
     /// target that has no FP16 path is refused.
     /// A wave64 pixel shader: PS_W32_EN clear and VGPRS in granules of 4,
     /// as radv programs gfx1036 by default; wave32 keeps granules of 8.
+    #[test]
+    fn gfx10_ge_tests_override() {
+        let regs_for = |on: bool| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true).set_gfx10_ge_tests(on, on, on);
+            b.begin_render_pass(&pass(8, 8)).unwrap();
+            b.set_pipeline(&pipeline()).unwrap();
+            b.end_render_pass().unwrap();
+            decode(&b.into_dwords().unwrap()).0
+        };
+        // A builder left alone keeps vertex reuse off.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.set_pipeline(&pipeline()).unwrap();
+        b.end_render_pass().unwrap();
+        assert_eq!(decode(&b.into_dwords().unwrap()).0[&r::VGT_REUSE_OFF], 1);
+        let d = regs_for(false);
+        assert_eq!(d[&r::GE_CNTL], 128 | 128 << 9);
+        assert_eq!(d[&r::VGT_REUSE_OFF], 0);
+        assert_eq!(d[&r::VGT_SHADER_STAGES_EN] & 1 << 23, 0);
+        let o = regs_for(true);
+        assert_eq!(o[&r::GE_CNTL], 128 | 128 << 9 | 1 << 18);
+        assert_eq!(o[&r::VGT_REUSE_OFF], 1);
+        assert_eq!(o[&r::VGT_SHADER_STAGES_EN] & 1 << 23, 1 << 23);
+    }
+
+    #[test]
+    fn gfx10_db_tests_override() {
+        let regs_for = |over: u32, late: bool| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true).set_gfx10_db_tests(over, late);
+            b.begin_render_pass(&pass(8, 8)).unwrap();
+            b.set_pipeline(&pipeline()).unwrap();
+            b.end_render_pass().unwrap();
+            decode(&b.into_dwords().unwrap()).0
+        };
+        let d = regs_for(0, false);
+        assert_eq!(d[&r::DB_RENDER_OVERRIDE], 0);
+        assert_eq!(d[&r::DB_SHADER_CONTROL] >> 4 & 3, 1, "EARLY_Z_THEN_LATE_Z");
+        let o = regs_for(0x2a, true);
+        assert_eq!(o[&r::DB_RENDER_OVERRIDE], 0x2a);
+        assert_eq!(o[&r::DB_SHADER_CONTROL] >> 4 & 3, 0, "LATE_Z");
+    }
+
     #[test]
     fn gfx10_wave64_pixel_shader() {
         let regs_for = |wave32: bool, vgprs: u32| {
