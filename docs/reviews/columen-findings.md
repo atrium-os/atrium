@@ -5315,6 +5315,32 @@ Review of 2de36fe (no High). Asked for and built:
     faults, 2 of 2: `stand_down` without the count (this
     test and C-B-6's fail), a place that clears the block
     outside it (the source test fails).
+    **Closed by the reviewer on 8ab116b1, with two Lows,
+    both built (2026-12-26, not reviewed).** (1) The types
+    hold the one place: `set_run` takes a thread and
+    cannot say "none"; `clear_run` is private to the
+    module `cores/stand.rs`, which has `stand_down` and
+    nothing else. The source test stays as a backstop and
+    now checks that module's shape and that no other file
+    writes the block's thread word. (2) A budget that ends
+    at the stand down: lockstep
+    `a_budget_that_ends_at_a_stand_down_leaves_the_thread_in_no_queue`
+    (a thread that could run otherwise: its core, waiting
+    in a call, is asked to stop it because its space's top
+    table is taken out; six counts against five). The
+    thread is in no queue and its SchedContext on the
+    timer. The check that holds it is the harness's "the
+    queue of ready threads" after every step (each core's
+    queue read from the kernel against the model's
+    `turn_of`, one place a thread at most) with the
+    timers' comparison. Two lines each hold the rule: the
+    thread leaves the core after the count and `requeue`
+    judges it by its budget, and `out_of_time` takes a
+    thread out of its queue. Either planted fault alone
+    (the thread leaves before the count; no `out_of_time`)
+    changes nothing; both together fail that check at the
+    step. C-B-6's test also runs once with the budget
+    ending at the stand down of a suspended thread.
   - **C-B-4 and C-B-5 built (mine, 2026-12-25; reviewed, closed.
     The KVM run: 49fec04, 171 of 171 three times,
     logs `committed-49fec04/`; the lock's hold in the storm

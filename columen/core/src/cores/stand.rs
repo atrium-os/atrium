@@ -1,0 +1,41 @@
+//! Where a core stops running a thread: here and nowhere else.
+//!
+//! The words of a core's block that name its thread are cleared by
+//! `clear_run`, which is private to this module, and the module holds
+//! one caller of it. So every place that stops a thread goes through
+//! [`Kernel::stand_down`] and gets its count (review findings C-B-6,
+//! C-B-7).
+
+use super::{Hardware, Run};
+use crate::kernel::Kernel;
+use crate::layout::core_block as cb;
+use crate::mem::{Fault, Mem, Phys};
+
+impl<M: Mem> Kernel<M> {
+    fn clear_run(&mut self, block: Phys) -> Result<(), Fault> {
+        self.set_pair(block, cb::RUN_THREAD, None)?;
+        self.set_pair(block, cb::RUN_SPACE, None)?;
+        self.set_pair(block, cb::RUN_ROOT, None)
+    }
+
+    /// The core stops running the thread it runs. The thread goes
+    /// to where it belongs (a queue's tail, or nowhere). A core that
+    /// has a record of its own open counts here and counts for
+    /// nothing from then on: it would count only when its call is
+    /// over, and the rest of that call is no thread's time, while the
+    /// SchedContext may be another thread's on another core by then.
+    pub(crate) fn stand_down<H: Hardware>(
+        &mut self,
+        core: u32,
+        hw: &mut H,
+        ran: Run,
+    ) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        self.clear_run(block)?;
+        hw.load_root(&self.mem, core, None);
+        if self.has_record(block)? {
+            self.count_out(core, block)?;
+        }
+        self.left_core(ran.thread)
+    }
+}

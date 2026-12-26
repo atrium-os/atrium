@@ -315,7 +315,7 @@ impl<M: Mem> Kernel<M> {
                 space: self.stamped(space)?,
                 root: self.stamped(root)?,
             };
-            self.set_run(block, Some(run))?;
+            self.set_run(block, run)?;
             // A period of its budget starts, if none runs, and the
             // core counts from now, by the words it reads here.
             if let Some(s) = t.sched(&self.mem, self.keys)? {

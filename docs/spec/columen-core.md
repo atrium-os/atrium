@@ -1036,8 +1036,9 @@ whatever the thread is bound to by then (C-B-2), and the words are cleared once 
 core has counted after it stopped running the thread. A core that stops running
 its thread while it has a record of its own open (it answers another core's record
 while it waits, or its own call leaves its thread waiting or stopped) does not
-wait for the call's end: `stand_down`, the one place where a core's block comes to
-name no thread, counts there (`count_out`) and clears the words, so that the end of
+wait for the call's end: `stand_down` (module `cores/stand.rs`, which alone can
+clear the block's thread: `set_run` takes a thread), the one place where a core's
+block comes to name no thread, counts there (`count_out`) and clears the words, so that the end of
 the call charges nothing (C-B-6, C-B-7). A count that finds the context out of time already
 leaves it where it is on the timer: a core that was asked to stop a thread ran it
 until it answered, and another core may have run the context out for another thread

@@ -98,7 +98,7 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 875 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 876 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"

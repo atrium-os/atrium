@@ -14103,47 +14103,94 @@ fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef, (A, A)) {
 /// was.
 #[test]
 fn a_core_in_its_own_call_counts_when_it_stops_running_its_thread() {
-    let (mut w, a, c, fourth, _) = budget_moves_world();
+    // Once with some of the budget left at that moment, once with
+    // none: then the thread is in no queue, its SchedContext waits
+    // on the timer for its period, and nothing is in two places.
+    for all in [false, true] {
+        let (mut w, a, c, fourth, _) = budget_moves_world();
+        let (first, third, time) = (slot(a, 0), slot(c, 3), slot(a, 2));
+        let s = object(&w, time);
+        let control = S::sched_control_slot();
+        // The first thread runs for three counts, one of them not its
+        // own, and its call waits for core 2.
+        w.advance(1);
+        w.uncount(0, 1);
+        assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Waiting);
+        w.advance(if all { 6 } else { 2 });
+        assert_eq!(w.model.left_of(s), Some(5));
+        // Stopped from core 1: core 0 answers in its call, runs the
+        // thread no longer, and has counted: two of the five are gone
+        // and nothing is left out.
+        assert_eq!(by(&mut w, 1, Op::Suspend(first)), JoinOutcome::Waiting);
+        assert!(w.serve(0));
+        assert_eq!(w.kernel.running(0).unwrap().thread, None);
+        assert_eq!(w.model.left_of(s), Some(if all { 0 } else { 3 }));
+        assert_eq!(w.kernel.uncounted(0), Ok(0));
+        // After every step the harness reads each core's queue from
+        // the kernel and compares it with the model's, where a
+        // thread has one place at most (`turn_of`), and the timers
+        // likewise. Here the model's side: out of time, the thread
+        // is in no queue and its SchedContext is on the timer.
+        let t = object(&w, first);
+        assert_eq!(w.model.filled_at(s).is_some(), all);
+        assert!(w.model.turn_of(t).is_none() && !w.model.can_run(t));
+        assert!(w.serve(2));
+        assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+        // The time goes to the fourth thread on core 1, which runs it
+        // out there.
+        for op in [
+            Op::UnbindSched(time),
+            Op::BindSched(fourth, time),
+            Op::ConfigureBudget(control, time, 5, 30, 1),
+        ] {
+            assert_eq!(by(&mut w, 1, op.clone()), JoinOutcome::Done, "{op:?}");
+        }
+        assert!(w.yield_core(1));
+        assert_eq!(w.cored().joined.running(1), Some(object(&w, fourth)));
+        w.advance(4);
+        assert!(w.yield_core(1));
+        assert_eq!(w.model.left_of(s), Some(1));
+        // Core 0's call is over, counts later: nothing more is taken.
+        w.advance(3);
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        assert_eq!(w.model.left_of(s), Some(1));
+        assert_eq!(w.model.filled_at(s), None);
+        w.settle();
+    }
+}
+
+/// The count at a stand down can end the budget of a thread that
+/// would run otherwise: here its core, which waits in a call, is
+/// asked to stop it because the top table of its address space is
+/// taken out. The budget ends first and the thread leaves the core
+/// second, so it goes to no queue: its SchedContext waits on the
+/// timer for the period, and the thread is in one place. (After
+/// every step the harness reads each core's queue from the kernel
+/// and compares it with the model's, where a thread has one place at
+/// most, and the timers likewise.)
+#[test]
+fn a_budget_that_ends_at_a_stand_down_leaves_the_thread_in_no_queue() {
+    let (mut w, a, c, _, _) = budget_moves_world();
     let (first, third, time) = (slot(a, 0), slot(c, 3), slot(a, 2));
-    let s = object(&w, time);
-    let control = S::sched_control_slot();
-    // The first thread runs for three counts, one of them not its
-    // own, and its call waits for core 2.
-    w.advance(1);
-    w.uncount(0, 1);
+    let (t, s) = (object(&w, first), object(&w, time));
+    let top = w
+        .slots_where(|c| c.is_some_and(|c| c.kind == Kind::PageTable))
+        .into_iter()
+        .find(|slot| slot.index == 0)
+        .expect("the top table");
     assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Waiting);
-    w.advance(2);
-    assert_eq!(w.model.left_of(s), Some(5));
-    // Stopped from core 1: core 0 answers in its call, runs the
-    // thread no longer, and has counted: two of the five are gone
-    // and nothing is left out.
-    assert_eq!(by(&mut w, 1, Op::Suspend(first)), JoinOutcome::Waiting);
+    w.advance(6);
+    assert_eq!(by(&mut w, 1, Op::Delete(top, 10)), JoinOutcome::Waiting);
     assert!(w.serve(0));
     assert_eq!(w.kernel.running(0).unwrap().thread, None);
-    assert_eq!(w.model.left_of(s), Some(3));
-    assert_eq!(w.kernel.uncounted(0), Ok(0));
-    assert!(w.serve(2));
+    assert_eq!(w.model.left_of(s), Some(0));
+    assert!(w.model.filled_at(s).is_some());
+    assert!(w.model.turn_of(t).is_none() && !w.model.can_run(t));
+    w.serve(2);
     assert_eq!(w.retire(1), Some(JoinOutcome::Done));
-    // The time goes to the fourth thread on core 1, which runs it
-    // out there.
-    for op in [
-        Op::UnbindSched(time),
-        Op::BindSched(fourth, time),
-        Op::ConfigureBudget(control, time, 5, 30, 1),
-    ] {
-        assert_eq!(by(&mut w, 1, op.clone()), JoinOutcome::Done, "{op:?}");
-    }
-    assert!(w.yield_core(1));
-    assert_eq!(w.cored().joined.running(1), Some(object(&w, fourth)));
-    w.advance(4);
-    assert!(w.yield_core(1));
-    assert_eq!(w.model.left_of(s), Some(1));
-    // Core 0's call is over, counts later: nothing more is taken.
-    w.advance(3);
     assert_eq!(w.retire(0), Some(JoinOutcome::Done));
-    assert_eq!(w.model.left_of(s), Some(1));
-    assert_eq!(w.model.filled_at(s), None);
     w.settle();
+    assert!(w.model.turn_of(t).is_none() && w.model.filled_at(s).is_some());
 }
 
 /// The same at the end of a core's own call (review finding C-B-7):

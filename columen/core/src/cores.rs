@@ -61,6 +61,8 @@ use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
+mod stand;
+
 /// The most entries one step of a call, or a call that is not made in
 /// steps, adds to its record: a message gives away three mapped
 /// capabilities. Counted by the lockstep run, not argued (review
@@ -1067,10 +1069,13 @@ impl<M: Mem> Kernel<M> {
         }))
     }
 
-    pub(crate) fn set_run(&mut self, block: Phys, run: Option<Run>) -> Result<(), Fault> {
-        self.set_pair(block, cb::RUN_THREAD, run.map(|r| r.thread))?;
-        self.set_pair(block, cb::RUN_SPACE, run.map(|r| r.space))?;
-        self.set_pair(block, cb::RUN_ROOT, run.map(|r| r.root))
+    /// The core runs this thread from now on. There is no way to
+    /// say "none" here: a core stops running a thread in
+    /// [`Kernel::stand_down`] alone.
+    pub(crate) fn set_run(&mut self, block: Phys, run: Run) -> Result<(), Fault> {
+        self.set_pair(block, cb::RUN_THREAD, Some(run.thread))?;
+        self.set_pair(block, cb::RUN_SPACE, Some(run.space))?;
+        self.set_pair(block, cb::RUN_ROOT, Some(run.root))
     }
 
     pub(crate) fn registers_of(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
@@ -1317,29 +1322,6 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
-    /// The core stops running the thread it runs: the one place
-    /// where a core's block comes to name no thread. The thread goes
-    /// to where it belongs (a queue's tail, or nowhere). A core that
-    /// has a record of its own open counts here and counts for
-    /// nothing from then on: it would count only when its call is
-    /// over, and the rest of that call is no thread's time, while the
-    /// SchedContext may be another thread's on another core by then
-    /// (review findings C-B-6, C-B-7).
-    pub(crate) fn stand_down<H: Hardware>(
-        &mut self,
-        core: u32,
-        hw: &mut H,
-        ran: Run,
-    ) -> Result<(), Fault> {
-        let block = self.block(core)?;
-        self.set_run(block, None)?;
-        hw.load_root(&self.mem, core, None);
-        if self.has_record(block)? {
-            self.count_out(core, block)?;
-        }
-        self.left_core(ran.thread)
-    }
-
     pub(crate) fn has_record(&self, block: Phys) -> Result<bool, Fault> {
         Ok(self.block_word(block, cb::STATE)? != 0 || self.block_word(block, cb::WAITING)? != 0)
     }
@@ -1386,7 +1368,7 @@ impl<M: Mem> Kernel<M> {
             space: self.stamped(space)?,
             root: self.stamped(root)?,
         };
-        self.set_run(block, Some(run))?;
+        self.set_run(block, run)?;
         // Lenders' deadlines follow the thread that has their time.
         if let Some(s) = thread.sched(&self.mem, self.keys)? {
             self.lenders_follow(s, core)?;
