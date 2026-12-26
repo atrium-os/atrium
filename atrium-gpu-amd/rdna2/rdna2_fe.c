@@ -97,6 +97,13 @@ rdna2_fe_caller_opened_rw(void)
 	    fp->f_cred->cr_ruid == curthread->td_ucred->cr_ruid);
 }
 
+/* The current process's id. */
+int32_t
+rdna2_fe_cur_pid(void)
+{
+	return (curthread->td_proc->p_pid);
+}
+
 /* The id of the current thread's jail; 0 outside every jail. */
 int32_t
 rdna2_fe_cur_jail(void)
@@ -784,26 +791,65 @@ fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 }
 
 /*
- * A new client queue with no other client queue live: whoever had the
- * device last has stopped every queue, and the cleaner (rdna2_clean.c)
- * clears what their shaders left before this queue runs anything. With
- * another client's queue live there is no handover, and the cleaner could
- * not hold every slot; one account at a time on the device is what keeps
- * those apart. EIO if the clean did not land.
+ * The shader cores belong to one owner at a time (sc->excl): a queue of
+ * another owner waits for the holder's last queue to stop, up to
+ * RDNA2_EXCL_WAIT_MS, then EUSERS. *handover: no client shader queue was
+ * live, so the last owner's have all stopped (drained or their waves
+ * killed) and the cleaner must run before this one does anything. With
+ * excl off (root, a diagnostic), owners share and leftovers may cross.
  */
+#define RDNA2_EXCL_WAIT_MS	3000
 static int
-fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q)
+fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner,
+    bool *handover)
 {
-	u_int others;
+	int waited;
 
 	mtx_lock(&sc->hq_mtx);
-	others = bitcount32(sc->hq_slots) - (q->gfx ? 0 : 1);
-	if (q->ring != NULL)
-		others += sc->gq_users - 1;
-	else if (!q->gfx)
-		others += sc->gq_owner != NULL ? 1 : 0;
+	for (waited = 0; sc->excl && sc->excl_n != 0 && sc->excl_owner !=
+	    owner && waited < RDNA2_EXCL_WAIT_MS; waited += 20)
+		(void)mtx_sleep(&sc->excl_n, &sc->hq_mtx, 0, "rdna2ex",
+		    MAX(1, hz / 50));
+	if (sc->excl && sc->excl_n != 0 && sc->excl_owner != owner) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EUSERS);
+	}
+	*handover = sc->excl_n == 0;
+	sc->excl_owner = owner;
+	sc->excl_n++;
+	q->owner = owner;
+	q->held = true;
 	mtx_unlock(&sc->hq_mtx);
-	if (others != 0)
+	return (0);
+}
+
+/* Making the HQD clears the struct: the hold goes back on it. */
+static void
+fe_q_rehold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner)
+{
+	mtx_lock(&sc->hq_mtx);
+	q->owner = owner;
+	q->held = true;
+	mtx_unlock(&sc->hq_mtx);
+}
+
+static void
+fe_q_release(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	mtx_lock(&sc->hq_mtx);
+	if (q->held) {
+		q->held = false;
+		if (--sc->excl_n == 0)
+			wakeup(&sc->excl_n);
+	}
+	mtx_unlock(&sc->hq_mtx);
+}
+
+/* After a handover: clean the cores from the new queue (its ring if virtual). */
+static int
+fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
+{
+	if (!handover)
 		return (0);
 	return (rdna2_clean_run(sc, q->ring != NULL ? q->ring : q) != 0 ?
 	    EIO : 0);
@@ -811,12 +857,17 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q)
 
 static void *
 fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    int *err)
+    uint64_t owner, int *err)
 {
 	struct rdna2_hq *q;
+	bool handover;
 	u_int slot;
 
 	q = malloc(sizeof(*q), M_RDNA2FE, M_WAITOK | M_ZERO);
+	if ((*err = fe_q_hold(sc, q, owner, &handover)) != 0) {
+		free(q, M_RDNA2FE);
+		return (NULL);
+	}
 	if (gfx) {
 		if (!sc->gfx_offer)
 			*err = EINVAL;
@@ -824,12 +875,14 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			*err = fe_vq_new(sc, q);
 		else
 			*err = rdna2_hq_create_gfx(sc, q);
+		fe_q_rehold(sc, q, owner);
 		if (*err != 0) {
+			fe_q_release(sc, q);
 			free(q, M_RDNA2FE);
 			return (NULL);
 		}
 		fe_q_blame(sc, q, blame, uid);
-		if ((*err = fe_q_clean(sc, q)) != 0) {
+		if ((*err = fe_q_clean(sc, q, handover)) != 0) {
 			fe_q_free(sc, q);
 			return (NULL);
 		}
@@ -842,6 +895,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			break;
 	if (slot == RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES) {
 		mtx_unlock(&sc->hq_mtx);
+		fe_q_release(sc, q);
 		free(q, M_RDNA2FE);
 		*err = EBUSY;
 		return (NULL);
@@ -851,12 +905,13 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	/* Spread over the pipes: slot k is pipe k % 4, queue k / 4. */
 	*err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
+	fe_q_rehold(sc, q, owner);
 	if (*err != 0) {
 		fe_q_free(sc, q);
 		return (NULL);
 	}
 	fe_q_blame(sc, q, blame, uid);
-	if ((*err = fe_q_clean(sc, q)) != 0) {
+	if ((*err = fe_q_clean(sc, q, handover)) != 0) {
 		fe_q_free(sc, q);
 		return (NULL);
 	}
@@ -881,10 +936,12 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 
 	if (q->ring != NULL) {
 		fe_vq_stop(sc, q);
+		fe_q_release(sc, q);	/* its work landed or its waves are gone */
 		free(q, M_RDNA2FE);
 		return;
 	}
 	rdna2_hq_stop(sc, q);
+	fe_q_release(sc, q);
 	/* Stopped: the CP no longer reads its pages. */
 	rdna2_hq_free(q);
 	if (!q->gfx) {
@@ -1374,7 +1431,7 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 
 void *
 rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    int *err)
+    uint64_t owner, int *err)
 {
 	void *r = NULL;
 
@@ -1386,7 +1443,7 @@ rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	else if ((*err = rdna2_hq_kiq_ensure(sc)) != 0)
 		*err = EIO;	/* no GL2 flushes: no client queues */
 	else
-		r = fe_q_new(sc, gfx, blame, uid, err);
+		r = fe_q_new(sc, gfx, blame, uid, owner, err);
 	FE_UNGATE(sc);
 	return (r);
 }

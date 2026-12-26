@@ -149,6 +149,13 @@ struct rdna2_softc {
 	 * (gq_users); gq_making while it is made. hq_mtx.
 	 */
 	bool			gq_share;
+	/*
+	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
+	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
+	 */
+	bool			excl;
+	uint64_t		excl_owner;
+	u_int			excl_n;
 	bool			gq_making;
 	struct rdna2_hq		*gq_ring;
 	u_int			gq_users;
@@ -377,6 +384,8 @@ struct rdna2_hq {
 	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
 	 */
 	struct rdna2_hq	*ring;
+	uint64_t	owner;		/* rdna2_fe_q_new's; held: counted in excl_n */
+	bool		held;
 	bool		kiq;
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;

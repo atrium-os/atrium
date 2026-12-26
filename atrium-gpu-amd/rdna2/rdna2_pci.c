@@ -606,9 +606,18 @@ rdna2_attach(device_t dev)
 	{
 		int share = 0;
 
+		int excl = 1;
+
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.gfx_share", &share);
 		sc->gq_share = share != 0;
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.excl", &excl);
+		sc->excl = excl != 0;
 	}
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "excl", CTLFLAG_RW | CTLFLAG_MPSAFE, &sc->excl, 0,
+	    "1 (the default): one owner's shader queues at a time, the cleaner "
+	    "between owners; 0 lets owners share, and leftovers may cross");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfx_share", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,

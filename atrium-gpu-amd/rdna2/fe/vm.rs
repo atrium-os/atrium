@@ -123,6 +123,9 @@ pub struct Vm {
     deferred: SxLock<Deferred>,
     /// On the minting client's account, if any; queues made on this VM charge it too.
     charge: Charge,
+    /// Who holds the shader cores while this VM's queues live (rdna2_fe_q_new): a
+    /// minted client's jail and person, else the process that made the VM.
+    pub owner: u64,
     _count: ObjCount,
 }
 
@@ -185,6 +188,10 @@ impl Vm {
 /// VM_CREATE: a new VM fd.
 pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
     let charge = Charge::take(acct, Cost { bytes: 0, queues: 0, vms: 1, objs: 1 })?;
+    // SAFETY: reads the current process's id.
+    let owner = acct.map_or(unsafe { sys::rdna2_fe_cur_pid() } as u64, |a| {
+        1u64 << 63 | (a.blame as u32 as u64) << 32 | a.uid as u64
+    });
     let mut err: c_int = 0;
     // SAFETY: plain call; NULL with err set on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_vm_new(dev.raw(), &mut err) })
@@ -208,6 +215,7 @@ pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
             busy: AtomicU32::new(0),
             deferred: SxLock::new(Deferred::new()),
             charge,
+            owner,
             _count: ObjCount::new(dev, sys::RDNA2_FE_VM as u32),
         },
         M_WAITOK,

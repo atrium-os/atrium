@@ -568,8 +568,18 @@ concurrent(int ms)
 		return;
 	}
 	close(pfd[0]);
-	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
 		r = errno;
+		cl_close(&b);
+		if (r == EUSERS) {
+			/* One owner at a time: B may not run beside the other. */
+			(void)waitpid(child, &status, 0);
+			close(mfd[0]);
+			check(1, what, "refused, EUSERS: one owner on the device "
+			    "at a time");
+			return;
+		}
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (r == 0) {
 		clock_gettime(CLOCK_MONOTONIC, &t);
