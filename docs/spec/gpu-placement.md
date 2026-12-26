@@ -1,6 +1,7 @@
 # GPU placement: which GPU an app draws on
 
-> **Status:** proposed 2026-12-26, for review. Nothing here is built. Today
+> **Status:** proposed 2026-12-26, for review; §6 (reserving a GPU, at the
+> owner's request) added the same day. Nothing here is built. Today
 > the GPU broker (`aqueduct-gpu-host --transport broker`) chooses once, at
 > start, between the GPUs it has proven (`PROVEN_GPUS`: the gfx1036 iGPU)
 > and the CPU executor, and never moves a client
@@ -63,8 +64,9 @@ The broker places a client once, when its session opens (the first
 `OP_GPU_HANDSHAKE` on its door). It never moves a running session: moving
 means rebuilding every buffer, image, pipeline and in-flight fence on the
 other GPU. A placement that has become wrong (the power source changed, the
-window moved to another display) takes effect for the app's next session;
-§6 says when the OS may ask an app to start one.
+window moved to another display) takes effect for the app's next session.
+The one exception is a person reserving a GPU (§6), where relocatable
+sessions move while they run.
 
 ### 3.1 Inputs, in order
 
@@ -138,15 +140,112 @@ fd from another device (`EXDEV`). The copy needs memory both can reach:
    rails are shared with the CPU, so the saving is measured at the wall or
    from the dGPU's SMU.
 4. A per-window output query from `forum-wm` to the broker.
+5. For §6: the reserve/release control socket, the drain states in the
+   broker, executor replay of a session's object graph on another GPU, a
+   pager page swap for direct mappings, and a test that drains a GPU with a
+   relocatable session drawing and a non-relocatable one open, then hands it
+   to vfio and back with no reset and no lost frame beyond the pause.
 
-## 6. Open questions
+## 6. Explicit control: reserving a GPU
+
+A person can take a GPU away from the desktop on purpose and give it back,
+for example to pass it through to a VM by VFIO (as girivs-ubuntu does with
+the iGPU today), to update its firmware, or to run a benchmark on it alone.
+This is the one case where the OS moves running sessions from one GPU to
+another while they run.
+
+### 6.1 The controls
+
+- `atrium gpu reserve <gpu> [--for <reason>]` and `atrium gpu release
+  <gpu>`, and the same in Curia's settings. Only the person at the seat (or
+  root) may reserve; the call goes to the broker through a control socket
+  that no app jail can reach.
+- `atrium gpu status` lists each GPU's state (`in use`, `draining`,
+  `reserved`, `free`), its sessions by app, and for a draining GPU what each
+  remaining session is waiting on.
+- A reservation is kept across reboots until released, so a GPU marked for
+  passthrough never comes up on the desktop first. At boot such a GPU's
+  driver does not attach, and it is handed to `vfio`/`ppt` at once.
+
+### 6.2 Draining a GPU
+
+A reservation drains the GPU before anything detaches it:
+
+1. The broker places no new session on it (§3 treats it as absent).
+2. Each running session on it is moved or waited for (§6.3). The display
+   moves first: if the GPU scans out a connector, Fresco moves its scanout
+   to the other GPU's output, or, when that connector is the only display,
+   the reservation is refused with that reason.
+3. When it holds no session, no scanout, no pending work and no exported
+   buffer, the driver detaches it cleanly: the queues are unmapped, the
+   firmware is told (PSP rings destroyed, SMU mode-2 reset on AMD, as the
+   rdna2 module's detach does today), and only then is the PCI function
+   handed to `vfio`/`ppt`.
+4. The reservation reports `reserved` and the VM may start.
+
+Nothing in this path resets a GPU under a running session or yanks a
+function that still has work on it. If a step fails (a session will not
+move, the detach reports an error), the GPU stays `draining` and the
+person sees why; the drain can be cancelled, which puts the GPU back in
+service with the sessions it still holds.
+
+`release` runs the other way: the VM must have stopped and given the
+function back; the driver attaches, the GPU passes its own isolation checks
+again (the same probe the broker runs at start), and the broker may place
+new sessions on it. Sessions are not moved back on their own.
+
+### 6.3 Moving a running session
+
+A session can move while it runs because the app never touches the GPU:
+every object it has is an id in its executor, which holds the whole object
+graph and how it was made. Moving is the executor replaying that graph on
+the other GPU:
+
+1. **Quiesce.** The executor stops taking submissions from the client (they
+   queue, bounded), waits for every fence the session has in flight, and
+   reads back the contents of every buffer and image that could hold data
+   (the shadow copies it keeps for host-visible memory already do this).
+2. **Rebuild.** On a minted descriptor for the target GPU it creates the
+   same memory, buffers, images, views and samplers under the same ids,
+   uploads their contents, and recompiles every pipeline from the SPIR-V
+   it kept, for the target's ISA. Buffer device addresses and acceleration
+   structures keep their addresses: the executor allocates them at the same
+   VAs in the new VM (it owns the address space layout), or the session is
+   not movable.
+3. **Resume.** Timeline and fence values carry over; queued submissions run
+   on the new GPU. Shared surfaces (the app's window buffers in Fresco) are
+   exported again and Fresco swaps its imports at a frame boundary. Direct
+   mappings (map fds) are the one thing the app holds itself: the executor
+   copies the old pages to the new BO and the app's mapping is moved under
+   it (the kernel swaps the pager's pages while the session is quiesced), or
+   the session is not movable.
+4. **Free** the old GPU's objects.
+
+The app sees a pause of a few frames. A session is movable only if:
+
+- its manifest says `gpu.relocatable = true` (the compositor, browser
+  engines and ordinary apps; not a game unless it opts in),
+- every feature, format and limit it was promised at `vkCreateDevice` holds
+  on the target. Relocatable sessions are offered only the features both
+  GPUs have, so this always holds for them;
+- everything it holds fits the target's memory.
+
+A session that is not movable (a game on the dGPU) is waited for: the
+drain reports "waiting for <app> to end" and proceeds when its session
+closes. The OS never kills it or loses its device to free the GPU; the
+person may quit the app themselves. A reservation may carry a deadline
+after which the person is asked again, never one after which the app is
+stopped.
+
+## 7. Open questions
 
 - Should the OS ask an app to start a new session when its placement goes
-  stale (on battery, a game left Game Mode)? A Vulkan app can be told
-  `VK_ERROR_DEVICE_LOST` and recreate its device, but most treat that as a
-  crash. Proposed: never for a game; only for apps whose manifest says they
-  recreate their device cleanly (`gpu.relocatable = true`), such as the
-  browser engine and the compositor.
+  stale (on battery, a game left Game Mode)? Proposed: moving a relocatable
+  session (§6.3) for this as well, never a game, and only when the saving
+  is measured to be worth the pause.
+- How long a quiesce may take before the drain reports a session as stuck,
+  and whether a stuck move rolls back (the old objects are freed only after
+  the new ones run, so it can).
 - Video decode: the decoder on the GPU that drives the display avoids the
   copy; a video app's hint might name the decoder rather than power.
 - A person's override, per app, in Curia's settings, as on Windows.
