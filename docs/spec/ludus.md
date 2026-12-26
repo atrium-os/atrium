@@ -2107,6 +2107,141 @@ Limits of this step, on purpose:
   from a scene file, a game makes them.
 - An emitter stops ageing at a million seconds.
 
+### 9.20 M5, step 6 as built: a game's own surface stage
+
+A title may say how one of its materials answers light. It writes one
+GLSL function; the cooker compiles it into the system's own fragment
+stage and puts the result in the title's bundle; the worker admits the
+module by reading every instruction of it, and draws the models of that
+material with it. Nothing else of the frame is the title's: the vertex
+stage, the shadow pass, depth, visibility and the picture's encoding
+stay the system's.
+
+**What the title writes.** A file beside its scene with
+
+```glsl
+vec3 surface(Surface s, vec4 own[4]);
+```
+
+where `Surface` is `{ vec3 base; vec3 normal; vec2 uv; vec3 light; }`:
+the material's colour times its texture, the unit normal in the scene,
+the texture coordinate, and the light arriving at the point (the sun
+where the shadow map lets it through, and the environment). It returns
+the colour leaving towards the eye, in the scene's linear units. `own`
+is sixteen numbers of the title's choosing. There is no time among the
+inputs (the design had one): a game that wants a clock puts it in one
+of its numbers. A material names the function in the scene file, as
+`"extras": {"ludus": {"stage": "toon.surface.glsl", "own": [3, 1.2]}}`
+on the glTF material (numbers left out are zero).
+
+**The cooker** (`ludus-cook`) appends the function to the system's
+`scene.frag`, which it carries, and runs `glslangValidator` on the two
+with `-DSURFACE` (`Options::glslang` names the compiler; what it says of
+the title's lines it says by their own line numbers). It then runs the
+worker's admission check on the result, so that a function no worker
+would run is refused at cook time with the check's own name, stores the
+module in `assets/` by its SHA-256, and writes a look into the index:
+`Look { material, stage, own }`. The index says it has looks by a flag
+(4) and holds them after the models; an index without looks is written
+as it was, and a reader from before looks refuses the flag. A function
+may be 64 KiB of source. A material under a skin cannot have a look.
+
+**Admission** (`fresco_3d::admit_stage`; the worker runs it on the
+bytes it read from the title's own store, by hash, before any driver
+sees them). The module is SPIR-V 1.0, at most 64 KiB, one fragment
+entry point, GLSL.std.450 the only instruction set. Every instruction
+is on a list (arithmetic, comparisons, selects, vectors, matrices,
+composites, the sampling of the two textures the system binds,
+forward branches, calls, loads, stores); what is not on it refuses the
+module: discard, integer division, built-in variables and any branch
+that goes back are among what is refused. The
+only variables outside a function are the interface's, each checked by
+location or set and binding, type and size: the frame's block (at most
+128 bytes), the draw's constants (at most 128), the stage's own block
+(64 bytes, set 3 binding 0), the two inputs, the three outputs (all
+required), and the two samplers. A store goes only to a function's own
+variable or an output; an access chain is indexed by constants within
+its type and keeps its storage class; a pointer passed to a function
+points into the caller's own memory. There is no loop of any kind
+(the design allowed one with a constant bound; none is simpler to
+check, and `MAX_STAGE_WORK` then bounds the work exactly): every branch
+goes forward, no function calls itself by any path, and the
+instructions one pixel can run, calls counted through, are at most
+4,096 in at most 32 functions. A refusal travels to the game as the
+check's name ("stage: a loop").
+
+**Which titles.** The stage is title-private: it is read from the
+bundle the title was installed and signed with, and no title can name
+another's. The design said "admitted under the extension policy"; no
+policy lookup is made today, so every title that carries a stage that
+passes the checks may use it. That gate (which titles may bring code
+for the GPU at all) is open, and is the person's and the store's to
+set, not the worker's.
+
+**The scene.** `STAGE_ASSET` (0x1018) `{ hash, interface }` names a
+module; `interface` is the number of the system stage it was built
+into (`STAGE_INTERFACE`, 1 today), and a worker whose own differs
+refuses it as "stage: cooked for another interface", so a change to
+what `scene.frag` shares with a stage means cooking again. `STAGED`
+(0x1019) is a material: base colour, texture or none, a stage, and the
+sixteen numbers. Only a `MODEL` may name it; a batch or a skinned model
+that does is refused as unsupported. A scene holds at most 16 stages.
+Setting a `STAGED` record again with other numbers is how a look
+changes: 64 bytes to the device and no pipeline made.
+
+**The renderer** makes one pipeline a module (the system's vertex stage
+with the title's fragment stage; at most 64 kept), one 64-byte uniform
+buffer a staged material bound at set 3, and draws a staged model as it
+draws any model. The shadow pass, the visibility target and the shown
+target are written by the system's code around the call, which the
+title's function cannot reach.
+
+**The reference** cannot run SPIR-V. `shaded_at` answers "unsupported"
+for a scene with a staged placement; `shaded_as` takes a Rust closure
+that stands for the stage and is given the same four inputs. A test
+writes the stage twice, in GLSL and in Rust, and compares. `frame_at`
+(visibility) ignores stages, as they cannot change what is seen.
+
+**The game** (`ludus`). A level's looks become staged materials when it
+opens, and each model of such a material gets a `Look` component whose
+`own` numbers a system may change; a frame in which they changed sends
+them and nothing else. `Game::restage(entity, hash, base, own)` puts a
+stage on a drawn model at run time. A stage the title's store lacks, or
+one the worker does not admit, ends the game at its next frame with the
+refusal's name. Models that share a level material share its look.
+
+**Checks.** `ludus-m1-check.sh` item "a game's own surface stage is
+admitted only within its interface, and a ball drawn by a toon stage is
+the stage written again" (22 items): hand-assembled modules for each
+refusal, the real toon module admitted (1,732 words), the system's
+particle stage and a vertex stage refused; a lit, shadowed ball drawn
+by the toon stage against its Rust twin, 1 of 78,896 ball pixels
+differing on llvmpipe, the wall beside it identical to the frame
+without a stage, the same frame again uploading nothing and other
+numbers uploading 64 bytes; two plants in the renderer (numbers
+shifted by one; the system's stage used) each fail it.
+`ludus-m2-check.sh` item "a material's surface function cooks to a
+stage a worker admits, a look set by the game is the stage set by
+hand, and the yard's toon ball costs no step a byte" (20 items): the
+cooker's refusals by name (a mistake reported at its own line, a loop,
+a discard, a sampler of its own, seventeen numbers, a path outside the
+scene's directory, no compiler); a look set through the game against
+the stage set by hand, 0 pixels differing, a frame with new numbers
+under 300 bytes on the channel; the yard cooked with `--toon` playing
+the same play as the plain yard with the same bytes a step.
+
+**Limits, said plainly.**
+
+- No loops, no discard, no textures of its own, no vertex movement, no
+  depth, no transparency.
+- Plain models only: not a batch's rows, not a skinned model.
+- A stage is compiled by the driver when its first frame is drawn, so
+  that frame is late by a shader compile.
+- The cooker's copy of `scene.frag` and the worker's must be of one
+  interface number; nothing but that number ties them.
+- Not run on a GPU yet, nor on our driver's CPU backend, as this is
+  written.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
