@@ -1717,9 +1717,10 @@ Limits of this step, on purpose:
   kernel's (§9.14).
 - A row cannot be removed, only moved or the whole batch replaced.
 - A batch has no texture coordinates of its own per row and one material.
-- On Atrium's own driver, the iGPU has run it and the CPU backend has
-  not: that backend fails step 1's picture test on the visibility number
-  (§9.15), which this step uses the same way.
+- On Atrium's own driver both have run it: the iGPU below, and the CPU
+  backend once it honoured `flat` on a varying (main `b7433b634`;
+  `ludus-cpu-driver-check.sh` 6 of 6 on 2026-12-26, with M1 18 of 18 and
+  M2 18 of 18 on `atrium-vk-icd (software:2)`).
 
 On the iGPU through our own driver (guest run igpu-29, 2026-12-26, branch
 `8f19127`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`): the
@@ -1827,11 +1828,12 @@ Limits of this step, on purpose:
 - Normals are not skinned because nothing reads vertex normals yet; the
   lighting is from the drawn surface.
 - A skinned mesh is not a batch: one draw a character.
-- Not yet run on Atrium's own driver. Its CPU backend draws the skinned
-  strip in the right place and the wrong colour: a uniform block at set
-  2 in the vertex stage replaces the fragment stage's block at set 0
-  there (with the CPU renderer's thread; not worked around here). The
-  iGPU has not been tried.
+- On Atrium's own driver it has run on the CPU backend only
+  (`ludus-cpu-driver-check.sh` 6 of 6 on 2026-12-26, the skinned strip
+  and the jointed arm among M1's 18 items), after that backend learned
+  to tell uniform blocks apart by set (main `b7433b634`; before, the
+  joints at set 2 replaced the fragment stage's block at set 0 and the
+  strip came out the wrong colour). The iGPU has not been tried.
 
 ### 9.18 M5, step 4 as built: animation
 
