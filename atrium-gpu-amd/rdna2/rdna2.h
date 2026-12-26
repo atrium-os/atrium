@@ -340,8 +340,9 @@ struct rdna2_softc {
 #define RDNA2_INJECT_CLEAN_OVER	0x400
 /* The cleaner waits for a wave that never comes: its fence times out. */
 #define RDNA2_INJECT_CLEAN_HANG	0x800
-/* The cleaner runs on the new graphics queue's own ring (the old way), to
- * show why it does not fit there: the counts at its timeout. */
+/* A diagnostic only: the cleaner on the new graphics queue's own ring. No
+ * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
+ * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
 #define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3

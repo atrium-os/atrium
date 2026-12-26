@@ -158,7 +158,8 @@ reading them. Two ways, checked in this order:
   64", run igpu-20261226T162710Z-gfxleft), so it is not the graphics
   pipe holding part of the cores back. Why the ME starts none of this
   VMID 0 dispatch (clients' compute IBs on the graphics ring do run) is
-  open, and no longer in the way. LDS and the register files belong to the CU and both pipes share
+  open, and no longer in the way. The inject is a diagnostic only:
+  find out why before anyone moves the cleaner back to that ring. LDS and the register files belong to the CU and both pipes share
   them, so a clean from the MEC covers a graphics queue's next owner too.
 - Order: the clean IB starts with a WAIT_REG_MEM on the graphics ring's
   last fence when that ring runs on across owners (gfx_share). The new

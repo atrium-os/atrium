@@ -10,6 +10,8 @@ Usage: python3 -I gen_si_leftover_gfx.py > si_leftover_gfx_gfx1036.h
        exports pos0 and param0..31, every channel the marker.
   gvr: the same triangle, one parameter (0), no other VGPR written.
   gpw: PS, 256 VGPRs: v2..v255 = s0 (the marker); its id; mrt0.
+  gpa: reads all 32 interpolants (SPI puts them in its LDS), then gpw.
+  gpl: gpw, and 32 KiB of its LDS (EXTRA_LDS_SIZE) the marker too.
   gpr: PS, 256 VGPRs: its id, then v2..v255 as they came (never written).
   gpp: PS: m0 = the primitive mask (s4); v2..v129 = attr0..31 .xyzw (P0,
        v_interp_mov_f32) whatever SPI_PS_INPUT_CNTL names; its id; them.
@@ -76,6 +78,25 @@ SLOT = '''	v_mbcnt_lo_u32_b32 v1, exec_lo, 0
 	s_mov_b32 exec_lo, s6
 '''
 
+# 32 KiB of the PS's LDS (SPI_SHADER_PGM_RSRC2_PS.EXTRA_LDS_SIZE 64, in
+# 512-byte units) = the marker: ds_write_b128 of v[2:5], 512 bytes a pass.
+LDS_FILL = '''	v_mbcnt_lo_u32_b32 v0, -1, 0
+	v_lshlrev_b32 v0, 4, v0
+	s_mov_b32 s9, 64
+4:
+	ds_write_b128 v0, v[2:5]
+	v_add_nc_u32 v0, 0x200, v0
+	s_sub_u32 s9, s9, 1
+	s_cmp_lg_u32 s9, 0
+	s_cbranch_scc1 4b
+	s_waitcnt lgkmcnt(0)
+'''
+
+# m0 = the primitive mask (s4); v2..v129 = attr0..31 .xyzw (P0).
+INTERP = '\ts_mov_b32 m0, s4\n' + ''.join(
+    '\tv_interp_mov_f32 v%d, p0, attr%d.%s\n' % (2 + 4 * a + c, a, 'xyzw'[c])
+    for a in range(32) for c in range(4))
+
 
 def store(first, n):
     o = '''	s_cmp_ge_u32 s7, s0
@@ -105,11 +126,15 @@ SHADERS = {
     'gpw': ''.join('\tv_mov_b32 v%d, s0\n' % k for k in range(2, 256)) +
            SLOT + '\ts_waitcnt vmcnt(0)\n\texp mrt0 v2, v2, v2, v2 done vm\n'
            '\ts_endpgm\n',
+    'gpa': INTERP + ''.join('\tv_mov_b32 v%d, s0\n' % k
+                            for k in range(2, 256)) + SLOT +
+           '\ts_waitcnt vmcnt(0)\n\texp mrt0 v2, v2, v2, v2 done vm\n'
+           '\ts_endpgm\n',
+    'gpl': ''.join('\tv_mov_b32 v%d, s0\n' % k for k in range(2, 256)) +
+           LDS_FILL + SLOT + '\ts_waitcnt vmcnt(0)\n'
+           '\texp mrt0 v2, v2, v2, v2 done vm\n\ts_endpgm\n',
     'gpr': SLOT + store(2, 254),
-    'gpp': '\ts_mov_b32 m0, s4\n' + ''.join(
-        '\tv_interp_mov_f32 v%d, p0, attr%d.%s\n' % (2 + 4 * a + c, a,
-                                                     'xyzw'[c])
-        for a in range(32) for c in range(4)) + SLOT + store(2, 128),
+    'gpp': INTERP + SLOT + store(2, 128),
 }
 
 

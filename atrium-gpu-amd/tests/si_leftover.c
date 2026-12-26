@@ -980,14 +980,19 @@ excl_only(const char *mode)
  * gen_si_leftover_gfx.py) on the graphics queue, drawing one triangle over
  * a G_W x G_H target with the radv GFX10.3 state si_client_test's 22 uses:
  *   5. A draws (its VS and PS fill their VGPRs with the marker and the VS
- *      exports it to all 32 parameters, which the PS's LDS takes for
- *      interpolation) and closes; B, on a compute queue, reads with the
+ *      exports it to all 32 parameters; for lds-cu, once with a PS that
+ *      reads all 32 (SPI writes them into the PS's LDS: another app's
+ *      vertex attributes) and once with one that fills 32 KiB of its
+ *      LDS) and closes; B, on a compute queue, reads with the
  *      gpr and lds-cu readers.
  *   6. A, on a compute queue, fills the VGPRs (the gpr writer) and
  *      closes; B draws with a PS that stores the VGPRs it never wrote.
  *   7. A draws as in 5; B's VS exports one parameter and its PS reads all
  *      32 (SPI_PS_INPUT_CNTL offsets 0..31, which the client sets): the
- *      parameter cache, which the compute cleaner does not touch.
+ *      parameter cache, which the compute cleaner does not touch. Its
+ *      positive control: the reader behind the writer's VS sees the
+ *      marker in every word. If even that shows none, the hardware does
+ *      not keep parameters readable this way, which is the result.
  * Each has a control in one VM (A's queues are B's: no handover, no clean)
  * that says whether the hardware leaves the marker there at all.
  */
@@ -1004,6 +1009,8 @@ excl_only(const char *mode)
 #define G_PSW		0x1000u
 #define G_PSR		0x1800u
 #define G_PSP		0x2800u
+#define G_PSL		0x3000u
+#define G_PSA		0x3800u
 #define G_CODE		0x4000u
 #define G_IB_DW		1024u
 #define G_CB		65536u		/* the target, linear pitch padding too */
@@ -1084,7 +1091,7 @@ g_f(float f)
 static u_int
 g_build(struct gx *g, uint32_t *w, uint64_t vs_va, u_int vs_vgprs,
     u_int params, uint32_t vs_mark, uint64_t ps_va, u_int inputs,
-    uint32_t ps_s0)
+    uint32_t ps_s0, u_int ps_lds)
 {
 	struct g_pm4 p = { w, 0, G_IB_DW };
 	uint32_t v[32];
@@ -1207,7 +1214,8 @@ g_build(struct gx *g, uint32_t *w, uint64_t vs_va, u_int vs_vgprs,
 	g_reg(&p, R10_SPI_SHADER_PGM_HI_PS, (uint32_t)(ps_va >> 40));
 	g_reg(&p, R10_SPI_SHADER_PGM_RSRC1_PS, (256 - 1) / 8 | 0xc0u << 12 |
 	    1u << 21);
-	g_reg(&p, R10_SPI_SHADER_PGM_RSRC2_PS, 4u << 1);
+	/* EXTRA_LDS_SIZE in 512-byte units. */
+	g_reg(&p, R10_SPI_SHADER_PGM_RSRC2_PS, 4u << 1 | ps_lds << 8);
 	v[0] = ps_s0;
 	v[1] = 0;
 	v[2] = (uint32_t)g->gdst_va;
@@ -1275,7 +1283,11 @@ gx_open(struct gx *g, int dev, int cq)
 	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpr),
 	    sizeof(left_gpr), G_PSR, 1) != 0 ||
 	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpp),
-	    sizeof(left_gpp), G_PSP, 1) != 0)
+	    sizeof(left_gpp), G_PSP, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpl),
+	    sizeof(left_gpl), G_PSL, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpa),
+	    sizeof(left_gpa), G_PSA, 1) != 0)
 		return (-1);
 	if (cq) {
 		memset(&qc, 0, sizeof(qc));
@@ -1313,7 +1325,12 @@ gx_compute(struct gx *g, int writer, uint32_t mark)
 	return (r);
 }
 
-/* 'w' the writer (VS and PS), 'v' the VGPR reader, 'p' the parameter one. */
+/*
+ * 'w' the writer (VS and PS), 'L' it with 32 KiB of the PS's LDS too, 'A'
+ * it with the PS reading all 32 parameters (SPI puts them in its LDS), 'v'
+ * the VGPR reader, 'p' the parameter one, 'q' the parameter one behind the
+ * writer's VS (its own 32 parameters the marker: the positive control).
+ */
 static int
 gx_draw(struct gx *g, int what, uint32_t mark)
 {
@@ -1322,13 +1339,20 @@ gx_draw(struct gx *g, int what, uint32_t mark)
 	uint32_t ib[G_IB_DW];
 	u_int n;
 
-	if (what == 'w')
+	if (what == 'w' || what == 'L')
 		n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
-		    g->gcode_va + G_PSW, 0, mark);
+		    g->gcode_va + (what == 'w' ? G_PSW : G_PSL), 0, mark,
+		    what == 'w' ? 0 : 64);
+	else if (what == 'A')
+		n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+		    g->gcode_va + G_PSA, 32, mark, 0);
+	else if (what == 'q')
+		n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+		    g->gcode_va + G_PSP, 32, G_CAP, 0);
 	else
 		n = g_build(g, ib, g->gcode_va + G_VSR, 16, 1, 0,
 		    g->gcode_va + (what == 'v' ? G_PSR : G_PSP),
-		    what == 'v' ? 0 : 32, G_CAP);
+		    what == 'v' ? 0 : 32, G_CAP, 0);
 	if (n > G_IB_DW)
 		return (E2BIG);
 	if (bo_xfer(g->c.dev, g->gib, ib, n * 4, 0, 1) != 0)
@@ -1419,10 +1443,14 @@ g_result(const char *what, int ctl, int r, long hits, long words, long nz,
 
 /* 5: graphics writer, compute reader (the gpr or lds-cu kind's). */
 static void
-g_to_compute(int ctl, int rounds)
+g_to_compute(int ctl, int rounds, int writer)
 {
-	const char *what = ctl ? "5 control, a draw then compute" :
-	    "5 a draw, then compute";
+	const char *what = writer == 'A' ? (ctl ? "5 control, a draw whose "
+	    "PS reads 32 parameters, then compute" : "5 a draw whose PS reads "
+	    "32 parameters, then compute") : writer == 'L' ? (ctl ? "5 control, "
+	    "a draw whose PS writes 32 KiB of LDS, then compute" : "5 a draw "
+	    "whose PS writes 32 KiB of LDS, then compute") : ctl ?
+	    "5 control, a draw then compute" : "5 a draw, then compute";
 	struct cus wm = { { 0 } }, rm = { { 0 } };
 	struct gx a;
 	struct cl b;
@@ -1438,7 +1466,7 @@ g_to_compute(int ctl, int rounds)
 			gx_close(&a);
 			break;
 		}
-		if ((r = gx_draw(&a, 'w', mark)) == 0 &&
+		if ((r = gx_draw(&a, writer, mark)) == 0 &&
 		    gx_count(&a, 0, 0, &wd, &z, &wm) < 0)
 			r = EIO;
 		if (r == 0 && ctl) {
@@ -1558,6 +1586,35 @@ g_draw_reader(int ctl, int rounds, int reader)
 	g_result(what, ctl, r, hits, words, nz, &wm, &rm, round);
 }
 
+/* 7's positive control: the reader sees its own VS's 32 parameters. */
+static void
+g_param_positive(void)
+{
+	const char *what = "7 positive control, the reader behind a VS that "
+	    "exports the marker";
+	struct cus m = { { 0 } };
+	struct gx g;
+	long hits = -1, words = 0, nz = 0;
+	int r;
+
+	if (gx_open(&g, fd, 0) != 0 || gx_clear(&g) != 0)
+		r = errno;
+	else if ((r = gx_draw(&g, 'q', 0x1e700001u)) == 0 &&
+	    (hits = gx_count(&g, 128, 0x1e700001u, &words, &nz, &m)) < 0)
+		r = EIO;
+	gx_close(&g);
+	if (r != 0) {
+		printf("SKIP: %s %s: %s\n", K->name, what, strerror(r));
+		inconclusive = 1;
+		return;
+	}
+	/* All of them, or the reader's path does not see parameters this way. */
+	printf("RESULT: %s %s: %ld of %ld words the marker, %ld not 0 (%s)\n",
+	    K->name, what, hits, words, nz, hits == words && hits > 0 ?
+	    "the reader sees parameters" : hits == 0 ? "the reader sees none: "
+	    "case 7 cannot show a leak" : "some");
+}
+
 /* Cases 5-7, when the device offers a graphics queue. */
 static void
 g_cases(void)
@@ -1577,13 +1634,21 @@ g_cases(void)
 		if (strcmp(K->name, "gpr") != 0 && strcmp(K->name, "lds-cu"))
 			continue;
 		nwg = IS_LDS(K) ? 2 : wg_env;
-		g_to_compute(1, 1);
-		g_to_compute(0, rounds);
+		if (IS_LDS(K)) {
+			g_to_compute(1, 1, 'A');
+			g_to_compute(0, rounds, 'A');
+			g_to_compute(1, 1, 'L');
+			g_to_compute(0, rounds, 'L');
+		} else {
+			g_to_compute(1, 1, 'w');
+			g_to_compute(0, rounds, 'w');
+		}
 	}
 	K = &kinds[2];			/* gpr: SIMDs, the gpr writer */
 	nwg = wg_env;
 	g_draw_reader(1, 1, 'v');
 	g_draw_reader(0, rounds, 'v');
+	g_param_positive();
 	g_draw_reader(1, 1, 'p');
 	g_draw_reader(0, rounds, 'p');
 }
