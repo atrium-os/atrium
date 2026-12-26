@@ -2364,6 +2364,17 @@ light, plus the environment. It is written once in Rust in `fresco-3d`
 (the contract) and once in GLSL; fixtures compare the two within the
 published tolerance, per light kind and at grazing angles.
 
+The formula is not exact about energy, and that is kept on purpose. glTF
+weighs the scattered part by one less the Fresnel term at the half way
+vector, which leaves it nearly whole while the mirrored lobe is added: a
+white dielectric returns up to 1.08 of the light reaching it at 80
+degrees from its normal at roughness 0.5 and 1.22 at roughness 0.3 (a
+white metal never more than 1). `fresco_3d::shade`'s tests pin those
+figures. With one pass and no light fed back the gain is bounded and
+harmless; **a step that follows light past its first bounce (reflections,
+global illumination) must revisit it**, since a surface returning more
+than it receives makes light there.
+
 **The three choices.**
 
 - **D12, the environment's part in a shiny surface.** With only a
