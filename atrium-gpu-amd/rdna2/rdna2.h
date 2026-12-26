@@ -340,6 +340,9 @@ struct rdna2_softc {
 #define RDNA2_INJECT_CLEAN_OVER	0x400
 /* The cleaner waits for a wave that never comes: its fence times out. */
 #define RDNA2_INJECT_CLEAN_HANG	0x800
+/* The cleaner runs on the new graphics queue's own ring (the old way), to
+ * show why it does not fit there: the counts at its timeout. */
+#define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -445,6 +448,9 @@ void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
 void	rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
+int	rdna2_clean_handover(struct rdna2_softc *sc);
+bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);
 #define RDNA2_NO_UID	0xffffffffu
 /* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */

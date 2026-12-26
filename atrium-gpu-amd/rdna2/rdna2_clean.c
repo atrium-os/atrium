@@ -18,7 +18,11 @@
  *      waves) with 8 VGPRs: 16 waves a SIMD, every wave slot, each zeroing
  *      s0..s105, VCC and M0.
  *
- * The fence after them is an end-of-pipe RELEASE_MEM (rdna2_hq.c hq_put).
+ * It runs on a kernel compute queue of its own (rdna2_clean_handover),
+ * after a WAIT_REG_MEM on the graphics ring's last fence when that ring
+ * runs on across owners. The fence after it is an end-of-pipe RELEASE_MEM
+ * (rdna2_hq.c hq_put), waited for before the new owner's queue is handed
+ * back, so the new owner's first job follows it.
  * A counter short of its waves means they did not all fit at once (the
  * device is not the shape above, or another client's waves held slots):
  * the clean fails, EIO. It runs only when no other client queue is live
@@ -187,7 +191,8 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	sbintime_t t0 = getsbinuptime();
 	u_int ms;
 	volatile uint32_t *cnt;
-	uint32_t seq;
+	uint64_t gva;
+	uint32_t seq, gseq;
 	int err;
 
 	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) != 0)
@@ -201,8 +206,28 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	cnt[0] = 0;
 	cnt[1] = 0;
 	wmb();
-	ib.n = ACQUIRE_MEM_DW;
-	rdna2_pkt_acquire_all(ib.w);	/* no cached line of the counters */
+	/*
+	 * The graphics ring's last fence first: the last owner's graphics
+	 * work is all done before the clean starts. Stopped queues have
+	 * none; the shared ring (gfx_share) runs on across owners.
+	 */
+	mtx_lock(&sc->hq_mtx);
+	if (!q->gfx && q->ring == NULL &&
+	    rdna2_hq_fence(sc, sc->gq_ring, &gva, &gseq)) {
+		ib_put(&ib, PACKET3(PACKET3_WAIT_REG_MEM, 5));
+		ib_put(&ib, 5u | 1u << 4);	/* >=, memory, ME */
+		ib_put(&ib, (uint32_t)gva);
+		ib_put(&ib, (uint32_t)(gva >> 32));
+		ib_put(&ib, gseq);
+		ib_put(&ib, ~0u);
+		ib_put(&ib, 4);
+	}
+	mtx_unlock(&sc->hq_mtx);
+	if (ib.n + ACQUIRE_MEM_DW <= nitems(ib.w)) {
+		rdna2_pkt_acquire_all(ib.w + ib.n);	/* no cached counter */
+		ib.n += ACQUIRE_MEM_DW;
+	} else
+		ib.over = true;
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART, CLEAN_RSRC1(32, 1),
 	    CLEAN_RSRC2(65536), 256, CLEAN_WG, CLEAN_CODE_GART +
 	    CLEAN_DATA_OFF, hang ? CLEAN_WAVES_A + 1 : CLEAN_WAVES_A,
@@ -228,8 +253,12 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	if ((err = rdna2_hq_submit(sc, q, ib.w, ib.n, &seq)) != 0 ||
 	    (err = rdna2_hq_wait(sc, q, seq, CLEAN_MS)) != 0) {
-		device_printf(sc->dev, "clean: the cleaner did not land (%d); "
-		    "the queue is not handed over\n", err);
+		rmb();
+		device_printf(sc->dev, "clean: the cleaner did not land (%d) on "
+		    "%s; waves in: %u of %u, then %u of %u; the queue is not "
+		    "handed over\n", err, q->gfx ? "the graphics ring" :
+		    "a kernel compute queue", cnt[0], CLEAN_WAVES_A, cnt[1],
+		    CLEAN_WAVES_B);
 		return (err);
 	}
 	rmb();
@@ -244,6 +273,53 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		sc->clean_ms_max = ms;
 	sc->cleans++;
 	return (0);
+}
+
+/*
+ * The handover's clean, on a kernel compute queue (VMID 0) made on a free
+ * MEC slot for it and stopped after: the graphics pipe keeps back part of
+ * the shader cores for itself, so there the waves do not all fit at once
+ * (run igpu-20261226T160451Z, and RDNA2_INJECT_CLEAN_ON_GQ to see it).
+ * LDS and the register files are the CU's, shared by both pipes, so this
+ * cleans for a graphics queue's next owner too. Exclusivity
+ * (rdna2_fe.c) means no other owner's waves are live.
+ */
+int
+rdna2_clean_handover(struct rdna2_softc *sc)
+{
+	const u_int n = RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES;
+	struct rdna2_hq *cq;
+	u_int slot;
+	int err;
+
+	mtx_lock(&sc->hq_mtx);
+	for (slot = 1; slot < n; slot++)
+		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0)
+			break;
+	if (slot == n) {
+		mtx_unlock(&sc->hq_mtx);
+		device_printf(sc->dev, "clean: no MEC slot free for the "
+		    "cleaner\n");
+		return (EBUSY);
+	}
+	sc->hq_slots |= 1u << slot;
+	mtx_unlock(&sc->hq_mtx);
+	cq = malloc(sizeof(*cq), M_DEVBUF, M_WAITOK | M_ZERO);
+	/* Slot k is pipe k % 4, queue k / 4, as rdna2_fe.c's. */
+	err = rdna2_hq_create(sc, cq, slot % RDNA2_HQ_PIPES,
+	    slot / RDNA2_HQ_PIPES);
+	if (err == 0)
+		err = rdna2_clean_run(sc, cq);
+	else
+		device_printf(sc->dev, "clean: the cleaner's queue was not made "
+		    "(%d)\n", err);
+	rdna2_hq_stop(sc, cq);		/* no-op when it was not made */
+	rdna2_hq_free(cq);
+	mtx_lock(&sc->hq_mtx);
+	sc->hq_slots &= ~(1u << slot);	/* hq_bad keeps it if it stuck */
+	mtx_unlock(&sc->hq_mtx);
+	free(cq, M_DEVBUF);
+	return (err);
 }
 
 void

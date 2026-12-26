@@ -923,7 +923,12 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 
 	if (!handover)
 		return (0);
-	if ((err = rdna2_clean_run(sc, q->ring != NULL ? q->ring : q)) == 0) {
+	if ((sc->inject & RDNA2_INJECT_CLEAN_ON_GQ) != 0 && (q->gfx ||
+	    q->ring != NULL))
+		err = rdna2_clean_run(sc, q->ring != NULL ? q->ring : q);
+	else
+		err = rdna2_clean_handover(sc);
+	if (err == 0) {
 		mtx_lock(&sc->hq_mtx);
 		sc->clean_owed = false;
 		for (i = 0; i < nitems(sc->clean_fault_ticks); i++)

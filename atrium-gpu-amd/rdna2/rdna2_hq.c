@@ -488,6 +488,23 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 }
 
 /*
+ * The address the queue's fences are written to and the last fence's
+ * number, for another queue to wait on; false when it is not live.
+ * hq_mtx held.
+ */
+bool
+rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
+    uint32_t *seq)
+{
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (q == NULL || !q->live)
+		return (false);
+	*va = hq_gart(q, HQ_WB) + WB_FENCE;
+	*seq = q->seq;
+	return (true);
+}
+
+/*
  * Queue `n` dwords and a fence after them; *seq gets the fence's number.
  * ENOSPC when the ring has no room (the caller waits on an earlier fence).
  */
