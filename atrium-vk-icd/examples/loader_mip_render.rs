@@ -179,11 +179,8 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
-        let most = cases
-            .iter()
-            .map(|c| texel_base(c, MIPS - 1, c.layers - 1) + 1)
-            .max()
-            .expect("cases");
+        // Every mip of every layer: the texels before a mip past the last.
+        let most = cases.iter().map(|c| texel_base(c, MIPS, 0)).max().expect("cases");
         let bytes = u64::from(most) * 4;
         let buf = dev
             .create_buffer(
