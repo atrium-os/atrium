@@ -26,7 +26,8 @@ ct() { n=$1; shift; env SI_SKIP=$SKIP SI_SKIPHANG=1 "$@" timeout ${T:-300} /root
   echo "-- $n: exit $R"; grep -a -E '^(PASS|FAIL|SKIP|INCONCLUSIVE): 9' /root/out/$n.txt; }
 # case 9 lines only: "PASS: 9c copy ..." etc.
 np() { grep -a -c -E "^PASS: $1" /root/out/$2.txt; }
-nf() { grep -a -c -E "^FAIL: 9" /root/out/$1.txt; }
+# The FAIL count, or "none" when no case-9 line passed at all (an empty or cut-short run is not "no FAIL").
+nf() { [ "$(grep -a -c -E "^PASS: 9" /root/out/$1.txt)" -gt 0 ] || { echo none; return; }; grep -a -c -E "^FAIL: 9" /root/out/$1.txt; }
 cp /root/mod-C.ko /boot/atrium/atrium_gpu_amd_rdna2.ko
 echo "module $(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko); si-client-test $(md5 -q /root/si-client-test); kernel $(uname -v | cut -c1-60)"
 ck "C the module" '[ "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" = "$(md5 -q /root/mod-C.ko)" ]'
@@ -66,6 +67,7 @@ ck "6 control 0x200000 (no range for a compute reset): the first hang reads DONE
 dmesg >> /root/out/dmesg-all.txt
 NW=$(grep -a -i -c -E 'lock order reversal|sleeping with|panic|failed to assert|mtx_assert' /root/out/dmesg-all.txt)
 grep -a -i -E 'lock order reversal|sleeping with|panic' /root/out/dmesg-all.txt | head -8
-ck "witness: no reversal, assert or panic" '[ "$NW" = 0 ]'
+NA=$(grep -a -c 'fe: client node' /root/out/dmesg-all.txt)
+ck "witness: no reversal, assert or panic, in a log that holds every attach" '[ "$NW" = 0 ] && [ "$NA" -ge 12 ]'
 echo "gate: $RAN of $GATE_N checks ran, $FAILS failed"; echo "next.sh done"
 [ "$RAN" = "$GATE_N" ] && [ "$FAILS" = 0 ]
