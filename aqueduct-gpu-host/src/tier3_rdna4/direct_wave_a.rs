@@ -177,10 +177,19 @@ pub(crate) fn rt_wave31_bvh_spill_enabled() -> bool {
 /// Env toggle for Wave 28 lazy large VRAM & staging sub-allocation slabs
 /// (`ATRIUM_RDNA4_WAVE28_SLAB_OPT`, default `1`).
 /// `ATRIUM_VK_DIRECT_MAP=1`: host-visible memory gets its own exportable BO
-/// that the app maps directly. Off by default.
+/// that the app maps directly. Off by default; `0` turns it off even where
+/// the bundle holds `direct-map`.
 pub(crate) fn direct_map_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATRIUM_VK_DIRECT_MAP").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("ATRIUM_VK_DIRECT_MAP").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        // A jailed process gets no environment: its bundle says yes by
+        // holding the file `direct-map` at its root (beside `bin/`).
+        _ => std::env::current_exe().ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("direct-map")))
+            .is_some_and(|mark| mark.is_file()),
+    })
 }
 
 pub(crate) fn wave28_large_slab_opt_enabled() -> bool {

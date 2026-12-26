@@ -21,6 +21,7 @@
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/ucred.h>
+#include <sys/jail.h>
 #include <sys/sx.h>
 #include <sys/taskqueue.h>
 
@@ -94,6 +95,13 @@ rdna2_fe_caller_opened_rw(void)
 
 	return (fp != NULL && (fp->f_flag & FWRITE) != 0 &&
 	    fp->f_cred->cr_ruid == curthread->td_ucred->cr_ruid);
+}
+
+/* The id of the current thread's jail; 0 outside every jail. */
+int32_t
+rdna2_fe_cur_jail(void)
+{
+	return (curthread->td_ucred->cr_prison->pr_id);
 }
 
 void *

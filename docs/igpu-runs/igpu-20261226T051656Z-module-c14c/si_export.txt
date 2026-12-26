@@ -1,0 +1,60 @@
+/dev/atrium-gpu0
+c14c773889d61f5c592ae2479007e193
+===== si_export (root on /dev/atrium-gpu0)
+ok: a BO without EXPORTABLE refuses BO_EXPORT_SHARE (EPERM)
+ok: a BO without EXPORTABLE refuses BO_EXPORT_MAP (EPERM)
+ok: an exportable BO starts zeroed
+ok: BO_EXPORT_MAP on an exportable BO
+ok: a map fd maps read and write
+ok: a map fd's mapping sees the BO's bytes
+ok: a write through the map fd reaches the BO
+ok: a map fd refuses PROT_EXEC
+ok: a BO fd passed into another jail maps nothing there (EPERM)
+ok: and still maps in the jail that made it
+ok: a map fd refuses BO_QUERY
+ok: a map fd refuses BO_EXPORT_SHARE
+ok: a map fd refuses BO_EXPORT_MAP
+ok: BO_EXPORT_SHARE on an exportable BO
+ok: a share fd maps read-only and sees the BO's bytes
+ok: a share fd refuses PROT_WRITE
+ok: a share fd refuses BO_QUERY
+ok: a share fd refuses BO_EXPORT_MAP
+ok: BO_IMPORT_SHARE
+ok: the import says BOQ_IMPORTED and the BO's size
+ok: the import refuses a writable VM_BIND2 (EACCES)
+ok: the import binds read-only
+ok: the import refuses BO_WRITE (EACCES)
+ok: the import reads the BO's bytes
+ok: the import refuses PROT_WRITE
+ok: the import maps read-only
+ok: the import refuses BO_EXPORT_SHARE (EPERM)
+ok: the import refuses BO_EXPORT_MAP (EPERM)
+ok: a second map-fd mapping
+ok: a map fd maps nothing once its BO's fd is closed (ENXIO)
+ok: the mapping holds the BO's bytes after every fd is closed
+ok: and stays writable
+PASS: 32 checks
+exit 0
+===== si_export lifetime
+ok: a BO without EXPORTABLE refuses BO_EXPORT_SHARE (EPERM)
+ok: a BO without EXPORTABLE refuses BO_EXPORT_MAP (EPERM)
+ok: a BO fd passed into another jail maps nothing there (EPERM)
+ok: and still maps in the jail that made it
+ok: the import refuses BO_EXPORT_SHARE (EPERM)
+ok: the import refuses BO_EXPORT_MAP (EPERM)
+ok: a map fd maps nothing once its BO's fd is closed (ENXIO)
+ok: lifetime: the account holds three BOs
+ok: lifetime: a map fd of jail 4242's BO maps nothing outside that jail (EPERM)
+ok: lifetime: a map fd of a jail-less mint maps outside every jail
+ok: lifetime: a mapping with every fd closed
+ok: lifetime: the mapping keeps its BO's charge (a third BO gets EDQUOT)
+  fits with the mapping: 2 of 3
+ok: lifetime: the mapping still holds its bytes
+ok: lifetime: munmap returns the charge (three BOs fit again)
+  fits after munmap: 3 of 3
+ok: lifetime: a second mapping with every fd closed
+ok: lifetime: kldunload gets EBUSY while the mapping lives
+ok: lifetime: the mapping reads its bytes after the refused unload
+ok: lifetime: kldunload succeeds after munmap
+PASS: 43 checks
+exit 0

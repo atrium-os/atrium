@@ -181,6 +181,32 @@ One export mechanism with two uses:
   failure leaves the copy path, logged once per process.
 - `HOST_COHERENT` stays: `si_map_speed` found both directions clean with no
   flush (run 2026-12-26 04:29Z).
+- A jailed process gets no environment, so its bundle switches the direct
+  map on by holding the file `direct-map` at its root (beside `bin/`): the
+  app's bundle for the driver, `org.atrium.aqueduct.gpu-direct` for the
+  executor. Both must; either alone keeps the copy path.
+  `ATRIUM_VK_DIRECT_MAP=0` turns it off even where the file is. The ludus
+  gate puts the file in both with `LUDUS_GATE_DIRECT_MAP=1`
+  (`LUDUS_DIRECT_MAP=1` from `cloud-vm.sh test ludus-igpu`). The
+  `gpu-client` system call class allows `BO_EXPORT_MAP` (0xc0104160), an
+  ioctl on the client's own buffer that hands a map fd of that buffer and
+  nothing else.
+- A map fd keeps no pages of its own, so passing one elsewhere pins nothing
+  past its owner (rdna2 module c14c7738):
+  - it reaches the pages through the BO fd's lease, which that fd empties when
+    it closes; a map fd mmapped after that gets `ENXIO`;
+  - only a process in the jail the BO is accounted to may mmap it (`EPERM`
+    elsewhere; a jail-less mint's map fd maps only outside every jail);
+  - a mapping keeps the pages and their charge until munmap, and dies with
+    its process, which dies before its jail.
+  - a BO fd maps only in the jail of the process that made it (`EPERM`
+    elsewhere), so a passed BO fd can't bring the pinning back either;
+  - no lock is held in the VM code or while the last reference to the pages
+    goes (that may wait on a GL2 flush).
+  `tests/si_export.c` checks the three refusals (the BO fd one from a child in a jail of its own). The app's root is its bundle under
+  a writable overlay, so an app can plant `direct-map` for itself; the
+  executor's one-shot jail has a fresh tmpfs upper that only the executor
+  writes, so its switch is its bundle's.
 - Both sides say once on stderr when the direct path is taken (the ICD:
   "direct map on"; the executor: "a map fd went to a client"), and once when
   they fall back, so a run with the switch on can prove it did not test the

@@ -1828,10 +1828,19 @@ impl Drop for DirectMap {
 }
 
 /// `ATRIUM_VK_DIRECT_MAP=1`: map host-visible memory from the executor's BO
-/// when it offers one. Off by default.
+/// when it offers one. Off by default; `0` turns it off even where the
+/// bundle holds `direct-map`.
 fn direct_map_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATRIUM_VK_DIRECT_MAP").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("ATRIUM_VK_DIRECT_MAP").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        // A jailed process gets no environment: its bundle says yes by
+        // holding the file `direct-map` at its root (beside `bin/`).
+        _ => std::env::current_exe().ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("direct-map")))
+            .is_some_and(|mark| mark.is_file()),
+    })
 }
 
 /// The executor's map fd for `region`, mapped read and write (never exec),
