@@ -481,8 +481,9 @@ impl Tier2Registry {
         result
     }
 
-    /// Whether this fragment shader can `discard` (`OpKill` or
-    /// `OpTerminateInvocation` in its own SPIR-V). Such a draw tests and
+    /// Whether this fragment shader can `discard` (`OpKill`,
+    /// `OpTerminateInvocation` or `OpDemoteToHelperInvocation` in its own
+    /// SPIR-V). Such a draw tests and
     /// writes depth after the shader has run, on the per-pixel path,
     /// and drops a fragment whose `out_depth` holds
     /// `FS_DISCARD_DEPTH_BITS`. A module that cannot be walked counts as
@@ -1928,18 +1929,20 @@ fn resolve_depth_stencil(
 /// directed edge A→B, negative on the other, zero on the
 /// edge itself.
 #[inline]
-/// `OpKill` (252) or `OpTerminateInvocation` (4416) anywhere in a SPIR-V
+/// `OpKill` (252), `OpTerminateInvocation` (4416) or
+/// `OpDemoteToHelperInvocation` (5380) anywhere in a SPIR-V
 /// module; true for a module whose instruction stream does not walk.
 fn spirv_has_discard(bytes: &[u8]) -> bool {
     const OP_KILL: u32 = 252;
     const OP_TERMINATE_INVOCATION: u32 = 4416;
+    const OP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5380;
     let words: Vec<u32> = bytes.chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let mut i = 5;
     while i < words.len() {
         let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        if op == OP_KILL || op == OP_TERMINATE_INVOCATION || count == 0 {
+        if op == OP_KILL || op == OP_TERMINATE_INVOCATION || op == OP_DEMOTE_TO_HELPER_INVOCATION || count == 0 {
             return true;
         }
         i += count;

@@ -786,7 +786,14 @@ points, lines and the full-screen fill drop it too. The 2x2 probe runs
 that record derivatives write their own lanes' outputs, so the real
 call starts again from zeroed colour and the interpolated depth. Before,
 a discard was only a return: its depth was already written (early Z),
-and the zeroed colour was stored.
+and the zeroed colour was stored. `OpDemoteToHelperInvocation` sets the
+same mark and runs on, so its derivatives stay good; beside a
+gl_FragDepth output, whose later store would clear the mark, it is
+refused. `gl_HelperInvocation` still reads false. The CPU tier has no
+occlusion queries, so no sample count can see a discarded fragment.
+The cut-out tie rule agrees with the reference: a shader discards
+where alpha < cutoff and fresco-3d keeps alpha >= cutoff, both
+sampling at `u * w - 0.5`.
 
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,

@@ -1092,15 +1092,19 @@ fn translate_inst(
         // subsequent stores still happen, but Tier-2 doesn't
         // currently distinguish helper writes).  No IR
         // emission needed.
-        SpvOp::DemoteToHelperInvocation => {
-            if iface.native_subgroups {
-                insts.push(Inst {
-                    op: Op::Demote,
-                    result: None,
-                    source_spirv_offset,
-                });
-            }
+        SpvOp::DemoteToHelperInvocation if iface.native_subgroups => {
+            insts.push(Inst { op: Op::Demote, result: None, source_spirv_offset });
             Ok(())
+        }
+        // On the CPU tiers a demoted fragment is marked as a discarded one
+        // is, and runs on (its derivatives stay good); a later store to
+        // gl_FragDepth would clear the mark, so that pair is refused.
+        SpvOp::DemoteToHelperInvocation => {
+            if iface.frag_depth_var.is_some() {
+                return Err(FrontendError::Unsupported(
+                    "OpDemoteToHelperInvocation beside a gl_FragDepth output on the CPU tiers".into()));
+            }
+            mark_discarded(types, iface, id_map, next_value_id, insts, source_spirv_offset)
         }
         // SPV_KHR_expect_assume: OpAssumeTrueKHR is a pure optimization hint with no
         // observable semantics and no result ID.
@@ -1137,27 +1141,7 @@ fn translate_inst(
         // FragDepth variable, or one made for it) and returns, and the
         // host drops the fragment.
         SpvOp::Kill | SpvOp::TerminateInvocation => {
-            let depth = match iface.frag_depth_var {
-                Some(var) => resolve_variable(var, types, iface, id_map, next_value_id)?
-                    .ok_or_else(|| FrontendError::Malformed("FragDepth variable unknown".into()))?,
-                None => id_map.entry(DISCARD_DEPTH_KEY)
-                    .or_insert_with(|| fresh_value(
-                        Type::Pointer(atrium_spv_ir::StorageClass::Output, Box::new(Type::F32)),
-                        next_value_id))
-                    .clone(),
-            };
-            let bits = fresh_value(Type::U32, next_value_id);
-            let nan = fresh_value(Type::F32, next_value_id);
-            insts.push(Inst {
-                op: Op::ConstInt {
-                    value: i64::from(atrium_spv_ir::FS_DISCARD_DEPTH_BITS),
-                    kind: atrium_spv_ir::IntKind::U32,
-                },
-                result: Some(bits.clone()),
-                source_spirv_offset,
-            });
-            insts.push(Inst { op: Op::Bitcast(bits, Type::F32), result: Some(nan.clone()), source_spirv_offset });
-            insts.push(Inst { op: Op::Store { ptr: depth, value: nan }, result: None, source_spirv_offset });
+            mark_discarded(types, iface, id_map, next_value_id, insts, source_spirv_offset)?;
             insts.push(Inst { op: Op::Return, result: None, source_spirv_offset });
             Ok(())
         }
@@ -8850,6 +8834,40 @@ fn alloc_or_get_result(
 /// module has no FragDepth variable. No SPIR-V id is `u32::MAX` (ids are
 /// below the module's bound, itself a `u32`).
 const DISCARD_DEPTH_KEY: Word = Word::MAX;
+
+/// Stores `FS_DISCARD_DEPTH_BITS` to `out_depth` (through the FragDepth
+/// variable, or one made for it): the CPU tiers' discard mark.
+fn mark_discarded(
+    types: &TypeContext,
+    iface: &InterfaceContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    let depth = match iface.frag_depth_var {
+        Some(var) => resolve_variable(var, types, iface, id_map, next_value_id)?
+            .ok_or_else(|| FrontendError::Malformed("FragDepth variable unknown".into()))?,
+        None => id_map.entry(DISCARD_DEPTH_KEY)
+            .or_insert_with(|| fresh_value(
+                Type::Pointer(atrium_spv_ir::StorageClass::Output, Box::new(Type::F32)),
+                next_value_id))
+            .clone(),
+    };
+    let bits = fresh_value(Type::U32, next_value_id);
+    let nan = fresh_value(Type::F32, next_value_id);
+    insts.push(Inst {
+        op: Op::ConstInt {
+            value: i64::from(atrium_spv_ir::FS_DISCARD_DEPTH_BITS),
+            kind: atrium_spv_ir::IntKind::U32,
+        },
+        result: Some(bits.clone()),
+        source_spirv_offset,
+    });
+    insts.push(Inst { op: Op::Bitcast(bits, Type::F32), result: Some(nan.clone()), source_spirv_offset });
+    insts.push(Inst { op: Op::Store { ptr: depth, value: nan }, result: None, source_spirv_offset });
+    Ok(())
+}
 
 fn fresh_value(ty: Type, next_value_id: &mut u32) -> Value {
     let id = ValueId(*next_value_id);

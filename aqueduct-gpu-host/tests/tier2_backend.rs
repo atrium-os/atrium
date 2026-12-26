@@ -4086,9 +4086,10 @@ fn tier2_backend_sampled_images_are_told_apart_by_set() {
 }
 
 /// `out = (0, g, 0, 1)` where `gl_FragCoord.x` falls in an even column,
-/// `discard` in an odd one; `g` is `dFdx(gl_FragCoord.x)` (1) when
-/// `derivative`, else 1, taken before the discard.
-fn build_discard_odd_columns_fs(derivative: bool) -> Vec<u8> {
+/// `discard` in an odd one (`demoteToHelperInvocation()`, which runs on,
+/// when `demote`); `g` is `dFdx(gl_FragCoord.x)` (1) when `derivative`,
+/// else 1, taken before the discard.
+fn build_discard_odd_columns_fs(derivative: bool, demote: bool) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::dr::Operand;
     use rspirv::spirv::{
@@ -4096,8 +4097,11 @@ fn build_discard_odd_columns_fs(derivative: bool) -> Vec<u8> {
         FunctionControl, MemoryModel, SelectionControl, StorageClass,
     };
     let mut b = rspirv::dr::Builder::new();
-    b.set_version(1, 0);
+    b.set_version(1, if demote { 6 } else { 0 });
     b.capability(Capability::Shader);
+    if demote {
+        b.capability(Capability::DemoteToHelperInvocation);
+    }
     b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
     let void = b.type_void();
     let boolt = b.type_bool();
@@ -4127,7 +4131,14 @@ fn build_discard_odd_columns_fs(derivative: bool) -> Vec<u8> {
     b.selection_merge(keep, SelectionControl::NONE).unwrap();
     b.branch_conditional(odd, kill, keep, vec![]).unwrap();
     b.begin_block(Some(kill)).unwrap();
-    b.kill().unwrap();
+    if demote {
+        // Not a terminator (rspirv files it with them): insert it bare.
+        b.insert_into_block(rspirv::dr::InsertPoint::End, rspirv::dr::Instruction::new(
+            rspirv::spirv::Op::DemoteToHelperInvocation, None, None, vec![])).unwrap();
+        b.branch(keep).unwrap();
+    } else {
+        b.kill().unwrap();
+    }
     b.begin_block(Some(keep)).unwrap();
     let c = b.composite_construct(v4, None, vec![zero, g, zero, one]).unwrap();
     b.store(out, c, None, vec![]).unwrap();
@@ -4142,7 +4153,10 @@ fn build_discard_odd_columns_fs(derivative: bool) -> Vec<u8> {
 /// A discarded fragment changes nothing: green at z 0.3 discards its odd
 /// columns, so blue at z 0.7 drawn after (depth LESS, written) shows
 /// there and only there. With `dFdx` taken before the discard, a
-/// neighbour's discard in the same 2x2 quad does not drop the pixel.
+/// neighbour's discard in the same 2x2 quad does not drop the pixel; a
+/// demoted fragment is dropped as a discarded one is. In the stencil case
+/// green writes stencil 1 and blue, with no depth test, draws where
+/// stencil is still 0: again only the odd columns.
 #[test]
 fn tier2_backend_a_discarded_fragment_leaves_colour_and_depth_alone() {
     use aqueduct_gpu::frame::{BindVertexBufCmd, DrawCmd, FrameBuilder, SetViewportCmd};
@@ -4151,10 +4165,20 @@ fn tier2_backend_a_discarded_fragment_leaves_colour_and_depth_alone() {
         Tier2DepthState, VertexAttributeDesc, VertexBindingDesc,
         VertexFormat, VertexInputState,
     };
-    for derivative in [false, true] {
+    use aqueduct_gpu::{Tier2CompareOp, Tier2StencilOp, Tier2StencilOpState, Tier2StencilState};
+    let stencil = |compare_op, pass_op, reference| {
+        let face = Tier2StencilOpState {
+            compare_op, pass_op, reference, compare_mask: 0xFF, write_mask: 0xFF, ..Default::default()
+        };
+        Some(Tier2StencilState { test_enable: true, front: face, back: face })
+    };
+    for (derivative, demote, stencilled) in
+        [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true)]
+    {
+        let case = format!("derivative {derivative}, demote {demote}, stencil {stencilled}");
         let (_cache, registry) = tier2_registry();
         let vs_id = registry.register(&build_passthrough_vs_d5()).expect("vs");
-        let fs_cut = registry.register(&build_discard_odd_columns_fs(derivative)).expect("fs");
+        let fs_cut = registry.register(&build_discard_odd_columns_fs(derivative, demote)).expect("fs");
         let fs_blue = registry.register(&build_constant_color_spirv([0.0, 0.0, 1.0, 1.0])).unwrap();
         let backend = Tier2Backend::new(registry);
         let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF801);
@@ -4170,11 +4194,17 @@ fn tier2_backend_a_discarded_fragment_leaves_colour_and_depth_alone() {
             }],
         };
         let depth_on = Some(Tier2DepthState { test_enable: true, write_enable: true, ..Default::default() });
-        for (pipe, fs) in [(pipe_cut, fs_cut), (pipe_blue, fs_blue)] {
+        let (cut_stencil, blue_stencil, blue_depth) = if stencilled {
+            (stencil(Tier2CompareOp::Always, Tier2StencilOp::Replace, 1),
+             stencil(Tier2CompareOp::Equal, Tier2StencilOp::Keep, 0), None)
+        } else {
+            (None, None, depth_on)
+        };
+        for (pipe, fs, depth, st) in [(pipe_cut, fs_cut, depth_on, cut_stencil), (pipe_blue, fs_blue, blue_depth, blue_stencil)] {
             backend.bind_pipeline_vs(pipe, vs_id);
             backend.bind_pipeline(pipe, fs);
             backend.bind_layout(pipe, layout.clone());
-            backend.bind_raster_state(pipe, depth_on, None, &[], None, Default::default(), None, false);
+            backend.bind_raster_state(pipe, depth, None, &[], None, Default::default(), st, false);
         }
         // A triangle over the whole target at depth z.
         let tri = |z: f32| -> Vec<u8> {
@@ -4200,13 +4230,13 @@ fn tier2_backend_a_discarded_fragment_leaves_colour_and_depth_alone() {
         fb.push(FrameOp::EndRenderPass, &[]).unwrap();
         backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF806), 1, fb.as_bytes());
 
-        assert_eq!(backend.draw_count(), 2, "derivative {derivative}: a draw was skipped");
+        assert_eq!(backend.draw_count(), 2, "{case}: a draw was skipped");
         let px = backend.read_image_pixels(image_id).unwrap();
         for y in 0..8 {
             for x in 0..8 {
                 let i = (y * 8 + x) * 4;
                 let want = if x % 2 == 1 { [0, 0, 255, 255] } else { [0, 255, 0, 255] };
-                assert_eq!(&px[i..i + 4], &want, "derivative {derivative}: ({x},{y})");
+                assert_eq!(&px[i..i + 4], &want, "{case}: ({x},{y})");
             }
         }
     }
