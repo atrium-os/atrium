@@ -546,6 +546,11 @@ struct World {
     longs: bool,
     sender: Option<ObjId>,
     shadow: HashMap<u16, Vec<u64>>,
+    /// For each of those frames, how many hints the model had
+    /// counted there when the harness last looked (kernel spec
+    /// §6.2d), and how many it has seen counted in all.
+    hinted: HashMap<u16, u64>,
+    hints: u64,
     /// Among cores: the thread the calling core ran when the step
     /// began, which is the caller or receiver of a thread's call.
     actor: Option<ObjId>,
@@ -964,6 +969,8 @@ impl World {
             longs: false,
             sender: None,
             shadow: HashMap::new(),
+            hinted: HashMap::new(),
+            hints: 0,
             actor: None,
             acting: None,
             cored: None,
@@ -2187,10 +2194,12 @@ impl World {
     fn note_buffers(&mut self) {
         let now = self.buffers();
         self.shadow.retain(|f, _| now.contains(f));
+        self.hinted.retain(|f, _| now.contains(f));
         for f in now {
             if self.shadow.contains_key(&f) {
                 continue;
             }
+            self.hinted.insert(f, self.model.hinted(ObjId(f)));
             let mem = self.kernel.mem();
             let base = self.headers[&f].body(mem).unwrap();
             let words = (0..512)
@@ -2220,6 +2229,37 @@ impl World {
         self.shadow.get_mut(&target.0).unwrap()[..beyond].copy_from_slice(&words);
         self.seen.long_copied += 1;
         self.seen.long_shared += u64::from(source == target);
+    }
+
+    /// After a step: the hint word of a buffer is as many more as the
+    /// model counted hints there, and that is the only word the
+    /// kernel writes in a buffer for no message.
+    fn count_hints(&mut self) {
+        // A frame that is no buffer any more is followed no longer:
+        // its object may be gone and its place in the model another
+        // object's. Should it be a buffer again it is read afresh.
+        let now = self.buffers();
+        self.shadow.retain(|f, _| now.contains(f));
+        self.hinted.retain(|f, _| now.contains(f));
+        let mut again = Vec::new();
+        for (f, known) in &mut self.hinted {
+            let counted = self.model.hinted(ObjId(*f));
+            // Fewer than before: another frame under the same name.
+            let Some(more) = counted.checked_sub(*known) else {
+                again.push(*f);
+                continue;
+            };
+            *known = counted;
+            if let Some(words) = self.shadow.get_mut(f) {
+                let at = usize::from(columen_abi::buffer::HINT);
+                words[at] = words[at].wrapping_add(more);
+            }
+            self.hints += more;
+        }
+        for f in again {
+            self.shadow.remove(&f);
+            self.hinted.remove(&f);
+        }
     }
 
     /// After a step: every message buffer holds what the harness says.
@@ -2400,6 +2440,7 @@ impl World {
             }
         }
         self.carried = next;
+        self.count_hints();
         self.compare_buffers(op);
         if cored {
             // Among cores a thread has its words in its registers
@@ -2454,8 +2495,27 @@ impl World {
         (0..words).all(|n| self.kernel.mem().load(from.word(n).unwrap()).unwrap() == 0)
     }
 
+    /// After any step, also one that carries no message: the hint
+    /// word of every buffer the harness follows.
+    fn compare_hints(&mut self, after: &str) {
+        self.count_hints();
+        let mem = self.kernel.mem();
+        let now = self.buffers();
+        let at = columen_abi::buffer::HINT;
+        for (f, words) in self.shadow.iter().filter(|(f, _)| now.contains(f)) {
+            let base = self.headers[f].body(mem).unwrap();
+            let has = columen_core::Mem::load(mem, base.word(u64::from(at)).unwrap()).unwrap();
+            assert_eq!(
+                has,
+                words[usize::from(at)],
+                "the hint word of frame {f} after {after}"
+            );
+        }
+    }
+
     /// The kernel's memory against the model's state.
     fn compare(&mut self, after: &str) {
+        self.compare_hints(after);
         let mem = self.kernel.mem();
         assert_eq!(
             self.kernel.clock(),
@@ -2792,6 +2852,17 @@ impl World {
                             .map(|r| self.headers[&r.0]),
                         "lent before: {ctx}"
                     );
+                    // Who took the caller it holds: a thread that
+                    // may be gone by now, and is named all the same.
+                    let has = h.taker(mem).unwrap().map(|(at, _)| at);
+                    let taker = self.model.taker_of(ObjId(id));
+                    assert_eq!(has.is_some(), taker.is_some(), "taken: {ctx}");
+                    if let Some(t) = taker.and_then(|t| self.headers.get(&t.0)) {
+                        let named = self.model.obj_view(taker.unwrap()).unwrap();
+                        if named.kind == Some(Kind::Thread) {
+                            assert_eq!(has, Some(t.at().raw()), "taken by: {ctx}");
+                        }
+                    }
                     // Its meetings and its answers.
                     assert_eq!(
                         (h.counted(mem, false).ok(), h.counted(mem, true).ok()),
@@ -16957,6 +17028,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     let (mut timed_out, mut held_timed, mut receiving_timed, mut queued_timed) = (0u64, 0, 0, 0);
     let mut words = 0u64;
     let mut long = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut hints = 0u64;
     // Faults: reported from the queue, held by a handler, gone on
     // with nothing told, stopped the thread.
     let mut fault = (0u64, 0u64, 0u64, 0u64);
@@ -17754,6 +17826,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         timed_out += w.cored().seen.timed_out;
         words += w.cored().hw.words;
         long.0 += w.seen.long_copied;
+        hints += w.hints;
         long.1 += w.seen.long_from_queue;
         long.2 += w.seen.long_answered;
         long.3 += w.seen.long_shared;
@@ -17777,6 +17850,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
+    println!("hints to ask, counted in message buffers: {hints}");
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("faults where time is lent (on lent time, lent to the handler, handler on its reserve, lender's deadline on another core, on the faulter's, a lender timed out over a fault wait): {fault_lent:?}");
     println!("answers with a capability (to a caller that waited, landed, caller let go with an error): {answered_with:?}");
@@ -17831,6 +17905,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         assert!(2 * long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
+        // Callers with deadlines leave servers that have buffers.
+        assert!(hints > 20, "{hints}");
     }
     // Every walk answers and receives in one; with passive servers one
     // of them then waits with no time of its own.
@@ -18725,6 +18801,110 @@ fn a_long_answer_to_a_fault_report_leaves_the_faulters_buffer_as_it_was() {
     let long = LONG_TO_FAULT.get();
     println!("long answers to fault reports: {long}");
     assert!(long >= 2, "{long}");
+}
+
+/// The hint that says "ask now" (kernel spec §6.2d). A server with a
+/// message buffer, and time of its own, takes a caller whose deadline
+/// then comes: the hint word of its buffer is one more. An answered
+/// caller counts nothing. And where the server has another buffer by
+/// the time its caller leaves, the hint goes to that one and the
+/// memory of the old, which is no frame of anyone's by then, is left
+/// as it was (review finding C-IPC-7): the kernel finds the buffer
+/// when it writes and remembers no frame from the meeting.
+#[test]
+fn a_caller_that_leaves_unanswered_counts_in_the_buffer_its_server_has_then() {
+    let (mut w, a, _, c, d) = run_world();
+    let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+        (0..8)
+            .map(|i| slot(cnode, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect()
+    };
+    let (far, own) = (empty(&w, c), empty(&w, d));
+    let (old, new) = (far[0], own[0]);
+    for dst in [old, new] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let (client, server) = (slot(a, 0), slot(a, 1));
+    let (t1, t2) = (object(&w, client), object(&w, server));
+    assert_eq!(w.apply(&Op::SetBuffer(server, old)), Ok(true));
+    let (first, second) = (object(&w, old), object(&w, new));
+    let hint = u64::from(columen_abi::buffer::HINT);
+    let place = |w: &World, frame: ObjId| {
+        let body = w.headers[&frame.0].body(w.kernel.mem()).unwrap();
+        body.word(hint).unwrap()
+    };
+    let word = |w: &World, at: Phys| columen_core::Mem::load(w.kernel.mem(), at).unwrap();
+    let (at_first, at_second) = (place(&w, first), place(&w, second));
+    let control = S::sched_control_slot();
+    let reply = slot(object(&w, slot(a, 5)), 1);
+    w.keep_queues();
+    w.cored_mut().on = Some(1);
+    let put = Op::Configure(control, slot(a, 3), true);
+    assert_eq!(by(&mut w, 0, put), JoinOutcome::Done);
+    w.cored_mut().on = None;
+    assert!(w.take(1));
+    assert_eq!(w.cored().joined.running(1), Some(t2));
+    // The core comes to run the thread, which is in its queue or
+    // will be: whatever it runs yields, and a core that found
+    // nothing is woken.
+    let bring = |w: &mut World, core: usize, thread: ObjId| {
+        for _ in 0..4 {
+            match w.cored().joined.running(core) {
+                Some(t) if t == thread => return,
+                Some(_) => assert!(w.yield_core(core)),
+                None => assert!(w.take(core) || (w.halt(core) && w.serve(core))),
+            }
+        }
+        panic!("core {core} never ran the thread");
+    };
+    // The server receives and the client's call meets it; the
+    // server is on its core again.
+    let meet = |w: &mut World, until: u64| {
+        let receive = Op::RecvUntil(here(0), here(1), u64::MAX);
+        assert_eq!(by(w, 1, receive), JoinOutcome::Done);
+        bring(w, 0, t1);
+        assert_eq!(by(w, 0, Op::CallUntil(here(0), until)), JoinOutcome::Done);
+        assert_eq!(w.model.taker_of(object(w, reply)), Some(t2));
+        bring(w, 1, t2);
+    };
+    // 1. The deadline comes: one hint.
+    assert_eq!(word(&w, at_first), 0);
+    let now = w.model.now();
+    meet(&mut w, now + 10);
+    w.advance(10);
+    assert!(w.expire(0) || (w.halt(0) && w.expire(0)));
+    assert_eq!(w.model.wait_of(t1), None);
+    assert_eq!((word(&w, at_first), w.model.hinted(first)), (1, 1));
+    // 2. An answer: none.
+    let now = w.model.now();
+    meet(&mut w, now + 10);
+    assert_eq!(
+        by(&mut w, 1, Op::Reply(reply, Vec::new())),
+        JoinOutcome::Done
+    );
+    assert_eq!((word(&w, at_first), w.model.hinted(first)), (1, 1));
+    // 3. Another buffer between the meeting and the departure, and
+    //    the old frame gone: the new one has the hint, and the
+    //    memory where the old one was is not written.
+    let now = w.model.now();
+    meet(&mut w, now + 10);
+    assert_eq!(by(&mut w, 1, Op::SetBuffer(server, new)), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 1, Op::Delete(old, 100)), JoinOutcome::Done);
+    assert!(w.model.obj_view(first).unwrap().kind.is_none());
+    let was = word(&w, at_first);
+    w.advance(10);
+    assert!(w.expire(0) || (w.halt(0) && w.expire(0)));
+    assert_eq!(w.model.wait_of(t1), None);
+    assert_eq!(word(&w, at_first), was);
+    assert_eq!((word(&w, at_second), w.model.hinted(second)), (1, 1));
+    w.settle();
 }
 
 thread_local! {

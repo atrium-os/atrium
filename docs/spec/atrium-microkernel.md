@@ -2474,7 +2474,7 @@ rate.
   2a9e94b7), and C-L-7 with it. What is left is the rule for the server in
   §6.2b, and the cost for a server that does not ask.
 
-#### 6.2d A hint that says "ask now" (design note 2026-12-26; not built, not reviewed)
+#### 6.2d A hint that says "ask now" (as built 2026-12-26; design reviewed, build not yet)
 
 §6.2c left a server to ask at its give-up points, one trap a question. A
 server that asks often pays for it on every request, and one that asks
@@ -2516,13 +2516,24 @@ new.
 - **Bound.** C-L-4's bound, "per call cut short, at most the longest stretch
   of work between two questions", becomes "between two looks at one word",
   and a look costs a memory read.
-- **Questions for the review.** Whether a count or a single bit that the
-  server clears is the better word (a bit needs the server to write, and a
-  write races with the kernel's). Whether a hint is owed to a server with
-  time of its own as well, where nothing was lent (planned: yes, the Reply
-  object alone decides). Whether the write may go to a buffer whose thread
-  runs on another core without telling that core (planned: yes, it is the
-  thread's own memory and one word).
+- **Settled in review.** A count, of 64 bits, and the server compares with
+  the value it last saw. A hint for every server, with lent time or its own:
+  the Reply object alone decides. The write goes to a buffer whose thread
+  runs on another core without telling that core; it is one aligned store,
+  so a read is never torn, and the server may see it late: the answer of
+  `Reply.Meeting` is the authority and no ordering is owed.
+- **The buffer is found when the kernel writes** (review finding C-IPC-7).
+  The Reply object remembers the thread, never a frame. A frame remembered
+  from the meeting could be revoked and be another cell's memory by the time
+  the caller leaves. If the thread has another buffer by then the hint goes
+  to that one; with none, or with the thread gone, nothing is written.
+- **The word is the kernel's alone.** No message reaches word 252 and none
+  carries it: a long message ends at word 233.
+- **As built.** In the model, in the kernel proper and in the lockstep
+  harness, which follows the word of every message buffer after every step.
+  No new call and no change in the traps. Tests and planted faults are in
+  the findings register (C-IPC-7). Not built: a root image case; the word is
+  kernel logic with no processor behaviour of its own.
 
 ### 6.3 Notifications
 

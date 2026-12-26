@@ -625,6 +625,13 @@ pub(crate) struct Obj {
     /// them were answered (kernel spec §6.2c).
     pub(crate) met: u64,
     pub(crate) answered: u64,
+    /// Reply, while it holds a caller: the thread that took that
+    /// caller in its receive, and when that thread was made (kernel
+    /// spec §6.2d).
+    pub(crate) taker: Option<(ObjId, u64)>,
+    /// Frame: how many times the kernel has counted up the hint word
+    /// of the message buffer this frame is (kernel spec §6.2d).
+    pub(crate) hinted: u64,
     /// SchedContext: through how many Reply objects it is lent.
     pub(crate) depth: u8,
     /// A thread: the SchedContext that is its reserve. A
@@ -712,6 +719,8 @@ impl Obj {
         outer: None,
         met: 0,
         answered: 0,
+        taker: None,
+        hinted: 0,
         depth: 0,
         reserve: None,
         signalled: 0,

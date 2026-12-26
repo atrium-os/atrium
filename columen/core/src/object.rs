@@ -1215,6 +1215,33 @@ impl Header {
     }
 
     /// Write the Reply object's end.
+    /// Reply: the thread that took the caller it holds, by address
+    /// and birth stamp. A link that may dangle.
+    ///
+    /// # Errors
+    /// `Corrupt` for a header that is no Reply object's.
+    pub fn taker<M: Mem>(self, m: &M) -> Result<Option<(u64, u64)>, Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let corrupt = Fault::Corrupt(self.at());
+        let body = self.body(m)?;
+        let at = m.load(body.word(reply::TAKER).ok_or(corrupt)?)?;
+        let born = m.load(body.word(reply::TAKER_BORN).ok_or(corrupt)?)?;
+        Ok((at != 0).then_some((at, born)))
+    }
+
+    pub(crate) fn set_taker<M: Mem>(
+        self,
+        m: &mut M,
+        thread: Option<(u64, u64)>,
+    ) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let corrupt = Fault::Corrupt(self.at());
+        let body = self.body(m)?;
+        let (at, born) = thread.unwrap_or((0, 0));
+        m.store(body.word(reply::TAKER).ok_or(corrupt)?, at)?;
+        m.store(body.word(reply::TAKER_BORN).ok_or(corrupt)?, born)
+    }
+
     pub(crate) fn set_held<M: Mem>(self, m: &mut M, thread: Option<Header>) -> Result<(), Fault> {
         self.expect(m, ObjectType::Reply)?;
         let at = self

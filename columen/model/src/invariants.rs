@@ -898,6 +898,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         {
             return bad;
         }
+        // A Reply object names the thread that took its caller for
+        // exactly as long as it holds a caller (kernel spec §6.2d),
+        // and only a frame has a hint word.
+        let caller = is_reply
+            && o.holds.is_some_and(|(t, _)| {
+                let waits = self.objs.get(usize::from(t.0)).and_then(|t| t.wait);
+                matches!(waits, Some(Wait::Answering { .. }))
+            });
+        if o.taker.is_some() != caller || (o.kind != Some(Kind::Frame) && o.hinted != 0) {
+            return bad;
+        }
         let chain = |sched: ObjId, s: &Obj| -> Option<(usize, bool)> {
             let (mut found, mut has) = (0usize, false);
             let mut at = s.lent;

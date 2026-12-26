@@ -769,7 +769,13 @@ pub(crate) mod reply {
     /// were answered (kernel spec §6.2c).
     pub(crate) const MET: u64 = 3;
     pub(crate) const ANSWERED: u64 = 4;
-    const _: () = assert!((ANSWERED + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
+    /// While it holds a caller: the thread that took that caller in
+    /// its receive, by header and birth stamp (0 for none). The
+    /// thread may be gone before the caller is: the link is looked up
+    /// by its stamp and never followed blindly (kernel spec §6.2d).
+    pub(crate) const TAKER: u64 = 5;
+    pub(crate) const TAKER_BORN: u64 = 6;
+    const _: () = assert!((TAKER_BORN + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
 }
 
 #[cfg(test)]

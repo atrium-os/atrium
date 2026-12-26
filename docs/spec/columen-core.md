@@ -1430,6 +1430,31 @@ through a capability with the read right and write nothing. A new Reply
 object is zeroed memory, so it counts from the start. The lockstep runs
 compare both words of every Reply object with the model's after every step.
 
+## 4o. The hint that says "ask now" (2026-12-26; kernel spec §6.2d)
+
+- **Layout.** Reply words `TAKER` (5) and `TAKER_BORN` (6): the thread that took
+  the caller the object holds, by header address and birth stamp, set in
+  `held_for_answer` at both meeting sites and cleared when the caller is let go.
+  It is a link that may dangle (the thread can be destroyed while the caller
+  waits), so it is only ever looked up by its stamp (`Header::lookup`).
+  `columen_abi::buffer::HINT` is word 252 of a message buffer.
+- **Where the hint is written.** `leave_place`, the `Answering` arm, which every
+  end of a caller's wait comes through: if the Reply object still names a taker
+  the caller leaves unanswered, and `hint` adds one to the word. The answer's
+  path (`reply`) clears the name before it calls `leave`, so an answered
+  caller counts nothing.
+- **`hint`.** Looks the thread up by address and birth, checks that it is a
+  thread, finds the buffer through the thread's own slot (`thread_buffer`) at
+  that moment, and stores the word plus one, wrapping. No frame is remembered
+  from the meeting (C-IPC-7). A fixed number of steps, under the lock.
+- **Model.** `Obj::taker` on a Reply object, `Obj::hinted` on a frame;
+  `State::hinted`, `State::taker_of`; the invariant that a Reply object names a
+  taker exactly while it holds a caller.
+- **Lockstep.** After every step the harness adds to its copy of each followed
+  buffer's word what the model counted there (`count_hints`) and compares the
+  word (`compare_hints`), also after steps that carry no message; `compare`
+  checks the taker of every Reply object.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

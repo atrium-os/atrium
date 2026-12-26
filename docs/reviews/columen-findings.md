@@ -5322,6 +5322,37 @@ Review of 2de36fe (no High). Asked for and built:
     `still_runs` (6 tests fail), none in the model's `runs` (6), no
     `own_stops` at `expire` (11). Closed by the reviewer; what was
     left, the stay where neither time has a budget, is C-B-9.
+  - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
+    the design note; built so that it cannot arise; not reviewed).**
+    Kernel spec §6.2d: word 252 of a server's message buffer is one
+    more for each caller the server took that leaves unanswered.
+    C-IPC-7, High if built wrong: a frame remembered at the meeting
+    may be revoked and retyped into another cell's memory before the
+    caller leaves, and the kernel would write there. Built: the
+    Reply object names the thread (address and birth stamp), and
+    `hint` finds the buffer through the thread's own slot when it
+    writes. Tests: lockstep
+    `a_caller_that_leaves_unanswered_counts_in_the_buffer_its_server_has_then`
+    (a deadline counts one; an answer none; with another buffer set
+    and the old frame deleted between meeting and departure, the new
+    buffer has the hint and the memory where the old was is as it
+    was); the harness follows the hint word of every buffer after
+    every step, and the walks with buffers must see more than 20
+    hints (69, 81 and 124 measured); the kernel's host test of the
+    reserve reads the word through the kernel after each of two
+    deadlines (1, then 2). Eight planted faults, all found: no
+    hint; a hint for an answered caller; no birth check (8 walks,
+    which destroy servers that hold callers); the name not cleared
+    at the departure; another word; the caller's buffer in place of
+    the taker's; no count in the model; a count for a receiver's
+    wait in the model. Not done: the reviewer's plant "write to the
+    frame of the meeting" has nothing to plant against, since no
+    frame is kept; a test that retypes the old frame's memory into
+    another object (the test deletes the frame and reads the raw
+    memory); a root image case. The reviewer's point that no
+    message reaches the word holds by the bound of a long message
+    (word 233) and is checked by the harness, which compares all 512
+    words of every followed buffer after every message.
   - **C-B-9 (Low, the reviewer's; fixed, not reviewed).** With no
     budget on the lent time nor on the reserve, a server that a
     caller's deadline put back on its reserve kept the core it was

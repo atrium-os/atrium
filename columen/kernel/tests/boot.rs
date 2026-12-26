@@ -6753,10 +6753,10 @@ mod first_cell {
         let mut w = runs();
         let client = w.cell.thread;
         let block = w.cell.from;
-        let slots = w.free(8);
+        let slots = w.free(9);
         let (thread, sched, door, reply, nine, spare) =
             (slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
-        let (second, weak) = (slots[6], slots[7]);
+        let (second, weak, page) = (slots[6], slots[7], slots[8]);
         for (kind, to) in [
             (ObjectType::Thread, thread),
             (ObjectType::SchedContext, sched),
@@ -6764,6 +6764,7 @@ mod first_cell {
             (ObjectType::SchedContext, second),
             (ObjectType::Endpoint, door),
             (ObjectType::Reply, reply),
+            (ObjectType::Frame, page),
         ] {
             let made = w.call(
                 block,
@@ -6786,6 +6787,7 @@ mod first_cell {
             (thread, Method::ThreadSetSpace, vec![root(space)]),
             (thread, Method::ThreadSetRoot, vec![root(cnode)]),
             (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            (thread, Method::ThreadSetIpcBuffer, vec![root(page)]),
             (
                 cnode,
                 Method::CNodeMint,
@@ -6798,6 +6800,13 @@ mod first_cell {
         let reserve = cap(&w.b, spare).unwrap().object;
         let time = |w: &Runs, t: Header| w.b.kernel.sched_of(t).unwrap();
         let lent = time(&w, client).unwrap();
+        // The hint that says "ask now" (kernel spec §6.2d): a word of
+        // the server's message buffer, one more for each caller it
+        // took that left unanswered.
+        let hint = |w: &Runs| {
+            let word = columen_abi::buffer::HINT;
+            w.b.kernel.buffer_word(server, word).unwrap()
+        };
         let named = SlotName {
             cnode: w.b.root,
             index: thread,
@@ -6898,7 +6907,9 @@ mod first_cell {
         // The server asks: its caller is there, by the Reply
         // object's second meeting, and none was lost.
         assert_eq!(asks(&mut w), [2, 0]);
+        assert_eq!(hint(&w), Some(0));
         fires(&mut w, 5000);
+        assert_eq!(hint(&w), Some(1));
         assert_eq!(
             (time(&w, server), time(&w, client)),
             (Some(reserve), Some(lent))
@@ -6952,6 +6963,7 @@ mod first_cell {
         trap(&mut w, Trap::Call, (nine, 0), 7000);
         assert_eq!(status(&mut w, server), 0);
         fires(&mut w, 7000);
+        assert_eq!(hint(&w), Some(2));
         assert_eq!(time(&w, server), Some(reserve));
         // The server has its turn after the client, whose status is
         // kept for the question below.
