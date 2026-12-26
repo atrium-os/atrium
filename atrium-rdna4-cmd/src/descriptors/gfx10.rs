@@ -227,9 +227,15 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         SW_MODE_64KB_2D if p.format.is_depth_or_view() => {
             return Err("RDNA2 (gfx1036) tiled depth images are single-mip, single-layer so far")
         }
-        SW_MODE_GFX10_64KB_R_X if !chain => GFX10_SW_MODE_64KB_R_X,
+        // Mips of a single-layer image: the hardware places each level.
+        SW_MODE_GFX10_64KB_R_X if p.array_layers == 1 && (p.mip_levels == 1 || p.byte_size.is_some()) => {
+            GFX10_SW_MODE_64KB_R_X
+        }
+        SW_MODE_GFX10_64KB_R_X if p.array_layers == 1 => {
+            return Err("an RDNA2 (gfx1036) tiled colour image with mips needs its chain's byte size")
+        }
         SW_MODE_GFX10_64KB_R_X => {
-            return Err("RDNA2 (gfx1036) tiled colour images are single-mip, single-layer so far")
+            return Err("RDNA2 (gfx1036) tiled colour images are single-layer so far")
         }
         _ => return Err("RDNA2 (gfx1036) SW_MODE_64KB_2D is the depth swizzle; a tiled colour image names SW_MODE_GFX10_64KB_R_X"),
     };
@@ -264,7 +270,9 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         if p.va & (TILED_64KB_ALIGN_BYTES - 1) != 0 {
             return Err("RDNA2 (gfx1036) 64 KiB tiled image VA must be 64 KiB aligned");
         }
-        // 64 KiB blocks of 2^(16 - log2 bpe) texels, wider than tall when odd.
+        // 64 KiB blocks of 2^(16 - log2 bpe) texels, wider than tall when
+        // odd: mip 0's, the least a chain of mips takes too (the caller's
+        // byte size is the chain's).
         let bits = 16 - bpe.trailing_zeros();
         let (bw, bh) = (1u32 << (bits.div_ceil(2)), 1u32 << (bits / 2));
         let blocks = u64::from(p.width.div_ceil(bw)) * u64::from(p.height.div_ceil(bh));
@@ -491,10 +499,24 @@ mod tests {
             .unwrap();
             assert_eq!(d[3] >> 20 & 0x1f, GFX10_SW_MODE_64KB_R_X, "{format:?}");
         }
-        // Not 64 KiB aligned, or a mip chain: refused.
+        // Not 64 KiB aligned, mips without the chain's size, or layers:
+        // refused.
         let base = ImageDescParams { va: 0x80_0000, width: 256, height: 256, sw_mode: SW_MODE_GFX10_64KB_R_X, ..ImageDescParams::default() };
         assert!(build_image_descriptor_gfx10(&ImageDescParams { va: 0x80_0100, ..base }).is_err());
         assert!(build_image_descriptor_gfx10(&ImageDescParams { mip_levels: 2, last_level: 1, ..base }).is_err());
+        assert!(build_image_descriptor_gfx10(&ImageDescParams { array_layers: 2, byte_size: Some(1 << 20), ..base }).is_err());
+        // Mips with the chain's size: R_X, the level range and MAX_MIP set,
+        // and a size below mip 0's blocks refused.
+        let d = build_image_descriptor_gfx10(&ImageDescParams {
+            mip_levels: 9, base_level: 3, last_level: 3, byte_size: Some(393_216), ..base
+        })
+        .unwrap();
+        assert_eq!(d[3] >> 20 & 0x1f, GFX10_SW_MODE_64KB_R_X);
+        assert_eq!((d[3] >> 12 & 0xf, d[3] >> 16 & 0xf, d[5] >> 4 & 0xf), (3, 3, 8));
+        assert!(build_image_descriptor_gfx10(&ImageDescParams {
+            mip_levels: 9, last_level: 8, byte_size: Some(65_536), ..base
+        })
+        .is_err());
         // The GFX12 builder refuses the gfx10 colour swizzle.
         assert!(super::super::build_image_descriptor(&base).is_err());
     }

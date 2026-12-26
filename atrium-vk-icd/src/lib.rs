@@ -1593,11 +1593,12 @@ fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String>
             seen.push((iv.image, iv.base_array_layer, iv.base_mip_level));
         }
     }
-    // The executor draws into a mip above 0 only of a linear colour image on
-    // gfx1036, whose CB takes each level's rows as the layout pads them
-    // (256 bytes); GFX12 pads levels past 0 to 128, which its CB does not
-    // take, and a depth image's mips are not drawn into.
-    let gfx1036 = dev.backend.vendor == aqueduct_gpu::backends::GpuVendor::Amd && dev.backend.generation == 0x1036;
+    // The executor draws into a colour mip above 0 on gfx1036 only: its CB
+    // takes a linear image's level rows as the layout pads them (256
+    // bytes) and places a tiled image's levels itself; GFX12 pads linear
+    // levels past 0 to 128, which its CB does not take, and a depth image's
+    // mips are not drawn into.
+    let gfx1036 = device_is_gfx1036(dev);
     let Ok(images) = dev.images.lock() else {
         return Some("the image table is poisoned".into());
     };
@@ -12323,9 +12324,10 @@ pub unsafe extern "C" fn vkDestroyImage(
 /// `device` must be `VK_NULL_HANDLE` or a live `VkDevice` from `vkCreateDevice`.
 /// `p_requirements` must be null or point to a writable `VkMemoryRequirements`.
 /// `Some(is_8bpp)` when the image is sized as a 64 KiB tiled colour image
-/// (single-sample 2D, one mip and layer, above 64x64, a 4 or 8 bpp colour
-/// format): the host may tile it, and its memory requirement covers that.
-fn tiled_colour_candidate(img: &AtriumImage) -> Option<bool> {
+/// (single-sample 2D, one layer, above 64x64, a 4 or 8 bpp colour format,
+/// and one mip, or on gfx1036 any number): the host may tile it, and its
+/// memory requirement covers that.
+fn tiled_colour_candidate(img: &AtriumImage, gfx1036: bool) -> Option<bool> {
     let (is_color_4bpp, is_color_8bpp) = colour_tile_format(img.format);
     (img.image_type == 1
         && img.depth == 1
@@ -12333,10 +12335,16 @@ fn tiled_colour_candidate(img: &AtriumImage) -> Option<bool> {
         && img.width >= 64
         && img.height >= 64
         && (img.width > 64 || img.height > 64)
-        && img.mip_levels == 1
+        && (img.mip_levels == 1 || gfx1036)
         && img.array_layers == 1
         && (is_color_4bpp || is_color_8bpp))
         .then_some(is_color_8bpp)
+}
+
+/// Whether the device is gfx1036 (RDNA2), whose executor tiles colour
+/// images with mips.
+fn device_is_gfx1036(dev: &AtriumDevice) -> bool {
+    dev.backend.vendor == aqueduct_gpu::backends::GpuVendor::Amd && dev.backend.generation == 0x1036
 }
 
 /// `(4 bpp, 8 bpp)`: whether `format` is one of the colour formats sized
@@ -12384,13 +12392,13 @@ fn colour_tile_format(format: u32) -> (bool, bool) {
 /// The image-create usage the host sees: the Vulkan usage, the 3D marker,
 /// and `USAGE_DEVICE_PRIVATE_BIT` for an optimal-tiling image that is never
 /// presented and whose memory requirement covers 64 KiB tiling.
-fn wire_image_usage(img: &AtriumImage) -> u32 {
+fn wire_image_usage(img: &AtriumImage, gfx1036: bool) -> u32 {
     use aqueduct_gpu::payloads::ImageCreatePayload as P;
     let mut u = img.usage & !(P::USAGE_TYPE_3D_BIT | P::USAGE_DEVICE_PRIVATE_BIT);
     if img.image_type == 2 {
         u |= P::USAGE_TYPE_3D_BIT;
     }
-    if img.tiling == 0 && !img.wsi && tiled_colour_candidate(img).is_some() {
+    if img.tiling == 0 && !img.wsi && tiled_colour_candidate(img, gfx1036).is_some() {
         u |= P::USAGE_DEVICE_PRIVATE_BIT;
     }
     u
@@ -12457,11 +12465,24 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     let slices = u64::from(img.depth.max(img.array_layers).max(1));
                     let logical = one_layer.saturating_mul(slices);
                     let is_color_4bpp = colour_tile_format(img.format).0;
-                    if let Some(is_color_8bpp) = tiled_colour_candidate(&img) {
-                        let bx = (img.width as u64).div_ceil(128);
-                        let tile_h = if is_color_8bpp { 64 } else { 128 };
-                        let by = (img.height as u64).div_ceil(tile_h);
-                        (bx.saturating_mul(by).saturating_mul(65_536), 65_536u64)
+                    if let Some(is_color_8bpp) = tiled_colour_candidate(&img, device_is_gfx1036(dev)) {
+                        if img.mip_levels > 1 {
+                            // The executor's chain (addrlib's), or the linear
+                            // levels if it keeps the image linear.
+                            let chain = aqueduct_gpu::tiling::gfx10_colour_mip_chain(
+                                if is_color_8bpp { 8 } else { 4 },
+                                img.width,
+                                img.height,
+                                img.mip_levels,
+                            )
+                            .map_or(u64::MAX, |c| c.bytes);
+                            (chain.max(logical.next_multiple_of(4096)), 65_536u64)
+                        } else {
+                            let bx = (img.width as u64).div_ceil(128);
+                            let tile_h = if is_color_8bpp { 64 } else { 128 };
+                            let by = (img.height as u64).div_ceil(tile_h);
+                            (bx.saturating_mul(by).saturating_mul(65_536), 65_536u64)
+                        }
                     } else {
                         let min_alloc = if img.image_type == 1
                             && img.depth == 1
@@ -12557,7 +12578,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
                         mip_levels:     img.mip_levels,
                         array_layers:   img.array_layers,
                         samples:        u32::from(img.samples),
-                        usage:          wire_image_usage(&img),
+                        usage:          wire_image_usage(&img, device_is_gfx1036(dev)),
                     }).ok()
                 })
             })

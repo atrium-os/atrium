@@ -3,14 +3,17 @@
 //! and nowhere else.
 //!
 //! An RGBA8 image of 4 mips (64x48, and 101x61, whose levels round down and
-//! whose rows the GPU lays out rounded up) with 1 or 2 layers. Every texel of
-//! every mip and layer starts with its own value (a buffer copy). Then one
+//! whose rows the GPU lays out rounded up) with 1 or 2 layers, and on
+//! gfx1036 a tiled one (300x200 and 256x256, one layer: its mips are
+//! SW_64KB_R_X, the smallest in the mip tail, placed by the hardware). Every
+//! texel of every mip and layer starts with its own value (a buffer copy),
+//! so a texel copied or drawn to the wrong place shows. Then one
 //! pass through a 2D view of mip 1 or 2 of one layer, begun with a render
 //! pass object or with dynamic rendering: a load-op clear to white over a
 //! render area one texel in from the left and top edges, and in half the
 //! cases a full-screen green triangle drawn after it. Every texel of every
 //! mip and layer is read back: the render area of the view's mip and layer
-//! holds green (drawn) or white, and everything else its own value. 32 cases,
+//! holds green (drawn) or white, and everything else its own value. 48 cases,
 //! and one pass through views of two different mips, which must fail to
 //! record (one mip per pass) and leave the device up.
 use ash::vk;
@@ -131,9 +134,10 @@ fn texel_base(c: &Case, m: u32, l: u32) -> u32 {
     at + l * mw * mh
 }
 
-/// Mip `m` of layer `l`'s starting texel: no two subresources alike.
-fn initial(m: u32, l: u32) -> u32 {
-    0x0101_0101 * (0x10 * (1 + m * 4 + l))
+/// Texel `(x, y)` of mip `m` of layer `l` at the start: no two texels of an
+/// image alike, and none white or green.
+fn initial(m: u32, l: u32, x: u32, y: u32) -> u32 {
+    m << 28 | l << 24 | y << 12 | x
 }
 
 fn main() -> std::process::ExitCode {
@@ -168,9 +172,12 @@ fn main() -> std::process::ExitCode {
             .expect("cb")[0];
 
         let mut cases = Vec::new();
-        for (w, h) in [(64, 48), (101, 61)] {
-            for (layers, layer) in [(1, 0), (2, 1)] {
-                for mip in [1, 2] {
+        for (w, h, tiled) in [(64, 48, false), (101, 61, false), (300, 200, true), (256, 256, true)] {
+            for (layers, layer) in if tiled { &[(1, 0)][..] } else { &[(1, 0), (2, 1)][..] } {
+                let (layers, layer) = (*layers, *layer);
+                // A tiled image's mip 3 is in the mip tail.
+                for mip in if tiled { &[1, 3][..] } else { &[1, 2][..] } {
+                    let mip = *mip;
                     for start in [Start::RenderPass, Start::Dynamic] {
                         for draw in [false, true] {
                             cases.push(Case { w, h, layers, mip, layer, draw, start });
@@ -372,7 +379,7 @@ fn main() -> std::process::ExitCode {
                 for l in 0..c.layers {
                     let base = texel_base(c, m, l);
                     for t in 0..mw * mh {
-                        map.add((base + t) as usize).write_unaligned(initial(m, l));
+                        map.add((base + t) as usize).write_unaligned(initial(m, l, t % mw, t / mw));
                     }
                 }
                 regions.push(vk::BufferImageCopy {
@@ -491,7 +498,7 @@ fn main() -> std::process::ExitCode {
                             for x in 0..w {
                                 let inside = m == c.mip && l == c.layer && x >= 1 && y >= 1;
                                 let want = if !inside {
-                                    initial(m, l)
+                                    initial(m, l, x, y)
                                 } else if c.draw {
                                     GREEN
                                 } else {

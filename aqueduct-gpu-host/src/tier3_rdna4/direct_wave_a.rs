@@ -916,31 +916,49 @@ fn compute_image_footprint_for_target(
         (gfx10_tiled_colour && private && vk_usage & !GFX10_TILED_COLOUR_USAGE == 0).then_some(SW_MODE_GFX10_64KB_R_X)
     };
     if let (DirectImageKind::Color { cb_format, bpp, .. }, Some(colour_sw_mode)) = (kind, colour_sw_mode) {
+        // gfx1036 tiles a single-layer image's mips too (bloom chains,
+        // mipped render targets), laid out as addrlib does; GFX12 tiles one
+        // mip only.
+        let mips = if gfx10 && req.array_layers == 1 { 1 } else { req.mip_levels };
         if !is_3d
             && is_tiled_64kb_1x_color(
                 req.width,
                 req.height,
-                req.mip_levels,
+                mips,
                 req.array_layers,
                 1,
                 bpp == 4 || bpp == 8,
             )
         {
-            let total_bytes = cb_format
-                .sw_64kb_2d_msaa_bytes(req.width, req.height, 1)
-                .ok_or("1x color SW_64KB_2D byte footprint overflow")?;
+            let layout = if req.mip_levels > 1 {
+                let chain = aqueduct_gpu::tiling::gfx10_colour_mip_chain(bpp, req.width, req.height, req.mip_levels)
+                    .ok_or("tiled colour mip chain overflow")?;
+                let level = |d: u32, m: u32| ((d - 1) >> m) + 1;
+                ImageLayoutInfo {
+                    one_layer_bytes: chain.bytes,
+                    total_bytes: chain.bytes,
+                    mip_offsets: chain.offsets,
+                    mip_pitches: vec![0; req.mip_levels as usize],
+                    mip_extents: (0..req.mip_levels).map(|m| (level(req.width, m), level(req.height, m))).collect(),
+                }
+            } else {
+                let total_bytes = cb_format
+                    .sw_64kb_2d_msaa_bytes(req.width, req.height, 1)
+                    .ok_or("1x color SW_64KB_2D byte footprint overflow")?;
+                ImageLayoutInfo {
+                    one_layer_bytes: total_bytes,
+                    total_bytes,
+                    mip_offsets: vec![0],
+                    mip_pitches: vec![0],
+                    mip_extents: vec![(req.width, req.height)],
+                }
+            };
+            let total_bytes = layout.total_bytes;
             if total_bytes > MAX_IMAGE_BYTES {
                 return Err(format!(
                     "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
                 ));
             }
-            let layout = ImageLayoutInfo {
-                one_layer_bytes: total_bytes,
-                total_bytes,
-                mip_offsets: vec![0],
-                mip_pitches: vec![0],
-                mip_extents: vec![(req.width, req.height)],
-            };
             let alloc_bytes = total_bytes
                 .max(IMAGE_PAGE_SIZE)
                 .checked_next_multiple_of(IMAGE_PAGE_SIZE)
@@ -6268,6 +6286,53 @@ mod tests {
         // A block-compressed image is viewed only by a block format.
         assert!(!rg32.view_fits_image(bc1));
         assert!(bc1.view_fits_image(bc1));
+    }
+
+    /// gfx1036 tiles a private single-layer colour image's mips in the
+    /// chain the driver sized (addrlib's); GFX12 and layered images keep
+    /// their mips linear.
+    #[test]
+    fn gfx10_tiles_colour_mips_in_the_chain_the_driver_sizes() {
+        use atrium_rdna4_cmd::descriptors::SW_MODE_GFX10_64KB_R_X;
+        const P: u32 = ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT;
+        let req = |format: u32, w: u32, h: u32, mips: u32, layers: u32| ImageCreatePayload {
+            image_id: aqueduct_gpu::ResourceId(1),
+            backing_region: aqueduct_gpu::ResourceId(1),
+            region_offset: 0,
+            format,
+            width: w,
+            height: h,
+            depth: 1,
+            mip_levels: mips,
+            array_layers: layers,
+            samples: 1,
+            usage: 0x15 | P,
+        };
+        // RGBA8 256x256 with 9 mips, RGBA16F 300x200 with 9: addrlib's sizes
+        // and offsets; the tail's mips give the tail block.
+        for (format, w, h, bytes, offs) in [
+            (37, 256, 256, 393_216u64, &[131_072u64, 65_536, 0, 0][..]),
+            (97, 300, 200, 1_179_648, &[393_216, 131_072, 65_536, 0][..]),
+        ] {
+            let f = compute_image_footprint_for_target(&req(format, w, h, 9, 1), true, true).unwrap();
+            gfx10_tiled_swizzle_ok(&f, true).unwrap();
+            assert!(f.tiled_64kb && f.sw_mode == SW_MODE_GFX10_64KB_R_X, "{format}");
+            assert_eq!((f.layout.one_layer_bytes, f.layout.total_bytes), (bytes, bytes));
+            assert_eq!(&f.layout.mip_offsets[..4], offs);
+            assert_eq!(f.layout.mip_extents[3], ((w - 1) / 8 + 1, (h - 1) / 8 + 1));
+            assert_eq!(f.alloc_bytes, bytes);
+            let chain = aqueduct_gpu::tiling::gfx10_colour_mip_chain(if format == 37 { 4 } else { 8 }, w, h, 9).unwrap();
+            assert_eq!(chain.bytes, bytes, "the driver's size");
+        }
+        // GFX12, two layers, or the switch off: linear.
+        for (r, gfx10, on) in [
+            (req(37, 256, 256, 9, 1), false, false),
+            (req(37, 256, 256, 9, 2), true, true),
+            (req(37, 256, 256, 9, 1), true, false),
+        ] {
+            let f = compute_image_footprint_for_target(&r, gfx10, on).unwrap();
+            assert!(!f.tiled_64kb && f.sw_mode == SW_MODE_LINEAR, "{r:?} {gfx10} {on}");
+        }
     }
 
     #[test]

@@ -168,7 +168,13 @@ impl RenderPassBuilder {
                 if att.pitch_bytes != 0 || att.va & 0xffff != 0 {
                     return Err("an RDNA2 tiled colour attachment needs pitch 0 and a 64 KiB aligned VA");
                 }
+                if !(1..=15).contains(&att.mip_levels) || att.mip_level >= att.mip_levels {
+                    return Err("an RDNA2 tiled colour attachment's mip is past its mip count");
+                }
                 continue;
+            }
+            if att.mip_level != 0 || att.mip_levels != 1 {
+                return Err("an RDNA2 linear colour attachment is one mip of its own");
             }
             // GFX10 has no colour pitch register: a linear target's pitch
             // is its width rounded up to 256 bytes.
@@ -207,11 +213,13 @@ impl RenderPassBuilder {
             }
             g.reg(r::CB_COLOR0_BASE + 0x3c * i, (att.va >> 8) as u32);
             g.reg(r::CB_COLOR0_BASE_EXT + 4 * i, (att.va >> 40) as u32);
-            g.reg(r::CB_COLOR0_VIEW + 0x3c * i, 0);
+            // MIP_LEVEL; MIP0_HEIGHT, MIP0_WIDTH, MAX_MIP: the CB places the
+            // level from mip 0's extent and the mip count.
+            g.reg(r::CB_COLOR0_VIEW + 0x3c * i, att.mip_level << 26);
             g.reg(r::CB_COLOR0_ATTRIB + 0x3c * i, 0);
             g.reg(
                 r::CB_COLOR0_ATTRIB2 + 4 * i,
-                (att.height - 1) | (att.width - 1) << 14,
+                (att.height - 1) | (att.width - 1) << 14 | (att.mip_levels - 1) << 28,
             );
             // COLOR_SW_MODE (linear, or SW_64KB_R_X), RESOURCE_TYPE 2D.
             let sw = if att.tiled_64kb { crate::descriptors::GFX10_SW_MODE_64KB_R_X } else { 0 };
@@ -956,6 +964,36 @@ mod tests {
         b.set_pipeline(&pipeline()).unwrap();
         let e = b.draw_indirect(0x40_0000, 1, 16).err().unwrap();
         assert!(e.contains("RDNA2"));
+    }
+
+    /// A tiled target's mip goes to the CB as radv's `ac_init_gfx10_cb_surface`
+    /// puts it: MIP_LEVEL in the view, mip 0's extent and MAX_MIP in ATTRIB2.
+    #[test]
+    fn gfx10_tiled_colour_mips_go_to_the_cb_as_radv_puts_them() {
+        let mut p = pass(256, 256);
+        p.color_attachments[0].pitch_bytes = 0;
+        p.color_attachments[0].tiled_64kb = true;
+        p.color_attachments[0].mip_level = 3;
+        p.color_attachments[0].mip_levels = 9;
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&p).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::CB_COLOR0_VIEW], 3 << 26);
+        assert_eq!(regs[&r::CB_COLOR0_ATTRIB2], 255 | 255 << 14 | 8 << 28);
+        assert_eq!(regs[&r::CB_COLOR0_ATTRIB3], 27 << 14 | 1 << 24);
+        // A mip past the count, a count past 15, and a mip of a linear
+        // target are refused.
+        for (tiled, mip, mips) in [(true, 9, 9), (true, 0, 16), (true, 0, 0), (false, 1, 2), (false, 0, 2)] {
+            let mut q = p.clone();
+            q.color_attachments[0].tiled_64kb = tiled;
+            q.color_attachments[0].mip_level = mip;
+            q.color_attachments[0].mip_levels = mips;
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            assert!(b.begin_render_pass(&q).is_err(), "{tiled} {mip} {mips}");
+        }
     }
 
     /// A D32 depth target in radv's gfx1036 layout (SW_64KB_Z_X, no
