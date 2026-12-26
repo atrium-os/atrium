@@ -130,35 +130,67 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_surface_sends_back_much_more_light_than_reaches_it() {
-        // Radiance out, gathered over every direction of the eye, for
-        // light arriving at several angles. The model is glTF's, which
-        // adds its two parts without sharing the light out exactly: a
-        // smooth dielectric returns up to a tenth more than arrived when
-        // lit seventy degrees off its normal, and up to three tenths more
-        // of the little that arrives at eighty-six. Nothing returns more.
-        for (metallic, roughness) in [(0.0, 1.0), (0.0, 0.3), (1.0, 0.1), (1.0, 0.6), (0.5, 0.05)] {
-            let m = Matter { base: [1.0; 3], metallic, roughness };
-            for polar in [0.0, 0.6, 1.2, 1.5] {
-                let light = towards(polar, 0.0);
-                let (steps, mut sum) = (256, 0.0f64);
-                for i in 0..steps {
-                    for j in 0..steps {
-                        // Even over the hemisphere by its height.
-                        let z = (i as f32 + 0.5) / steps as f32;
-                        let around = std::f32::consts::TAU * (j as f32 + 0.5) / steps as f32;
-                        let eye = [(1.0 - z * z).sqrt() * around.cos(), (1.0 - z * z).sqrt() * around.sin(), z];
-                        // lit() carries the light's cosine; gathering
-                        // radiance over the eye's side needs the eye's.
-                        sum += f64::from(m.lit(UP, eye, light)[0] * z);
-                    }
-                }
-                let out = sum * f64::from(std::f32::consts::TAU) / f64::from(steps * steps);
-                let arrived = f64::from(dot(UP, light));
-                let most = if polar > 1.3 { 1.30 } else { 1.10 };
-                assert!(out <= arrived * most + 1e-3, "metallic {metallic} roughness {roughness} at {polar}: {out} of {arrived}");
+    /// What a white surface sends back, gathered over every direction of
+    /// the eye, of the light that reaches it at `polar` from its normal.
+    /// By the symmetry tested above it is also what an eye there sees of a
+    /// white surface under an even sky (the "white furnace").
+    fn returned(metallic: f32, roughness: f32, polar: f32) -> f64 {
+        let m = Matter { base: [1.0; 3], metallic, roughness };
+        let light = towards(polar, 0.0);
+        // Fine enough for a roughness of 0.3 and more: the count at a
+        // third of these steps differs by under two thousandths.
+        let (steps, mut sum) = (768, 0.0f64);
+        for i in 0..steps {
+            for j in 0..steps {
+                // Even over the hemisphere by its height.
+                let z = (i as f32 + 0.5) / steps as f32;
+                let around = std::f32::consts::TAU * (j as f32 + 0.5) / steps as f32;
+                let eye = [(1.0 - z * z).sqrt() * around.cos(), (1.0 - z * z).sqrt() * around.sin(), z];
+                // lit() carries the light's cosine; gathering radiance
+                // over the eye's side needs the eye's.
+                sum += f64::from(m.lit(UP, eye, light)[0] * z);
             }
+        }
+        sum * f64::from(std::f32::consts::TAU) / f64::from(steps * steps) / f64::from(dot(UP, light))
+    }
+
+    #[test]
+    fn a_white_metal_never_sends_back_more_light_than_reaches_it() {
+        // The mirrored part alone, with nothing lost to Fresnel: one
+        // bounce off the GGX surface loses light (most of it on chalk-rough
+        // metal, where later bounces are not followed) and never makes any.
+        for roughness in [1.0, 0.6, 0.3] {
+            for polar in [0.0, 0.6, 1.2, 1.4] {
+                let back = returned(1.0, roughness, polar);
+                assert!(back > 0.25 && back <= 1.002, "roughness {roughness} at {polar}: {back}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_white_dielectric_sends_back_what_gltfs_mix_does_and_no_more() {
+        // glTF weighs the scattered part by one less the Fresnel term at
+        // the half way vector. That term is small wherever the eye is not
+        // near the mirror direction, so nearly all the light is scattered
+        // *and* what a smooth surface mirrors at a low angle is added: a
+        // white dielectric returns all but nothing more up to about
+        // thirty-five degrees, and up to a quarter more than arrived at
+        // eighty. That is the published model, kept so that an asset
+        // looks as it was authored; these bounds are its measure, and a
+        // formula that added the scattered part whole would pass them
+        // only by chance.
+        for (roughness, polar, least, most) in [
+            (1.0, 0.0, 0.96, 0.98),
+            (1.0, 1.4, 0.97, 1.0),
+            (0.5, 0.6, 0.99, 1.0),
+            (0.5, 1.4, 1.07, 1.09),
+            (0.3, 0.0, 0.99, 1.0),
+            (0.3, 0.6, 0.99, 1.0),
+            (0.3, 1.2, 1.07, 1.09),
+            (0.3, 1.4, 1.21, 1.24),
+        ] {
+            let back = returned(0.0, roughness, polar);
+            assert!(back >= least && back <= most, "roughness {roughness} at {polar}: {back}");
         }
     }
 
