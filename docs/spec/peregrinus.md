@@ -486,6 +486,54 @@ with the device's local key. Each step has a command-line form.
   profiles cannot name a module's call today. That is a jaild and policy change to design
   and review, with the fork question above, as one class for the lane.
 
+### 10.11 Proposal: a system call class for the Windows lane (not accepted, not built)
+
+Why: the `app` class hides `modfind`, `modstat` and the trap module's call, so the runtime
+cannot seal its allow table in an app jail (§10.10), and it has no fork.
+
+**P1. Class `windows`** in `etc/jaild.policy.toml`: `include = ["app"]`, plus `modfind` and
+`modstat` (read-only module queries, as `networked` already has), plus
+`module_calls = ["sys/hospes_trap"]`. Nothing else. What it adds to what an app can reach:
+two read-only queries that show which modules are loaded, and one module call whose only
+effect is on the caller's own process (a table that takes system calls away from it).
+No consent item: it widens nothing a person would recognise.
+
+**P2. `module_calls` in a profile (jaild).** A list of module names, each a validated token
+(`sys/` then lowercase letters, digits, `_`). When jaild makes a jail of that class it asks
+the kernel for the module (`modfind`, `modstat`), takes the call number the module was
+given at load, and adds that number to the jail's `sysfil.syscalls`. Rules:
+
+- The module must be loaded and answer with a call number, or the jail is not made (the
+  class means "trapped"; a Windows app does not start untrapped by accident). jaild loads
+  `hospes_trap.ko` itself for the first such jail, as it loads `vmm.ko` for `allow_vmm`.
+- Only policy names modules; a manifest or a request cannot.
+- A jail's filter is fixed at creation, so the number must stay the module's while such a
+  jail lives. jaild never unloads the module; an unload by hand is already refused while
+  any process holds a table, and after an unload and reload jaild refuses new jails of the
+  class if the number changed while old ones are alive.
+
+**P3. Who gets the class.** Portcullis decides, not the app: a bundle whose
+`peregrinus.toml` says `target = "windows"` gets `windows`; no other bundle may name it
+(`Capabilities::restricted()`), so a native app cannot pick it to reach the module call.
+
+**P4. Fork is separate: class `windows-spawn`** = `windows` plus `fork`, `vfork`, `rfork`,
+`wait4`, `wait6`. It is a consent item like `terminal` ("Start other programs from its own
+folder"), asked at install or first launch, for Windows programs that call
+`CreateProcess`. What a child can run is what the parent can: files in the jail root (the
+signed bundle and the app's own overlay), under the same filter, uid, network and rctl
+`maxproc`. A forked child keeps the sealed allow table; `execve` drops it, and the new
+program is the runtime again, which seals its own before any Windows code runs.
+
+**What this does not close**, stated so nobody relies on it: `execve` is in `base`, so
+foreign code that jumps into libc can start a program from the overlay with no allow
+table. That program is still inside the same jail and filter, which are the boundary
+(§10.1); the trap is the correctness guard.
+
+**Gate for R2 with this in:** `winrawsys.exe` as a signed bundle through
+`portcullis launch` returns `c0000002`; `jls` shows the module's number in the jail's
+`sysfil.syscalls`; an `app`-class bundle calling the module's number gets `ENOSYS`; a jail
+of the class is refused when the module is not loadable.
+
 ## 11. If Columen replaces FreeBSD
 
 Asked by Shankar 2026-12-26: scope now what changes if Columen
