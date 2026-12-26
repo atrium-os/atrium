@@ -16,7 +16,7 @@ fn usage() {
     eprintln!(
         "Usage:\n  \
          peregrinus-pack runtime --lib <libperegrinus.so.1> --out <dir> [--arch aarch64|amd64] [--version 0.1.0] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]\n  \
-         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--linked-engine] [--archive <out.insula>] [--sign <key.pem>]"
+         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--native-lane] [--archive <out.insula>] [--sign <key.pem>]"
     );
 }
 
@@ -132,7 +132,7 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
             "--guest" => guest_source = it.next().map(PathBuf::from),
             "--guest-image" => guest_image = it.next().cloned(),
             "--abi" => runtime_abi = it.next().ok_or("--abi requires value")?.clone(),
-            "--linked-engine" => link = RuntimeLink::Linked,
+            "--native-lane" => link = RuntimeLink::SharedNative,
             "--out" => out_dir = it.next().map(PathBuf::from),
             "--archive" => archive_out = it.next().map(PathBuf::from),
             "--sign" => sign_path = it.next().cloned(),

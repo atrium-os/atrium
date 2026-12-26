@@ -571,57 +571,42 @@ manifest's class replaces `networked`, so the two do not combine yet); loading
 
 ### 10.12 The window program on x86-64 (as built 2026-12-26; R3's second half)
 
-An unmodified Windows program with a window runs as a signed, opifex-installed app through
-`portcullis launch`, in an enforcing jail of the `windows` class, on the amd64 kernel.atrium:
-it paints through frescod and receives a key press. Gate:
-`scripts/peregrinus-window-vm-check.sh`, 12 of 12 in the cloud amd64 guest. With R2 (§10.11)
+An unmodified Windows program with a window runs as a signed app in an enforcing jail of the
+`windows` class on the amd64 kernel.atrium, with the engine as the shared runtime
+`libperegrinus.so.1`: it paints through frescod and receives a key press. Gate:
+`scripts/peregrinus-window-vm-check.sh`, 14 of 14 in the cloud amd64 guest. With R2 (§10.11)
 and the 7-Zip half (§10.10) that is R3 for the Windows lane.
 
-- **The engine is linked into `bin/launch` on x86-64.** Vaahana's native lane enters the
-  program with every register the program's own, so its entry code reaches its per-thread
-  state at a fixed offset from the thread pointer, and a shared object cannot hold that
-  (`libperegrinus.so` does not link: `R_X86_64_TPOFF32 ... cannot be used with -shared`).
-  `peregrinus/peregrinus-launch-static` compiles the runtime's sources as a plain library and
-  links them into `launch`. Consequences: there is no shared runtime bundle on x86-64
-  (`peregrinus-pack app --linked-engine` writes no `[[shared-runtime]]` and asks for
-  `syscalls = "windows"`), each app bundle carries the engine (13 MB), and an engine fix
-  reaches an app when the app is repacked, not when a runtime bundle is updated. arm64 keeps
-  `libperegrinus.so.1` (it translates, and its entry code has registers to spare).
-- **The launcher requires the trap.** `launch` sets `VAAHANA_SYSCALL_TRAP=require` before
-  anything else, so with `hospes_trap.ko` unloaded, or in a class without `systrap`, the
-  window program does not start (checked).
+- **Delivered the real way.** The gate publishes the runtime and two apps in a signed catalog
+  (throwaway keys), opifexd syncs it, fetches the archives and links the one runtime file
+  into each app; `portcullis launch` starts them. opifexd refuses the app until the new shared
+  runtime is consented to (checked); the gate then approves as the administrator, standing in
+  for the install sheet. No Peregrinus gate did this before on either architecture.
+- **One engine model for both architectures** (Shankar, 2026-12-26). On x86-64 the engine
+  enters the program with every register the program's own; it used to reach its per-thread
+  state through local-exec thread-local storage, which a shared object cannot hold, so
+  `libperegrinus.so` did not link. Vaahana PR 168 moved that state to a fixed offset from
+  `%gs`, in the thread block the engine makes for the Windows program. (A first version of
+  this step linked the engine into each app's launcher instead; that is gone.)
+- **Two engine revisions for now.** `peregrinus-runtime` takes Vaahana ff0dd51 on x86-64 and
+  stays on 31d6c3b elsewhere, as two dependencies exclusive by architecture, until the arm64
+  gate has been rerun on a newer Vaahana. The x86-64 one is built with `win-rt` only (no C
+  shims): enough for the test programs, not for everything `vaahana-x86` runs.
+- **The runtime requires the trap** on x86-64 (`vaahana_x86_user::require_syscall_trap()`
+  before the program runs), so with `hospes_trap.ko` unloaded, or in a class without
+  `systrap`, nothing starts (checked). `peregrinus-pack app --native-lane` writes
+  `syscalls = "windows"`.
 - The bridge and frescod are unchanged: the engine speaks to the in-process bridge over
   `VAAHANA_FENESTRA_SOCK` exactly as on arm64, and the app needs only `graphics = "fresco"`.
-- The static launcher is pinned to Vaahana 57ec2b8 (main after PR 167); `peregrinus-runtime`
-  for arm64 stays on 31d6c3b until someone reruns the arm64 gate on a newer one.
 
 Not checked here: frescod ran headless with the compute renderer, started by the script, not
-as the session's display server; clipboard (tabulad), audio, the worker isolation mode and
-`peregrinus-wrap` were not run on x86-64; the test program is the gate's own small one, not a
-shipped application.
+as the session's display server; the consent was the administrator's request, not a press on
+the install sheet; the fetcher was `opifex-fetch --dir`, not the jailed network fetcher;
+clipboard (tabulad), audio, the worker isolation mode and `peregrinus-wrap` were not run on
+x86-64; the test program is the gate's own small one, not a shipped application.
 
-Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-launch-static` says
-"1 lockfiles, 98 crate versions, 0 failing, 0 not checked" (2026-12-26). The crate's lock
-file is the runtime's plus `ash`; `peregrinus-pack/tests/engine_manifests_in_step.rs` keeps
-the two dependency lists and lock files in step.
-
-**Where the engine lives: decided (Shankar, 2026-12-26): change Vaahana, one model for both
-architectures.** One engine per bundle was safe (the engine is on the app's side of the jail,
-I1) but a fix reached an app only by repacking, and Opifex's shared runtime bundles carry
-shared libraries only, so the engine as a shared executable would have meant extending that
-signed format. Vaahana PR 168 moves the engine's per-thread entry state to a fixed offset from
-`%gs` in the thread block it makes for the Windows program, after which `libperegrinus.so`
-links for x86-64 and `peregrinus-launch` is used unchanged. Checked by hand in the amd64
-guest with that branch (library placed in `/usr/lib` as the arm64 gate does): the window
-program paints and takes a key, the raw call is refused, and without the module nothing
-starts. The same PR adds `vaahana_x86_user::require_syscall_trap()`.
-
-To do once PR 168 is merged: build the x86-64 runtime against it (keep arm64 on 31d6c3b
-until its gate is rerun: a second, renamed dependency for `target_arch = "x86_64"`), call
-`require_syscall_trap()` in the runtime on x86-64, pack with `syscalls = "windows"` and the
-shared runtime, remove `peregrinus-launch-static` and `--linked-engine`, and move the two
-gates over. The gates then need the runtime delivered the real way, through a catalog in the
-test guest (opifexd), which no Peregrinus gate does yet on either architecture.
+Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-runtime` passes with
+the second engine dependency (2026-12-26).
 
 ## 11. If Columen replaces FreeBSD
 

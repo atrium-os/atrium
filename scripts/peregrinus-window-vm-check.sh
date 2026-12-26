@@ -1,7 +1,8 @@
 #!/bin/sh
 # Peregrinus on x86-64: an unmodified Windows program with a window runs as a
-# signed app in an enforcing jail of the `windows` class, draws through
-# frescod and receives a key press (peregrinus.md §10.12, step R3).
+# signed app in an enforcing jail of the `windows` class, with the engine as
+# the shared runtime `libperegrinus.so.1`, draws through frescod and receives
+# a key press (peregrinus.md §10.12, step R3).
 #
 #   ARCH=amd64 WINRAWSYS=<winrawsys.exe> HOSPES_TRAP_KO=<hospes_trap.ko> \
 #       sh scripts/peregrinus-window-vm-check.sh
@@ -9,13 +10,19 @@
 # Needs a running amd64 guest on a kernel.atrium with systrap(2), with the
 # jailed stack deployed and etc/jaild.policy.toml of this tree installed
 # (scripts/peregrinus-rawsys-vm-check.sh does both and should pass first).
-# The window program, its import libraries and the input probe are the ones
-# scripts/peregrinus-vm-gate.sh carries for the arm64 gate; this script cuts
-# them out of that file so that there is one copy.
+#
+# The runtime and the two apps go the way a person's would: published in a
+# signed catalog (made here with throwaway keys), installed by opifexd, which
+# fetches the archives (opifex-fetch --dir, the test fetcher) and links the
+# runtime into each app. The consent a new shared runtime needs is given as
+# the administrator (root's InstallApproved), standing in for the install
+# sheet. The window program, its import libraries and the input probe are the
+# ones scripts/peregrinus-vm-gate.sh carries for the arm64 gate; this script
+# cuts them out of that file so that there is one copy.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-window 12
+gate_begin peregrinus-window 14
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINRAWSYS:?winrawsys.exe (Vaahana tests/windows/winrawsys.c)}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -68,21 +75,28 @@ LLVM="${LLVM_BIN:-/usr/lib/llvm-19/bin}"
 build() { (cd "$1" && shift && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --release --target $T "$@" >"$W/build.log" 2>&1) || gate_abort "build failed in $1 ($W/build.log)"; }
 build "$ROOT/frescod"
 build "$ROOT/peregrinus/peregrinus-pack"
-build "$ROOT/peregrinus/peregrinus-launch-static"
+build "$ROOT/peregrinus/peregrinus-runtime" --features vaahana-engine
+PEREGRINUS_LIB_DIR="$ROOT/peregrinus/peregrinus-runtime/target/$T/release"; export PEREGRINUS_LIB_DIR
+build "$ROOT/peregrinus/peregrinus-launch" --bin launch
+build "$ROOT/portcullis" -p opifex --bin opifex --bin opifexd --bin opifex-check --bin opifex-fetch
 build "$W/probe" --config "target.$T.linker=\"rust-lld\""
 
 S="$W/stage"; rm -rf "$S"; mkdir -p "$S"
+O="$ROOT/portcullis/target/$T/release"
 cp "$ROOT/frescod/target/$T/release/frescod" "$ROOT/peregrinus/peregrinus-pack/target/$T/release/peregrinus-pack" \
-   "$ROOT/peregrinus/peregrinus-launch-static/target/$T/release/launch" "$W/probe/target/$T/release/peregrinus-vm-probe" \
-   "$W/win/win-x64-gui.exe" "$WINRAWSYS" "$HOSPES_TRAP_KO" "$S/" || gate_abort "a built file is missing"
+   "$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch" "$W/probe/target/$T/release/peregrinus-vm-probe" \
+   "$O/opifex" "$O/opifexd" "$O/opifex-check" "$O/opifex-fetch" "$W/win/win-x64-gui.exe" "$S/" || gate_abort "a built file is missing"
+cp "$PEREGRINUS_LIB_DIR/libperegrinus.so" "$S/libperegrinus.so.1" || gate_abort "no libperegrinus.so"
 cp "$WINRAWSYS" "$S/winrawsys.exe"; cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"
 tar -C "$S" -czf "$W/stage.tgz" .
 "$V" 'rm -rf /var/tmp/pgw && mkdir -p /var/tmp/pgw && cat > /var/tmp/pgw/s.tgz' < "$W/stage.tgz"
 
 P=/var/tmp/pgw
-"$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 frescod peregrinus-pack launch peregrinus-vm-probe
-  test -f /root/e2e-key.pem
+"$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 frescod peregrinus-pack launch peregrinus-vm-probe opifex opifexd opifex-check opifex-fetch
   kldstat -q -n hospes_trap && kldunload hospes_trap; kldload ./hospes_trap.ko
+  pgrep -x portcullisd >/dev/null || { mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock
+      daemon -f -o $P/portcullisd.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4; }
+  test -S /atrium/sockets/portcullis.sock
   mkdir -p /atrium/sockets/fresco /atrium/sockets/fresco-activation $P/gui; chmod 777 $P/gui
   pkill -x frescod || true; sleep 1
   rm -f /atrium/sockets/fresco/fresco.sock /atrium/sockets/fresco-activation/fresco-activation.sock
@@ -94,23 +108,54 @@ P=/var/tmp/pgw
   i=0; while [ \$i -lt 40 ] && ! test -S $P/gui/inject.sock; do sleep 1; i=\$((i+1)); done
   test -S /atrium/sockets/fresco/fresco.sock; test -S $P/gui/inject.sock
   chmod 666 /atrium/sockets/fresco/fresco.sock
+  # A catalog with throwaway keys: three root keys (two sign), a catalog key, a platform key.
+  mkdir k; for n in one two three platform catalog; do
+      openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out k/\$n 2>/dev/null; done
+  ./opifex catalog root-new site --name 'Peregrinus gate' --root k/one --root k/two --root k/three \
+      --catalog k/catalog --platform k/platform
+  ./opifex catalog root-sign site --key k/one; ./opifex catalog root-sign site --key k/two
+  ./peregrinus-pack runtime --lib libperegrinus.so.1 --out rt --arch amd64 --archive rt.insula --sign k/platform
   ./peregrinus-pack app --id org.atrium.peregrinus.wingui --name 'Win GUI' --launch $P/launch \
-      --target windows-x86_64 --mode gui --linked-engine --entrypoint guest/app.exe \
-      --guest $P/win-x64-gui.exe --out wg --sign /root/e2e-key.pem
+      --target windows-x86_64 --mode gui --native-lane --entrypoint guest/app.exe \
+      --guest $P/win-x64-gui.exe --out wg --archive wg.insula --sign k/platform
   ./peregrinus-pack app --id org.atrium.peregrinus.winraw --name 'Win raw call' --launch $P/launch \
-      --target windows-x86_64 --mode cli --linked-engine --entrypoint guest/app.exe \
-      --guest $P/winrawsys.exe --out wr --sign /root/e2e-key.pem
-  for b in wg wr; do
-    id=\$(sed -n 's/^id = \"\\(.*\\)\"/\\1/p' \$b/atrium.toml | head -1)
-    opifex uninstall \$id >/dev/null 2>&1 || true
-    opifex install \$b && portcullis policy grant \$id
+      --target windows-x86_64 --mode cli --native-lane --entrypoint guest/app.exe \
+      --guest $P/winrawsys.exe --out wr --archive wr.insula --sign k/platform
+  mkdir -p web/gate.invalid
+  for b in rt wg wr; do
+      ./opifex catalog add site \$b --arch amd64 --archive \$b.insula --url https://gate.invalid/\$b.insula
+      cp \$b.insula web/gate.invalid/
   done
+  ./opifex catalog head site --key k/catalog
+  # opifexd on its own state, root pin and socket, so a rerun starts clean.
+  openssl ec -in k/platform -pubout -out /etc/atrium/publishers/peregrinus-gate.pem 2>/dev/null
+  pkill -x opifexd || true; sleep 1
+  for id in org.atrium.peregrinus.wingui org.atrium.peregrinus.winraw; do rm -rf /var/lib/atrium/apps/\$id; done
+  mkdir -p state /var/lib/atrium/apps
+  OPIFEX_SOCKET=$P/opifex.sock OPIFEX_STATE=$P/state OPIFEX_ROOT_TOML=$P/site/root.toml OPIFEX_CHECK=$P/opifex-check \
+      OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='$P/opifex-fetch --dir $P/web' \
+      daemon -f -o $P/opifexd.log $P/opifexd
+  i=0; while [ \$i -lt 50 ] && ! test -S $P/opifex.sock; do sleep 0.2; i=\$((i+1)); done
+  OPIFEX_SOCKET=$P/opifex.sock ./opifex sync $P/site
   dmesg -c >/dev/null" > "$W/install.log" 2>&1 \
     || gate_abort "setup failed in the guest: $(tail -2 "$W/install.log" | tr '\n' ' ')"
-ok "frescod up (headless), module loaded, two signed bundles packed with the engine linked in and installed"
+ok "frescod up (headless), module loaded, runtime and two apps published in a signed catalog, opifexd synced"
+
+ask() { got "printf '%s\n' '$1' | nc -U -w 180 $P/opifex.sock"; }
+# Without consent the install is refused: a new shared runtime is an authority the person grants.
+N=$(got "OPIFEX_SOCKET=$P/opifex.sock $P/opifex get org.atrium.peregrinus.wingui 2>&1; test -e /var/lib/atrium/apps/org.atrium.peregrinus.wingui && echo INSTALLED")
+check "opifexd refuses the app until the shared runtime is consented to" "1 0" "$(has "$N" 'requires consent') $(has "$N" 'INSTALLED')"
+for id in org.atrium.peregrinus.wingui org.atrium.peregrinus.winraw; do
+    sha=$(ask "{\"op\":\"describe\",\"id\":\"$id\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
+    ask "{\"op\":\"install_approved\",\"id\":\"$id\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
+    got "portcullis policy grant $id" >> "$W/install.log"
+done
+A=/var/lib/atrium/apps/org.atrium.peregrinus
+check "both apps installed, each with the one runtime file linked in (same hash as the published library)" "2 1" \
+    "$(grep -c '"answer":"done"' "$W/install.log") $(got "sha256 -q $A.wingui/usr/lib/libperegrinus.so.1 $A.winraw/usr/lib/libperegrinus.so.1 $P/libperegrinus.so.1 | sort -u | wc -l" | tr -d ' ')"
 M=$(got "cat $P/wg/atrium.toml")
-check "the packed manifest asks for the windows class and fresco, and no shared runtime" "1 1 0" \
-    "$(has "$M" '^syscalls = "windows"') $(has "$M" '^graphics = "fresco"') $(has "$M" 'shared-runtime')"
+check "the packed manifest asks for the windows class, fresco and the shared runtime" "1 1 1" \
+    "$(has "$M" '^syscalls = "windows"') $(has "$M" '^graphics = "fresco"') $(has "$M" '^id = "org.atrium.runtime.peregrinus"')"
 
 # Launch the window program, wait for its first paint, press Shift+A through
 # frescod's injector, and note the jail's filter mode while it runs.
@@ -144,5 +189,5 @@ O2=$(run_gui g3)
 check "module loaded again: paints, takes the key, exits 0" "1 1 1" \
     "$(has "$O2" '^WIN_X64_GUI_PAINT_OK') $(has "$O2" '^WIN_X64_GUI_KEY_OK vk=0x41') $(has "$O2" '^rc=0$')"
 check "frescod is still running" 1 "$(got 'pgrep -x frescod | wc -l' | tr -d ' ')"
-got 'pkill -x frescod' >/dev/null
+got 'pkill -x frescod; pkill -x opifexd' >/dev/null
 gate_end

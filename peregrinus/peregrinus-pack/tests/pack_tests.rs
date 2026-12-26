@@ -518,7 +518,7 @@ fn pack_app_hardens_guest_dir_copy_against_symlinks_hardlinks_and_special_modes(
 
 
 #[test]
-fn a_linked_engine_bundle_asks_for_the_windows_class_and_no_shared_runtime() {
+fn a_native_lane_bundle_asks_for_the_windows_class_and_keeps_the_shared_runtime() {
     use peregrinus_pack::{render_app_atrium_toml_linked, RuntimeLink};
     let dir = tempfile::tempdir().unwrap();
     let spec = |target, isolation| AppPackSpec {
@@ -539,17 +539,13 @@ fn a_linked_engine_bundle_asks_for_the_windows_class_and_no_shared_runtime() {
         signing_key_pem: None,
     };
     let win = spec(Target::WindowsX86_64, IsolationMode::InProcess);
-    let linked = render_app_atrium_toml_linked(&win, RuntimeLink::Linked).unwrap();
-    let m = portcullis_toml::Manifest::from_str(&linked).unwrap();
-    let caps = &m.capabilities;
-    assert_eq!(caps.syscalls.as_deref(), Some("windows"));
-    assert!(caps.graphics.is_some());
-    assert!(!linked.contains("shared-runtime"), "{linked}");
     // The shared form is what it was.
     let shared = render_app_atrium_toml_linked(&win, RuntimeLink::Shared).unwrap();
     assert!(shared.contains("syscalls = \"app\"") && shared.contains("[[shared-runtime]]"));
     assert_eq!(shared, peregrinus_pack::render_app_atrium_toml(&win).unwrap());
-    // Only an in-process Windows bundle can have the engine linked in.
-    assert!(render_app_atrium_toml_linked(&spec(Target::LinuxX86_64, IsolationMode::InProcess), RuntimeLink::Linked).is_err());
-    assert!(render_app_atrium_toml_linked(&spec(Target::WindowsX86_64, IsolationMode::Worker), RuntimeLink::Linked).is_err());
+    // The native lane: the windows class, and the shared runtime as usual.
+    let native = render_app_atrium_toml_linked(&win, RuntimeLink::SharedNative).unwrap();
+    assert!(native.contains("syscalls = \"windows\"") && native.contains("[[shared-runtime]]"), "{native}");
+    assert_eq!(native.replace("syscalls = \"windows\"", "syscalls = \"app\""), shared);
+    assert!(render_app_atrium_toml_linked(&spec(Target::LinuxX86_64, IsolationMode::InProcess), RuntimeLink::SharedNative).is_err());
 }

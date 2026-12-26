@@ -201,10 +201,10 @@ pub fn pack_runtime(spec: &RuntimePackSpec) -> Result<RuntimeInfo, PackError> {
 pub enum RuntimeLink {
     /// `bin/launch` loads `libperegrinus.so.1` from the shared runtime bundle.
     Shared,
-    /// The engine is linked into `bin/launch` (`peregrinus-launch-static`): the x86-64 native
-    /// lane (peregrinus.md §10.12). Windows targets only; the app asks for the `windows`
-    /// system call class, with which the engine traps the program's own system calls.
-    Linked,
+    /// As `Shared`, for a host whose engine runs the program natively (x86-64): the app asks
+    /// for the `windows` system call class, with which the engine traps the program's own
+    /// system calls (peregrinus.md §10.11). Windows targets only.
+    SharedNative,
 }
 
 /// Render least-privilege `atrium.toml` text delegating `org.atrium.runtime.peregrinus`.
@@ -217,12 +217,8 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
 
 /// [`render_app_atrium_toml`] for either way of getting the engine.
 pub fn render_app_atrium_toml_linked(spec: &AppPackSpec, link: RuntimeLink) -> Result<String, PackError> {
-    if link == RuntimeLink::Linked
-        && (spec.target != Target::WindowsX86_64 || spec.isolation != IsolationMode::InProcess)
-    {
-        return Err(PackError::Manifest(
-            "a linked engine is for in-process windows-x86_64 bundles only".into(),
-        ));
+    if link == RuntimeLink::SharedNative && spec.target != Target::WindowsX86_64 {
+        return Err(PackError::Manifest("the native lane is for windows-x86_64 bundles only".into()));
     }
     if !is_valid_app_id(&spec.app_id) || spec.app_id.len() > 128 {
         return Err(PackError::Manifest(format!(
@@ -261,10 +257,11 @@ pub fn render_app_atrium_toml_linked(spec: &AppPackSpec, link: RuntimeLink) -> R
         }
     };
     let (class, runtime_section) = match link {
-        RuntimeLink::Shared => ("app", format!(
+        RuntimeLink::Shared | RuntimeLink::SharedNative => (
+            if link == RuntimeLink::Shared { "app" } else { "windows" },
+            format!(
             "\n[[shared-runtime]]\nid = \"{RUNTIME_ID}\"\ncatalog = \"atrium\"\npublisher = \"platform\"\nabi = \"{}\"\n",
             spec.runtime_abi)),
-        RuntimeLink::Linked => ("windows", String::new()),
     };
     let toml_text = format!(
         "[app]\n\
