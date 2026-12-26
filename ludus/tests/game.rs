@@ -650,13 +650,30 @@ fn a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints() {
     game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2].rotation = turn;
     game.frame().unwrap();
     assert_eq!((game.link().joints, game.link().commits), (3, commits));
+    // Scales that are each in range and multiply out of it down the
+    // chain, and a joint that is no number: the worker would refuse either
+    // and end the scene, so neither is sent. The arm rests (three joints
+    // go back), the game goes on, and the pose is taken again once it fits.
+    let was = game.app.world().get::<Rig>(arm).unwrap().joints.clone();
+    for bad in [1e4, f32::NAN] {
+        let mut rig = game.app.world_mut().get_mut::<Rig>(arm).unwrap();
+        rig.joints[0].scale = Vec3::splat(bad);
+        rig.joints[1].scale = Vec3::splat(bad);
+        game.frame().unwrap();
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().joints, 3 + 2);
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints = was;
+    game.frame().unwrap();
+    assert_eq!(game.link().joints, 3 + 2 + 2);
+    let (joints, commits) = (game.link().joints, game.link().commits);
     // Put back, and the whole arm lifted: its placement goes, and the one
     // joint that moved in the mesh.
     let rest = game.app.world().get::<Rig>(arm).unwrap().rest(2).unwrap();
     game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2] = rest;
     game.app.world_mut().get_mut::<Transform>(arm).unwrap().translation.y = 0.5;
     game.frame().unwrap();
-    assert_eq!((game.link().joints, game.link().last_placements), (4, 1));
+    assert_eq!((game.link().joints - joints, game.link().commits - commits, game.link().last_placements), (1, 1, 1));
     game.quit().unwrap();
     let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
 

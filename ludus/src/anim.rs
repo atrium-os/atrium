@@ -136,17 +136,26 @@ impl Animator {
 
     /// Move every layer on by `seconds`: its time, and its weight if it is
     /// fading. A layer that has faded out is dropped.
+    /// A step that is no length of time moves nothing.
     pub fn advance(&mut self, seconds: f32) {
+        if !seconds.is_finite() {
+            return;
+        }
         for layer in &mut self.layers {
             let time = layer.time + layer.speed * seconds;
             let duration = layer.clip.duration;
-            layer.time = if !time.is_finite() {
+            // A clip made in code may last no time at all, where a cooked
+            // one cannot: it is a still pose.
+            layer.time = if !time.is_finite() || !(duration > 0.0) {
                 0.0
             } else if layer.looping {
                 time.rem_euclid(duration)
             } else {
                 time.clamp(0.0, duration)
             };
+            if !layer.weight.is_finite() {
+                layer.weight = 0.0;
+            }
             if layer.fade != 0.0 {
                 layer.weight = (layer.weight + layer.fade * seconds).clamp(0.0, 1.0);
                 if layer.weight >= 1.0 {
@@ -378,6 +387,30 @@ mod tests {
         // A fade of no length is a cut.
         animator.cross_fade(turn(), 0.0, false);
         assert_eq!((animator.layers().len(), animator.layers()[0].weight), (1, 1.0));
+
+        // A clip made in code that lasts no time is a still pose, looping
+        // or not, and a step that is no length of time moves nothing: no
+        // layer's time or weight becomes a number that is none.
+        let still = Arc::new(Clip { duration: 0.0, ..(*rise()).clone() });
+        for looping in [true, false] {
+            animator.play(still.clone(), looping);
+            animator.advance(0.25);
+            assert_eq!(animator.layers()[0].time, 0.0);
+            assert!(close(animator.pose(&skin())[1].translation, [1.2, 0., 0.]));
+        }
+        animator.play(turn(), true);
+        animator.cross_fade(rise(), 0.5, false);
+        animator.advance(0.125);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            animator.advance(bad);
+        }
+        let state: Vec<(f32, f32)> = animator.layers().iter().map(|l| (l.time, l.weight)).collect();
+        assert_eq!(state, [(0.125, 0.75), (0.125, 0.25)]);
+        animator.layers_mut()[0].speed = f32::INFINITY;
+        animator.layers_mut()[1].weight = f32::NAN;
+        animator.advance(0.125);
+        assert_eq!(animator.layers()[0].time, 0.0);
+        assert!(animator.layers().iter().all(|l| l.time.is_finite() && l.weight.is_finite()));
 
         // A ninth layer takes the place of the one of least weight.
         let mut many = Animator::default();

@@ -1870,6 +1870,15 @@ is the pose of §9.17, the joints that moved.
   `Simulate::Animate`, between the game's own systems and physics, moves
   every layer on by the fixed step and sets the rig's joints. A rig
   whose animator plays nothing is left for the game to pose.
+- **A pose the worker would refuse.** The worker refuses a joint that
+  is no number or is past a million, and a refused edit ends the scene.
+  Keys that are each in range can multiply out of it down a chain of
+  joints, and a game can set a joint to anything. The draw step
+  therefore checks the rows it is about to send: a pose that does not
+  fit is not sent, the skin is drawn at rest, the game is told once on
+  its standard error, and the pose is taken again when it fits. A step
+  that is no length of time moves no layer, and a layer's time and
+  weight are never left as a number that is none.
 - **The blend.** For layers with weights that sum to *W*, each joint's
   translation and scale are the mean weighted by *w/W* of where each
   layer puts it (its track's value, or the joint's rest where the clip

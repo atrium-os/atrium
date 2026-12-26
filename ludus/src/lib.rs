@@ -114,6 +114,8 @@ pub struct Rig {
     /// What the worker has: the model's place and each joint's rows.
     placed: Placement,
     sent: Vec<ludus_scene::Joint>,
+    /// The pose last asked for could not be sent, and that has been said.
+    unfit: bool,
 }
 impl Rig {
     /// The number of the joint the skin names `name`, if exactly one has
@@ -147,7 +149,7 @@ impl Rig {
     ) -> Self {
         let joints: Vec<Transform> = skin.joints.iter().map(rest).collect();
         let sent = joint_rows(&skin, &joints);
-        Self { model, pose, skin, skin_index, joints, placed: placement(at), sent }
+        Self { model, pose, skin, skin_index, joints, placed: placement(at), sent, unfit: false }
     }
 }
 
@@ -352,7 +354,26 @@ fn draw(
         // them; each run of neighbours goes as one edit.
         for (mut rig, transform) in &mut rigs {
             let at = placement(transform);
-            let now = joint_rows(&rig.skin, &rig.joints);
+            // The worker refuses a joint that is no number or is past a
+            // million, and a refused edit ends the scene. Joints in range
+            // one by one can still multiply out of it down a long chain,
+            // so a pose that does is not sent: the skin rests, or if even
+            // that is out of range stays as the worker has it.
+            let fits = |rows: &[ludus_scene::Joint]| rows.iter().flatten().flatten().all(|x| x.abs() <= 1e6);
+            let asked = joint_rows(&rig.skin, &rig.joints);
+            let unfit = !fits(&asked);
+            let now = if !unfit {
+                asked
+            } else {
+                if !rig.unfit {
+                    eprintln!("ludus: a rig's pose puts a joint out of range; it is drawn at rest until its pose fits");
+                }
+                let rest = joint_rows(&rig.skin, &[]);
+                if fits(&rest) { rest } else { rig.sent.clone() }
+            };
+            if unfit != rig.unfit {
+                rig.unfit = unfit;
+            }
             if at == rig.placed && now == rig.sent {
                 continue;
             }
