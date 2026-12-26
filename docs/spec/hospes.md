@@ -425,8 +425,10 @@ to four days. It needs the user's consent to download the two libraries (§14 de
   written in Rust per the 2026-11-10 kernel decision, upstreamable as FreeBSD's equivalent of
   Linux's syscall user dispatch. The `SIGSYS` handler answers `rt_sigaction` queries truthfully
   (our trap handler is visible, as Firefox's seccomp handler is, and Widevine runs there).
-  **Allow tables (2026-12-26, for Peregrinus §10.4; in review, not yet used by a shipped
-  host).** A process's table is one of two kinds for life. A *trap table* is the above:
+  **The call (2026-12-26).** The module no longer takes a loadable-module slot: the kernel has
+  `systrap(2)`, call 608, which the module answers and which is `ENOSYS` without it, so a
+  jail's system call filter can name it and no other module can answer in its place.
+  **Allow tables (2026-12-26, for Peregrinus §10.11; reviewed).** A process's table is one of two kinds for life. A *trap table* is the above:
   `HOSPES_TRAP_ADD` ranges trap. An *allow table* is the reverse, for a host of foreign code
   that can appear at any address: `HOSPES_TRAP_ALLOW_ADD` names text that may make system
   calls (libc, libsys, rtld, the runtime), nothing traps while the table is being built, and

@@ -10,7 +10,6 @@
  * "allow_only: N failed".
  */
 #include <sys/param.h>
-#include <sys/module.h>
 #include <sys/wait.h>
 
 #include <link.h>
@@ -20,6 +19,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+/* SYS_systrap in our kernel's syscalls.master. */
+#define	SYS_SYSTRAP	608
 #define	OP_ADD		1
 #define	OP_ALLOW_ONLY	4
 #define	OP_ALLOW_ADD	5
@@ -125,18 +126,16 @@ add_object(struct dl_phdr_info *info, size_t size, void *arg)
 int
 main(void)
 {
-	struct module_stat st = { .version = sizeof(st) };
 	struct sigaction sa = { .sa_sigaction = on_sigsys, .sa_flags = SA_SIGINFO };
-	int id, n = 0, status;
+	int n = 0, status;
 	pid_t pid;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
-	id = modfind("sys/hospes_trap");
-	if (id < 0 || modstat(id, &st) != 0) {
-		printf("FAIL no hospes_trap module\nallow_only: 1 failed\n");
+	trap_nr = SYS_SYSTRAP;
+	if (syscall(trap_nr, 3 /* count */, 0, 0) != 0) {
+		printf("FAIL no systrap(2) (kernel without it, or hospes_trap.ko not loaded)\nallow_only: 1 failed\n");
 		return (1);
 	}
-	trap_nr = st.data.intval;
 	sigaction(SIGSYS, &sa, NULL);
 
 	check(raw_getpid() == getpid(), "before: a call from this program's text runs");

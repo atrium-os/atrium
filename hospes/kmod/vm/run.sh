@@ -19,7 +19,7 @@ if $R trap $F/trap.so 2>/tmp/k1.err; then fail "trap ran without hospes_trap.ko"
 fi
 
 kldload ./hospes_trap.ko || { echo "FAIL kldload"; exit 1; }
-echo "== $(dmesg | grep 'hospes_trap: syscall' | tail -1)"
+echo "== $(dmesg | grep 'hospes_trap: systrap' | tail -1)"
 
 # 2. Every fixture, under capability mode: loader tests, the isolation probe, the trap.
 if sh ./hospes-build.sh test $R $F; then pass "fixtures (with the probe and trap.so)"; else fail "fixtures"; fi

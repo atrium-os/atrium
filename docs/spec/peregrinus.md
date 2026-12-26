@@ -360,7 +360,7 @@ can do. The gate checks each of these:
 | I3 | No code in portcullisd or jaild exists for foreign apps. |
 | I4 | Nothing writable is shared between two apps or two personas: translation caches, VM snapshots and warm VM pools are per app and per persona, or off. |
 | I5 | Everything the app leaves at rest (overlay, translation cache, a VM's profile folder, any VM memory snapshot) is in the persona's key group or in memory only. |
-| I6 | No kernel code is reachable only because an app is foreign. The one exception is `vmm.ko`, reachable only from jails named in `[vmm]`. |
+| I6 | No kernel code is reachable only because an app is foreign. The exceptions are `vmm.ko`, reachable only from jails named in `[vmm]`, and `systrap(2)` (`hospes_trap.ko`), reachable from jails of the `windows` classes (§10.11). |
 
 A request to loosen `kern.elf64.allow_wx`, to widen the `app` sysfil profile, or to give
 any part of the runtime authority of its own is refused, not weighed.
@@ -479,14 +479,14 @@ with the device's local key. Each step has a command-line form.
   else with `STATUS_NOT_IMPLEMENTED`. In the guest, outside a jail: `winrawsys.exe` gets
   `c0000002` with the module and the host's pid without it; threads, exceptions and 7-Zip
   work with the trap armed. This is the same rule as Columen's trap page (§11).
-- **Open before R2's gate can run in a jail:** the runtime finds the module's system call
+- **Was open before R2's gate could run in a jail (now §10.11):** the runtime finds the module's system call
   with `modfind`/`modstat` and its number is assigned at load, and the `app` class allows
   none of the three. A Windows-lane class needs `modfind`, `modstat` and "the call of module
   `sys/hospes_trap`", which jaild would resolve to a number when it makes the jail; sysfil
   profiles cannot name a module's call today. That is a jaild and policy change to design
   and review, with the fork question above, as one class for the lane.
 
-### 10.11 Proposal: a system call class for the Windows lane (not accepted, not built)
+### 10.11 The system call classes for the Windows lane (accepted by Shankar 2026-12-26, built)
 
 Why: the `app` class hides the trap module's call, so the runtime cannot seal its allow
 table in an app jail (§10.10), and it has no fork. Revised after the code review thread's
@@ -538,6 +538,29 @@ is the correctness guard.
 `ENOSYS`; with the module unloaded the call answers `ENOSYS` and the bundle still runs
 (untrapped, and it says so); loading another call module never lands on the number; the
 overlay `noexec` answer is recorded.
+
+**As built (2026-12-26).** `systrap(2)` is call 608 in atrium-os/freebsd-src (branch
+`claude/systrap-call`): the kernel holds a lock shared across the call and the module takes
+it exclusively to register and to unload, so no call is in flight when the module goes. The
+module, Hospes's own host library and the tests use the fixed number; nothing looks a
+number up any more. `windows` and `windows-spawn` are in `etc/jaild.policy.toml`;
+`windows-spawn` is a consent item ("Start other programs from its own folder") and jaild
+refuses a jail of it without a memory limit (`[sysfil_class_needs]`). A launcher sets
+`VAAHANA_SYSCALL_TRAP=require`, and the runtime then refuses to start when it cannot seal.
+Gate: `scripts/peregrinus-rawsys-vm-check.sh`, 11 of 11 in the cloud amd64 guest: in a
+`windows` jail the raw call returns `c0000002` and the program carries on; the same bundle
+in the `app` class refuses to start and the kernel logs the refused `systrap`; with the
+module unloaded the `windows` bundle refuses to start.
+
+Found by the gate: **the app overlay is not `noexec`**: a program an app writes into its
+own home runs. That is so for every app, not only foreign ones, and it is inside I1; it is
+recorded here because it is what makes "jump into libc's `execve`" an exit from the trap.
+
+Not built or not run: `windows-spawn` end to end (no test program forks yet; the consent
+item and the memory rule have unit tests only, and the guest ran the old portcullisd and
+jaild binaries with the new policy file); a Windows app that also needs the network (a
+manifest's class replaces `networked`, so the two do not combine yet); loading
+`hospes_trap.ko` at boot in the image; arm64.
 
 ## 11. If Columen replaces FreeBSD
 

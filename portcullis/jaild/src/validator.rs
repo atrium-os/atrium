@@ -104,6 +104,15 @@ pub fn resolve_sysfil(
                 detail: "the develop class is for workspaces or build jails".into(),
             })
         }
+        Some(name)
+            if policy.sysfil_class_needs.memory_limit.iter().any(|c| c == name)
+                && req.rctl.as_ref().and_then(|r| r.memoryuse_mb).is_none() =>
+        {
+            Err(JaildError::PolicyViolation {
+                rule: "sysfil.memory_limit",
+                detail: format!("the {name} class needs a memory limit on the jail (rctl.memoryuse_mb)"),
+            })
+        }
         Some(name) => resolve(name).map(Some),
         None if policy.sysfil.required && req.exec.is_some() => Err(JaildError::PolicyViolation {
             rule:   "sysfil.required",

@@ -47,7 +47,7 @@ ko="$mdir/hospes_trap.ko"
 [ -f "$ko" ] || { echo "no $ko" >&2; exit 1; }
 # A parallel make has linked a .ko with objects missing and exited 0 before; gate on
 # symbols from both halves (kmod linking localises them, hence t as well as T).
-for s in hospes_trap_hook sys_hospes_trap hospes_trap_hit hospes_trap_add hospes_trap_lock hospes_trap_table_size; do
+for s in hospes_trap_hook hospes_trap_call hospes_trap_hit hospes_trap_add hospes_trap_lock hospes_trap_table_size; do
     "$NM" "$ko" | grep -q " [tT] $s\$" || { echo "hospes_trap.ko: $s missing" >&2; exit 1; }
 done
 mkdir -p "$OUT"

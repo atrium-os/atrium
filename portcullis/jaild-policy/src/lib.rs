@@ -114,6 +114,10 @@ pub struct Policy {
     /// just keeps every class at the policy-wide mode.
     #[serde(default)]
     pub sysfil_class_modes: BTreeMap<String, i32>,
+    /// `[sysfil_class_needs]`: what a jail must have to be given a class.
+    /// A top-level table for the same reason as `[sysfil_class_modes]`.
+    #[serde(default)]
+    pub sysfil_class_needs: SysfilClassNeeds,
 }
 
 /// `[sysfil]`: the system call filter profiles jaild may put on a jail
@@ -162,6 +166,15 @@ pub struct SysfilProfile {
     pub sockopts: Option<Vec<String>>,
     /// Address family names or numbers (`unix`, `inet6`).
     pub families: Option<Vec<String>>,
+}
+
+/// `[sysfil_class_needs]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SysfilClassNeeds {
+    /// Classes that may fork: a jail of one must have a `memoryuse` limit
+    /// (its `maxproc` bounds the count, this bounds what the count costs).
+    #[serde(default)]
+    pub memory_limit: Vec<String>,
 }
 
 /// A profile with its includes folded in, in the kernel's string form:

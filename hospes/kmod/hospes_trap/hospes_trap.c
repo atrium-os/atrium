@@ -22,9 +22,10 @@
  *	hospes_trap(HOSPES_TRAP_COUNT, 0, 0)		how many (td_retval)
  *
  * Only for the calling process, and allowed in capability mode: the host
- * enters capability mode before it parses the library. The syscall number
- * is dynamic; user space finds it with modfind("sys/hospes_trap") and
- * modstat's data.intval.
+ * enters capability mode before it parses the library. The call is the
+ * kernel's systrap(2) (SYS_systrap, <sys/systrap.h>), a fixed number that a
+ * jail's system call filter can name; it is ENOSYS while this module is not
+ * loaded.
  */
 
 #include <sys/param.h>
@@ -38,6 +39,8 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/signalvar.h>
+#include <sys/sx.h>
+#include <sys/syscall.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/systrap.h>
@@ -192,15 +195,16 @@ hospes_trap_fork(void *arg __unused, struct proc *p1, struct proc *p2,
 }
 
 struct hospes_trap_args {
-	register_t	op;
-	register_t	start;
-	register_t	len;
+	long	op;
+	size_t	start;
+	size_t	len;
 };
 
+/* systrap(2), <sys/systrap.h>: the kernel holds systrap_call_lock shared. */
 static int
-sys_hospes_trap(struct thread *td, void *uap_)
+hospes_trap_call(struct thread *td, long op, size_t start, size_t len)
 {
-	struct hospes_trap_args *uap = uap_;
+	struct hospes_trap_args args = { op, start, len }, *uap = &args;
 	struct proc *p = td->td_proc;
 	struct hospes_trap_table *t, *fresh;
 	struct sysentvec *sv;
@@ -293,14 +297,6 @@ sys_hospes_trap(struct thread *td, void *uap_)
 	}
 }
 
-static struct sysent hospes_trap_sysent = {
-	.sy_narg = 3,
-	.sy_call = sys_hospes_trap,
-	.sy_flags = SYF_CAPENABLED,
-};
-
-static int hospes_trap_offset = NO_SYSCALL;
-
 static int
 hospes_trap_modevent(struct module *m __unused, int what, void *arg __unused)
 {
@@ -314,16 +310,28 @@ hospes_trap_modevent(struct module *m __unused, int what, void *arg __unused)
 		    hospes_trap_fork, NULL, EVENTHANDLER_PRI_ANY);
 		atomic_store_rel_ptr((uintptr_t *)&systrap_hook,
 		    (uintptr_t)hospes_trap_hook);
-		printf("hospes_trap: syscall %d\n", hospes_trap_offset);
+		sx_xlock(&systrap_call_lock);
+		systrap_call = hospes_trap_call;
+		sx_xunlock(&systrap_call_lock);
+		printf("hospes_trap: systrap(2) is syscall %d\n", SYS_systrap);
 		return (0);
 	case MOD_UNLOAD:
+		/*
+		 * The call goes first, under its lock: once it is cleared no
+		 * thread is inside hospes_trap_call and none can enter, so no
+		 * table can appear after the count below is read.
+		 */
+		sx_xlock(&systrap_call_lock);
 		mtx_lock(&hospes_trap_mtx);
 		if (hospes_trap_live != 0) {
 			mtx_unlock(&hospes_trap_mtx);
+			sx_xunlock(&systrap_call_lock);
 			return (EBUSY);
 		}
+		systrap_call = NULL;
 		atomic_store_rel_ptr((uintptr_t *)&systrap_hook, 0);
 		mtx_unlock(&hospes_trap_mtx);
+		sx_xunlock(&systrap_call_lock);
 		EVENTHANDLER_DEREGISTER(process_exec, hospes_trap_exec_tag);
 		EVENTHANDLER_DEREGISTER(process_exit, hospes_trap_exit_tag);
 		EVENTHANDLER_DEREGISTER(process_fork, hospes_trap_fork_tag);
@@ -333,5 +341,10 @@ hospes_trap_modevent(struct module *m __unused, int what, void *arg __unused)
 	}
 }
 
-SYSCALL_MODULE(hospes_trap, &hospes_trap_offset, &hospes_trap_sysent,
-    hospes_trap_modevent, NULL);
+static moduledata_t hospes_trap_mod = {
+	"hospes_trap",
+	hospes_trap_modevent,
+	NULL
+};
+DECLARE_MODULE(hospes_trap, hospes_trap_mod, SI_SUB_DRIVERS, SI_ORDER_ANY);
+MODULE_VERSION(hospes_trap, 2);
