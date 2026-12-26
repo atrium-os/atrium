@@ -3410,3 +3410,29 @@ fn tier2_backend_a_varying_array_indexed_past_its_end_stays_in_bounds() {
             "fragment {fragment}: refused for the wrong reason: {err}");
     }
 }
+
+/// The registry's per-shader answers last only as long as the shader:
+/// asking about an id it doesn't hold caches nothing, and forgetting a
+/// shader drops every answer about it, so a register-and-forget loop
+/// keeps the caches bounded.
+#[test]
+fn tier2_registry_caches_only_what_it_holds() {
+    let (_cache, registry) = tier2_registry();
+    for raw in 1_000..1_100 {
+        let id = aqueduct_gpu_host::tier2_registry::Tier2ShaderId(raw);
+        let _ = (registry.fs_input_bytes(id), registry.fs_table_use(id),
+            registry.fs_color_slots(id), registry.fs_flat_lanes(id),
+            registry.fs_pixel_invariant(id), registry.fs_texblit(id),
+            registry.vs_varying_bytes(id));
+    }
+    assert_eq!(registry.cached_answer_count(), 0, "answers about unknown ids were kept");
+    for _ in 0..3 {
+        let id = registry.register(&build_flat_fs()).expect("fs");
+        let _ = (registry.fs_input_bytes(id), registry.fs_table_use(id),
+            registry.fs_color_slots(id), registry.fs_flat_lanes(id),
+            registry.fs_pixel_invariant(id), registry.fs_texblit(id));
+        assert!(registry.cached_answer_count() >= 6, "the answers were not cached");
+        registry.forget(id);
+        assert_eq!(registry.cached_answer_count(), 0, "forget left answers behind");
+    }
+}

@@ -274,7 +274,7 @@ impl Tier2Registry {
             .and_then(|m| m.functions.into_iter().next())
             .map(|f| f.varying_output_bytes)
             .unwrap_or(0);
-        self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, bytes);
+        self.cache_if_held(&self.varying_bytes_by_id, id, bytes);
         Some(bytes)
     }
 
@@ -299,7 +299,7 @@ impl Tier2Registry {
                         | atrium_spv_ir::Op::Fwidth(_))))
             }))
             .unwrap_or(false);
-        self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, invariant);
+        self.cache_if_held(&self.pixel_invariant_by_id, id, invariant);
         invariant
     }
 
@@ -317,7 +317,7 @@ impl Tier2Registry {
             Some(spirv) => fs_table_use_of(&spirv),
             None => Some(FsTableUse { derivatives: true, slots: 0 }),
         };
-        self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, usage);
+        self.cache_if_held(&self.fs_table_by_id, id, usage);
         usage
     }
 
@@ -336,7 +336,7 @@ impl Tier2Registry {
             .map_or(u8::MAX, |m| m.varyings.iter()
                 .filter(|v| v.location < 8)
                 .fold(0u8, |acc, v| acc | (1 << v.location)));
-        self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, mask);
+        self.cache_if_held(&self.fs_color_slots_by_id, id, mask);
         mask
     }
 
@@ -352,7 +352,7 @@ impl Tier2Registry {
             .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
             .map_or(0, |m| fs_input_reach(&m))
             .min(MAX_VARYING_BYTES);
-        self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, bytes);
+        self.cache_if_held(&self.fs_input_bytes_by_id, id, bytes);
         bytes
     }
 
@@ -383,7 +383,7 @@ impl Tier2Registry {
             })
             .unwrap_or_default()
             .into();
-        self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Arc::clone(&lanes));
+        self.cache_if_held(&self.fs_flat_lanes_by_id, id, Arc::clone(&lanes));
         lanes
     }
 
@@ -401,7 +401,7 @@ impl Tier2Registry {
             return b;
         }
         let result = self.compute_texblit(id);
-        self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, result);
+        self.cache_if_held(&self.texblit_by_id, id, result);
         result
     }
 
@@ -458,6 +458,37 @@ impl Tier2Registry {
             self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        }
+    }
+
+    /// How many answers about shaders the registry keeps cached, over all
+    /// its per-shader maps (for tests of their bounds).
+    #[doc(hidden)]
+    pub fn cached_answer_count(&self) -> usize {
+        self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Caches an answer about `id` only while the registry holds `id`, so
+    /// asking about unknown or unregistered ids grows no map. The SPIR-V
+    /// map's lock is held across the insert: an unregister that removed
+    /// the SPIR-V first finds no entry left behind, and one that comes
+    /// after removes this one.
+    fn cache_if_held<V>(&self, map: &Mutex<HashMap<Tier2ShaderId, V>>,
+                        id: Tier2ShaderId, value: V) {
+        let spirv = self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner);
+        if spirv.contains_key(&id) {
+            map.lock().unwrap_or_else(PoisonError::into_inner).insert(id, value);
         }
     }
 
