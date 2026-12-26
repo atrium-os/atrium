@@ -122,13 +122,24 @@ fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
     }
 }
 
+/// What a triangle's directions of growing u and growing v must be for a
+/// normal texture to be read there: the shorter (in metres for each unit
+/// of the coordinate) no less than this part of the longer, and the sine
+/// of the angle between them no less than this. A texture stretched a
+/// hundred times further one way than the other, or sheared nearly to a
+/// line, has no frame: a fragment stage finds the two directions from
+/// differences a pixel apart, which carry no more than this.
+pub const TEXTURE_FRAME: f32 = 1e-2;
+
 /// The normal a finish's normal texture turns `n` to at `uv` on `tri`:
 /// the texture's red along the triangle's own direction of growing u,
 /// made square to `n`; its green along the direction square to both that
 /// lies towards shrinking v (up the image); its blue along `n`. `n`
-/// itself where the triangle's texture coordinates span no area or the
-/// result is no direction. A fragment stage finds the same two
-/// directions from how position and coordinates change across the screen.
+/// itself where the triangle's texture coordinates span no area, or are
+/// so stretched or sheared that the two directions of growing u and v
+/// are no pair ([`TEXTURE_FRAME`]), or the result is no direction. A fragment stage
+/// finds the same two directions from how position and coordinates
+/// change across the screen, and holds them to the same test.
 fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2]) -> V {
     let Some(texture) = &finish.normal else { return n };
     let [uv0, uv1, uv2] = tri.uv;
@@ -137,9 +148,21 @@ fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2]) -> 
     // Towards growing u and growing v, a metre for each unit of them.
     let along = scale(sub(scale(tri.e1, dv2), scale(tri.e2, dv1)), 1. / det);
     let down = scale(sub(scale(tri.e2, du1), scale(tri.e1, du2)), 1. / det);
+    // Each a direction of some length, and the two not along one line:
+    // a texture stretched to a line across the triangle has no frame.
+    let (la, ld) = (dot(along, along).sqrt(), dot(down, down).sqrt());
+    let spanned = cross(along, down);
+    let within = |long: f32| long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1;
+    if !(within(la)
+        && within(ld)
+        && la.min(ld) > TEXTURE_FRAME * la.max(ld)
+        && dot(spanned, spanned).sqrt() > TEXTURE_FRAME * la * ld)
+    {
+        return n;
+    }
     let t = sub(along, scale(n, dot(n, along)));
     let long = dot(t, t).sqrt();
-    if !(long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1) {
+    if !within(long) {
         return n;
     }
     let t = scale(t, 1. / long);

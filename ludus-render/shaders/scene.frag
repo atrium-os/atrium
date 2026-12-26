@@ -185,9 +185,15 @@ void main() {
         float det = sx.x * sy.y - sy.x * sx.y;
         vec3 along = (px * sy.y - py * sx.y) / det;
         vec3 down = (py * sx.x - px * sy.x) / det;
+        // A texture stretched to a line across the triangle has no frame
+        // (`TEXTURE_FRAME` in the reference).
+        float la = length(along);
+        float ld = length(down);
+        bool framed = la > 1e-18 && la < 1e18 && ld > 1e-18 && ld < 1e18 && min(la, ld) > 1e-2 * max(la, ld)
+            && length(cross(along, down)) > 1e-2 * la * ld;
         vec3 t = along - n * dot(n, along);
         float tl = length(t);
-        if (tl > 1e-18 && tl < 1e18) {
+        if (framed && tl > 1e-18 && tl < 1e18) {
             t /= tl;
             vec3 b = cross(n, t);
             if (dot(b, down) > 0.0) {

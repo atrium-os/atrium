@@ -2573,11 +2573,18 @@ follow.
   for a cooker to get wrong, and mirrored coordinates need no sign. The
   cost: the frame turns at each triangle's edge instead of being
   blended, which shows only on coarse curved meshes with strong normal
-  textures. A triangle whose coordinates span no area keeps its lit
-  normal.
+  textures. **A texture with no frame is left out, by one test in both
+  renderers** (`TEXTURE_FRAME`): the two directions must each be of
+  some length, the shorter no less than a hundredth of the longer, and
+  the sine of the angle between them no less than a hundredth. A
+  texture stretched to a line across a triangle, or nearly, keeps the
+  lit normal; a fixture draws one exactly so and one a ten-millionth
+  off (before the test, 42,832 pixels of it differed from the
+  reference; with it, 69, the same as with no normal texture).
 - **On a device.** Per-draw constants are full at 128 bytes and Vulkan
   promises four descriptor sets, so: the draw's texture set names five
-  images (a lone texture is the first, with white in the rest), a
+  images (a lone texture is the first, with white in the rest; no place
+  of a bound set is ever unwritten, the show pass's included), a
   finish's five are a *group* made once (`Device::create_texture_group`)
   and named as the draw's texture; plain-number textures are images of
   their own (`create_texture_plain`), so one image used both ways is

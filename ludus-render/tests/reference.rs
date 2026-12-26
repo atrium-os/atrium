@@ -1825,6 +1825,40 @@ fn surfaces_with_a_finish_are_lit_as_the_reference_lights_them() {
 }
 
 #[test]
+fn a_normal_texture_stretched_to_a_line_is_left_out_and_nothing_unreal_is_drawn() {
+    let _alone = common::alone();
+    let mut scene = finished_scene();
+    // The wall's and the floor's texture coordinates: every v the same on
+    // one card, and almost the same on another, far inside the bound.
+    let flattened = |v: [f32; 4]| {
+        let card = card();
+        let uvs = card.uvs.iter().zip(v).map(|(uv, v)| [uv[0], v]).collect();
+        Arc::new(Geometry { uvs, ..(*card).clone() })
+    };
+    scene.geometry[0].geometry = flattened([0.5; 4]);
+    scene.geometry[1].geometry = flattened([0.5, 0.5, 0.5 + 1e-7, 0.5 + 1e-7]);
+    let mut renderer = renderer();
+    let frame = renderer.render(&scene).unwrap();
+    drop(renderer);
+    assert!(frame.colour.iter().flatten().all(|x| x.is_finite()), "numbers that are not finite in the frame");
+    assert!(shaded_at(&scene, WIDTH, HEIGHT).unwrap().iter().flatten().all(|x| x.is_finite()));
+    let (compared, wrong) = finish_lighting(&frame, &scene, &scene);
+    // The two cards drawn with no normal texture at all are the same
+    // picture: the texture was left out, not read in some frame.
+    let mut bare = take(&scene);
+    for placed in bare.geometry.iter_mut().take(2) {
+        if let Some(finish) = &mut placed.finish {
+            finish.normal = None;
+        }
+    }
+    let unlike = finish_lighting(&frame, &scene, &bare).1;
+    common::say(&format!("a normal texture stretched to a line: {compared} px compared, {wrong} differ, {unlike} unlike no normal texture"));
+    assert!(compared > WIDTH * HEIGHT / 4, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    assert!(unlike as f64 <= LIGHT_TOLERATED * compared as f64, "{unlike} of {compared} pixels read the normal texture");
+}
+
+#[test]
 fn a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them() {
     let _alone = common::alone();
     let (arm, wall) = (arm(), grid(8, |_, _| 0.0));

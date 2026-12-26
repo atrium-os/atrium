@@ -4057,6 +4057,34 @@ mod geometry_tests {
         close(left, add(whole(m, up, 5), [3.0, 0.0, 0.0]), "glow, left");
         close(right, add(whole(m, up, 24), [0.0, 0.0, 0.5]), "glow, right");
 
+        // A texture stretched to a line across the mesh (every v the
+        // same) has no frame to turn a normal in: the normal texture is
+        // left out, exactly, and nothing unreal is drawn.
+        let line = store.put(
+            &cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, Some(&[[0., 0.5], [1., 0.5], [1., 0.5], [0., 0.5]]))
+                .unwrap(),
+        );
+        let mut stretched = Session::new(65_536).unwrap();
+        stretched.set_assets(store.open());
+        view(&mut stretched);
+        set(&mut stretched, 902, SUN, sun.clone()).unwrap();
+        set(&mut stretched, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: line }).unwrap();
+        set(&mut stretched, 3, TEXTURE_ASSET, TextureAssetParams { hash: lean }).unwrap();
+        set(&mut stretched, 6, MODEL, ModelParams { geometry: 1, material: 7, world_from_mesh: place }).unwrap();
+        let mut pictures = Vec::new();
+        for (version, normal_texture) in [(0, 3), (1, 0)] {
+            set(&mut stretched, 7, FINISH, FinishParams { normal_texture, ..plain.clone() }).unwrap();
+            stretched
+                .commit(version, |_, snapshot, _, _| {
+                    pictures.push(render::shaded_at(snapshot, 64, 64).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(pictures[0].iter().flatten().all(|x| x.is_finite()));
+        assert_eq!(pictures[0], pictures[1], "a normal texture with no frame was read");
+        close(pictures[0][32 * 64 + 24], whole(matter(1.0, 1.0), up, 24), "stretched to a line");
+
         // A batch draws a finish too, its tint on the base colour.
         let mut rows = Session::new(65_536).unwrap();
         rows.set_assets(store.open());

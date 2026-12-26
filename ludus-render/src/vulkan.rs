@@ -848,11 +848,22 @@ impl Vulkan {
                     image_view: self.colour.view,
                     image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 }];
-                let writes = [vk::WriteDescriptorSet::default()
-                    .dst_set(self.show_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&images)];
+                // The show stage reads the first place alone; the other
+                // four name the white texture, so that no place of a set
+                // a draw binds is ever unwritten.
+                let white = self.textures.get(&self.white).ok_or(Error::Device("no white texture".into()))?;
+                let rest = [vk::DescriptorImageInfo {
+                    sampler: self.texture_sampler,
+                    image_view: white.image.view,
+                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                }];
+                let writes: [_; GROUP] = std::array::from_fn(|binding| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.show_set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(if binding == 0 { &images } else { &rest })
+                });
                 self.device.update_descriptor_sets(&writes, &[]);
             }
         }
