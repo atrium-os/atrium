@@ -233,3 +233,56 @@ fn a_retype_under_a_revoke_is_refused_before_it_zeroes() {
     assert_eq!(marks(&s, U), (0, 0));
     s.check().unwrap();
 }
+
+/// Headers are taken from the far end, and a call that makes many small
+/// objects takes many. Memory zeroed ahead for a larger object can reach
+/// up to where they go: what the headers then take is no longer clean.
+#[test]
+fn clean_memory_gives_way_to_the_headers_of_what_is_made_below_it() {
+    let mut s = S::boot(24).unwrap().with_zero_step(64).unwrap();
+    // A small untyped object of its own, 16 KiB.
+    assert_eq!(s.retype(U, Kind::Untyped, 14, &[root(2)]), Ok(()));
+    let small = root(2);
+    let headers = |s: &S| s.obj_view(obj(s, small)).unwrap().headers;
+    // Three endpoints that stay, and small objects made and deleted
+    // until the headers they leave behind fill a quarter of it and the
+    // watermark is past the first page.
+    let stay: Vec<SlotRef> = [3, 14, 15].map(root).to_vec();
+    assert_eq!(s.retype(small, Kind::Endpoint, 0, &stay), Ok(()));
+    while headers(&s) < 3712 {
+        assert_eq!(s.retype(small, Kind::Reply, 0, &[root(4)]), Ok(()));
+        assert_eq!(s.delete(root(4), BIG), Ok(Progress::Done));
+    }
+    let taken = headers(&s);
+    assert!(taken <= 4032, "{taken}");
+    assert!(marks(&s, small).0 > 4096 && marks(&s, small).0 <= 8192);
+    // A frame that just fits at 8,192 to 12,288, zeroed up to its last
+    // step and not made.
+    while marks(&s, small).1 < 12288 - 64 {
+        assert_eq!(
+            s.retype_step(small, Kind::Frame, 0, &[root(5)]),
+            Ok(Progress::Preempted)
+        );
+    }
+    let (mark, clean) = marks(&s, small);
+    assert_eq!(clean, 12224);
+    // Eight small objects below it: their headers reach down into what was
+    // clean, and clean gives way to exactly where they begin.
+    let dsts: Vec<SlotRef> = (6..14).map(root).collect();
+    assert_eq!(
+        s.retype_step(small, Kind::Reply, 0, &dsts),
+        Ok(Progress::Done)
+    );
+    s.check().unwrap();
+    let after = marks(&s, small);
+    assert!(after.0 > mark);
+    assert_eq!(headers(&s), taken + 8 * 64);
+    assert!(clean + headers(&s) > 1 << 14);
+    assert_eq!(after.1, (1 << 14) - headers(&s));
+    // The frame no longer fits, and is refused before any zeroing.
+    assert_eq!(
+        s.retype_step(small, Kind::Frame, 0, &[root(5)]),
+        Err(Error::NoMemory)
+    );
+    assert_eq!(marks(&s, small), after);
+}

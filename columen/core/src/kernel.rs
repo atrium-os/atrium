@@ -90,6 +90,17 @@ pub const IRQ_HANDLER_BITS: u8 = 9;
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
 
+// What an untyped object's header keeps in one word (`core` spec §4p):
+// its watermark, which is at most its size, and how far beyond it the
+// memory is zero, which is less than the gap before an aligned object
+// and the objects of one call, each under `MAX_RETYPE_BYTES`. A larger
+// frame or a larger call has to widen the fields first; a value that
+// does not fit is refused where it is stored (`Header::set_marks`).
+const _: () = assert!(
+    1u64 << MAX_UNTYPED_BITS < 1u64 << crate::layout::header::HANDED_OUT_BITS
+        && 2 * MAX_RETYPE_BYTES <= 1 << crate::layout::header::CLEAN_AHEAD_BITS
+);
+
 /// Why a call did not do what was asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stop {
@@ -2337,7 +2348,14 @@ impl<M: Mem> Kernel<M> {
         u.set_children(&mut self.mem, children)?;
         // Nothing below the watermark counts as clean; device memory
         // has none.
-        let clean = if device { end_at } else { clean.max(end_at) };
+        // Nor does anything where the new headers now are: memory
+        // zeroed ahead for a larger object can reach up to there.
+        let floor = room.checked_sub(base).ok_or(corrupt)?;
+        let clean = if device {
+            end_at
+        } else {
+            clean.min(floor).max(end_at)
+        };
         u.set_marks(&mut self.mem, (end_at, clean))?;
         u.set_header_bytes(&mut self.mem, headers)?;
         Ok(Progress::Done)

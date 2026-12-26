@@ -503,6 +503,9 @@ struct Seen {
     /// Steps after which an untyped object had less clean memory than
     /// before, counted from its start: its reset, with some standing.
     clean_lost: u64,
+    /// Steps after which clean memory ended where new headers begin,
+    /// lower than it was.
+    clean_to_headers: u64,
     device_memory_again: u64,
     device_frames_gone: u64,
     /// Checks made while a device frame was mapped, and while a revoke
@@ -2775,11 +2778,17 @@ impl World {
                         }
                         self.seen.clean_words += (clean - o.watermark) / 8;
                         // Nothing takes clean memory back but the
-                        // object's own reset, which takes all of it.
+                        // object's own reset, which takes all of it,
+                        // and new headers, which take what they cover.
                         let was = self.cleans.insert(h.at().raw(), (o.watermark, clean));
                         if let Some((mark, had)) = was.filter(|(_, had)| clean < *had) {
-                            assert_eq!((o.watermark, clean), (0, 0), "clean fell: {ctx}");
-                            self.seen.clean_lost += u64::from(had > mark);
+                            let floor = (1u64 << o.bits) - o.headers;
+                            if clean == floor && o.watermark > 0 {
+                                self.seen.clean_to_headers += 1;
+                            } else {
+                                assert_eq!((o.watermark, clean), (0, 0), "clean fell: {ctx}");
+                                self.seen.clean_lost += u64::from(had > mark);
+                            }
                         }
                     }
                     assert_eq!(h.header_bytes(mem).unwrap(), o.headers, "headers: {ctx}");
@@ -8928,6 +8937,125 @@ fn the_gap_before_an_aligned_object_is_zeroed_before_the_object() {
     assert_eq!(again, (8192 - small).div_ceil(1024) - 1);
     assert_eq!(marks(&w), (8192, 8192));
     w.compare("the frame made");
+}
+
+/// Headers come from the far end, and memory zeroed ahead for a larger
+/// object can reach up to where the next ones go. A call that makes
+/// more objects than the one the zeroing was for writes its headers
+/// there: clean gives way to where they begin, in both, and what is
+/// still called clean is still zero.
+#[test]
+fn clean_memory_gives_way_to_the_headers_of_what_is_made_below_it() {
+    let mut w = World::boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let retype = |kind, dsts: &[u16]| Op::Retype {
+        untyped: u,
+        kind,
+        bits: 0,
+        dsts: dsts.iter().map(|i| root(*i)).collect(),
+    };
+    let marks = |w: &World| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        (
+            h.watermark(mem).unwrap(),
+            h.clean(mem).unwrap(),
+            h.header_bytes(mem).unwrap(),
+        )
+    };
+    // An endpoint that stays, and small objects made and deleted until
+    // a frame at 8,192 fits with not a byte to spare.
+    assert_eq!(w.apply(&retype(Kind::Endpoint, &[2])), Ok(true));
+    while marks(&w).2 < 4032 {
+        assert_eq!(w.apply(&retype(Kind::Reply, &[3])), Ok(true));
+        assert_eq!(w.apply(&Op::Delete(root(3), 1000)), Ok(true));
+    }
+    let (mark, _, taken) = marks(&w);
+    assert!(mark > 4096 && mark <= 8192 && taken == 4032);
+    // One call zeroes all of the frame but its last word.
+    w.zero_in_steps_of(12288 - mark - 8);
+    let frame = retype(Kind::Frame, &[3]);
+    assert_eq!(w.apply(&frame), Ok(false));
+    assert_eq!(marks(&w), (mark, 12280, taken));
+    w.compare("zeroed to the frame's last word");
+    // Two small objects below: one header more than the frame would
+    // have had, where the frame's end would have been.
+    assert_eq!(w.apply(&retype(Kind::Reply, &[4, 5])), Ok(true));
+    assert_eq!(marks(&w), (mark + 128, 12288 - 64, taken + 128));
+    w.compare("headers where clean memory was");
+    // The frame no longer fits.
+    assert_eq!(w.apply(&frame), Err("NoMemory"));
+    assert_eq!(marks(&w).1, 12288 - 64);
+}
+
+/// The one way clean memory is taken back whole, met on purpose and
+/// often (the walks meet it a few times a run): an untyped object's
+/// last child goes while zeroing done ahead for an object never made
+/// still stands. Each time all the memory is filled with ones, and
+/// whatever is made next is read zero at its birth.
+#[test]
+fn memory_is_reset_with_clean_memory_standing_time_and_again() {
+    let u = S::BOOT_UNTYPED_SLOT;
+    let retype = |kind, dst: u16| Op::Retype {
+        untyped: u,
+        kind,
+        bits: 0,
+        dsts: vec![root(dst)],
+    };
+    let marks = |w: &World| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        (
+            h.watermark(mem).unwrap(),
+            h.clean(mem).unwrap(),
+            h.header_bytes(mem).unwrap(),
+        )
+    };
+    // Ones from `from` up to where the headers begin.
+    let fill = |w: &mut World, from: u64| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let body = h.body(w.kernel.mem()).unwrap();
+        let end = (1u64 << UNTYPED_BITS) - marks(w).2;
+        for word in from / 8..end / 8 {
+            columen_core::Mem::store(w.kernel.mem_mut(), body.word(word).unwrap(), u64::MAX)
+                .unwrap();
+        }
+    };
+    let (mut lost, mut steps) = (0, 0);
+    for seed in 1..=60u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut w = World::boot();
+        w.zero_in_steps_of([64, 256, 1024][rng.below(3)]);
+        fill(&mut w, 0);
+        for _ in 0..10 {
+            // One or two objects, made however many calls it takes.
+            let kinds = [Kind::Frame, Kind::Endpoint, Kind::Reply, Kind::Notification];
+            for dst in [2, 3].into_iter().take(1 + rng.below(2)) {
+                let op = retype(kinds[rng.below(4)], dst);
+                while w.apply(&op) == Ok(false) {}
+            }
+            // Some zeroing ahead for a frame, most often never made.
+            let ahead = retype(Kind::Frame, 4);
+            for _ in 0..1 + rng.below(6) {
+                if w.apply(&ahead) != Ok(false) {
+                    break;
+                }
+            }
+            let (mark, clean, _) = marks(&w);
+            lost += u64::from(clean > mark);
+            // What is neither an object nor clean holds anything.
+            fill(&mut w, clean);
+            w.compare("filled beyond what is clean");
+            for slot in [2, 3, 4] {
+                let _ = w.apply(&Op::Delete(root(slot), 1000));
+            }
+            assert_eq!(marks(&w), (0, 0, 0));
+            fill(&mut w, 0);
+        }
+        assert_eq!(w.seen.clean_lost, lost - steps);
+        steps = lost;
+    }
+    assert!(lost > 400, "{lost}");
 }
 
 /// What `Retype` makes is zeroed, whatever the memory held, and a move

@@ -122,8 +122,10 @@ pub(crate) mod header {
     /// bytes beyond them are zero already (`core` spec §4p). The second
     /// is less than two of the most one `Retype` makes: the gap before
     /// an aligned object and the object.
-    pub(crate) const HANDED_OUT: Field = Field::new(0, 41);
-    pub(crate) const CLEAN_AHEAD: Field = Field::new(41, 23);
+    pub(crate) const HANDED_OUT_BITS: u32 = 41;
+    pub(crate) const CLEAN_AHEAD_BITS: u32 = 23;
+    pub(crate) const HANDED_OUT: Field = Field::new(0, HANDED_OUT_BITS);
+    pub(crate) const CLEAN_AHEAD: Field = Field::new(HANDED_OUT_BITS, CLEAN_AHEAD_BITS);
     pub(crate) const HEADERS: u64 = KIND_B;
     pub(crate) const CHILDREN_WORD: u64 = KIND_C;
     pub(crate) const CHILDREN: Field = Field::new(0, 32);

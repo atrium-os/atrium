@@ -5361,6 +5361,48 @@ Review of 2de36fe (no High). Asked for and built:
     `IssueHandler` in the model with a smaller step than the
     kernel's repeat inside one step, which only a test's step can
     show.
+    **Reviewed 2026-12-26 (of 276951eb): C-Z-1 and the step closed,
+    three Lows, each done.** (1) The 23-bit field: a compile-time
+    assertion ties the two fields to `MAX_UNTYPED_BITS` and
+    `MAX_RETYPE_BYTES`; the store already refused what does not fit
+    (`Corrupt`, nothing written), now with a unit test of pairs one
+    beyond the field, far beyond, below the watermark and beyond
+    any object, and of the most that fits read back. (2) A written
+    lockstep test resets an untyped object with clean standing over
+    400 times, all its memory filled with ones before and after.
+    (3) `columen/proofs/clean.rs`: the encoding round trip both
+    ways, and `watermark <= clean`, clean below the headers and
+    under 4 MiB ahead kept by the step, the making and the reset;
+    six mutations rejected.
+    **C-Z-2 (mine, found writing that proof; Medium; fixed, not
+    reviewed): clean could stand where new headers are written.**
+    Memory zeroed ahead for a larger object can reach up to where
+    the next headers go; a call that then makes more small objects
+    than that one would have takes its headers from there, and
+    clean was left as it was: the model's invariant `clean +
+    headers <= size` broken, and in the kernel header words inside
+    memory called clean. No byte of anyone's was readable by it,
+    since objects end below the headers whatever clean says; a
+    later change that trusted clean alone would have been wrong.
+    Now clean is cut back to where the headers begin when objects
+    are made. Tests: the model's and the lockstep run's
+    `clean_memory_gives_way_to_the_headers…` (the first failed the
+    invariant before the fix); the harness lets clean fall only to
+    `(0, 0)` or to exactly the headers' floor. No walk had met it:
+    it needs zeroing to within a header of the far end.
+    Planted faults: 4 of 4 found (clean left standing at the
+    commit, in the kernel and in both; a store of the marks that
+    cuts what does not fit; a reset that leaves clean standing).
+    **The stack check stopped the KVM run of 276951eb.** On the
+    Ubuntu box the same commit builds with larger frames than in
+    the cloud (an entry from a program could take 8,264 bytes of a
+    core's stack, limit 8,192; here 7,656), so no guest booted and
+    the timing is still owed. `Untyped.Retype`,
+    `Thread.ReadRegisters` and `Thread.WriteRegisters` are now
+    functions of their own in `kernel/src/call.rs`, which takes
+    their arrays out of the frame of every call: 448 bytes less
+    here (7,208). Why the two machines' builds differ with one
+    compiler is not known.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one

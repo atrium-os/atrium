@@ -590,6 +590,26 @@ the first cell repeats the call like any caller. The placement arithmetic and
 its proof are unchanged. The worst hold a program can cause is to be measured
 again under KVM (§8).
 
+**Clean gives way to headers (found 2026-12-26 while writing the proof; the
+note above did not have it).** Headers are taken from the untyped object's far
+end, and memory zeroed ahead for a larger object can reach up to where the
+next headers go. A call that then makes more objects than that one would have
+writes its headers into memory called clean. So when objects are made, clean
+is cut back to where the headers now begin: `clean = max(end, min(clean, size
+- headers))`. This is the second thing that moves clean down, by at most the
+512 bytes of one call's headers, and only in a call that makes objects, so the
+bound on `Preempted` answers stands with that much added per call that makes
+something. As first built the model's invariant could be broken this way (no
+byte of another cell's was readable: objects end below the headers whatever
+clean says). Tests in the model and the lockstep run, and it is one of the
+facts `columen/proofs/clean.rs` proves: the encoding of the two numbers in one
+word, and that a step, the making of objects and the reset each keep
+`watermark <= clean`, clean below the headers, and clean less than 4 MiB
+ahead. The review's three Lows on the build are closed with it: the field's
+width is tied to the largest call at compile time and a pair that does not
+fit is refused where it is stored; a written test resets memory with clean
+standing over 400 times; the proof.
+
 ### 3.5 Executable memory
 
 - **There is one ExecGrant object**, made at boot. Every right to make memory

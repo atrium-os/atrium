@@ -1468,8 +1468,10 @@ compare both words of every Reply object with the model's after every step.
   below the end of what it would place, it zeroes from clean up to the end or
   one step, writes the marks, and returns `Preempted` if the end is not
   reached. Otherwise it commits as before, without zeroing in the loop, and
-  writes the marks `(end, max(clean, end))`. A device range's clean is always
-  its watermark.
+  writes the marks `(end, max(end, min(clean, room)))`, `room` being where the
+  headers begin once this call's are taken: clean gives way to them. A device
+  range's clean is always its watermark. A compile-time assertion ties the
+  two fields' widths to `MAX_UNTYPED_BITS` and `MAX_RETYPE_BYTES`.
 - **`make_small`** is `make` for a DMA domain or an interrupt handler,
   repeated; one round by a compile-time assertion that twice the object is
   within a step.

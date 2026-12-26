@@ -581,8 +581,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         u.watermark = end_at;
         // Nothing below the watermark counts as clean. (A smaller
         // untyped object was not zeroed, and starts with nothing clean.)
+        // Nor does anything where the new headers now are: memory
+        // zeroed ahead for a larger object can reach up to there.
         if !uo.device {
-            u.clean = u.clean.max(end_at);
+            let floor = room.checked_sub(uo.base).ok_or(Error::Internal)?;
+            u.clean = u.clean.min(floor).max(end_at);
         }
         u.headers = headers;
         Ok(Progress::Done)
