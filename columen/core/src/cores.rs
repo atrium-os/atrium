@@ -1251,9 +1251,7 @@ impl<M: Mem> Kernel<M> {
         let block = self.block(core)?;
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(core, r)? {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
             }
         }
         Ok(())
@@ -1298,17 +1296,7 @@ impl<M: Mem> Kernel<M> {
                 || self.names(block, What::Space, r.space.0, r.space.1)?
                 || self.names(block, What::Table, r.root.0, r.root.1)?
             {
-                self.set_run(mine, None)?;
-                hw.load_root(&self.mem, core, None);
-                // A core in a call of its own counts when it leaves:
-                // but what it counts then is no longer this thread's.
-                // It counts here, by the words it took the thread
-                // with, and has nothing to count until it takes a
-                // thread again (review finding C-B-6).
-                if self.has_record(mine)? {
-                    self.count_out(core, mine)?;
-                }
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
             }
         }
         // Not from a core that waits in a call of its own, while the
@@ -1327,6 +1315,29 @@ impl<M: Mem> Kernel<M> {
             }
         }
         Ok(())
+    }
+
+    /// The core stops running the thread it runs: the one place
+    /// where a core's block comes to name no thread. The thread goes
+    /// to where it belongs (a queue's tail, or nowhere). A core that
+    /// has a record of its own open counts here and counts for
+    /// nothing from then on: it would count only when its call is
+    /// over, and the rest of that call is no thread's time, while the
+    /// SchedContext may be another thread's on another core by then
+    /// (review findings C-B-6, C-B-7).
+    pub(crate) fn stand_down<H: Hardware>(
+        &mut self,
+        core: u32,
+        hw: &mut H,
+        ran: Run,
+    ) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        self.set_run(block, None)?;
+        hw.load_root(&self.mem, core, None);
+        if self.has_record(block)? {
+            self.count_out(core, block)?;
+        }
+        self.left_core(ran.thread)
     }
 
     pub(crate) fn has_record(&self, block: Phys) -> Result<bool, Fault> {
@@ -1410,11 +1421,9 @@ impl<M: Mem> Kernel<M> {
         let Some(r) = self.run_of(block)? else {
             return Ok(false);
         };
-        self.set_run(block, None)?;
-        hw.load_root(&self.mem, core, None);
         // To the tail of its queue; the head runs, which may be the
         // same thread.
-        self.left_core(r.thread)?;
+        self.stand_down(core, hw, r)?;
         self.settle(Some(core), hw)?;
         Ok(true)
     }
@@ -1659,9 +1668,7 @@ impl<M: Mem> Kernel<M> {
         // is what it was asked to do (review finding C41-1).
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(core, r)? {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
                 return Ok(Ran::Stopped);
             }
         }
@@ -1688,9 +1695,7 @@ impl<M: Mem> Kernel<M> {
         // record; registers of a thread that is gone are dropped.
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(core, r)? {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
             } else if let Some(t) = self.thread_named(r.thread.0, r.thread.1)? {
                 // It runs on, and may have had time lent to it in
                 // this call (a server that answered and met its next

@@ -14036,7 +14036,8 @@ fn a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_
 /// 1 and the third on core 2, each run there, and a fourth thread
 /// that is started and has no time. Returns the fourth thread's
 /// slot.
-fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef) {
+#[allow(clippy::type_complexity)]
+fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef, (A, A)) {
     let (mut w, a, b, c, d) = run_world();
     let free: Vec<SlotRef> = [b, c, d]
         .into_iter()
@@ -14051,6 +14052,22 @@ fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef) {
         dsts: vec![fourth],
     };
     assert_eq!(w.apply(&make), Ok(true));
+    // And an endpoint and a Reply object in the third thread's CNode.
+    let far: Vec<SlotRef> = free.iter().copied().filter(|s| s.cnode == c).collect();
+    for (kind, dst) in [(Kind::Endpoint, far[0]), (Kind::Reply, far[1])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    let doors = (through(far[0]), through(far[1]));
     for op in [
         Op::SetSpace(fourth, slot(a, 4)),
         Op::SetRoot(fourth, slot(a, 5), 1000),
@@ -14074,7 +14091,7 @@ fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef) {
     assert_eq!(runs(0), Some(object(&w, slot(a, 0))));
     assert_eq!(runs(1), Some(object(&w, slot(a, 1))));
     assert_eq!(runs(2), Some(object(&w, slot(c, 3))));
-    (w, a, c, fourth)
+    (w, a, c, fourth, doors)
 }
 
 /// A core that stops running its thread while it waits in a call of
@@ -14086,7 +14103,7 @@ fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef) {
 /// was.
 #[test]
 fn a_core_in_its_own_call_counts_when_it_stops_running_its_thread() {
-    let (mut w, a, c, fourth) = budget_moves_world();
+    let (mut w, a, c, fourth, _) = budget_moves_world();
     let (first, third, time) = (slot(a, 0), slot(c, 3), slot(a, 2));
     let s = object(&w, time);
     let control = S::sched_control_slot();
@@ -14129,6 +14146,89 @@ fn a_core_in_its_own_call_counts_when_it_stops_running_its_thread() {
     w.settle();
 }
 
+/// The same at the end of a core's own call (review finding C-B-7):
+/// a call that leaves a record open and its own thread unable to run
+/// (here an answer that takes lent time from a thread another core
+/// runs, and then a receive that waits) counts as the thread leaves
+/// the core, not when the record is answered. Before, the wait for
+/// the other core was taken from the thread's budget, and from
+/// another thread's if the SchedContext had gone to it meanwhile.
+#[test]
+fn a_core_whose_call_leaves_its_thread_waiting_counts_as_the_thread_leaves() {
+    let (mut w, a, c, fourth, (ep, reply)) = budget_moves_world();
+    let (client, server, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    let time = slot(c, 4);
+    let s = object(&w, time);
+    let control = S::sched_control_slot();
+    // The first thread's time has no end; the third's is 5 in 30.
+    let through = |w: &mut World, core: usize, op: Op| {
+        if by(w, core, op) == JoinOutcome::Waiting {
+            for other in (0..CORES).filter(|c| *c != core) {
+                w.serve(other);
+            }
+            assert_eq!(w.retire(core), Some(JoinOutcome::Done));
+        }
+        w.settle();
+    };
+    w.cored_mut().on = Some(0);
+    through(&mut w, 1, Op::Configure(control, slot(a, 2), true));
+    w.cored_mut().on = None;
+    through(&mut w, 0, Op::ConfigureBudget(control, time, 5, 30, 2));
+    for core in 0..CORES {
+        w.take(core);
+    }
+    assert_eq!(w.cored().joined.running(2), Some(object(&w, third)));
+    // The server receives and loses its time; the client calls, and
+    // the server runs on the client's time, on core 0.
+    assert_eq!(
+        by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+        JoinOutcome::Done
+    );
+    assert_eq!(
+        by(&mut w, 2, Op::UnbindSched(slot(a, 3))),
+        JoinOutcome::Done
+    );
+    assert_eq!(
+        by(&mut w, 0, Op::CallUntil(ep, u64::MAX)),
+        JoinOutcome::Done
+    );
+    w.settle();
+    assert_eq!(w.cored().joined.running(0), Some(object(&w, server)));
+    // The third thread runs two counts, answers for the server and
+    // receives: core 0 is asked to stop the server, the third thread
+    // waits and leaves core 2, whose call is not over.
+    w.advance(2);
+    assert_eq!(
+        by(&mut w, 2, Op::ReplyRecv(reply, ep, u64::MAX, None)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.kernel.running(2).unwrap().thread, None);
+    assert_eq!(w.model.left_of(s), Some(3));
+    // Its time goes to the fourth thread on core 0, which runs it
+    // out there, while core 2 still waits.
+    assert!(w.serve(0));
+    assert_eq!(w.cored().joined.running(0), Some(object(&w, client)));
+    for op in [
+        Op::UnbindSched(time),
+        Op::BindSched(fourth, time),
+        Op::ConfigureBudget(control, time, 5, 30, 0),
+    ] {
+        assert_eq!(by(&mut w, 0, op.clone()), JoinOutcome::Done, "{op:?}");
+    }
+    assert!(w.yield_core(0));
+    assert_eq!(w.cored().joined.running(0), Some(object(&w, fourth)));
+    w.advance(4);
+    assert!(w.yield_core(0));
+    assert_eq!(w.model.left_of(s), Some(1));
+    // Core 2's call is over, counts later: nothing more is taken.
+    w.advance(3);
+    w.serve(1);
+    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    assert_eq!(w.model.left_of(s), Some(1));
+    assert_eq!(w.model.filled_at(s), None);
+    w.settle();
+}
+
 /// A core that is asked to stop a thread runs it until it answers,
 /// and counts then. If the thread's SchedContext has gone to another
 /// thread on another core by then and that thread has run it out,
@@ -14136,7 +14236,7 @@ fn a_core_in_its_own_call_counts_when_it_stops_running_its_thread() {
 /// the timer (kernel spec §8.2).
 #[test]
 fn a_late_count_leaves_a_context_another_core_ran_out_on_its_timer() {
-    let (mut w, a, _, fourth) = budget_moves_world();
+    let (mut w, a, _, fourth, _) = budget_moves_world();
     let time = slot(a, 2);
     let s = object(&w, time);
     let control = S::sched_control_slot();

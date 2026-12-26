@@ -5282,6 +5282,39 @@ Review of 2de36fe (no High). Asked for and built:
     context read at the take, whatever the thread is bound
     to by then" still holds for a core that is not in a
     call, where the time until it answers was really run.
+  - **C-B-7 (Medium, the reviewer's, on its reading of
+    6be9147a; reproduced and built 2026-12-26, not
+    reviewed): the same at the end of a core's own call.**
+    The reviewer accepted C-B-6 for `stop_for` and counted
+    six places where a core's block comes to name no
+    thread; only `stop_for` counted. At the exit of `run`
+    the caller's own thread leaves the core if it can no
+    longer run, and the call may have opened a record: the
+    count stayed deferred with the SchedContext, as in
+    C-B-6. Reproduced: a thread on a budget answers for a
+    server (the answer takes lent time from a thread core
+    0 runs: a record) and receives (it waits and leaves
+    core 2); after the call the kernel had 5 left of the
+    budget and the model 3, since the model's rule of
+    C-B-6 already covered every such step. No walk had met
+    it. **Fix, as the reviewer proposed:** one
+    `Kernel::stand_down` (no thread in the block, no top
+    table loaded, `count_out` if the core has a record,
+    the thread to its queue), called by all six: the
+    exit and the entry of `run`, `stop_for`, `own_stops`,
+    `yield_core`, and `count` itself. Tests: lockstep
+    `a_core_whose_call_leaves_its_thread_waiting_counts_as_the_thread_leaves`
+    (two of five taken as the thread leaves; the time goes
+    to a fourth thread on core 0 that uses four of five
+    while core 2 still waits; the call's end three counts
+    later takes nothing), and the source test
+    `a_core_stops_running_a_thread_in_one_place_only`
+    (`columen/core/tests/source.rs`: the text that clears
+    a block's thread occurs in `stand_down` alone; it
+    would not see a clearing through a variable). Planted
+    faults, 2 of 2: `stand_down` without the count (this
+    test and C-B-6's fail), a place that clears the block
+    outside it (the source test fails).
   - **C-B-4 and C-B-5 built (mine, 2026-12-25; reviewed, closed.
     The KVM run: 49fec04, 171 of 171 three times,
     logs `committed-49fec04/`; the lock's hold in the storm

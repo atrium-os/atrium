@@ -923,10 +923,8 @@ impl<M: Mem> Kernel<M> {
         };
         match self.run_of(block)? {
             Some(r) if ended => {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
                 self.set_count(block, None)?;
-                self.left_core(r.thread)
+                self.stand_down(core, hw, r)
             }
             Some(_) => Ok(()),
             // It stopped running the thread in this entry.
