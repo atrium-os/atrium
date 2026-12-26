@@ -572,8 +572,12 @@ impl Assets {
 pub const COOKED_TEXTURE_MAGIC: [u8; 8] = *b"LUDUSTEX";
 /// Magic, `u32` format (1), width, height, and the texel format.
 pub const COOKED_TEXTURE_HEADER: usize = 24;
-/// The one texel format so far: red, green, blue as sRGB-encoded bytes, then
-/// alpha, which is carried and not yet used.
+/// The one texel format so far: four bytes a texel, red, green, blue and
+/// alpha (carried and not yet used). The name is from before finishes:
+/// whether the first three are sRGB-encoded colour or plain numbers is
+/// decided by what names the texture (a base colour or a glow reads
+/// colour; a finish's measures, normal and occlusion read numbers),
+/// never by this header, and one image may be named both ways.
 pub const TEXEL_RGBA8_SRGB: u32 = 1;
 
 /// Write the cooked form of an image. Its SHA-256 is its name in an asset store.

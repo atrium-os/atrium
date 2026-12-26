@@ -1859,6 +1859,60 @@ fn a_normal_texture_stretched_to_a_line_is_left_out_and_nothing_unreal_is_drawn(
 }
 
 #[test]
+fn one_image_is_read_as_colour_where_it_is_colour_and_as_numbers_where_it_is_measures() {
+    let _alone = common::alone();
+    // The wall and the floor: one image as the base colour and as the
+    // measures, as a glTF file may name one image both ways.
+    let paint = painted(64, [1.0, 0.9, 0.8]);
+    let mut scene = finished_scene();
+    scene.geometry.truncate(2);
+    for placed in &mut scene.geometry {
+        placed.texture = Some(paint.clone());
+        placed.finish = Some(fresco_3d::Finish { metallic_roughness: Some(paint.clone()), ..finish(1.0, 1.0) });
+    }
+    let mut renderer = renderer();
+    let frame = renderer.render(&scene).unwrap();
+    drop(renderer);
+    let (compared, wrong) = finish_lighting(&frame, &scene, &scene);
+    // The measures read through the colour's decoding would be these
+    // bytes read plainly: a different surface.
+    let decoded = Arc::new(Texture {
+        rgba: paint.rgba.iter().map(|byte| (fresco_3d::srgb_to_linear(*byte) * 255.0).round() as u8).collect(),
+        ..(*paint).clone()
+    });
+    let mut as_colour = take(&scene);
+    for placed in &mut as_colour.geometry {
+        if let Some(finish) = &mut placed.finish {
+            finish.metallic_roughness = Some(decoded.clone());
+        }
+    }
+    let unlike = finish_lighting(&frame, &scene, &as_colour).1;
+    // And the colour read plainly would be brighter than it is.
+    let mut as_numbers = take(&scene);
+    let encoded = Arc::new(Texture {
+        rgba: paint
+            .rgba
+            .iter()
+            .map(|byte| {
+                let c = f32::from(*byte) / 255.0;
+                let s = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+                (s * 255.0).round() as u8
+            })
+            .collect(),
+        ..(*paint).clone()
+    });
+    as_numbers.geometry.iter_mut().for_each(|placed| placed.texture = Some(encoded.clone()));
+    let brighter = finish_lighting(&frame, &scene, &as_numbers).1;
+    common::say(&format!(
+        "one image both ways: {compared} px compared, {wrong} differ; measures read as colour {unlike} differ, colour read as numbers {brighter} differ"
+    ));
+    assert!(compared > WIDTH * HEIGHT / 4, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    let least = 5.0 * LIGHT_TOLERATED * compared as f64;
+    assert!(unlike as f64 > least && brighter as f64 > least, "a wrong reading went unnoticed: {unlike}, {brighter}");
+}
+
+#[test]
 fn a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them() {
     let _alone = common::alone();
     let (arm, wall) = (arm(), grid(8, |_, _| 0.0));

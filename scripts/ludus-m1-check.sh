@@ -120,6 +120,7 @@ ran "a material with a finish is lit by the published formula, with each texture
     a_finish_is_lit_by_the_published_formula_with_each_texture_in_its_place
     surfaces_with_a_finish_are_lit_as_the_reference_lights_them
     a_normal_texture_stretched_to_a_line_is_left_out_and_nothing_unreal_is_drawn
+    one_image_is_read_as_colour_where_it_is_colour_and_as_numbers_where_it_is_measures
     a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"

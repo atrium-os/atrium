@@ -2609,8 +2609,13 @@ follow.
   not trusted to keep glTF's ranges: a number that is not finite or a
   normal scale past 16 is refused, the others are brought into range,
   a texture on a second set of coordinates is refused, and a mesh with
-  any texture of a finish needs coordinates. One cooked image serves
-  as colour or as plain numbers, whichever a finish reads it as. The
+  any texture of a finish needs coordinates. Emissive is clamped to
+  one a channel: `KHR_materials_emissive_strength` is not read. One
+  cooked image serves as colour or as plain numbers: which it is is
+  decided by what names it, never by the cooked header, and an image
+  named both ways (glTF allows it) is held on the device once for
+  each reading; a fixture names one image as base colour and as
+  measures and shows that either wrong reading would be seen. The
   scene index carries finishes after the looks under a flag of their
   own (48 bytes each; a reader from before refuses the flag), bounded
   on reading as the rest is; `Scene::finish` makes one by hand, and a
