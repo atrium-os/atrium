@@ -23,15 +23,17 @@ DEQUEUE_STATUS 0; "waves in: 0 of 16, then 0 of 64"; no VM fault logged. The fau
 time (not charged, a GPU reset, recovery in 297 ms).
 
 A0 never fails and A fails 78% of the time, so the first clean after an attach is not the cause:
-the refused queue before it is. Cause, from the code (not yet proven on the GPU): `clean_code`
-maps the cleaner's three GART pages and **does not flush the GART**. rdna2_gart_map's contract is
-that the caller flushes, and every other caller does. A translation cached for those addresses
-from an earlier attach then points at that attach's freed pages. In A0 the allocations repeat
-exactly, so the new pages are usually the same physical pages and the stale entry does no harm.
-In A, the refused client's extra allocations move them. The waves count each other into the old
-page and the counter read back stays 0, so they spin until the timeout. Fix e32437d11: flush after
-mapping, all or nothing, and point the GART at the dummy page before the pages are freed. The next
-boot's A x50 is the test that fails before the fix (39 of 50 here).
+the refused queue before it makes it likely. Cause, from the code (not yet proven on the GPU):
+`clean_code` wrote the cleaner's three GART entries through the BAR and **did not flush the GART**
+(HDP, then both hubs) after. rdna2_gart_map's contract is that the caller flushes, and every other
+caller does; the flush in the cleaner queue's own hq_create runs before clean_code. Until a flush,
+the cleaner's fetches and counter writes can go by the unmapped entries to the zeroed dummy page,
+so its waves never count each other and spin to the timeout, with no fault logged. (A first reading
+blamed an earlier attach's freed pages: wrong, the attach zeroes the whole table and flushes.) Why
+the refused queue makes it likely does not show in the code. Fix: e32437d11 and 66c786903 map and
+flush the pages at attach, before the client node exists, and free them only after pointing them at
+the dummy page and flushing; inject 0x4000 keeps the old unflushed mapping as the negative control.
+The next boot's A x50 (39 of 50 failed here) and that control test it.
 
 Not client-triggered as far as the code shows: the only refusal a client can reach (B) went
 through 20 times with no failed clean.
