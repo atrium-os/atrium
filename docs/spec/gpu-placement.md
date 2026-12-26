@@ -241,6 +241,12 @@ drawing on the old GPU and only a short switch happens between frames:
      session that has run on both GPUs before compiles nothing; and a
      relocatable session may compile every pipeline for both GPUs when it
      creates it (`gpu.precompile = "all"`), at a cost in CPU time only.
+     By default, on a machine with two proven GPUs, the executor of a
+     relocatable session compiles each pipeline for the other GPU in the
+     background after the app's own compile returns: on a low-priority
+     thread (Laminar's background class), never on battery or under
+     `powersave`, and into the same cache. By the time a move is wanted the
+     cache usually holds everything, and the prepare only fills the gaps.
    - On a minted descriptor for the target, create the same memory,
      buffers, images, views and samplers under the same ids. Buffer device
      addresses and acceleration structures keep their addresses: the
