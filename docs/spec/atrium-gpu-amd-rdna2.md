@@ -1663,7 +1663,7 @@ the MSAA work implements it. No example or Ludus shader uses it.
 #### Tiled colour images on gfx1036
 
 A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
-render targets) when it is single-sample 2D, one layer (any number of mips), above
+render targets) when it is single-sample 2D (any number of mips and layers), above
 64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
 colour attachment or transient, and its client marked it
 `ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
@@ -1671,8 +1671,30 @@ for an optimal-tiling image that is not a swapchain image and whose memory
 requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
 so a client that does not know the bit, a linear-tiling image and a
 presented image all stay linear. Storage and input-attachment images stay
-linear until they are checked tiled; layered colour images stay linear
-(the array and cube examples cover them). Depth stays `SW_64KB_Z_X`.
+linear until they are checked tiled. Depth stays `SW_64KB_Z_X`.
+
+Every layer of a tiled image is a whole mip chain, one after another
+(`one_layer_bytes` is the chain, the image `array_layers` of them; addrlib
+gives that slice and total on 1900 sizes with 2 to 2048 layers). The
+swizzle XORs the slice index into the address (addrlib's
+`ComputeSurfaceAddrFromCoord` for slice `s` differs from slice 0's plus
+`s` slices for about half the texels), so a layer is never reached by
+moving the address: each texel stays inside its own slice's bytes (a
+uniform fill of one layer is a fill of those bytes), but every view of a
+layer is the image's base with the layer named, as radv makes them.
+`DirectTarget::layer_view` gives that for the copy, readback and clear
+kernels and the blit (a 2D-array descriptor from `BASE_ARRAY` to the last
+layer, read by the kernel's 2D access); a sampled view names its layers
+the same way (a cube only from a multiple of 6; other cube bases are
+refused by name); a colour target into layer `l` is the image's base with
+`CB_COLOR*_VIEW.SLICE_START`/`SLICE_MAX` `l` and
+`CB_COLOR*_ATTRIB3.MIP0_DEPTH` the last layer, as
+`ac_init_gfx10_cb_surface` sets them. `ClearColorImage` of a layered tiled
+image clears each subresource through its own view. A resolve into one is
+refused (gfx1036 has no MSAA). `loader_tiled_layers_sample` samples every
+layer and mip through 2D, 2D-array and cube views after an upload,
+subresource clears and draws into a layer's mip; `loader_mip_render` draws
+into mips of layer 2 of 3.
 
 A tiled image's mips are laid out as addrlib does on gfx1036
 (`aqueduct_gpu::tiling::gfx10_colour_mip_chain`, which the driver sizes the
