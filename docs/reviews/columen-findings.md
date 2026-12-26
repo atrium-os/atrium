@@ -5282,6 +5282,29 @@ Review of 2de36fe (no High). Asked for and built:
     context read at the take, whatever the thread is bound
     to by then" still holds for a core that is not in a
     call, where the time until it answers was really run.
+  - **Three lenders in a chain, and a reserve at its end (owed
+    since the test of two; not reviewed).** Lockstep
+    `a_server_three_calls_deep_takes_all_three_lenders_deadlines_along`:
+    a client calls a server that calls a second that calls a third,
+    each with a deadline, the inner the earlier; the lent time is put
+    on another core, which takes the third server, and all three
+    deadlines are there in the one take, the timer set for the
+    earliest; each call ends there in turn and the time goes back a
+    step at a time. Run again with a reserve for the third server:
+    when its caller's deadline takes the lent time it goes on with
+    the reserve, keeps the core until it leaves it, is then taken by
+    the core its reserve is on, and no deadline of a lender goes with
+    it. Two planted faults, the walk over the lenders stopped after
+    two in the kernel and in the model, are each found by this test
+    and by no other of the 128 in that binary: no walk moves lent
+    time three deep and has it taken. Said plainly: on its reserve
+    the third server keeps a core its reserve is not on while the
+    second, which has the lent time back, waits in that core's
+    queue, until the third leaves the core (the test has it yield;
+    what else ends that stay is not tested here). That is the rule
+    for any thread whose time is put elsewhere (C-S1-2), not a new
+    one, but here a deadline's end and not an owner's Configure
+    brings it about.
   - **C-B-7 (Medium, the reviewer's, on its reading of
     6be9147a; reproduced and built 2026-12-26, not
     reviewed): the same at the end of a core's own call.**

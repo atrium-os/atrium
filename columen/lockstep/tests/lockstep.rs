@@ -10875,6 +10875,170 @@ fn a_server_two_calls_deep_takes_both_lenders_deadlines_along() {
     }
 }
 
+/// Three lenders in a chain (owed since the two): a client calls a
+/// passive server, which calls a second, which calls a third, each
+/// call with its deadline, the inner the earlier. The third server
+/// runs on the client's time. That time is put on another core,
+/// which takes the third server: all three lenders' deadlines come
+/// along in the one take and the timer is set for the earliest.
+/// Each call then ends there at its deadline, innermost first, and
+/// the time goes back a step at a time. And with a reserve for the
+/// third server: when its caller's deadline takes the lent time it
+/// goes on with its reserve, and the two deadlines left stay with
+/// the lent time.
+#[test]
+fn a_server_three_calls_deep_takes_all_three_lenders_deadlines_along() {
+    for reserve in [false, true] {
+        three_deep(reserve);
+    }
+}
+
+fn three_deep(reserve: bool) {
+    let (mut w, a, b, c, d) = run_world();
+    let (first, second, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    let (t1, t2, t3) = (object(&w, first), object(&w, second), object(&w, third));
+    let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+        (0..8)
+            .map(|i| slot(cnode, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect()
+    };
+    let (far, own, near) = (empty(&w, c), empty(&w, d), empty(&w, b));
+    let (fourth, time4) = (own[0], own[1]);
+    let made = [
+        (Kind::Endpoint, far[0]),
+        (Kind::Endpoint, far[1]),
+        (Kind::Reply, near[0]),
+        (Kind::Thread, fourth),
+        (Kind::SchedContext, time4),
+    ];
+    for (kind, dst) in made {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true), "{kind:?}");
+    }
+    let control = S::sched_control_slot();
+    for op in [
+        Op::SetSpace(fourth, slot(a, 4)),
+        Op::SetRoot(fourth, slot(a, 5), 1000),
+        Op::BindSched(fourth, time4),
+        Op::Configure(control, time4, true),
+        Op::Resume(fourth),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    let t4 = object(&w, fourth);
+    let (inner, inmost) = (through(3, far[0].index), through(3, far[1].index));
+    let reply3 = here(near[0].index);
+    let (time1, time2, time3) = (slot(a, 2), slot(a, 3), slot(c, 4));
+    let lent = w.model.sched_of(t1).unwrap();
+    let put = |w: &mut World, by_core: usize, time: SlotRef, on: u8| {
+        w.cored_mut().on = Some(on);
+        let how = by(w, by_core, Op::Configure(control, time, true));
+        w.cored_mut().on = None;
+        how
+    };
+    let runs = |w: &World| [0, 1, 2].map(|core| w.cored().joined.running(core));
+    let armed = |w: &World| [0, 1, 2].map(|core| w.cored().joined.armed(core));
+    let timers = |w: &World| [t1, t2, t3].map(|t| w.model.timer_core(t));
+    let times = |w: &World| [t1, t2, t3, t4].map(|t| w.model.sched_of(t));
+    // The servers receive, each on a core of its own (the third and
+    // the fourth thread in turn on core 2), and have their time
+    // taken.
+    w.keep_queues();
+    assert_eq!(put(&mut w, 0, time2, 1), JoinOutcome::Done);
+    assert_eq!(put(&mut w, 0, time3, 2), JoinOutcome::Done);
+    assert_eq!(put(&mut w, 0, time4, 2), JoinOutcome::Done);
+    assert!(w.take(1) && w.take(2));
+    let forever = u64::MAX;
+    let waits = [
+        (1, t2, here(0), here(1)),
+        (2, t3, inner, here(2)),
+        (2, t4, inmost, reply3),
+    ];
+    for (core, thread, at, reply) in waits {
+        w.take(core);
+        assert_eq!(w.cored().joined.running(core), Some(thread));
+        let receive = Op::RecvUntil(at, reply, forever);
+        assert_eq!(by(&mut w, core, receive), JoinOutcome::Done);
+    }
+    for time in [time2, time3, time4] {
+        assert_eq!(by(&mut w, 0, Op::UnbindSched(time)), JoinOutcome::Done);
+    }
+    if reserve {
+        let set = Op::SetReserve(fourth, Some(time4));
+        assert_eq!(by(&mut w, 0, set), JoinOutcome::Done);
+    }
+    // The chain, on core 0, which takes each server in turn.
+    let now = w.model.now();
+    let deadlines = [now + 60, now + 40, now + 20];
+    for (at, until) in [here(0), inner, inmost].into_iter().zip(deadlines) {
+        assert_eq!(by(&mut w, 0, Op::CallUntil(at, until)), JoinOutcome::Done);
+    }
+    assert_eq!(runs(&w), [Some(t4), None, None]);
+    assert_eq!(times(&w), [None, None, None, Some(lent)]);
+    assert_eq!(timers(&w), [Some(0); 3]);
+    assert_eq!(armed(&w), [Some(now + 20), None, None]);
+    // The time is put on core 1, which takes the third server: all
+    // three deadlines are there, and its timer is set for the
+    // earliest.
+    assert_eq!(put(&mut w, 0, time1, 1), JoinOutcome::Done);
+    assert!(w.yield_core(0));
+    assert_eq!(timers(&w), [Some(0); 3]);
+    assert!(w.halt(1) && w.serve(1));
+    assert_eq!(runs(&w), [None, Some(t4), None]);
+    assert_eq!(timers(&w), [Some(1); 3]);
+    assert_eq!(armed(&w), [Some(now + 20), Some(now + 20), None]);
+    // Each deadline comes in turn. The old core's timer fires once
+    // for nothing. On the new core the inmost call ends: the third
+    // server has no time (or goes on with its reserve, on the core
+    // that is on, and takes no lender's deadline there), the second
+    // has the lent time and the core.
+    let seen = |w: &World| (w.cored().seen.timed_out, w.cored().seen.expired_for_nothing);
+    let before = seen(&w);
+    w.advance(20);
+    assert!(w.halt(0) && w.expire(0));
+    assert_eq!(seen(&w), (before.0, before.1 + 1));
+    assert!(w.expire(1));
+    assert_eq!(seen(&w), (before.0 + 1, before.1 + 1));
+    if reserve {
+        // On its reserve it keeps the core it is on until it leaves
+        // it, as any thread whose time is put elsewhere does; then
+        // the core its reserve is on takes it, and sets no timer:
+        // no lender's deadline is its to keep.
+        assert_eq!(runs(&w)[1], Some(t4));
+        assert_eq!(w.model.sched_of(t4), w.model.reserve_of(t4));
+        assert_eq!(w.model.timer_core(t4), Some(2));
+        assert!(w.yield_core(1));
+        assert!(w.halt(2) && w.serve(2));
+        assert_eq!(runs(&w)[2], Some(t4));
+        assert_eq!(armed(&w)[2], None);
+    } else {
+        assert!(!w.model.can_run(t4));
+    }
+    assert_eq!(runs(&w)[1], Some(t3));
+    assert_eq!(armed(&w)[1], Some(now + 40));
+    assert_eq!(timers(&w)[..2], [Some(1); 2]);
+    w.advance(20);
+    assert!(w.expire(1));
+    assert_eq!(runs(&w)[1], Some(t2));
+    assert_eq!(armed(&w)[1], Some(now + 60));
+    assert!(!w.model.can_run(t3));
+    w.advance(20);
+    assert!(w.expire(1));
+    assert_eq!(seen(&w), (before.0 + 3, before.1 + 1));
+    assert_eq!(runs(&w)[1], Some(t1));
+    assert_eq!(w.model.sched_of(t1), Some(lent));
+    assert!(w.model.lent_of(lent).is_none());
+    assert_eq!(armed(&w)[1], None);
+    assert_eq!(times(&w)[1..3], [None; 2]);
+    w.settle();
+}
+
 /// A thread on its reserve that receives and meets a queued caller
 /// goes on at once on the caller's time, and no core takes it: the
 /// caller's deadline is on its core from the end of that receive

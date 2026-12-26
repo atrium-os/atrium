@@ -33,6 +33,11 @@ impl<M: Mem> Kernel<M> {
         let block = self.block(core)?;
         self.clear_run(block)?;
         hw.load_root(&self.mem, core, None);
+        // Before the thread leaves the core: if this ends its
+        // budget, `left_core` finds it out of time and puts it in no
+        // queue. (`charge` also takes a thread out of time out of
+        // its queue, `out_of_time`: each alone would do here, and
+        // neither is to go because the other is there.)
         if self.has_record(block)? {
             self.count_out(core, block)?;
         }

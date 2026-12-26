@@ -747,6 +747,12 @@ impl<M: Mem> Kernel<M> {
             // A thread bound to it cannot run from here on.
             // And gives its revoke up, as one that is suspended
             // does (review finding C-B-3).
+            // (`out_of_time` takes the thread out of a queue it is
+            // in. `stand_down` counts before the thread leaves its
+            // core, where `requeue` judges it by this budget: each
+            // of the two alone keeps a thread out of time out of the
+            // queues, and neither is to go because the other is
+            // there.)
             if let Some(t) = s.sched(&self.mem, self.keys)? {
                 self.give_up(t)?;
                 self.out_of_time(t)?;
