@@ -270,6 +270,20 @@ for both the routed and the loopback-only jail paths. On a kernel without sysfil
 an unfiltered jail; `required = false` (the default today) is what lets stock kernels run
 app jails without a profile.
 
+### 5.4 What a class needs of its jail
+
+A profile can ask for something of the jail it is given to, with an `include` entry
+`need:<name>`. It is an include on purpose: a jaild that does not know the need finds no
+profile of that name and refuses the class, where it would ignore a new key.
+
+`need:memory_limit` is the one need so far, for classes that may fork (`windows-spawn`,
+[peregrinus.md §10.11, §10.14](peregrinus.md)). jaild gives such a class only to a jail
+whose request names a `memoryuse` limit no larger than the class's row in the policy's
+`[sysfil_class_limits.<class>]` (`memory_max_mb`; a larger limit is refused, not clamped),
+and sets the jail's `maxproc` from the same row. A class with the need and no row is
+refused. portcullisd makes the limit from the manifest's `[resources] memory` for any
+class with the need; the rule follows the policy, never a class name.
+
 ## 6. Upstream
 
 The kernel patch is written to be offered to FreeBSD as it is:

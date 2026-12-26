@@ -205,7 +205,9 @@ contains the fix (llvm/llvm-project#237885), and check by building the two
 `set_root` variants of the findings register's note T-1 without it. Checked
 2026-12-26 on the pinned nightly-2026-11-14 (rustc 1.102, LLVM 23.1.5): the
 reproducer still crashes without the flag. It is kept, with its recipe, in the
-project files (`kernel/t1-reproducer.tar.gz`); run it whenever the pin moves.
+project files (`kernel/t1-reproducer.tar.gz`). The pin it was last run on is in
+`columen/t1-checked-pin`, and the gate stops when `rust-toolchain.toml` names
+another: run the reproducer on the new pin, then write the pin there.
 
 Every Columen script takes its compiler from `scripts/lib/columen-toolchain.sh`,
 which reads the pin in `rust-toolchain.toml` (review finding C-K-1). The kernel
