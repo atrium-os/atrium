@@ -124,10 +124,11 @@ whenever a session closes or the posture or power source changes:
   30 s) before anything moves, and a session moved once is not moved again
   for a few minutes, so a game that starts and stops does not bounce the
   browser between GPUs.
-- A move happens between the session's frames, when it has nothing in
-  flight for longer than its quiesce takes; a session busy throughout (a
-  video, a WebGL demo) waits for a quieter moment, and a move that would
-  stall a shown frame past one refresh is put off.
+- The slow part of a move (recompiling the session's pipelines for the
+  other GPU, creating its objects there, copying its textures) runs while
+  the session keeps drawing; only the switch, which copies what changed
+  since, happens between two of its frames (§6.3), and a switch that would
+  hold a frame past one refresh is put off.
 - Moves go the other way only for a reason in §3.1 (the posture went to
   `performance`, the window moved to the dGPU's display), never to fill a
   GPU that is awake anyway.
@@ -226,27 +227,43 @@ every object it has is an id in its executor, which holds the whole object
 graph and how it was made. Moving is the executor replaying that graph on
 the other GPU:
 
-1. **Quiesce.** The executor stops taking submissions from the client (they
-   queue, bounded), waits for every fence the session has in flight, and
-   reads back the contents of every buffer and image that could hold data
-   (the shadow copies it keeps for host-visible memory already do this).
-2. **Rebuild.** On a minted descriptor for the target GPU it creates the
-   same memory, buffers, images, views and samplers under the same ids,
-   uploads their contents, and recompiles every pipeline from the SPIR-V
-   it kept, for the target's ISA. Buffer device addresses and acceleration
-   structures keep their addresses: the executor allocates them at the same
-   VAs in the new VM (it owns the address space layout), or the session is
-   not movable.
-3. **Resume.** Timeline and fence values carry over; queued submissions run
-   on the new GPU. Shared surfaces (the app's window buffers in Fresco) are
-   exported again and Fresco swaps its imports at a frame boundary. Direct
-   mappings (map fds) are the one thing the app holds itself: the executor
-   copies the old pages to the new BO and the app's mapping is moved under
-   it (the kernel swaps the pager's pages while the session is quiesced), or
-   the session is not movable.
-4. **Free** the old GPU's objects.
+The move has two phases, so that the slow work happens while the app keeps
+drawing on the old GPU and only a short switch happens between frames:
 
-The app sees a pause of a few frames. A session is movable only if:
+1. **Prepare, while the app runs on the old GPU.**
+   - Recompile every pipeline from the SPIR-V the executor kept, for the
+     target's ISA. This is the slow part (tens of milliseconds to seconds
+     for a game-sized set) and the app never waits for it. A pipeline the
+     app creates during the prepare is compiled for both GPUs.
+   - On a minted descriptor for the target, create the same memory,
+     buffers, images, views and samplers under the same ids. Buffer device
+     addresses and acceleration structures keep their addresses: the
+     executor allocates them at the same VAs in the new VM (it owns the
+     address space layout), or the session is not movable.
+   - Copy the contents of everything the GPU has not written since a mark
+     (textures, static vertex and index buffers: most of a session's
+     bytes), and from then on track which objects the old GPU or the host
+     writes (the executor already knows which images and buffers each
+     submission writes, and keeps dirty marks for host-visible memory).
+2. **Switch, between two frames.** The executor holds the client's next
+   submission (bounded), waits for the fences in flight, copies only what
+   was written since the mark (render targets, dynamic buffers, mapped
+   memory), carries timeline and fence values over, and runs the held
+   submission on the new GPU. Shared surfaces (the app's window buffers in
+   Fresco) are exported again and Fresco swaps its imports at the same
+   frame boundary. Direct mappings (map fds) are the one thing the app
+   holds itself: the old pages are copied to the new BO and the kernel
+   swaps the pager's pages under the app's mapping while the switch holds
+   the session, or the session is not movable.
+3. **Free** the old GPU's objects once the new ones have run a frame. Until
+   then the move can roll back: a failed switch resumes on the old GPU.
+
+The switch costs the copy of what changed since the mark, usually the
+frame's render targets: about 8 MB for a 1080p RGBA8 target, under a
+millisecond on a copy engine. If the dirty set is too large to copy within
+one refresh, the switch is put off (§3.3) rather than stalling a frame.
+
+The app sees at most one late frame. A session is movable only if:
 
 - its manifest says `gpu.relocatable = true` (the compositor, browser
   engines and ordinary apps; not a game unless it opts in),
