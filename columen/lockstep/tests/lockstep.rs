@@ -18808,8 +18808,9 @@ fn a_long_answer_to_a_fault_report_leaves_the_faulters_buffer_as_it_was() {
 /// then comes: the hint word of its buffer is one more. An answered
 /// caller counts nothing. And where the server has another buffer by
 /// the time its caller leaves, the hint goes to that one and the
-/// memory of the old, which is no frame of anyone's by then, is left
-/// as it was (review finding C-IPC-7): the kernel finds the buffer
+/// memory of the old, which is another thread's buffer by then, a
+/// frame made anew in the same place, is left as it was (review
+/// finding C-IPC-7): the kernel finds the buffer
 /// when it writes and remembers no frame from the meeting.
 #[test]
 fn a_caller_that_leaves_unanswered_counts_in_the_buffer_its_server_has_then() {
@@ -18821,15 +18822,22 @@ fn a_caller_that_leaves_unanswered_counts_in_the_buffer_its_server_has_then() {
             .collect()
     };
     let (far, own) = (empty(&w, c), empty(&w, d));
-    let (old, new) = (far[0], own[0]);
-    for dst in [old, new] {
+    // The old buffer is the only object of a small untyped object
+    // of its own, so that its memory can be made into another frame.
+    let (small, old, new) = (far[0], far[1], own[0]);
+    let boot = S::BOOT_UNTYPED_SLOT;
+    for (untyped, kind, bits, dst) in [
+        (boot, Kind::Untyped, 13, small),
+        (small, Kind::Frame, 0, old),
+        (boot, Kind::Frame, 0, new),
+    ] {
         let make = Op::Retype {
-            untyped: S::BOOT_UNTYPED_SLOT,
-            kind: Kind::Frame,
-            bits: 0,
+            untyped,
+            kind,
+            bits,
             dsts: vec![dst],
         };
-        assert_eq!(w.apply(&make), Ok(true));
+        assert_eq!(w.apply(&make), Ok(true), "{kind:?}");
     }
     let (client, server) = (slot(a, 0), slot(a, 1));
     let (t1, t2) = (object(&w, client), object(&w, server));
@@ -18898,11 +18906,27 @@ fn a_caller_that_leaves_unanswered_counts_in_the_buffer_its_server_has_then() {
     assert_eq!(by(&mut w, 1, Op::SetBuffer(server, new)), JoinOutcome::Done);
     assert_eq!(by(&mut w, 1, Op::Delete(old, 100)), JoinOutcome::Done);
     assert!(w.model.obj_view(first).unwrap().kind.is_none());
+    // The old memory is a frame again, another object in the same
+    // place, and the third thread's message buffer.
+    let again = Op::Retype {
+        untyped: small,
+        kind: Kind::Frame,
+        bits: 0,
+        dsts: vec![old],
+    };
+    assert_eq!(by(&mut w, 1, again), JoinOutcome::Done);
+    let other = slot(c, 3);
+    assert_eq!(by(&mut w, 1, Op::SetBuffer(other, old)), JoinOutcome::Done);
+    let theirs = object(&w, old);
+    assert_eq!(w.model.thread_buffer(object(&w, other)), Some(theirs));
+    assert_eq!(place(&w, theirs), at_first);
     let was = word(&w, at_first);
+    assert_eq!(was, 0);
     w.advance(10);
     assert!(w.expire(0) || (w.halt(0) && w.expire(0)));
     assert_eq!(w.model.wait_of(t1), None);
-    assert_eq!(word(&w, at_first), was);
+    assert_eq!(word(&w, at_first), was, "the new owner's memory");
+    assert_eq!(w.model.hinted(theirs), 0);
     assert_eq!((word(&w, at_second), w.model.hinted(second)), (1, 1));
     w.settle();
 }

@@ -1021,6 +1021,18 @@ pub mod buffer {
     /// buffer's frame mapped sees when the thread's callers leave.
     pub const HINT: u16 = 252;
 
+    // The hint word lies beyond every word a message has or names:
+    // the last message word, the capabilities given, the slots to
+    // take into and what is taken (review of c884f6b4).
+    const _: () = assert!(
+        crate::MAX_MESSAGE_WORDS - crate::REGISTER_WORDS == 234
+            && MESSAGE + 234 <= HINT
+            && GIVEN + 6 <= HINT
+            && TAKEN + 3 <= HINT
+            && TAKING < HINT
+            && HINT < WORDS
+    );
+
     // 234 words of message, six of capabilities given, three slots.
     const _: () = assert!(
         crate::MAX_MESSAGE_WORDS - crate::REGISTER_WORDS == 234
