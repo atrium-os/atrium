@@ -410,6 +410,35 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
         .count()
 }
 
+/// The disagreements that are not a matter of which side of an outline a
+/// pixel's centre fell: a pixel that sees an object the reference sees in
+/// none of the eight pixels around it either, or the same object at
+/// another depth. A correct rasteriser has none, whatever its edge rule.
+fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
+    let (wide, high) = (WIDTH as i64, HEIGHT as i64);
+    let mut count = 0;
+    for (at, pair) in frame.visibility.iter().zip(reference).enumerate() {
+        let seen = match pair {
+            (None, None) => continue,
+            (Some((a, da)), Some((b, db))) if a == b => {
+                if (da - db).abs() > 1e-3 * db.max(1.0) {
+                    count += 1;
+                }
+                continue;
+            }
+            (seen, _) => seen.map(|(id, _)| id),
+        };
+        let (x, y) = (at as i64 % wide, at as i64 / wide);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).any(|(nx, ny)| {
+            (0..wide).contains(&nx) && (0..high).contains(&ny) && reference[(ny * wide + nx) as usize].map(|(id, _)| id) == seen
+        });
+        if !near {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Where a frame and the reference disagree, for whoever reads a failure:
 /// how many pixels see another object and how many the same one at
 /// another depth, the box around them, and the pairs seen most.
@@ -981,7 +1010,11 @@ fn a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it() {
         );
         for (which, frame) in [("first", &first), ("again", &again)] {
             let wrong = disagreements(frame, &reference);
-            common::say(&format!("{switches}: {which} frame {wrong} px disagree: {}", disagreeing(frame, &reference)));
+            let real = off_outlines(frame, &reference);
+            common::say(&format!(
+                "{switches}: {which} frame {real} px wrong off outlines, {wrong} px disagree in all: {}",
+                disagreeing(frame, &reference)
+            ));
             worst = worst.max(wrong);
         }
         // One device at a time.
