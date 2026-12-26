@@ -1,0 +1,63 @@
+module md5 5707040246eaed026e04d34a59682030, si-client-test d034989b105edbb34f3fe3511d6893b9
+===== si-client-test
+si_client_test exit 0
+PASS: 24 gfx owner: the first client gets the gfx queue (ok)
+PASS: 24 gfx owner: a second gets EUSERS after the 3 s wait (Too many users after 3.0 s)
+PASS: 24 gfx owner: the second gets it once the first is closed (ok)
+PASS: 24 gfx owner killed (the next client gets the queue after 0.0 s)
+PASS: 24 gfx owner killed (and runs a job on it (ok))
+PASS: 24 gfx owner killed mid-job (the next client gets the queue after 0.0 s, 0 EUSERS)
+PASS: 24 gfx owner killed mid-job (and runs a job on it (ok))
+si_client_test: 39 passed, 0 failed: PASS
+atrium_gpu_amd_rdna20: hq: the graphics queue would not stop; a GPU reset is owed
+atrium_gpu_amd_rdna20: recover: the graphics queue would not stop or reset; resetting GFX under 5 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 291 ms (reset 1); unlanded work fails with EIO, queues run on
+executor 0fa3437d6f6f94c6aeb4d6c4999c5486, driver dc58ef09eea51884dc6dee9d169bca37
+===== two drawers
+LUDUS ALREADY DONE: two-drawer case not exercised
+second drawer (loader_graphics_clear) exit 0 after 0 s: Vulkan device extension "VK_EXT_subpass_merge_feedback" revision=2
+ludus exit 0
+ludus md5 27b6ee31f43e29611cacaac6703f7e35
+after ludus: loader_graphics_clear exit 0 PASS: clear colour and triangle readback
+===== Ludus batch pixels (ludus-fixture-reference), default, binning off, tiled colour off (all with direct map), then direct map off
+-- default (client ATRIUM_VK_DIRECT_MAP=1; executor direct-map fds: 0): exit 101
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... atrium-vk-icd: direct map unavailable (the executor offers no map fd); host-visible memory uses the copy path
+a batch of 576 disagrees: 40 px see another object, 62 the same one at another depth (worst 0.0165 of it); in x 234..=897 y 117..=677; 30 pairs of (seen, wanted), the most: [(62, (456, 456)), (7, (0, -1)), (5, (0, 456)), (2, (200, 174)), (1, (541, 0)), (1, (513, 490))]
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 1516 px see another object, 148 the same one at another depth (worst 0.0039 of it); in x 201..=883 y 67..=719; 351 pairs of (seen, wanted), the most: [(22, (0, 1610)), (18, (0, 9727)), (17, (0, 9418)), (17, (0, 3711)), (17, (0, 1609)), (16, (0, 9449))]
+a batch of 576: 565 rows in view, 102 px disagree (0.0111%), 921560 compared, 71672 unlit, 3589 differ (0.389%)
+after a row moved, 742 pixels disagree
+10,000 crates: 9668 in view, 1664 px disagree (0.1806%), frame ms 99.7 100.0 95.9 (render and readback, not a product number)
+1664 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 4.03s
+-- ATRIUM_RDNA2_BINNING=0 (client ATRIUM_VK_DIRECT_MAP=1; executor direct-map fds: 0): exit 101
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... atrium-vk-icd: direct map unavailable (the executor offers no map fd); host-visible memory uses the copy path
+a batch of 576 disagrees: 392 px see another object, 89 the same one at another depth (worst 0.0159 of it); in x 234..=809 y 117..=677; 34 pairs of (seen, wanted), the most: [(143, (0, 341)), (102, (0, 340)), (95, (0, 342)), (65, (342, 342)), (24, (339, 339)), (17, (339, 340))]
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 955 px see another object, 80 the same one at another depth (worst 0.0038 of it); in x 216..=883 y 67..=717; 256 pairs of (seen, wanted), the most: [(15, (0, 1280)), (14, (0, 9759)), (14, (0, 1279)), (14, (0, 1033)), (13, (0, 4629)), (13, (0, 4628))]
+a batch of 576: 565 rows in view, 481 px disagree (0.0522%), 921208 compared, 71665 unlit, 3667 differ (0.398%)
+481 pixels disagree
+10,000 crates: 9668 in view, 1035 px disagree (0.1123%), frame ms 101.6 98.2 98.7 (render and readback, not a product number)
+1035 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+-- ATRIUM_RDNA2_TILED_COLOR=0 (client ATRIUM_VK_DIRECT_MAP=1; executor direct-map fds: 0): exit 101
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... atrium-vk-icd: direct map unavailable (the executor offers no map fd); host-visible memory uses the copy path
+a batch of 576 disagrees: 233 px see another object, 81 the same one at another depth (worst 0.0151 of it); in x 234..=872 y 117..=677; 34 pairs of (seen, wanted), the most: [(109, (0, 543)), (77, (0, 544)), (61, (552, 552)), (20, (542, 542)), (10, (0, 552)), (7, (0, -1))]
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 1055 px see another object, 158 the same one at another depth (worst 0.0038 of it); in x 216..=883 y 67..=719; 316 pairs of (seen, wanted), the most: [(16, (0, 9737)), (16, (0, 9408)), (16, (0, 9407)), (16, (0, 7615)), (15, (0, 9738)), (15, (0, 7616))]
+a batch of 576: 565 rows in view, 314 px disagree (0.0341%), 921367 compared, 71548 unlit, 3591 differ (0.390%)
+314 pixels disagree
+10,000 crates: 9668 in view, 1213 px disagree (0.1316%), frame ms 100.8 96.3 97.8 (render and readback, not a product number)
+1213 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.41s
+-- directmap0 (client ATRIUM_VK_DIRECT_MAP=0; executor direct-map fds: 0): exit 101
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... adapter: atrium-vk-icd (amd:4150)
+a batch of 576 disagrees: 592 px see another object, 68 the same one at another depth (worst 0.0162 of it); in x 234..=840 y 117..=677; 34 pairs of (seen, wanted), the most: [(217, (0, 405)), (211, (0, 404)), (123, (0, 406)), (51, (406, 406)), (17, (403, 403)), (7, (0, -1))]
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 1282 px see another object, 116 the same one at another depth (worst 0.0039 of it); in x 216..=883 y 67..=719; 303 pairs of (seen, wanted), the most: [(22, (0, 1610)), (19, (0, 3104)), (17, (0, 9717)), (17, (0, 1609)), (16, (0, 9737)), (16, (0, 9716))]
+a batch of 576: 565 rows in view, 660 px disagree (0.0716%), 921008 compared, 71593 unlit, 3640 differ (0.395%)
+660 pixels disagree
+10,000 crates: 9668 in view, 1398 px disagree (0.1517%), frame ms 104.9 99.3 100.8 (render and readback, not a product number)
+1398 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.50s
+===== sweep
+sweep: 78 of 80 exit 0
+loader_graphics_half | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation er
+loader_graphics_primid | exit 101 | atrium-vk-icd: vkCreateGraphicsPipelines create_pipeline_with_id failed: validation 

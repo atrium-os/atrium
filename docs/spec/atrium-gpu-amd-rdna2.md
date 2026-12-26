@@ -1059,8 +1059,12 @@ KIQ. Logs:
 `rdna2_hq` (`gfx`), in slot `RDNA2_HQ_GFX_SLOT` (32) past the 32 compute
 slots, so it shares submit, fence, wait, report and stop with compute
 queues. `rdna2_hq_create_gfx` maps the KIQ and the clear-state page
-once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`;
-`EBUSY` for a second). `gq_program` does the whole bring-up above and
+once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`).
+A second client gets `EUSERS` after the 3 s wait below, not `EBUSY`:
+`EBUSY` means a ban or a queue owing a GPU reset (`gq_bad`), which the
+executor waits out for up to 70 s, while a held queue would not end in
+that time, so the executor fails at once and says another client holds
+the graphics queue. `gq_program` does the whole bring-up above and
 waits for the CP to read the preamble before the queue is handed out.
 Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
 VMID's waves and a reset unmap. Reset after a fault kills the waves, then
@@ -1192,8 +1196,8 @@ backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus the
 A new graphics-queue owner waits up to 3 s for the previous one to
 stop before `EBUSY`, because Ludus probes the device from one process
 and renders from the next while the first is still exiting. Two
-clients drawing at once still get `EBUSY` (there is one graphics
-queue). The host now logs every refused checked mutation
+clients drawing at once still cannot (there is one graphics queue;
+the second gets `EUSERS`). The host now logs every refused checked mutation
 (`refused op ...`), since the client sees only "initialization
 failed". This run reached `atrium-vk-icd` through `vkshim.c`, a
 bring-up `libvulkan.so.1` that forwards to the ICD; the Khronos-loader

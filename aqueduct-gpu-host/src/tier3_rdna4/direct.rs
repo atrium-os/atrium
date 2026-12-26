@@ -4502,7 +4502,15 @@ mod hw {
                     SUBMIT_DEADLINE_NS,
                 )
             })
-            .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
+            .map_err(|e| {
+                // EUSERS: another client holds the device's one graphics
+                // queue (gfx1036), which no wait here would end.
+                if e.raw_os_error() == Some(libc::EUSERS) {
+                    format!("vm.submit_multi failed: another client holds this GPU's graphics queue ({e})")
+                } else {
+                    format!("vm.submit_multi failed: {e}")
+                }
+            })?;
             if let Err(e) = self.sync.wait(fence_val, WAIT_TIMEOUT_MS) {
                 self.device_lost = true;
                 return Err(format!("sync.wait failed (device lost): {e}"));
