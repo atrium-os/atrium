@@ -414,6 +414,8 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
 /// pixel's centre fell: a pixel that sees an object the reference sees in
 /// none of the eight pixels around it either, or the same object at
 /// another depth. A correct rasteriser has none, whatever its edge rule.
+/// A fault that moves an object by one pixel is not counted here: the
+/// count of all disagreements and the tolerance asserted on it see that.
 fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
     let (wide, high) = (WIDTH as i64, HEIGHT as i64);
     let mut count = 0;

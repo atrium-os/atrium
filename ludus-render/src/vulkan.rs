@@ -95,9 +95,11 @@ struct ShadowTarget {
 }
 
 pub struct Vulkan {
-    /// For narrowing a driver's fault only: a batch is drawn as one draw
-    /// an instance, each with its own first instance, and not as one draw
-    /// of them all. The picture is the same.
+    /// For the probe test of `tests/reference.rs` only, and set by nothing
+    /// else: a batch is drawn as one draw an instance, each with its own
+    /// first instance, and not as one draw of them all. The picture is
+    /// the same and the cost is not, so no game or worker may set it.
+    #[doc(hidden)]
     pub one_instance_a_draw: bool,
     _entry: ash::Entry,
     instance: ash::Instance,

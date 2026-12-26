@@ -2319,9 +2319,12 @@ girivs-ubuntu.
   | igpu-34 | 24 941, 27 348, 30 529, 69 938 | 13 408 | 11 518 |
   | igpu-35 | 24 796, 26 905, 28 776, 68 688 | 13 305 | 11 491 |
 
-  Beside M4's: the M4 game in its small window had medians of 13.1 to
-  13.9 ms (§9.12), and the 1080p play before particles and the surface
-  stage (crates and figure, igpu-30, one run) 23.0 ms. So M5's content
+  Beside M4's, exactly: these are three boots of M5's play against
+  M4's small-window plays, medians of 13.1 to 13.9 ms (§9.12), and one
+  earlier 1080p run before particles and the surface stage (crates and
+  figure, igpu-30) at 23.0 ms. It is not three 1080p runs on each side:
+  M4's own game was not timed at 1080p three times, and that is owed
+  (HANDOFF) before the two are compared as measurements. M5's content
   at 1080p costs about 25 ms a frame on this GPU, of which showing
   (the frame read back and handed to the compositor) is 11.5 ms that
   the shared surface of the GPU work removes, and the longest frame of
