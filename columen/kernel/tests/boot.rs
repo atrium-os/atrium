@@ -9526,6 +9526,30 @@ fn a_processor_on_a_machine_slow_to_read_its_timer_is_not_left_out() {
     assert!(reads >= 18, "{reads}");
 }
 
+/// A machine every reading of which is slow is measured over a tenth
+/// of a second and no longer: the wait that would make the readings
+/// an eighth of the tolerance is five times that here (review
+/// finding C-T-13).
+#[test]
+fn a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most() {
+    let hz = 3_000_000_000;
+    let rate = core::num::NonZeroU64::new((20u64 << 32).div_ceil(1000)).unwrap();
+    let (b, mut ap, alike) = two(|_| {});
+    ap.ticks = Some((100_000, 20_000, 0));
+    let from = ap.ticked.get();
+    let arrived = others::arrive(
+        &mut ap,
+        &Expect {
+            once: Some((rate, hz)),
+            ..expect(&b, &alike)
+        },
+    );
+    assert!(arrived.is_ok(), "{arrived:?}");
+    let took = ap.ticked.get() - from;
+    assert!(took >= hz / columen_kernel::ONCE_MOST, "{took}");
+    assert!(took < hz / columen_kernel::ONCE_MOST * 3 / 2, "{took}");
+}
+
 /// Where the cores' timers count down, a processor that arrives
 /// measures its own against the boot processor's rate: alike, it is
 /// set as the boot processor's is, though it has the other kind of

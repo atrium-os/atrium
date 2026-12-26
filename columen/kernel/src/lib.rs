@@ -170,6 +170,14 @@ pub const ONCE_AGREE: u64 = 1024;
 /// How often three measurements are made at most before the boot
 /// gives up: one that was interrupted by a hypervisor is made again.
 pub const ONCE_ROUNDS: u32 = 4;
+/// The longest one measurement of that timer waits, as a part of a
+/// second: a tenth. A machine whose readings are so slow that the
+/// wait would be longer is measured over this much, and its
+/// measurements agree or the boot says they do not; a boot is not
+/// made seconds longer, silently, by a host that is slow (review
+/// finding C-T-13). In a tenth of a second a timer of fewer than
+/// forty thousand million counts a second does not run down.
+pub const ONCE_MOST: u64 = 10;
 
 /// Set the core's timer to interrupt at the kernel's vector, with no
 /// count yet: by a count of the time counter, or `once`, by a count
@@ -222,8 +230,9 @@ fn once_tight<P: Platform>(p: &mut P, tight: u64) -> Option<(u64, u64, u32)> {
 /// makes that a quarter of what two measurements may differ by
 /// ([`ONCE_AGREE`]): on an emulated machine a reading took up to a
 /// five-hundredth of the old fixed window, and processors were left
-/// out for it (review finding C-F-4). `None` for a timer that ran
-/// down or did not count, or where no reading was short.
+/// out for it (review finding C-F-4). The whole is never longer than
+/// one part in [`ONCE_MOST`] of a second. `None` for a timer that
+/// ran down or did not count, or where no reading was short.
 fn once_measure<P: Platform>(p: &mut P, hz: u64) -> Option<u64> {
     p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
     let shortest = (0..ONCE_TRIES)
@@ -233,6 +242,7 @@ fn once_measure<P: Platform>(p: &mut P, hz: u64) -> Option<u64> {
     let tight = shortest.saturating_mul(2).max(1);
     let span = (hz / 100)
         .max(tight.saturating_mul(ONCE_AGREE).saturating_mul(8))
+        .min(hz / ONCE_MOST)
         .max(1);
     let first = once_tight(p, tight);
     let mut last = None;
