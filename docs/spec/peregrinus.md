@@ -457,3 +457,92 @@ with the device's local key. Each step has a command-line form.
 | R4 | `lane` and `target = "freebsd"` in `peregrinus-manifest`; the Wayland shim in a jail | one FreeBSD Wayland program in a window |
 | R5 | The VM lane (§10.6) | one Linux graphical app in a micro-VM on bhyve |
 | R6 | The foreign mark, the open-a-file flow (§10.7) | end to end from Files |
+
+---
+
+## 11. If Columen replaces FreeBSD
+
+Asked by Shankar 2026-12-26: scope now what changes if Columen
+([atrium-microkernel.md](atrium-microkernel.md), [atrium-microkernel-system.md](atrium-microkernel-system.md))
+becomes the kernel. Columen already names Peregrinus: the `jit` grant (kernel §3.5, system
+§4.6), trap dispatch (MK-D13, kernel §5.2) and the Linux and Windows personalities (system
+§5.9). This section checks those against revision 2 and against what Vaahana's runtime
+actually asks of a kernel.
+
+### 11.1 What does not change
+
+- The security rule and invariants I1 to I6 of §10.1. A jail becomes a cell; "what the
+  manifest granted" becomes "the capabilities the cell holds". I6 gets stronger: there is
+  no system-call surface to filter, so sysfil and its profiles disappear.
+- `peregrinus-bridge`, the wire format, the bundle layout, `peregrinus.toml`, the wrap
+  flow, the foreign mark. They speak Aqueduct and the SDK, which Columen keeps.
+- The Win32 runtime and the guest-facing half of the Linux layer. They are source that
+  uses POSIX through one host interface.
+- The 3D path: the `gpu` grant against a driver that assumes a hostile client.
+
+### 11.2 What changes, primitive by primitive
+
+Everything the runtime asks of the FreeBSD kernel today, and what it becomes.
+
+| The runtime uses (FreeBSD) | On Columen | Consequence |
+| --- | --- | --- |
+| Jail, sysfil, vnet, overlay volume | a cell and its capabilities; the persona's network stack cell; the store cell | simpler; the sysfil audit of §7.1 is void |
+| Hospes `procctl` hook for raw `syscall` (§10.4) | the trap page, with trap dispatch on for the cell | better: trapping from outside the trap page is the default, not an add-on. Every Peregrinus cell asks for dispatch in its manifest. The hook itself is FreeBSD-only work |
+| **Dual-mapped code cache** (one memory, a writable view and an executable view; §6 row 3, decision 4) | **forbidden.** A frame mapped executable anywhere is mapped writable nowhere. A JIT writes, unmaps, maps executable, and flips back to patch; each flip is a call and a TLB flush | the largest change. The translator patches code constantly (block chaining). On Columen it must batch emission and chain through writable *data* slots instead of patching instructions. Affects the translated (arm64) lane only |
+| Native lane: guest code mapped from the PE or ELF image; write-or-execute pages flipped on faults (§10.4) | the same, under the `jit` grant | the grant is needed even though nothing is translated: the guest's code is unverified code. Columen's text names "Vaahana's translator"; it must mean every Peregrinus cell |
+| Fault signals (`SIGSEGV`, `SIGBUS`) with register context, for Windows exceptions, guard pages, written-code detection and thread suspension | a fault message on the thread's fault endpoint; POSIX signals exist only as the personality library's emulation (system §5.4), which is slow | the runtime's fault path must not assume signals. On Columen it is a handler thread in the same cell reading fault messages. Exception-heavy programs make this a hot path: measure |
+| Large sparse reservations, commit on demand, many `mprotect` calls (`VirtualAlloc`, the 47-bit guest range) | requests to the memory manager cell; page faults go through a user-space pager | the performance risk Columen already names, concentrated here. Measure with a real program at Columen's M3 |
+| TEB pointer in the thread's GS base (`sysarch`, or `wrgsbase`) | must be settable by the thread itself | not stated in the kernel spec today: an ask (§11.4) |
+| Threads and `_umtx_op` | the personality library (system §5.5) | none |
+| `fork`, `execve` | spawn is native; `fork` is copy-on-write through the memory manager and slow (system §4.7) | Windows children are already guests inside one process. The Linux layer should prefer spawn |
+| Files, sockets, `kqueue` | the personality library over the store and network cells | the Linux layer today emulates `epoll` on `kqueue`; on Columen that would be an emulation on an emulation. It should sit on a shared POSIX core beside the FreeBSD personality |
+| Capsicum in the `[[workers]]` child | a second cell with fewer capabilities | simpler |
+| **`vmm.ko` and the VM lane (§10.6)** | **nothing in Columen v1.** Hosting VMs is v2 (kernel §15.3): VCPU objects, a VM is a cell | see §11.3 |
+
+### 11.3 The Linux decision turns over
+
+On FreeBSD the VM lane is the default for Linux apps (§10.2) because a real kernel is the
+cheap way to full compatibility. Columen v1 has no VM lane. So on Columen:
+
+- The in-cell Linux personality becomes the main way Linux apps run, and its depth
+  becomes a product question, as the 2026-12-21 personalities study said.
+- Apps that need a real Linux kernel (Chromium's own sandbox, so every Electron app,
+  Claude desktop and Pons among them) have no home until Columen v2, except Vaahana's
+  software machine (`x86-soft`), which needs only the `jit` grant and is several times
+  slower.
+- When v2 comes, the monitor needs a Columen backend beside its KVM, HVF and bhyve ones.
+  Vaahana's bhyve binding is about 1,300 lines, so this is small.
+
+### 11.4 What to do now so that both kernels stay open
+
+Rules for the design phase. Each is cheap today and expensive to retrofit.
+
+1. **One host interface.** Everything the runtime asks of the kernel goes through
+   Vaahana's host layer (`rt/sys.rs`, `rt/win/host.rs`), and the table in §11.2 is the
+   list. A new primitive is added to the table, with its Columen form, in the commit
+   that starts using it. Peregrinus's own crates use only Aqueduct and the SDK.
+2. **Executable memory has one model: write, then execute, flip to patch.** The native
+   lane is built that way from the start (§10.4 already says so). Dual mapping stays as
+   a FreeBSD-only optimisation of the translated lane, never something correctness or
+   the security argument depends on.
+3. **Faults behind an interface.** The port of `rt/native/` to FreeBSD (R1) keeps the
+   fault path as "a fault record arrives, a decision goes back", fed by a signal
+   handler on FreeBSD.
+4. **No `fork` in the jail lane.**
+5. **The bridge is the same in both lanes,** so a Linux app can move from the VM lane to
+   the in-cell personality with no service noticing. Nothing in base depends on the VM
+   lane (Pons is the accepted exception and says so).
+6. **Do not deepen FreeBSD-specific Linux emulation.** Until the POSIX core exists, the
+   in-jail Linux layer stays at "programs that pass".
+
+Asks for the Columen specs (theirs to decide; listed here so they are not lost):
+
+| # | Ask |
+| --- | --- |
+| C1 | The `jit` grant covers every Peregrinus cell, native lane included, not only the translator. |
+| C2 | A thread can set its own FS and GS base. |
+| C3 | A cost model for a cell with hundreds of megabytes of executable frames (a game): one frame and one grant slot per piece of code does not scale to that as written. |
+| C4 | A fast path for a fault handled by another thread of the same cell. |
+| C5 | Trap dispatch is on for Peregrinus cells by manifest, and the spec's caution about it (injected code reaches the library) is accepted there, since all code in such a cell is already hostile. |
+| C6 | Peregrinus's fault and memory paths are among the M3 measurements. |
+
