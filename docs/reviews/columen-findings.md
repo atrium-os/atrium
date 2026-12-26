@@ -5297,14 +5297,34 @@ Review of 2de36fe (no High). Asked for and built:
     it. Two planted faults, the walk over the lenders stopped after
     two in the kernel and in the model, are each found by this test
     and by no other of the 128 in that binary: no walk moves lent
-    time three deep and has it taken. Said plainly: on its reserve
-    the third server keeps a core its reserve is not on while the
-    second, which has the lent time back, waits in that core's
-    queue, until the third leaves the core (the test has it yield;
-    what else ends that stay is not tested here). That is the rule
-    for any thread whose time is put elsewhere (C-S1-2), not a new
-    one, but here a deadline's end and not an owner's Configure
-    brings it about.
+    time three deep and has it taken.
+  - **C-B-8 (the reviewer's question on that test; not a fault,
+    tests added; not reviewed).** The question: when a caller's
+    deadline takes lent time from a server that goes on with its
+    reserve, no core takes the server anew, so does the core go on
+    counting the lent time, which is another thread's by then, and
+    never the reserve? It does not. What a core read at the take
+    names the SchedContext (`Counted.sched`, object and birth), and
+    `own_stops`, which `expire` calls after the timer's entry,
+    stands the thread down where that differs from what the thread
+    has now (`still_runs`): `stand_down` counts the lent time up to
+    that moment, and the thread goes to the queue of the core its
+    reserve is on, where it is taken and counted by the reserve's
+    words. The joined model holds the same as an invariant after
+    every step (`StaleBudget`, C-B-1: a core that runs a thread by
+    words that are its SchedContext's no longer has been told). The
+    test of three lenders now runs six ways, with a budget on the
+    lent time, on the reserve, on both and on neither: the lent time
+    has 180 of 200 left at the deadline 20 counts in and 140 at the
+    end, the reserve its whole 5 when it is taken on its own core,
+    and it ends there 5 counts later. Three planted faults, each
+    found by this test: no comparison of what was counted in
+    `still_runs` (6 tests fail), none in the model's `runs` (6), no
+    `own_stops` at `expire` (11). Where neither time has a budget
+    there is nothing to count and the server keeps the core until it
+    leaves it, the rule for any thread whose time is put elsewhere
+    (C-S1-2); a thread with no budget is bounded by nothing on any
+    core, which is what handing out such time means.
   - **C-B-7 (Medium, the reviewer's, on its reading of
     6be9147a; reproduced and built 2026-12-26, not
     reviewed): the same at the end of a core's own call.**

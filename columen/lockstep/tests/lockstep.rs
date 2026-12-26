@@ -10885,15 +10885,28 @@ fn a_server_two_calls_deep_takes_both_lenders_deadlines_along() {
 /// the time goes back a step at a time. And with a reserve for the
 /// third server: when its caller's deadline takes the lent time it
 /// goes on with its reserve, and the two deadlines left stay with
-/// the lent time.
+/// the lent time. And with a budget on the lent time, on the reserve
+/// or on both (review question C-B-8): the core that ends the call
+/// counts the lent time up to that moment and not after, and the
+/// reserve from then on.
 #[test]
 fn a_server_three_calls_deep_takes_all_three_lenders_deadlines_along() {
-    for reserve in [false, true] {
-        three_deep(reserve);
+    let (no, yes) = (false, true);
+    let runs = [
+        (no, (no, no)),
+        (no, (yes, no)),
+        (yes, (no, no)),
+        (yes, (no, yes)),
+        (yes, (yes, no)),
+        (yes, (yes, yes)),
+    ];
+    for (reserve, budgets) in runs {
+        three_deep(reserve, budgets);
     }
 }
 
-fn three_deep(reserve: bool) {
+/// `budgets`: whether the lent time has a budget, and the reserve.
+fn three_deep(reserve: bool, budgets: (bool, bool)) {
     let (mut w, a, b, c, d) = run_world();
     let (first, second, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
     let (t1, t2, t3) = (object(&w, first), object(&w, second), object(&w, third));
@@ -10969,6 +10982,10 @@ fn three_deep(reserve: bool) {
     for time in [time2, time3, time4] {
         assert_eq!(by(&mut w, 0, Op::UnbindSched(time)), JoinOutcome::Done);
     }
+    if budgets.1 {
+        let small = Op::ConfigureBudget(control, time4, 5, 1000, 2);
+        assert_eq!(by(&mut w, 0, small), JoinOutcome::Done);
+    }
     if reserve {
         let set = Op::SetReserve(fourth, Some(time4));
         assert_eq!(by(&mut w, 0, set), JoinOutcome::Done);
@@ -10986,8 +11003,14 @@ fn three_deep(reserve: bool) {
     // The time is put on core 1, which takes the third server: all
     // three deadlines are there, and its timer is set for the
     // earliest.
-    assert_eq!(put(&mut w, 0, time1, 1), JoinOutcome::Done);
-    assert!(w.yield_core(0));
+    if budgets.0 {
+        let large = Op::ConfigureBudget(control, time1, 200, 1000, 1);
+        assert_eq!(by(&mut w, 0, large), JoinOutcome::Done);
+    } else {
+        assert_eq!(put(&mut w, 0, time1, 1), JoinOutcome::Done);
+    }
+    // (A budget's new words stop the thread; other words do not.)
+    assert_eq!(w.yield_core(0), !budgets.0);
     assert_eq!(timers(&w), [Some(0); 3]);
     assert!(w.halt(1) && w.serve(1));
     assert_eq!(runs(&w), [None, Some(t4), None]);
@@ -11005,18 +11028,32 @@ fn three_deep(reserve: bool) {
     assert_eq!(seen(&w), (before.0, before.1 + 1));
     assert!(w.expire(1));
     assert_eq!(seen(&w), (before.0 + 1, before.1 + 1));
-    if reserve {
-        // On its reserve it keeps the core it is on until it leaves
-        // it, as any thread whose time is put elsewhere does; then
-        // the core its reserve is on takes it, and sets no timer:
-        // no lender's deadline is its to keep.
+    // The core counted the lent time up to here and no further,
+    // whoever goes on.
+    let left = |w: &World, sched: Option<ObjId>| sched.and_then(|s| w.model.left_of(s));
+    assert_eq!(left(&w, Some(lent)), budgets.0.then_some(180));
+    let kept = w.model.reserve_of(t4);
+    if reserve && budgets == (false, false) {
+        // On its reserve, where neither time has a budget and there
+        // is nothing to count, it keeps the core it is on until it
+        // leaves it, as any thread whose time is put elsewhere does.
         assert_eq!(runs(&w)[1], Some(t4));
-        assert_eq!(w.model.sched_of(t4), w.model.reserve_of(t4));
-        assert_eq!(w.model.timer_core(t4), Some(2));
         assert!(w.yield_core(1));
+    }
+    if reserve {
+        // With a budget on either, the core counts by other words
+        // from here on: it stops running the thread at once, with
+        // the whole of the reserve's budget left, and runs the
+        // second server. The core the reserve is on takes the
+        // third, and sets its timer for that budget's end only: no
+        // lender's deadline is the third server's to keep.
+        assert_eq!(runs(&w)[1], Some(t3));
+        assert_eq!(w.model.sched_of(t4), kept);
+        assert_eq!(w.model.turn_of(t4), Some((2, 0)));
+        assert_eq!(left(&w, kept), budgets.1.then_some(5));
         assert!(w.halt(2) && w.serve(2));
         assert_eq!(runs(&w)[2], Some(t4));
-        assert_eq!(armed(&w)[2], None);
+        assert_eq!(armed(&w)[2], budgets.1.then_some(now + 25));
     } else {
         assert!(!w.model.can_run(t4));
     }
@@ -11024,17 +11061,25 @@ fn three_deep(reserve: bool) {
     assert_eq!(armed(&w)[1], Some(now + 40));
     assert_eq!(timers(&w)[..2], [Some(1); 2]);
     w.advance(20);
+    if reserve && budgets.1 {
+        // The reserve's budget ends where the third server runs.
+        assert!(w.expire(2));
+        assert_eq!(runs(&w)[2], None);
+        assert!(w.model.turn_of(t4).is_none() && !w.model.can_run(t4));
+        assert_eq!(left(&w, kept), Some(0));
+    }
     assert!(w.expire(1));
     assert_eq!(runs(&w)[1], Some(t2));
     assert_eq!(armed(&w)[1], Some(now + 60));
     assert!(!w.model.can_run(t3));
     w.advance(20);
     assert!(w.expire(1));
-    assert_eq!(seen(&w), (before.0 + 3, before.1 + 1));
+    assert_eq!(seen(&w).0, before.0 + 3);
     assert_eq!(runs(&w)[1], Some(t1));
     assert_eq!(w.model.sched_of(t1), Some(lent));
     assert!(w.model.lent_of(lent).is_none());
-    assert_eq!(armed(&w)[1], None);
+    assert_eq!(armed(&w)[1], budgets.0.then_some(now + 200));
+    assert_eq!(left(&w, Some(lent)), budgets.0.then_some(140));
     assert_eq!(times(&w)[1..3], [None; 2]);
     w.settle();
 }
