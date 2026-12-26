@@ -4965,11 +4965,44 @@ Review of 2de36fe (no High). Asked for and built:
     Restated floor: long messages copied, more than half
     the worlds (was more than the worlds). (3) the plant
     "a fault stops the third thread" stays in the runner
-    (`faultopen`). Owed: the plants of the closed findings
-    that leaned on these walks (C-L-1/2/4/11/12, C-T,
-    C-B-3, C-S1, the lockstep part of C-IPC-5) run again
-    against the respread walks; a plant that escapes
-    reopens its finding.
+    (`faultopen`). The plants of the closed findings run
+    again against the respread walks (2026-12-26, at
+    b26c40f9; not reviewed): every plant of the runners
+    that are still on this machine and whose tests include
+    a walk with queues, 166 in all. Lending, reserves,
+    receive and answer, the Reply object (four runners, 98
+    plants, against every lockstep test named "alike in
+    both"): 85 found, 3 have no place in today's code, 10
+    escape the lockstep and are found by the test that
+    first found them (model tests of depth and waits, the
+    kernel crate's host tests: plants in the model alone,
+    in the kernel crate or in the ABI, which the lockstep
+    cannot see). Faults, traps, kept capabilities,
+    deadlines with capabilities, faults on lent time,
+    chains (runners as they were, 66 plants): 60 found, 4
+    have no place in today's code, 1 ("a report met at once
+    lends nothing") escapes the plain fault walk and the
+    directed test and is found by both walks with lent
+    time, 1 escapes everything, below. The two plants of
+    C-L-1 (no follow at the take; kernel alone, both): 11
+    and 19 lockstep tests fail. No closed finding reopens.
+    Not rerun: the plants of C-T, C-S1 and C-B-3, whose
+    runners test the model's clock tests and the walks with
+    time, budgets and interrupts; those walks were not
+    respread (their share of steps with two cores running
+    is 1 to 4 in a hundred, as it was when the findings
+    closed), so a rerun would repeat the closure.
+    **Open, Low, mine (2026-12-26): an answer to a fault
+    report with more words than registers.** The plant "the
+    kernel copies an answer's buffered words to a thread
+    that waits with a fault report" escapes every test:
+    core, kernel crate and lockstep. The rule (the answer's
+    label and words are ignored, kernel spec §4.3a) is kept
+    by one condition in the kernel's reply that nothing
+    exercises, since no walk with faults has long messages
+    and no directed test answers a report with one. Owed: a
+    directed test (handler and faulter with buffers, a long
+    answer, the faulter's buffer as it was).
     **C-L-14 (High, agreed by the reviewer; first written
     here as C-L-13, a number already taken: a thread runs on with no
     time and nobody is told; mine, found by the spread;
