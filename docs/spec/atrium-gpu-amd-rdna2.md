@@ -1059,8 +1059,12 @@ KIQ. Logs:
 `rdna2_hq` (`gfx`), in slot `RDNA2_HQ_GFX_SLOT` (32) past the 32 compute
 slots, so it shares submit, fence, wait, report and stop with compute
 queues. `rdna2_hq_create_gfx` maps the KIQ and the clear-state page
-once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`;
-`EBUSY` for a second). `gq_program` does the whole bring-up above and
+once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`).
+A second client gets `EUSERS` after the 3 s wait below, not `EBUSY`:
+`EBUSY` means a ban or a queue owing a GPU reset (`gq_bad`), which the
+executor waits out for up to 70 s, while a held queue would not end in
+that time, so the executor fails at once and says another client holds
+the graphics queue. `gq_program` does the whole bring-up above and
 waits for the CP to read the preamble before the queue is handed out.
 Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
 VMID's waves and a reset unmap. Reset after a fault kills the waves, then
@@ -1192,8 +1196,8 @@ backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus the
 A new graphics-queue owner waits up to 3 s for the previous one to
 stop before `EBUSY`, because Ludus probes the device from one process
 and renders from the next while the first is still exiting. Two
-clients drawing at once still get `EBUSY` (there is one graphics
-queue). The host now logs every refused checked mutation
+clients drawing at once still cannot (there is one graphics queue;
+the second gets `EUSERS`). The host now logs every refused checked mutation
 (`refused op ...`), since the client sees only "initialization
 failed". This run reached `atrium-vk-icd` through `vkshim.c`, a
 bring-up `libvulkan.so.1` that forwards to the ICD; the Khronos-loader
@@ -1663,7 +1667,7 @@ the MSAA work implements it. No example or Ludus shader uses it.
 #### Tiled colour images on gfx1036
 
 A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
-render targets) when it is single-sample 2D, one layer (any number of mips), above
+render targets) when it is single-sample 2D (any number of mips and layers), above
 64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
 colour attachment or transient, and its client marked it
 `ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
@@ -1671,8 +1675,37 @@ for an optimal-tiling image that is not a swapchain image and whose memory
 requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
 so a client that does not know the bit, a linear-tiling image and a
 presented image all stay linear. Storage and input-attachment images stay
-linear until they are checked tiled; layered colour images stay linear
-(the array and cube examples cover them). Depth stays `SW_64KB_Z_X`.
+linear until they are checked tiled. Depth stays `SW_64KB_Z_X`.
+
+Every layer of a tiled image is a whole mip chain, one after another
+(`one_layer_bytes` is the chain, the image `array_layers` of them; addrlib
+gives that slice and total on 1900 sizes with 2 to 2048 layers). The
+swizzle XORs the slice index into the address (addrlib's
+`ComputeSurfaceAddrFromCoord` for slice `s` differs from slice 0's plus
+`s` slices for about half the texels), so a layer is never reached by
+moving the address: each texel stays inside its own slice's bytes (a
+uniform fill of one layer is a fill of those bytes), but every view of a
+layer is the image's base with the layer named, as radv makes them.
+`DirectTarget::layer_view` gives that for the copy, readback and clear
+kernels and the blit (a 2D-array descriptor from `BASE_ARRAY` to the last
+layer, read by the kernel's 2D access); a sampled view names its layers
+the same way (a cube from any layer: `BASE_ARRAY` counts layers); a
+colour target into layer `l` is the image's base with
+`CB_COLOR*_VIEW.SLICE_START`/`SLICE_MAX` `l` and
+`CB_COLOR*_ATTRIB3.MIP0_DEPTH` the last layer, as
+`ac_init_gfx10_cb_surface` sets them (`SLICE_MAX` is that layer too: the
+driver offers no geometry shaders or `shaderOutputLayer`, so no shader picks
+another, and a multiview pass draws each view's layer apart). `ClearColorImage` of a layered tiled
+image clears each subresource through its own view. A resolve into one is
+refused (gfx1036 has no MSAA). Depth layers (`SW_64KB_Z_X`) stay separate
+surfaces reached by moving the VA, which holds because nothing names a
+depth slice (the DB draws slice 0 of the layer's address, the depth
+descriptor refuses layers) and each layer is whole 64 KiB blocks (a debug
+assertion at image create); layered depth views must move depth to named
+layers too. `loader_tiled_layers_sample` samples every
+layer and mip through 2D, 2D-array and cube views after an upload,
+subresource clears and draws into a layer's mip; `loader_mip_render` draws
+into mips of layer 2 of 3.
 
 A tiled image's mips are laid out as addrlib does on gfx1036
 (`aqueduct_gpu::tiling::gfx10_colour_mip_chain`, which the driver sizes the

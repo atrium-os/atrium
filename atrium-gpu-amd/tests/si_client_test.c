@@ -113,6 +113,12 @@
  *                per vertex and a flat int through the GFX12 attribute
  *                ring, the PS interpolates them; every inside pixel is
  *                checked against CPU barycentrics (within 3/255).
+ *  24 gfx owner  (rdna2) the device's one graphics queue: a second client
+ *                gets EUSERS after the driver's 3 s wait, then the queue
+ *                once the first closes it; a first killed (-9) after its
+ *                job leaves it to the next at once (< 3 s), and one killed
+ *                with a job in flight (WAIT_REG_MEM) once its stop or
+ *                reset is over (EBUSY meanwhile, never EUSERS).
  *
  * Prints one PASS/FAIL line per check and a summary; exit 0 only if all
  * passed.
@@ -3295,6 +3301,162 @@ tri10_offered(void)
 	return (r);
 }
 
+/*
+ * 24 (rdna2): one graphics queue on the device. While a client holds it a
+ * second QUEUE_CREATE of family GFX waits the driver's 3 s for it, then
+ * gets EUSERS, not the EBUSY of a ban (which executors wait out); once
+ * the first is closed the second gets it.
+ */
+static double
+mono_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (ts.tv_sec + ts.tv_nsec / 1e9);
+}
+
+/*
+ * A child takes the gfx queue and is killed (-9) with its work done
+ * (stuck 0) or with a job in flight that never ends (stuck 1: WAIT_REG_MEM
+ * on a word never written). The queue is the next client's at once after
+ * a finished job (within 3 s), and after a stuck one once its stop or the
+ * reset it owes is over (EBUSY meanwhile), never EUSERS.
+ */
+static void
+gfx_owner_killed(int stuck)
+{
+	const char *name = stuck ? "24 gfx owner killed mid-job" :
+	    "24 gfx owner killed";
+	struct job a, b;
+	uint32_t w[16];
+	double t0, dt;
+	int p[2], q, r, st, eusers = 0;
+	pid_t pid;
+	char c;
+
+	if (pipe(p) != 0) {
+		check(0, name, "pipe: %s", strerror(errno));
+		return;
+	}
+	if ((pid = fork()) == 0) {
+		close(p[0]);
+		job_init(&a);
+		c = 'x';
+		if (job_open(&a, "24k") == 0 &&
+		    (q = queue_create2(a.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0,
+		    0)) >= 0) {
+			if (!stuck) {
+				r = gfxq_run(&a, q, w, gfxq_write(w, a.out_va,
+				    GFXQ_MARK, 1), &st);
+				c = r == 0 ? 'k' : 'x';
+			} else {
+				(void)poison(a.out, POISON_A);
+				w[0] = 3u << 30 | 5u << 16 | 0x3cu << 8;
+				w[1] = 3u | 1u << 4;	/* equal, memory */
+				w[2] = (uint32_t)a.out_va;
+				w[3] = (uint32_t)(a.out_va >> 32);
+				w[4] = 0x12345678u;
+				w[5] = 0xffffffffu;
+				w[6] = 0x20u;
+				c = bo_xfer(a.ib, w, 7 * 4, 1) == 0 &&
+				    queue_submit(q, a.ib_va, 7, a.so,
+				    ++a.value, NULL) == 0 ? 'k' : 'x';
+				usleep(200000);	/* the CP is on it */
+			}
+		}
+		(void)write(p[1], &c, 1);
+		for (;;)
+			pause();
+	}
+	close(p[1]);
+	if (pid < 0 || read(p[0], &c, 1) != 1 || c != 'k') {
+		check(0, name, "the child did not take the queue and submit");
+		if (pid > 0) {
+			kill(pid, SIGKILL);
+			(void)waitpid(pid, &st, 0);
+		}
+		close(p[0]);
+		return;
+	}
+	close(p[0]);
+	job_init(&b);
+	if (job_open(&b, "24b") != 0) {
+		check(0, name, "setup failed");
+		kill(pid, SIGKILL);
+		(void)waitpid(pid, &st, 0);
+		return;
+	}
+	kill(pid, SIGKILL);
+	(void)waitpid(pid, &st, 0);
+	t0 = mono_s();
+	for (;;) {
+		q = queue_create2(b.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+		r = q >= 0 ? 0 : errno;
+		dt = mono_s() - t0;
+		eusers += r == EUSERS;
+		if (r != EBUSY || !stuck || dt > 20.0)
+			break;
+		usleep(100000);
+	}
+	if (stuck)
+		check(r == 0 && eusers == 0, name, "%s after %.1f s, %d "
+		    "EUSERS", r == 0 ? "the next client gets the queue" :
+		    strerror(r), dt, eusers);
+	else
+		check(r == 0 && dt < 3.0, name, "%s after %.1f s",
+		    r == 0 ? "the next client gets the queue" : strerror(r),
+		    dt);
+	if (q >= 0) {
+		r = gfxq_run(&b, q, w, gfxq_write(w, b.out_va, GFXQ_MARK, 1),
+		    &st);
+		check(r == 0, name, "and runs a job on it (%s)",
+		    r == 0 ? "ok" : strerror(r));
+		close(q);
+	}
+	job_close(&b);
+}
+
+static void
+gfx_owner(void)
+{
+	struct job a, b;
+	double t0, dt;
+	int qa, qb, r;
+
+	job_init(&a);
+	job_init(&b);
+	if (job_open(&a, "24a") != 0 || job_open(&b, "24b") != 0) {
+		check(0, "24 gfx owner", "setup failed");
+		goto out;
+	}
+	qa = queue_create2(a.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	check(qa >= 0, "24 gfx owner: the first client gets the gfx queue",
+	    "%s", qa >= 0 ? "ok" : strerror(errno));
+	if (qa < 0)
+		goto out;
+	t0 = mono_s();
+	qb = queue_create2(b.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	r = qb >= 0 ? 0 : errno;
+	dt = mono_s() - t0;
+	check(r == EUSERS && dt < 5.0, "24 gfx owner: a second gets EUSERS "
+	    "after the 3 s wait", "%s after %.1f s",
+	    r == 0 ? "accepted" : strerror(r), dt);
+	if (qb >= 0)
+		close(qb);
+	close(qa);
+	qb = queue_create2(b.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	check(qb >= 0, "24 gfx owner: the second gets it once the first is "
+	    "closed", "%s", qb >= 0 ? "ok" : strerror(errno));
+	if (qb >= 0)
+		close(qb);
+out:
+	job_close(&b);
+	job_close(&a);
+	gfx_owner_killed(0);
+	gfx_owner_killed(1);
+}
+
 /* NGG subgroup: up to 128 vertices and primitives (4 wave32s). */
 #define TRI10_SUBGRP	128u
 
@@ -5152,6 +5314,12 @@ main(int argc, char **argv)
 			} else
 				printf("SKIP: 22, 23 gfx1036 triangles (no gfx "
 				    "queue: kenv hw.atrium_rdna2.gfx=1 offers it)\n");
+		}
+		if (!skipped(24, "gfx owner")) {
+			if (tri10_offered())
+				gfx_owner();
+			else
+				printf("SKIP: 24 gfx owner (no gfx queue)\n");
 		}
 		gpu_reset(&a);
 		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */

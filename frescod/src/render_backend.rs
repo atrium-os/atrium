@@ -1269,7 +1269,15 @@ fn run<'a>(vm: &Vm<'a>, ring: &Ring<'a>, ib: &dyn fresco_compute::gpu::Stream, s
         return Err(format!("IB of {} bytes does not fit the ring", bytes.len()).into());
     }
     ring.cmds.write(0, &bytes)?;
-    vm.submit_deadline(&ring.cmds, ib.len_units(), ENGINE_GFX, Some(signal), deadline_ns)?;
+    vm.submit_deadline(&ring.cmds, ib.len_units(), ENGINE_GFX, Some(signal), deadline_ns).map_err(|e| -> Box<dyn Error> {
+        // EUSERS: another client holds the device's one graphics queue
+        // (gfx1036), which no retry of this frame would end.
+        if e.raw_os_error() == Some(libc::EUSERS) {
+            format!("gpu submit: another client holds this GPU's graphics queue ({e})").into()
+        } else {
+            e.into()
+        }
+    })?;
     Ok(())
 }
 

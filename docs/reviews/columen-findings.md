@@ -5282,6 +5282,108 @@ Review of 2de36fe (no High). Asked for and built:
     context read at the take, whatever the thread is bound
     to by then" still holds for a core that is not in a
     call, where the time until it answers was really run.
+  - **Three lenders in a chain, and a reserve at its end (owed
+    since the test of two; not reviewed).** Lockstep
+    `a_server_three_calls_deep_takes_all_three_lenders_deadlines_along`:
+    a client calls a server that calls a second that calls a third,
+    each with a deadline, the inner the earlier; the lent time is put
+    on another core, which takes the third server, and all three
+    deadlines are there in the one take, the timer set for the
+    earliest; each call ends there in turn and the time goes back a
+    step at a time. Run again with a reserve for the third server:
+    when its caller's deadline takes the lent time it goes on with
+    the reserve, keeps the core until it leaves it, is then taken by
+    the core its reserve is on, and no deadline of a lender goes with
+    it. Two planted faults, the walk over the lenders stopped after
+    two in the kernel and in the model, are each found by this test
+    and by no other of the 128 in that binary: no walk moves lent
+    time three deep and has it taken.
+  - **C-B-8 (the reviewer's question on that test; not a fault,
+    tests added; not reviewed).** The question: when a caller's
+    deadline takes lent time from a server that goes on with its
+    reserve, no core takes the server anew, so does the core go on
+    counting the lent time, which is another thread's by then, and
+    never the reserve? It does not. What a core read at the take
+    names the SchedContext (`Counted.sched`, object and birth), and
+    `own_stops`, which `expire` calls after the timer's entry,
+    stands the thread down where that differs from what the thread
+    has now (`still_runs`): `stand_down` counts the lent time up to
+    that moment, and the thread goes to the queue of the core its
+    reserve is on, where it is taken and counted by the reserve's
+    words. The joined model holds the same as an invariant after
+    every step (`StaleBudget`, C-B-1: a core that runs a thread by
+    words that are its SchedContext's no longer has been told). The
+    test of three lenders now runs six ways, with a budget on the
+    lent time, on the reserve, on both and on neither: the lent time
+    has 180 of 200 left at the deadline 20 counts in and 140 at the
+    end, the reserve its whole 5 when it is taken on its own core,
+    and it ends there 5 counts later. Three planted faults, each
+    found by this test: no comparison of what was counted in
+    `still_runs` (6 tests fail), none in the model's `runs` (6), no
+    `own_stops` at `expire` (11). Where neither time has a budget
+    there is nothing to count and the server keeps the core until it
+    leaves it, the rule for any thread whose time is put elsewhere
+    (C-S1-2); a thread with no budget is bounded by nothing on any
+    core, which is what handing out such time means.
+  - **C-B-7 (Medium, the reviewer's, on its reading of
+    6be9147a; reproduced and built 2026-12-26, not
+    reviewed): the same at the end of a core's own call.**
+    The reviewer accepted C-B-6 for `stop_for` and counted
+    six places where a core's block comes to name no
+    thread; only `stop_for` counted. At the exit of `run`
+    the caller's own thread leaves the core if it can no
+    longer run, and the call may have opened a record: the
+    count stayed deferred with the SchedContext, as in
+    C-B-6. Reproduced: a thread on a budget answers for a
+    server (the answer takes lent time from a thread core
+    0 runs: a record) and receives (it waits and leaves
+    core 2); after the call the kernel had 5 left of the
+    budget and the model 3, since the model's rule of
+    C-B-6 already covered every such step. No walk had met
+    it. **Fix, as the reviewer proposed:** one
+    `Kernel::stand_down` (no thread in the block, no top
+    table loaded, `count_out` if the core has a record,
+    the thread to its queue), called by all six: the
+    exit and the entry of `run`, `stop_for`, `own_stops`,
+    `yield_core`, and `count` itself. Tests: lockstep
+    `a_core_whose_call_leaves_its_thread_waiting_counts_as_the_thread_leaves`
+    (two of five taken as the thread leaves; the time goes
+    to a fourth thread on core 0 that uses four of five
+    while core 2 still waits; the call's end three counts
+    later takes nothing), and the source test
+    `a_core_stops_running_a_thread_in_one_place_only`
+    (`columen/core/tests/source.rs`: the text that clears
+    a block's thread occurs in `stand_down` alone; it
+    would not see a clearing through a variable). Planted
+    faults, 2 of 2: `stand_down` without the count (this
+    test and C-B-6's fail), a place that clears the block
+    outside it (the source test fails).
+    **Closed by the reviewer on 8ab116b1, with two Lows,
+    both built (2026-12-26, not reviewed).** (1) The types
+    hold the one place: `set_run` takes a thread and
+    cannot say "none"; `clear_run` is private to the
+    module `cores/stand.rs`, which has `stand_down` and
+    nothing else. The source test stays as a backstop and
+    now checks that module's shape and that no other file
+    writes the block's thread word. (2) A budget that ends
+    at the stand down: lockstep
+    `a_budget_that_ends_at_a_stand_down_leaves_the_thread_in_no_queue`
+    (a thread that could run otherwise: its core, waiting
+    in a call, is asked to stop it because its space's top
+    table is taken out; six counts against five). The
+    thread is in no queue and its SchedContext on the
+    timer. The check that holds it is the harness's "the
+    queue of ready threads" after every step (each core's
+    queue read from the kernel against the model's
+    `turn_of`, one place a thread at most) with the
+    timers' comparison. Two lines each hold the rule: the
+    thread leaves the core after the count and `requeue`
+    judges it by its budget, and `out_of_time` takes a
+    thread out of its queue. Either planted fault alone
+    (the thread leaves before the count; no `out_of_time`)
+    changes nothing; both together fail that check at the
+    step. C-B-6's test also runs once with the budget
+    ending at the stand down of a suspended thread.
   - **C-B-4 and C-B-5 built (mine, 2026-12-25; reviewed, closed.
     The KVM run: 49fec04, 171 of 171 three times,
     logs `committed-49fec04/`; the lock's hold in the storm

@@ -2994,7 +2994,8 @@ way).
    core last counted. A core that waits in a call of its own counts when the call
    is over, with one exception (review finding C-B-6): if it stops running its
    thread while it waits (the thread is suspended or loses its time from another
-   core), it counts there and then and counts for nothing afterwards. The rest of
+   core), or if the call itself leaves the thread waiting or stopped with other
+   cores still to answer (C-B-7), it counts there and then and counts for nothing afterwards. The rest of
    its call is no thread's time, and the SchedContext may belong to another thread
    by the time the call is over.
 2. *Time without an end is kept* (`Configure` with only "time: yes", as before
