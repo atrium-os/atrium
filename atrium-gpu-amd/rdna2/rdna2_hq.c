@@ -147,8 +147,16 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 	 */
 	if (q->own != NULL) {
 		uint32_t next = hq_wb(q)[WB_FENCE / 4] + 1;
-		const struct rdna2_hq_own *o = &q->own[next % RDNA2_HQ_OWN];
+		const struct rdna2_hq_own *o;
 
+		/*
+		 * A GPU reset dropped (fence, dead_hi] and left the fence: that
+		 * work never runs again, so it cannot be what is stuck now.
+		 */
+		if (q->dead && (int32_t)(next - q->dead_lo) >= 0 &&
+		    (int32_t)(q->dead_hi - next) >= 0)
+			next = q->dead_hi + 1;
+		o = &q->own[next % RDNA2_HQ_OWN];
 		blame = 0;
 		if ((int32_t)(q->seq - next) >= 0 && o->seq == next) {
 			blame = o->blame;

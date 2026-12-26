@@ -259,6 +259,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    "handed over\n", err, q->gfx ? "the graphics ring" :
 		    "a kernel compute queue", cnt[0], CLEAN_WAVES_A, cnt[1],
 		    CLEAN_WAVES_B);
+		rdna2_hq_report(sc, q, "the cleaner's");
 		return (err);
 	}
 	rmb();

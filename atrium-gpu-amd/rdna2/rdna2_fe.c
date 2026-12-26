@@ -723,12 +723,16 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 	return (err);
 }
 
-/* Has the ring moved past `seq`, within `ms`? */
+/*
+ * Is `seq` finished within `ms`: landed, or dropped by a GPU reset (its
+ * fence never lands then, rdna2_hq_restore)?
+ */
 static bool
 fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
     u_int ms)
 {
-	return (rdna2_hq_wait(sc, q->ring, seq, ms) == 0);
+	return (rdna2_hq_dead(sc, q->ring, seq) ||
+	    rdna2_hq_wait(sc, q->ring, seq, ms) == 0);
 }
 
 /*
