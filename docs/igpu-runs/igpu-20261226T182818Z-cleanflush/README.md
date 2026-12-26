@@ -19,8 +19,13 @@ split module for main, rdna2-clean-flush ea379514f (3aef5a2a), for S.
 The dummy page was never found written ("dummy page held": 0 lines over
 the whole run). WITNESS: no reversal, assert or panic.
 
-This clears next23's failure (the cleaner's GART entries were mapped
-without a flush; see igpu-20261226T175606Z-cleanflake).
+This fixes next23's failure. Its likely cause, not yet proven, is that the
+cleaner's GART entries were mapped without a flush (see
+igpu-20261226T175606Z-cleanflake). The fix (map and flush at attach)
+removes the failure, and the control (map at the first clean, no flush)
+brings it back. The dummy page held nothing after any L failure, though,
+so the cleaner's waves did not write their counters there by the stale
+entries as that cause predicted; that is still open.
 
 Files: next.txt (the gate log), leftover-main.txt, leftover-split.txt,
 excl-blame.txt, dmesg-all.txt.gz (every dmesg -c of the run).
