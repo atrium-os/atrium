@@ -481,19 +481,11 @@ struct PassState {
     /// to build the uniforms-buffer descriptor table the
     /// runtime's `atrium_tex_sample_*` helpers read.
     bound_textures: HashMap<u32, (u32, u32)>,
-    /// UNIFORM_BUFFER descriptor bindings recorded by
-    /// `FrameOp::BindDescriptors` for the current pass.
-    /// Keyed by descriptor binding slot.  Value is the
-    /// buffer's daemon-side ResourceId raw.  At dispatch_draw
-    /// time the buffer's bytes are copied into the uniforms
-    /// scratch buffer; the backend resolves
-    /// `StorageClass::Uniform` to `params[1]` (= scratch ptr)
-    /// and OpAccessChain through the Block adds member
-    /// offsets.  v1 only honours one UBO binding (the lowest
-    /// numbered one) and is mutually exclusive with
-    /// combined-image-sampler descriptors (both stake out
-    /// the prefix of the same uniforms buffer).
-    bound_uniforms: HashMap<u32, u32>,
+    /// UNIFORM_BUFFER descriptors bound for the current pass, by
+    /// `(set, binding)`: the buffer's daemon-side id and the descriptor's
+    /// offset and range. Each stage gets the blocks its own code reads
+    /// ([`Tier2Registry::uniform_blocks`]), one `UNIFORM_BLOCK_RANGE` apart.
+    bound_uniforms: HashMap<(u32, u32), UniformDescriptor>,
     /// STORAGE_BUFFER descriptor bindings recorded by
     /// `FrameOp::BindDescriptors` for the current pass.  Keyed
     /// by binding slot; value is the buffer's daemon-side
@@ -863,6 +855,9 @@ const DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
 /// descriptors yet -- both want the prefix of the same
 /// uniforms buffer).
 const DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
+/// `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`: a uniform buffer whose
+/// offset the ICD has already moved by the bind's dynamic offset.
+const DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: u32 = 8;
 /// `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`.  The SSBO descriptor
 /// type a compute shader's `layout(binding=N) buffer { ... }`
 /// resolves to.
@@ -875,6 +870,10 @@ const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 /// 5×4 + 2×8 = 36 bytes.  (The ICD's own comment says "32 B"
 /// -- that is stale; the real layout is 36.)
 const BIND_DESCRIPTORS_WRITE_BYTES: usize = 36;
+// The parsers read up to the range field at bytes 28..36 of a write, and
+// the frame's own decoder checks a body against this size.
+const _: () = assert!(BIND_DESCRIPTORS_WRITE_BYTES >= 36
+    && BIND_DESCRIPTORS_WRITE_BYTES == aqueduct_gpu::frame::DescriptorWrite::SIZE);
 
 const MAX_TIER2_COMPUTE_INVOCATIONS: u64 = 1 << 24;
 
@@ -984,11 +983,14 @@ fn parse_bind_descriptors_combined_image_samplers(
 /// `UNIFORM_BUFFER`.  Same body layout as the other
 /// `parse_bind_descriptors_*` helpers; we just filter on the
 /// UBO type code (6) instead.
-fn parse_bind_descriptors_uniform_buffers(body: &[u8]) -> Vec<(u32, u32)> {
+fn parse_bind_descriptors_uniform_buffers(body: &[u8]) -> Vec<(u32, UniformDescriptor)> {
     let mut out = Vec::new();
     if body.len() < 8 { return out; }
     let u32_at = |o: usize| -> u32 {
         u32::from_le_bytes(body[o..o + 4].try_into().unwrap())
+    };
+    let u64_at = |o: usize| -> u64 {
+        u64::from_le_bytes(body[o..o + 8].try_into().unwrap())
     };
     let write_count = u32_at(4) as usize;
     for w in 0..write_count {
@@ -997,11 +999,25 @@ fn parse_bind_descriptors_uniform_buffers(body: &[u8]) -> Vec<(u32, u32)> {
         let binding   = u32_at(off);
         let dtype     = u32_at(off + 4);
         let buffer_id = u32_at(off + 8);
-        if dtype == DESCRIPTOR_TYPE_UNIFORM_BUFFER && buffer_id != 0 {
-            out.push((binding, buffer_id));
+        if matches!(dtype, DESCRIPTOR_TYPE_UNIFORM_BUFFER | DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+            && buffer_id != 0
+        {
+            out.push((binding, UniformDescriptor {
+                buffer_id, offset: u64_at(off + 20), range: u64_at(off + 28),
+            }));
         }
     }
     out
+}
+
+/// A bound UNIFORM_BUFFER descriptor: `range` bytes of buffer `buffer_id`
+/// from `offset` (`VK_WHOLE_SIZE` = to its end), with any dynamic offset
+/// already added by the ICD.
+#[derive(Clone, Copy, Debug)]
+struct UniformDescriptor {
+    buffer_id: u32,
+    offset: u64,
+    range: u64,
 }
 
 /// Parse a `FrameOp::BindDescriptors` body and return the
@@ -1560,6 +1576,11 @@ impl Tier2Backend {
                     }
                     Err(e) => log::warn!("malformed BindIndexBuf: {e}"),
                 },
+                FrameOp::BindDescriptors
+                    if aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(body).is_err() =>
+                {
+                    log::warn!("malformed BindDescriptors of {} bytes; ignored", body.len());
+                }
                 FrameOp::BindDescriptors => {
                     // Replace set-0 bindings when descriptor set 0 is bound so
                     // an earlier draw's sampler/UBO/SSBO bindings never leak
@@ -1569,9 +1590,10 @@ impl Tier2Backend {
                     } else { 0 };
                     if set_index == 0 {
                         state.bound_textures.clear();
-                        state.bound_uniforms.clear();
                         state.bound_storage_buffers.clear();
                     }
+                    // Binding a set replaces that set's uniform blocks.
+                    state.bound_uniforms.retain(|&(set, _), _| set != set_index);
                     // Graphics-side: stash COMBINED_IMAGE_SAMPLER
                     // and UNIFORM_BUFFER bindings.  dispatch_draw
                     // consults each to build the uniforms-buffer
@@ -1586,10 +1608,10 @@ impl Tier2Backend {
                         state.bound_textures
                             .insert(binding, (image_id, sampler_id));
                     }
-                    for (binding, buffer_id)
+                    for (binding, desc)
                         in parse_bind_descriptors_uniform_buffers(body)
                     {
-                        state.bound_uniforms.insert(binding, buffer_id);
+                        state.bound_uniforms.insert((set_index, binding), desc);
                     }
                     for (binding, buffer_id)
                         in parse_bind_descriptors_storage_buffers(body)
@@ -1988,6 +2010,38 @@ impl Tier2Backend {
         }
     }
 
+    /// A stage's uniform blocks as its code reads them: block `k` of
+    /// `blocks` (its `(set, binding)` list) at `k * UNIFORM_BLOCK_RANGE`,
+    /// each the bound descriptor's bytes and zero past them, or zero
+    /// throughout when nothing is bound there. Empty when the stage reads
+    /// no block. Shaders read a whole block's range without a bounds check,
+    /// so every block is the full range.
+    fn uniform_block_bytes(&self, state: &PassState, blocks: &[(u32, u32)],
+                           target_id: ResourceId) -> Vec<u8> {
+        let mut out = vec![0u8; blocks.len() * FS_UNIFORM_BLOCK_RANGE];
+        let buffers = self.buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (k, key) in blocks.iter().enumerate() {
+            let Some(desc) = state.bound_uniforms.get(key) else {
+                log::warn!("Draw target={target_id}: no uniform buffer bound at set {} \
+                            binding {}; it reads as zeros", key.0, key.1);
+                continue;
+            };
+            let Some(buf) = buffers.get(&desc.buffer_id) else {
+                log::warn!("Draw target={target_id}: uniform buffer {} not registered; \
+                            set {} binding {} reads as zeros", desc.buffer_id, key.0, key.1);
+                continue;
+            };
+            let len = buf.bytes.len() as u64;
+            let start = desc.offset.min(len);
+            let n = desc.range.min(len - start).min(FS_UNIFORM_BLOCK_RANGE as u64);
+            // Both bounded by the buffer's length, which is a usize.
+            let (start, n) = (start as usize, n as usize);
+            let at = k * FS_UNIFORM_BLOCK_RANGE;
+            out[at..at + n].copy_from_slice(&buf.bytes[start..start + n]);
+        }
+        out
+    }
+
     /// The fragment-side bindings of a draw: the bound uniform block's
     /// bytes (what the vertex stage reads at its `uniforms`), and the
     /// fragment stage's `uniforms` argument -- the descriptor table
@@ -1996,10 +2050,13 @@ impl Tier2Backend {
     /// the shader takes derivatives, else the uniform block alone -- with
     /// the descriptor storage the table points into.  A bound depth image
     /// samples as one f32 per texel.
+    #[allow(clippy::too_many_arguments)]
     fn fragment_bindings(
         &self,
         target_id: ResourceId,
         state: &PassState,
+        vs_shader_id: Tier2ShaderId,
+        fs_shader_id: Tier2ShaderId,
         fs_derivatives: bool,
         table: Option<FsTableUse>,
     ) -> Option<FragmentBindings> {
@@ -2074,31 +2131,21 @@ impl Tier2Backend {
         // here so `mip_descs` raw pointers survive the
         // per-triangle loop.  Index = position in `td`.
         let mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>;
-        let vs_uniforms_buf: Vec<u8> = if !state.bound_uniforms.is_empty() {
-            let lowest_binding = state.bound_uniforms.keys().min().copied().unwrap_or(0);
-            let buffer_id = state.bound_uniforms[&lowest_binding];
-            let ubo_bytes = self.buffers.lock().unwrap()
-                .get(&buffer_id).map(|b| b.bytes.clone())
-                .unwrap_or_default();
-            if ubo_bytes.is_empty() {
-                log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
-                            not registered or empty; binding {lowest_binding}");
-            }
-            // Shaders read up to the whole range without a bounds check:
-            // a shorter buffer reads zeros past its end.
-            let mut b = ubo_bytes;
-            b.resize(FS_UNIFORM_BLOCK_RANGE, 0);
-            b
-        } else {
-            Vec::new()
-        };
+        // Each stage reads the blocks its own code names, laid out in the
+        // order its code expects them.
+        let vs_uniforms_buf = self.uniform_block_bytes(state,
+            &self.registry.uniform_blocks(vs_shader_id, atrium_spv_ir::ShaderStage::Vertex),
+            target_id);
+        let fs_uniform_blocks = self.uniform_block_bytes(state,
+            &self.registry.uniform_blocks(fs_shader_id, atrium_spv_ir::ShaderStage::Fragment),
+            target_id);
         let uniforms_buf: Vec<u8>;
         let table_slots = table.map_or(0, |u| u.slots);
         // Registration refuses more; a shader that got past it is refused
         // here before any per-slot work.
         if table_slots > crate::tier2_registry::FS_TABLE_MAX_SLOTS
             || (table_slots > atrium_spv_ir::FS_TABLE_MAX_SLOTS_WITH_UBO
-                && !state.bound_uniforms.is_empty())
+                && !fs_uniform_blocks.is_empty())
         {
             log::warn!("Draw target={target_id}: {table_slots} descriptor slots do not \
                         fit the fragment table; draw skipped");
@@ -2122,7 +2169,7 @@ impl Tier2Backend {
                 .map(|(b, _, _, _, _, _, _, _)| *b as usize).max().unwrap_or(0);
             let slot_count = max_binding + 1;
             if slot_count > atrium_spv_ir::FS_TABLE_MAX_SLOTS_WITH_UBO as usize
-                && !vs_uniforms_buf.is_empty()
+                && !fs_uniform_blocks.is_empty()
             {
                 log::warn!("Draw target={target_id}: {slot_count} descriptor slots and a \
                             uniform block do not fit one fragment table; draw skipped");
@@ -2221,7 +2268,9 @@ impl Tier2Backend {
                     );
                 }
             }
-            place_fs_uniform_block(&mut buf, &vs_uniforms_buf, target_id);
+            if !place_fs_uniform_block(&mut buf, &fs_uniform_blocks, target_id) {
+                return None;
+            }
             uniforms_buf = buf;
         } else if fs_derivatives || table.is_some() {
             // No textures, and the FS calls `atrium_deriv` (loaded
@@ -2249,14 +2298,15 @@ impl Tier2Backend {
                     atrium_spv_runtime::atrium_deriv,
                 );
             }
-            place_fs_uniform_block(&mut buf, &vs_uniforms_buf, target_id);
+            if !place_fs_uniform_block(&mut buf, &fs_uniform_blocks, target_id) {
+                return None;
+            }
             uniforms_buf = buf;
-        } else if !state.bound_uniforms.is_empty() {
-            // UBO-only path: reuse the UBO bytes snapshotted into
-            // `vs_uniforms_buf` for the FS as well.
+        } else if !fs_uniform_blocks.is_empty() {
+            // UBO-only path: the FS's blocks from offset 0.
             tex_descs = Vec::new();
             sampler_descs = Vec::new();
-            uniforms_buf = vs_uniforms_buf.clone();
+            uniforms_buf = fs_uniform_blocks;
             mip_desc_arrays = Vec::new();
         } else {
             tex_descs = Vec::new();
@@ -2581,7 +2631,7 @@ impl Tier2Backend {
             || table_use.is_some_and(|u| u.derivatives);
         let Some(FragmentBindings {
             vs_uniforms_buf, uniforms_buf, tex_descs, sampler_descs, mip_desc_arrays,
-        }) = self.fragment_bindings(target_id, state, fs_derivatives, table_use) else {
+        }) = self.fragment_bindings(target_id, state, vs_shader_id, fs_shader_id, fs_derivatives, table_use) else {
             return;
         };
 
@@ -2722,8 +2772,12 @@ impl Tier2Backend {
         // interpolate.  0 = the VS only emits BuiltIn outputs
         // (gl_Position-only); rasterizer takes the null-
         // varyings fast path.
+        // At least what the FS reads (lanes past the VS's outputs are
+        // zero) and never past the per-vertex capture.
         let varying_f32_count = (self.pipeline_vs_varying_bytes.lock().unwrap()
-            .get(&pipeline_raw).copied().unwrap_or(0) as usize) / 4;
+            .get(&pipeline_raw).copied().unwrap_or(0)
+            .max(self.registry.fs_input_bytes(fs_shader_id))
+            .min(crate::tier2_registry::MAX_VARYING_BYTES) as usize).div_ceil(4);
         let fs_implicit_lod = self.pipeline_fs_implicit_lod.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
         let sample_count = self.pipeline_sample_count.lock().unwrap()
@@ -2897,15 +2951,17 @@ impl Tier2Backend {
         // side state (blend / uniforms / derivatives / sample_count)
         // is snapshotted once into the batch's `OwnedDraw`.
         for t in 0..tri_count {
-            let (i0, i1, i2) = match topology {
+            // `pv` is the provoking vertex's place in the triple: strip
+            // triangle t's is vertex t, fan triangle t's is vertex t + 1.
+            let (i0, i1, i2, pv) = match topology {
                 PrimitiveTopology::TriangleStrip => if t & 1 == 0 {
-                    (t, t + 1, t + 2)
+                    (t, t + 1, t + 2, 0)
                 } else {
-                    (t + 1, t, t + 2)
+                    (t + 1, t, t + 2, 1)
                 },
                 // Fan: every triangle shares vertex 0.
-                PrimitiveTopology::TriangleFan => (0, t + 1, t + 2),
-                _ => (3*t, 3*t + 1, 3*t + 2),
+                PrimitiveTopology::TriangleFan => (0, t + 1, t + 2, 1),
+                _ => (3*t, 3*t + 1, 3*t + 2, 0),
             };
             let v0 = &assembled.bytes[i0*stride .. (i0+1)*stride];
             let v1 = &assembled.bytes[i1*stride .. (i1+1)*stride];
@@ -2945,6 +3001,7 @@ impl Tier2Backend {
                 fs_writes_depth,
                 swap_rb,
                 color_slots: fs_color_slots,
+                provoking_vertex: pv,
                 srgb_target,
                 vs_storage_table: vs_ssbo_table.as_ref()
                     .map_or(0, |t| t.as_ptr() as usize),
@@ -3822,6 +3879,11 @@ impl Tier2Backend {
                         pad_push_constants(&mut state.push_constants);
                     }
                 }
+                FrameOp::BindDescriptors
+                    if aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(body).is_err() =>
+                {
+                    log::warn!("malformed BindDescriptors of {} bytes; ignored", body.len());
+                }
                 FrameOp::BindDescriptors => {
                     // Storage-image descriptor writes feed the
                     // compute image table.  vkCmdBindDescriptorSets
@@ -4255,7 +4317,7 @@ impl Tier2Backend {
             || table_use.is_some_and(|u| u.derivatives);
         let Some(FragmentBindings {
             vs_uniforms_buf, uniforms_buf, tex_descs, sampler_descs, mip_desc_arrays,
-        }) = self.fragment_bindings(target_id, state, fs_derivatives, table_use) else {
+        }) = self.fragment_bindings(target_id, state, vs_shader_id, fs_shader_id, fs_derivatives, table_use) else {
             return;
         };
 
@@ -4357,8 +4419,12 @@ impl Tier2Backend {
         // decorated varyings would crash the FS via null
         // in_varyings_ptr (see Rung H's commit for the long
         // version).
+        // At least what the FS reads (lanes past the VS's outputs are
+        // zero) and never past the per-vertex capture.
         let varying_f32_count = (self.pipeline_vs_varying_bytes.lock().unwrap()
-            .get(&pipeline_raw).copied().unwrap_or(0) as usize) / 4;
+            .get(&pipeline_raw).copied().unwrap_or(0)
+            .max(self.registry.fs_input_bytes(fs_shader_id))
+            .min(crate::tier2_registry::MAX_VARYING_BYTES) as usize).div_ceil(4);
         let fs_implicit_lod = self.pipeline_fs_implicit_lod.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
         let sample_count = self.pipeline_sample_count.lock().unwrap()
@@ -4380,7 +4446,8 @@ impl Tier2Backend {
         // slides a 3-wide window with parity-driven swap,
         // breaking the window on restart sentinels in
         // `raw_indices` (`u32::MAX`).
-        let mut triples: Vec<(usize, usize, usize)> =
+        // (i0, i1, i2, place of the provoking vertex in the triple).
+        let mut triples: Vec<(usize, usize, usize, u8)> =
             Vec::with_capacity(tri_count);
         match topology {
             PrimitiveTopology::TriangleStrip => {
@@ -4400,7 +4467,7 @@ impl Tier2Backend {
                     }
                     if win_len == 3 {
                         let (a, b, c) = (win[0], win[1], win[2]);
-                        triples.push(if parity { (b, a, c) } else { (a, b, c) });
+                        triples.push(if parity { (b, a, c, 1) } else { (a, b, c, 0) });
                         parity = !parity;
                     }
                 }
@@ -4419,7 +4486,7 @@ impl Tier2Backend {
                         (None, _) => origin = Some(pos),
                         (Some(_), None) => prev = Some(pos),
                         (Some(o), Some(p)) => {
-                            triples.push((o, p, pos));
+                            triples.push((o, p, pos, 1));
                             prev = Some(pos);
                         }
                     }
@@ -4427,7 +4494,7 @@ impl Tier2Backend {
             }
             _ => {
                 for t in 0..tri_count {
-                    triples.push((3*t, 3*t + 1, 3*t + 2));
+                    triples.push((3*t, 3*t + 1, 3*t + 2, 0));
                 }
             }
         }
@@ -4464,7 +4531,7 @@ impl Tier2Backend {
         // P1b.2: batch the index list's triangles into the pass-
         // level accumulator; the whole pass rasterizes in one
         // dispatch at flush time.
-        for (prim_idx, &(i0, i1, i2)) in triples.iter().enumerate() {
+        for (prim_idx, &(i0, i1, i2, pv)) in triples.iter().enumerate() {
             let v0 = &assembled.bytes[i0*stride .. (i0+1)*stride];
             let v1 = &assembled.bytes[i1*stride .. (i1+1)*stride];
             let v2 = &assembled.bytes[i2*stride .. (i2+1)*stride];
@@ -4502,6 +4569,7 @@ impl Tier2Backend {
                 fs_writes_depth,
                 swap_rb,
                 color_slots: fs_color_slots,
+                provoking_vertex: pv,
                 srgb_target,
                 ..Default::default()
             };
@@ -5131,22 +5199,22 @@ const FS_UNIFORM_BLOCK_RANGE: usize = atrium_spv_ir::UNIFORM_BLOCK_RANGE as usiz
 /// past that base (zeros beyond the bound bytes), because uniform loads
 /// are not bounded against the buffer: an unbound or short block reads
 /// zeros, never past the allocation.  A table with more slots than fit
-/// below the base keeps no uniform block (and says so).
-fn place_fs_uniform_block(table: &mut Vec<u8>, ubo: &[u8], target_id: ResourceId) {
+/// below the base, beside blocks the shader reads, refuses the draw
+/// (false).
+#[must_use]
+fn place_fs_uniform_block(table: &mut Vec<u8>, ubo: &[u8], target_id: ResourceId) -> bool {
     let base = atrium_spv_ir::FS_UNIFORMS_UBO_BASE as usize;
-    let fits = table.len() <= base;
-    if !fits && !ubo.is_empty() {
+    if table.len() > base && !ubo.is_empty() {
         log::warn!("Draw target={target_id}: descriptor table of {} bytes leaves no \
-                    room for the uniform block at {base}", table.len());
+                    room for the uniform blocks at {base}; draw skipped", table.len());
+        return false;
     }
-    let end = base + FS_UNIFORM_BLOCK_RANGE;
+    let end = base + ubo.len().max(FS_UNIFORM_BLOCK_RANGE);
     if table.len() < end {
         table.resize(end, 0);
     }
-    if fits {
-        let n = ubo.len().min(FS_UNIFORM_BLOCK_RANGE);
-        table[base..base + n].copy_from_slice(&ubo[..n]);
-    }
+    table[base..base + ubo.len()].copy_from_slice(ubo);
+    true
 }
 
 /// The clear words of a `BeginRenderPass` body: the extended body's raw

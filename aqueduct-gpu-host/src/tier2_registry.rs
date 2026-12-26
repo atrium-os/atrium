@@ -20,7 +20,7 @@
 //! a Tier-2-compiled shader" are finalised.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use atrium_spv_loader::{LoadError, LoaderConfig, LoadedShader, ShaderCache};
 use atrium_spv_runtime::{TexDesc, UNIFORMS_DESC_BASE};
@@ -87,8 +87,45 @@ pub struct Tier2Registry {
     /// Per-shader colour attachments a fragment shader writes (lazy,
     /// cached): bit L for an output at Location L.
     fs_color_slots_by_id: Mutex<HashMap<Tier2ShaderId, u8>>,
+    /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
+    fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
+    fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
+    /// Per shader id: each graphics stage's uniform blocks in the order
+    /// its code reads them (see [`Tier2Registry::uniform_blocks`]).
+    uniform_blocks_by_id: Mutex<HashMap<Tier2ShaderId, Arc<StageUniformBlocks>>>,
     /// Monotonic id allocator.
     next_id: Mutex<u64>,
+}
+
+/// Most bytes of Location varyings between the stages: a vertex shader's
+/// outputs and the reach of a fragment shader's inputs (the driver's
+/// `maxVertexOutputComponents` and `maxFragmentInputComponents`, 64 each).
+/// The rasterizer's per-vertex capture holds this much.
+pub const MAX_VARYING_BYTES: u32 = 256;
+
+/// Each graphics stage's uniform blocks, in the order its code reads them.
+#[derive(Debug, Default)]
+pub struct StageUniformBlocks(Vec<(atrium_spv_ir::ShaderStage, Vec<(u32, u32)>)>);
+
+fn stage_uniform_blocks(m: &atrium_spv_ir::Module) -> StageUniformBlocks {
+    StageUniformBlocks(m.entry_points.iter()
+        .filter(|e| matches!(e.stage,
+            atrium_spv_ir::ShaderStage::Vertex | atrium_spv_ir::ShaderStage::Fragment))
+        .filter_map(|e| m.functions.get(e.function_index)
+            .map(|f| (e.stage, f.uniform_block_order())))
+        .collect())
+}
+
+/// Bytes a fragment shader's Location inputs reach (offset + size of the
+/// furthest), from its module; 0 for a module with no fragment entry.
+fn fs_input_reach(m: &atrium_spv_ir::Module) -> u32 {
+    if !m.entry_points.iter().any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment) {
+        return 0;
+    }
+    m.vertex_inputs.iter()
+        .map(|v| v.offset.saturating_add(ir_type_bytes(&v.ty)))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Most descriptor-table slots (highest image binding + 1) a fragment
@@ -148,6 +185,9 @@ impl Tier2Registry {
             texblit_by_id: Mutex::new(HashMap::new()),
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
+            fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            uniform_blocks_by_id: Mutex::new(HashMap::new()),
+            fs_input_bytes_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
         }
     }
@@ -174,7 +214,7 @@ impl Tier2Registry {
         overrides: &[(u32, u32)],
     ) -> Result<Tier2ShaderId, LoadError> {
         let hash = ShaderCache::hash_with_spec_overrides(spirv, overrides);
-        if let Some(id) = self.by_hash.lock().unwrap().get(&hash).copied() {
+        if let Some(id) = self.by_hash.lock().unwrap_or_else(PoisonError::into_inner).get(&hash).copied() {
             return Ok(id);
         }
         // The daemon builds a descriptor table of this many slots for each
@@ -185,19 +225,46 @@ impl Tier2Registry {
                 "fragment shader reads image binding {} (at most {} slots)",
                 u.slots - 1, FS_TABLE_MAX_SLOTS)));
         }
+        // The varyings must fit the rasterizer's per-vertex capture and the
+        // block it hands the fragment shader.
+        // A module these checks can't read is refused: an unread bound is
+        // not a met one.
+        {
+            let m = atrium_spv_frontend::translate(spirv).map_err(|e|
+                LoadError::Unsupported(format!("shader not readable: {e}")))?;
+            let out = m.functions.first().map_or(0, |f| f.varying_output_bytes);
+            let fragment = m.entry_points.iter()
+                .any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment);
+            if !fragment && out > MAX_VARYING_BYTES {
+                return Err(LoadError::Unsupported(format!(
+                    "vertex outputs of {out} bytes (at most {MAX_VARYING_BYTES})")));
+            }
+            for (stage, blocks) in stage_uniform_blocks(&m).0 {
+                if blocks.len() > atrium_spv_ir::MAX_STAGE_UNIFORM_BLOCKS as usize {
+                    return Err(LoadError::Unsupported(format!(
+                        "{stage:?} stage reads {} uniform blocks (at most {})",
+                        blocks.len(), atrium_spv_ir::MAX_STAGE_UNIFORM_BLOCKS)));
+                }
+            }
+            let reach = fs_input_reach(&m);
+            if reach > MAX_VARYING_BYTES {
+                return Err(LoadError::Unsupported(format!(
+                    "fragment inputs reaching {reach} bytes (at most {MAX_VARYING_BYTES})")));
+            }
+        }
         let loaded = self.cache
             .load_or_compile_with_spec_overrides(spirv, overrides)?;
         let id = {
-            let mut n = self.next_id.lock().unwrap();
+            let mut n = self.next_id.lock().unwrap_or_else(PoisonError::into_inner);
             let id = Tier2ShaderId(*n);
             *n += 1;
             id
         };
-        self.by_hash.lock().unwrap().insert(hash, id);
-        self.by_id.lock().unwrap().insert(id, loaded);
-        self.spirv_by_id.lock().unwrap()
+        self.by_hash.lock().unwrap_or_else(PoisonError::into_inner).insert(hash, id);
+        self.by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, loaded);
+        self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::new(spirv.to_vec()));
-        self.fs_table_by_id.lock().unwrap().insert(id, table);
+        self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, table);
         Ok(id)
     }
 
@@ -207,7 +274,7 @@ impl Tier2Registry {
     /// shader against host-supplied spec-constant overrides
     /// without the ICD re-sending the module.
     pub fn get_spirv(&self, id: Tier2ShaderId) -> Option<Arc<Vec<u8>>> {
-        self.spirv_by_id.lock().unwrap().get(&id).cloned()
+        self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
     }
 
     /// The total bytes of Location-decorated `Output` varyings this shader
@@ -218,7 +285,7 @@ impl Tier2Registry {
     /// lazily and cached. `None` if the id was never registered or its SPIR-V
     /// no longer fails to translate.
     pub fn vs_varying_bytes(&self, id: Tier2ShaderId) -> Option<u32> {
-        if let Some(&b) = self.varying_bytes_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return Some(b);
         }
         let spirv = self.get_spirv(id)?;
@@ -231,7 +298,7 @@ impl Tier2Registry {
             .and_then(|m| m.functions.into_iter().next())
             .map(|f| f.varying_output_bytes)
             .unwrap_or(0);
-        self.varying_bytes_by_id.lock().unwrap().insert(id, bytes);
+        self.cache_if_held(&self.varying_bytes_by_id, id, bytes);
         Some(bytes)
     }
 
@@ -242,7 +309,7 @@ impl Tier2Registry {
     /// (`LoadBuiltin` — FragCoord etc.), or a derivative. Lazy + cached.
     /// Conservatively `false` if the SPIR-V can't be re-translated.
     pub fn fs_pixel_invariant(&self, id: Tier2ShaderId) -> bool {
-        if let Some(&b) = self.pixel_invariant_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return b;
         }
         let invariant = self.get_spirv(id)
@@ -256,7 +323,7 @@ impl Tier2Registry {
                         | atrium_spv_ir::Op::Fwidth(_))))
             }))
             .unwrap_or(false);
-        self.pixel_invariant_by_id.lock().unwrap().insert(id, invariant);
+        self.cache_if_held(&self.pixel_invariant_by_id, id, invariant);
         invariant
     }
 
@@ -267,14 +334,14 @@ impl Tier2Registry {
     /// longer translates counts as taking derivatives with no slots, which
     /// still gets it a table of valid helper pointers.
     pub fn fs_table_use(&self, id: Tier2ShaderId) -> Option<FsTableUse> {
-        if let Some(&u) = self.fs_table_by_id.lock().unwrap().get(&id) {
+        if let Some(&u) = self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return u;
         }
         let usage = match self.get_spirv(id) {
             Some(spirv) => fs_table_use_of(&spirv),
             None => Some(FsTableUse { derivatives: true, slots: 0 }),
         };
-        self.fs_table_by_id.lock().unwrap().insert(id, usage);
+        self.cache_if_held(&self.fs_table_by_id, id, usage);
         usage
     }
 
@@ -283,7 +350,7 @@ impl Tier2Registry {
     /// keeps what it held. All bits when the module does not translate
     /// or has no fragment entry point.
     pub fn fs_color_slots(&self, id: Tier2ShaderId) -> u8 {
-        if let Some(&m) = self.fs_color_slots_by_id.lock().unwrap().get(&id) {
+        if let Some(&m) = self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return m;
         }
         let mask = self.get_spirv(id)
@@ -293,8 +360,55 @@ impl Tier2Registry {
             .map_or(u8::MAX, |m| m.varyings.iter()
                 .filter(|v| v.location < 8)
                 .fold(0u8, |acc, v| acc | (1 << v.location)));
-        self.fs_color_slots_by_id.lock().unwrap().insert(id, mask);
+        self.cache_if_held(&self.fs_color_slots_by_id, id, mask);
         mask
+    }
+
+    /// Bytes of interpolated varyings this FS reads: the reach of its
+    /// Location inputs, from its own SPIR-V (at most [`MAX_VARYING_BYTES`],
+    /// refused at registration otherwise). The daemon hands the shader at
+    /// least this many, zero past what the vertex shader wrote.
+    pub fn fs_input_bytes(&self, id: Tier2ShaderId) -> u32 {
+        if let Some(&b) = self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return b;
+        }
+        let bytes = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .map_or(0, |m| fs_input_reach(&m))
+            .min(MAX_VARYING_BYTES);
+        self.cache_if_held(&self.fs_input_bytes_by_id, id, bytes);
+        bytes
+    }
+
+    /// The 4-byte varying lanes this FS reads through `Flat` inputs, from
+    /// its own SPIR-V. The rasterizer hands those lanes to the FS as the
+    /// provoking vertex's bits, never interpolated. Empty when the module
+    /// does not translate or has no fragment entry point.
+    pub fn fs_flat_lanes(&self, id: Tier2ShaderId) -> Arc<[usize]> {
+        if let Some(l) = self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return Arc::clone(l);
+        }
+        let lanes: Arc<[usize]> = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .filter(|m| m.entry_points.iter()
+                .any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment))
+            .map(|m| {
+                let mut lanes: Vec<usize> = m.vertex_inputs.iter()
+                    .filter(|v| v.flat)
+                    .flat_map(|v| {
+                        let first = (v.offset / 4) as usize;
+                        let count = (ir_type_bytes(&v.ty) as usize).div_ceil(4);
+                        first..first + count
+                    })
+                    .collect();
+                lanes.sort_unstable();
+                lanes.dedup();
+                lanes
+            })
+            .unwrap_or_default()
+            .into();
+        self.cache_if_held(&self.fs_flat_lanes_by_id, id, Arc::clone(&lanes));
+        lanes
     }
 
     /// Classify an FS as a pure texture BLIT (lazy, cached): output ==
@@ -307,11 +421,11 @@ impl Tier2Registry {
     /// The texture *binding* isn't taken from here — the caller uses the
     /// draw's single bound texture.
     pub fn fs_texblit(&self, id: Tier2ShaderId) -> bool {
-        if let Some(&b) = self.texblit_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return b;
         }
         let result = self.compute_texblit(id);
-        self.texblit_by_id.lock().unwrap().insert(id, result);
+        self.cache_if_held(&self.texblit_by_id, id, result);
         result
     }
 
@@ -352,7 +466,7 @@ impl Tier2Registry {
     /// Look up a registered shader. `None` if the id has
     /// never been issued (or was forgotten).
     pub fn get(&self, id: Tier2ShaderId) -> Option<Arc<LoadedShader>> {
-        self.by_id.lock().unwrap().get(&id).cloned()
+        self.by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
     }
 
     /// Forget a registered shader. The dlopened library
@@ -360,14 +474,70 @@ impl Tier2Registry {
     /// Subsequent `register` of the same bytes will
     /// re-issue a fresh id.
     pub fn forget(&self, id: Tier2ShaderId) {
-        if let Some(_loaded) = self.by_id.lock().unwrap().remove(&id) {
+        if let Some(_loaded) = self.by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
             // Drop the by_hash mapping too (linear search
             // because we don't index the other direction).
-            let mut by_hash = self.by_hash.lock().unwrap();
+            let mut by_hash = self.by_hash.lock().unwrap_or_else(PoisonError::into_inner);
             by_hash.retain(|_h, v| *v != id);
-            self.spirv_by_id.lock().unwrap().remove(&id);
-            self.varying_bytes_by_id.lock().unwrap().remove(&id);
-            self.pixel_invariant_by_id.lock().unwrap().remove(&id);
+            self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        }
+    }
+
+    /// How many answers about shaders the registry keeps cached, over all
+    /// its per-shader maps (for tests of their bounds).
+    #[doc(hidden)]
+    pub fn cached_answer_count(&self) -> usize {
+        self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// The uniform blocks `stage` of shader `id` reads, as `(set, binding)`
+    /// in the order its compiled code places them (block `k` at `k` times
+    /// `UNIFORM_BLOCK_RANGE` in its `uniforms` argument, past the
+    /// descriptor table when it has one), from its own SPIR-V. Empty for an
+    /// unknown id or a stage the module doesn't have.
+    pub fn uniform_blocks(&self, id: Tier2ShaderId, stage: atrium_spv_ir::ShaderStage)
+        -> Vec<(u32, u32)>
+    {
+        let cached = self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        let blocks = match cached {
+            Some(b) => b,
+            None => {
+                let b = Arc::new(self.get_spirv(id)
+                    .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+                    .map(|m| stage_uniform_blocks(&m))
+                    .unwrap_or_default());
+                self.cache_if_held(&self.uniform_blocks_by_id, id, Arc::clone(&b));
+                b
+            }
+        };
+        blocks.0.iter().find(|(s, _)| *s == stage).map(|(_, b)| b.clone()).unwrap_or_default()
+    }
+
+    /// Caches an answer about `id` only while the registry holds `id`, so
+    /// asking about unknown or unregistered ids grows no map. The SPIR-V
+    /// map's lock is held across the insert: an unregister that removed
+    /// the SPIR-V first finds no entry left behind, and one that comes
+    /// after removes this one.
+    fn cache_if_held<V>(&self, map: &Mutex<HashMap<Tier2ShaderId, V>>,
+                        id: Tier2ShaderId, value: V) {
+        let spirv = self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner);
+        if spirv.contains_key(&id) {
+            map.lock().unwrap_or_else(PoisonError::into_inner).insert(id, value);
         }
     }
 
@@ -647,6 +817,16 @@ impl Tier2Registry {
             ClipVertex { pos: clip_positions[i], varyings }
         }).collect();
 
+        // `Flat` inputs take the provoking vertex's values whatever the
+        // clipper and the interpolator do to its lanes.
+        let flat: Vec<(usize, u32)> = {
+            let pv = &polygon[usize::from(draw.provoking_vertex.min(2))];
+            self.fs_flat_lanes(fs_shader_id).iter()
+                .filter(|&&k| k < n)
+                .map(|&k| (k, pv.varyings[k].to_bits()))
+                .collect()
+        };
+
         // R.4 v1 — near plane: cz >= 0 (Vulkan convention).
         polygon = clip_polygon_plane(&polygon, |v| v.pos[2]);
         if polygon.is_empty() { return Ok((Vec::new(), fs_main)); }
@@ -831,6 +1011,7 @@ impl Tier2Registry {
                 a, b, c, total_edge,
                 ndc, inv_w,
                 varying_over_w,
+                flat: flat.clone(),
                 n, varying_bytes,
                 min_x, max_x, min_y, max_y,
                 tile_min_x, tile_max_x,
@@ -1377,10 +1558,16 @@ impl Tier2Registry {
             (clip, lanes)
         };
 
+        let flat_lanes = self.fs_flat_lanes(fs_shader_id);
         for s in 0..seg_count {
             let (a_idx, b_idx) = if strip { (s, s + 1) } else { (2 * s, 2 * s + 1) };
             let (c0, vary0) = run_vs(a_idx);
             let (c1, vary1) = run_vs(b_idx);
+            // A line's provoking vertex is its first.
+            let flat: Vec<(usize, u32)> = flat_lanes.iter()
+                .filter(|&&k| k < n)
+                .map(|&k| (k, vary0[k].to_bits()))
+                .collect();
 
             // Behind-camera reject (full near-plane line clipping
             // is deferred; w<=0 endpoints don't divide sensibly).
@@ -1427,6 +1614,7 @@ impl Tier2Registry {
                     let v = (a + (b - a) * t) * oiw;
                     interp[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
                 }
+                write_flat_lanes(&flat, &mut interp);
                 // Window depth interpolates linearly along the line.
                 let window_z = wz0 + (wz1 - wz0) * t;
 
@@ -1750,6 +1938,9 @@ pub(crate) struct TriangleSetup {
     /// batch of per-triangle setups can be collected into a Vec and
     /// rasterized in one pass-level dispatch (P1b).
     varying_over_w: [Vec<f32>; 3],
+    /// `Flat` lanes and the provoking vertex's bits for them, written
+    /// over the interpolated lanes at every pixel.
+    flat: Vec<(usize, u32)>,
     /// Number of f32 varying lanes per vertex.
     n: usize,
     /// Bytes per varying lane group (`n * 4`).
@@ -2756,6 +2947,7 @@ fn rasterize_stripe(
                     interp_buf[k*4 .. k*4 + 4]
                         .copy_from_slice(&v.to_le_bytes());
                 }
+                write_flat_lanes(&setup.flat, &mut interp_buf);
                 let interp_z = b0 * setup.ndc[0][2]
                     + b1 * setup.ndc[1][2]
                     + b2 * setup.ndc[2][2];
@@ -2934,6 +3126,7 @@ fn rasterize_stripe(
                             probe_buf[k*4 .. k*4 + 4]
                                 .copy_from_slice(&v.to_le_bytes());
                         }
+                        write_flat_lanes(&setup.flat, &mut probe_buf);
                         let lz_ndc = lb0 * setup.ndc[0][2]
                             + lb1 * setup.ndc[1][2]
                             + lb2 * setup.ndc[2][2];
@@ -3226,6 +3419,7 @@ fn rasterize_stripe_span(
                     let off = lane * vb + k * 4;
                     varyings_soa[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 }
+                write_flat_lanes(&setup.flat, &mut varyings_soa[lane * vb..(lane + 1) * vb]);
                 let interp_z = b0 * setup.ndc[0][2]
                     + b1 * setup.ndc[1][2] + b2 * setup.ndc[2][2];
                 let window_z = setup.depth_min
@@ -3379,6 +3573,9 @@ fn rasterize_stripe_simd(
                     * oiw;
                 let arr = v.to_array();
                 for lane in 0..lanes { soa[lane * n + k] = arr[lane]; }
+            }
+            for &(k, bits) in &setup.flat {
+                for lane in 0..lanes { soa[lane * n + k] = f32::from_bits(bits); }
             }
             let interp_z = b0 * f32x8::splat(setup.ndc[0][2])
                 + b1 * f32x8::splat(setup.ndc[1][2])
@@ -3741,6 +3938,11 @@ pub struct DrawTriangle<'a> {
     /// L: the others keep what they hold.
     pub color_slots: u8,
 
+    /// Which of the three vertices is the primitive's provoking vertex,
+    /// whose values `Flat` inputs take: 0 for a list, the strip's or
+    /// fan's first vertex of the triangle when assembly reordered them.
+    pub provoking_vertex: u8,
+
     /// StorageBuffer descriptor table handed to the vertex
     /// shader as its trailing `storage_table` parameter: an
     /// ABI v5 [`atrium_spv_runtime::SsboTable`] pointer
@@ -3880,6 +4082,7 @@ impl Default for DrawTriangle<'_> {
             fs_writes_depth: false,
             swap_rb: false,
             color_slots: u8::MAX,
+            provoking_vertex: 0,
             vs_storage_table: 0,
             fs_const_color: None,
             fs_blend_lut: None,
@@ -4396,6 +4599,7 @@ mod srgb_tests {
             c: (0.0, 4.0),
             inv_w: [1.0; 3],
             varying_over_w: [Vec::new(), Vec::new(), Vec::new()],
+            flat: Vec::new(),
             ndc: [[0.0; 3]; 3],
             n: 0,
             varying_bytes: 0,
@@ -4425,5 +4629,38 @@ mod srgb_tests {
         let mut pixels = vec![0xAAu8; 4 * 4 * 4];
         rasterize_textured_rect(&mut pixels, &setup, &draw, [0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 1.0, 1.0], 0, 0);
         assert!(pixels.iter().all(|&b| b == 0xAA));
+    }
+}
+
+/// Bytes of a scalar, vector or matrix interface type (0 for others).
+fn ir_type_bytes(ty: &atrium_spv_ir::Type) -> u32 {
+    use atrium_spv_ir::{Type, VecElement};
+    let elem = |e: &VecElement| -> u32 { match e {
+        VecElement::I8 | VecElement::U8 => 1,
+        VecElement::F16 | VecElement::I16 | VecElement::U16 => 2,
+        VecElement::F32 | VecElement::I32 | VecElement::U32 => 4,
+        VecElement::F64 | VecElement::I64 | VecElement::U64 => 8,
+    } };
+    match ty {
+        Type::I8 | Type::U8 => 1,
+        Type::I16 | Type::U16 | Type::F16 => 2,
+        Type::Bool | Type::I32 | Type::U32 | Type::F32 => 4,
+        Type::I64 | Type::U64 | Type::F64 => 8,
+        Type::Vec2(e) => 2 * elem(e),
+        Type::Vec3(e) => 3 * elem(e),
+        Type::Vec4(e) => 4 * elem(e),
+        t => t.matrix_shape()
+            .map_or(0, |(c, r, e)| u32::from(c) * u32::from(r) * elem(&e)),
+    }
+}
+
+/// Puts the provoking vertex's bits into the `Flat` lanes of one
+/// pixel's interpolated varyings (`buf` holds that pixel's lanes).
+#[inline]
+fn write_flat_lanes(flat: &[(usize, u32)], buf: &mut [u8]) {
+    for &(k, bits) in flat {
+        if let Some(lane) = buf.get_mut(k * 4..k * 4 + 4) {
+            lane.copy_from_slice(&bits.to_le_bytes());
+        }
     }
 }

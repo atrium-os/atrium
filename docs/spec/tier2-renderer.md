@@ -711,6 +711,35 @@ block stays at offset 0. A table with more than 64 slots and a uniform
 block bound skips the draw (a warning); a fragment shader reading an image
 binding at or past 1,024 is refused when it is registered.
 
+**Several uniform blocks, told apart by set and binding.** A vertex or
+fragment stage may read up to `MAX_STAGE_UNIFORM_BLOCKS` (12, Vulkan's
+required `maxPerStageDescriptorUniformBuffers`, which the ICD advertises)
+blocks. Its
+blocks, sorted by `(set, binding)` (`Function::uniform_block_order`), sit
+one `UNIFORM_BLOCK_RANGE` (16 KiB) apart in its `uniforms` argument, from
+offset 0 or from `FS_UNIFORMS_UBO_BASE` beside the table
+(`Function::uniform_block_offset`); all three backends address them there.
+The daemon keeps bound uniform descriptors by `(set, binding)` (binding a
+set replaces only that set's), reads each stage's list from that shader's
+own SPIR-V (`Tier2Registry::uniform_blocks`), and copies each block from
+its descriptor's offset, at most its range and 16 KiB, zeros past that or
+where nothing is bound (a warning). Each stage gets only its own blocks: a
+block only the vertex stage reads is not seen by the fragment stage. A
+module reading more than twelve blocks in one stage is refused when it is
+registered; the arm64 backend's constant load offsets reach 64 KiB, so it
+refuses a load past that (from the fourth block on) by name. A dynamic
+index into a uniform array is clamped to the array by the frontend, so an
+index past the last block's array reads its last element, never past the
+blocks the host passes. A descriptor table reaching past
+`FS_UNIFORMS_UBO_BASE` beside blocks the shader reads skips the draw (a
+warning), and a `BindDescriptors` body that does not hold the writes it
+counts is ignored whole. The clamp compares the index unsigned, so a
+negative index clamps to the last element too. Open: compute shaders
+still read one block at offset 0, whatever their set and binding; the
+arm64 backend should build large constant offsets in a register rather
+than refuse them; and a malformed frame op should fail the frame rather
+than be skipped with a warning (it leaves earlier bindings in place).
+
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,
 for every access chain into one, the largest byte it can reach (constant
@@ -721,7 +750,7 @@ access chains) and refuses the module if that passes
 indexes an unsized array. The host always passes that many bytes: the
 bound uniform buffer is padded with zeros (or cut) to 16 KiB for vertex
 and fragment shaders alike, the fragment table runs 16 KiB past the
-base, and a pass's push constants are padded to 128 bytes from its
+base for each block, and a pass's push constants are padded to 128 bytes from its
 start.
 
 ## 8. The rasterizer
@@ -744,6 +773,32 @@ bound buffers and writes pixels.
               blend →
               colour / depth / stencil write
 ```
+
+**`Flat` inputs.** The daemon reads which 4-byte varying lanes the
+fragment shader takes through `Flat` inputs from its SPIR-V
+(`Tier2Registry::fs_flat_lanes`), and keeps the provoking vertex's bits
+for them before clipping. At every pixel those lanes get exactly those
+bits; the interpolator's value for them is thrown away, so an integer
+whose bits are a float NaN or denormal reaches the shader unchanged, also
+on the pieces a clipped triangle becomes. The provoking vertex is
+Vulkan's first-vertex choice: vertex 3t of list triangle t, vertex t of
+strip triangle t, vertex t + 1 of fan triangle t (assembly records where
+it sits in the reordered triple as `DrawTriangle::provoking_vertex`), and
+the first vertex of a line. `NoPerspective` is still interpolated with
+perspective.
+
+**Varyings are bounded.** A vertex shader's Location outputs and the
+reach of a fragment shader's Location inputs are each at most
+`MAX_VARYING_BYTES` (256, the driver's 64 components); a module past
+either is refused when it is registered. A draw hands the fragment shader
+as many lanes as it reads, zero past what the vertex shader wrote, so a
+fragment shader reading more than its vertex shader wrote no longer reads
+past the block (or through a null pointer). A module the registry can't
+translate is refused too, since its bounds can't be read. A Location
+input or output whose type has no varying layout (an array or a struct)
+is refused by the frontend, so no index into one can reach past the
+block. Open: interface blocks with a Location (`out VsOut { ... } o;`)
+should be flattened into one varying per member rather than refused.
 
 ### 8.2 Performance budget
 

@@ -906,11 +906,14 @@ impl<'f> Lower<'f> {
                         at(self, Arg::FsOutColor, off)
                     }
                     StorageClass::Uniform => {
-                        let base = if func.fs_uniforms_is_descriptor_table() {
-                            atrium_spv_ir::FS_UNIFORMS_UBO_BASE
-                        } else {
-                            0
-                        };
+                        // Each block at its own offset, past the table
+                        // when the argument is the descriptor table.
+                        let base = func.uniform_block_offset(v.id.0).unwrap_or(
+                            if func.fs_uniforms_is_descriptor_table() {
+                                atrium_spv_ir::FS_UNIFORMS_UBO_BASE
+                            } else {
+                                0
+                            });
                         at(self, Arg::FsUniforms, base)
                     }
                     StorageClass::PushConstant => at(self, Arg::FsPush, 0),
@@ -926,7 +929,8 @@ impl<'f> Lower<'f> {
                     Some(&off) => at(self, Arg::VsOutVaryings, off),
                     None => at(self, Arg::VsOutPosition, 0),
                 },
-                StorageClass::Uniform => at(self, Arg::VsUniforms, 0),
+                StorageClass::Uniform => at(self, Arg::VsUniforms,
+                    func.uniform_block_offset(v.id.0).unwrap_or(0)),
                 StorageClass::PushConstant => at(self, Arg::VsPush, 0),
                 StorageClass::StorageBuffer => {
                     let Some(&(_set, binding)) = func.ssbo_bindings.get(&v.id.0) else {
