@@ -732,6 +732,14 @@ impl InterfaceContext {
                 }
                 SpvStorageClass::Input => {
                     if let Some(d) = deco {
+                        // The varying block's layout sizes only scalars,
+                        // vectors and matrices; anything else would be read
+                        // or written past what the block holds.
+                        if d.location.is_some() && pointee_ty.is_none() {
+                            return Err(FrontendError::Unsupported(format!(
+                                "Location {} input of a type with no varying layout \
+                                 (an array or a struct)", d.location.unwrap_or(0))));
+                        }
                         if let (Some(location), Some(ty)) = (d.location, pointee_ty.clone()) {
                             // For phase 1 v1 we treat any
                             // Input variable as a vertex
@@ -819,6 +827,11 @@ impl InterfaceContext {
                 }
                 SpvStorageClass::Output => {
                     if let Some(d) = deco {
+                        if d.location.is_some() && pointee_ty.is_none() {
+                            return Err(FrontendError::Unsupported(format!(
+                                "Location {} output of a type with no varying layout \
+                                 (an array or a struct)", d.location.unwrap_or(0))));
+                        }
                         if let (Some(location), Some(ty)) = (d.location, pointee_ty.clone()) {
                             ctx.varyings.push(Varying {
                                 location, offset: 0, ty,

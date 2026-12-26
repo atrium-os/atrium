@@ -398,11 +398,21 @@ fn emit_function(
     let mut image_handles: HashMap<ValueId, (u32, u32)> = HashMap::new();
     // Pointer-typed Values: (base X-reg, byte offset).
     let mut pointers: HashMap<ValueId, (asm::Xreg, i32)> = HashMap::new();
-    // A fragment shader whose `uniforms` argument (X1) is the descriptor
-    // table finds its uniform blocks past the table's slots.
-    if func.fs_uniforms_is_descriptor_table() {
+    // Each uniform block of a graphics stage sits at its own offset in the
+    // stage's `uniforms` argument (X1 fragment, X2 vertex), past the
+    // descriptor table when the argument is one.
+    let uniforms_reg = match func.stage {
+        ShaderStage::Fragment => Some(asm::Xreg(1)),
+        ShaderStage::Vertex => Some(asm::Xreg(2)),
+        _ => None,
+    };
+    if let Some(reg) = uniforms_reg {
         for &id in func.ubo_bindings.keys() {
-            pointers.insert(ValueId(id), (asm::Xreg(1), atrium_spv_ir::FS_UNIFORMS_UBO_BASE as i32));
+            let off = func.uniform_block_offset(id)
+                .and_then(|o| i32::try_from(o).ok())
+                .ok_or_else(|| BackendError::Unsupported(
+                    "uniform block offset out of range".into()))?;
+            pointers.insert(ValueId(id), (reg, off));
         }
     }
     // SSBO-derived pointers: (the binding's base X-reg, binding).

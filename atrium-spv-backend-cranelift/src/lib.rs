@@ -632,13 +632,17 @@ fn build_clif_function(
                 translator.pointers.insert(vid, (out_color, off as i32));
             }
         }
-        // A fragment shader whose `uniforms` argument is the descriptor
-        // table finds its uniform blocks past the table's slots.
-        if func.fs_uniforms_is_descriptor_table() {
-            let uniforms = translator.params[1];
+        // Each uniform block of a graphics stage sits at its own offset in
+        // the stage's `uniforms` argument, past the descriptor table when
+        // the argument is one.
+        let uniforms = match func.stage {
+            ShaderStage::Fragment => Some(translator.params[1]),
+            ShaderStage::Vertex => Some(translator.params[2]),
+            _ => None,
+        };
+        if let Some(uniforms) = uniforms {
             for &id in func.ubo_bindings.keys() {
-                translator.pointers.insert(
-                    ValueId(id), (uniforms, atrium_spv_ir::FS_UNIFORMS_UBO_BASE as i32));
+                translator.pointers.insert(ValueId(id), (uniforms, uniform_block_offset(func, id)?));
             }
         }
 
@@ -1088,11 +1092,8 @@ fn emit_fragment_span(
 
         // Route Location-decorated I/O + gl_FragDepth to the
         // lane-relative anchors (mirrors emit_function's FS prologue).
-        if func.fs_uniforms_is_descriptor_table() {
-            for &id in func.ubo_bindings.keys() {
-                translator.pointers.insert(
-                    ValueId(id), (anchors.uniforms, atrium_spv_ir::FS_UNIFORMS_UBO_BASE as i32));
-            }
+        for &id in func.ubo_bindings.keys() {
+            translator.pointers.insert(ValueId(id), (anchors.uniforms, uniform_block_offset(func, id)?));
         }
         for (&vid, &off) in &func.output_varying_byte_offset {
             translator.pointers.insert(vid, (out_color, off as i32));
@@ -4490,4 +4491,12 @@ mod tests {
             }
         }
     }
+}
+
+/// The byte offset of uniform block variable `id` in its stage's
+/// `uniforms` argument ([`Function::uniform_block_offset`]).
+fn uniform_block_offset(func: &atrium_spv_ir::Function, id: u32) -> Result<i32, BackendError> {
+    func.uniform_block_offset(id)
+        .and_then(|o| i32::try_from(o).ok())
+        .ok_or_else(|| BackendError::Unsupported("uniform block offset out of range".into()))
 }

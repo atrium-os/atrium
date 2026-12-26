@@ -2955,3 +2955,862 @@ fn tier2_registry_refuses_a_uniform_block_array() {
     let err = registry.register(&fs).expect_err("a uniform-block array must not compile");
     assert!(err.to_string().contains("LoadIndexed"), "refused for another reason: {err}");
 }
+
+/// Vertex-less VS for the `flat` tests. Vertex i sits at
+/// x = (i >> 1) - 1, y = 2 (i & 1) - 1; with `clip`, odd vertices are
+/// behind the near plane (z = -1). It passes the flat outputs
+/// `uint id = i * 0x10001 + 0x7FC00001` (a NaN as a float) at Location 0
+/// and `vec4 tint = (i / 4 + 1/8, i / 4 + 1/8, i / 4 + 1/8, 1)` at Location 1.
+fn build_flat_vs(clip: bool) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let u32t = b.type_int(32, 0);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let per_vertex = b.type_struct(vec![v4]);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+    b.member_decorate(per_vertex, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.decorate(per_vertex, Decoration::Block, vec![]);
+    let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_out_u32 = b.type_pointer(None, StorageClass::Output, u32t);
+    let ptr_in_i32 = b.type_pointer(None, StorageClass::Input, i32t);
+    let in_idx = b.variable(ptr_in_i32, None, StorageClass::Input, None);
+    b.decorate(in_idx, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
+    let out_id = b.variable(ptr_out_u32, None, StorageClass::Output, None);
+    b.decorate(out_id, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(out_id, Decoration::Flat, vec![]);
+    let out_tint = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out_tint, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    b.decorate(out_tint, Decoration::Flat, vec![]);
+    let c0i = b.constant_bit32(i32t, 0);
+    let c1i = b.constant_bit32(i32t, 1);
+    let c_mul = b.constant_bit32(u32t, 0x10001);
+    let c_add = b.constant_bit32(u32t, 0x7FC0_0001);
+    let c2f = b.constant_bit32(f32t, 2.0f32.to_bits());
+    let c1f = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let c0f = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let c_quarter = b.constant_bit32(f32t, 0.25f32.to_bits());
+    let c_eighth = b.constant_bit32(f32t, 0.125f32.to_bits());
+    let c_half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let c_back = b.constant_bit32(f32t, 1.5f32.to_bits());
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let idx = b.load(i32t, None, in_idx, None, vec![]).unwrap();
+    let col = b.shift_right_arithmetic(i32t, None, idx, c1i).unwrap();
+    let row = b.bitwise_and(i32t, None, idx, c1i).unwrap();
+    let colf = b.convert_s_to_f(f32t, None, col).unwrap();
+    let rowf = b.convert_s_to_f(f32t, None, row).unwrap();
+    let x = b.f_sub(f32t, None, colf, c1f).unwrap();
+    let ym = b.f_mul(f32t, None, rowf, c2f).unwrap();
+    let y = b.f_sub(f32t, None, ym, c1f).unwrap();
+    let z = if clip {
+        let back = b.f_mul(f32t, None, rowf, c_back).unwrap();
+        b.f_sub(f32t, None, c_half, back).unwrap()
+    } else { c0f };
+    let pos = b.composite_construct(v4, None, vec![x, y, z, c1f]).unwrap();
+    let dst = b.access_chain(ptr_out_v4, None, pv_var, vec![c0i]).unwrap();
+    b.store(dst, pos, None, vec![]).unwrap();
+    let iu = b.bitcast(u32t, None, idx).unwrap();
+    let m = b.i_mul(u32t, None, iu, c_mul).unwrap();
+    let id = b.i_add(u32t, None, m, c_add).unwrap();
+    b.store(out_id, id, None, vec![]).unwrap();
+    let fi = b.convert_s_to_f(f32t, None, idx).unwrap();
+    let q = b.f_mul(f32t, None, fi, c_quarter).unwrap();
+    let t = b.f_add(f32t, None, q, c_eighth).unwrap();
+    let tint = b.composite_construct(v4, None, vec![t, t, t, c1f]).unwrap();
+    b.store(out_tint, tint, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_idx, pv_var, out_id, out_tint]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// FS for the `flat` tests: `flat in uint id` (Location 0) and
+/// `flat in vec4 tint` (Location 1) out as `uvec2(id, id)` to slot 0 and
+/// `tint` to slot 1.
+fn build_flat_fs() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let v4 = b.type_vector(f32t, 4);
+    let uv2 = b.type_vector(u32t, 2);
+    let void_fn = b.type_function(void, vec![]);
+    let in_u = b.type_pointer(None, StorageClass::Input, u32t);
+    let in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let out_uv2 = b.type_pointer(None, StorageClass::Output, uv2);
+    let out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let id_in = b.variable(in_u, None, StorageClass::Input, None);
+    b.decorate(id_in, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(id_in, Decoration::Flat, vec![]);
+    let tint_in = b.variable(in_v4, None, StorageClass::Input, None);
+    b.decorate(tint_in, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    b.decorate(tint_in, Decoration::Flat, vec![]);
+    let id_out = b.variable(out_uv2, None, StorageClass::Output, None);
+    b.decorate(id_out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let tint_out = b.variable(out_v4, None, StorageClass::Output, None);
+    b.decorate(tint_out, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let id = b.load(u32t, None, id_in, None, vec![]).unwrap();
+    let pair = b.composite_construct(uv2, None, vec![id, id]).unwrap();
+    b.store(id_out, pair, None, vec![]).unwrap();
+    let tint = b.load(v4, None, tint_in, None, vec![]).unwrap();
+    b.store(tint_out, tint, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![id_in, tint_in, id_out, tint_out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Draws `count` vertices of `topology` with the flat shaders into an 8×8
+/// R32G32_UINT target and an RGBA32F target, by `vkCmdDraw` or through an
+/// identity index buffer. Returns both targets' pixels.
+fn draw_flat(
+    topology: aqueduct_gpu::Tier2PrimitiveTopology,
+    count: u32,
+    clip: bool,
+    indexed: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let identity = indexed.then(|| (0..count).collect::<Vec<u32>>());
+    draw_flat_with(topology, count, clip, identity)
+}
+
+/// [`draw_flat`] through the given 32-bit indices (with primitive restart
+/// on), or by `vkCmdDraw` of `count` vertices when there are none.
+fn draw_flat_with(
+    topology: aqueduct_gpu::Tier2PrimitiveTopology,
+    count: u32,
+    clip: bool,
+    indices: Option<Vec<u32>>,
+) -> (Vec<u8>, Vec<u8>) {
+    let indexed = indices.is_some();
+    use aqueduct_gpu::frame::{
+        BindIndexBufCmd, ClearAttachment, ClearAttachmentsCmd, ClearRect, DrawCmd,
+        DrawIndexedCmd, FrameBuilder, IndexType, SetViewportCmd,
+    };
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_flat_vs(clip)).expect("vs");
+    let fs_id = registry.register(&build_flat_fs()).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let ids = [
+        ResourceId::new(IdNamespace::IcdRuntime, 0xF501),
+        ResourceId::new(IdNamespace::IcdRuntime, 0xF502),
+    ];
+    for (id, fmt) in ids.iter().zip([R32G32_UINT, R32G32B32A32_SFLOAT]) {
+        backend.image_created(*id, 8, 8);
+        backend.set_image_format(*id, fmt);
+    }
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF520);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    backend.bind_pipeline_raster_state(pipeline_id, None, None, &[], None,
+        topology, None, indexed);
+    let ibuf = ResourceId::new(IdNamespace::IcdRuntime, 0xF530);
+    let index_count = indices.as_ref().map_or(0, |v| v.len() as u32);
+    if let Some(indices) = &indices {
+        let idx: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        backend.buffer_created(ibuf, idx.len() as u64);
+        backend.buffer_write_bytes(ibuf, 0, &idx).unwrap();
+    }
+
+    let mut fb = FrameBuilder::new(8192);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&ids[0].raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    let mut mrt = Vec::new();
+    mrt.extend_from_slice(&1u32.to_le_bytes());
+    mrt.extend_from_slice(&ids[1].raw().to_le_bytes());
+    fb.push(FrameOp::BindColorAttachments, &mrt).unwrap();
+    fb.push_clear_attachments(&ClearAttachmentsCmd {
+        attachments: (0..2u32)
+            .map(|k| ClearAttachment { aspect_mask: 1, color_attachment: k, clear_value: [0; 16] })
+            .collect(),
+        rects: vec![ClearRect { x: 0, y: 0, width: 8, height: 8, base_array_layer: 0, layer_count: 1 }],
+    }).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    if indexed {
+        fb.push_bind_index_buf(BindIndexBufCmd {
+            buffer_id: ibuf.raw(), index_type: IndexType::Uint32, offset: 0,
+        }).unwrap();
+        fb.push_draw_indexed(DrawIndexedCmd {
+            index_count, instance_count: 1, first_index: 0,
+            vertex_offset: 0, first_instance: 0,
+        }).unwrap();
+    } else {
+        fb.push_draw(DrawCmd { vertex_count: count, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    }
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF521), 1, fb.as_bytes());
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    (backend.read_image_pixels(ids[0]).unwrap(), backend.read_image_pixels(ids[1]).unwrap())
+}
+
+/// `flat` inputs, integer and float, take the provoking vertex's value
+/// bit for bit (Vulkan's first-vertex rule: list triangle t's vertex 3t,
+/// strip's t, fan's t + 1), for direct and indexed draws and for a
+/// triangle the near plane cuts into a fan of pieces. The integers are
+/// NaNs as floats, so arithmetic on them would show.
+#[test]
+fn tier2_backend_flat_inputs_take_the_provoking_vertex_unchanged() {
+    use aqueduct_gpu::Tier2PrimitiveTopology as T;
+    let id_of = |i: u32| i.wrapping_mul(0x10001).wrapping_add(0x7FC0_0001);
+    let tint_of = |i: u32| (i as f32) * 0.25 + 0.125;
+    let cases: [(&str, T, u32, bool, Vec<u32>); 4] = [
+        ("list", T::TriangleList, 6, false, vec![0, 3]),
+        ("strip", T::TriangleStrip, 6, false, vec![0, 1, 2, 3]),
+        // The fan's triangle 1 lies under triangle 2, so vertex 2 never shows.
+        ("fan", T::TriangleFan, 6, false, vec![1, 3, 4]),
+        ("clipped list", T::TriangleList, 3, true, vec![0]),
+    ];
+    for (name, topology, count, clip, provoking) in cases {
+        for indexed in [false, true] {
+            let what = format!("{name}{}", if indexed { ", indexed" } else { "" });
+            let (ids, tints) = draw_flat(topology, count, clip, indexed);
+            let mut seen = std::collections::BTreeSet::new();
+            for p in 0..64 {
+                let id = u32::from_le_bytes(ids[p * 8..p * 8 + 4].try_into().unwrap());
+                if id == 0 { continue; }
+                let v = provoking.iter().copied().find(|&v| id_of(v) == id)
+                    .unwrap_or_else(|| panic!("{what}: pixel {p} has id {id:#x}, \
+                        no provoking vertex's"));
+                assert_eq!(&ids[p * 8 + 4..p * 8 + 8], &id.to_le_bytes(), "{what}: pixel {p}");
+                for c in 0..3 {
+                    let got = f32::from_le_bytes(tints[p * 16 + c * 4..p * 16 + c * 4 + 4]
+                        .try_into().unwrap());
+                    assert_eq!(got.to_bits(), tint_of(v).to_bits(),
+                        "{what}: pixel {p} tint {got}, vertex {v}'s is {}", tint_of(v));
+                }
+                seen.insert(v);
+            }
+            assert_eq!(seen.len(), provoking.len(),
+                "{what}: only vertices {seen:?} of {provoking:?} were seen");
+        }
+    }
+    // A restart starts a strip and a fan afresh: the fan takes a new origin
+    // (an old one would show vertex 4). A strip's provoking vertex is the
+    // first of its window whatever the parity, so the strip case checks
+    // only that the window restarts.
+    const R: u32 = u32::MAX;
+    let restarts: [(&str, T, Vec<u32>, Vec<u32>); 2] = [
+        ("strip with a restart", T::TriangleStrip, vec![0, 1, 2, R, 2, 3, 4, 5], vec![0, 2, 3]),
+        ("fan with a restart", T::TriangleFan, vec![0, 1, 3, R, 4, 5, 3, 2], vec![1, 3, 5]),
+    ];
+    for (what, topology, indices, provoking) in restarts {
+        let (ids, tints) = draw_flat_with(topology, 0, false, Some(indices));
+        let mut seen = std::collections::BTreeSet::new();
+        for p in 0..64 {
+            let id = u32::from_le_bytes(ids[p * 8..p * 8 + 4].try_into().unwrap());
+            if id == 0 { continue; }
+            let v = (0..6).find(|&v| id_of(v) == id)
+                .unwrap_or_else(|| panic!("{what}: pixel {p} has id {id:#x}"));
+            let got = f32::from_le_bytes(tints[p * 16..p * 16 + 4].try_into().unwrap());
+            assert_eq!(got.to_bits(), tint_of(v).to_bits(), "{what}: pixel {p}");
+            seen.insert(v);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), provoking,
+            "{what}: the provoking vertices seen");
+    }
+}
+
+/// A shader with `n` vec4 Location varyings: a vertex shader writing them
+/// (with gl_Position), or a fragment shader reading them all into its one
+/// output.
+fn build_vec4_varyings(fragment: bool, n: u32) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let ones = b.constant_composite(v4, vec![one, one, one, one]);
+    let class = if fragment { StorageClass::Input } else { StorageClass::Output };
+    let ptr = b.type_pointer(None, class, v4);
+    let vars: Vec<_> = (0..n).map(|loc| {
+        let v = b.variable(ptr, None, class, None);
+        b.decorate(v, Decoration::Location, vec![Operand::LiteralBit32(loc)]);
+        v
+    }).collect();
+    let mut iface = vars.clone();
+    let out_ptr = b.type_pointer(None, StorageClass::Output, v4);
+    let extra = b.variable(out_ptr, None, StorageClass::Output, None);
+    if fragment {
+        b.decorate(extra, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    } else {
+        b.decorate(extra, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+    }
+    iface.push(extra);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    if fragment {
+        let mut acc = ones;
+        for v in &vars {
+            let x = b.load(v4, None, *v, None, vec![]).unwrap();
+            acc = b.f_add(v4, None, acc, x).unwrap();
+        }
+        b.store(extra, acc, None, vec![]).unwrap();
+    } else {
+        for v in &vars { b.store(*v, ones, None, vec![]).unwrap(); }
+        b.store(extra, ones, None, vec![]).unwrap();
+    }
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    let model = if fragment { ExecutionModel::Fragment } else { ExecutionModel::Vertex };
+    b.entry_point(model, main, "main", iface);
+    if fragment { b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]); }
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Varyings past the driver's 64 components (256 bytes) are refused when
+/// the shader is registered, in either stage; 64 components register.
+#[test]
+fn tier2_registry_refuses_varyings_past_their_limit() {
+    let (_cache, registry) = tier2_registry();
+    for fragment in [false, true] {
+        assert!(registry.register(&build_vec4_varyings(fragment, 16)).is_ok(),
+            "16 vec4s (fragment {fragment}) are within the limit");
+        let err = registry.register(&build_vec4_varyings(fragment, 17))
+            .expect_err("17 vec4s must be refused");
+        assert!(err.to_string().contains("at most 256"), "refused for the wrong reason: {err}");
+    }
+}
+
+/// A fragment shader reading more varyings than the vertex shader writes
+/// reads zeros past them, not past the end of the block (with 16 inputs
+/// and a VS writing none, white plus zeros is white).
+#[test]
+fn tier2_backend_fragment_inputs_past_the_vertex_outputs_read_zero() {
+    let fs = build_vec4_varyings(true, 16);
+    let px = draw_into_targets(&fs, &[R32G32B32A32_SFLOAT], [0; 4], None);
+    let got: Vec<f32> = px[0][80..96].chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got, vec![1.0; 4]);
+}
+
+/// A varying array (`out float x[8]` / `in float x[8]`) indexed at 1000 +
+/// a builtin can't reach past the varying block: the block's layout has no
+/// size for an array, so the module is refused.
+#[test]
+fn tier2_backend_a_varying_array_indexed_past_its_end_stays_in_bounds() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let build = |fragment: bool| -> Vec<u8> {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 0);
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let f32t = b.type_float(32, None);
+        let i32t = b.type_int(32, 1);
+        let u32t = b.type_int(32, 0);
+        let v4 = b.type_vector(f32t, 4);
+        let eight = b.constant_bit32(u32t, 8);
+        let arr = b.type_array(f32t, eight);
+        let void_fn = b.type_function(void, vec![]);
+        let class = if fragment { StorageClass::Input } else { StorageClass::Output };
+        let arr_ptr = b.type_pointer(None, class, arr);
+        let elem_ptr = b.type_pointer(None, class, f32t);
+        let x = b.variable(arr_ptr, None, class, None);
+        b.decorate(x, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+        let thousand = b.constant_bit32(i32t, 1000);
+        let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+        // The index is dynamic: 1000 + gl_VertexIndex, or 1000 + FragCoord.x.
+        let (seed, seed_ty) = if fragment {
+            let p = b.type_pointer(None, StorageClass::Input, v4);
+            let v = b.variable(p, None, StorageClass::Input, None);
+            b.decorate(v, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
+            (v, v4)
+        } else {
+            let p = b.type_pointer(None, StorageClass::Input, i32t);
+            let v = b.variable(p, None, StorageClass::Input, None);
+            b.decorate(v, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
+            (v, i32t)
+        };
+        let ones = b.constant_composite(v4, vec![one, one, one, one]);
+        let out_ptr = b.type_pointer(None, StorageClass::Output, v4);
+        let out = b.variable(out_ptr, None, StorageClass::Output, None);
+        if fragment {
+            b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+        } else {
+            b.decorate(out, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+        }
+        let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+        b.begin_block(None).unwrap();
+        let loaded = b.load(seed_ty, None, seed, None, vec![]).unwrap();
+        let base = if fragment {
+            let fx = b.composite_extract(f32t, None, loaded, vec![0]).unwrap();
+            b.convert_f_to_s(i32t, None, fx).unwrap()
+        } else { loaded };
+        let far = b.i_add(i32t, None, base, thousand).unwrap();
+        let p = b.access_chain(elem_ptr, None, x, vec![far]).unwrap();
+        if fragment {
+            let v = b.load(f32t, None, p, None, vec![]).unwrap();
+            let c = b.composite_construct(v4, None, vec![v, one, one, one]).unwrap();
+            b.store(out, c, None, vec![]).unwrap();
+        } else {
+            b.store(p, one, None, vec![]).unwrap();
+            b.store(out, ones, None, vec![]).unwrap();
+        }
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        let model = if fragment { ExecutionModel::Fragment } else { ExecutionModel::Vertex };
+        b.entry_point(model, main, "main", vec![x, out, seed]);
+        if fragment { b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]); }
+        b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+    let (_cache, registry) = tier2_registry();
+    for fragment in [false, true] {
+        let err = registry.register(&build(fragment))
+            .expect_err("a varying array must be refused");
+        assert!(err.to_string().contains("no varying layout"),
+            "fragment {fragment}: refused for the wrong reason: {err}");
+    }
+}
+
+/// The registry's per-shader answers last only as long as the shader:
+/// asking about an id it doesn't hold caches nothing, and forgetting a
+/// shader drops every answer about it, so a register-and-forget loop
+/// keeps the caches bounded.
+#[test]
+fn tier2_registry_caches_only_what_it_holds() {
+    let (_cache, registry) = tier2_registry();
+    for raw in 1_000..1_100 {
+        let id = aqueduct_gpu_host::tier2_registry::Tier2ShaderId(raw);
+        let _ = (registry.fs_input_bytes(id), registry.fs_table_use(id),
+            registry.fs_color_slots(id), registry.fs_flat_lanes(id),
+            registry.fs_pixel_invariant(id), registry.fs_texblit(id),
+            registry.vs_varying_bytes(id));
+    }
+    assert_eq!(registry.cached_answer_count(), 0, "answers about unknown ids were kept");
+    for _ in 0..3 {
+        let id = registry.register(&build_flat_fs()).expect("fs");
+        let _ = (registry.fs_input_bytes(id), registry.fs_table_use(id),
+            registry.fs_color_slots(id), registry.fs_flat_lanes(id),
+            registry.fs_pixel_invariant(id), registry.fs_texblit(id));
+        assert!(registry.cached_answer_count() >= 6, "the answers were not cached");
+        registry.forget(id);
+        assert_eq!(registry.cached_answer_count(), 0, "forget left answers behind");
+    }
+}
+
+/// `uniform U { vec4 head; vec4 tail; }` with `tail` at byte 64: the type
+/// of every block in the two-set test.
+fn declare_two_vec4_block(b: &mut rspirv::dr::Builder, v4: u32) -> u32 {
+    use rspirv::dr::Operand;
+    use rspirv::spirv::Decoration;
+    let block = b.type_struct(vec![v4, v4]);
+    b.member_decorate(block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.member_decorate(block, 1, Decoration::Offset, vec![Operand::LiteralBit32(64)]);
+    b.decorate(block, Decoration::Block, vec![]);
+    block
+}
+
+/// A uniform block variable at `(set, binding)`.
+fn uniform_block_var(b: &mut rspirv::dr::Builder, block: u32, set: u32, binding: u32) -> u32 {
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{Decoration, StorageClass};
+    let ptr = b.type_pointer(None, StorageClass::Uniform, block);
+    let var = b.variable(ptr, None, StorageClass::Uniform, None);
+    b.decorate(var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(set)]);
+    b.decorate(var, Decoration::Binding, vec![Operand::LiteralBit32(binding)]);
+    var
+}
+
+/// Vertex shader of the two-set test: a full-screen triangle passing the
+/// flat `vec4(frame.tail.x, joints.tail.y, 0, 0)`, with `frame` at set 0
+/// binding 0 and `joints` at set 2 binding 0.
+fn build_two_set_vs() -> Vec<u8> {
+    build_two_set_vs_with(false)
+}
+
+/// [`build_two_set_vs`], or with `far` its set 2 block is
+/// `uniform Joints { vec4 m[1024]; }` (exactly 16 KiB, the last block) and
+/// the second lane is `m[gl_VertexIndex + 100000].y`.
+fn build_two_set_vs_with(far: bool) -> Vec<u8> {
+    build_two_set_vs_at(far.then_some(100_000))
+}
+
+/// [`build_two_set_vs_with`] with the index `gl_VertexIndex + by`.
+fn build_two_set_vs_at(far_by: Option<i32>) -> Vec<u8> {
+    let far = far_by.is_some();
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let per_vertex = b.type_struct(vec![v4]);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+    b.member_decorate(per_vertex, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.decorate(per_vertex, Decoration::Block, vec![]);
+    let block = declare_two_vec4_block(&mut b, v4);
+    let frame = uniform_block_var(&mut b, block, 0, 0);
+    let u32t = b.type_int(32, 0);
+    let c1024 = b.constant_bit32(u32t, 1024);
+    let arr = b.type_array(v4, c1024);
+    b.decorate(arr, Decoration::ArrayStride, vec![Operand::LiteralBit32(16)]);
+    let joints_block = b.type_struct(vec![arr]);
+    b.member_decorate(joints_block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.decorate(joints_block, Decoration::Block, vec![]);
+    let joints = uniform_block_var(&mut b, if far { joints_block } else { block }, 2, 0);
+    let c_far = b.constant_bit32(i32t, far_by.unwrap_or(0) as u32);
+    let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_uni_f32 = b.type_pointer(None, StorageClass::Uniform, f32t);
+    let ptr_in_i32 = b.type_pointer(None, StorageClass::Input, i32t);
+    let in_idx = b.variable(ptr_in_i32, None, StorageClass::Input, None);
+    b.decorate(in_idx, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
+    let out = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(out, Decoration::Flat, vec![]);
+    let c0i = b.constant_bit32(i32t, 0);
+    let c1i = b.constant_bit32(i32t, 1);
+    let c2i = b.constant_bit32(i32t, 2);
+    let c4f = b.constant_bit32(f32t, 4.0f32.to_bits());
+    let c1f = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let c0f = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    // Vertex i at (4 (i & 1) - 1, 2 (i & 2) - 1): covers the viewport.
+    let idx = b.load(i32t, None, in_idx, None, vec![]).unwrap();
+    let xi = b.bitwise_and(i32t, None, idx, c1i).unwrap();
+    let yi = b.bitwise_and(i32t, None, idx, c2i).unwrap();
+    let xf = b.convert_s_to_f(f32t, None, xi).unwrap();
+    let yf = b.convert_s_to_f(f32t, None, yi).unwrap();
+    let xs = b.f_mul(f32t, None, xf, c4f).unwrap();
+    let ys = b.f_add(f32t, None, yf, yf).unwrap();
+    let x = b.f_sub(f32t, None, xs, c1f).unwrap();
+    let y = b.f_sub(f32t, None, ys, c1f).unwrap();
+    let pos = b.composite_construct(v4, None, vec![x, y, c0f, c1f]).unwrap();
+    let dst = b.access_chain(ptr_out_v4, None, pv_var, vec![c0i]).unwrap();
+    b.store(dst, pos, None, vec![]).unwrap();
+    let px = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c0i]).unwrap();
+    let fx = b.load(f32t, None, px, None, vec![]).unwrap();
+    let py = if far {
+        let i = b.i_add(i32t, None, idx, c_far).unwrap();
+        b.access_chain(ptr_uni_f32, None, joints, vec![c0i, i, c1i]).unwrap()
+    } else {
+        b.access_chain(ptr_uni_f32, None, joints, vec![c1i, c1i]).unwrap()
+    };
+    let jy = b.load(f32t, None, py, None, vec![]).unwrap();
+    let v = b.composite_construct(v4, None, vec![fx, jy, c0f, c0f]).unwrap();
+    b.store(out, v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_idx, pv_var, out]);
+    b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Fragment shader of the two-set test: `vec4(v.x, v.y, frame.tail.z,
+/// frame.tail.w)` with `frame` at set 0 binding 0; with `table`, it also
+/// adds `dFdx(v.x)` (zero: `v` is flat) to `w`, so its uniforms argument
+/// is the descriptor table.
+fn build_two_set_fs(table: bool) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let block = declare_two_vec4_block(&mut b, v4);
+    let frame = uniform_block_var(&mut b, block, 0, 0);
+    let ptr_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_uni_f32 = b.type_pointer(None, StorageClass::Uniform, f32t);
+    let input = b.variable(ptr_in_v4, None, StorageClass::Input, None);
+    b.decorate(input, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(input, Decoration::Flat, vec![]);
+    let out = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let c1i = b.constant_bit32(i32t, 1);
+    let c2i = b.constant_bit32(i32t, 2);
+    let c3i = b.constant_bit32(i32t, 3);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let v = b.load(v4, None, input, None, vec![]).unwrap();
+    let vx = b.composite_extract(f32t, None, v, vec![0]).unwrap();
+    let vy = b.composite_extract(f32t, None, v, vec![1]).unwrap();
+    let pz = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c2i]).unwrap();
+    let fz = b.load(f32t, None, pz, None, vec![]).unwrap();
+    let pw = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c3i]).unwrap();
+    let mut fw = b.load(f32t, None, pw, None, vec![]).unwrap();
+    if table {
+        let d = b.d_pdx(f32t, None, vx).unwrap();
+        fw = b.f_add(f32t, None, fw, d).unwrap();
+    }
+    let colour = b.composite_construct(v4, None, vec![vx, vy, fz, fw]).unwrap();
+    b.store(out, colour, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![input, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Uniform blocks are told apart by set as well as binding: a vertex
+/// shader reading set 0 binding 0 and set 2 binding 0 sees each block's
+/// own bytes, and so does a fragment shader reading set 0 binding 0
+/// whether or not its uniforms argument is the descriptor table. Set 2's
+/// buffer is bound at an offset of 256 bytes, which the block starts at.
+#[test]
+fn tier2_backend_uniform_blocks_are_told_apart_by_set() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let tail = |v: [f32; 4]| -> Vec<u8> {
+        let mut bytes = vec![0u8; 80];
+        for (k, f) in v.iter().enumerate() {
+            bytes[64 + k * 4..68 + k * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        bytes
+    };
+    for table in [false, true] {
+        let (_cache, registry) = tier2_registry();
+        let vs_id = registry.register(&build_two_set_vs()).expect("vs");
+        let fs_id = registry.register(&build_two_set_fs(table)).expect("fs");
+        let backend = Tier2Backend::new(registry);
+        let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF601);
+        let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF602);
+        let frame_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF603);
+        let joints_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF604);
+        backend.image_created(image_id, 8, 8);
+        backend.set_image_format(image_id, R32G32B32A32_SFLOAT);
+        backend.bind_pipeline_vs(pipeline_id, vs_id);
+        backend.bind_pipeline(pipeline_id, fs_id);
+        let frame = tail([1.5, 2.5, 3.5, 4.5]);
+        backend.buffer_created(frame_buf, frame.len() as u64);
+        backend.buffer_write_bytes(frame_buf, 0, &frame).unwrap();
+        let mut joints = vec![0u8; 256];
+        joints.extend_from_slice(&tail([10.0, 20.0, 30.0, 40.0]));
+        backend.buffer_created(joints_buf, joints.len() as u64);
+        backend.buffer_write_bytes(joints_buf, 0, &joints).unwrap();
+
+        // One BindDescriptors a set: {set, 1 write: binding 0,
+        // UNIFORM_BUFFER (6), buffer, image 0, sampler 0, offset, range}.
+        let bind = |set: u32, buf: ResourceId, offset: u64| {
+            let mut d = Vec::new();
+            for w in [set, 1, 0, 6, buf.raw(), 0, 0] {
+                d.extend_from_slice(&w.to_le_bytes());
+            }
+            d.extend_from_slice(&offset.to_le_bytes());
+            d.extend_from_slice(&u64::MAX.to_le_bytes());
+            d
+        };
+        let mut fb = FrameBuilder::new(4096);
+        let mut begin = [0u8; 12];
+        begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+        fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+        fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+        fb.push(FrameOp::BindDescriptors, &bind(0, frame_buf, 0)).unwrap();
+        fb.push(FrameOp::BindDescriptors, &bind(2, joints_buf, 256)).unwrap();
+        fb.push_set_viewport(SetViewportCmd {
+            x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+        }).unwrap();
+        fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+        backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF605), 1, fb.as_bytes());
+
+        assert_eq!(backend.draw_count(), 1, "table {table}: the draw was skipped");
+        let px = backend.read_image_pixels(image_id).unwrap();
+        let want: Vec<u32> = [1.5f32, 20.0, 3.5, 4.5].iter().map(|f| f.to_bits()).collect();
+        for (x, y) in [(0, 0), (5, 3), (7, 7)] {
+            let got: Vec<f32> = texel_words(&px, 16, 8, x, y).into_iter().map(f32::from_bits).collect();
+            assert_eq!(texel_words(&px, 16, 8, x, y), want,
+                "table {table}: colour at ({x},{y}) is {got:?}, want (1.5, 20, 3.5, 4.5)");
+        }
+    }
+}
+
+/// A dynamic index past either end of a uniform array in the last block a
+/// stage reads (`m[gl_VertexIndex + 100000]` and `m[gl_VertexIndex -
+/// 100000]` of `vec4 m[1024]`, set 2) reads the array's last element: the
+/// clamp compares the index unsigned, so a negative one is past the end
+/// too. Never past the blocks the host passes.
+#[test]
+fn tier2_backend_a_uniform_index_past_its_array_reads_in_bounds() {
+    for by in [100_000, -100_000] {
+        uniform_index_past_its_array(by);
+    }
+}
+
+fn uniform_index_past_its_array(by: i32) {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_two_set_vs_at(Some(by))).expect("vs");
+    let fs_id = registry.register(&build_two_set_fs(false)).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF611);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF612);
+    let frame_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF613);
+    let joints_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF614);
+    backend.image_created(image_id, 8, 8);
+    backend.set_image_format(image_id, R32G32B32A32_SFLOAT);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    let mut frame = vec![0u8; 80];
+    for (k, f) in [1.5f32, 2.5, 3.5, 4.5].iter().enumerate() {
+        frame[64 + k * 4..68 + k * 4].copy_from_slice(&f.to_le_bytes());
+    }
+    backend.buffer_created(frame_buf, 80);
+    backend.buffer_write_bytes(frame_buf, 0, &frame).unwrap();
+    let mut joints = vec![0u8; 16384];
+    joints[1023 * 16 + 4..1023 * 16 + 8].copy_from_slice(&7.0f32.to_le_bytes());
+    backend.buffer_created(joints_buf, joints.len() as u64);
+    backend.buffer_write_bytes(joints_buf, 0, &joints).unwrap();
+
+    let bind = |set: u32, buf: ResourceId| {
+        let mut d = Vec::new();
+        for w in [set, 1, 0, 6, buf.raw(), 0, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        d.extend_from_slice(&0u64.to_le_bytes());
+        d.extend_from_slice(&u64::MAX.to_le_bytes());
+        d
+    };
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push(FrameOp::BindDescriptors, &bind(0, frame_buf)).unwrap();
+    fb.push(FrameOp::BindDescriptors, &bind(2, joints_buf)).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF615), 1, fb.as_bytes());
+
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    let px = backend.read_image_pixels(image_id).unwrap();
+    let want: Vec<u32> = [1.5f32, 7.0, 3.5, 4.5].iter().map(|f| f.to_bits()).collect();
+    for (x, y) in [(0, 0), (5, 3), (7, 7)] {
+        assert_eq!(texel_words(&px, 16, 8, x, y), want, "index + {by}: colour at ({x},{y})");
+    }
+}
+
+/// A `BindDescriptors` whose body is shorter than the writes it counts is
+/// ignored whole: no write of it lands, and the blocks bound before it
+/// stay.
+#[test]
+fn tier2_backend_a_short_bind_descriptors_is_ignored_whole() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_two_set_vs()).expect("vs");
+    let fs_id = registry.register(&build_two_set_fs(false)).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF621);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF622);
+    let good = ResourceId::new(IdNamespace::IcdRuntime, 0xF623);
+    let bad = ResourceId::new(IdNamespace::IcdRuntime, 0xF624);
+    backend.image_created(image_id, 8, 8);
+    backend.set_image_format(image_id, R32G32B32A32_SFLOAT);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    let tail = |v: f32| -> Vec<u8> {
+        let mut bytes = vec![0u8; 80];
+        for k in 0..4 { bytes[64 + k * 4..68 + k * 4].copy_from_slice(&v.to_le_bytes()); }
+        bytes
+    };
+    for (id, v) in [(good, 1.0f32), (bad, 9.0)] {
+        backend.buffer_created(id, 80);
+        backend.buffer_write_bytes(id, 0, &tail(v)).unwrap();
+    }
+    // Two writes counted, one and a half present: binding 0 = `bad`.
+    let body = |set: u32, buf: ResourceId, count: u32, cut: usize| {
+        let mut d = Vec::new();
+        for w in [set, count, 0, 6, buf.raw(), 0, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        d.extend_from_slice(&0u64.to_le_bytes());
+        d.extend_from_slice(&u64::MAX.to_le_bytes());
+        d.extend(std::iter::repeat_n(0u8, cut));
+        d
+    };
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push(FrameOp::BindDescriptors, &body(0, good, 1, 0)).unwrap();
+    fb.push(FrameOp::BindDescriptors, &body(2, good, 1, 0)).unwrap();
+    fb.push(FrameOp::BindDescriptors, &body(0, bad, 2, 18)).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF625), 1, fb.as_bytes());
+
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    let px = backend.read_image_pixels(image_id).unwrap();
+    assert_eq!(texel_words(&px, 16, 8, 3, 3), vec![1.0f32.to_bits(); 4],
+        "a write of the short body landed");
+}
