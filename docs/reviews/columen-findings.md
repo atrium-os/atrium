@@ -4942,9 +4942,59 @@ Review of 2de36fe (no High). Asked for and built:
     registers now puts each thread's time on a core of its
     own (two or three cores ran threads at 91 of 409 faults
     that met a running core in the last run), and there the
-    plant is found by the assertion. Owed: the same spread
-    for the other walks with deadlines and faults (it moves
-    their rare counts, so each wants its own look).
+    plant is found by the assertion.
+    **C-W-1 (Medium, the reviewer's number for the gap
+    above; built 2026-12-26, not reviewed).** The walks
+    whose cores keep queues ran nearly everything on core
+    0, so what they showed of cases among cores was thinner
+    than stated. Built: (1) in half the worlds of every
+    deadline and fault walk (17 tests) each thread's time
+    is on a core of its own; the other half stays on core 0
+    so that threads still meet on one core (signals from
+    the receiver's own core and the like went to nothing
+    with every world spread). (2) Every walk with queues
+    counts the steps after which two cores or more ran
+    threads and asserts a floor (`ran_together`, per
+    thousand): deadline and fault walks 25 (seen 38 to 64;
+    with the spread switched off 0 to 12, so all 17 fail
+    the floor: its positive control); every call among
+    three cores 25 (52); budgets 20 (40); queues that
+    answer first 20 (44); queues 15 (31); time 8 (18);
+    interrupts 4 (10). The last six were not respread:
+    their generator moves time between cores itself.
+    Restated floor: long messages copied, more than half
+    the worlds (was more than the worlds). (3) the plant
+    "a fault stops the third thread" stays in the runner
+    (`faultopen`). Owed: the plants of the closed findings
+    that leaned on these walks (C-L-1/2/4/11/12, C-T,
+    C-B-3, C-S1, the lockstep part of C-IPC-5) run again
+    against the respread walks; a plant that escapes
+    reopens its finding.
+    **C-L-13 (High by my reading: a thread runs on with no
+    time and nobody is told; mine, found by the spread;
+    built 2026-12-26, not reviewed).** The lenders'
+    deadlines were brought to the core of the thread that
+    has their time only where a core takes a thread. A
+    thread on its reserve that receives and meets a queued
+    caller goes on at once on the caller's time: no core
+    takes it, the caller's deadline stayed on the caller's
+    core, fired there, took the time back, and the server
+    ran on on another core with no SchedContext and no
+    record or interrupt to stop it, until its next entry.
+    Kernel and model had the same hole; the joined model's
+    check (a core runs a thread that cannot run) found it
+    in the first respread run of the walks with reserves,
+    and the count "a fault while the lender's deadline is
+    armed on another core", asserted never, came to 3.
+    Fix: at the exit of a call after which the calling
+    thread runs on, the lenders' deadlines of its time
+    follow to that core (kernel `run_unsettled`; joined
+    model `follow_here`). Plants, 2 of 2 in the walk with
+    reserves: the kernel alone without it (the earliest
+    deadline differs after a receive), both without it
+    (the joined model's check). Both ESCAPE the walk with
+    passive servers and no reserves: there a server that
+    receives does not run. No directed test yet: owed.
     **Deadlines with capabilities (reviewed 2026-12-25 of
     359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and

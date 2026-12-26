@@ -6071,6 +6071,13 @@ impl World {
 
     /// The checks after every step of a world with cores.
     fn after_step(&mut self, what: &str) {
+        {
+            let at_once = (0..CORES)
+                .filter(|k| self.cored().joined.running(*k).is_some())
+                .count();
+            let (steps, two) = TOGETHER.get();
+            TOGETHER.set((steps + 1, two + u64::from(at_once >= 2)));
+        }
         // Every answer handed over came with the words of whoever
         // the thread met or was answered by, and of nobody else; an
         // error came with none.
@@ -13170,11 +13177,13 @@ fn three_cores_run_threads_alike_in_both() {
 #[test]
 fn three_cores_take_threads_from_their_queues_alike_in_both() {
     threads_on_cores(false, true);
+    ran_together(15);
 }
 
 #[test]
 fn three_cores_that_answer_first_take_threads_from_their_queues_alike_in_both() {
     threads_on_cores(true, true);
+    ran_together(20);
 }
 
 /// The same with cores that answer every record that waits for them
@@ -15721,6 +15730,7 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
             assert!(total.arrived_woke > 0, "{total:?}");
         }
     }
+    ran_together(4);
 }
 
 /// What a thread, or whoever holds its capabilities, does about time:
@@ -15965,6 +15975,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
     }
+    ran_together(8);
 }
 
 /// Calls and receives with deadlines beside time and threads that
@@ -16445,9 +16456,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         }
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
-        if REGISTERS_TOO.get() {
-            // Each thread's time on a core of its own, so that three
-            // cores run threads at once.
+        // In half the worlds each thread's time is on a core of its
+        // own, so that three cores run threads at once (review
+        // finding C-W-1); in the rest all time is on core 0 as the
+        // world is made, and threads meet on one core.
+        if (seed / 2) % 2 == 0 {
             for (k, time) in [slot(a, 2), slot(a, 3), slot(c, 4)].into_iter().enumerate() {
                 w.cored_mut().on = u8::try_from(k).ok();
                 let op = Op::Configure(S::sched_control_slot(), time, true);
@@ -17116,6 +17129,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
     println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
+    // The walk is among cores (review finding C-W-1).
+    if only.is_none() {
+        ran_together(25);
+    }
     if only.is_none() && passive && !reserves {
         assert!(
             lent.0 > 0
@@ -17156,7 +17173,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     }
     // (With capabilities the walk spends its steps on those.)
     if only.is_none() && longs && !CAPS_TOO.get() {
-        assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
+        assert!(2 * long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
     }
@@ -17320,6 +17337,7 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         // Counts were left out of a budget's charge.
         assert!(total.uncounted > worlds / 10, "{total:?}");
     }
+    ran_together(20);
 }
 
 /// The walk of every call among three cores with queues, and time in
@@ -17354,6 +17372,7 @@ fn every_call_among_three_cores_meets_deadlines_alike_in_both() {
     }
     println!("{total:?}");
     assert!(total.timed_out > 0 && total.expired > 0, "{total:?}");
+    ran_together(25);
 }
 
 /// A Device taken back with a handler on every vector of every core:
@@ -17925,4 +17944,18 @@ fn long_messages_go_from_buffer_to_buffer_alike_in_both() {
             assert!(refused.contains_key(name), "never refused with {name}");
         }
     }
+}
+
+thread_local! {
+    /// Steps of this test's worlds with cores, and those after which
+    /// two cores or more ran threads (review finding C-W-1).
+    static TOGETHER: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The walk was among cores: after more than `floor` in a thousand
+/// of its steps two cores or more ran threads.
+fn ran_together(floor: u64) {
+    let (steps, two) = TOGETHER.get();
+    println!("steps after which two cores or more ran threads: {two} of {steps}");
+    assert!(two * 1000 > steps * floor, "{two} of {steps}");
 }

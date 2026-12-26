@@ -1318,8 +1318,10 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
   SchedContext.
 - **The lender's deadline.** `lend` leaves the lender's deadline on the core of
   the SchedContext; `lenders_follow`, called where a core takes a thread to
-  run (`take`, and the tests' `dispatch`; `run_thread` in the joined model),
-  moves the lenders' deadlines to that core. Not at `configure_sched_on`: a
+  run (`take`, and the tests' `dispatch`; `run_thread` in the joined model)
+  and at the exit of `run_unsettled` for a calling thread that still runs
+  (the joined model's `follow_here`; C-L-13), moves the lenders' deadlines to
+  that core. Not at `configure_sched_on`: a
   thread whose time is moved runs on where it is (C-S1-2), and a timer on the
   new core that ended a lender's call would take the time from a thread
   another core runs, with no record (C-L-5; the joined model's `RunsStopped`

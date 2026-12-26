@@ -3278,6 +3278,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if again != progress {
                 return Err(JoinError::Internal);
             }
+            self.follow_here(core)?;
             return Ok(outcome);
         }
         // The frames and tables stay until every party has answered,
@@ -3312,6 +3313,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         if again != progress {
             return Err(JoinError::Internal);
         }
+        self.follow_here(core)?;
         self.post(
             core,
             (mappings, placed),
@@ -3320,6 +3322,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             device,
             progress,
         )
+    }
+
+    /// A thread that runs on after its own call may have time lent
+    /// to it in that call (a passive server that answers and meets
+    /// its next caller in the same entry): no core takes it, so the
+    /// lenders' deadlines follow here as they do when a core takes
+    /// a thread (review finding C-L-13). Else such a deadline fires
+    /// on the lender's core and takes the time from a thread that
+    /// another core runs, which nobody tells.
+    fn follow_here(&mut self, core: usize) -> Result<(), JoinError> {
+        let Some(r) = self.running.get(core).copied().flatten() else {
+            return Ok(());
+        };
+        if !Self::runs(&self.caps, r) {
+            return Ok(());
+        }
+        if let Some(sched) = self.caps.sched_of(r.thread) {
+            let on = u8::try_from(core).map_err(|_| JoinError::Internal)?;
+            self.caps
+                .lenders_follow(sched, on)
+                .map_err(|_| JoinError::Internal)?;
+        }
+        Ok(())
     }
 
     /// What the call's record names, given the state the call leaves:

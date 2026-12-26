@@ -1683,6 +1683,15 @@ impl<M: Mem> Kernel<M> {
                 self.set_run(block, None)?;
                 hw.load_root(&self.mem, core, None);
                 self.left_core(r.thread)?;
+            } else if let Some(t) = self.thread_named(r.thread.0, r.thread.1)? {
+                // It runs on, and may have had time lent to it in
+                // this call (a server that answered and met its next
+                // caller): no core takes it, so the lenders' deadlines
+                // follow here, as when a core takes a thread (review
+                // finding C-L-13).
+                if let Some(s) = t.sched(&self.mem, self.keys)? {
+                    self.lenders_follow(s, core)?;
+                }
             }
         }
         // Also after a refused call: this is the core's own hardware

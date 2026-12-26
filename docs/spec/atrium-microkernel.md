@@ -2257,7 +2257,10 @@ are not to be used with app cells.
 - **Deadlines and cores.** A lender's deadline is kept on the timer of the core
   that runs the thread which has the lent time: it is put on the
   SchedContext's core at the lending, and moved (for at most eight lenders)
-  each time a core takes that thread to run. It does not move when
+  each time a core takes that thread to run, and at the end of a call after
+  which the calling thread runs on (review finding C-L-13: a thread on its
+  reserve that receives and meets a caller with time goes on at once on that
+  caller's time, and no core takes it). It does not move when
   `SchedControl.Configure` moves the SchedContext, because the thread runs on
   where it ran until it next leaves that core. So the timer that ends a
   lender's call fires on the core where the server runs on its time, and that
