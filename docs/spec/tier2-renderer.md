@@ -712,7 +712,9 @@ block bound skips the draw (a warning); a fragment shader reading an image
 binding at or past 1,024 is refused when it is registered.
 
 **Several uniform blocks, told apart by set and binding.** A vertex or
-fragment stage may read up to `MAX_STAGE_UNIFORM_BLOCKS` (3) blocks. Its
+fragment stage may read up to `MAX_STAGE_UNIFORM_BLOCKS` (12, Vulkan's
+required `maxPerStageDescriptorUniformBuffers`, which the ICD advertises)
+blocks. Its
 blocks, sorted by `(set, binding)` (`Function::uniform_block_order`), sit
 one `UNIFORM_BLOCK_RANGE` (16 KiB) apart in its `uniforms` argument, from
 offset 0 or from `FS_UNIFORMS_UBO_BASE` beside the table
@@ -723,10 +725,16 @@ own SPIR-V (`Tier2Registry::uniform_blocks`), and copies each block from
 its descriptor's offset, at most its range and 16 KiB, zeros past that or
 where nothing is bound (a warning). Each stage gets only its own blocks: a
 block only the vertex stage reads is not seen by the fragment stage. A
-module reading more than three blocks in one stage is refused when it is
-registered; the arm64 backend's load offsets reach 64 KiB, so it refuses a
-load past that (three blocks beside the table) by name. Compute shaders
-still read one block at offset 0.
+module reading more than twelve blocks in one stage is refused when it is
+registered; the arm64 backend's constant load offsets reach 64 KiB, so it
+refuses a load past that (from the fourth block on) by name. A dynamic
+index into a uniform array is clamped to the array by the frontend, so an
+index past the last block's array reads its last element, never past the
+blocks the host passes. A descriptor table reaching past
+`FS_UNIFORMS_UBO_BASE` beside blocks the shader reads skips the draw (a
+warning), and a `BindDescriptors` body that does not hold the writes it
+counts is ignored whole. Open: compute shaders still read one block at
+offset 0, whatever their set and binding.
 
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,

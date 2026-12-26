@@ -3464,6 +3464,13 @@ fn uniform_block_var(b: &mut rspirv::dr::Builder, block: u32, set: u32, binding:
 /// flat `vec4(frame.tail.x, joints.tail.y, 0, 0)`, with `frame` at set 0
 /// binding 0 and `joints` at set 2 binding 0.
 fn build_two_set_vs() -> Vec<u8> {
+    build_two_set_vs_with(false)
+}
+
+/// [`build_two_set_vs`], or with `far` its set 2 block is
+/// `uniform Joints { vec4 m[1024]; }` (exactly 16 KiB, the last block) and
+/// the second lane is `m[gl_VertexIndex + 100000].y`.
+fn build_two_set_vs_with(far: bool) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::dr::Operand;
     use rspirv::spirv::{
@@ -3485,7 +3492,15 @@ fn build_two_set_vs() -> Vec<u8> {
     b.decorate(per_vertex, Decoration::Block, vec![]);
     let block = declare_two_vec4_block(&mut b, v4);
     let frame = uniform_block_var(&mut b, block, 0, 0);
-    let joints = uniform_block_var(&mut b, block, 2, 0);
+    let u32t = b.type_int(32, 0);
+    let c1024 = b.constant_bit32(u32t, 1024);
+    let arr = b.type_array(v4, c1024);
+    b.decorate(arr, Decoration::ArrayStride, vec![Operand::LiteralBit32(16)]);
+    let joints_block = b.type_struct(vec![arr]);
+    b.member_decorate(joints_block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.decorate(joints_block, Decoration::Block, vec![]);
+    let joints = uniform_block_var(&mut b, if far { joints_block } else { block }, 2, 0);
+    let c_far = b.constant_bit32(i32t, 100_000);
     let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
     let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
     let ptr_uni_f32 = b.type_pointer(None, StorageClass::Uniform, f32t);
@@ -3519,7 +3534,12 @@ fn build_two_set_vs() -> Vec<u8> {
     b.store(dst, pos, None, vec![]).unwrap();
     let px = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c0i]).unwrap();
     let fx = b.load(f32t, None, px, None, vec![]).unwrap();
-    let py = b.access_chain(ptr_uni_f32, None, joints, vec![c1i, c1i]).unwrap();
+    let py = if far {
+        let i = b.i_add(i32t, None, idx, c_far).unwrap();
+        b.access_chain(ptr_uni_f32, None, joints, vec![c0i, i, c1i]).unwrap()
+    } else {
+        b.access_chain(ptr_uni_f32, None, joints, vec![c1i, c1i]).unwrap()
+    };
     let jy = b.load(f32t, None, py, None, vec![]).unwrap();
     let v = b.composite_construct(v4, None, vec![fx, jy, c0f, c0f]).unwrap();
     b.store(out, v, None, vec![]).unwrap();
@@ -3656,4 +3676,128 @@ fn tier2_backend_uniform_blocks_are_told_apart_by_set() {
                 "table {table}: colour at ({x},{y}) is {got:?}, want (1.5, 20, 3.5, 4.5)");
         }
     }
+}
+
+/// A dynamic index past a uniform array in the last block a stage reads
+/// (`m[gl_VertexIndex + 100000]` of `vec4 m[1024]`, set 2) reads the
+/// array's last element, as GLSL's robust access clamps it, never past the
+/// blocks the host passes.
+#[test]
+fn tier2_backend_a_uniform_index_past_its_array_reads_in_bounds() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_two_set_vs_with(true)).expect("vs");
+    let fs_id = registry.register(&build_two_set_fs(false)).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF611);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF612);
+    let frame_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF613);
+    let joints_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF614);
+    backend.image_created(image_id, 8, 8);
+    backend.set_image_format(image_id, R32G32B32A32_SFLOAT);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    let mut frame = vec![0u8; 80];
+    for (k, f) in [1.5f32, 2.5, 3.5, 4.5].iter().enumerate() {
+        frame[64 + k * 4..68 + k * 4].copy_from_slice(&f.to_le_bytes());
+    }
+    backend.buffer_created(frame_buf, 80);
+    backend.buffer_write_bytes(frame_buf, 0, &frame).unwrap();
+    let mut joints = vec![0u8; 16384];
+    joints[1023 * 16 + 4..1023 * 16 + 8].copy_from_slice(&7.0f32.to_le_bytes());
+    backend.buffer_created(joints_buf, joints.len() as u64);
+    backend.buffer_write_bytes(joints_buf, 0, &joints).unwrap();
+
+    let bind = |set: u32, buf: ResourceId| {
+        let mut d = Vec::new();
+        for w in [set, 1, 0, 6, buf.raw(), 0, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        d.extend_from_slice(&0u64.to_le_bytes());
+        d.extend_from_slice(&u64::MAX.to_le_bytes());
+        d
+    };
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push(FrameOp::BindDescriptors, &bind(0, frame_buf)).unwrap();
+    fb.push(FrameOp::BindDescriptors, &bind(2, joints_buf)).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF615), 1, fb.as_bytes());
+
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    let px = backend.read_image_pixels(image_id).unwrap();
+    let want: Vec<u32> = [1.5f32, 7.0, 3.5, 4.5].iter().map(|f| f.to_bits()).collect();
+    for (x, y) in [(0, 0), (5, 3), (7, 7)] {
+        assert_eq!(texel_words(&px, 16, 8, x, y), want, "colour at ({x},{y})");
+    }
+}
+
+/// A `BindDescriptors` whose body is shorter than the writes it counts is
+/// ignored whole: no write of it lands, and the blocks bound before it
+/// stay.
+#[test]
+fn tier2_backend_a_short_bind_descriptors_is_ignored_whole() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_two_set_vs()).expect("vs");
+    let fs_id = registry.register(&build_two_set_fs(false)).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF621);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF622);
+    let good = ResourceId::new(IdNamespace::IcdRuntime, 0xF623);
+    let bad = ResourceId::new(IdNamespace::IcdRuntime, 0xF624);
+    backend.image_created(image_id, 8, 8);
+    backend.set_image_format(image_id, R32G32B32A32_SFLOAT);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    let tail = |v: f32| -> Vec<u8> {
+        let mut bytes = vec![0u8; 80];
+        for k in 0..4 { bytes[64 + k * 4..68 + k * 4].copy_from_slice(&v.to_le_bytes()); }
+        bytes
+    };
+    for (id, v) in [(good, 1.0f32), (bad, 9.0)] {
+        backend.buffer_created(id, 80);
+        backend.buffer_write_bytes(id, 0, &tail(v)).unwrap();
+    }
+    // Two writes counted, one and a half present: binding 0 = `bad`.
+    let body = |set: u32, buf: ResourceId, count: u32, cut: usize| {
+        let mut d = Vec::new();
+        for w in [set, count, 0, 6, buf.raw(), 0, 0] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        d.extend_from_slice(&0u64.to_le_bytes());
+        d.extend_from_slice(&u64::MAX.to_le_bytes());
+        d.extend(std::iter::repeat_n(0u8, cut));
+        d
+    };
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push(FrameOp::BindDescriptors, &body(0, good, 1, 0)).unwrap();
+    fb.push(FrameOp::BindDescriptors, &body(2, good, 1, 0)).unwrap();
+    fb.push(FrameOp::BindDescriptors, &body(0, bad, 2, 18)).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF625), 1, fb.as_bytes());
+
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    let px = backend.read_image_pixels(image_id).unwrap();
+    assert_eq!(texel_words(&px, 16, 8, 3, 3), vec![1.0f32.to_bits(); 4],
+        "a write of the short body landed");
 }

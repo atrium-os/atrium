@@ -870,6 +870,10 @@ const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 /// 5×4 + 2×8 = 36 bytes.  (The ICD's own comment says "32 B"
 /// -- that is stale; the real layout is 36.)
 const BIND_DESCRIPTORS_WRITE_BYTES: usize = 36;
+// The parsers read up to the range field at bytes 28..36 of a write, and
+// the frame's own decoder checks a body against this size.
+const _: () = assert!(BIND_DESCRIPTORS_WRITE_BYTES >= 36
+    && BIND_DESCRIPTORS_WRITE_BYTES == aqueduct_gpu::frame::DescriptorWrite::SIZE);
 
 const MAX_TIER2_COMPUTE_INVOCATIONS: u64 = 1 << 24;
 
@@ -1572,6 +1576,11 @@ impl Tier2Backend {
                     }
                     Err(e) => log::warn!("malformed BindIndexBuf: {e}"),
                 },
+                FrameOp::BindDescriptors
+                    if aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(body).is_err() =>
+                {
+                    log::warn!("malformed BindDescriptors of {} bytes; ignored", body.len());
+                }
                 FrameOp::BindDescriptors => {
                     // Replace set-0 bindings when descriptor set 0 is bound so
                     // an earlier draw's sampler/UBO/SSBO bindings never leak
@@ -2259,7 +2268,9 @@ impl Tier2Backend {
                     );
                 }
             }
-            place_fs_uniform_block(&mut buf, &fs_uniform_blocks, target_id);
+            if !place_fs_uniform_block(&mut buf, &fs_uniform_blocks, target_id) {
+                return None;
+            }
             uniforms_buf = buf;
         } else if fs_derivatives || table.is_some() {
             // No textures, and the FS calls `atrium_deriv` (loaded
@@ -2287,7 +2298,9 @@ impl Tier2Backend {
                     atrium_spv_runtime::atrium_deriv,
                 );
             }
-            place_fs_uniform_block(&mut buf, &fs_uniform_blocks, target_id);
+            if !place_fs_uniform_block(&mut buf, &fs_uniform_blocks, target_id) {
+                return None;
+            }
             uniforms_buf = buf;
         } else if !fs_uniform_blocks.is_empty() {
             // UBO-only path: the FS's blocks from offset 0.
@@ -3866,6 +3879,11 @@ impl Tier2Backend {
                         pad_push_constants(&mut state.push_constants);
                     }
                 }
+                FrameOp::BindDescriptors
+                    if aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(body).is_err() =>
+                {
+                    log::warn!("malformed BindDescriptors of {} bytes; ignored", body.len());
+                }
                 FrameOp::BindDescriptors => {
                     // Storage-image descriptor writes feed the
                     // compute image table.  vkCmdBindDescriptorSets
@@ -5181,21 +5199,22 @@ const FS_UNIFORM_BLOCK_RANGE: usize = atrium_spv_ir::UNIFORM_BLOCK_RANGE as usiz
 /// past that base (zeros beyond the bound bytes), because uniform loads
 /// are not bounded against the buffer: an unbound or short block reads
 /// zeros, never past the allocation.  A table with more slots than fit
-/// below the base keeps no uniform block (and says so).
-fn place_fs_uniform_block(table: &mut Vec<u8>, ubo: &[u8], target_id: ResourceId) {
+/// below the base, beside blocks the shader reads, refuses the draw
+/// (false).
+#[must_use]
+fn place_fs_uniform_block(table: &mut Vec<u8>, ubo: &[u8], target_id: ResourceId) -> bool {
     let base = atrium_spv_ir::FS_UNIFORMS_UBO_BASE as usize;
-    let fits = table.len() <= base;
-    if !fits && !ubo.is_empty() {
+    if table.len() > base && !ubo.is_empty() {
         log::warn!("Draw target={target_id}: descriptor table of {} bytes leaves no \
-                    room for the uniform block at {base}", table.len());
+                    room for the uniform blocks at {base}; draw skipped", table.len());
+        return false;
     }
     let end = base + ubo.len().max(FS_UNIFORM_BLOCK_RANGE);
     if table.len() < end {
         table.resize(end, 0);
     }
-    if fits {
-        table[base..base + ubo.len()].copy_from_slice(ubo);
-    }
+    table[base..base + ubo.len()].copy_from_slice(ubo);
+    true
 }
 
 /// The clear words of a `BeginRenderPass` body: the extended body's raw

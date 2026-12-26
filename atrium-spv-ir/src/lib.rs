@@ -2768,11 +2768,13 @@ pub fn validate_function_blocks(
 /// this many bytes (zero past the bound buffer).
 pub const UNIFORM_BLOCK_RANGE: u32 = 16384;
 
-/// Uniform blocks one vertex or fragment stage may read on the CPU tiers.
-/// Each takes [`UNIFORM_BLOCK_RANGE`] bytes of the stage's `uniforms`
-/// argument ([`Function::uniform_block_offset`]), and the arm64 backend's
-/// load offsets reach 64 KiB past the argument.
-pub const MAX_STAGE_UNIFORM_BLOCKS: u32 = 3;
+/// Uniform blocks one vertex or fragment stage may read on the CPU tiers:
+/// Vulkan's required minimum of `maxPerStageDescriptorUniformBuffers`. Each
+/// takes [`UNIFORM_BLOCK_RANGE`] bytes of the stage's `uniforms` argument
+/// ([`Function::uniform_block_offset`]). The arm64 backend's constant load
+/// offsets reach 64 KiB past the argument, and it refuses a load past that
+/// by name.
+pub const MAX_STAGE_UNIFORM_BLOCKS: u32 = 12;
 
 /// Bytes of the push-constant block a shader may reach (Vulkan's
 /// `maxPushConstantsSize`, as the ICD advertises it); bounded the same way
