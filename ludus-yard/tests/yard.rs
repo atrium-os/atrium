@@ -159,7 +159,17 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
     }
     for hash in &index.textures {
         let blob = blob(hash);
-        device += word(&blob, 12) * word(&blob, 16) * 4;
+        // Every material of the yard has a finish, and a finish's image
+        // is held with its smaller levels: each half the one before,
+        // down to one texel.
+        let (mut w, mut h) = (word(&blob, 12), word(&blob, 16));
+        loop {
+            device += w * h * 4;
+            if w <= 1 && h <= 1 {
+                break;
+            }
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        }
     }
     // A finish's numbers are sixty-four bytes, held once however many
     // materials have the same ones.

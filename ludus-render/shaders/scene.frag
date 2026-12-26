@@ -123,6 +123,19 @@ layout(location = 0) out vec4 colour;
 layout(location = 2) out uvec2 visibility;
 // The colour again as it is shown: clamped, sRGB-encoded, opaque.
 layout(location = 1) out vec4 shown;
+#ifdef FINISH
+// A finish's texture read at the level its footprint asks for: the
+// base-two logarithm of the longer of the two changes of the coordinates
+// to the next pixel, counted in the image's texels; the image itself
+// where that is under one texel or no number (`Levels::level` in the
+// reference). The sampler holds the level to those the image has.
+vec4 levelled(sampler2D image, vec2 st, vec2 sx, vec2 sy) {
+    vec2 size = vec2(textureSize(image, 0));
+    float texels = max(length(sx * size), length(sy * size));
+    return textureLod(image, st, texels > 1.0 ? log2(texels) : 0.0);
+}
+
+#endif
 void main() {
     // The triangle's own normal, turned to face the eye: surfaces have two
     // sides.
@@ -170,8 +183,11 @@ void main() {
     id += instance;
 #endif
 #ifdef FINISH
-    vec3 colour_here = reflectance * textureLod(base, st, 0.0).rgb;
-    vec4 measured = textureLod(measures, st, 0.0);
+    // How the coordinates change to the next pixel across and down.
+    vec2 sx = dFdx(st);
+    vec2 sy = dFdy(st);
+    vec3 colour_here = reflectance * levelled(base, st, sx, sy).rgb;
+    vec4 measured = levelled(measures, st, sx, sy);
     float metallic = m.numbers.x * measured.b;
     float roughness = m.numbers.y * measured.g;
     if (m.emissive.w > 0.0) {
@@ -180,8 +196,6 @@ void main() {
         // that explains both changes (`mapped_normal` in the reference).
         vec3 px = dFdx(rel);
         vec3 py = dFdy(rel);
-        vec2 sx = dFdx(st);
-        vec2 sy = dFdy(st);
         float det = sx.x * sy.y - sy.x * sx.y;
         vec3 along = (px * sy.y - py * sx.y) / det;
         vec3 down = (py * sx.x - px * sy.x) / det;
@@ -199,7 +213,7 @@ void main() {
             if (dot(b, down) > 0.0) {
                 b = -b;
             }
-            vec3 bump = textureLod(bumps, st, 0.0).xyz * 2.0 - 1.0;
+            vec3 bump = levelled(bumps, st, sx, sy).xyz * 2.0 - 1.0;
             vec3 turned = t * (bump.x * m.numbers.z) + b * (bump.y * m.numbers.z) + n * bump.z;
             float turned_len = length(turned);
             if (turned_len > 1e-6 && turned_len < 1e6) {
@@ -208,11 +222,11 @@ void main() {
         }
     }
     vec3 to_eye = -normalize(rel);
-    float open = 1.0 + m.numbers.w * (textureLod(opening, st, 0.0).r - 1.0);
+    float open = 1.0 + m.numbers.w * (levelled(opening, st, sx, sy).r - 1.0);
     vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
     // The frame's sun is already divided by pi, for the plain surface.
     sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
-    sent += m.emissive.rgb * textureLod(glow, st, 0.0).rgb;
+    sent += m.emissive.rgb * levelled(glow, st, sx, sy).rgb;
     vec4 lit = vec4(sent, 1.0);
 #elif defined(SURFACE)
     vec4 lit = vec4(surface(Surface(reflectance * textureLod(base, st, 0.0).rgb, n, st, light), o.own), 1.0);

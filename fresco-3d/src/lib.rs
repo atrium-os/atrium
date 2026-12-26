@@ -18,7 +18,7 @@ pub use emitter::{
     MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
 };
 pub use stage::{admit as admit_stage, Stage, MAX_STAGE_BYTES, MAX_STAGE_WORK, STAGE_INTERFACE, STAGE_OWN_BYTES};
-pub use render::{frame_at, primary_at, shaded_as, shaded_at, SurfaceInputs, HEIGHT, MAX_EXTENT, WIDTH};
+pub use render::{frame_at, primary_at, shaded_as, shaded_at, shaded_without_levels, SurfaceInputs, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
@@ -661,9 +661,123 @@ impl Texture {
     }
 
     fn blended(&self, uv: [f32; 2], decode: fn(u8) -> f32) -> [f32; 4] {
-        let (w, h) = (self.width as usize, self.height as usize);
-        let x = uv[0] * self.width as f32 - 0.5;
-        let y = uv[1] * self.height as f32 - 0.5;
+        blended(self.width, self.height, &self.rgba, uv, decode)
+    }
+
+    /// The image and its smaller levels, for one reading of it: each
+    /// level half the one before in width and in height, rounded down
+    /// and no less than one, to a single texel. A texel of a level is the
+    /// mean of the two by two texels under it in the level before (the
+    /// last row or column of an odd side is left out, and a side of one
+    /// is read twice). Colour is averaged as light and encoded again;
+    /// plain numbers and alpha are averaged as they are; each mean is
+    /// rounded to the nearest byte. Every renderer of a scene holds these
+    /// same bytes, so a file names level zero and nothing else.
+    pub fn levels(&self, plain: bool) -> Levels {
+        let light: [f32; 256] = std::array::from_fn(|byte| srgb_to_linear(byte as u8));
+        let mut levels = vec![(self.width, self.height, self.rgba.clone())];
+        while let Some((w, h, below)) = levels.last() {
+            let (w, h) = (*w as usize, *h as usize);
+            if w <= 1 && h <= 1 {
+                break;
+            }
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let mut next = Vec::with_capacity(nw * nh * 4);
+            for j in 0..nh {
+                for i in 0..nw {
+                    for c in 0..4 {
+                        let mut sum = 0.0f32;
+                        for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let (x, y) = ((2 * i + di).min(w - 1), (2 * j + dj).min(h - 1));
+                            let byte = below.get((y * w + x) * 4 + c).copied().unwrap_or(0);
+                            sum += if plain || c == 3 { f32::from(byte) / 255.0 } else { light[usize::from(byte)] };
+                        }
+                        let mean = sum / 4.0;
+                        let encoded = if plain || c == 3 { mean } else { linear_to_srgb(mean) };
+                        next.push((encoded * 255.0).round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            levels.push((nw as u32, nh as u32, next));
+        }
+        Levels { plain, levels }
+    }
+}
+
+/// A texture's levels for one reading ([`Texture::levels`]).
+#[derive(Clone, Debug)]
+pub struct Levels {
+    plain: bool,
+    /// Width, height and texels of each level, the image itself first.
+    pub levels: Vec<(u32, u32, Vec<u8>)>,
+}
+
+impl Levels {
+    /// The level a surface reads where its texture coordinates change by
+    /// `across` from one pixel to the next along the screen's width and
+    /// by `down` along its height: the base-two logarithm of the longer
+    /// of the two changes, counted in texels of level zero; zero where
+    /// that is under one texel or no number, and no more than the last
+    /// level.
+    pub fn level(&self, across: [f32; 2], down: [f32; 2]) -> f32 {
+        let Some((w, h, _)) = self.levels.first() else { return 0.0 };
+        let (w, h) = (*w as f32, *h as f32);
+        let long = |d: [f32; 2]| ((d[0] * w) * (d[0] * w) + (d[1] * h) * (d[1] * h)).sqrt();
+        let texels = long(across).max(long(down));
+        if !(texels > 1.0) {
+            return 0.0;
+        }
+        texels.log2().min((self.levels.len() - 1) as f32)
+    }
+
+    /// The reading at a UV and a level: each of the two levels the level
+    /// lies between blended between its four nearest texels as
+    /// [`Texture::sample`] blends, then the two by how far the level is
+    /// from the first. Colour comes back as light, numbers as they are.
+    pub fn sample(&self, uv: [f32; 2], level: f32) -> [f32; 4] {
+        let last = self.levels.len().saturating_sub(1);
+        let level = if level.is_finite() { level.clamp(0.0, last as f32) } else { 0.0 };
+        let low = (level.floor() as usize).min(last);
+        let part = level - low as f32;
+        let decode: fn(u8) -> f32 = if self.plain { |byte| f32::from(byte) / 255.0 } else { srgb_to_linear };
+        let at = |n: usize| match self.levels.get(n) {
+            Some((w, h, rgba)) => {
+                let mut texel = blended(*w, *h, rgba, uv, decode);
+                // Alpha is no colour in either reading.
+                if !self.plain {
+                    texel[3] = blended(*w, *h, rgba, uv, |byte| f32::from(byte) / 255.0)[3];
+                }
+                texel
+            }
+            None => [0.0; 4],
+        };
+        let a = at(low);
+        if part <= 0.0 || low == last {
+            return a;
+        }
+        let b = at(low + 1);
+        std::array::from_fn(|k| a[k] * (1.0 - part) + b[k] * part)
+    }
+}
+
+/// The sRGB transfer function the other way: from light to its encoding.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// The four nearest texels of an image at a UV, each decoded, blended by
+/// distance: the image repeats and texel centres sit at half-texel
+/// offsets.
+fn blended(width: u32, height: u32, rgba: &[u8], uv: [f32; 2], decode: fn(u8) -> f32) -> [f32; 4] {
+    {
+        let (w, h) = (width as usize, height as usize);
+        let x = uv[0] * width as f32 - 0.5;
+        let y = uv[1] * height as f32 - 0.5;
         if !x.is_finite() || !y.is_finite() {
             return [0.; 4];
         }
@@ -672,7 +786,7 @@ impl Texture {
         let wrap = |i: f32, n: usize| (i as i64).rem_euclid(n as i64) as usize;
         let texel = |i: usize, j: usize| -> [f32; 4] {
             let at = (j * w + i) * 4;
-            std::array::from_fn(|c| decode(self.rgba.get(at + c).copied().unwrap_or(0)))
+            std::array::from_fn(|c| decode(rgba.get(at + c).copied().unwrap_or(0)))
         };
         let (i0, i1) = (wrap(x0, w), wrap(x0 + 1., w));
         let (j0, j1) = (wrap(y0, h), wrap(y0 + 1., h));
@@ -3928,6 +4042,58 @@ mod geometry_tests {
         payload.extend_from_slice(&[255; 4]);
         s.data(&payload).unwrap();
         refuse(&mut s, "unsupported");
+    }
+
+    #[test]
+    fn a_textures_levels_are_halves_averaged_by_its_reading_and_read_between_by_their_footprint() {
+        // Five by three: black and white columns, alpha falling.
+        let mut rgba = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..5u8 {
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                rgba.extend_from_slice(&[v, v, 100, 255 - 60 * y]);
+            }
+        }
+        let texture = Texture { width: 5, height: 3, rgba, asset: [0; 32] };
+        let (plain, colour) = (texture.levels(true), texture.levels(false));
+        let sizes = |l: &Levels| l.levels.iter().map(|(w, h, t)| (*w, *h, t.len())).collect::<Vec<_>>();
+        assert_eq!(sizes(&plain), [(5, 3, 60), (2, 1, 8), (1, 1, 4)]);
+        assert_eq!(sizes(&colour), sizes(&plain));
+        assert_eq!(plain.levels[0].2, texture.rgba);
+        // A black and a white texel, twice: the mean of the numbers is a
+        // half, 128; the mean of the light is a half, which encodes as
+        // 188. Blue is flat either way; alpha is averaged plainly in both.
+        assert_eq!(plain.levels[1].2[..4], [128, 128, 100, 225]);
+        assert_eq!(colour.levels[1].2[..4], [188, 188, 100, 225]);
+        // The last column and row are left out of the level above.
+        assert_eq!(plain.levels[1].2[4..], [128, 128, 100, 225]);
+        assert_eq!(colour.levels[2].2, [188, 188, 100, 225]);
+
+        // One texel a pixel and less: level zero. Four texels: level two,
+        // no more than the last. The longer of the two changes counts.
+        assert_eq!(plain.level([0.2, 0.0], [0.0, 1.0 / 3.0]), 0.0);
+        assert_eq!(plain.level([0.01, 0.0], [0.0, 0.01]), 0.0);
+        assert!((plain.level([0.4, 0.0], [0.0, 0.1]) - 1.0).abs() < 1e-6);
+        assert!((plain.level([0.1, 0.0], [0.0, 0.5]) - 0.5849625).abs() < 1e-5);
+        assert_eq!(plain.level([8.0, 0.0], [0.0, 0.0]), 2.0);
+        assert_eq!(plain.level([f32::NAN, 0.0], [0.0, 0.0]), 0.0);
+        assert_eq!(plain.level([f32::INFINITY, 0.0], [0.0, 0.0]), 2.0);
+
+        // Level zero is the image as it was always read; between two
+        // levels the two readings are blended by the level's part.
+        let uv = [0.3, 0.5];
+        assert_eq!(plain.sample(uv, 0.0), texture.sample_plain(uv));
+        let [r, g, b] = texture.sample(uv);
+        assert_eq!(colour.sample(uv, 0.0)[..3], [r, g, b]);
+        let (zero, one, two) = (plain.sample(uv, 0.0), plain.sample(uv, 1.0), plain.sample(uv, 2.0));
+        assert!((one[0] - 128.0 / 255.0).abs() < 1e-6 && (two[0] - 128.0 / 255.0).abs() < 1e-6);
+        let between = plain.sample(uv, 0.25);
+        for k in 0..4 {
+            assert!((between[k] - (0.75 * zero[k] + 0.25 * one[k])).abs() < 1e-6);
+        }
+        assert_eq!(plain.sample(uv, 9.0), two);
+        assert_eq!(plain.sample(uv, f32::NAN), zero);
+        assert_eq!(plain.sample(uv, -1.0), zero);
     }
 
     #[test]

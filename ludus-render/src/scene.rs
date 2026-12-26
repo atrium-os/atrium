@@ -117,6 +117,16 @@ const SHADOW_CONSTANTS: u32 = 64;
 const MAX_STAGE_PIPELINES: usize = 64;
 const PARTICLE_CONSTANTS: u32 = 80;
 
+/// How a scene's texture is held on the device.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Reading {
+    /// The image alone, read as colour: what a plain material samples.
+    Colour,
+    /// The image and its smaller levels, read as colour or, `plain`, as
+    /// numbers: what a finish samples.
+    Levels { plain: bool },
+}
+
 /// What drawing particles needs of the device, made when a scene first
 /// has an emitter: a device that cannot blend still draws every scene
 /// without one.
@@ -238,8 +248,7 @@ pub struct Renderer<D: Device> {
     sprayed: HashMap<u32, HeldRows>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
-    /// The second part of the key: read as plain numbers, not as colour.
-    textures: HashMap<(usize, bool), (Arc<Texture>, TextureId, u64)>,
+    textures: HashMap<(usize, Reading), (Arc<Texture>, TextureId, u64)>,
     /// The stages a finish's pipelines are made of when a scene first has
     /// one: the scene's vertex stage for a batch and under a skin, then
     /// the two finish fragment stages.
@@ -1038,19 +1047,25 @@ impl<D: Device> Renderer<D> {
 
     /// The device's copy of a scene's texture, made when first seen.
     fn texture(&mut self, texture: &Arc<Texture>, uploaded: &mut u64) -> Result<TextureId> {
-        self.texture_as(texture, false, uploaded)
+        self.texture_as(texture, Reading::Colour, uploaded)
     }
 
-    /// A scene's texture on the device, read as colour or, `plain`, as
-    /// the numbers its bytes are. One image may be held both ways.
-    fn texture_as(&mut self, texture: &Arc<Texture>, plain: bool, uploaded: &mut u64) -> Result<TextureId> {
-        let key = (Arc::as_ptr(texture) as usize, plain);
+    /// A scene's texture on the device, held one way. One image may be
+    /// held in each way at once.
+    fn texture_as(&mut self, texture: &Arc<Texture>, held: Reading, uploaded: &mut u64) -> Result<TextureId> {
+        let key = (Arc::as_ptr(texture) as usize, held);
         if !self.textures.contains_key(&key) {
-            *uploaded += texture.rgba.len() as u64;
-            let id = if plain {
-                self.device.create_texture_plain(texture.width, texture.height, &texture.rgba)?
-            } else {
-                self.device.create_texture(texture.width, texture.height, &texture.rgba)?
+            let id = match held {
+                Reading::Colour => {
+                    *uploaded += texture.rgba.len() as u64;
+                    self.device.create_texture(texture.width, texture.height, &texture.rgba)?
+                }
+                Reading::Levels { plain } => {
+                    let levels = texture.levels(plain);
+                    let levels: Vec<_> = levels.levels.iter().map(|(w, h, texels)| (*w, *h, texels.as_slice())).collect();
+                    *uploaded += levels.iter().map(|(_, _, texels)| texels.len() as u64).sum::<u64>();
+                    self.device.create_texture_levels(plain, &levels)?
+                }
             };
             self.textures.insert(key, (texture.clone(), id, 0));
         }
@@ -1108,7 +1123,7 @@ impl<D: Device> Renderer<D> {
         ];
         for (slot, (texture, plain)) in members.iter_mut().zip(named) {
             if let Some(texture) = texture {
-                *slot = Some(self.texture_as(texture, plain, uploaded)?);
+                *slot = Some(self.texture_as(texture, Reading::Levels { plain }, uploaded)?);
             }
         }
         let group = match self.groups.get_mut(&members) {
@@ -1325,9 +1340,11 @@ impl<D: Device> Renderer<D> {
                     bounds,
                     reflectance,
                 ));
+                // A finish holds its base colour with its other textures,
+                // levels and all, and reads nothing through this one.
                 textured.push(match &placement.texture {
-                    None => None,
-                    Some(texture) => Some(self.texture(texture, &mut uploaded)?),
+                    Some(texture) if placement.finish.is_none() => Some(self.texture(texture, &mut uploaded)?),
+                    _ => None,
                 });
             }
 

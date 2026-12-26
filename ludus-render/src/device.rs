@@ -228,6 +228,14 @@ pub trait Device {
     fn create_texture_plain(&mut self, _width: u32, _height: u32, _rgba: &[u8]) -> Result<TextureId> {
         Err(Error::Unsupported("textures of plain numbers"))
     }
+    /// An image and its smaller levels, the image first: each level half
+    /// the one before in width and in height, rounded down and no less
+    /// than one, with its width, its height and its texels as
+    /// [`Device::create_texture`] takes them; read as colour or, `plain`,
+    /// as numbers. A shader reads the level it names, blended between two.
+    fn create_texture_levels(&mut self, _plain: bool, _levels: &[(u32, u32, &[u8])]) -> Result<TextureId> {
+        Err(Error::Unsupported("textures with levels"))
+    }
     /// The five textures of one finish, for a draw to name as its
     /// texture: the base colour, the measures, the normal, the occlusion
     /// and the glow; white where `None`. The second, third and fourth are

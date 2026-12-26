@@ -2536,11 +2536,10 @@ where the normal map that needs them arrives.
     input undefined. The tests now give the normal, and the renderer's
     own scene pipelines always name it.
 
-### 9.24 M5.1, step 2 as built so far: a material with a finish
+### 9.24 M5.1, step 2 as built: a material with a finish
 
-Not on main; in review. What is built is the contract, the reference
-the device renderer, the cooker and the game API; texture levels
-follow.
+Not on main; in review. Built: the contract, the reference, the device
+renderer, the cooker, the game API and texture levels.
 
 - **The record.** `FINISH` (`0x101a`, `FinishParams`) is a material of
   glTF's metallic-roughness model: base colour and its texture, metal
@@ -2623,6 +2622,42 @@ follow.
   a level whose ball is polished metal plays the same picture as the
   finish set by hand (0 pixels differ) and not the plain material's
   (484 differ).
+- **Texture levels.** A departure from §9.22, which put levels in the
+  cooked texture: a file names the image alone, and the levels are
+  made from it by a published rule (`Texture::levels`), so no file can
+  carry a level that is not its image's, the cooked format and its
+  readers stay as they are, and every renderer of a scene holds the
+  same texels. The rule: each level is half the one before in width
+  and in height, rounded down and no less than one, down to a single
+  texel; a texel is the mean of the two by two under it (the last row
+  or column of an odd side is left out); colour is averaged as light
+  and encoded again, plain numbers and alpha as they are, each mean
+  rounded to the nearest byte. An image held in both readings has a
+  set of levels for each. Only a finish reads levels: a plain
+  material, a stage and a particle read the image alone as before, so
+  no earlier picture moves. The level read (`Levels::level`) is the
+  base-two logarithm of the longer of the two changes of the texture
+  coordinates to the next pixel, across the screen and down it,
+  counted in the image's texels; zero under one texel; no more than
+  the last level; and a reading between two levels is each level's
+  four-texel blend, blended by the level's part. The shader takes the
+  two changes from the screen derivatives and names the level itself
+  (`textureLod`), leaving nothing to a device's own choice of level;
+  the reference takes them from the pixel's partners in its two by two
+  block, on the triangle's plane, which is what a derivative is. There
+  is no anisotropic reading: a floor seen along itself blurs across as
+  well as along. Cost: a third more texture memory for a finish's
+  images, counted in the bytes a frame reports as sent, and the levels
+  are computed by the worker when the image is first drawn (a 4,096
+  texel square is some tenths of a second; cooking them is the
+  remedy if that shows in a load). `Device::create_texture_levels`
+  refuses levels that are not the image's halves, more than halve the
+  longer side to one, or of the wrong length. On llvmpipe a wall and a
+  floor under images 256 texels a side, four across each card, with
+  every texture of a finish alternating texel by texel: 312,016
+  pixels compared, 0 differ; against a reference that reads the images
+  alone 304,297 differ (the reference itself differs from that one in
+  304,154), so the picture is the levels'.
 - **Not held to the formula:** the path tracer (`frame_at`, the picture
   of a worker without a device) traces a finish as the plain surface of
   its base colour.

@@ -107,15 +107,24 @@ fn placed<'a>(snapshot: &'a Snapshot, tri: &Triangle) -> Option<&'a crate::Geome
     (tri.placement as usize).checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i))
 }
 
+/// The texture coordinates of `tri` at the point `p` of its plane (zero
+/// for a triangle with no area).
+fn coordinates(tri: &Triangle, p: V) -> [f32; 2] {
+    let Some((b1, b2)) = within(tri, p) else { return [0.; 2] };
+    let [uv0, uv1, uv2] = tri.uv;
+    [
+        uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
+        uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
+    ]
+}
+
 /// The reflectance of `tri` at `p`, and the texture coordinates there
 /// (zero for a triangle with none).
 fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
-    let Some((b1, b2)) = within(tri, p) else { return (tri.r, [0.; 2]) };
-    let [uv0, uv1, uv2] = tri.uv;
-    let uv = [
-        uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
-        uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
-    ];
+    if within(tri, p).is_none() {
+        return (tri.r, [0.; 2]);
+    }
+    let uv = coordinates(tri, p);
     match placed(snapshot, tri).and_then(|placed| placed.texture.as_ref()) {
         Some(texture) => (mul(tri.r, texture.sample(uv)), uv),
         None => (tri.r, uv),
@@ -140,7 +149,7 @@ pub const TEXTURE_FRAME: f32 = 1e-2;
 /// are no pair ([`TEXTURE_FRAME`]), or the result is no direction. A fragment stage
 /// finds the same two directions from how position and coordinates
 /// change across the screen, and holds them to the same test.
-fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2]) -> V {
+fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2], read: &Read<'_>) -> V {
     let Some(texture) = &finish.normal else { return n };
     let [uv0, uv1, uv2] = tri.uv;
     let (du1, dv1, du2, dv2) = (uv1[0] - uv0[0], uv1[1] - uv0[1], uv2[0] - uv0[0], uv2[1] - uv0[1]);
@@ -168,7 +177,7 @@ fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2]) -> 
     let t = scale(t, 1. / long);
     let b = cross(n, t);
     let b = if dot(b, down) > 0. { scale(b, -1.) } else { b };
-    let [x, y, z, _] = texture.sample_plain(uv);
+    let [x, y, z, _] = read.at(texture, true, uv);
     let (x, y, z) = ((x * 2. - 1.) * finish.normal_scale, (y * 2. - 1.) * finish.normal_scale, z * 2. - 1.);
     let turned = add(add(scale(t, x), scale(b, y)), scale(n, z));
     let long = dot(turned, turned).sqrt();
@@ -178,13 +187,41 @@ fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2]) -> 
     scale(turned, 1. / long)
 }
 
+/// How a finish's textures are read at one pixel: at the level its
+/// footprint asks for ([`crate::Levels::level`]), from levels made once
+/// a frame for each texture and reading.
+struct Read<'a> {
+    levels: &'a std::cell::RefCell<std::collections::HashMap<(usize, bool), std::rc::Rc<crate::Levels>>>,
+    /// How the texture coordinates change to the next pixel across the
+    /// screen and to the next down it.
+    across: [f32; 2],
+    down: [f32; 2],
+}
+
+impl Read<'_> {
+    fn at(&self, texture: &std::sync::Arc<crate::Texture>, plain: bool, uv: [f32; 2]) -> [f32; 4] {
+        let key = (std::sync::Arc::as_ptr(texture) as usize, plain);
+        let levels = self
+            .levels
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| std::rc::Rc::new(texture.levels(plain)))
+            .clone();
+        levels.sample(uv, levels.level(self.across, self.down))
+    }
+}
+
 /// What a placement with a finish sends to the eye along `-dir` from a
 /// point with texture coordinates `uv`, lit by the normal `n`: the sun's
 /// part by [`crate::shade::Matter::lit`] where `sun` says it arrives,
 /// the environment's by [`crate::shade::Matter::under_sky`] dimmed by
-/// the occlusion texture, and what the surface sends of itself.
+/// the occlusion texture, and what the surface sends of itself. `base`
+/// is the material's colour without its texture's: every texture of a
+/// finish, that one too, is read through `read`.
+#[allow(clippy::too_many_arguments)]
 fn finished(
     tri: &Triangle,
+    placed: &crate::GeometrySurface,
     finish: &crate::Finish,
     base: V,
     n: V,
@@ -192,24 +229,35 @@ fn finished(
     dir: V,
     env: V,
     sun: Option<&crate::SunParams>,
+    read: &Read<'_>,
 ) -> V {
-    let measures = finish.metallic_roughness.as_ref().map_or([1.; 4], |t| t.sample_plain(uv));
+    let base = match &placed.texture {
+        Some(texture) => {
+            let [r, g, b, _] = read.at(texture, false, uv);
+            mul(base, [r, g, b])
+        }
+        None => base,
+    };
+    let measures = finish.metallic_roughness.as_ref().map_or([1.; 4], |t| read.at(t, true, uv));
     let matter = crate::shade::Matter {
         base,
         metallic: finish.metallic * measures[2],
         roughness: finish.roughness * measures[1],
     };
-    let n = mapped_normal(tri, n, finish, uv);
+    let n = mapped_normal(tri, n, finish, uv, read);
     let to_eye = scale(dir, -1.);
     let open = finish
         .occlusion
         .as_ref()
-        .map_or(1., |t| 1. + finish.occlusion_strength * (t.sample_plain(uv)[0] - 1.));
+        .map_or(1., |t| 1. + finish.occlusion_strength * (read.at(t, true, uv)[0] - 1.));
     let mut colour = scale(mul(matter.under_sky(n, to_eye), env), open);
     if let Some(sun) = sun {
         colour = add(colour, mul(matter.lit(n, to_eye, sun.direction), sun.irradiance));
     }
-    let glow = finish.emissive_texture.as_ref().map_or(finish.emissive, |t| mul(finish.emissive, t.sample(uv)));
+    let glow = finish.emissive_texture.as_ref().map_or(finish.emissive, |t| {
+        let [r, g, b, _] = read.at(t, false, uv);
+        mul(finish.emissive, [r, g, b])
+    });
     add(colour, glow)
 }
 
@@ -472,6 +520,27 @@ pub fn shaded_as(
     height: usize,
     surface: &dyn Fn(&crate::Staged, &SurfaceInputs) -> [f32; 3],
 ) -> Result<Vec<[f32; 4]>, &'static str> {
+    shaded(snapshot, width, height, surface, true)
+}
+
+/// What [`shaded_at`] would give were every texture of a finish read as
+/// the image alone, whatever its footprint: not what a scene looks like,
+/// but what a check holds a frame against to show that its picture
+/// depends on the smaller levels.
+pub fn shaded_without_levels(snapshot: &Snapshot, width: usize, height: usize) -> Result<Vec<[f32; 4]>, &'static str> {
+    if snapshot.geometry.iter().any(|placed| placed.stage.is_some()) {
+        return Err("unsupported");
+    }
+    shaded(snapshot, width, height, &|_, given| mul(given.base, given.light), false)
+}
+
+fn shaded(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+    surface: &dyn Fn(&crate::Staged, &SurfaceInputs) -> [f32; 3],
+    levelled: bool,
+) -> Result<Vec<[f32; 4]>, &'static str> {
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
@@ -479,6 +548,7 @@ pub fn shaded_as(
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let (right, up, forward) = crate::facing(c);
+    let levels = std::cell::RefCell::new(std::collections::HashMap::new());
     let sprays: Vec<_> =
         snapshot.emitters.iter().zip(crate::sprayed(snapshot.emitters.iter().map(|e| &e.params), c)).collect();
     Ok((0..width * height)
@@ -505,10 +575,28 @@ pub fn shaded_as(
                     let placement = placed(snapshot, tri);
                     match placement.and_then(|placed| placed.stage.as_ref()) {
                         Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
-                        None => match placement.and_then(|placed| placed.finish.as_ref()) {
-                            Some(finish) => {
+                        None => match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
+                            Some((placed, finish)) => {
                                 let sun = snapshot.sun.as_ref().filter(|sun| sun_reaches(&accel, sun, o, facing));
-                                finished(tri, finish, base, n, uv, dir, env, sun)
+                                // The pixel's partners in its two by two
+                                // block, as a device differences them.
+                                let (x, y) = (pixel % width, pixel / width);
+                                let to = |x: usize, y: usize| {
+                                    let u = (x as f32 + 0.5) / width as f32;
+                                    let v = 1. - (y as f32 + 0.5) / height as f32;
+                                    let dir = add(add(sub(c.lower_left, c.origin), scale(c.horizontal, u)), scale(c.vertical, v));
+                                    // Where that pixel's ray meets the
+                                    // triangle's plane, on it or beyond.
+                                    let t = dot(sub(tri.a, c.origin), tri.n) / dot(dir, tri.n);
+                                    let there = coordinates(tri, add(c.origin, scale(dir, t)));
+                                    [there[0] - uv[0], there[1] - uv[1]]
+                                };
+                                let read = if levelled {
+                                    Read { levels: &levels, across: to(x ^ 1, y), down: to(x, y ^ 1) }
+                                } else {
+                                    Read { levels: &levels, across: [0.; 2], down: [0.; 2] }
+                                };
+                                finished(tri, placed, finish, tri.r, n, uv, dir, env, sun, &read)
                             }
                             None => mul(base, light),
                         },

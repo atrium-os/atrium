@@ -351,11 +351,25 @@ impl Vulkan {
         aspect: vk::ImageAspectFlags,
         out: &mut Image,
     ) -> Result<()> {
+        self.image_of(extent, 1, format, usage, aspect, out)
+    }
+
+    /// An image of `levels` levels, each half the one before, and a view
+    /// of them all.
+    fn image_of(
+        &self,
+        extent: vk::Extent2D,
+        levels: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        out: &mut Image,
+    ) -> Result<()> {
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
-            .mip_levels(1)
+            .mip_levels(levels)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -383,7 +397,7 @@ impl Vulkan {
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: aspect,
                     base_mip_level: 0,
-                    level_count: 1,
+                    level_count: levels,
                     base_array_layer: 0,
                     layer_count: 1,
                 });
@@ -757,7 +771,11 @@ impl Vulkan {
             let info = vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::LINEAR)
                 .min_filter(vk::Filter::LINEAR)
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                // Between two levels a reading is blended by the level's
+                // part, and every level an image has may be read. A
+                // shader names the level it reads.
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .max_lod(vk::LOD_CLAMP_NONE)
                 .address_mode_u(vk::SamplerAddressMode::REPEAT)
                 .address_mode_v(vk::SamplerAddressMode::REPEAT)
                 .address_mode_w(vk::SamplerAddressMode::REPEAT);
@@ -872,15 +890,25 @@ impl Vulkan {
 
     /// Create a texture and its set, and fill it, waiting for the copy.
     fn texture(&mut self, width: u32, height: u32, rgba: &[u8], plain: bool) -> Result<u32> {
+        self.texture_of(&[(width, height, rgba)], plain)
+    }
+
+    /// Create a texture of these levels, which the caller checked: at
+    /// least one, each of its width times its height times four bytes,
+    /// each half the one before.
+    fn texture_of(&mut self, levels: &[(u32, u32, &[u8])], plain: bool) -> Result<u32> {
+        let Some(&(width, height, _)) = levels.first() else { return Err(Error::Invalid("texture levels")) };
+        let count = u32::try_from(levels.len()).map_err(|_| Error::Invalid("texture levels"))?;
         let id = self.id()?;
-        let size = u64::try_from(rgba.len()).map_err(|_| Error::Invalid("texture size"))?;
+        let size = levels.iter().map(|(_, _, texels)| texels.len() as u64).sum::<u64>();
         let mut image = Image::default();
         let mut staging = Buffer::default();
         let mut set = vk::DescriptorSet::null();
         let extent = vk::Extent2D { width, height };
         let filled = (|| {
-            self.image(
+            self.image_of(
                 extent,
+                count,
                 if plain { TEXTURE_PLAIN } else { TEXTURE },
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,
@@ -890,7 +918,7 @@ impl Vulkan {
             let range = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: count,
                 base_array_layer: 0,
                 layer_count: 1,
             };
@@ -911,26 +939,42 @@ impl Vulkan {
                 .subresource_range(range)
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ);
-            let whole = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
+            // Each level's texels one after another in the staging
+            // buffer, in the order of the levels.
+            let mut copies = Vec::with_capacity(levels.len());
+            let mut offset = 0u64;
+            for (level, (width, height, texels)) in (0u32..).zip(levels) {
+                copies.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: level,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D { width: *width, height: *height, depth: 1 }),
+                );
+                offset += texels.len() as u64;
+            }
             let (device, commands) = (&self.device, self.commands);
             // SAFETY: the staging memory is host-visible, `size` long and
-            // mapped nowhere else, which bounds the copy; the caller checked
-            // that `rgba` is exactly the image's size, which bounds the
-            // device's copy. The image and buffer are live until the fence
+            // mapped nowhere else, and the levels' lengths add up to
+            // `size`, which bounds the copies into it; the caller checked
+            // that each level is exactly its extent's size and that the
+            // extents are the image's levels', which bounds the device's
+            // copies. The image and buffer are live until the fence
             // signals, and the command buffer is idle because every earlier
             // submission was waited for.
             unsafe {
                 let mapped = device
                     .map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())
                     .map_err(failed("map texture staging"))?;
-                std::ptr::copy_nonoverlapping(rgba.as_ptr(), mapped.cast::<u8>(), rgba.len());
+                let mut at = 0usize;
+                for (_, _, texels) in levels {
+                    std::ptr::copy_nonoverlapping(texels.as_ptr(), mapped.cast::<u8>().add(at), texels.len());
+                    at += texels.len();
+                }
                 device.unmap_memory(staging.memory);
                 device
                     .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())
@@ -952,7 +996,7 @@ impl Vulkan {
                     staging.buffer,
                     image.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[whole],
+                    &copies,
                 );
                 device.cmd_pipeline_barrier(
                     commands,
@@ -1892,6 +1936,32 @@ impl Device for Vulkan {
             return Err(Error::Invalid("too many textures"));
         }
         self.texture(width, height, rgba, true).map(TextureId)
+    }
+
+    fn create_texture_levels(&mut self, plain: bool, levels: &[(u32, u32, &[u8])]) -> Result<TextureId> {
+        let Some(&(mut width, mut height, _)) = levels.first() else {
+            return Err(Error::Invalid("texture levels"));
+        };
+        if !(1..=MAX_TEXTURE_SIDE).contains(&width) || !(1..=MAX_TEXTURE_SIDE).contains(&height) {
+            return Err(Error::Invalid("texture extent"));
+        }
+        // No more levels than halve the longer side to one texel.
+        if levels.len() > (32 - width.max(height).leading_zeros()) as usize {
+            return Err(Error::Invalid("texture levels"));
+        }
+        for (w, h, texels) in levels {
+            if (*w, *h) != (width, height) {
+                return Err(Error::Invalid("texture level extent"));
+            }
+            if u64::try_from(texels.len()) != Ok(u64::from(width) * u64::from(height) * 4) {
+                return Err(Error::Invalid("texture bytes"));
+            }
+            (width, height) = ((width / 2).max(1), (height / 2).max(1));
+        }
+        if self.textures.len() > MAX_TEXTURES as usize {
+            return Err(Error::Invalid("too many textures"));
+        }
+        self.texture_of(levels, plain).map(TextureId)
     }
 
     fn create_texture_group(&mut self, members: [Option<TextureId>; 5]) -> Result<TextureId> {

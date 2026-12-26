@@ -1913,6 +1913,112 @@ fn one_image_is_read_as_colour_where_it_is_colour_and_as_numbers_where_it_is_mea
 }
 
 #[test]
+fn a_finishs_textures_far_off_are_read_at_their_smaller_levels_as_the_reference_reads_them() {
+    let _alone = common::alone();
+    // The wall and the floor under textures much finer than the screen:
+    // a texel a square of colour, of roughness and metal, of lean and of
+    // glow, repeated four times each way.
+    let fine = |texel: &dyn Fn(u32, u32) -> [f32; 3]| {
+        let mut rgba = Vec::new();
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                rgba.extend(texel(x, y).map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8));
+                rgba.push(255);
+            }
+        }
+        Arc::new(Texture { width: 256, height: 256, rgba, asset: [0; 32] })
+    };
+    let odd = |x: u32, y: u32| (x + y) % 2 == 1;
+    let paint = fine(&|x, y| if odd(x, y) { [1.0, 0.85, 0.2] } else { [0.05, 0.1, 0.6] });
+    let measures = fine(&|x, y| [0.0, if odd(x / 2, y) { 0.9 } else { 0.3 }, if odd(x, y / 2) { 1.0 } else { 0.0 }]);
+    let ripples = fine(&|x, y| {
+        let lean = [if odd(x, y) { 0.4 } else { -0.4 }, if x % 4 < 2 { 0.3 } else { -0.3 }, 1.0f32];
+        let long = lean.iter().map(|c| c * c).sum::<f32>().sqrt();
+        lean.map(|c| c / long * 0.5 + 0.5)
+    });
+    let lamps = fine(&|x, y| if x % 4 == 0 && y % 4 == 0 { [1.0, 0.5, 0.1] } else { [0.0; 3] });
+    let mut scene = finished_scene();
+    scene.geometry.truncate(2);
+    for placed in &mut scene.geometry {
+        placed.texture = Some(paint.clone());
+        placed.finish = Some(fresco_3d::Finish {
+            metallic_roughness: Some(measures.clone()),
+            normal: Some(ripples.clone()),
+            occlusion: Some(measures.clone()),
+            occlusion_strength: 0.6,
+            emissive: [1.5, 1.5, 1.5],
+            emissive_texture: Some(lamps.clone()),
+            ..finish(1.0, 1.0)
+        });
+        // Four of the image each way across the card.
+        let mut geometry = (*placed.geometry).clone();
+        geometry.uvs.iter_mut().for_each(|uv| *uv = [uv[0] * 4.0, uv[1] * 4.0]);
+        placed.geometry = Arc::new(geometry);
+    }
+    let mut renderer = renderer();
+    let frame = renderer.render(&scene).unwrap();
+    let again = renderer.render(&scene).unwrap();
+    drop(renderer);
+    // Each of the four images once in each reading it has, with its
+    // levels: a third as much again as the image, less the rounding.
+    let levels = |texture: &Arc<Texture>, plain| texture.levels(plain).levels.iter().map(|(_, _, t)| t.len() as u64).sum::<u64>();
+    assert_eq!(levels(&paint, false), 4 * (65536 + 16384 + 4096 + 1024 + 256 + 64 + 16 + 4 + 1));
+    let textures = levels(&paint, false) + levels(&measures, true) + levels(&ripples, true) + levels(&lamps, false);
+    assert!(frame.uploaded_bytes >= textures, "{} bytes sent, the levels are {textures}", frame.uploaded_bytes);
+    // And no image a second time without them.
+    assert!(frame.uploaded_bytes < textures + 4 * 65536, "{} bytes sent, the levels are {textures}", frame.uploaded_bytes);
+    assert_eq!(again.uploaded_bytes, 0, "a texture's levels were sent again");
+    assert!(frame.colour.iter().flatten().all(|x| x.is_finite()), "numbers that are not finite in the frame");
+
+    let (compared, wrong) = finish_lighting(&frame, &scene, &scene);
+    // A device that read the images alone would have drawn this instead.
+    let alone = fresco_3d::shaded_without_levels(&scene, WIDTH, HEIGHT).unwrap();
+    let lit = shaded_at(&scene, WIDTH, HEIGHT).unwrap();
+    let sun = scene.sun.as_ref().unwrap();
+    let scale = (0..3).map(|c| scene.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let unlike = |a: &[f32; 4], b: &[f32; 4]| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR * (scale + b[c].abs()));
+    let seen = primary_at(&scene, WIDTH, HEIGHT).unwrap();
+    let (mut without, mut apart) = (0, 0);
+    for i in 0..lit.len() {
+        if seen[i].is_none() || seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        without += usize::from(unlike(&frame.colour[i], &alone[i]));
+        apart += usize::from(unlike(&lit[i], &alone[i]));
+    }
+    common::say(&format!(
+        "levels: {compared} px compared, {wrong} differ; {without} differ from the images read alone, where the reference itself differs in {apart}"
+    ));
+    assert!(compared > WIDTH * HEIGHT / 4, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    assert!(apart > compared / 2, "the fixture hardly reads a smaller level: {apart} of {compared}");
+    assert!(without > compared / 2, "the levels went unnoticed: {without} of {compared}");
+}
+
+#[test]
+fn a_texture_whose_levels_are_not_its_halves_is_refused() {
+    let _alone = common::alone();
+    let mut renderer = renderer();
+    let device = renderer.device_mut();
+    let texels = |w: u32, h: u32| vec![128u8; (w * h * 4) as usize];
+    let (a, b, c, d) = (texels(5, 3), texels(2, 1), texels(1, 1), texels(2, 2));
+    let refused = |device: &mut dyn Device, levels: &[(u32, u32, &[u8])]| match device.create_texture_levels(true, levels) {
+        Err(ludus_render::device::Error::Invalid(why)) => why,
+        other => panic!("{:?}", other.map(|_| ())),
+    };
+    assert_eq!(refused(device, &[]), "texture levels");
+    assert_eq!(refused(device, &[(0, 3, &[])]), "texture extent");
+    assert_eq!(refused(device, &[(5, 3, &a), (2, 2, &d)]), "texture level extent");
+    assert_eq!(refused(device, &[(5, 3, &a), (2, 1, &c)]), "texture bytes");
+    assert_eq!(refused(device, &[(5, 3, &a), (2, 1, &b), (1, 1, &c), (1, 1, &c)]), "texture levels");
+    // The image alone, some of its levels, and all of them.
+    for levels in [&[(5, 3, &a[..])][..], &[(5, 3, &a[..]), (2, 1, &b[..])], &[(5, 3, &a[..]), (2, 1, &b[..]), (1, 1, &c[..])]] {
+        let made = device.create_texture_levels(false, levels).unwrap();
+        device.destroy_texture(made);
+    }
+}
+
+#[test]
 fn a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them() {
     let _alone = common::alone();
     let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
