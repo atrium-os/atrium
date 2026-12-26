@@ -272,6 +272,7 @@ struct rdna2_softc {
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
+	uint64_t		vmid_last[16];	/* each VMID's last page number */
 	bitstr_t		*pt_used;
 	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
@@ -542,7 +543,8 @@ struct rdna2_vm {
 #define RDNA2_VM_UC	(1ull << 62)
 int	rdna2_vm_init(struct rdna2_softc *sc);
 void	rdna2_vm_fini(struct rdna2_softc *sc);
-int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);
+int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm,
+	    uint64_t end);
 void	rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm);
 int	rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 	    vm_paddr_t pa, uint64_t prot);

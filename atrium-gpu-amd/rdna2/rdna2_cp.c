@@ -199,7 +199,7 @@ vmt_setup(struct rdna2_softc *sc)
 		return (err);
 	for (k = 0; k < VMT_N; k++) {
 		t = &vmt[k];
-		if ((err = rdna2_vm_create(sc, &t->vm)) != 0)
+		if ((err = rdna2_vm_create(sc, &t->vm, 0)) != 0)
 			return (err);
 		for (p = 0; p < 3; p++) {
 			t->page[p] = contigmalloc(PAGE_SIZE, M_DEVBUF,
