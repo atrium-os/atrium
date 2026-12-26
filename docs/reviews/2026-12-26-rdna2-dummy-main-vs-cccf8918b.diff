@@ -1,0 +1,41 @@
+# rdna2-dummy-main (a6ed72045) against cccf8918b (the tree next26 ran), atrium-gpu-amd/rdna2 only.
+# Exactly c0ef24d95's inject 0x8000 and its use in rdna2_hub_ctx_set are gone; ih_faults (a read-only counter si-leftover's fault checks read) is kept.
+# main since cccf8918b changes nothing under atrium-gpu-amd/rdna2 beyond the inject bit table (b18d74e9c), already in cccf8918b by merge.
+diff --git a/atrium-gpu-amd/rdna2/rdna2.h b/atrium-gpu-amd/rdna2/rdna2.h
+index 581fe837a..2cf9a6637 100644
+--- a/atrium-gpu-amd/rdna2/rdna2.h
++++ b/atrium-gpu-amd/rdna2/rdna2.h
+@@ -320,7 +320,7 @@ struct rdna2_softc {
+  * kenv hw.atrium_rdna2.inject bits. Every bit is reserved here, on main,
+  * before any branch uses it, so two branches never take the same one:
+  *   0x1 .. 0x4000     defined below (main)
+- *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page; not for main)
++ *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page only, a diagnostic; reserved)
+  *   0x10000           COPY_UNCHECKED    (rdna2-copy-bound)
+  *   0x20000           SETTLE_SHORT      (rdna2-copy-bound)
+  *   0x40000           SETTLE_NOHEAD     (rdna2-copy-bound)
+@@ -370,10 +370,6 @@ struct rdna2_softc {
+ /* sysctl dummy_plant works (EPERM without this bit, set at attach): the
+  * handover check's positive control. (0x10000 to 0x40000: rdna2-copy-bound's.) */
+ #define RDNA2_INJECT_DUMMY_PLANT 0x80000
+-/* (0x2000: rdna2-ring-blame's.) Client contexts are made without the
+- * *_FAULT_ENABLE_DEFAULT bits: a diagnostic, to see what a faulting access
+- * does when the hubs do not send it to the dummy page. */
+-#define RDNA2_INJECT_NO_FAULT_DEFAULT 0x8000
+ /* Failed cleans (driver faults) in a window after which none is tried. */
+ #define RDNA2_CLEAN_FAULTS_MAX	3
+ #define RDNA2_CLEAN_WINDOW_S	60
+diff --git a/atrium-gpu-amd/rdna2/rdna2_gmc.c b/atrium-gpu-amd/rdna2/rdna2_gmc.c
+index 7a1019d8b..5cc9c8933 100644
+--- a/atrium-gpu-amd/rdna2/rdna2_gmc.c
++++ b/atrium-gpu-amd/rdna2/rdna2_gmc.c
+@@ -406,8 +406,7 @@ rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
+ 		hw(&h, h.g->ctx0_end_lo + vmid * h.g->ctx_addr_distance + 1,
+ 		    (uint32_t)(last_pfn >> 32));
+ 		hw(&h, h.g->ctx0_cntl + vmid, CTX_ENABLE | CTX_DEPTH_4LEVEL |
+-		    ((sc->inject & RDNA2_INJECT_NO_FAULT_DEFAULT) != 0 ? 0 :
+-		    CTX_FAULT_DEFAULTS) | CTX_FAULT_INTERRUPTS);
++		    CTX_FAULT_DEFAULTS | CTX_FAULT_INTERRUPTS);
+ 	}
+ }
+ 
