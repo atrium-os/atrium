@@ -338,6 +338,27 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         size_bits: u8,
         dsts: &[SlotRef],
     ) -> Result<(), Error> {
+        // The caller's loop. Every `Preempted` zeroed a whole step of
+        // the untyped object, so the loop ends.
+        while self.retype_step(untyped, kind, size_bits, dsts)? == Progress::Preempted {}
+        Ok(())
+    }
+
+    /// One call of `Retype`: it zeroes at most one step of the untyped
+    /// object's memory, and makes the objects if all they need is then
+    /// zero. `Preempted` means only that more was zeroed; no object,
+    /// header or capability exists yet, and the same call made again
+    /// goes on from there, whoever makes it (kernel spec §3.4a).
+    ///
+    /// # Errors
+    /// As [`State::retype`]. Every refusal comes before any zeroing.
+    pub fn retype_step(
+        &mut self,
+        untyped: SlotRef,
+        kind: Kind,
+        size_bits: u8,
+        dsts: &[SlotRef],
+    ) -> Result<Progress, Error> {
         // Control objects are made at boot only, and a DMA domain needs
         // the IommuControl capability (`make_dma_domain`). Otherwise any
         // holder of untyped memory would have the authority they stand for.
@@ -346,9 +367,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if kind.is_control() || kind == Kind::DmaDomain || kind == Kind::IrqHandler {
             return Err(Error::WrongKind);
         }
-        self.retype_inner(untyped, kind, size_bits, dsts)
+        self.retype_inner_step(untyped, kind, size_bits, dsts)
     }
 
+    /// [`State::retype_step`] for a kind only the kernel's own calls
+    /// make, repeated to its end.
     pub(crate) fn retype_inner(
         &mut self,
         untyped: SlotRef,
@@ -356,6 +379,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         size_bits: u8,
         dsts: &[SlotRef],
     ) -> Result<(), Error> {
+        while self.retype_inner_step(untyped, kind, size_bits, dsts)? == Progress::Preempted {}
+        Ok(())
+    }
+
+    pub(crate) fn retype_inner_step(
+        &mut self,
+        untyped: SlotRef,
+        kind: Kind,
+        size_bits: u8,
+        dsts: &[SlotRef],
+    ) -> Result<Progress, Error> {
         self.validate(untyped)?;
         let us = *self.slot(untyped)?;
         let ucap = us.cap.filter(|_| !us.zombie).ok_or(Error::EmptySlot)?;
@@ -492,6 +526,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoObjects);
         }
 
+        // Zeroing, one step of it. Everything above is a refusal and
+        // came first; what is zeroed here stays zeroed whatever becomes
+        // of this call, and is the untyped object's, not the caller's.
+        // An untyped object made here is not zeroed, and device memory
+        // never is.
+        let end_at = end.checked_sub(uo.base).ok_or(Error::Internal)?;
+        if kind != Kind::Untyped && !uo.device && uo.clean < end_at {
+            let reach = uo
+                .clean
+                .checked_add(self.zero_step)
+                .map_or(end_at, |r| r.min(end_at));
+            self.obj_mut(ucap.obj)?.clean = reach;
+            if reach < end_at {
+                return Ok(Progress::Preempted);
+            }
+        }
+
         // Commit. Nothing below can fail while the invariants hold.
         let born = self.stamp()?;
         let mut base = start;
@@ -527,8 +578,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let made = u32::try_from(count).map_err(|_| Error::Internal)?;
         let u = self.obj_mut(ucap.obj)?;
         u.children = u.children.checked_add(made).ok_or(Error::Internal)?;
-        u.watermark = end.checked_sub(uo.base).ok_or(Error::Internal)?;
+        u.watermark = end_at;
+        // Nothing below the watermark counts as clean. (A smaller
+        // untyped object was not zeroed, and starts with nothing clean.)
+        if !uo.device {
+            u.clean = u.clean.max(end_at);
+        }
         u.headers = headers;
-        Ok(())
+        Ok(Progress::Done)
     }
 }

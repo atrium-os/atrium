@@ -933,12 +933,20 @@ mod test {
             bits: u64,
         ) -> Result<u32, (u64, u64)> {
             let to = self.slot()?;
-            self.did(
-                step,
-                from,
-                Method::UntypedRetype,
-                &[u64::from(kind.raw()), bits, SlotAddr::root(to).raw()],
-            )?;
+            // The kernel zeroes a step a call and says to call again
+            // while there is more: each such answer zeroed a whole
+            // step, so this ends.
+            loop {
+                match self.did(
+                    step,
+                    from,
+                    Method::UntypedRetype,
+                    &[u64::from(kind.raw()), bits, SlotAddr::root(to).raw()],
+                ) {
+                    Err((_, status)) if status == u64::from(Error::Preempted.raw()) => {}
+                    other => break other?,
+                }
+            }
             Ok(to)
         }
 
@@ -1854,17 +1862,28 @@ mod test {
         // The largest frame a `Retype` makes, 2 MiB: the most memory
         // one call has the kernel zero with its lock held, for the
         // test image to measure (review finding C-T-11).
-        let made = kernel.call(
-            block,
-            Method::UntypedRetype,
-            &[u64::from(ObjectType::Frame.raw()), 21, to],
-        );
+        // The kernel zeroes it a step a call and says to call again
+        // while there is more (kernel spec §3.4a): 32 steps for the
+        // frame itself, and up to as many for the gap before it.
+        let steps = (1u64 << 21) / columen_abi::ZERO_STEP;
+        let mut again = 0u64;
+        let made = loop {
+            let status = kernel.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(ObjectType::Frame.raw()), 21, to],
+            );
+            if status != u64::from(Error::Preempted.raw()) || again > 2 * steps {
+                break status;
+            }
+            again += 1;
+        };
         let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(free)]);
         result(
             kernel,
             "retype-largest-frame",
-            ok(made) && ok(gone),
-            [made, gone, 0],
+            ok(made) && ok(gone) && (steps - 1..2 * steps).contains(&again),
+            [made, gone, again],
         );
 
         // The kernel sends the program on only into the program's

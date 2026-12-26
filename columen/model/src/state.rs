@@ -56,6 +56,10 @@ pub const MIN_UNTYPED_BITS: u8 = 4;
 /// from the same untyped object as the object itself, from its far end
 /// (`docs/spec/columen-core.md`, decision C-D1).
 pub const HEADER_BITS: u8 = 6;
+
+/// The most bytes one `Retype` zeroes with the lock held: a call that
+/// needs more answers `Preempted` and is made again (kernel spec §3.4a).
+pub const ZERO_STEP: u64 = 1 << 16;
 /// Largest untyped object the model represents.
 pub const MAX_UNTYPED_BITS: u8 = 40;
 /// Most derivation steps between a capability and the one at the top of
@@ -447,6 +451,11 @@ pub(crate) struct Obj {
     pub(crate) children: u32,
     /// Untyped only: bytes handed out, measured from `base`.
     pub(crate) watermark: u64,
+    /// Untyped only: every byte from the watermark up to here, measured
+    /// from `base`, is zero. Never below the watermark; always 0 for
+    /// device memory, which the kernel does not write. It belongs to
+    /// the object, not to whoever asked for the zeroing.
+    pub(crate) clean: u64,
     /// Untyped only: the units taken from the object's far end for the
     /// headers of what was made from it. They come back with the rest,
     /// when the last child is gone. Always 0 for device memory, where a
@@ -666,6 +675,7 @@ impl Obj {
         caps: 0,
         children: 0,
         watermark: 0,
+        clean: 0,
         headers: 0,
         held: 0,
         installed: None,
@@ -817,6 +827,9 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// unless the state was booted with [`State::boot_sized`], which the
     /// lockstep run uses to give the model the kernel's sizes.
     pub(crate) cnode_bits: u8,
+    /// The most bytes one `retype_step` zeroes ([`ZERO_STEP`] unless a
+    /// test asks for less).
+    pub(crate) zero_step: u64,
     /// How many groups of devices the machine has: a `Device` is
     /// issued for a group below this number, and for no other.
     pub(crate) groups: u16,
@@ -864,6 +877,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         index: 1,
     };
 
+    /// The same state with `bytes` as the most one `retype_step` zeroes,
+    /// for a test that wants the steps of a small object.
+    ///
+    /// # Errors
+    /// `BadArgument` for 0, with which no call would end.
+    pub fn with_zero_step(mut self, bytes: u64) -> Result<Self, Error> {
+        if bytes == 0 {
+            return Err(Error::BadArgument);
+        }
+        self.zero_step = bytes;
+        Ok(self)
+    }
+
     /// [`State::boot`] with CNodes of `2^cnode_bits` units of memory
     /// each, the root CNode included. No rule of the model depends on
     /// the size; it decides only how much memory a CNode takes, so that
@@ -902,6 +928,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             parks: [Slot::EMPTY; OBJS],
             clock: 1,
             cnode_bits: CNODE_BITS,
+            zero_step: ZERO_STEP,
             groups: 0,
             moved: [0; 4],
             vectors: crate::irq::VECTORS,

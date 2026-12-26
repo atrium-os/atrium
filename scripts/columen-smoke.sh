@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 218
+gate_begin columen-smoke 219
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -301,7 +301,11 @@ check "the kernel says how late the latest end of a wait or a budget came" 1 \
     "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count$')"
 ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | sed 's/^columen: TEST //')"
 # What the kernel did in its longest hold of the lock (review finding
-# C-T-11): with the largest frame retyped, at least its 2 MiB zeroed.
+# C-T-11), and the most it zeroed for any one entry: the largest frame
+# is retyped, 2 MiB, and no entry zeroes more than one step of 64 KiB
+# and the header and slot of what it makes (kernel spec 3.4a).
+check "no entry from the program had the kernel zero more than one step" 1 \
+    "$(line '^columen: TEST no entry from the program had the kernel zero more than [0-9][0-9]* bytes$' | awk '{ n = $(NF-1); print (n >= 65536 && n <= 66560) ? 1 : 0 }')"
 check "the kernel says what it did in its longest hold of the lock" 1 \
     "$(has '^columen: TEST for that entry the kernel had zeroed [0-9][0-9]* bytes and looked for other cores. answers [0-9][0-9]* times$')"
 ok "hold: $(line '^columen: TEST the kernel.s lock was held for at most ' | sed 's/^columen: TEST //'); $(line '^columen: TEST for that entry ' | sed 's/^columen: TEST //')"

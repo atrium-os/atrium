@@ -118,6 +118,12 @@ pub(crate) mod header {
     /// Untyped: bytes handed out from the start, bytes taken from the
     /// end for headers, live objects made from it.
     pub(crate) const WATERMARK: u64 = KIND_A;
+    /// In the watermark's word: the bytes handed out, and how many
+    /// bytes beyond them are zero already (`core` spec §4p). The second
+    /// is less than two of the most one `Retype` makes: the gap before
+    /// an aligned object and the object.
+    pub(crate) const HANDED_OUT: Field = Field::new(0, 41);
+    pub(crate) const CLEAN_AHEAD: Field = Field::new(41, 23);
     pub(crate) const HEADERS: u64 = KIND_B;
     pub(crate) const CHILDREN_WORD: u64 = KIND_C;
     pub(crate) const CHILDREN: Field = Field::new(0, 32);
@@ -210,6 +216,7 @@ pub(crate) mod header {
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 57);
     const _: () = assert!(HOLDS.end() == 64 && HELD_WITHIN.end() == 64);
+    const _: () = assert!(CLEAN_AHEAD.end() == 64 && HANDED_OUT.end() == CLEAN_AHEAD.lo());
     // A hold for each core's record fits the field.
     const _: () = assert!(super::MAX_CORES < 1 << 7);
     const _: () = assert!(

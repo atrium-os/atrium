@@ -451,7 +451,7 @@ fn invoke<M: Mem, H: Hardware>(
                 *slot = m.slot(k, root, index.saturating_add(2))?;
             }
             let slots = slots.get(..count).ok_or(MISREAD)?;
-            k.retype(on, kind, size_bits, slots).map(done)
+            k.retype(on, kind, size_bits, slots)
         }
         Method::FrameMap => {
             let space = m.slot(k, root, 0)?;

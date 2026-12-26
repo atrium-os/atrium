@@ -552,6 +552,10 @@ pub struct Kernel<M: Mem> {
     /// How many waits ever had a deadline.
     pub(crate) timed_waits: u64,
     /// Whether the kernel is handed what its cores run.
+    /// For tests of memory too small for a real step: the most bytes
+    /// one `retype` zeroes, in place of the ABI's.
+    #[cfg(any(test, feature = "test-memory"))]
+    zero_step: u64,
     #[cfg(any(test, feature = "free-dispatch"))]
     pub(crate) free: bool,
 }
@@ -876,6 +880,8 @@ impl<M: Mem> Kernel<M> {
                 entry: 1,
                 time: 0,
                 timed_waits: 0,
+                #[cfg(any(test, feature = "test-memory"))]
+                zero_step: columen_abi::ZERO_STEP,
                 #[cfg(any(test, feature = "free-dispatch"))]
                 free: false,
             },
@@ -1226,7 +1232,7 @@ impl<M: Mem> Kernel<M> {
             if left != 0 {
                 return Ok(());
             }
-            p.set_watermark(&mut self.mem, 0)?;
+            p.set_marks(&mut self.mem, (0, 0))?;
             p.set_header_bytes(&mut self.mem, 0)?;
             if p.caps(&self.mem)? != 0 {
                 return Ok(());
@@ -1296,7 +1302,7 @@ impl<M: Mem> Kernel<M> {
             // Not while a record names one of its frames: a core may
             // still reach the device's registers there.
             if left == 0 && o.holds(&self.mem)? == 0 {
-                o.set_watermark(&mut self.mem, 0)?;
+                o.set_marks(&mut self.mem, (0, 0))?;
                 if o.caps(&self.mem)? == 0 {
                     self.release(o)?;
                 }
@@ -2004,6 +2010,12 @@ impl<M: Mem> Kernel<M> {
     /// new CNode, as a power of two. Either every object is made or
     /// none is.
     ///
+    /// One call zeroes at most [`ZERO_STEP`](columen_abi::ZERO_STEP)
+    /// bytes. `Preempted` means that it zeroed that much of the untyped
+    /// object and made nothing: no object, header or capability exists
+    /// yet, and the same call made again, by anyone, goes on from
+    /// there (kernel spec §3.4a).
+    ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `WrongKind`,
     /// `NoRights`, `RevokeInProgress`, `TooDeep`, `BadArgument`,
@@ -2015,7 +2027,7 @@ impl<M: Mem> Kernel<M> {
         kind: ObjectType,
         size_bits: u8,
         dsts: &[SlotName],
-    ) -> Result<(), Stop> {
+    ) -> Result<Progress, Stop> {
         // The other kinds are made by a call of their own that asks for more than memory
         // (a DMA domain: `make_dma_domain`).
         if !matches!(
@@ -2036,6 +2048,55 @@ impl<M: Mem> Kernel<M> {
         self.make(untyped, kind, size_bits, dsts)
     }
 
+    /// The most bytes one `retype` zeroes.
+    #[cfg(not(any(test, feature = "test-memory")))]
+    #[allow(clippy::unused_self)]
+    const fn zero_step(&self) -> u64 {
+        columen_abi::ZERO_STEP
+    }
+
+    /// The most bytes one `retype` zeroes.
+    #[cfg(any(test, feature = "test-memory"))]
+    const fn zero_step(&self) -> u64 {
+        self.zero_step
+    }
+
+    /// For a test of memory too small for the ABI's step: zero `bytes`
+    /// a call, a multiple of a word and not none.
+    ///
+    /// # Errors
+    /// `BadArgument` for anything else.
+    #[cfg(any(test, feature = "test-memory"))]
+    pub fn zero_in_steps_of(&mut self, bytes: u64) -> Result<(), Stop> {
+        if bytes == 0 || bytes.checked_rem(8) != Some(0) {
+            return Err(Error::BadArgument.into());
+        }
+        self.zero_step = bytes;
+        Ok(())
+    }
+
+    /// `make` of one object so small that one step zeroes all it can
+    /// need, the gap before it and itself: it is made in this call,
+    /// which every refusal precedes.
+    pub(crate) fn make_small(
+        &mut self,
+        untyped: SlotName,
+        kind: ObjectType,
+        dst: SlotName,
+    ) -> Result<(), Stop> {
+        const _: () = assert!(
+            2u64 << PAGE_BITS <= columen_abi::ZERO_STEP
+                && 2u64 << IRQ_HANDLER_BITS <= columen_abi::ZERO_STEP
+        );
+        if !matches!(kind, ObjectType::DmaDomain | ObjectType::IrqHandler) {
+            return Err(Error::WrongKind.into());
+        }
+        // One round, by the assertion above; a test's smaller step
+        // takes a few.
+        while self.make(untyped, kind, 0, &[dst])? == Progress::Preempted {}
+        Ok(())
+    }
+
     /// `retype` for any kind the kernel can make, the caller having
     /// decided that this caller may make this kind.
     pub(crate) fn make(
@@ -2044,7 +2105,7 @@ impl<M: Mem> Kernel<M> {
         kind: ObjectType,
         size_bits: u8,
         dsts: &[SlotName],
-    ) -> Result<(), Stop> {
+    ) -> Result<Progress, Stop> {
         let us = self.validate(untyped)?;
         let ucap = self
             .cap(us)?
@@ -2151,8 +2212,8 @@ impl<M: Mem> Kernel<M> {
             return Err(full.into());
         }
         let end = start.checked_add(total).ok_or(corrupt)?;
-        // All of it is zeroed in this call, so one call makes at most
-        // one large page's worth of objects.
+        // One call makes at most one large page's worth of objects:
+        // that bounds how far ahead of the watermark the zeroing goes.
         if kind != ObjectType::Untyped && total > MAX_RETYPE_BYTES {
             return Err(Error::BadArgument.into());
         }
@@ -2177,9 +2238,38 @@ impl<M: Mem> Kernel<M> {
         let made = u32::try_from(count).map_err(|_| corrupt)?;
         let children = u.children(&self.mem)?.checked_add(made).ok_or(full)?;
 
+        // Zeroing, one step of it. Every refusal came first. What is
+        // zeroed here is the untyped object's, whoever asked: it stays
+        // zero until an object is born there, since memory above the
+        // watermark is in no object and so in no mapping. An untyped
+        // object made here is not zeroed (nothing reads it until
+        // something made from it is), and device memory never is.
+        let zeroed = kind != ObjectType::Untyped;
+        let end_at = end.checked_sub(base).ok_or(corrupt)?;
+        let mut clean = u.clean(&self.mem)?;
+        if zeroed && !device && clean < end_at {
+            let reach = clean
+                .checked_add(self.zero_step())
+                .map_or(end_at, |r| r.min(end_at));
+            let bytes = reach.checked_sub(clean).ok_or(corrupt)?;
+            if bytes.checked_rem(8) != Some(0) {
+                return Err(corrupt.into());
+            }
+            let from = base.checked_add(clean).ok_or(corrupt)?;
+            self.mem.zero(
+                Phys::new(from).ok_or(Fault::BadAddress(from))?,
+                bytes.checked_div(8).ok_or(corrupt)?,
+            )?;
+            clean = reach;
+            let watermark = u.watermark(&self.mem)?;
+            u.set_marks(&mut self.mem, (watermark, clean))?;
+            if clean < end_at {
+                return Ok(Progress::Preempted);
+            }
+        }
+
         // Commit. Nothing below is refused.
         let born = self.stamp()?;
-        let zeroed = kind != ObjectType::Untyped;
         let mut body = start;
         let mut header_end = limit.checked_sub(old_headers).ok_or(corrupt)?;
         for at in slots.iter().take(count) {
@@ -2210,12 +2300,6 @@ impl<M: Mem> Kernel<M> {
             }
             let header_at = header_end.checked_sub(HEADER_BYTES).ok_or(corrupt)?;
             let body_at = Phys::new(body).ok_or(Fault::BadAddress(body))?;
-            if zeroed {
-                // The kernel zeroes every object it makes, here. An
-                // untyped object is only a range to make objects from.
-                self.mem
-                    .zero(body_at, size.checked_div(8).ok_or(corrupt)?)?;
-            }
             let h = Header::create(
                 &mut self.mem,
                 self.keys,
@@ -2251,8 +2335,11 @@ impl<M: Mem> Kernel<M> {
             header_end = header_at;
         }
         u.set_children(&mut self.mem, children)?;
-        u.set_watermark(&mut self.mem, end.checked_sub(base).ok_or(corrupt)?)?;
+        // Nothing below the watermark counts as clean; device memory
+        // has none.
+        let clean = if device { end_at } else { clean.max(end_at) };
+        u.set_marks(&mut self.mem, (end_at, clean))?;
         u.set_header_bytes(&mut self.mem, headers)?;
-        Ok(())
+        Ok(Progress::Done)
     }
 }

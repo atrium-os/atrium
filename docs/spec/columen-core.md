@@ -1455,6 +1455,37 @@ compare both words of every Reply object with the model's after every step.
   word (`compare_hints`), also after steps that carry no message; `compare`
   checks the taker of every Reply object.
 
+## 4p. Zeroing a step a call (2026-12-26; kernel spec §3.4a)
+
+- **Layout.** The untyped object's word `WATERMARK` holds two fields:
+  `HANDED_OUT` (41 bits, the watermark) and `CLEAN_AHEAD` (23 bits, the bytes
+  beyond it that are zero). `Header::clean` is their sum; `Header::set_marks`
+  writes both and refuses a clean below the watermark or more than 23 bits
+  ahead (`Corrupt`). There is no setter for one alone: the three resets
+  (`release` of a last child, a device range's, `let_go`'s) write `(0, 0)`.
+- **`make`** (and so `retype`) returns `Progress`. After every refusal, and
+  for a kind that is zeroed on memory that is not a device's: if clean is
+  below the end of what it would place, it zeroes from clean up to the end or
+  one step, writes the marks, and returns `Preempted` if the end is not
+  reached. Otherwise it commits as before, without zeroing in the loop, and
+  writes the marks `(end, max(clean, end))`. A device range's clean is always
+  its watermark.
+- **`make_small`** is `make` for a DMA domain or an interrupt handler,
+  repeated; one round by a compile-time assertion that twice the object is
+  within a step.
+- **The step** is `columen_abi::ZERO_STEP`. Under the features `test` and
+  `test-memory` the kernel has a field for it and `zero_in_steps_of`, so that
+  the lockstep run, whose memory is 16 KiB, can zero in steps of 64 bytes to
+  1 KiB. The kernel image is built without them.
+- **Lockstep.** `compare` holds the kernel's clean to the model's for every
+  untyped object and reads every word from the watermark to clean; `note_made`
+  reads every word of a new object's body; clean may fall only to `(0, 0)`.
+  Two walks zero in small steps (`random_calls_with_zeroing_in_small_steps…`
+  by 64 bytes, a call that only zeroed made again 7 times in 10;
+  `three_cores_zeroing_in_small_steps…` by 512 among three cores), and two
+  written tests: memory that held data through a reset and through a smaller
+  untyped object, and the gap.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

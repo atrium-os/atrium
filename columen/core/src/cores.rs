@@ -609,7 +609,7 @@ impl<M: Mem> Kernel<M> {
         }
         if h.kind(&self.mem)? == ObjectType::Untyped {
             if h.children(&self.mem)? == 0 {
-                h.set_watermark(&mut self.mem, 0)?;
+                h.set_marks(&mut self.mem, (0, 0))?;
                 if h.caps(&self.mem)? == 0 {
                     self.release(h)?;
                 }

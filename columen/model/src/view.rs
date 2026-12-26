@@ -23,6 +23,8 @@ pub struct ObjView {
     pub children: u32,
     /// Untyped: units handed out from its start.
     pub watermark: u64,
+    /// Untyped only: how far up from its start the memory is zero.
+    pub clean: u64,
     /// Untyped: units taken from its end for headers.
     pub headers: u64,
     /// Capabilities to it with a revoke in progress.
@@ -133,6 +135,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             caps: o.caps,
             children: o.children,
             watermark: o.watermark,
+            clean: o.clean,
             headers: o.headers,
             revokes: o.revokes,
             dying: o.dying,

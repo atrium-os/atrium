@@ -187,16 +187,11 @@ normative statement of them; the kernel is checked against it
   is device memory, which the kernel does not write. So that the zeroing is a
   bounded step, **one `Retype` call makes at most one large page (2 MiB) of objects
   other than untyped ones** and returns `BadArgument` for more; whoever wants more
-  calls again. Zeroing 2 MiB takes on the order of 50 to 200 microseconds, and with
-  one lock every other core entering the kernel waits that long. It is measured at
-  M1. If it is too long there are two answers, in this order: lower the bound, or
-  take the zeroing out of the lock (reserve the memory under the lock by moving the
-  watermark, zero it without the lock while no capability names the new objects,
-  then place the capabilities in a second short locked step; the reserved range is
-  tied to the calling thread so that a revoke of the untyped object meanwhile waits
-  for it or cancels it). The second is more machinery and one more thing the lock
-  model has to cover, so it is not built until the measurement asks for it (review
-  finding C18-3). In the model every object carries a
+  calls again. Zeroing 2 MiB with the lock held took 0.20 to 0.25 ms under KVM, and
+  with one lock every other core entering the kernel waited that long (review
+  findings C18-3, C-T-11). So **one call zeroes at most one step of 64 KiB** and
+  answers `Preempted` until all that the objects need is zero; what it zeroed is
+  the untyped object's and stays (§3.4a). In the model every object carries a
   "was zeroed" mark, set only by `Retype`, and an invariant says every live object
   other than an untyped one has it (review finding C17-1: nothing said who clears
   memory before it is reused, and with large frames it could no longer be assumed
@@ -469,7 +464,7 @@ away from another. Only the memory manager can reclaim a shared page, and it doe
 through the paging protocol (system spec §4). Cells hold untyped only in a small, fixed
 allowance for their own kernel objects (threads, page tables, reply objects).
 
-### 3.4a Zeroing in bounded steps: a design note (2026-12-26; not reviewed, not built)
+### 3.4a Zeroing in bounded steps: a design note (2026-12-26; design reviewed, built, the build not reviewed)
 
 Today one `Retype` zeroes everything it makes with the lock held, up to 2 MiB,
 which is the longest hold a program can cause: 0.20 to 0.25 ms under KVM (§8,
@@ -566,10 +561,34 @@ of another size. Kernel: the root image's library repeats `Retype` on
 `Preempted`, and the test image counts the answers for a 2 MiB frame (32, or
 more with a gap) and measures the longest hold again.
 
-**Open questions for the review.** (1) The gap zeroed, or two numbers. (2)
-`Preempted` to the caller for every step, 32 traps for a 2 MiB frame, or
-several steps in one entry with the lock let go between them (more machinery
-in the lock model; not proposed). (3) 64 KiB.
+**The review's answers (2026-12-26).** The gap is zeroed: one number nobody
+discards is worth the cost. `Preempted` for every step, 32 calls for a 2 MiB
+frame: it bounds the time under the lock and the caller's own budget pays for
+its zeroing. 64 KiB, measured under KVM before the step closes. To be built
+in, and built: a smaller untyped object is born with nothing clean, never
+with its size (finding C-Z-1); device memory never takes this path and has
+no clean memory; clean is real state of the model and is compared with the
+kernel's memory, read; a `Preempted` that zeroed nothing is a planted fault
+the tests must find; the reset of a smaller untyped object returns its
+numbers alone. For arm64, later: zeroed memory is to be cleaned to the point
+of coherency before it can be a device's target (hardware layer spec, the
+real machine's list).
+
+**As built (2026-12-26).** As above, with three things the note did not say.
+*Where clean is kept:* in the untyped object's header beside the watermark,
+as the bytes clean beyond it, in 23 bits; it is never more than the gap and
+the object of one call, under 4 MiB, which the model holds as an invariant.
+The reset writes the word whole, so there is no way to return the watermark
+and leave clean standing. *The calls that make an object and do more*
+(`IommuControl.MakeDomain`, `IrqControl.IssueHandler`) make one object so
+small that one step covers its gap and itself (asserted at compile time), and
+never answer `Preempted`. *What one entry zeroes:* the step, and the header
+and slot of what it makes; the test image says the most any entry from the
+program had the kernel zero, 65,728 bytes with a 2 MiB frame retyped in 32 to
+63 calls, and the boot test holds it to that. The kernel's own building of
+the first cell repeats the call like any caller. The placement arithmetic and
+its proof are unchanged. The worst hold a program can cause is to be measured
+again under KVM (§8).
 
 ### 3.5 Executable memory
 
@@ -2927,9 +2946,9 @@ kernel has no tick: each core's timer is set for its next real deadline.
 other entry of the boot test below it. Every core's calls and interrupts, and so
 every deadline, can be late by that much on top of the 19 to 47 µs a deadline is
 late on an idle core. It is a hypervisor's number; the bare machine's is owed
-(hardware layer spec §5d). Zeroing in steps that can be preempted, with the
-progress committed in the first locked step, is the design for when this number
-is too large; it is not built.
+(hardware layer spec §5d). **Since 2026-12-26 a `Retype` zeroes a step of 64 KiB
+a call (§3.4a)**, so this is no longer the worst hold; the new one is owed a
+run under KVM and is written here when it has been made.
 
 ### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer; the rate page built 2026-12-24)
 

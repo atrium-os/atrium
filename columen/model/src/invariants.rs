@@ -5,7 +5,7 @@
 //! builds of the kernel will run the same predicates on the real state.
 
 use crate::state::{
-    Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, HEADER_BITS, MAX_DEPTH,
+    Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, HEADER_BITS, MAX_DEPTH, MAX_FRAME_BITS,
     MAX_TABLE_LEVELS, PARK,
 };
 use crate::threads::THREAD_SLOTS;
@@ -516,7 +516,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !holdable && o.held != 0 {
                 return Err(Violation::Unreachable(id));
             }
-            if kind != Kind::Untyped && (o.children != 0 || o.watermark != 0 || o.headers != 0) {
+            if kind != Kind::Untyped
+                && (o.children != 0 || o.watermark != 0 || o.headers != 0 || o.clean != 0)
+            {
                 return Err(Violation::UntypedAccounting(id));
             }
             if let Some(p) = o.parent {
@@ -540,9 +542,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let header = 1u64 << HEADER_BITS;
         let least = u64::from(u.children).checked_mul(header);
         if u.device {
-            return u.headers == 0;
+            return u.headers == 0 && u.clean == 0;
         }
-        u.headers.checked_rem(header) == Some(0)
+        // Clean memory starts at the watermark and stops before the
+        // headers (kernel spec §3.4a).
+        u.watermark <= u.clean
+            && u.clean
+                .checked_add(u.headers)
+                .is_some_and(|used| used <= size)
+            // No further ahead than one call can ask for: the gap
+            // before an aligned object and the object (the kernel
+            // keeps the difference in 23 bits).
+            && u.clean.checked_sub(u.watermark).is_some_and(|ahead| ahead < 2 << MAX_FRAME_BITS)
+            && u.headers.checked_rem(header) == Some(0)
             && least.is_some_and(|least| u.headers >= least)
             && u.watermark
                 .checked_add(u.headers)

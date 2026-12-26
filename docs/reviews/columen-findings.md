@@ -5322,6 +5322,45 @@ Review of 2de36fe (no High). Asked for and built:
     `still_runs` (6 tests fail), none in the model's `runs` (6), no
     `own_stops` at `expire` (11). Closed by the reviewer; what was
     left, the stay where neither time has a budget, is C-B-9.
+  - **Zeroing a step a call, and C-Z-1 (the reviewer's, on the
+    design note: would be High if built wrong; built so that it
+    does not arise; the build not reviewed).** Kernel spec §3.4a,
+    core spec §4p; closes what C-T-11 and C18-3 left owed. An
+    untyped object keeps how far beyond its watermark its memory is
+    zero; a `Retype` zeroes at most 64 KiB a call and answers
+    `Preempted` until that covers what it would place; nothing is
+    born before. C-Z-1: a smaller untyped object is not zeroed, so
+    it is born with nothing clean, never with its size; the written
+    lockstep test fills a frame with ones, deletes it, makes the
+    same memory a smaller untyped object (the ones still there) and
+    a frame from that, read zero in every word. The reviewer's
+    other points, each built: device memory never zeroed and never
+    `Preempted` (model test, and the lockstep holds a device
+    range's clean to its watermark); clean is state of the model,
+    compared after every step, and every word from the watermark to
+    clean is read in the kernel's memory; the joined enumeration
+    counts a `Preempted` `Retype` that left no more zeroed
+    (`zero_idle`, none in 1,000 and more such steps with a step of
+    a quarter page); the reset writes both numbers as one word, and
+    a smaller untyped object's reset leaves its parent's alone.
+    Planted faults, 13 of 13 found (`zero.py`): the reset leaves
+    clean standing (in the kernel; in both); a step that zeroes
+    nothing; one that leaves its last word; born a step early
+    (kernel; both); a smaller untyped object born clean (both);
+    `Preempted` with nothing zeroed (kernel; model, where the
+    joined enumeration's count finds it); the gap skipped (kernel;
+    both, found by the walk among three cores and the model's
+    test, and since by a written test of the gap); device memory
+    zeroed; zeroing before the destinations are checked. Root
+    image: `retype-largest-frame` repeats the call and holds the
+    answers to 31 to 63; the test image says the most one entry
+    zeroed, 65,728 bytes, held by the smoke test to a step and a
+    kilobyte. Not done: the measurement under KVM of the new
+    longest hold; the Verus proof says nothing of clean (the
+    placement it proves is unchanged); `MakeDomain` and
+    `IssueHandler` in the model with a smaller step than the
+    kernel's repeat inside one step, which only a test's step can
+    show.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
@@ -5536,7 +5575,9 @@ Review of 2de36fe (no High). Asked for and built:
     by default; it does not scale with the wait as a wrong rate
     would): to be tested with the slack set to 1 on Vaahana's
     processor threads, then written as a quirk.
-  - **C-T-11 (Medium, the reviewer's, open): one entry from a
+  - **C-T-11 (Medium, the reviewer's, then Low; what it asked for is
+    built 2026-12-26, see "Zeroing a step a call"; the new longest
+    hold is not yet measured under KVM): one entry from a
     program held the one lock for about 10 ms under KVM** (41 to 45
     million counts in the image with the IOMMU, five of five runs
     at 6f5d6e1). Every core's calls and interrupts wait behind such

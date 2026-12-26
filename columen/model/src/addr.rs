@@ -258,6 +258,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         size_bits: u8,
         dsts: &[SlotAddr],
     ) -> Result<(), Error> {
+        while self.retype_at_step(root, untyped, kind, size_bits, dsts)? == Progress::Preempted {}
+        Ok(())
+    }
+
+    /// One call of [`State::retype_at`], as [`State::retype_step`] is
+    /// one of `retype`.
+    ///
+    /// # Errors
+    /// As `retype_at`.
+    pub fn retype_at_step(
+        &mut self,
+        root: ObjId,
+        untyped: SlotAddr,
+        kind: Kind,
+        size_bits: u8,
+        dsts: &[SlotAddr],
+    ) -> Result<Progress, Error> {
         let untyped = self.resolve(root, untyped, Reach::Use)?;
         let mut slots = [SlotRef {
             cnode: root,
@@ -270,6 +287,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             *to = self.resolve(root, *from, Reach::Place)?;
         }
         let slots = slots.get(..dsts.len()).ok_or(Error::Internal)?;
-        self.retype(untyped, kind, size_bits, slots)
+        self.retype_step(untyped, kind, size_bits, slots)
     }
 }

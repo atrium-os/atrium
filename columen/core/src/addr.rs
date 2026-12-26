@@ -206,7 +206,7 @@ impl<M: Mem> Kernel<M> {
         kind: ObjectType,
         size_bits: u8,
         dsts: &[SlotAddr],
-    ) -> Result<(), Stop> {
+    ) -> Result<Progress, Stop> {
         let untyped = self.resolve(root, untyped, Reach::Use)?;
         let mut slots = [untyped; MAX_RETYPE];
         if dsts.len() > MAX_RETYPE {
