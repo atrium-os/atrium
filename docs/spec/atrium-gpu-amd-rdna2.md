@@ -2173,3 +2173,41 @@ then one line saying the rest go unreported.
   depth fault. A jailed executor gets no environment from the broker, so
   the switch doesn't reach it there; if bisecting a shipped system needs
   that, it can become a broker option.
+
+### Vertex reuse (2026-12-26)
+
+With `VGT_REUSE_OFF` 0, gfx1036 indexed draws of a mesh with shared
+corners lose instances: some instances are drawn with another instance's
+attributes. The first case found was Ludus's crate, 8 corners and 36
+UINT32 indices drawn 10,000 times. It loses 1 to 57 of them a draw, mostly
+in runs of three, in places that move from run to run (run
+`igpu-20261226T123316Z-cube`).
+
+- The rows the GPU copies in the same submit match the host's, so the row
+  data reaches the GPU intact.
+- The loss is not depth, HTILE, HiZ, early Z, binning, tiling, the GL2
+  cache, direct map or FP16 exports: the example and Ludus fail with each
+  of those off (runs `-rows`, `-htile`).
+- Quads (4 shared corners), single triangles and 24-vertex meshes without
+  shared corners do not show it.
+- `VGT_REUSE_OFF` 1 fixes it, and so does `GE_CNTL.BREAK_WAVE_AT_EOI` for
+  the cube example. Ludus's 10,000-crate test needs reuse off.
+- One draw per instance still loses pixels with reuse on, so reuse also
+  misleads across draws, not only across instances.
+
+radv runs gfx1036 NGG with reuse on. Our GE_CNTL, VGT_GS_ONCHIP_CNTL,
+GE_MAX_OUTPUT_PER_SUBGROUP, PA_CL_NGG_CNTL and the shader's count handling
+(GS_ALLOC_REQ from wave 0 with gs_tg_info's totals; export guards from
+merged_wave_info bits 7:0 and 15:8; the primitive exported from v0
+unchanged) match radv and ACO. The one difference left is that radv sets
+`PRIMGEN_PASSTHRU_NO_MSG` on Navi23 and later, gfx1036 included, and sends
+no GS_ALLOC_REQ.
+
+So the RDNA2 command builder sets `VGT_REUSE_OFF` 1 for every pipeline, at
+the cost of vertex shading that reuse would have saved. The open question
+is why reuse is wrong here, which `NO_MSG` may answer.
+`ATRIUM_RDNA2_REUSE_ON=1` on an unjailed executor turns reuse back on, to
+reproduce the fault, and `ATRIUM_RDNA2_REUSE_BLOCK=<n>` writes
+`VGT_VERTEX_REUSE_BLOCK_CNTL`, which we set to 14 and radv leaves alone on
+gfx10. `loader_graphics_instance_rows` with
+`INSTANCE_ROWS_LUDUS=1` is its test, with a 33x33 shared-corner grid pass.

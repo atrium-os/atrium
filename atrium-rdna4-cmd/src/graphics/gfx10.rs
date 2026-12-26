@@ -51,10 +51,19 @@ impl RenderPassBuilder {
         self
     }
 
-    /// A diagnostic for the geometry engine: `GE_CNTL.BREAK_WAVE_AT_EOI`
-    /// (no wave holds two instances), `VGT_REUSE_OFF` (no vertex reuse),
-    /// and `VGT_SHADER_STAGES_EN.VS_W32_EN`, which radv also sets for an
-    /// NGG wave32 vertex shader. All off by default.
+    /// A diagnostic: `VGT_VERTEX_REUSE_BLOCK_CNTL` (14 by default; radv
+    /// leaves it at the reset value on gfx10).
+    pub fn set_gfx10_reuse_block(&mut self, depth: u32) -> &mut Self {
+        self.gfx10_reuse_block = depth & 0xff;
+        self
+    }
+
+    /// Geometry-engine settings: `GE_CNTL.BREAK_WAVE_AT_EOI` (no wave
+    /// holds two instances; off by default), `VGT_REUSE_OFF` (on by
+    /// default: with vertex reuse, indexed draws of shared-corner meshes
+    /// lose instances on gfx1036, see the RDNA2 spec), and
+    /// `VGT_SHADER_STAGES_EN.VS_W32_EN`, which radv also sets for an NGG
+    /// wave32 vertex shader (off by default).
     pub fn set_gfx10_ge_tests(&mut self, break_wave_at_eoi: bool, reuse_off: bool, vs_w32_en: bool) -> &mut Self {
         self.gfx10_break_wave_at_eoi = break_wave_at_eoi;
         self.gfx10_reuse_off = reuse_off;
@@ -178,7 +187,7 @@ impl RenderPassBuilder {
         // parameter-cache lines / 3) when binning; MAX_PRIM_PER_BATCH 1023.
         g.reg(r::PA_SC_BINNER_CNTL_1, if self.gfx10_binning { 84 } else { 15 } | 1023 << 16);
         g.reg(r::PA_SC_NGG_MODE_CNTL, 512);
-        g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, 14);
+        g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, self.gfx10_reuse_block);
         g.reg(r::GE_MIN_VTX_INDX, 0);
         g.reg(r::GE_INDX_OFFSET, 0);
         g.reg(r::GE_MAX_VTX_INDX, u32::MAX);
@@ -988,6 +997,13 @@ mod tests {
             b.end_render_pass().unwrap();
             decode(&b.into_dwords().unwrap()).0
         };
+        // A builder left alone keeps vertex reuse off.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.set_pipeline(&pipeline()).unwrap();
+        b.end_render_pass().unwrap();
+        assert_eq!(decode(&b.into_dwords().unwrap()).0[&r::VGT_REUSE_OFF], 1);
         let d = regs_for(false);
         assert_eq!(d[&r::GE_CNTL], 128 | 128 << 9);
         assert_eq!(d[&r::VGT_REUSE_OFF], 0);

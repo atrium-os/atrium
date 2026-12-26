@@ -62,6 +62,10 @@ const COLS: u32 = W / CW;
 const STRIDE: usize = 52;
 const CLEAR_ID: u32 = 0xffff_ffff;
 const WALL_ID: u32 = 0xeeee_eeee;
+const GRID_ID: u32 = 0xdddd_dddd;
+/// The grid pass: one instance of a 33 x 33 grid of shared corners
+/// (1,089 vertices, 2,048 triangles) over the whole target.
+const GRID: u32 = 33;
 /// Ludus's depths (reverse Z, NEAR / w): the wall, then every instance.
 const WALL_Z: f32 = 0.000_50;
 const ROW_Z: f32 = 0.000_61;
@@ -327,6 +331,10 @@ fn main() -> std::process::ExitCode {
     }
     let (wvb, wmem) = buffer(STRIDE as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
     write(wmem, 0, &wall);
+    let mut grid_row = wall;
+    grid_row[48..52].copy_from_slice(&GRID_ID.to_le_bytes());
+    let (grvb, grmem) = buffer(STRIDE as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+    write(grmem, 0, &grid_row);
     let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     let (ib, imem) = buffer(indices.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
     write(imem, 0, &indices);
@@ -351,6 +359,27 @@ fn main() -> std::process::ExitCode {
     write(kmem, 0, &cube);
     let (kib, kimem) = buffer(cube_ix.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
     write(kimem, 0, &cube_ix);
+    // The grid, in this mode's corner layout (stride 8, or Ludus's 20).
+    let n = GRID - 1;
+    let grid: Vec<u8> = (0..GRID * GRID)
+        .flat_map(|k| {
+            let (x, y) = ((k % GRID) as f32 / n as f32, (k / GRID) as f32 / n as f32);
+            if ludus { vec![x, y, 0.0, 0.0, 0.0] } else { vec![x, y] }
+        })
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let grid_ix: Vec<u8> = (0..n * n)
+        .flat_map(|c| {
+            let (i, j) = (c % n, c / n);
+            let v = |di: u32, dj: u32| (j + dj) * GRID + i + di;
+            [v(0, 0), v(1, 0), v(1, 1), v(0, 0), v(1, 1), v(0, 1)]
+        })
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+    let (gvb, gmem) = buffer(grid.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+    write(gmem, 0, &grid);
+    let (gib, gimem) = buffer(grid_ix.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
+    write(gimem, 0, &grid_ix);
     let out_bytes = u64::from(W * H * 4);
     let (ob, omem) = buffer(out_bytes, vk::BufferUsageFlags::TRANSFER_DST);
 
@@ -597,12 +626,21 @@ fn main() -> std::process::ExitCode {
     // quad, 3: the triangle, 24: the mesh), then the target read back.
     // Returns the pixels and the rows as the GPU read them.
     // `shape` 37: the cube at vertexOffset 8 (its second copy).
+    // GPU time of the last pass's render pass, in ticks.
+    let qp = unsafe {
+        dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None)
+    }
+    .expect("query pool");
+    let tick_ns = f64::from(unsafe { inst.get_physical_device_properties(pd) }.limits.timestamp_period);
+    let ticks = std::cell::Cell::new(None::<u64>);
     let draw = |vb: vk::Buffer, draws: u32, shape: u32| -> (Vec<u32>, Vec<u8>) {
         let vertex_offset = if shape == 37 { 8 } else { 0 };
         unsafe {
             dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
             dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
             dev.cmd_copy_buffer(cb, vb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: rows_bytes }]);
+            dev.cmd_reset_query_pool(cb, qp, 0, 2);
+            dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
             dev.cmd_begin_render_pass(
                 cb,
                 &vk::RenderPassBeginInfo::default().render_pass(rp).framebuffer(fb).render_area(area).clear_values(clears),
@@ -625,8 +663,15 @@ fn main() -> std::process::ExitCode {
             // The triangle's spill would lose to the instances it overlaps
             // at the same depth under GREATER: with depth it is the quad.
             let shape = if depth && shape == 3 { 6 } else { shape };
+            let grid_pass = shape == GRID * GRID;
+            if grid_pass {
+                dev.cmd_bind_vertex_buffers(cb, 0, &[gvb, grvb], &[0, 0]);
+                dev.cmd_bind_index_buffer(cb, gib, 0, vk::IndexType::UINT32);
+                dev.cmd_draw_indexed(cb, (GRID - 1) * (GRID - 1) * 6, 1, 0, 0, 0);
+            }
             // Ludus's mode draws its cube in every pass.
             let shape = if ludus { 36 } else { shape };
+            let draws = if grid_pass { 0 } else { draws };
             let corner_vb = match shape { 3 => tvb, 24 => mvb, 36 => kvb, _ => cvb };
             let corner_at = if shape == 36 && vertex_offset == 0 { 160 } else { 0 };
             dev.cmd_bind_vertex_buffers(cb, 0, &[corner_vb, vb], &[corner_at, 0]);
@@ -636,8 +681,8 @@ fn main() -> std::process::ExitCode {
                 dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
             }
             // `draws` past 1000 names the share: 1128 is draws of 128.
-            let share = if draws > 1000 { draws - 1000 } else { rows.div_ceil(draws) };
-            for k in 0..rows.div_ceil(share) {
+            let share = if draws > 1000 { draws - 1000 } else { rows.div_ceil(draws.max(1)) };
+            for k in 0..if draws == 0 { 0 } else { rows.div_ceil(share) } {
                 let first = k * share;
                 let n = share.min(rows.saturating_sub(first));
                 if n > 0 && shape == 36 {
@@ -649,12 +694,19 @@ fn main() -> std::process::ExitCode {
                 }
             }
             dev.cmd_end_render_pass(cb);
+            dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1);
             dev.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ob, &region);
             dev.end_command_buffer(cb).expect("end");
             let cbs = [cb];
             dev.reset_fences(&[fence]).expect("reset fence");
             dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).expect("submit");
             dev.wait_for_fences(&[fence], true, 10_000_000_000).expect("wait");
+            let mut t = [0u64; 2];
+            ticks.set(
+                dev.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64)
+                    .ok()
+                    .map(|()| t[1].wrapping_sub(t[0])),
+            );
             let p = dev.map_memory(omem, 0, out_bytes, vk::MemoryMapFlags::empty()).expect("map out");
             let v = std::slice::from_raw_parts(p.cast::<u32>(), (W * H) as usize).to_vec();
             dev.unmap_memory(omem);
@@ -671,6 +723,7 @@ fn main() -> std::process::ExitCode {
     let mut host = all.clone();
     let mut failed = 0u32;
     let mut checks = 0u32;
+    let (mut grid_failed, mut grid_checks) = (0u32, 0u32);
     // A pass's verdict: its wrong instances, and the rows whose bytes as the
     // GPU copied them differ from what the host wrote.
     let mut report = |what: String, (got, seen): (Vec<u32>, Vec<u8>), ids: &[u32], host: &[u8]| {
@@ -709,6 +762,39 @@ fn main() -> std::process::ExitCode {
         }
     }
     let (vb, vmem) = kept.expect("a buffer");
+    // `INSTANCE_ROWS_TIME=n`: the render pass's GPU time over n passes of
+    // the one-draw case and of the grid, as a median and range, before the
+    // checks.
+    let timed = env_or("INSTANCE_ROWS_TIME", 0);
+    for (what, shape) in [(format!("{rows} instances of {} in one draw", if ludus { "the cube" } else { "the quad" }), 6), ("the grid".to_string(), GRID * GRID)] {
+        if timed == 0 {
+            break;
+        }
+        let mut us: Vec<f64> = (0..timed)
+            .filter_map(|_| {
+                let _ = draw(vb, 1, shape);
+                ticks.get().map(|t| t as f64 * tick_ns / 1000.0)
+            })
+            .collect();
+        us.sort_by(f64::total_cmp);
+        match (us.first(), us.get(us.len() / 2), us.last()) {
+            (Some(lo), Some(mid), Some(hi)) => println!("time: {what}: median {mid:.1} us, {lo:.1} to {hi:.1} over {} passes", us.len()),
+            _ => println!("time: {what}: no timestamps"),
+        }
+    }
+    // The grid: one draw of one instance with heavy vertex sharing; every
+    // pixel must hold its id (a corner shaded wrong leaves a hole).
+    {
+        let (got, _) = draw(vb, 1, GRID * GRID);
+        let holes = got.iter().filter(|&&p| p != GRID_ID).count();
+        grid_checks += 1;
+        if holes == 0 {
+            println!("ok: one instance of a {GRID}x{GRID} grid of shared corners covers the target");
+        } else {
+            grid_failed += 1;
+            println!("WRONG: one instance of a {GRID}x{GRID} grid of shared corners leaves {holes} px without its id");
+        }
+    }
     for shape in [6, 3, 24] {
         report(format!("split: {rows} instances of {shape} vertices in four draws by firstInstance"), draw(vb, 4, shape), &ids, &host);
     }
@@ -747,6 +833,7 @@ fn main() -> std::process::ExitCode {
 
     unsafe {
         let _ = dev.device_wait_idle();
+        dev.destroy_query_pool(qp, None);
         dev.destroy_fence(fence, None);
         dev.destroy_command_pool(pool, None);
         dev.destroy_pipeline(pipe, None);
@@ -761,13 +848,14 @@ fn main() -> std::process::ExitCode {
         dev.free_memory(dmem, None);
         dev.destroy_image(img, None);
         dev.free_memory(img_mem, None);
-        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (wvb, wmem), (kvb, kmem), (kib, kimem), (rb, rbmem), (ib, imem), (ob, omem)] {
+        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (wvb, wmem), (kvb, kmem), (kib, kimem), (gvb, gmem), (gib, gimem), (grvb, grmem), (rb, rbmem), (ib, imem), (ob, omem)] {
             dev.destroy_buffer(b, None);
             dev.free_memory(m, None);
         }
         dev.destroy_device(None);
         inst.destroy_instance(None);
     }
+    let (failed, checks) = (failed + grid_failed, checks + grid_checks);
     if failed == 0 {
         println!("PASS: {checks} passes of {rows} instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id");
         0.into()

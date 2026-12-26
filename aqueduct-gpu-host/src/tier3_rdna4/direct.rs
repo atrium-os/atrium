@@ -1165,19 +1165,32 @@ mod hw {
         })
     }
 
-    /// gfx1036 geometry-engine diagnostics, off by default:
+    /// gfx1036 geometry-engine settings. Vertex reuse is off: with it,
+    /// indexed draws of shared-corner meshes lose instances (the RDNA2
+    /// spec, "Vertex reuse"). Diagnostics, all off by default:
     /// `ATRIUM_RDNA2_GE_EOI=1` (`GE_CNTL.BREAK_WAVE_AT_EOI`),
-    /// `ATRIUM_RDNA2_REUSE_OFF=1` (`VGT_REUSE_OFF`), `ATRIUM_RDNA2_VS_W32=1`
-    /// (`VGT_SHADER_STAGES_EN.VS_W32_EN`, as radv). Off in a jail.
+    /// `ATRIUM_RDNA2_REUSE_ON=1` (vertex reuse back on, to reproduce the
+    /// fault), `ATRIUM_RDNA2_VS_W32=1` (`VS_W32_EN`, as radv).
     fn rdna2_ge_tests() -> (bool, bool, bool) {
         static TESTS: OnceLock<(bool, bool, bool)> = OnceLock::new();
         *TESTS.get_or_init(|| {
             let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
-            let t = (on("ATRIUM_RDNA2_GE_EOI"), on("ATRIUM_RDNA2_REUSE_OFF"), on("ATRIUM_RDNA2_VS_W32"));
-            if t.0 || t.1 || t.2 {
+            let t = (on("ATRIUM_RDNA2_GE_EOI"), !on("ATRIUM_RDNA2_REUSE_ON"), on("ATRIUM_RDNA2_VS_W32"));
+            if t.0 || !t.1 || t.2 {
                 log::warn!("geometry engine: break wave at EOI {}, reuse off {}, VS_W32_EN {} (a diagnostic)", t.0, t.1, t.2);
             }
             t
+        })
+    }
+
+    /// A diagnostic, unset by default:
+    /// `ATRIUM_RDNA2_REUSE_BLOCK=<n>` writes `VGT_VERTEX_REUSE_BLOCK_CNTL`.
+    fn rdna2_reuse_block() -> Option<u32> {
+        static DEPTH: OnceLock<Option<u32>> = OnceLock::new();
+        *DEPTH.get_or_init(|| {
+            let d = std::env::var("ATRIUM_RDNA2_REUSE_BLOCK").ok()?.parse::<u32>().ok().filter(|&d| d <= 0xff)?;
+            log::warn!("geometry engine: VGT_VERTEX_REUSE_BLOCK_CNTL {d} (a diagnostic)");
+            Some(d)
         })
     }
 
@@ -1189,6 +1202,9 @@ mod hw {
             b.set_gfx10_db_tests(over, late);
             let (eoi, reuse_off, vs_w32) = rdna2_ge_tests();
             b.set_gfx10_ge_tests(eoi, reuse_off, vs_w32);
+            if let Some(d) = rdna2_reuse_block() {
+                b.set_gfx10_reuse_block(d);
+            }
         }
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
