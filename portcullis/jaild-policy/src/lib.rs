@@ -30,6 +30,8 @@ pub enum PolicyError {
     MissingSection(&'static str),
     #[error("invalid [build_jails] policy ({rule}): {detail}")]
     InvalidBuildJails { rule: &'static str, detail: String },
+    #[error("sysfil profile {0:?}: a profile's name may not start with \"need:\"")]
+    SysfilProfileName(String),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -283,7 +285,7 @@ impl SysfilPolicy {
         if path.len() >= 8 {
             return Err(format!("sysfil profile includes nest deeper than 8 at {name}"));
         }
-        let prof = self.profiles.get(name)
+        let prof = self.profiles.get(name).filter(|_| !name.starts_with("need:"))
             .ok_or_else(|| format!("no sysfil profile {name:?}"))?;
         path.push(name.to_string());
         for inc in &prof.include {
@@ -1596,6 +1598,11 @@ impl Policy {
             .map_err(|e| PolicyError::Read(path.display().to_string(), e))?;
         let mut policy: Policy = toml::from_str(&bytes)?;
         policy.sysfil.class_modes = policy.sysfil_class_modes.clone();
+        // An include of that form is a need; a profile so named would let a
+        // jaild that does not know the need resolve it as an empty profile.
+        if let Some(name) = policy.sysfil.profiles.keys().find(|n| n.starts_with("need:")) {
+            return Err(PolicyError::SysfilProfileName(name.clone()));
+        }
         if policy.schema_version != SCHEMA_VERSION {
             return Err(PolicyError::SchemaVersion {
                 found: policy.schema_version,
@@ -1669,6 +1676,17 @@ mod tests {
         assert_eq!(s.needs("forks").unwrap(), vec![SysfilNeed::MemoryLimit]);
         assert_eq!(s.needs("outer").unwrap(), vec![SysfilNeed::MemoryLimit]);
         assert_eq!(s.resolve("forks").unwrap().syscalls.as_deref(), Some("fork,read"), "a need adds nothing to the lists");
+        // A profile cannot stand in for a need, by include or by name.
+        s.profiles.insert("need:noexec_home".into(), SysfilProfile::default());
+        assert!(s.resolve("need:noexec_home").is_err());
+        let dir = std::env::temp_dir().join(format!("jaild-policy-need-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/jaild.policy.toml")).unwrap();
+        let edited = shipped.replacen("[sysfil.profiles.windows]", "[sysfil.profiles.\"need:memory_limit\"]\n\n[sysfil.profiles.windows]", 1);
+        assert_ne!(edited, shipped);
+        std::fs::write(dir.join("p.toml"), edited).unwrap();
+        assert!(matches!(Policy::load(dir.join("p.toml")), Err(PolicyError::SysfilProfileName(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
         // A need this jaild does not know: the class is refused, both ways in.
         assert!(s.resolve("later").is_err());
         assert!(s.needs("later").is_err());
