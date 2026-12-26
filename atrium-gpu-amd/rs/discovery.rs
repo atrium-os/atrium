@@ -69,6 +69,29 @@ pub mod hwid {
     pub const DAZ: u16 = 274;
 }
 
+/// gc_info's table id ("GC"), and the words of version 1.0 read here.
+pub const GC_TABLE_ID: u32 = 0x4347;
+const GC_WORDS: usize = 19;
+
+/// From the GC table (discovery.h gc_info_v1_0; the fields the cleaner
+/// needs). Per-SA WGP counts are of the full part: harvesting only removes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcInfo {
+    pub version_minor: u16,
+    pub num_se: u32,
+    pub num_wgp0_per_sa: u32,
+    pub num_wgp1_per_sa: u32,
+    pub num_rb_per_se: u32,
+    /// VGPRs per SIMD lane.
+    pub num_gprs: u32,
+    pub wave_size: u32,
+    pub max_waves_per_simd: u32,
+    /// LDS per CU, KiB.
+    pub lds_size_kib: u32,
+    pub num_sa_per_se: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryError {
     Truncated,
@@ -78,6 +101,7 @@ pub enum DiscoveryError {
     BadIpChecksum { want: u16, got: u16 },
     TooManyDies(u16),
     OutOfBounds,
+    BadGcTable,
 }
 
 type R<T> = Result<T, DiscoveryError>;
@@ -211,6 +235,45 @@ impl<'a> Discovery<'a> {
             die_offsets,
             base_addr_64: ip_version >= 4 && (flags & 1) != 0,
         })
+    }
+
+    /// The GC table (gc_info, table id "GC"): the shader topology the part was
+    /// built with, before any harvesting. None when the list has no GC table.
+    pub fn gc_info(&self) -> R<Option<GcInfo>> {
+        let t = self.tables[TABLE_GC];
+        if t.offset == 0 {
+            return Ok(None);
+        }
+        let off = t.offset as usize;
+        if le32(self.bin, off)? != GC_TABLE_ID {
+            return Err(DiscoveryError::BadGcTable);
+        }
+        let version_major = le16(self.bin, off + 4)?;
+        let version_minor = le16(self.bin, off + 6)?;
+        let size = le32(self.bin, off + 8)? as usize;
+        let bytes = self
+            .bin
+            .get(off..off.checked_add(size).ok_or(DiscoveryError::OutOfBounds)?)
+            .ok_or(DiscoveryError::Truncated)?;
+        if checksum(bytes) != t.checksum || version_major != 1 || size < 12 + GC_WORDS * 4 {
+            return Err(DiscoveryError::BadGcTable);
+        }
+        let mut w = [0u32; GC_WORDS];
+        for (i, v) in w.iter_mut().enumerate() {
+            *v = le32(self.bin, off + 12 + i * 4)?;
+        }
+        Ok(Some(GcInfo {
+            version_minor,
+            num_se: w[0],
+            num_wgp0_per_sa: w[1],
+            num_wgp1_per_sa: w[2],
+            num_rb_per_se: w[3],
+            num_gprs: w[5],
+            wave_size: w[11],
+            max_waves_per_simd: w[12],
+            lds_size_kib: w[14],
+            num_sa_per_se: w[16],
+        }))
     }
 
     /// Every IP instance on every die, in table order. A malformed entry

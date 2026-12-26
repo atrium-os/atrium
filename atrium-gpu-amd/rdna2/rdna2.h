@@ -49,6 +49,17 @@ struct rdna2_ip_info {
 };
 int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
 	    struct rdna2_ip_info *out);			/* Rust, rdna2_rs.rs */
+/* Same layout as rs/discovery.rs GcInfo: the GC table, unharvested. */
+struct rdna2_gc_info {
+	uint16_t	version_minor;
+	uint32_t	num_se, num_wgp0_per_sa, num_wgp1_per_sa, num_rb_per_se;
+	uint32_t	num_gprs;	/* VGPRs a SIMD lane */
+	uint32_t	wave_size, max_waves_per_simd;
+	uint32_t	lds_size_kib;	/* a CU's */
+	uint32_t	num_sa_per_se;
+};
+int	atrium_rdna2_gc_info(const uint8_t *bin, size_t len,
+	    struct rdna2_gc_info *out);			/* Rust, rdna2_rs.rs */
 int	atrium_rdna2_psp_toc(const uint8_t *bin, size_t len, uint32_t *off,
 	    uint32_t *size);				/* Rust, rdna2_rs.rs */
 /* Same layout as rs/fw.rs IpImage. */
@@ -78,6 +89,8 @@ struct rdna2_softc {
 	struct resource		*regs;		/* BAR5, the register file */
 	int			regs_rid;
 	struct rdna2_ip_info	ip;
+	struct rdna2_gc_info	gcinfo;		/* gcinfo_ok: the table was read */
+	bool			gcinfo_ok;
 	uint32_t		vram_mib;	/* RCC_CONFIG_MEMSIZE */
 	/* NBIO's indirect pair (bytes in BAR5) for registers past BAR5. */
 	bus_size_t		pcie_index, pcie_data;

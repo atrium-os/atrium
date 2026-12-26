@@ -20,7 +20,7 @@
  *            reader stores v2..v255 and s9..s105 without writing them;
  *   gpr64-shared: the same in wave64 with SHARED_VGPR_CNT at its most.
  * Every wave also stores its HW_ID1. A case counts only if both its
- * writer and its reader passes ran on every CU (SI_LEFT_CUS, 2 on
+ * writer and its reader passes ran on every SIMD (SI_LEFT_SIMDS, 4 on
  * gfx1036); otherwise it says INCONCLUSIVE.
  *
  * For each kind:
@@ -107,7 +107,7 @@ static const struct kind *K;	/* the kind under test */
 #define IDS_OFF		((uint64_t)nwg * REGION)
 #define DST_BYTES	(IDS_OFF + 4096u)
 
-/* The CUs a pass's waves ran on: (SE, SA, WGP, SIMD / 2) from HW_ID1. */
+/* The SIMDs a pass's waves ran on: (SE, SA, WGP, SIMD) from HW_ID1. */
 struct cus { uint64_t bit[8]; };
 
 static int
@@ -176,7 +176,7 @@ struct cl {
 	uint64_t code_va, ib_va, dst_va, value;
 };
 
-/* Add the CUs in a pass's id table (two waves a workgroup) to `m`. */
+/* Add the SIMDs in a pass's id table (two waves a workgroup) to `m`. */
 static void
 cl_ids(const uint32_t *ids, struct cus *m)
 {
@@ -188,8 +188,8 @@ cl_ids(const uint32_t *ids, struct cus *m)
 		se = (ids[i] >> 18) & 7;
 		sa = (ids[i] >> 16) & 1;
 		wgp = (ids[i] >> 10) & 15;
-		cu = (ids[i] >> 9) & 1;		/* SIMD_ID / 2 */
-		key = ((se * 2 + sa) * 16 + wgp) * 2 + cu;
+		cu = (ids[i] >> 8) & 3;		/* SIMD_ID */
+		key = ((se * 2 + sa) * 16 + wgp) * 4 + cu;
 		m->bit[key / 64] |= 1ull << (key % 64);
 	}
 }
@@ -207,7 +207,7 @@ cl_writer_ids(struct cl *c, struct cus *m)
 	return (0);
 }
 
-/* The CUs in `m`, as SE.SA.WGP.CU. */
+/* The SIMDs in `m`, as SE.SA.WGP.SIMD. */
 static void
 cus_print(const char *what, const struct cus *m)
 {
@@ -216,8 +216,8 @@ cus_print(const char *what, const struct cus *m)
 	printf("  %s %s ran on:", K->name, what);
 	for (key = 0; key < 512; key++)
 		if (m->bit[key / 64] & 1ull << (key % 64))
-			printf(" %u.%u.%u.%u", key / 64, (key / 32) % 2,
-			    (key / 2) % 16, key % 2);
+			printf(" %u.%u.%u.%u", key / 128, (key / 64) % 2,
+			    (key / 4) % 16, key % 4);
 	printf("\n");
 }
 
@@ -227,7 +227,7 @@ covered(const char *what, const struct cus *w, const struct cus *r)
 {
 	if (cus_count(w) >= ncus && cus_count(r) >= ncus)
 		return (1);
-	printf("INCONCLUSIVE: %s %s: the writer ran on %d CUs, the reader on "
+	printf("INCONCLUSIVE: %s %s: the writer ran on %d SIMDs, the reader on "
 	    "%d, of %d\n", K->name, what, cus_count(w), cus_count(r), ncus);
 	inconclusive = 1;
 	return (0);
@@ -359,7 +359,7 @@ cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
 
 /*
  * Words of the reader's copy equal to `mark` (in each workgroup's first
- * K->bytes), the words not 0, and the CUs its waves ran on into `m`.
+ * K->bytes), the words not 0, and the SIMDs its waves ran on into `m`.
  * -1 on an error.
  */
 static long
@@ -614,7 +614,7 @@ main(void)
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	nwg = env_int("SI_LEFT_WG", 8);
-	ncus = env_int("SI_LEFT_CUS", 2);
+	ncus = env_int("SI_LEFT_SIMDS", 4);
 	if (nwg > 512 || (fd = open(dev, O_RDWR)) < 0) {
 		printf("SKIP: open %s: %s\n", dev, strerror(errno));
 		return (2);

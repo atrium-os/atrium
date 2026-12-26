@@ -61,7 +61,7 @@ rdna2_is_amd_display(device_t dev)
  */
 static int
 rdna2_read_discovery(struct resource *regs, struct rdna2_ip_info *ip,
-    uint32_t *vram_mib)
+    uint32_t *vram_mib, struct rdna2_gc_info *gc, bool *gc_ok)
 {
 	uint32_t memsize, *buf;
 	uint64_t addr;
@@ -85,6 +85,9 @@ rdna2_read_discovery(struct resource *regs, struct rdna2_ip_info *ip,
 	}
 	err = atrium_rdna2_discovery_parse((const uint8_t *)buf,
 	    DISCOVERY_SIZE, ip);
+	if (gc != NULL)
+		*gc_ok = err == 0 && atrium_rdna2_gc_info((const uint8_t *)buf,
+		    DISCOVERY_SIZE, gc) == 0;
 	free(buf, M_RDNA2);
 	if (err != 0)
 		return (ENXIO);
@@ -112,7 +115,7 @@ rdna2_probe(device_t dev)
 	regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
 	if (regs == NULL)
 		return (ENXIO);
-	err = rdna2_read_discovery(regs, &ip, &mib);
+	err = rdna2_read_discovery(regs, &ip, &mib, NULL, NULL);
 	bus_release_resource(dev, SYS_RES_MEMORY, rid, regs);
 	if (err != 0 || !rdna2_gc_is_ours(&ip))
 		return (ENXIO);
@@ -541,7 +544,8 @@ rdna2_attach(device_t dev)
 			device_printf(dev, "no doorbell BAR; queues poll\n");
 	}
 	/* Probe saw GC 10.3; the softc gets its own copy of the table. */
-	if (rdna2_read_discovery(sc->regs, &sc->ip, &sc->vram_mib) != 0 ||
+	if (rdna2_read_discovery(sc->regs, &sc->ip, &sc->vram_mib,
+	    &sc->gcinfo, &sc->gcinfo_ok) != 0 ||
 	    !rdna2_gc_is_ours(&sc->ip)) {
 		device_printf(dev, "IP discovery changed since probe\n");
 		rdna2_detach(dev);
@@ -550,6 +554,15 @@ rdna2_attach(device_t dev)
 	device_printf(dev, "%u MiB VRAM carve-out, %u IP instances\n",
 	    sc->vram_mib, sc->ip.nips);
 	rdna2_ip_print(sc, "GC", &sc->ip.gc);
+	if (sc->gcinfo_ok)
+		device_printf(dev, "GC table 1.%u: %u SE, %u SA a SE, %u+%u WGP "
+		    "a SA, %u VGPRs a lane, %u waves a SIMD, %u KiB LDS a CU\n",
+		    sc->gcinfo.version_minor, sc->gcinfo.num_se,
+		    sc->gcinfo.num_sa_per_se, sc->gcinfo.num_wgp0_per_sa,
+		    sc->gcinfo.num_wgp1_per_sa, sc->gcinfo.num_gprs,
+		    sc->gcinfo.max_waves_per_simd, sc->gcinfo.lds_size_kib);
+	else
+		device_printf(dev, "no GC table: the cleaner will refuse\n");
 	rdna2_ip_print(sc, "PSP", &sc->ip.mp0);
 	rdna2_ip_print(sc, "SMU", &sc->ip.mp1);
 	rdna2_ip_print(sc, "SMUIO", &sc->ip.smuio);

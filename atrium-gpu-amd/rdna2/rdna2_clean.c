@@ -111,6 +111,32 @@ clean_dispatch(struct rdna2_softc *sc, uint32_t *p, uint64_t code,
 	return (n);
 }
 
+/*
+ * The waves above fill one WGP of 4 SIMD32, each with 1024 VGPRs a lane
+ * and 16 wave slots, and 128 KiB of LDS. The GC table (the part as built,
+ * before harvesting) must say exactly that: on a larger part they would
+ * all fit and leave the rest uncleaned. A harvested part is smaller, and
+ * then the waves do not all fit (the counters fall short).
+ */
+static int
+clean_shape(struct rdna2_softc *sc)
+{
+	const struct rdna2_gc_info *g = &sc->gcinfo;
+
+	if (sc->gcinfo_ok && g->num_se == 1 && g->num_sa_per_se == 1 &&
+	    g->num_wgp0_per_sa + g->num_wgp1_per_sa == 1 &&
+	    g->num_gprs == 1024 && g->max_waves_per_simd == 16 &&
+	    g->lds_size_kib == 64)
+		return (0);
+	device_printf(sc->dev, "clean: the device is not the shape the cleaner "
+	    "fills (GC table %s: %u SE, %u SA a SE, %u+%u WGP a SA, %u VGPRs, "
+	    "%u waves a SIMD, %u KiB LDS a CU): the queue is not handed over\n",
+	    sc->gcinfo_ok ? "read" : "missing", g->num_se, g->num_sa_per_se,
+	    g->num_wgp0_per_sa, g->num_wgp1_per_sa, g->num_gprs,
+	    g->max_waves_per_simd, g->lds_size_kib);
+	return (EIO);
+}
+
 /* The code pages, made and mapped on first use, kept until detach. */
 static int
 clean_code(struct rdna2_softc *sc)
@@ -147,6 +173,8 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 
 	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) != 0)
 		return (0);
+	if ((err = clean_shape(sc)) != 0)
+		return (err);
 	if ((err = clean_code(sc)) != 0)
 		return (err);
 	cnt = sc->clean_page[2];

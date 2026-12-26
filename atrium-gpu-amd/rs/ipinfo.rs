@@ -47,13 +47,14 @@ pub const E_SIGNATURE: i32 = -2;
 pub const E_CHECKSUM: i32 = -3;
 pub const E_LAYOUT: i32 = -4;
 pub const E_BASE_RANGE: i32 = -5;
+pub const E_NO_GC: i32 = -6;
 
 fn code(e: DiscoveryError) -> i32 {
     match e {
         DiscoveryError::Truncated => E_TRUNCATED,
         DiscoveryError::BadBinarySignature(_) | DiscoveryError::BadIpSignature(_) => E_SIGNATURE,
         DiscoveryError::BadBinaryChecksum { .. } | DiscoveryError::BadIpChecksum { .. } => E_CHECKSUM,
-        DiscoveryError::TooManyDies(_) | DiscoveryError::OutOfBounds => E_LAYOUT,
+        DiscoveryError::TooManyDies(_) | DiscoveryError::OutOfBounds | DiscoveryError::BadGcTable => E_LAYOUT,
     }
 }
 
@@ -69,6 +70,19 @@ fn ver(ip: &IpInstance) -> Result<IpVer, i32> {
 }
 
 /// Parse `bin` and fill `out` (die 0, instance 0 of each block). 0 or E_*.
+/// The GC table into `out`; 0, a negative code, or E_NO_GC when there is none.
+pub fn fill_gc(bin: &[u8], out: &mut crate::discovery::GcInfo) -> i32 {
+    *out = Default::default();
+    match Discovery::parse(bin).and_then(|d| d.gc_info()) {
+        Ok(Some(g)) => {
+            *out = g;
+            0
+        }
+        Ok(None) => E_NO_GC,
+        Err(e) => code(e),
+    }
+}
+
 pub fn fill(bin: &[u8], out: &mut IpInfo) -> i32 {
     *out = IpInfo::default();
     let d = match Discovery::parse(bin) {
