@@ -3471,6 +3471,12 @@ fn build_two_set_vs() -> Vec<u8> {
 /// `uniform Joints { vec4 m[1024]; }` (exactly 16 KiB, the last block) and
 /// the second lane is `m[gl_VertexIndex + 100000].y`.
 fn build_two_set_vs_with(far: bool) -> Vec<u8> {
+    build_two_set_vs_at(far.then_some(100_000))
+}
+
+/// [`build_two_set_vs_with`] with the index `gl_VertexIndex + by`.
+fn build_two_set_vs_at(far_by: Option<i32>) -> Vec<u8> {
+    let far = far_by.is_some();
     use rspirv::binary::Assemble;
     use rspirv::dr::Operand;
     use rspirv::spirv::{
@@ -3500,7 +3506,7 @@ fn build_two_set_vs_with(far: bool) -> Vec<u8> {
     b.member_decorate(joints_block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
     b.decorate(joints_block, Decoration::Block, vec![]);
     let joints = uniform_block_var(&mut b, if far { joints_block } else { block }, 2, 0);
-    let c_far = b.constant_bit32(i32t, 100_000);
+    let c_far = b.constant_bit32(i32t, far_by.unwrap_or(0) as u32);
     let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
     let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
     let ptr_uni_f32 = b.type_pointer(None, StorageClass::Uniform, f32t);
@@ -3678,17 +3684,24 @@ fn tier2_backend_uniform_blocks_are_told_apart_by_set() {
     }
 }
 
-/// A dynamic index past a uniform array in the last block a stage reads
-/// (`m[gl_VertexIndex + 100000]` of `vec4 m[1024]`, set 2) reads the
-/// array's last element, as GLSL's robust access clamps it, never past the
-/// blocks the host passes.
+/// A dynamic index past either end of a uniform array in the last block a
+/// stage reads (`m[gl_VertexIndex + 100000]` and `m[gl_VertexIndex -
+/// 100000]` of `vec4 m[1024]`, set 2) reads the array's last element: the
+/// clamp compares the index unsigned, so a negative one is past the end
+/// too. Never past the blocks the host passes.
 #[test]
 fn tier2_backend_a_uniform_index_past_its_array_reads_in_bounds() {
+    for by in [100_000, -100_000] {
+        uniform_index_past_its_array(by);
+    }
+}
+
+fn uniform_index_past_its_array(by: i32) {
     use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
     use aqueduct_gpu::opcodes::FrameOp;
 
     let (_cache, registry) = tier2_registry();
-    let vs_id = registry.register(&build_two_set_vs_with(true)).expect("vs");
+    let vs_id = registry.register(&build_two_set_vs_at(Some(by))).expect("vs");
     let fs_id = registry.register(&build_two_set_fs(false)).expect("fs");
     let backend = Tier2Backend::new(registry);
     let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF611);
@@ -3737,7 +3750,7 @@ fn tier2_backend_a_uniform_index_past_its_array_reads_in_bounds() {
     let px = backend.read_image_pixels(image_id).unwrap();
     let want: Vec<u32> = [1.5f32, 7.0, 3.5, 4.5].iter().map(|f| f.to_bits()).collect();
     for (x, y) in [(0, 0), (5, 3), (7, 7)] {
-        assert_eq!(texel_words(&px, 16, 8, x, y), want, "colour at ({x},{y})");
+        assert_eq!(texel_words(&px, 16, 8, x, y), want, "index + {by}: colour at ({x},{y})");
     }
 }
 

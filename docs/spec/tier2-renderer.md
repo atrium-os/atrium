@@ -733,8 +733,12 @@ index past the last block's array reads its last element, never past the
 blocks the host passes. A descriptor table reaching past
 `FS_UNIFORMS_UBO_BASE` beside blocks the shader reads skips the draw (a
 warning), and a `BindDescriptors` body that does not hold the writes it
-counts is ignored whole. Open: compute shaders still read one block at
-offset 0, whatever their set and binding.
+counts is ignored whole. The clamp compares the index unsigned, so a
+negative index clamps to the last element too. Open: compute shaders
+still read one block at offset 0, whatever their set and binding; the
+arm64 backend should build large constant offsets in a register rather
+than refuse them; and a malformed frame op should fail the frame rather
+than be skipped with a warning (it leaves earlier bindings in place).
 
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,
