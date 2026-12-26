@@ -590,9 +590,18 @@ extent as laid out (each side shifted down, rounded up, so the gfx10 CB, which
 takes the row pitch from the width, gets the level's 256-byte-aligned pitch;
 GFX12 takes the pitch as given). The load-op clear and ClearAttachments write
 that level of the view's layers; the fast clears stay off for it. One mip per
-pass: attachments of one pass through views of different mips are refused, as
-is a depth view of a mip above 0 (a multi-mip depth image is refused at bind).
-`loader_mip_render` checks it: 32 passes into mips 1 and 2 of 64x48 and
+pass: attachments of one pass through views of different mips are refused.
+Depth stays at mip 0 (a multi-mip depth attachment image is refused, and the ICD and the executor refuse a depth view of a mip above 0),
+so a pass into a colour mip above 0 has no depth attachment. Only linear
+images have mips above 0 to draw into: a colour image is tiled only when it
+has one mip, so bloom and mip chains render linear for now (tiled mips are
+the follow-up that counts for speed). The gfx10 CB takes each level's rows
+as the layout pads them (256 bytes; a unit test checks RGBA8, RGBA16F, R8
+and RG16F at every width 1..=4096); GFX12 pads levels past 0 to 128, which
+its CB does not take, so the ICD refuses a mip above 0 there at begin, by
+name, until that is done.
+`loader_mip_render` checks it (and that a pass through two mips fails to
+record with the device up): 32 passes into mips 1 and 2 of 64x48 and
 101x61 four-mip images of one and two layers, by render pass and by dynamic
 rendering, with and without a draw, every texel of every subresource read
 back.

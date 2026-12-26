@@ -10,7 +10,9 @@
 //! render area one texel in from the left and top edges, and in half the
 //! cases a full-screen green triangle drawn after it. Every texel of every
 //! mip and layer is read back: the render area of the view's mip and layer
-//! holds green (drawn) or white, and everything else its own value. 32 cases.
+//! holds green (drawn) or white, and everything else its own value. 32 cases,
+//! and one pass through views of two different mips, which must fail to
+//! record (one mip per pass) and leave the device up.
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::Operand;
@@ -529,6 +531,99 @@ fn main() -> std::process::ExitCode {
             dev.destroy_image(img, None);
             dev.free_memory(imem, None);
         }
+        // One pass through views of two different mips (legal Vulkan the
+        // driver does not do yet): the command buffer fails to record, and
+        // the device stays up for the next pass.
+        let refusal_ok;
+        {
+            let mk = || {
+                let img = dev
+                    .create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(format)
+                            .extent(vk::Extent3D { width: 64, height: 48, depth: 1 })
+                            .mip_levels(MIPS)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                            .initial_layout(vk::ImageLayout::UNDEFINED),
+                        None,
+                    )
+                    .expect("image");
+                let req = dev.get_image_memory_requirements(img);
+                let mem = dev
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(memory_type(
+                            &props,
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        )),
+                        None,
+                    )
+                    .expect("image memory");
+                dev.bind_image_memory(img, mem, 0).expect("bind image");
+                (img, mem)
+            };
+            let (a, am) = mk();
+            let (b, bm) = mk();
+            let view = |img: vk::Image, mip: u32| {
+                dev.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: mip,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+                .expect("view")
+            };
+            let (va, vb2) = (view(a, 1), view(b, 2));
+            let att = |v: vk::ImageView| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(v)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [1.0; 4] } })
+            };
+            let atts = [att(va), att(vb2)];
+            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 16, height: 12 } };
+            dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+            dev.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&atts));
+            dev.cmd_end_rendering(cb);
+            let refused = dev.end_command_buffer(cb).is_err();
+            dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
+            // The device still runs an empty submit.
+            dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+            dev.end_command_buffer(cb).expect("end");
+            let alive = dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).is_ok()
+                && dev.queue_wait_idle(queue).is_ok();
+            println!(
+                "one pass through mips 1 and 2: {} at record, device {}{}",
+                if refused { "refused" } else { "recorded" },
+                if alive { "up" } else { "lost" },
+                if refused && alive { ": ok" } else { "  WRONG" }
+            );
+            refusal_ok = refused && alive;
+            for v in [va, vb2] {
+                dev.destroy_image_view(v, None);
+            }
+            for (i, m) in [(a, am), (b, bm)] {
+                dev.destroy_image(i, None);
+                dev.free_memory(m, None);
+            }
+        }
+        if !refusal_ok {
+            failed += 1;
+        }
         dev.destroy_pipeline_layout(layout, None);
         dev.destroy_shader_module(vs, None);
         dev.destroy_shader_module(fs, None);
@@ -541,10 +636,13 @@ fn main() -> std::process::ExitCode {
         dev.destroy_device(None);
         instance.destroy_instance(None);
         if failed == 0 {
-            println!("PASS: {} passes into mips 1 and 2 land in that mip's render area only", cases.len());
+            println!(
+                "PASS: {} passes into mips 1 and 2 land in that mip's render area only, and a pass through two mips is refused cleanly",
+                cases.len()
+            );
             0.into()
         } else {
-            println!("FAIL: {failed} of {} cases wrong", cases.len());
+            println!("FAIL: {failed} of {} cases wrong", cases.len() + 1);
             1.into()
         }
     }

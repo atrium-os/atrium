@@ -1771,6 +1771,11 @@ mod hw {
                         "{role} attachment view {raw} starts at mip {mip} of a tiled image: only a linear image's mips are drawn into"
                     ));
                 }
+                if !target::is_gfx10() {
+                    return Err(format!(
+                        "{role} attachment view {raw} starts at mip {mip}: drawing into a mip above 0 is done on gfx1036 only"
+                    ));
+                }
             }
             Ok((v.image_id, v.base_array_layer, Some(v.layer_count), mip))
         }
@@ -6062,21 +6067,19 @@ mod hw {
                         // pitch register and takes the pitch from that width,
                         // which must then give the level's pitch; the GFX12
                         // one takes any 256-byte multiple.
-                        let (sub_off, pitch, _, _) =
-                            image_subresource_offset(&t.layout, mip, layer, t.array_layers.max(1))?;
-                        let up = |d: u32| d.checked_sub(1).map(|d| (d >> mip) + 1).ok_or("empty image");
-                        let (w, h) = (up(t.width)?, up(t.height)?);
-                        let pitch_ok = if target::is_gfx10() {
-                            fmt.checked_aligned_pitch_bytes(w) == Some(pitch)
-                        } else {
-                            pitch % 256 == 0 && fmt.checked_aligned_pitch_bytes(w).is_some_and(|p| p <= pitch)
-                        };
-                        if t.tiled_64kb || !pitch_ok {
-                            return Err(format!(
-                                "colour attachment {} mip {mip}: its rows ({pitch} bytes) are not what the CB takes for {w} pixels",
-                                cid.raw()
-                            ));
+                        if t.tiled_64kb {
+                            return Err(format!("colour attachment {} mip {mip} of a tiled image", cid.raw()));
                         }
+                        let (sub_off, w, h, pitch) = super::super::direct_wave_a::gfx10_colour_mip_rows(
+                            &t.layout,
+                            t.width,
+                            t.height,
+                            mip,
+                            layer,
+                            t.array_layers.max(1),
+                            fmt.bytes_per_pixel(),
+                        )
+                        .map_err(|e| format!("colour attachment {} {e}", cid.raw()))?;
                         let va = t.gpu_va().checked_add(sub_off).ok_or("colour mip attachment VA overflow")?;
                         if va & 0xff != 0 {
                             return Err(format!("colour attachment {} mip {mip} is not 256-byte aligned", cid.raw()));

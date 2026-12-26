@@ -687,6 +687,34 @@ pub(crate) fn linear_layout_for(
     })
 }
 
+/// Where the gfx10 CB draws into mip `mip` of layer `layer` of a linear
+/// image: `(byte offset, width, height, row pitch)`, the width and height
+/// as the hardware lays the level out (each side shifted down, rounded up).
+/// The gfx10 CB has no pitch register: it takes a target's rows as its
+/// width times `bpp` rounded up to 256 bytes, so the level's pitch must be
+/// that, and its offset 256-byte aligned; anything else is refused.
+pub(crate) fn gfx10_colour_mip_rows(
+    layout: &ImageLayoutInfo,
+    width: u32,
+    height: u32,
+    mip: u32,
+    layer: u32,
+    array_layers: u32,
+    bpp: u32,
+) -> Result<(u64, u32, u32, u32), String> {
+    let (off, pitch, _, _) = image_subresource_offset(layout, mip, layer, array_layers)?;
+    let up = |d: u32| d.checked_sub(1).and_then(|d| d.checked_shr(mip)).map(|d| d + 1).ok_or("empty image or mip past 31");
+    let (w, h) = (up(width)?, up(height)?);
+    let cb_pitch = w.checked_mul(bpp).and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32));
+    if cb_pitch != Some(pitch) {
+        return Err(format!("mip {mip}: its rows ({pitch} bytes) are not what the CB takes for {w} pixels"));
+    }
+    if off % IMAGE_ALIGN_BYTES != 0 {
+        return Err(format!("mip {mip} is not 256-byte aligned"));
+    }
+    Ok((off, w, h, pitch))
+}
+
 /// Resolve `(byte_offset, pitch_bytes, mip_width, mip_height)` for one `(mip_level, array_layer)` subresource.
 pub(crate) fn image_subresource_offset(
     layout: &ImageLayoutInfo,
@@ -6177,6 +6205,44 @@ impl SlabFreeList {
 
 #[cfg(test)]
 mod tests {
+    /// Every level above 0 of a linear gfx10 colour image the CB can be
+    /// pointed at: RGBA8, RGBA16F, R8 and RG16F, every width 1..=4096 (and a
+    /// few heights and layer counts), each level's rows and offset as the CB
+    /// takes them. Lists the levels that fail.
+    #[test]
+    fn gfx10_colour_mips_are_drawable_at_every_size() {
+        let mut bad = Vec::new();
+        for (name, bpp) in [("RGBA8", 4u32), ("RGBA16F", 8), ("R8", 1), ("RG16F", 4)] {
+            for w in 1..=4096u32 {
+                for (h, layers) in [(1u32, 1u32), (61, 2), (w, 1)] {
+                    let mips = 32 - w.max(h).leading_zeros();
+                    let pitch = (w * bpp).next_multiple_of(IMAGE_ALIGN_BYTES as u32);
+                    let Ok(layout) = linear_layout_for(w, h, 1, 1, bpp, mips, layers, pitch, IMAGE_ALIGN_BYTES as u32, true) else {
+                        continue;
+                    };
+                    for m in 1..mips {
+                        for l in 0..layers {
+                            if let Err(e) = gfx10_colour_mip_rows(&layout, w, h, m, l, layers, bpp) {
+                                bad.push(format!("{name} {w}x{h} layer {l}: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} levels fail, e.g. {:?}", bad.len(), &bad[..bad.len().min(8)]);
+    }
+
+    /// The check refuses rows the CB would not take (a positive control).
+    #[test]
+    fn gfx10_colour_mip_rows_refuses_other_pitches() {
+        let layout = linear_layout_for(100, 60, 1, 1, 4, 3, 1, 512, 256, false).expect("layout");
+        // GFX12 pads level 2 (25 px, 100 bytes) to 128, not 256.
+        assert!(gfx10_colour_mip_rows(&layout, 100, 60, 2, 0, 1, 4).is_err());
+        let layout = linear_layout_for(100, 60, 1, 1, 4, 3, 1, 512, 256, true).expect("layout");
+        assert_eq!(gfx10_colour_mip_rows(&layout, 100, 60, 2, 0, 1, 4).map(|r| (r.1, r.2, r.3)), Ok((25, 15, 256)));
+        assert!(gfx10_colour_mip_rows(&layout, 100, 60, 1, 0, 1, 8).is_err());
+    }
     use super::*;
     use atrium_gir::{Inst, Scalar, Space, Ty};
 
