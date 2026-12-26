@@ -799,6 +799,19 @@ fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
  * excl off (root, a diagnostic), owners share and leftovers may cross.
  */
 #define RDNA2_EXCL_WAIT_MS	3000
+/* RDNA2_CLEAN_FAULTS_MAX failed cleans within the window. hq_mtx. */
+static bool
+fe_clean_limited(struct rdna2_softc *sc)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
+		if (sc->clean_fault_ticks[i] == 0 || ticks -
+		    sc->clean_fault_ticks[i] >= RDNA2_CLEAN_WINDOW_S * hz)
+			return (false);
+	return (true);
+}
+
 static int
 fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
     uint64_t owner, bool *handover)
@@ -829,9 +842,12 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
 		mtx_unlock(&sc->hq_mtx);
 		return (EBUSY);
 	}
-	/* Never a handover without a clean that worked (clean_owed). */
-	if (sc->excl_n == 0 && (sc->clean_owed ||
-	    sc->clean_faults >= RDNA2_CLEAN_FAULTS_MAX)) {
+	/*
+	 * A handover runs the cleaner and lets the queue in only if it lands;
+	 * none is tried while a failed clean's reset is owed, or after too
+	 * many failed cleans in the window.
+	 */
+	if (sc->excl_n == 0 && (sc->clean_reset || fe_clean_limited(sc))) {
 		mtx_unlock(&sc->hq_mtx);
 		return (EIO);
 	}
@@ -901,22 +917,34 @@ fe_q_release(struct rdna2_softc *sc, struct rdna2_hq *q)
 static int
 fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 {
-	u_int n;
+	u_int i, n;
+	bool limited;
 	int err;
 
 	if (!handover)
 		return (0);
-	if ((err = rdna2_clean_run(sc, q->ring != NULL ? q->ring : q)) == 0)
+	if ((err = rdna2_clean_run(sc, q->ring != NULL ? q->ring : q)) == 0) {
+		mtx_lock(&sc->hq_mtx);
+		sc->clean_owed = false;
+		for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
+			sc->clean_fault_ticks[i] = 0;
+		mtx_unlock(&sc->hq_mtx);
 		return (0);
+	}
 	mtx_lock(&sc->hq_mtx);
 	n = ++sc->clean_faults;
+	for (i = nitems(sc->clean_fault_ticks) - 1; i > 0; i--)
+		sc->clean_fault_ticks[i] = sc->clean_fault_ticks[i - 1];
+	sc->clean_fault_ticks[0] = ticks != 0 ? ticks : 1;
+	limited = fe_clean_limited(sc);
 	sc->clean_owed = true;
+	sc->clean_reset = true;
 	sc->recover_driver = true;
 	mtx_unlock(&sc->hq_mtx);
-	device_printf(sc->dev, "clean: FAILED (%d), a driver fault (%u of %d): "
-	    "not charged to the new owner; no handover until a GPU reset%s\n",
-	    err, n, RDNA2_CLEAN_FAULTS_MAX, n >= RDNA2_CLEAN_FAULTS_MAX ?
-	    ", and none after it (detach to try again)" : "");
+	device_printf(sc->dev, "clean: FAILED (%d), a driver fault (%u since "
+	    "attach): not charged to the new owner; no handover until a GPU "
+	    "reset and a clean that lands%s\n", err, n, limited ?
+	    "; 3 in 60 s, so none is tried for up to 60 s" : "");
 	atomic_store_rel_int(&sc->recover_req, 1);
 	rdna2_fe_kick(sc, 0);
 	return (EIO);

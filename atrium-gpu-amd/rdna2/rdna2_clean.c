@@ -182,7 +182,10 @@ int
 rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	struct clean_ib ib;		/* 520 bytes of stack */
-	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0;
+	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0 &&
+	    sc->clean_hangs < RDNA2_CLEAN_HANGS;
+	sbintime_t t0 = getsbinuptime();
+	u_int ms;
 	volatile uint32_t *cnt;
 	uint32_t seq;
 	int err;
@@ -213,6 +216,11 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
 		for (u_int i = 0; i < CLEAN_IB_DW; i++)
 			ib_put(&ib, PACKET3(PACKET3_NOP, 0x3fff));
+	if (hang) {
+		sc->clean_hangs++;
+		device_printf(sc->dev, "clean: inject: this clean hangs (%u of "
+		    "%d)\n", sc->clean_hangs, RDNA2_CLEAN_HANGS);
+	}
 	if (ib.over) {
 		device_printf(sc->dev, "clean: the IB does not fit %zu dwords\n",
 		    nitems(ib.w));
@@ -231,6 +239,9 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    CLEAN_WAVES_A, cnt[1], CLEAN_WAVES_B);
 		return (EIO);
 	}
+	ms = (u_int)((getsbinuptime() - t0) / SBT_1MS);
+	if (ms > sc->clean_ms_max)
+		sc->clean_ms_max = ms;
 	sc->cleans++;
 	return (0);
 }

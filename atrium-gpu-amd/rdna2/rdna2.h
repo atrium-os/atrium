@@ -156,14 +156,23 @@ struct rdna2_softc {
 	bool			excl;
 	/*
 	 * A clean that failed with the last owner's queues all stopped
-	 * cleanly is the driver's fault, not the new owner's: clean_owed
-	 * refuses every handover (EIO) until a reset, recover_driver keeps
-	 * that reset off the give-up count, and after RDNA2_CLEAN_FAULTS_MAX
-	 * of them no handover is tried again. hq_mtx.
+	 * cleanly is the driver's fault, not the new owner's. clean_owed:
+	 * the cores are not known clean; only a clean that lands clears it
+	 * (a reset wipes neither LDS nor the register files), and every
+	 * handover runs the cleaner anyway. clean_reset: the failed clean's
+	 * reset is not done yet, so no handover (EIO); recover_driver keeps
+	 * that reset off the give-up count. clean_fault_ticks: the last
+	 * RDNA2_CLEAN_FAULTS_MAX faults; that many within
+	 * RDNA2_CLEAN_WINDOW_S refuses handovers (EIO) until the oldest is
+	 * older; a clean that lands clears them. hq_mtx.
 	 */
-	u_int			clean_faults;
+	u_int			clean_faults;	/* since attach, for the log */
+	int			clean_fault_ticks[3];
 	bool			clean_owed;
+	bool			clean_reset;
 	bool			recover_driver;
+	u_int			clean_ms_max;	/* the slowest clean that landed */
+	u_int			clean_hangs;	/* inject 0x800: hung so far */
 	uint32_t		excl_kind;
 	uint64_t		excl_owner;
 	u_int			excl_n;
@@ -331,8 +340,11 @@ struct rdna2_softc {
 #define RDNA2_INJECT_CLEAN_OVER	0x400
 /* The cleaner waits for a wave that never comes: its fence times out. */
 #define RDNA2_INJECT_CLEAN_HANG	0x800
-/* Failed cleans (driver faults) after which no handover is tried. */
+/* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
+#define RDNA2_CLEAN_WINDOW_S	60
+/* The cleaner's first N cleans after attach hang (RDNA2_INJECT_CLEAN_HANG). */
+#define RDNA2_CLEAN_HANGS	3
 /* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
 #define RDNA2_GL2_PARKED_MAX	65536ul
 

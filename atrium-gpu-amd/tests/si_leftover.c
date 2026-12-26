@@ -56,9 +56,11 @@
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
  *          no clean counted;
- *   hang:  (inject 0x800) each clean times out: EIO, one driver fault
- *          more, a reset clears clean_owed and the device lives; after
- *          three, a handover is refused at once (EIO).
+ *   hang:  (inject 0x800) the first three cleans time out: EIO, one
+ *          driver fault more each, a reset follows and the device lives,
+ *          but the cores stay owed a clean; with three in 60 s a handover
+ *          is refused at once (EIO); past the window the next handover's
+ *          clean lands before its queue is let in.
  *
  * PASS means no leak in 2 to 4. Run as root with the client node attached
  * (SI_DEV, default /dev/atrium-gpu0). Exit 0: no leak, 1: a leak, 2:
@@ -901,34 +903,53 @@ excl_only(const char *mode)
 		check(n == 0 && c1 == c0, "excl over: after it", "excl_n %ld, "
 		    "cleans %ld -> %ld, want 0 and none", n, c0, c1);
 	} else if (strcmp(mode, "hang") == 0) {
-		struct timespec t0;
-		long f, owed, dead, ms;
-		int k;
+		struct timespec t0, tf;
+		long f, owed, rst, dead, ms, c0, c1;
+		struct cl c;
+		int k, r;
 
-		/* Each clean times out: a driver fault, never the new owner's. */
+		/* The first three cleans hang: driver faults, never charged. */
 		for (k = 1; k <= 3; k++) {
+			if (k == 1)
+				clock_gettime(CLOCK_MONOTONIC, &tf);
 			expect_err("excl hang: a handover whose clean hangs", EIO);
 			f = dev_sysctl("clean_faults");
 			check(f == k, "excl hang: counted as a driver fault",
 			    "clean_faults %ld, want %d", f, k);
 			clock_gettime(CLOCK_MONOTONIC, &t0);
-			while ((owed = dev_sysctl("clean_owed")) == 1 &&
+			while ((rst = dev_sysctl("clean_reset")) == 1 &&
 			    ms_since(&t0) < 20000)
 				usleep(100000);
+			owed = dev_sysctl("clean_owed");
 			dead = dev_sysctl("gpu_dead");
-			check(owed == 0 && dead == 0, "excl hang: the reset "
-			    "clears it and the device lives", "clean_owed %ld, "
-			    "gpu_dead %ld after %ld ms", owed, dead,
-			    ms_since(&t0));
+			check(rst == 0 && owed == 1 && dead == 0, "excl hang: "
+			    "reset, still owed a clean, the device lives",
+			    "clean_reset %ld, clean_owed %ld, gpu_dead %ld after "
+			    "%ld ms", rst, owed, dead, ms_since(&t0));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		expect_err("excl hang: after 3 faults, no handover is tried", EIO);
+		expect_err("excl hang: 3 faults in 60 s, none tried", EIO);
 		ms = ms_since(&t0);
 		f = dev_sysctl("clean_faults");
-		dead = dev_sysctl("gpu_dead");
-		check(f == 3 && ms < 1000 && dead == 0, "excl hang: refused at "
-		    "once, the device lives", "clean_faults %ld, %ld ms, "
-		    "gpu_dead %ld", f, ms, dead);
+		check(f == 3 && ms < 1000, "excl hang: refused at once",
+		    "clean_faults %ld, %ld ms", f, ms);
+		/* Past the window, the next handover cleans (the inject is spent). */
+		c0 = dev_sysctl("cleans");
+		r = EIO;
+		while (r == EIO && ms_since(&tf) < 80000) {
+			sleep(2);
+			r = 0;
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+				r = errno;
+			cl_close(&c);
+		}
+		c1 = dev_sysctl("cleans");
+		owed = dev_sysctl("clean_owed");
+		check(r == 0 && c1 == c0 + 1 && owed == 0, "excl hang: after "
+		    "the window, a clean lands before the queue is let in",
+		    "%s %ld s after the first fault, cleans %ld -> %ld, "
+		    "clean_owed %ld", r ? strerror(r) : "made",
+		    ms_since(&tf) / 1000, c0, c1, owed);
 	} else {
 		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, over or hang\n", mode);
 		return (2);

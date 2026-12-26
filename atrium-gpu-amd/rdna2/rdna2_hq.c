@@ -607,7 +607,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
-	sc->clean_owed = false;		/* the cores are reset: clean again */
+	sc->clean_reset = false;	/* reset: a handover may clean again */
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;

@@ -622,11 +622,20 @@ rdna2_attach(device_t dev)
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_faults", CTLFLAG_RD, &sc->clean_faults, 0,
-	    "cleans that failed (driver faults; 3 and no handover is tried)");
+	    "cleans that failed since attach (driver faults)");
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_owed", CTLFLAG_RD, &sc->clean_owed, 0,
-	    "a clean failed: no handover until a GPU reset");
+	    "a clean failed and none has landed since: the cores are not "
+	    "known clean");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_reset", CTLFLAG_RD, &sc->clean_reset, 0,
+	    "a failed clean's GPU reset is not done: no handover");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_ms_max", CTLFLAG_RD, &sc->clean_ms_max, 0,
+	    "the slowest clean that landed, in ms (it is given CLEAN_MS)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
