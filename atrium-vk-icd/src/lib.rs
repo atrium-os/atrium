@@ -14902,7 +14902,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                 if attachments.is_empty() {
                     continue;
                 }
-                let _ = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+                let pushed = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
                     attachments,
                     rects: vec![aqueduct_gpu::ClearRect {
                         x: area_x,
@@ -14913,6 +14913,11 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                         layer_count: layer_count - 1,
                     }],
                 });
+                if pushed.is_err() {
+                    // A clear that can't be sent fails the recording, never
+                    // goes missing.
+                    cb.recording_error = true;
+                }
             }
         }
     }
