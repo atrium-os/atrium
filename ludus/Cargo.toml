@@ -8,6 +8,7 @@ description = "Ludus, the Atrium game engine runtime: entities, time, physics an
 
 [dependencies]
 ludus-scene    = { path = "../ludus-scene" }
+aqueduct       = { path = "../aqueduct" }
 atrium-fdpass  = { path = "../atrium-fdpass" }
 limen          = { path = "../limen" }
 lyra-protocol  = { path = "../lyra-protocol" }
@@ -20,6 +21,5 @@ rapier3d       = "0.36"
 
 [dev-dependencies]
 fresco-protocol = { path = "../fresco-protocol" }
-aqueduct     = { path = "../aqueduct" }
 fresco-3d    = { path = "../fresco-3d" }
 ludus-render = { path = "../ludus-render" }

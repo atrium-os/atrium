@@ -9,11 +9,13 @@
 //!
 //! ```text
 //! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
+//!               Simulate::Animate   clips move on, and pose their rigs
 //!               Simulate::Physics   one physics step
 //!               Simulate::Settle    bodies' poses written to their Transforms
 //! PostUpdate    Draw                changed Transforms, Rigs and View to scene edits, one commit
 //! ```
 
+pub mod anim;
 pub mod host;
 pub mod save;
 pub mod sound;
@@ -37,6 +39,7 @@ pub use physics::{Body, Physics};
 
 /// What a game needs in scope.
 pub mod prelude {
+    pub use crate::anim::{Animator, Clips};
     pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Rig, Row, Simulate, View};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -51,6 +54,7 @@ pub const TICK_RATE: f64 = 60.0;
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Simulate {
     Control,
+    Animate,
     Physics,
     Settle,
 }
@@ -102,12 +106,16 @@ pub struct Rig {
     model: ludus_scene::Skinned,
     pose: ludus_scene::Pose,
     skin: std::sync::Arc<index::Skin>,
+    /// Which of the index's skins that is.
+    skin_index: u32,
     /// One for each joint of the skin, in its order: a parent comes before
     /// its children.
     pub joints: Vec<Transform>,
     /// What the worker has: the model's place and each joint's rows.
     placed: Placement,
     sent: Vec<ludus_scene::Joint>,
+    /// The pose last asked for could not be sent, and that has been said.
+    unfit: bool,
 }
 impl Rig {
     /// The number of the joint the skin names `name`, if exactly one has
@@ -122,6 +130,10 @@ impl Rig {
     pub fn skin(&self) -> &index::Skin {
         &self.skin
     }
+    /// The skin's place in the level's index.
+    pub fn skin_index(&self) -> u32 {
+        self.skin_index
+    }
     /// Where the skin's author left joint `at`, relative to its parent.
     pub fn rest(&self, at: usize) -> Option<Transform> {
         self.skin.joints.get(at).map(rest)
@@ -132,11 +144,12 @@ impl Rig {
         model: ludus_scene::Skinned,
         pose: ludus_scene::Pose,
         skin: std::sync::Arc<index::Skin>,
+        skin_index: u32,
         at: &Transform,
     ) -> Self {
         let joints: Vec<Transform> = skin.joints.iter().map(rest).collect();
         let sent = joint_rows(&skin, &joints);
-        Self { model, pose, skin, joints, placed: placement(at), sent }
+        Self { model, pose, skin, skin_index, joints, placed: placement(at), sent, unfit: false }
     }
 }
 
@@ -341,7 +354,26 @@ fn draw(
         // them; each run of neighbours goes as one edit.
         for (mut rig, transform) in &mut rigs {
             let at = placement(transform);
-            let now = joint_rows(&rig.skin, &rig.joints);
+            // The worker refuses a joint that is no number or is past a
+            // million, and a refused edit ends the scene. Joints in range
+            // one by one can still multiply out of it down a long chain,
+            // so a pose that does is not sent: the skin rests, or if even
+            // that is out of range stays as the worker has it.
+            let fits = |rows: &[ludus_scene::Joint]| rows.iter().flatten().flatten().all(|x| x.abs() <= 1e6);
+            let asked = joint_rows(&rig.skin, &rig.joints);
+            let unfit = !fits(&asked);
+            let now = if !unfit {
+                asked
+            } else {
+                if !rig.unfit {
+                    eprintln!("ludus: a rig's pose puts a joint out of range; it is drawn at rest until its pose fits");
+                }
+                let rest = joint_rows(&rig.skin, &[]);
+                if fits(&rest) { rest } else { rig.sent.clone() }
+            };
+            if unfit != rig.unfit {
+                rig.unfit = unfit;
+            }
             if at == rig.placed && now == rig.sent {
                 continue;
             }
@@ -409,7 +441,8 @@ impl Game {
             app.update();
         }
         app.init_resource::<Input>();
-        app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Physics, Simulate::Settle).chain());
+        app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
+        app.add_systems(FixedUpdate, anim::animate.in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
         app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));

@@ -159,7 +159,20 @@ case ${LUDUS_GATE_BIG_CRATES:-} in
     pile=1
     ;;
 esac
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile))
+# The yard's waver in the big play (LUDUS_GATE_BIG_FIGURE=1 with
+# LUDUS_GATE_BIG_PLAY) is one more check: a clip played on the GPU.
+figure=0
+case ${LUDUS_GATE_BIG_FIGURE:-0} in
+0) ;;
+1)
+    [ "$igpu" = 1 ] && [ -n "${LUDUS_GATE_BIG_PLAY:-}" ] ||
+        gate_abort "LUDUS_GATE_BIG_FIGURE needs the iGPU stage and LUDUS_GATE_BIG_PLAY"
+    [ -f bundle-figure/scene.ludus ] || gate_abort "LUDUS_GATE_BIG_FIGURE needs the kit's bundle-figure"
+    figure=1
+    ;;
+*) gate_abort "LUDUS_GATE_BIG_FIGURE takes 0 or 1, not $LUDUS_GATE_BIG_FIGURE" ;;
+esac
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -881,8 +894,10 @@ if [ "$launch" = 1 ]; then
         tree=$work/$game_b
         install -d -m 0755 "$tree/bin"
         install -m 0755 bin/ludus-yard "$tree/bin/yard"
-        cp -R bundle/assets "$tree/assets"
-        install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+        big_bundle=bundle
+        [ "$figure" = 0 ] || big_bundle=bundle-figure
+        cp -R "$big_bundle/assets" "$tree/assets"
+        install -m 0644 "$big_bundle/scene.ludus" "$tree/scene.ludus"
         printf '%s %s 0 0\n' "${big%x*}" "${big#*x}" >"$tree/window"
         [ "$pile" = 0 ] || printf '%s\n' "$LUDUS_GATE_BIG_CRATES" >"$tree/crates"
         awk 'BEGIN { for (f = 60; f + 240 <= 600; f += 240) {
@@ -1354,7 +1369,14 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
             timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
         echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
-        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        if [ "$figure" = 1 ]; then
+            # The waver swayed by its cooked clip, on the GPU: two joints
+            # of its three sent every step of the play's 600, and the last
+            # version committed was shown.
+            check "the yard's waver sways by its clip on the GPU" "0 1 1 1200 1" \
+                "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "waver" { w = $2 } $1 == "joints" { j = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print w + 0, j + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
+        fi
         if [ "$pile" = 1 ]; then
             # The pile fell as rows of one batch, on the GPU, and the last
             # version committed was shown: every crate's row was sent again

@@ -1717,9 +1717,10 @@ Limits of this step, on purpose:
   kernel's (§9.14).
 - A row cannot be removed, only moved or the whole batch replaced.
 - A batch has no texture coordinates of its own per row and one material.
-- On Atrium's own driver, the iGPU has run it and the CPU backend has
-  not: that backend fails step 1's picture test on the visibility number
-  (§9.15), which this step uses the same way.
+- On Atrium's own driver both have run it: the iGPU below, and the CPU
+  backend once it honoured `flat` on a varying (main `b7433b634`;
+  `ludus-cpu-driver-check.sh` 6 of 6 on 2026-12-26, with M1 18 of 18 and
+  M2 18 of 18 on `atrium-vk-icd (software:2)`).
 
 On the iGPU through our own driver (guest run igpu-29, 2026-12-26, branch
 `8f19127`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`): the
@@ -1827,11 +1828,108 @@ Limits of this step, on purpose:
 - Normals are not skinned because nothing reads vertex normals yet; the
   lighting is from the drawn surface.
 - A skinned mesh is not a batch: one draw a character.
-- Not yet run on Atrium's own driver. Its CPU backend draws the skinned
-  strip in the right place and the wrong colour: a uniform block at set
-  2 in the vertex stage replaces the fragment stage's block at set 0
-  there (with the CPU renderer's thread; not worked around here). The
-  iGPU has not been tried.
+- On Atrium's own driver it has run on the CPU backend only
+  (`ludus-cpu-driver-check.sh` 6 of 6 on 2026-12-26, the skinned strip
+  and the jointed arm among M1's 18 items), after that backend learned
+  to tell uniform blocks apart by set (main `b7433b634`; before, the
+  joints at set 2 replaced the fragment stage's block at set 0 and the
+  strip came out the wrong colour). The iGPU has not been tried.
+
+### 9.18 M5, step 4 as built: animation
+
+An animation is sampled in the game's process (D9) by Ludus's own code
+(D10). The worker and the wire know nothing of it: what leaves the game
+is the pose of §9.17, the joints that moved.
+
+- **The clip** (`ludus_scene::clip`, magic `LUDUSCLP`). A cooked blob
+  named by its hash, like a mesh, but read by the game and never by the
+  worker. It holds the number of joints of the skin it moves, a duration
+  and tracks: for one joint, its translation, rotation or scale as keys,
+  stepped or straight between keys. A rotation between two keys goes the
+  shorter way, as the mean of the two quaternions brought back to length
+  one. It is read as hostile bytes: counts are bounded by the bytes left
+  before anything is allocated, times must rise within the duration,
+  rotations must be unit, scales not flat, tracks in order with none
+  twice, and nothing may be left over. The scene index names each clip
+  with its skin and hash (format 2, §9.17).
+- **The cooker.** A glTF animation becomes one clip for each cooked skin
+  it moves a joint of. Tracks are keyed by the cooked joint numbers and
+  relative to the cooked parents: where nodes were folded into a joint
+  (§9.17), their placement is applied to the joint's keys, and a joint
+  under a node scaled unevenly is refused because keys cannot hold that.
+  Cubic-spline channels are sampled 60 times a second into straight
+  runs, and the report says so. A channel that moves a node that is no
+  joint of a cooked skin, or morph weights, is left out and named.
+- **Playing** (`ludus::anim`). `Clips::load` reads a level's clips
+  through a function the game gives it, and takes a clip only if its
+  bytes hash to its name and it was cooked for a skin of that size. An
+  `Animator` beside a `Rig` holds up to eight layers, each a clip with a
+  time, a speed, a weight, whether it loops, and a fade. `play` starts
+  one clip alone; `cross_fade` brings one in over a time while the rest
+  go out; a game may also set layers and weights itself. The system in
+  `Simulate::Animate`, between the game's own systems and physics, moves
+  every layer on by the fixed step and sets the rig's joints. A rig
+  whose animator plays nothing is left for the game to pose.
+- **A pose the worker would refuse.** The worker refuses a joint that
+  is no number or is past a million, and a refused edit ends the scene.
+  Keys that are each in range can multiply out of it down a chain of
+  joints, and a game can set a joint to anything. The draw step
+  therefore checks the rows it is about to send: a pose that does not
+  fit is not sent, the skin is drawn at rest, the game is told once on
+  its standard error, and the pose is taken again when it fits. A step
+  that is no length of time moves no layer, and a layer's time and
+  weight are never left as a number that is none.
+- **The blend.** For layers with weights that sum to *W*, each joint's
+  translation and scale are the mean weighted by *w/W* of where each
+  layer puts it (its track's value, or the joint's rest where the clip
+  has no track), and its rotation is the same mean of quaternions, each
+  taken on the side of the sphere the first layer's is on, at length
+  one. With no weight the skin rests. This is a mean, not a chain of
+  slerps: it does not depend on the order of the layers.
+
+What was measured, on llvmpipe in the cloud container:
+
+| Check | Result |
+|---|---|
+| A track's value between keys | Step holds; a rotation half way to a quarter turn is an eighth exactly, a quarter of the way the angle of the mean (not a sixteenth); a key written on the sphere's far side is no turn |
+| The arm fixture's two animations through the cooker | `bend`: the elbow's keys as written, as joint 1. `wave`: four tracks in order; the spline 31 keys over half a second with 5/32 of the rise at a quarter of the time; the rig's metre and the spacer's 1.2 m in the keys below them |
+| Two clips blended 3 to 1 | The elbow at (1.2, 0.05, 0) and turned 0.37696 rad, the values worked by hand; 0.3 to 0.1 gives the same |
+| A cross-fade of half a second on the fixed step | Even at a quarter second, the old clip gone and the new whole at the end |
+| A clip played 30 steps through the runtime and the wire, against the arm bent an eighth turn by hand and drawn plain | 0 of 1,367 arm pixels differ; against the arm a tenth of a second behind, 388; two joints sent a step, 60 in all, and no placement |
+
+`ludus-m2-check.sh` has 18 items; `ludus-cpu-driver-check.sh` passes 6 of
+6 with them on Atrium's own driver with its CPU backend.
+
+Limits of this step, on purpose:
+
+- A clip started in a step is first seen one step in: the layers move
+  on, then pose.
+- Rotations between keys are the normalised mean, not a slerp, so a
+  turn between two keys far apart is not at constant speed. Cooked
+  splines are 60 keys a second, where it cannot be seen.
+- No events on a clip's timeline, no additive layers, no masks that
+  give a layer some joints only, no root motion. A game that wants them
+  sets layers and joints itself.
+- Clips are not compressed: 16 or 20 bytes a key.
+- The yard has a figure for guest runs: the fixture written with
+  `--figure` adds a waver, a reed of three joints swayed by a looping
+  clip, which the yard plays whenever its level has one (it reads the
+  clip from its bundle's assets and prints `waver 1` and the joints it
+  sent). On the host a play of 300 steps sends 600 joints, 96 bytes a
+  drawn frame to the device, and no placement the plain yard does not
+  send.
+
+On the iGPU through our own driver (guest run igpu-30, 2026-12-26,
+commit `b6c1488`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`,
+direct host mapping on): the jailed gate passed, 13 host and 54 guest
+checks, with `LUDUS_BIG_FIGURE=1` beside the pile of 500 crates in the
+big play at 1920 by 1080. It is the first run of a skin and of a cooked
+clip on the GPU: the waver swayed for the play's 600 steps, 1,200
+joints sent, 601 commits, every one shown, exit 0. Frames in that play
+had a median of 23.0 ms (drawing 11.4, showing 11.6), where igpu-29's
+same play without the waver and with the mapping off had 50.2 ms. That
+is one play each, so it says the mapping matters and is not a
+measurement.
 
 ## 10. Where it will not work
 

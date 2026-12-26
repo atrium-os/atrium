@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the yard: a small glTF scene for the Ludus checks.
 
-    make-yard.py OUT_DIR
+    make-yard.py OUT_DIR [--figure]
 
 Writes yard.gltf, yard.bin and ground.png. It uses each way a glTF file
 holds data that the cooker reads: a buffer in a file, a buffer in a data
@@ -24,6 +24,12 @@ The scene, in metres, +y up:
           box turned about x
   camera  at (0, 4, 11), tipped down 0.3 radians
   sun     white, 2049 lux (3 W/m2), shining down and across
+
+With --figure the yard also has a waver: a green reed 2 m tall and 0.2 m
+thick standing at x = 5.5, z = -3, skinned to three joints (root, mid at
+0.8 m, tip at 1.5 m) and swayed by the animation `wave`, two seconds
+long, which turns mid and tip about z against each other. It has no
+body. The yard without it is unchanged, byte for byte.
 """
 import base64, json, math, struct, sys, zlib
 from pathlib import Path
@@ -149,6 +155,72 @@ def main():
         {"name": "ramp", "mesh": post, "translation": [-5.25, 0.1, 2.5], "scale": [1, 0.1, 1],
          "rotation": [math.sin(-0.1), 0, 0, math.cos(-0.1)], "extras": body("fixed", "box")},
     ]
+    scene_nodes = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]
+    extra = {}
+    materials_more = []
+    if "--figure" in sys.argv[2:]:
+        UBYTE = 5121
+
+        def put(fmt, rows, kind, component, target=None):
+            accessor = in_uri.add(1, fmt, rows, kind, component, target, bounds=(kind == "VEC3" and target == ARRAY))
+            view = in_uri.views[-1]
+            if target is None:
+                del view["target"]
+            accessor["bufferView"] = len(views)
+            views.append(view)
+            accessors.append(accessor)
+            return len(accessors) - 1
+
+        at = (5.5, 0.0, -3.0)
+        positions, held, weights, indices = [], [], [], []
+        rings = 20
+        for ring in range(rings + 1):
+            y = 2.0 * ring / rings
+            tip = min(max((y - 1.3) / 0.4, 0.0), 1.0)
+            mid = (1 - tip) * min(max((y - 0.6) / 0.4, 0.0), 1.0)
+            for x, z in ((-0.1, -0.1), (0.1, -0.1), (0.1, 0.1), (-0.1, 0.1)):
+                positions.append((at[0] + x, y, at[2] + z))
+                held.append((0, 1, 2, 0))
+                weights.append((1 - mid - tip, mid, tip, 0.0))
+            if ring:
+                a, b = (ring - 1) * 4, ring * 4
+                for side in range(4):
+                    nxt = (side + 1) % 4
+                    indices += [a + side, b + nxt, a + nxt, a + side, b + side, b + nxt]
+        end = rings * 4
+        indices += [0, 1, 2, 0, 2, 3, end, end + 2, end + 1, end, end + 3, end + 2]
+        attributes = {"POSITION": put("f", positions, "VEC3", FLOAT, ARRAY),
+                      "JOINTS_0": put("B", held, "VEC4", UBYTE, ARRAY),
+                      "WEIGHTS_0": put("f", weights, "VEC4", FLOAT, ARRAY)}
+        meshes.append({"name": "waver", "primitives": [{
+            "attributes": attributes, "indices": put("H", indices, "SCALAR", USHORT, ELEMENT), "material": 4}]})
+        # Column-major inverse binds: each joint rests unturned at its height.
+        binds = [(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -at[0], -h, -at[2], 1) for h in (0.0, 0.8, 1.5)]
+        first = len(nodes)
+        nodes.extend([
+            {"name": "waver-root", "translation": list(at), "children": [first + 1]},
+            {"name": "waver-mid", "translation": [0, 0.8, 0], "children": [first + 2]},
+            {"name": "waver-tip", "translation": [0, 0.7, 0]},
+            {"name": "waver", "mesh": len(meshes) - 1, "skin": 0},
+        ])
+        scene_nodes += [first, first + 3]
+
+        def about_z(angle):
+            return (0.0, 0.0, math.sin(angle / 2), math.cos(angle / 2))
+
+        times = put("f", [0.0, 1.0, 2.0], "SCALAR", FLOAT)
+        accessors[times]["min"], accessors[times]["max"] = [0.0], [2.0]
+        sway = put("f", [about_z(-0.4), about_z(0.4), about_z(-0.4)], "VEC4", FLOAT)
+        whip = put("f", [about_z(0.3), about_z(-0.3), about_z(0.3)], "VEC4", FLOAT)
+        extra["skins"] = [{"name": "waver", "joints": [first, first + 1, first + 2],
+                           "inverseBindMatrices": put("f", binds, "MAT4", FLOAT)}]
+        extra["animations"] = [{"name": "wave", "samplers": [
+            {"input": times, "output": sway, "interpolation": "LINEAR"},
+            {"input": times, "output": whip, "interpolation": "LINEAR"}],
+            "channels": [{"sampler": 0, "target": {"node": first + 1, "path": "rotation"}},
+                         {"sampler": 1, "target": {"node": first + 2, "path": "rotation"}}]}]
+        materials_more.append({"name": "green", "doubleSided": True,
+                               "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.7, 0.3, 1], "metallicFactor": 0}})
     (out / "yard.bin").write_bytes(bytes(in_file.data))
     (out / "ground.png").write_bytes(png(64, 64, lambda x, y: (230, 230, 230) if (x // 8 + y // 8) % 2 else (90, 110, 90)))
     gltf = {
@@ -157,7 +229,7 @@ def main():
         "extensions": {"KHR_lights_punctual": {"lights": [
             {"type": "directional", "color": [1, 1, 1], "intensity": 2049}]}},
         "scene": 0,
-        "scenes": [{"nodes": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]}],
+        "scenes": [{"nodes": scene_nodes}],
         "nodes": nodes,
         "cameras": [{"type": "perspective", "perspective": {"yfov": 0.7, "aspectRatio": 16 / 9, "znear": 0.1}}],
         "meshes": meshes,
@@ -170,7 +242,7 @@ def main():
              "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.5, 0.1, 1], "metallicFactor": 0}},
             {"name": "blue", "doubleSided": True,
              "pbrMetallicRoughness": {"baseColorFactor": [0.1, 0.2, 0.8, 1], "metallicFactor": 0}},
-        ],
+        ] + materials_more,
         "textures": [{"source": 0, "sampler": 0}],
         "samplers": [{"wrapS": 10497, "wrapT": 10497}],
         "images": [{"uri": "ground.png"}],
@@ -182,6 +254,7 @@ def main():
         "bufferViews": views,
         "accessors": accessors,
     }
+    gltf.update(extra)
     (out / "yard.gltf").write_text(json.dumps(gltf, indent=1))
 
 

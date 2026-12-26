@@ -74,11 +74,11 @@ impl Level {
                     let drawn = scene.model(*geometry, *material, placement(&transform))?;
                     world.spawn((transform, Drawn::new(drawn, &transform)))
                 }
-                Some(skin) => {
-                    let skin = at_index(&skins, skin).ok_or(ludus_scene::Error::Protocol(LACKS))?;
+                Some(skin_index) => {
+                    let skin = at_index(&skins, skin_index).ok_or(ludus_scene::Error::Protocol(LACKS))?;
                     let pose = scene.pose(&joint_rows(skin, &[]))?;
                     let drawn = scene.skinned(*geometry, *material, pose, placement(&transform))?;
-                    world.spawn((transform, Rig::new(drawn, pose, skin.clone(), &transform)))
+                    world.spawn((transform, Rig::new(drawn, pose, skin.clone(), skin_index, &transform)))
                 }
             };
             if !model.name.is_empty() {

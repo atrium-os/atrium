@@ -8,6 +8,7 @@
 //! for a frame. A refused commit drops everything staged since the last
 //! one, at the worker, and the scene on show stays as it was.
 
+pub mod clip;
 pub mod index;
 
 use std::fmt;
