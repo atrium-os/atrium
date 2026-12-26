@@ -1,0 +1,6 @@
+mesh: Ludus's cube (8 shared corners, stride 20, 36 UINT32 indices), the id fetched as R8G8B8A8_UNORM
+depth: D32, cleared to 0.0, GREATER, a wall at 0.0005 drawn first
+
+thread 'main' (100133) panicked at examples/loader_graphics_instance_rows.rs:271:59:
+devices: ERROR_INITIALIZATION_FAILED
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

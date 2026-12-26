@@ -1,0 +1,30 @@
+RDNA2 (gfx1036): tests 1-8
+1: VM fd 4, queue fd 9: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 1 queue: write_42 on its own MES user queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 1 queue: out_seqno counts from 1 (1)
+PASS: 1 queue: a second job on the same queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+2b: QUEUE_CREATE failed: Too many users
+PASS: 3 two queues in one VM: the second runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 3 two queues in one VM: the first still runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+4: QUEUE_CREATE failed: Too many users
+FAIL: 4 queue fd over SCM_RIGHTS (setup: Too many users)
+FAIL: 5 close in flight (submit: Bad file descriptor)
+PASS: 6 the retired ring SUBMIT ('A',4) is unknown (Inappropriate ioctl for device)
+PASS: 6 unknown queue family refused (Invalid argument)
+PASS: 6 priority other than 0 refused (Invalid argument)
+PASS: 6 QUEUE_CREATE on the client node refused (Inappropriate ioctl for device)
+PASS: 6 QUEUE_SUBMIT on a VM fd refused (Inappropriate ioctl for device)
+PASS: 6 >16 in-dependencies refused (EINVAL) (Invalid argument)
+PASS: 6 a blob that is not whole dwords refused (Invalid argument)
+PASS: 6 an empty blob refused (Invalid argument)
+PASS: 6 the first queue still runs after the refusals (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+7: QUEUE_CREATE failed: Too many users
+PASS: 9c copy: not offered here, and QUEUE_CREATE refuses a copy queue (Invalid argument)
+SKIP: 9c copy queue (not offered on this device; kenv hw.atrium_rdna2.copy=1 offers it)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+22: QUEUE_CREATE failed: Too many users
+SKIP: 22, 23 gfx1036 triangles (no gfx queue: kenv hw.atrium_rdna2.gfx=1 offers it)
+22: QUEUE_CREATE failed: Too many users
+SKIP: 24 gfx owner (no gfx queue)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+si_client_test: 15 passed, 2 failed: FAIL
