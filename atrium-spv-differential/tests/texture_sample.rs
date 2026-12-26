@@ -108,6 +108,7 @@ fn texture_sample_centre_rgbw() {
             mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -213,6 +214,7 @@ fn texture_sample_rgba32f_exact_roundtrip() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -287,6 +289,7 @@ fn texture_sample_r8unorm_replicates_red_alpha_one() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -359,6 +362,7 @@ fn texture_sample_rgba8srgb_exact_roundtrip() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -443,6 +447,7 @@ fn texture_sample_rgba16f_exact_roundtrip() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -606,6 +611,7 @@ fn texture_sample_tinted() {
             mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Nearest as u32,
         min_filter: FilterMode::Nearest as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -751,6 +757,7 @@ fn run_dref_shader(dref_val: f32, expected: f32) {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Nearest as u32,
         min_filter: FilterMode::Nearest as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -887,6 +894,7 @@ fn run_proj_dref_shader(dref_val: f32, expected: f32) {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Nearest as u32,
         min_filter: FilterMode::Nearest as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -1030,6 +1038,7 @@ fn texture_dref_gather_counts_match() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Nearest as u32,
         min_filter: FilterMode::Nearest as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -1190,6 +1199,7 @@ fn texture_sample_proj_explicit_lod() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -1323,6 +1333,7 @@ fn texture_query_lod_returns_zero_vec2() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -1459,6 +1470,7 @@ fn texture_sample_proj_implicit_lod() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -1599,6 +1611,7 @@ fn texture_sample_implicit_lod_with_bias() {
         mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
         min_filter: FilterMode::Linear as u32,
         wrap_s: WrapMode::ClampToEdge as u32,

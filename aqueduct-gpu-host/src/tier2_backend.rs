@@ -2235,6 +2235,7 @@ impl Tier2Backend {
             let mut mip_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>> =
                 Vec::with_capacity(snaps.len());
             let placeholder_samp = atrium_spv_runtime::SamplerDesc {
+                mip_linear: 0,
                 mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
                 compare_enable: 0, compare_op: 0,
                 min_lod: 0.0, max_lod: 1000.0,
@@ -4870,7 +4871,7 @@ impl Backend for Tier2Backend {
         sampler_id:    ResourceId,
         min_filter:    u8,
         mag_filter:    u8,
-        _mip_filter:   u8,
+        mip_filter:    u8,
         address_modes: [u8; 3],
         _max_anisotropy: f32,
         min_lod:       f32,
@@ -4912,6 +4913,8 @@ impl Backend for Tier2Backend {
             compare_enable: compare_enable as u32,
             compare_op,
             min_lod, max_lod,
+            // VkSamplerMipmapMode: 0 NEAREST, 1 LINEAR.
+            mip_linear: u32::from(mip_filter == 1),
         };
         self.samplers.lock().unwrap()
             .insert(sampler_id.raw(), desc);
