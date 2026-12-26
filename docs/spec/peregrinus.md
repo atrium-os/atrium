@@ -815,13 +815,13 @@ accelerators, the common file dialogs with the program's hook, settings in the r
 It runs as an installed app in the plain `windows` class: one process, no memory limit,
 no consent item beyond the launch.
 
-`scripts/peregrinus-akelpad-vm-check.sh`, 14 of 14 in the cloud amd64 guest, twice in a
-row: published in a signed catalog and installed by opifexd with the program unchanged;
+`scripts/peregrinus-akelpad-vm-check.sh`, 15 of 15 in the cloud amd64 guest (14 of 14
+before the Alt+F4 check below was added): published in a signed catalog and installed by opifexd with the program unchanged;
 its window and menu bar on frescod's screen; typed keys appear as text; Ctrl+S brings up
 the engine's Save dialog, a bare name typed there lands as `Documents/note.txt` in the
 app's own data with the typed text, and nowhere else; nothing is written into the
 installed program; File > Exit ends it with exit code 0; after a relaunch Ctrl+O and the
-file's Windows path show the text again; Esc (the editor's key for Exit) ends that run
+file's Windows path show the text again (through `C:\Users\user`, below); Esc (the editor's key for Exit) ends that run
 with 0; no call refused by the filter in either run. Pictures: project files
 `peregrinus/akelpad/`.
 
@@ -839,16 +839,29 @@ What it took:
   the dialog's Up button had the id Windows gives the places bar (0x4A0); AkelPad's hook
   stretches that control to the dialog's height, so the button covered Save and Cancel.
 
+Two follow-ups (Vaahana branch `claude/home-shown-as`, PR 172):
+
+- **The home is shown as `C:\Users\user`.** The Save dialog read
+  `C:\nonexistent\Documents`: the engine shows the jail's path behind `C:`, and an app's
+  home is `/nonexistent` (§10.13). The runtime now passes `VAAHANA_HOME_AS=/Users/user`
+  and the engine's one path mapping applies it both ways: a path under the home is handed
+  to the program under that name, and that name, in any letter case, leads back to the
+  home. The files do not move, the jail's home does not change, and no native app is
+  touched. The name is the same for every app and person, so it tells the program nothing
+  it did not know (it never saw the person's account name, and still does not). The real
+  path still works if a program has it stored. The check opens the saved file as
+  `c:\users\user\documents\note.txt` and the 7-Zip File Manager check passes unchanged
+  (19 of 19).
+- **Alt+F4 closes the window.** With the keyboard in a control of the program's own (the
+  editor's text area) the engine's default window procedure asked that control to close,
+  and nothing happened. It now asks the top-level window. The check ends its third run
+  that way.
+
 Found and not changed:
 
-- **The person sees the home's name.** The Save dialog reads `C:\nonexistent\Documents`:
-  the engine shows the jail's path behind `C:`. The folder is right (§10.13); the name is
-  every app's home, and only a foreign app shows it to a person.
 - AkelPad names its own folder as the start of its Open dialog, so after a relaunch the
   person has to walk to Documents. That is the program's choice (it would remember the
   last folder if its settings said so), not the engine's.
-- Alt+F4 did not close the editor in one hand test (not traced: frescod's injector, the
-  bridge's key translation or the engine's system-key handling). Esc and the menu do.
 - frescod's headless picture can lag a second or two behind a burst of keys: the check
   waits 5 s before the picture of the typed text.
 
