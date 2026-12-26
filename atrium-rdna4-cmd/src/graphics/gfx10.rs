@@ -454,6 +454,10 @@ impl RenderPassBuilder {
         if s.vs_lds_bytes != 0 {
             return Err("vertex shaders using LDS are not implemented for RDNA2 (gfx1036) yet");
         }
+        // RSRC1_PS.VGPRS is 6 bits: 256 VGPRs in granules of 4 (wave64) or 8.
+        if !(1..=256).contains(&s.ps_vgprs) {
+            return Err("a gfx1036 pixel shader needs 1 to 256 VGPRs");
+        }
         if s.ps_primitive_id {
             return Err("gl_PrimitiveID in pixel shaders is not implemented for RDNA2 (gfx1036) yet");
         }
@@ -963,6 +967,17 @@ mod tests {
         let w64 = regs_for(false, 24);
         assert_eq!(w64[&r::SPI_PS_IN_CONTROL] & 1 << 15, 0, "PS_W32_EN clear");
         assert_eq!(w64[&r::SPI_SHADER_PGM_RSRC1_PS] & 0x3f, 5, "(24 - 1) / 4");
+        let w64_max = regs_for(false, 256);
+        assert_eq!(w64_max[&r::SPI_SHADER_PGM_RSRC1_PS] & 0x3ff, 63, "VGPRS 63, SGPRS untouched");
+        for bad in [0, 257] {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            b.begin_render_pass(&pass(8, 8)).unwrap();
+            let mut s = pipeline();
+            s.ps_wave32 = false;
+            s.ps_vgprs = bad;
+            assert!(b.set_pipeline(&s).is_err(), "{bad} VGPRs");
+        }
         let w32 = regs_for(true, 24);
         assert_eq!(w32[&r::SPI_PS_IN_CONTROL] & 1 << 15, 1 << 15);
         assert_eq!(w32[&r::SPI_SHADER_PGM_RSRC1_PS] & 0x3f, 2, "(24 - 1) / 8");

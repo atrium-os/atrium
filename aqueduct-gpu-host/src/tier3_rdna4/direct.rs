@@ -5107,6 +5107,10 @@ mod hw {
         cached_draw: Option<CachedDrawPipeline>,
         pending_queries: PendingQueryWrites,
         leading_timestamps: Vec<(u64, ResourceId, u32)>,
+        /// The bound pixel shader's wave size (gfx1036), and how many draws
+        /// of the pass ran wave32 and wave64.
+        ps_wave64_now: bool,
+        ps_wave_draws: [u32; 2],
         pass_began: bool,
     }
 
@@ -7084,6 +7088,7 @@ mod hw {
             log::debug!("pixel shader colour exports: fp16 mask {fp16_mask:#x}, gfx10 {}", target::is_gfx10());
             gfx_state.ps_col_export_comps = ps_col_export_comps;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
+            rp.ps_wave64_now = !gfx_state.ps_wave32;
             if target::is_gfx10() && !gfx_state.ps_wave32 {
                 // The first few, so a run shows wave64 was used.
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -7702,6 +7707,8 @@ mod hw {
                             return Err("BeginRenderPass extent out of 1..=4096 range".into());
                         }
                         active_rp = Some(ActiveRenderPass {
+                            ps_wave64_now: false,
+                            ps_wave_draws: [0; 2],
                             color_ids,
                             depth_id: None,
                             sample_count,
@@ -8364,6 +8371,7 @@ mod hw {
                             &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
+                        rp.ps_wave_draws[usize::from(rp.ps_wave64_now)] += 1;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
                             .draw(
@@ -8424,6 +8432,7 @@ mod hw {
                             &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
+                        rp.ps_wave_draws[usize::from(rp.ps_wave64_now)] += 1;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
                             .draw_indexed(
@@ -8815,6 +8824,17 @@ mod hw {
                             return Err("EndRenderPass non-empty body".into());
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
+                        if target::is_gfx10() && rp.ps_wave_draws[0] > 0 && rp.ps_wave_draws[1] > 0 {
+                            // The first few passes that mix wave sizes, so a run shows them.
+                            static MIXED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if MIXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                log::info!(
+                                    "gfx1036 pass with mixed pixel-shader waves: {} wave32 and {} wave64 draws",
+                                    rp.ps_wave_draws[0],
+                                    rp.ps_wave_draws[1]
+                                );
+                            }
+                        }
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         if rp.pending_mrt_fast_clear.is_some() {
                             Self::ensure_rp_builder_ready(
