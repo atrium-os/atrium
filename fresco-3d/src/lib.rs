@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod emitter;
 mod stage;
 mod render;
+pub mod shade;
 pub use emitter::{
     facing, sprayed, EmitterParams, Particle, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES, MAX_PARTICLE_VIEW,
     MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
