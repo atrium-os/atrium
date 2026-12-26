@@ -787,6 +787,48 @@ it sits in the reordered triple as `DrawTriangle::provoking_vertex`), and
 the first vertex of a line. `NoPerspective` is still interpolated with
 perspective.
 
+**Interpolation keeps constants exact.** A triangle's varyings are kept as
+the first vertex's value and the other two's differences from it
+(`TriangleSetup::varying_plane`), and each pixel takes
+`v0 + p1 (v1 - v0) + p2 (v2 - v0)` with `p1, p2` the perspective-correct
+weights of vertices 1 and 2 (`TriangleSetup::perspective`, the same rule
+in the eight-lane path). A lane equal at all three vertices is therefore
+exactly that value at every pixel and its derivatives are exactly zero,
+as llvmpipe's plane equations give. Interpolating `v / w` and dividing
+again does not: it rounds a constant by about one part in 10^7, and a
+shader that tests a sign against such a lane (a mesh normal lying in the
+plane of a flat wall, against the wall's own facing from `dFdx`/`dFdy`)
+flipped by rounding over a sixth of a frame
+(`rasterizer_r2_constant_varying_stays_exact_under_perspective`). The
+eight-lane path computes the same operations in the same order, so it
+hands a fragment the same bits as the scalar path
+(`interpolation_tests::simd_and_scalar_interpolate_the_same_bits`).
+
+**Vertices are packed to the vertex shader's inputs.** The daemon reads
+where the vertex stage's compiled code reads each Location input from its
+SPIR-V (`Tier2Registry::vs_inputs`: location, offset, bytes, in Location
+order) and packs every assembled vertex to exactly that record: an input
+the pipeline gives no attribute is zeros, an attribute narrower than its
+input is followed by zeros, and an attribute the shader does not read is
+dropped. One zeroed record follows the last vertex. The layout is checked
+before it is used (`checked_vs_inputs`): each input a 32-bit scalar or
+vector of one to four components, at its own Location below
+`MAX_VERTEX_INPUT_LOCATIONS` (16, the driver's `maxVertexInputAttributes`),
+offsets packed in Location order; any other module, or one that does not
+translate, gets no layout and its draws are skipped. A client's index
+never addresses the packed buffer: assembly writes one record per output
+slot (slot `v` of `vertex_count`), and the index only chooses which
+source bytes fill it, each read checked against the end of its vertex
+buffer (the draw fails past it); the vertex stage is handed slot `v`'s
+record for `v < vertex_count` only. Vertices keep the
+attribute packing only with no vertex shader bound, where nothing reads
+them. Packed by the pipeline's attributes alone, an input with no
+attribute (Ludus's mesh normal at Location 8 in a pipeline for meshes
+without normals) read the next input's or the next vertex's bytes, and
+past the last vertex memory the daemon had not written, so a frame
+changed from run to run
+(`tier2_backend_an_input_without_an_attribute_reads_zeros`).
+
 **Varyings are bounded.** A vertex shader's Location outputs and the
 reach of a fragment shader's Location inputs are each at most
 `MAX_VARYING_BYTES` (256, the driver's 64 components); a module past

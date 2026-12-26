@@ -90,6 +90,8 @@ pub struct Tier2Registry {
     /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
     fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
+    /// Per-VS input records (lazy, cached): see [`Self::vs_inputs`].
+    vs_inputs_by_id: Mutex<HashMap<Tier2ShaderId, Option<Arc<[VsInput]>>>>,
     /// Per shader id: each graphics stage's uniform blocks in the order
     /// its code reads them (see [`Tier2Registry::uniform_blocks`]).
     uniform_blocks_by_id: Mutex<HashMap<Tier2ShaderId, Arc<StageUniformBlocks>>>,
@@ -186,6 +188,7 @@ impl Tier2Registry {
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            vs_inputs_by_id: Mutex::new(HashMap::new()),
             uniform_blocks_by_id: Mutex::new(HashMap::new()),
             fs_input_bytes_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
@@ -411,6 +414,29 @@ impl Tier2Registry {
         lanes
     }
 
+    /// Where a vertex shader's compiled code reads each of its Location
+    /// inputs in one vertex's record, from its own SPIR-V, in Location
+    /// order. Vertex assembly packs a vertex to exactly this layout, so
+    /// an input the pipeline gives no attribute reads zeros, never the
+    /// next input's or the next vertex's bytes. `None`, and the draw is
+    /// refused, when the module does not translate, has no vertex entry
+    /// point, or its inputs are not what the driver offers (see
+    /// `checked_vs_inputs`). An empty layout is a vertex shader with no
+    /// Location inputs.
+    pub fn vs_inputs(&self, id: Tier2ShaderId) -> Option<Arc<[VsInput]>> {
+        if let Some(l) = self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return l.clone();
+        }
+        let inputs: Option<Arc<[VsInput]>> = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .filter(|m| m.entry_points.iter()
+                .any(|e| e.stage == atrium_spv_ir::ShaderStage::Vertex))
+            .and_then(|m| checked_vs_inputs(&m.vertex_inputs))
+            .map(Into::into);
+        self.cache_if_held(&self.vs_inputs_by_id, id, inputs.clone());
+        inputs
+    }
+
     /// Classify an FS as a pure texture BLIT (lazy, cached): output ==
     /// the result of exactly one `ImageSample` of the sole input UV
     /// varying (at byte offset 0), with NO modulation — only descriptor
@@ -486,6 +512,7 @@ impl Tier2Registry {
             self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         }
@@ -501,6 +528,7 @@ impl Tier2Registry {
             + self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
@@ -921,14 +949,16 @@ impl Tier2Registry {
                  snap_subpixel(vp_y + (ndc[2][1] + 1.0) * 0.5 * vp_h)),
             ];
 
-            // Step 4: attr/w per varying lane.
-            let mut varying_over_w: [Vec<f32>; 3] = [
+            // Step 4: each varying lane as the first vertex's value
+            // and the other two's differences from it.
+            let mut varying_plane: [Vec<f32>; 3] = [
                 vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n],
             ];
-            for j in 0..3 {
-                for k in 0..n {
-                    varying_over_w[j][k] = tri_verts[j].varyings[k] * inv_w[j];
-                }
+            for k in 0..n {
+                let v0 = tri_verts[0].varyings[k];
+                varying_plane[0][k] = v0;
+                varying_plane[1][k] = tri_verts[1].varyings[k] - v0;
+                varying_plane[2][k] = tri_verts[2].varyings[k] - v0;
             }
 
             // Step 5: bbox, then intersect with scissor rect.
@@ -997,7 +1027,7 @@ impl Tier2Registry {
             // global thread pool.
             //
             // Triangle setup (a, b, c, total_edge, ndc,
-            // inv_w, varying_over_w) is shared via `&`; each
+            // inv_w, varying_plane) is shared via `&`; each
             // task allocates its own `interp_buf` since
             // that's mutated per-pixel.  Function pointers
             // (`fs_main`) and slice references are Send +
@@ -1010,7 +1040,7 @@ impl Tier2Registry {
             let setup = TriangleSetup {
                 a, b, c, total_edge,
                 ndc, inv_w,
-                varying_over_w,
+                varying_plane,
                 flat: flat.clone(),
                 n, varying_bytes,
                 min_x, max_x, min_y, max_y,
@@ -1933,11 +1963,12 @@ pub(crate) struct TriangleSetup {
     ndc: [[f32; 3]; 3],
     /// 1/w per vertex for the perspective denominator.
     inv_w: [f32; 3],
-    /// Pre-divided varying lanes: varying_over_w[i][k] =
-    /// varying_per_vertex[i][k] / w[i].  Owned (not borrowed) so a
-    /// batch of per-triangle setups can be collected into a Vec and
-    /// rasterized in one pass-level dispatch (P1b).
-    varying_over_w: [Vec<f32>; 3],
+    /// Varying lanes as `[v0, v1 - v0, v2 - v0]`, so that a lane
+    /// equal at all three vertices interpolates to exactly that value
+    /// (`varying_at`).  Owned (not borrowed) so a batch of
+    /// per-triangle setups can be collected into a Vec and rasterized
+    /// in one pass-level dispatch (P1b).
+    varying_plane: [Vec<f32>; 3],
     /// `Flat` lanes and the provoking vertex's bits for them, written
     /// over the interpolated lanes at every pixel.
     flat: Vec<(usize, u32)>,
@@ -2022,6 +2053,32 @@ pub(crate) struct TriangleSetup {
     /// is outside so shared diagonals and right/bottom edges are not double-
     /// or over-drawn.
     pub(crate) top_left: [bool; 3],
+}
+
+impl TriangleSetup {
+    /// At screen-space barycentrics `b0, b1, b2`: the interpolated `w`
+    /// (zero where `1/w` interpolates to zero) and the
+    /// perspective-correct weights of vertices 1 and 2.
+    #[inline]
+    fn perspective(&self, b0: f32, b1: f32, b2: f32) -> (f32, f32, f32) {
+        let iw = b0 * self.inv_w[0] + b1 * self.inv_w[1] + b2 * self.inv_w[2];
+        let w = if iw == 0.0 { 0.0 } else { 1.0 / iw };
+        (w, b1 * self.inv_w[1] * w, b2 * self.inv_w[2] * w)
+    }
+
+    /// Varying lane `k` at perspective weights `p1, p2` (from
+    /// `perspective`). Exactly the vertices' value where all three
+    /// agree, so a constant stays constant and its derivatives are zero.
+    #[inline]
+    fn varying_at(&self, k: usize, p1: f32, p2: f32) -> f32 {
+        self.varying_plane[0][k] + p1 * self.varying_plane[1][k] + p2 * self.varying_plane[2][k]
+    }
+
+    /// Varying lane `k` at vertex `i`.
+    fn vertex_varying(&self, i: usize, k: usize) -> f32 {
+        let v0 = self.varying_plane[0][k];
+        if i == 0 { v0 } else { v0 + self.varying_plane[i][k] }
+    }
 }
 
 /// One stripe's mutable working set for R.7's per-stripe
@@ -2455,8 +2512,7 @@ fn try_merge_textured_rect(s0: &TriangleSetup, s1: &TriangleSetup)
     }
     let bounds = try_merge_rect(s0, s1)?;
     let [x0, y0, x1, y1] = bounds;
-    // varying_over_w[i] == UV when w == 1 (checked above).
-    let uv_of = |s: &TriangleSetup, i: usize| (s.varying_over_w[i][0], s.varying_over_w[i][1]);
+    let uv_of = |s: &TriangleSetup, i: usize| (s.vertex_varying(i, 0), s.vertex_varying(i, 1));
     let verts = [
         (s0.a, uv_of(s0, 0)), (s0.b, uv_of(s0, 1)), (s0.c, uv_of(s0, 2)),
         (s1.a, uv_of(s1, 0)), (s1.b, uv_of(s1, 1)), (s1.c, uv_of(s1, 2)),
@@ -2933,17 +2989,10 @@ fn rasterize_stripe(
                 let b1 = we1 / setup.total_edge;
                 let b2 = we2 / setup.total_edge;
 
-                let interp_inv_w = b0 * setup.inv_w[0]
-                    + b1 * setup.inv_w[1]
-                    + b2 * setup.inv_w[2];
-                let one_over_interp_inv_w = if interp_inv_w == 0.0 {
-                    0.0
-                } else { 1.0 / interp_inv_w };
+                let (one_over_interp_inv_w, p1, p2) =
+                    setup.perspective(b0, b1, b2);
                 for k in 0..setup.n {
-                    let sow = b0 * setup.varying_over_w[0][k]
-                        + b1 * setup.varying_over_w[1][k]
-                        + b2 * setup.varying_over_w[2][k];
-                    let v = sow * one_over_interp_inv_w;
+                    let v = setup.varying_at(k, p1, p2);
                     interp_buf[k*4 .. k*4 + 4]
                         .copy_from_slice(&v.to_le_bytes());
                 }
@@ -3031,15 +3080,9 @@ fn rasterize_stripe(
                         let g0 = edge_fn(b, c, (x, y)) / setup.total_edge;
                         let g1 = edge_fn(c, a, (x, y)) / setup.total_edge;
                         let g2 = edge_fn(a, b, (x, y)) / setup.total_edge;
-                        let iw = g0 * setup.inv_w[0] + g1 * setup.inv_w[1]
-                            + g2 * setup.inv_w[2];
-                        let oiw = if iw == 0.0 { 0.0 } else { 1.0 / iw };
-                        let uu = (g0 * setup.varying_over_w[0][0]
-                            + g1 * setup.varying_over_w[1][0]
-                            + g2 * setup.varying_over_w[2][0]) * oiw;
-                        let vv = (g0 * setup.varying_over_w[0][1]
-                            + g1 * setup.varying_over_w[1][1]
-                            + g2 * setup.varying_over_w[2][1]) * oiw;
+                        let (_, p1, p2) = setup.perspective(g0, g1, g2);
+                        let uu = setup.varying_at(0, p1, p2);
+                        let vv = setup.varying_at(1, p1, p2);
                         (uu, vv)
                     };
                     let (u0, v0) = uv_at(cx, cy);
@@ -3113,16 +3156,10 @@ fn rasterize_stripe(
                         let lb0 = le0 / setup.total_edge;
                         let lb1 = le1 / setup.total_edge;
                         let lb2 = le2 / setup.total_edge;
-                        let liw = lb0 * setup.inv_w[0]
-                            + lb1 * setup.inv_w[1]
-                            + lb2 * setup.inv_w[2];
-                        let loiw = if liw == 0.0 { 0.0 }
-                                   else { 1.0 / liw };
+                        let (loiw, lp1, lp2) =
+                            setup.perspective(lb0, lb1, lb2);
                         for k in 0..setup.n {
-                            let sow = lb0 * setup.varying_over_w[0][k]
-                                + lb1 * setup.varying_over_w[1][k]
-                                + lb2 * setup.varying_over_w[2][k];
-                            let v = sow * loiw;
+                            let v = setup.varying_at(k, lp1, lp2);
                             probe_buf[k*4 .. k*4 + 4]
                                 .copy_from_slice(&v.to_le_bytes());
                         }
@@ -3408,14 +3445,9 @@ fn rasterize_stripe_span(
                 let b0 = we0 / setup.total_edge;
                 let b1 = we1 / setup.total_edge;
                 let b2 = we2 / setup.total_edge;
-                let interp_inv_w = b0 * setup.inv_w[0]
-                    + b1 * setup.inv_w[1] + b2 * setup.inv_w[2];
-                let oiw = if interp_inv_w == 0.0 { 0.0 } else { 1.0 / interp_inv_w };
+                let (oiw, p1, p2) = setup.perspective(b0, b1, b2);
                 for k in 0..setup.n {
-                    let sow = b0 * setup.varying_over_w[0][k]
-                        + b1 * setup.varying_over_w[1][k]
-                        + b2 * setup.varying_over_w[2][k];
-                    let v = sow * oiw;
+                    let v = setup.varying_at(k, p1, p2);
                     let off = lane * vb + k * 4;
                     varyings_soa[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 }
@@ -3566,11 +3598,15 @@ fn rasterize_stripe_simd(
 
             // Perspective-correct varyings: per k, SIMD across lanes,
             // scatter into the lane-major SoA.
+            // The same rule as `TriangleSetup::varying_at`, eight lanes
+            // at a time: weights of vertices 1 and 2, then
+            // v0 + p1 (v1 - v0) + p2 (v2 - v0).
+            let p1 = b1 * f32x8::splat(setup.inv_w[1]) * oiw;
+            let p2 = b2 * f32x8::splat(setup.inv_w[2]) * oiw;
             for k in 0..n {
-                let v = (b0 * f32x8::splat(setup.varying_over_w[0][k])
-                    + b1 * f32x8::splat(setup.varying_over_w[1][k])
-                    + b2 * f32x8::splat(setup.varying_over_w[2][k]))
-                    * oiw;
+                let v = f32x8::splat(setup.varying_plane[0][k])
+                    + p1 * f32x8::splat(setup.varying_plane[1][k])
+                    + p2 * f32x8::splat(setup.varying_plane[2][k]);
                 let arr = v.to_array();
                 for lane in 0..lanes { soa[lane * n + k] = arr[lane]; }
             }
@@ -4598,7 +4634,7 @@ mod srgb_tests {
             b: (4.0, 0.0),
             c: (0.0, 4.0),
             inv_w: [1.0; 3],
-            varying_over_w: [Vec::new(), Vec::new(), Vec::new()],
+            varying_plane: [Vec::new(), Vec::new(), Vec::new()],
             flat: Vec::new(),
             ndc: [[0.0; 3]; 3],
             n: 0,
@@ -4633,6 +4669,59 @@ mod srgb_tests {
 }
 
 /// Bytes of a scalar, vector or matrix interface type (0 for others).
+/// Vertex shader input Locations the driver offers
+/// (`maxVertexInputAttributes`): Locations `0..MAX_VERTEX_INPUT_LOCATIONS`.
+pub const MAX_VERTEX_INPUT_LOCATIONS: u32 = 16;
+
+/// A vertex shader's Location inputs as `VsInput`s in Location order, or
+/// `None` unless each is a 32-bit scalar or vector of one to four
+/// components at its own Location below `MAX_VERTEX_INPUT_LOCATIONS`,
+/// and the offsets are those inputs packed in Location order (what the
+/// compiled code reads). The SPIR-V is the client's: anything else is
+/// refused, not repaired.
+fn checked_vs_inputs(inputs: &[atrium_spv_ir::VertexInput]) -> Option<Vec<VsInput>> {
+    use atrium_spv_ir::{Type, VecElement};
+    let word = |e: &VecElement| matches!(e, VecElement::F32 | VecElement::I32 | VecElement::U32);
+    let mut v = Vec::with_capacity(inputs.len());
+    for i in inputs {
+        let bytes = match &i.ty {
+            Type::I32 | Type::U32 | Type::F32 => 4,
+            Type::Vec2(e) if word(e) => 8,
+            Type::Vec3(e) if word(e) => 12,
+            Type::Vec4(e) if word(e) => 16,
+            _ => return None,
+        };
+        if i.location >= MAX_VERTEX_INPUT_LOCATIONS {
+            return None;
+        }
+        v.push(VsInput { location: i.location, offset: i.offset, bytes });
+    }
+    v.sort_by_key(|i| i.location);
+    let mut at = 0u32;
+    for (k, i) in v.iter().enumerate() {
+        if k > 0 && v[k - 1].location == i.location {
+            return None;
+        }
+        if i.offset != at {
+            return None;
+        }
+        at += i.bytes;
+    }
+    Some(v)
+}
+
+/// One Location input of a vertex shader: where its compiled code reads
+/// it in a vertex's record, and how many bytes it reads there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsInput {
+    /// The input's Location.
+    pub location: u32,
+    /// Byte offset of the input in one vertex's record.
+    pub offset: u32,
+    /// Bytes the compiled code reads there.
+    pub bytes: u32,
+}
+
 fn ir_type_bytes(ty: &atrium_spv_ir::Type) -> u32 {
     use atrium_spv_ir::{Type, VecElement};
     let elem = |e: &VecElement| -> u32 { match e {
@@ -4661,6 +4750,146 @@ fn write_flat_lanes(flat: &[(usize, u32)], buf: &mut [u8]) {
     for &(k, bits) in flat {
         if let Some(lane) = buf.get_mut(k * 4..k * 4 + 4) {
             lane.copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Varyings each fragment was handed, by window pixel.
+    static SEEN: Mutex<Option<HashMap<(u32, u32), [u32; 4]>>> = Mutex::new(None);
+
+    /// A fragment stage that records its four varying lanes.
+    unsafe extern "C" fn record(
+        v: *const u8, _u: *const u8, _p: *const u8,
+        x: f32, y: f32, _z: f32, _w: f32, _mask: u32,
+        _out: *mut f32, _depth: *mut f32, _front: u32, _prim: u32,
+    ) {
+        // SAFETY: the rasterizer passes `setup.n` (here 4) f32 lanes at `v`.
+        let lanes = unsafe { std::slice::from_raw_parts(v, 16) };
+        let mut bits = [0u32; 4];
+        for (k, b) in bits.iter_mut().enumerate() {
+            *b = u32::from_le_bytes([lanes[4 * k], lanes[4 * k + 1], lanes[4 * k + 2], lanes[4 * k + 3]]);
+        }
+        let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.get_or_insert_with(HashMap::new).insert((x as u32, y as u32), bits);
+    }
+
+    fn rasterize(simd: bool, setup: &TriangleSetup, draw: &DrawTriangle<'_>) -> HashMap<(u32, u32), [u32; 4]> {
+        *SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HashMap::new());
+        let width = setup.width as usize;
+        let mut pixels = vec![0u8; TILE_SIZE as usize * width * 4];
+        for stripe in 0..2 {
+            let mut task = StripeWork {
+                stripe_y: stripe,
+                pixels: &mut pixels,
+                depth: None,
+                stencil: None,
+                extra_color: Vec::new(),
+                kinds: [TargetKind::Unorm8; MAX_TARGETS],
+                wide: false,
+            };
+            if simd {
+                rasterize_stripe_simd(&mut task, setup, draw, record);
+            } else {
+                // Derivatives keep a draw on the scalar path.
+                let scalar = DrawTriangle { uses_derivatives: true, ..*draw };
+                rasterize_stripe(&mut task, setup, &scalar, record, None);
+            }
+        }
+        SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default()
+    }
+
+    /// The eight-lane path hands every fragment the same varying bits as
+    /// the scalar path, for a triangle under perspective with a constant
+    /// lane and a `Flat` one, so the two cannot drift apart; the constant
+    /// is exact and the flat lane is the provoking vertex's bits.
+    #[test]
+    fn simd_and_scalar_interpolate_the_same_bits() {
+        let (a, b, c) = ((1.0, 1.0), (15.0, 2.0), (3.0, 15.0));
+        let total_edge = edge_fn(a, b, c);
+        let setup = TriangleSetup {
+            a, b, c,
+            inv_w: [1.0 / 1.3, 1.0 / 2.7, 1.0 / 0.9],
+            varying_plane: [
+                vec![0.5, 0.1, -3.0, 7.0],
+                vec![0.0, 0.8, 1.5, -0.25],
+                vec![0.0, -0.3, 2.25, 0.125],
+            ],
+            // Lane 3 is `Flat`: the provoking vertex's bits (a NaN's here)
+            // at every pixel, never interpolated.
+            flat: vec![(3, 0x7fc0_0001)],
+            ndc: [[0.0; 3]; 3],
+            n: 4,
+            varying_bytes: 16,
+            total_edge,
+            top_left: [true; 3],
+            front_facing: true,
+            primitive_id: 0,
+            min_x: 0,
+            max_x: 15,
+            min_y: 0,
+            max_y: 15,
+            tile_min_x: 0,
+            tile_max_x: 1,
+            width: 16,
+            depth_compare_op: CompareOp::Always,
+            depth_write: false,
+            depth_bounds: None,
+            depth_bias_offset: 0.0,
+            depth_min: 0.0,
+            depth_max: 1.0,
+            stencil_face: None,
+            fs_writes_depth: false,
+            draw_idx: 0,
+            rect: None,
+            rect_uv: None,
+        };
+        let draw = DrawTriangle { color_slots: 1, ..Default::default() };
+        let simd = rasterize(true, &setup, &draw);
+        let scalar = rasterize(false, &setup, &draw);
+        assert!(simd.len() > 60, "only {} fragments", simd.len());
+        for (at, bits) in &simd {
+            assert_eq!(Some(bits), scalar.get(at), "fragment {at:?}");
+            assert_eq!(bits[0], 0.5f32.to_bits(), "constant lane at {at:?}");
+            assert_eq!(bits[3], 0x7fc0_0001, "flat lane at {at:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod vs_input_tests {
+    use super::*;
+    use atrium_spv_ir::{Type, VecElement, VertexInput};
+
+    fn input(location: u32, offset: u32, ty: Type) -> VertexInput {
+        VertexInput { location, offset, ty, flat: false, noperspective: false }
+    }
+
+    /// Only 32-bit scalars and vectors of one to four components, each at
+    /// its own Location below 16, packed in Location order, are taken.
+    #[test]
+    fn vertex_inputs_are_checked_before_any_vertex_is_packed() {
+        let vec3 = Type::Vec3(VecElement::F32);
+        let good = [input(8, 12, vec3.clone()), input(0, 0, vec3.clone())];
+        assert_eq!(checked_vs_inputs(&good), Some(vec![
+            VsInput { location: 0, offset: 0, bytes: 12 },
+            VsInput { location: 8, offset: 12, bytes: 12 },
+        ]));
+        assert_eq!(checked_vs_inputs(&[]), Some(vec![]), "no Location inputs");
+        let refused: [(&str, Vec<VertexInput>); 5] = [
+            ("Location 16", vec![input(16, 0, Type::F32)]),
+            ("the same Location twice", vec![input(1, 0, Type::F32), input(1, 4, Type::F32)]),
+            ("16-bit components", vec![input(0, 0, Type::Vec4(VecElement::F16))]),
+            ("64-bit components", vec![input(0, 0, Type::F64)]),
+            ("offsets that overlap", vec![input(0, 0, vec3.clone()), input(1, 8, Type::F32)]),
+        ];
+        for (what, inputs) in refused {
+            assert_eq!(checked_vs_inputs(&inputs), None, "{what}");
         }
     }
 }
