@@ -7,7 +7,7 @@
 #   4. inject 0x40000: 9f (SETTLE_NOHEAD: the head never counts as stuck, nobody is charged).
 #   5. inject 0x10000: 9c unchecked (the negative control: with the range checks off, a copy into a read-only
 #      binding faults and loses its queue, so the checks are what refuses it in 1).
-#   6. module R (rdna2-dead-range), the attach-time hq self-test (gmc=6, as next25 M ran it): a queue hung, reset, ran clean work,
+#   6. module R (rdna2-dead-range), the attach-time hq self-test (gmc=6 and client=0: client mode skips the self-tests): a queue hung, reset, ran clean work,
 #      hung and reset again: both hangs read failed, the work between reads done. Then its two negative controls, each
 #      the old way: 0x100000 (one widened range) must read the work between FAILED; 0x200000 (no range for a compute
 #      reset) must read the first hang DONE. Last, after every gated copy check, so it cannot weaken them.
@@ -23,14 +23,15 @@ detach() { devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAIL
 mkdir -p /root/out; rm -f /root/out/dmesg-all.txt; dmesg -c >> /root/out/dmesg-all.txt
 GATE_N=24 RAN=0 FAILS=0
 ck() { RAN=$((RAN+1)); if eval "$2"; then echo "gate ok: $1"; else echo "gate FAIL: $1"; FAILS=$((FAILS+1)); fi; }
-# A root-only counter: root on the host reads it; an ordinary user and a jailed root are refused.
-# (Each refusal has its control: the same user, and the same jail, read kern.ostype.)
-rootonly() { sysctl -n dev.atrium_gpu_amd_rdna2.0.$1 >/dev/null 2>&1 || return 1
-  su -m nobody -c "sysctl -n kern.ostype" >/dev/null 2>&1 || return 1
-  jail -c path=/ name=rootonly-c-$1 command=/sbin/sysctl -n kern.ostype >/dev/null 2>&1 || return 1
-  su -m nobody -c "sysctl -n dev.atrium_gpu_amd_rdna2.0.$1" >/dev/null 2>&1 && return 1
-  jail -c path=/ name=rootonly-$1 command=/sbin/sysctl -n dev.atrium_gpu_amd_rdna2.0.$1 >/dev/null 2>&1 && return 1
-  return 0; }
+# A root-only counter: root on the host reads a number; an ordinary user and a jailed root read nothing.
+# Judged by what each prints, not by sysctl's exit status. Each refusal has its control: the same user,
+# and the same kind of jail, print kern.ostype. Every step is logged to /root/out/rootonly.txt.
+rootonly() { n=dev.atrium_gpu_amd_rdna2.0.$1
+  a=$(sysctl -n $n 2>&1); b=$(su -m nobody -c "sysctl -n $n" 2>&1); bc=$(su -m nobody -c "sysctl -n kern.ostype" 2>&1)
+  c=$(jail -c path=/ name=ro$$a command=/sbin/sysctl -n $n 2>&1); cc=$(jail -c path=/ name=ro$$b command=/sbin/sysctl -n kern.ostype 2>&1)
+  echo "$1: root [$a] nobody [$b] (control [$bc]) jailed root [$c] (control [$cc])" | tee -a /root/out/rootonly.txt
+  echo "$a" | grep -q -E '^[0-9]+$' && [ "$bc" = FreeBSD ] && [ "$cc" = FreeBSD ] &&
+    ! echo "$b" | grep -q -E '^[0-9]+$' && ! echo "$c" | grep -q -E '^[0-9]+$'; }
 SKIP=10,11,12,17,18,19,20,21,22,23,24,25,26,27,28
 ct() { n=$1; shift; env SI_SKIP=$SKIP SI_SKIPHANG=1 "$@" timeout ${T:-300} /root/si-client-test > /root/out/$n.txt 2>&1; R=$?
   echo "-- $n: exit $R"; grep -a -E '^(PASS|FAIL|SKIP|INCONCLUSIVE): 9' /root/out/$n.txt; }
@@ -70,7 +71,7 @@ ck "5 unchecked: the read-only BO is unchanged, the faulted queue is lost" '[ "$
 ck "5 unchecked: another VM's copy queue runs on" '[ "$(np "9c copy unchecked: another VM" c9u)" = 1 ]'
 echo "===== 6. module R: dead ranges across two resets (the hq self-test, gmc=6), and its two negative controls"
 cp /root/mod-R.ko /boot/atrium/atrium_gpu_amd_rdna2.ko; echo "module R $(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)"
-dr() { attach $1 6 1; dmesg | grep -a -E 'hq: (dead ranges|B reset alone)|queue check \(stage 5b\)' > /root/out/dead-$2.txt; detach; cat /root/out/dead-$2.txt; }
+dr() { attach $1 6 0; dmesg | grep -a -E 'hq: (dead ranges|B reset alone)|queue check \(stage 5b\)' > /root/out/dead-$2.txt; detach; cat /root/out/dead-$2.txt; }
 dr 0 new; dr 0x100000 widen; dr 0x200000 none
 ck "6 R the module" '[ "$(md5 -q /root/mod-R.ko)" = "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" ]'
 ck "6 both hangs read failed, the work between done, and the self-test passed" 'grep -a -q "dead ranges after a second reset: 0; the first hang failed, the work between done, the second hang failed (2 range" /root/out/dead-new.txt && grep -a -q "queue check (stage 5b): passed" /root/out/dead-new.txt'
@@ -94,6 +95,6 @@ dmesg >> /root/out/dmesg-all.txt
 NW=$(grep -a -i -c -E 'lock order reversal|sleeping with|panic|failed to assert|mtx_assert' /root/out/dmesg-all.txt)
 grep -a -i -E 'lock order reversal|sleeping with|panic' /root/out/dmesg-all.txt | head -8
 NA=$(grep -a -c 'fe: client node' /root/out/dmesg-all.txt)
-ck "witness: no reversal, assert or panic, in a log that holds every attach" '[ "$NW" = 0 ] && [ "$NA" -ge 15 ]'
+ck "witness: no reversal, assert or panic, in a log that holds every attach" '[ "$NW" = 0 ] && [ "$NA" -ge 12 ]'
 echo "gate: $RAN of $GATE_N checks ran, $FAILS failed"; echo "next.sh done"
 [ "$RAN" = "$GATE_N" ] && [ "$FAILS" = 0 ]
