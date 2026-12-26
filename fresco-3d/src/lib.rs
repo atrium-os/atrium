@@ -10,11 +10,13 @@ use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
 mod emitter;
+mod stage;
 mod render;
 pub use emitter::{
     facing, sprayed, EmitterParams, Particle, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES, MAX_PARTICLE_VIEW,
     MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
 };
+pub use stage::{admit as admit_stage, MAX_STAGE_BYTES, MAX_STAGE_WORK, STAGE_INTERFACE, STAGE_OWN_BYTES};
 pub use render::{frame_at, primary_at, shaded_at, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
