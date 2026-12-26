@@ -1757,7 +1757,11 @@ character sends its joints, 48 bytes each, and never a vertex.
   with a skin can be drawn only by `SKINNED`, and its pose must have
   every joint the skin names with a weight. Joints are checked as
   numbers (finite, within a million), not as placements: a joint may
-  flatten or mirror what it holds.
+  flatten or mirror what it holds. A mesh's positions are held to a
+  million either way too, when they are cooked and when they are loaded,
+  so a posed vertex is at most a few times 10^12 from the origin and a
+  placed one 10^19: far inside a float, which is why neither the rule nor
+  the box the renderer fits to a pose can reach infinity.
 - **The device** (`ludus-render`). A buffer use `Joints` (a uniform
   block of 256 joints at set 2, always its full size on the device and
   zero past the pose's own joints), a pipeline flag for the skin's two
@@ -1789,6 +1793,12 @@ character sends its joints, 48 bytes each, and never a vertex.
   A game's system (and, from step 4, an animation) sets them; the draw
   step multiplies them out and sends each run of neighbouring joints
   whose rows changed, counted in `Link::joints`.
+
+Two departures from the design in §9.13. The skin is not a blob of its
+own: only the game reads a skeleton, so it is in the scene index, and the
+worker never sees one. And a pose need not have exactly the skin's joint
+count: it must have every joint the skin names with a weight, so one pose
+can serve meshes bound to parts of one skeleton.
 
 What was measured, on llvmpipe in the cloud container:
 
