@@ -61,6 +61,10 @@
  *          but the cores stay owed a clean; with three in 60 s a handover
  *          is refused at once (EIO); past the window the next handover's
  *          clean lands before its queue is let in;
+ *   einval: (kenv gfx 0) a graphics queue refused with EINVAL, then a
+ *          handover that cleans, x20;
+ *   reset: the first handover after a GPU reset (sysctl recover) cleans
+ *          (SI_LEFT_ROUNDS rounds, 1 to 3);
  *   blame: (kenv excl 0, gfx_share 1, inject 0x2008) A's endless job on
  *          the shared graphics ring, B's behind it; the ring's reset
  *          fails, so a GPU reset follows: charged to A (banned, its next
@@ -918,6 +922,73 @@ excl_only(const char *mode)
 		n = dev_sysctl("excl_n");
 		check(n == 0, "excl fail: excl_n after it", "%ld, want 0", n);
 		expect_made("excl fail: the next queue");
+	} else if (strcmp(mode, "einval") == 0) {
+		/*
+		 * (kenv gfx 0) A real refusal, not the inject: a graphics queue
+		 * where none is offered (EINVAL), then a handover that must clean
+		 * and land, 20 times.
+		 */
+		long c0 = dev_sysctl("cleans"), r0 = dev_sysctl("gpu_resets");
+		int k, nok = 0, ne = 0;
+		struct cl c;
+
+		for (k = 0; k < 20; k++) {
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 &&
+			    errno == EINVAL)
+				ne++;
+			cl_close(&c);
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0)
+				nok++;
+			else
+				printf("  einval round %d: the next queue: %s\n", k,
+				    strerror(errno));
+			cl_close(&c);
+		}
+		check(ne == 20 && nok == 20 && dev_sysctl("cleans") == c0 + 20 &&
+		    dev_sysctl("gpu_resets") == r0, "excl einval: a graphics queue "
+		    "refused (EINVAL), then a handover that cleans, x20",
+		    "%d EINVAL, %d made, cleans +%ld, gpu_resets +%ld; want 20, "
+		    "20, 20, 0", ne, nok, dev_sysctl("cleans") - c0,
+		    dev_sysctl("gpu_resets") - r0);
+	} else if (strcmp(mode, "reset") == 0) {
+		/*
+		 * The first handover after a GPU reset cleans and lands, x
+		 * SI_LEFT_ROUNDS (default 1: three uncharged resets in 60 s
+		 * give up, so the kit reattaches between rounds).
+		 */
+		const char *ev = getenv("SI_LEFT_ROUNDS");
+		struct timespec t0;
+		long c0, r0, r1;
+		int k, one = 1, nok = 0, rounds = ev ? atoi(ev) : 1;
+		struct cl c;
+
+		if (rounds < 1 || rounds > 3)
+			rounds = 1;
+		for (k = 0; k < rounds; k++) {
+			r0 = dev_sysctl("gpu_resets");
+			if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover", NULL,
+			    NULL, &one, sizeof(one)) != 0) {
+				printf("  reset round %d: recover: %s\n", k,
+				    strerror(errno));
+				break;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+			    ms_since(&t0) < 10000)
+				usleep(10000);
+			c0 = dev_sysctl("cleans");
+			if (r1 == r0 + 1 &&
+			    cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0 &&
+			    dev_sysctl("cleans") == c0 + 1)
+				nok++;
+			else
+				printf("  reset round %d: gpu_resets %ld -> %ld, the "
+				    "first queue after: %s, cleans +%ld\n", k, r0, r1,
+				    strerror(errno), dev_sysctl("cleans") - c0);
+			cl_close(&c);
+		}
+		check(nok == rounds, "excl reset: the first handover after a GPU "
+		    "reset cleans and is made", "%d of %d", nok, rounds);
 	} else if (strcmp(mode, "over") == 0) {
 		c0 = dev_sysctl("cleans");
 		expect_err("excl over: the cleaner's IB does not fit", EIO);
@@ -1041,7 +1112,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, over, hang, blame or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, einval, reset, over, hang, blame or gq\n",
 		    mode);
 		return (2);
 	}
