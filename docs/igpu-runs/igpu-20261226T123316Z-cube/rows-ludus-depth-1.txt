@@ -1,0 +1,22 @@
+mesh: Ludus's cube (8 shared corners, stride 20, 36 UINT32 indices), the id fetched as R8G8B8A8_UNORM
+depth: D32, cleared to 0.0, GREATER, a wall at 0.0005 drawn first
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 8 wrong: 243, 244, 245, 275, 276, 277, 606, 607; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 6 wrong: 413, 424, 425, 426, 766, 767; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 1 wrong: 7805; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 7 wrong: 253, 382, 383, 509, 510, 511, 8605; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 3 wrong (one run of rows): 723, 724, 725; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 10 wrong: 520, 521, 522, 541, 542, 543, 627, 628, 629, 9213; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 10 wrong: 392, 393, 394, 510, 511, 541, 925, 5755, 5756, 5757; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 2 wrong: 4065, 6149; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 3 wrong (one run of rows): 360, 361, 362; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube in draws of 128: drawn 6 wrong: 371, 372, 373, 595, 596, 597; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube at vertexOffset 8: drawn 7 wrong: 222, 223, 627, 628, 629, 893, 8477; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 6948 alone (52 bytes at 361296): drawn 4 wrong: 221, 819, 820, 821; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 1526 alone (52 bytes at 79352): drawn 4 wrong: 381, 563, 564, 565; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 5607 alone (52 bytes at 291564): drawn 8 wrong: 382, 383, 552, 553, 554, 6483, 6484, 6485; rows the GPU copied unlike the host's: 0 wrong: 
+ok: rewrite of row 329 alone (52 bytes at 17108)
+WRONG: rewrite of 64 rows, each its own map, then one draw: drawn 4 wrong: 349, 723, 724, 725; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: the same rows drawn again as 6 vertices, unchanged: drawn 7 wrong: 285, 382, 383, 541, 680, 681, 682; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: the same rows drawn again as 3 vertices, unchanged: drawn 1 wrong: 221; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: the same rows drawn again as 24 vertices, unchanged: drawn 13 wrong: 360, 361, 362, 392, 393, 394, 403, 404, 405, 605, 606, 607, ...; rows the GPU copied unlike the host's: 0 wrong: 
+FAIL: 18 of 19 passes have instances that did not see their row
