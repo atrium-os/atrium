@@ -20,6 +20,7 @@
 #include "rdna2_fe.h"
 #include "rdna2_gc.h"
 
+#include <sys/priv.h>
 #include <sys/sysctl.h>
 
 /* SOC15 fixed offsets, needed before discovery (bytes in BAR5). */
@@ -359,6 +360,24 @@ gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
 }
 #endif
 
+/*
+ * A device-wide counter only root on the host may read: one app could
+ * otherwise watch another's faults, charges or handovers through it
+ * (a plain CTLFLAG_RD sysctl is readable by every user and in every
+ * jail). priv_check(PRIV_DRIVER) refuses jailed root too.
+ */
+static int
+priv_uint_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = *(volatile u_int *)arg1;
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -634,18 +653,18 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "copy_charges", CTLFLAG_RD, &sc->copy_charges, 0,
-	    "copy-engine resets charged to an app");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    "copy_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charges, 0,
+	    priv_uint_sysctl, "IU", "copy-engine resets charged to an app");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "copy_charge_uid", CTLFLAG_RD, &sc->copy_charge_uid, 0,
-	    "the uid the last of them was charged to");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    "copy_charge_uid", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charge_uid, 0,
+	    priv_uint_sysctl, "IU", "the uid the last of them was charged to");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "copy_uncharged", CTLFLAG_RD, &sc->copy_uncharged, 0,
-	    "copy-engine resets at a close, charged to nobody (cap reached "
+	    "copy_uncharged", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_uncharged, 0,
+	    priv_uint_sysctl, "IU", "copy-engine resets at a close, charged to nobody (cap reached "
 	    "while the engine moved)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
