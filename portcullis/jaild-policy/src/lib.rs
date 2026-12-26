@@ -1738,25 +1738,25 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_windows_class_is_app_plus_systrap_and_cannot_fork() {
+    fn the_shipped_windows_class_is_app_plus_systrap_and_shm_unlink_and_cannot_fork() {
         let p = Policy::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/jaild.policy.toml"))).unwrap();
         let w = p.sysfil.resolve("windows").unwrap();
         let app = p.sysfil.resolve("app").unwrap();
         let calls = |x: &SysfilParams| x.syscalls.clone().unwrap().split(',').map(str::to_string).collect::<std::collections::BTreeSet<_>>();
         let extra: Vec<String> = calls(&w).difference(&calls(&app)).cloned().collect();
-        assert_eq!(extra, vec!["systrap".to_string()]);
+        assert_eq!(extra, ["shm_unlink", "systrap"]);
         assert_eq!((w.mode, &w.ioctls, &w.sockopts, &w.families), (2, &app.ioctls, &app.sockopts, &app.families));
         assert_eq!(p.sysfil.needs("windows").unwrap(), vec![]);
         assert_eq!(p.sysfil.fork_limits("windows").unwrap(), None);
     }
 
     #[test]
-    fn the_shipped_windows_spawn_class_adds_only_fork_wait_and_shm_unlink_and_has_its_ceilings() {
+    fn the_shipped_windows_spawn_class_adds_only_fork_and_wait_and_has_its_ceilings() {
         let p = Policy::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/jaild.policy.toml"))).unwrap();
         let (s, w) = (p.sysfil.resolve("windows-spawn").unwrap(), p.sysfil.resolve("windows").unwrap());
         let calls = |x: &SysfilParams| x.syscalls.clone().unwrap().split(',').map(str::to_string).collect::<std::collections::BTreeSet<_>>();
         let extra: Vec<String> = calls(&s).difference(&calls(&w)).cloned().collect();
-        assert_eq!(extra, ["fork", "rfork", "shm_unlink", "vfork", "wait4", "wait6"]);
+        assert_eq!(extra, ["fork", "rfork", "vfork", "wait4", "wait6"]);
         assert_eq!((s.mode, &s.ioctls, &s.sockopts, &s.families), (2, &w.ioctls, &w.sockopts, &w.families));
         assert_eq!(p.sysfil.needs("windows-spawn").unwrap(), vec![SysfilNeed::MemoryLimit]);
         let l = p.sysfil.fork_limits("windows-spawn").unwrap().unwrap();

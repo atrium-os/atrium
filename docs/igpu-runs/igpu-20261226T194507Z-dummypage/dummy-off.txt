@@ -1,0 +1,3 @@
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+PASS: lds-cu dummy 8 A's words through an unmapped address, then B's unmapped load (another owner) (0 of 1024 words A's marker, 0 not 0)
+si_leftover dummy: PASS
