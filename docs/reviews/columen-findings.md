@@ -5586,30 +5586,95 @@ Review of 2de36fe (no High). Asked for and built:
     `a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most`
     (fails with the bound planted away: the wait is five times
     that).
-    **C-T-14 (the reviewer's, Medium if true; answered: not the
-    cause of the early timers; a comparison of counters is owed).**
-    The question: deadlines are in one kernel time, each core's
-    timer is set against its own counter, and deadlines move
-    between cores; do counters that are out of step make a timer
-    early? No, as built. The kernel's time is the highest count
-    any core has told it (`Kernel::advance` takes the maximum),
-    and the interrupt path reads the firing core's own counter and
-    tells the kernel before `expire` judges "early". A timer set
-    by a count of the counter fires when that core's counter has
-    reached the count, so the time `expire` sees is at least the
-    count whatever the other cores' counters say. A core that is
-    behind ends a wait late by the step; a core that is ahead
-    pushes the time on for all. An early interrupt in that mode
-    is therefore the machine's: the timer fired before the core's
-    counter reached what was written. What is true in the
-    finding: nothing measures the step, and the hardware spec's
-    row Q-11 said `TSC_ADJUST` was read and said, which was never
-    built; the row is corrected. Owed: a comparison at a started
-    processor's arrival (the boot processor's count, the started
-    one's, the boot processor's again: a count that goes back is
-    a step of at least that much), printed in every boot, and a
-    bound past which the processor is left out; it needs a run
-    under KVM and, to test it, a Vaahana processor with an offset.
+    **C-T-14 (the reviewer's, Medium; built, not reviewed).**
+    Deadlines are in one kernel time, each core's timer is set
+    against its own counter, and deadlines move between cores. My
+    first answer was that counters out of step make a timer late
+    and never early, because the kernel's time is the highest
+    count any core told it and `expire` judges after the firing
+    core told its own. The reviewer: true in kernel time and not
+    in real time. A core whose counter is ahead by s fires a
+    deadline s early in real time and the early check is silent,
+    since the check reads the same counter; and it pushes the time
+    on for every other core by s at once. Medium, both ways.
+    Built: at its arrival a started processor sets its counter
+    beside the boot processor's (hardware spec §10zj,
+    `others::Apart`: its reading, the boot processor's, its
+    reading again, sixteen times), says the result in every boot,
+    and is left out past a 65536th of a second
+    (`Left::Counter`). No offset is kept and applied (the
+    reviewer's other way, and its second point, an early check
+    corrected by the offset): past the bound there is no such
+    core, within it the error is the bound at most, and the
+    exchanges say how small a step they would have missed. Tests:
+    `a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out`;
+    the smoke run, on a Vaahana machine with the third
+    processor's counter 2,000,000 counts ahead and then behind
+    (its `--tsc-offset`, made for this by the Vaahana thread, PR
+    173): the step is said with its direction, within an
+    exchange's length, the processor is left out and nothing else
+    fails; in every other boot both started processors say they
+    are in step as far as about a thousand counts say (a
+    microsecond on the software machine). The Vaahana thread ran
+    08de14f7, without the check, on that machine: four deadline
+    tests failed with the counter 50 ms ahead, none with it
+    behind. Not covered: a step that appears after the arrival.
+    Under KVM: not yet run.
+    **C-T-15 (the reviewer's, Medium; built, not reviewed).**
+    `RDTSC` is not ordered with the loads and stores around it:
+    the reading after an exchange could be made before the load
+    of the answer finished, and the bounds came out too narrow.
+    Built: every reading of the counter is `LFENCE`, `RDTSC`,
+    `LFENCE` (`Core::time`), the measurement of the count-down
+    timer included. No host test can show a fence: the control is
+    the instruction itself, and the exchanges' own account (the
+    software machine's exchanges still allow about a thousand
+    counts, as before). The reviewer's Low on it, built: on an
+    AMD or Hygon processor the boot asks whether `LFENCE` orders
+    (CPUID 0x8000_0021 EAX bit 2), sets the register that makes
+    it (0xc001_1029 bit 1) where that is not said and reads it
+    back, and where the write does not hold reads the counter by
+    `RDTSCP`; it says which. Each path runs once in the smoke run
+    on Vaahana's machine options made for it, and the pure
+    function has its host test. My first build kept the choice in
+    a global word; the smoke run's check that the kernel's image
+    has no writable segment caught it, and it is a word of each
+    core's own state now.
+    The exchanges are adaptive (the reviewer's answer to my
+    question): they go on until they place the difference within
+    half the bound or show a step past it, 64 at most, and the
+    line says how many (2 or 3 on the software machine).
+    **C-T-16 (the reviewer's, Medium; built, not reviewed).** An
+    exchange that could not tell passed as in step: `step()` is
+    nought whenever nought lies between the two bounds, however
+    wide. Built: `Apart::in_step` wants all that the exchanges
+    allow within the bound (`may_be`), and a processor that fails
+    that, or was never answered, is left out with `Left::Unsure`.
+    The test's slow answers (a step of 3,000 under answers of
+    5,000, a bound of 4,000) are refused; the boot's line says
+    what the exchanges allow.
+    **A step after the arrival (the reviewer's, Low; half
+    built).** Every count the kernel is told is read under its
+    lock, so one below an earlier one proves a core behind
+    another. `Kernel::advance` keeps the most (`went_back`;
+    lockstep test
+    `a_count_below_an_earlier_one_is_kept_account_of`); a test
+    image says it and fails past twice the bound; the smoke run
+    checks the line (0 in every boot). Owed: the machine that is
+    no test image stops, or leaves the core out, when it sees it.
+    The bound is in the ABI (`COUNTER_STEP_PART`).
+    **The row that claimed what was not built (Low, the kernel's
+    own slip, found by the reviewer's question; fixed).** The
+    hardware spec's row Q-11 said a started processor's
+    `TSC_ADJUST` "is read and said if it is not the boot
+    processor's". No code ever read it; the row was written with
+    the design and never set against the build. Corrected with
+    C-T-14. The check that would have caught it: the as-built
+    sections are compared with the code by the ABI test only for
+    names in backticks that are in the ABI; a quirk row's
+    "handled" column is prose. Each row of the quirks table now
+    owes a test name or the words "not built" when it is next
+    touched.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one

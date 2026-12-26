@@ -11074,6 +11074,25 @@ fn a_server_on_lent_time_sent_away_from_its_own_call_goes_on_alike_in_both() {
 /// it. The old core's timer then fires for nothing, and the new
 /// core's ends the lender's call and takes the time from the server
 /// it runs. Directly and with the threads' calls as traps.
+/// A count below one the kernel was told before does not set its
+/// time back, and the kernel keeps by how much at most one lay
+/// below: what a core whose counter is behind another's shows
+/// (review finding C-T-14).
+#[test]
+fn a_count_below_an_earlier_one_is_kept_account_of() {
+    let (mut w, ..) = run_world();
+    w.advance(50);
+    let now = w.kernel.now();
+    assert_eq!(w.kernel.went_back(), 0);
+    w.kernel.advance(now - 30);
+    assert_eq!((w.kernel.now(), w.kernel.went_back()), (now, 30));
+    w.kernel.advance(now - 10);
+    w.kernel.advance(now);
+    assert_eq!((w.kernel.now(), w.kernel.went_back()), (now, 30));
+    w.advance(5);
+    assert_eq!(w.kernel.went_back(), 30);
+}
+
 #[test]
 fn a_server_on_lent_time_sent_away_among_cores_takes_its_lenders_deadline_along() {
     for traps in [false, true] {

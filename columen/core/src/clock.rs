@@ -156,11 +156,26 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// The time counter stands at `to`: what the hardware layer read
-    /// when the kernel was entered. Time does not go back: a count
-    /// below the last one told (two cores read theirs and then took
-    /// the lock the other way round) changes nothing.
+    /// when the kernel was entered, with the kernel's lock held. Time
+    /// does not go back: a count below the last one told (a core
+    /// whose counter is behind another's) changes nothing, and is
+    /// kept account of ([`Kernel::went_back`]).
     pub fn advance(&mut self, to: u64) {
+        self.back = self.back.max(self.time.saturating_sub(to));
         self.time = self.time.max(to);
+    }
+
+    /// By how many counts at most the kernel was told a count below
+    /// one it had been told before. Every count is read by a core
+    /// that holds the kernel's lock, one after the other: on a
+    /// machine whose counters are in step none lies below an
+    /// earlier one, and one that does says that the core that read
+    /// it is behind the one that read the earlier, by that much at
+    /// least (review finding C-T-14: a step that appears after the
+    /// processors started).
+    #[must_use]
+    pub const fn went_back(&self) -> u64 {
+        self.back
     }
 
     /// The deadline of the wait the thread is in, if that has one.

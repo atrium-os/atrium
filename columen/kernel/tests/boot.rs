@@ -9526,6 +9526,157 @@ fn a_processor_on_a_machine_slow_to_read_its_timer_is_not_left_out() {
     assert!(reads >= 18, "{reads}");
 }
 
+/// A started processor's time counter is set beside the boot
+/// processor's by readings made in turn. In step, however long an
+/// exchange takes, it is in step; ahead or behind by more than the
+/// exchanges took, the step is seen with its direction, and past
+/// the bound the processor is left out (review finding C-T-14).
+#[test]
+fn a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out() {
+    use columen_kernel::others::Apart;
+    // The boot processor's counter is `ahead` of the started one's;
+    // an exchange takes `to` there and `back` again.
+    let run = |ahead: i64, delays: &[(u64, u64)]| {
+        let mut apart = Apart::new();
+        let mut own = 1_000_000u64;
+        for (to, back) in delays {
+            let before = own;
+            let theirs = (own + to).checked_add_signed(ahead).unwrap();
+            own += to + back;
+            apart.exchange(before, theirs, own);
+            own += 500;
+        }
+        apart
+    };
+    assert!(!Apart::new().known());
+    assert_eq!(Apart::new().step(), 0);
+    assert_eq!(Apart::new().within(), u64::MAX);
+    // In step: nothing seen, whatever the delays, and the narrowest
+    // exchange says how small a step would have been missed.
+    let even = run(0, &[(300, 900), (40, 60), (5000, 20)]);
+    assert!(even.known());
+    assert_eq!(even.step(), 0);
+    assert_eq!(even.within(), 60);
+    assert_eq!(even.may_be(), 40);
+    assert_eq!(even.in_step(40), Ok(()));
+    assert_eq!(even.in_step(39), Err(Left::Unsure(40)));
+    // Out of step by less than an exchange takes: not seen, and
+    // `within` says so.
+    assert_eq!(run(30, &[(40, 60)]).step(), 0);
+    assert_eq!(run(-30, &[(40, 60)]).step(), 0);
+    // By more: seen, as at least what no delay explains.
+    let ahead = run(10_000, &[(300, 900), (40, 60)]);
+    assert_eq!(ahead.step(), 10_000 - 60);
+    let behind = run(-10_000, &[(300, 900), (40, 60)]);
+    assert_eq!(behind.step(), -(10_000 - 40));
+    // Seen and within the bound, it runs only if all the exchanges
+    // allow is within the bound too.
+    assert_eq!(ahead.may_be(), 10_000 + 40);
+    assert_eq!(ahead.in_step(10_040), Ok(()));
+    assert_eq!(ahead.in_step(10_039), Err(Left::Unsure(10_040)));
+    assert_eq!(ahead.in_step(9_939), Err(Left::Counter(9_940)));
+    assert_eq!(behind.in_step(9_959), Err(Left::Counter(-9_960)));
+    // Exchanges too slow to tell do not pass for being in step: a
+    // step of 3,000 under answers that took 5,000 is not seen, and
+    // the processor is not taken on a bound of 4,000 (review
+    // finding C-T-16). Nor is one that was never answered.
+    let slow = run(3_000, &[(5_000, 5_000), (6_000, 5_000)]);
+    assert_eq!(slow.step(), 0);
+    assert_eq!(slow.in_step(4_000), Err(Left::Unsure(8_000)));
+    assert_eq!(slow.in_step(8_000), Ok(()));
+    assert_eq!(
+        Apart::new().in_step(u64::MAX - 1),
+        Err(Left::Unsure(u64::MAX))
+    );
+    assert_eq!(Left::Unsure(1).code(), columen_abi::boot::left::UNLIKE);
+    // Exchanges go on until they place the difference within half
+    // the bound or show a step past it; what they allow only
+    // narrows.
+    assert!(!Apart::new().enough(u64::MAX));
+    assert_eq!(slow.made(), 2);
+    assert!(!slow.enough(4_000));
+    assert!(slow.enough(20_000));
+    let narrowed = run(3_000, &[(5_000, 5_000), (900, 5_000), (5_000, 900)]);
+    assert_eq!(narrowed.within(), 1_800);
+    assert!(narrowed.enough(4_000));
+    assert_eq!(narrowed.in_step(4_000), Ok(()));
+    assert!(ahead.enough(5_000) && ahead.in_step(5_000).is_err());
+    assert_eq!(Left::Counter(1).code(), columen_abi::boot::left::UNLIKE);
+    // A counter written between two exchanges: each alone allows
+    // being in step with a wide delay, together they do not.
+    let mut jumped = Apart::new();
+    jumped.exchange(1_000, 1_050, 1_100);
+    jumped.exchange(2_000, 9_050, 2_100);
+    assert_eq!(jumped.step(), 6_950 - 50);
+    assert!(jumped.in_step(1_000).is_err());
+}
+
+/// Whether the fences order is asked of a processor on which that
+/// is a setting, and only of such a one: its register is written
+/// where the processor does not say they do, and read back; where
+/// the write does not hold the counter is read another way (review
+/// finding C-T-15).
+#[test]
+fn the_fences_are_made_to_order_where_that_is_a_setting() {
+    use columen_kernel::{fence, Fence, DE_CFG_LFENCE};
+    use std::cell::Cell;
+    let name = |name: &[u8; 12]| {
+        let word = |at: usize| u32::from_le_bytes(name[at..at + 4].try_into().unwrap());
+        [0xd, word(0), word(8), word(4)]
+    };
+    // (vendor, the leaf's word, whether the register holds) and
+    // what was made of it, with the writes.
+    let run = |vendor: &[u8; 12], says: Option<u32>, holds: bool| {
+        let register = Cell::new(0x40u64);
+        let writes = Cell::new(Vec::new());
+        let how = fence(
+            |leaf, _| match leaf {
+                0 => name(vendor),
+                0x8000_0000 => [
+                    if says.is_some() {
+                        0x8000_0021
+                    } else {
+                        0x8000_0008
+                    },
+                    0,
+                    0,
+                    0,
+                ],
+                0x8000_0021 => [says.unwrap_or(u32::MAX), 0, 0, 0],
+                _ => [0; 4],
+            },
+            || register.get(),
+            |value| {
+                let mut all = writes.take();
+                all.push(value);
+                writes.set(all);
+                if holds {
+                    register.set(value);
+                }
+            },
+        );
+        (how, writes.take())
+    };
+    // Not such a processor: nothing is read or written, whatever
+    // the leaf would say.
+    assert_eq!(run(b"GenuineIntel", None, false), (Fence::Always, vec![]));
+    assert_eq!(run(b"GenuineIntel", Some(0), true), (Fence::Always, vec![]));
+    for vendor in [b"AuthenticAMD", b"HygonGenuine"] {
+        // It says so: nothing is written.
+        assert_eq!(run(vendor, Some(1 << 2), true), (Fence::Says, vec![]));
+        // It does not, by the leaf or for want of the leaf: the bit
+        // is written beside what the register held.
+        let set = vec![0x40 | DE_CFG_LFENCE];
+        assert_eq!(
+            run(vendor, Some(!(1 << 2)), true),
+            (Fence::Set, set.clone())
+        );
+        assert_eq!(run(vendor, None, true), (Fence::Set, set.clone()));
+        // And the write does not hold.
+        assert_eq!(run(vendor, Some(0), false), (Fence::Other, set.clone()));
+    }
+}
+
 /// A machine every reading of which is slow is measured over a tenth
 /// of a second and no longer: the wait that would make the readings
 /// an eighth of the tolerance is five times that here (review

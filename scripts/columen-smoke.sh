@@ -27,12 +27,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
 . "$ROOT/scripts/lib/columen-toolchain.sh"
 columen_toolchain || gate_abort "the pinned toolchain cannot be used"
-gate_begin columen-smoke 221
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
     if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=soft; fi
 fi
+# The boots that ask whether the fences order: three on the software
+# machine, which can be an AMD processor of each kind, one under KVM,
+# which is the processor it runs on.
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 236; else gate_begin columen-smoke 232; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -216,7 +219,17 @@ for n in 1 2; do
     check "processor $n arrived, was made like the boot processor and runs" 1 \
         "$(has "^columen: processor $n runs, number 0x$n at its interrupt controller$RANGES\$")"
 done
+# Each started processor set its time counter beside the boot
+# processor's and found them in step (review finding C-T-14).
+check "every started processor's time counter is in step with the boot processor's" 2 \
+    "$(has "^columen: processor [12]'s time counter is in step with the boot processor's, as far as [0-9]* counts say after [0-9]* exchanges\$")"
 check "every processor runs" 1 "$(has "^columen: $CORES of $CORES processors run; ")"
+check "the boot said that the fences the time counter is read between order" 1 \
+    "$(has '^columen: the time counter is read between two fences, which \(order on this processor as on all of its kind\|the processor says always order\)$')"
+# And none was seen to fall behind another afterwards: every count the
+# kernel is told is read under its lock.
+check "no core's time counter was seen behind another's afterwards" 1,0 \
+    "$(has "^columen: TEST no core's time counter was seen behind another's by more than [0-9]* counts\$"),$(has "time counter was [0-9]* counts behind")"
 check "no processor was left out" 0 "$(has 'is left out\|did not answer\|is not started')"
 # The lines of a processor that starts are whole: it writes under
 # the kernel's lock while the core that started it waits.
@@ -611,13 +624,55 @@ LEFT="$(sh "$ROOT/scripts/columen-image.sh" --smoke-left)" || gate_abort "the im
 boot "$LEFT" "$LOG.left"
 check "a processor that is left out: the run ended through the exit port, booted" 33 "$code"
 check "it said why, and the boot core counted without it" 1 \
-    "$( [ "$(has '^columen: processor 2 is left out: Some(Err(OtherRegisters(0)))$')" = 1 ] \
+    "$( [ "$(has '^columen: processor 2 is left out: Some(Err(Counter(ffffffff[0-9a-f]\{8\})))$')" = 1 ] \
         && has "^columen: $((CORES - 1)) of $CORES processors run; " || echo 0)"
 check "the first program was told which processor does not run, and why" 1 \
-    "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 8$' || echo 0)"
+    "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 6$' || echo 0)"
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
         && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
+
+# A processor whose time counter is truly out of step (review finding
+# C-T-14): the machine has the third processor's counter 2000000
+# counts ahead of the others', and then as far behind (not more: a
+# counter set back by more than it has counted reads as one near its
+# end, which is left out too, but says nothing of the size). The image is
+# the plain one, with nothing planted. The processor finds the step,
+# with its direction and its size within what an exchange takes, says
+# so and is left out; the others run and nothing else fails but the
+# test that counts the processors.
+for step in '+2000000:ffffffffffe1[0-9a-f]\{4\}' '-2000000:1e[0-9a-f]\{4\}'; do
+    EXTRA="--tsc-offset 2:${step%%:*}" boot "$LOADER" "$LOG.step${step%%2*}"
+    check "a time counter out of step by ${step%%:*}: the run ended through the exit port, booted" 33 "$code"
+    check "the processor found the step, said it and was left out" 1,1 \
+        "$(has "^columen: processor 2 is left out: Some(Err(Counter(${step#*:})))\$"),$(has "^columen: $((CORES - 1)) of $CORES processors run; ")"
+    check "the first program was told, and nothing else of it failed" 1,1,1 \
+        "$(has '^COLUMEN-TEST processors-run FAILED$'),$(has '^COLUMEN-TEST   saw 3 2 6$'),$(has 'FAILED')"
+done
+
+# Whether the fences the time counter is read between order (review
+# finding C-T-15). On an AMD processor that is a setting: one that
+# says they always order is believed, one that does not has the
+# register written and read back, and one on which the write does not
+# hold reads its counter the other way. The software machine is each
+# of the three in turn; under KVM the processor's word is taken away
+# and KVM's register must hold. Everything else passes on each.
+fenced() {
+    kept="$CPU"
+    CPU="$CPU,$1"
+    boot "$LOADER" "$LOG.fence$2"
+    CPU="$kept"
+    check "fences, $1: the run ended through the exit port, booted" 33 "$code"
+    check "the boot said how the time counter is read, and nothing failed" 1,0 \
+        "$(has "^columen: the time counter is read $3"),$(has 'FAILED\|is left out')"
+}
+if [ "$ACCEL" = soft ]; then
+    fenced 'vendor=amd' .says 'between two fences, which the processor says always order$'
+    fenced 'vendor=amd,-lfence-serializing' .set 'between two fences, which were set to order: '
+    fenced 'vendor=amd,-lfence-serializing,-de-cfg-lfence' .other 'by the instruction that waits for what came before it: '
+else
+    fenced '-lfence-serializing' .set 'between two fences, which were set to order: '
+fi
 
 # A processor without a timer that is set by a count of the time
 # counter (review finding C-T-7): this image takes the processor to
