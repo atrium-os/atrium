@@ -1611,7 +1611,7 @@ the MSAA work implements it. No example or Ludus shader uses it.
 #### Tiled colour images on gfx1036
 
 A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
-render targets) when it is single-sample 2D, one mip and one layer, above
+render targets) when it is single-sample 2D, one layer (any number of mips), above
 64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
 colour attachment or transient, and its client marked it
 `ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
@@ -1619,9 +1619,29 @@ for an optimal-tiling image that is not a swapchain image and whose memory
 requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
 so a client that does not know the bit, a linear-tiling image and a
 presented image all stay linear. Storage and input-attachment images stay
-linear until they are checked tiled; mipped and layered colour images stay
-linear (the mip, array and cube examples cover them). Depth stays
-`SW_64KB_Z_X`.
+linear until they are checked tiled; layered colour images stay linear
+(the array and cube examples cover them). Depth stays `SW_64KB_Z_X`.
+
+A tiled image's mips are laid out as addrlib does on gfx1036
+(`aqueduct_gpu::tiling::gfx10_colour_mip_chain`, which the driver sizes the
+memory by and the executor lays the image out by, checked against addrlib
+on 2394 sizes): the largest mip last, each in whole 64 KiB blocks, and the
+mips that fit half a block wide and a block high (at most 12 to the end)
+together in one tail block at offset 0. Nothing in the driver or executor
+addresses a level itself: every view of a mip (the copy, clear and
+readback kernels, sampled views, the blit) is the image's address with
+`BASE_LEVEL`/`LAST_LEVEL` and `MAX_MIP`, and a colour target into mip `m`
+is the image's address with mip 0's extent, `CB_COLOR*_VIEW.MIP_LEVEL` `m`
+and `CB_COLOR*_ATTRIB2.MAX_MIP`, as radv's `ac_init_gfx10_cb_surface` sets
+them. A whole-layer fill is only for a one-mip image, and
+`ClearColorImage` clears each mip of such an image through its own view.
+The driver's memory requirement is the larger of the chain and the linear
+levels, so the image fits whichever the executor picks. The chain function
+takes only what was checked (4 and 8 bytes a texel, 1..4096 a side, up to
+13 mips, 2762 sizes against addrlib); anything else stays linear. Every
+gfx1036 pass sets the screen scissor to its extent (a mip's, for a pass
+into one), so an app scissor or viewport larger than the level can't reach
+the next mip of a chain (`loader_mip_render`'s wide cases check it).
 
 The swizzle is chosen once, in `compute_image_footprint`, and kept on the
 image (`ComputedImageFootprint::sw_mode`, `DirectTarget::sw_mode`). Every

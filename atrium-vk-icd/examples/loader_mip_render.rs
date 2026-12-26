@@ -3,14 +3,19 @@
 //! and nowhere else.
 //!
 //! An RGBA8 image of 4 mips (64x48, and 101x61, whose levels round down and
-//! whose rows the GPU lays out rounded up) with 1 or 2 layers. Every texel of
-//! every mip and layer starts with its own value (a buffer copy). Then one
+//! whose rows the GPU lays out rounded up) with 1 or 2 layers, and on
+//! gfx1036 a tiled one (300x200 and 256x256, one layer: its mips are
+//! SW_64KB_R_X, the smallest in the mip tail, placed by the hardware). Every
+//! texel of every mip and layer starts with its own value (a buffer copy),
+//! so a texel copied or drawn to the wrong place shows. Then one
 //! pass through a 2D view of mip 1 or 2 of one layer, begun with a render
 //! pass object or with dynamic rendering: a load-op clear to white over a
 //! render area one texel in from the left and top edges, and in half the
 //! cases a full-screen green triangle drawn after it. Every texel of every
 //! mip and layer is read back: the render area of the view's mip and layer
-//! holds green (drawn) or white, and everything else its own value. 32 cases,
+//! holds green (drawn) or white, and everything else its own value; 8 tiled
+//! draws use mip 0's viewport and scissor, and every other mip must be
+//! untouched. 56 cases,
 //! and one pass through views of two different mips, which must fail to
 //! record (one mip per pass) and leave the device up.
 use ash::vk;
@@ -106,6 +111,9 @@ struct Case {
     layer: u32,
     draw: bool,
     start: Start,
+    /// The draw's viewport and scissor are mip 0's, larger than the level:
+    /// nothing may land outside the level (in a tiled chain, another mip).
+    wide: bool,
 }
 
 fn memory_type(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> u32 {
@@ -131,9 +139,10 @@ fn texel_base(c: &Case, m: u32, l: u32) -> u32 {
     at + l * mw * mh
 }
 
-/// Mip `m` of layer `l`'s starting texel: no two subresources alike.
-fn initial(m: u32, l: u32) -> u32 {
-    0x0101_0101 * (0x10 * (1 + m * 4 + l))
+/// Texel `(x, y)` of mip `m` of layer `l` at the start: no two texels of an
+/// image alike, and none white or green.
+fn initial(m: u32, l: u32, x: u32, y: u32) -> u32 {
+    m << 28 | l << 24 | y << 12 | x
 }
 
 fn main() -> std::process::ExitCode {
@@ -168,12 +177,18 @@ fn main() -> std::process::ExitCode {
             .expect("cb")[0];
 
         let mut cases = Vec::new();
-        for (w, h) in [(64, 48), (101, 61)] {
-            for (layers, layer) in [(1, 0), (2, 1)] {
-                for mip in [1, 2] {
+        for (w, h, tiled) in [(64, 48, false), (101, 61, false), (300, 200, true), (256, 256, true)] {
+            for (layers, layer) in if tiled { &[(1, 0)][..] } else { &[(1, 0), (2, 1)][..] } {
+                let (layers, layer) = (*layers, *layer);
+                // A tiled image's mip 3 is in the mip tail.
+                for mip in if tiled { &[1, 3][..] } else { &[1, 2][..] } {
+                    let mip = *mip;
                     for start in [Start::RenderPass, Start::Dynamic] {
                         for draw in [false, true] {
-                            cases.push(Case { w, h, layers, mip, layer, draw, start });
+                            cases.push(Case { w, h, layers, mip, layer, draw, start, wide: false });
+                            if tiled && draw {
+                                cases.push(Case { w, h, layers, mip, layer, draw, start, wide: true });
+                            }
                         }
                     }
                 }
@@ -327,8 +342,9 @@ fn main() -> std::process::ExitCode {
                     .vertex_binding_descriptions(&bind)
                     .vertex_attribute_descriptions(&attrs);
                 let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-                let vpt = [vk::Viewport { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32, min_depth: 0.0, max_depth: 1.0 }];
-                let sc = [area];
+                let (vw, vh) = if c.wide { (c.w, c.h) } else { (mw, mh) };
+                let vpt = [vk::Viewport { x: 0.0, y: 0.0, width: vw as f32, height: vh as f32, min_depth: 0.0, max_depth: 1.0 }];
+                let sc = [if c.wide { vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: c.w, height: c.h } } } else { area }];
                 let vps = vk::PipelineViewportStateCreateInfo::default().viewports(&vpt).scissors(&sc);
                 let rs = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
                 let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -372,7 +388,7 @@ fn main() -> std::process::ExitCode {
                 for l in 0..c.layers {
                     let base = texel_base(c, m, l);
                     for t in 0..mw * mh {
-                        map.add((base + t) as usize).write_unaligned(initial(m, l));
+                        map.add((base + t) as usize).write_unaligned(initial(m, l, t % mw, t / mw));
                     }
                 }
                 regions.push(vk::BufferImageCopy {
@@ -472,7 +488,7 @@ fn main() -> std::process::ExitCode {
                 c.mip,
                 c.layer,
                 if matches!(c.start, Start::RenderPass) { "render pass" } else { "dynamic rendering" },
-                if c.draw { " and a draw" } else { "" },
+                if c.wide { " and a draw with mip 0's viewport and scissor" } else if c.draw { " and a draw" } else { "" },
             );
             if let Err(e) = dev.end_command_buffer(cb) {
                 println!("{name}: refused at record ({e:?})  WRONG");
@@ -490,8 +506,13 @@ fn main() -> std::process::ExitCode {
                         for y in 0..h {
                             for x in 0..w {
                                 let inside = m == c.mip && l == c.layer && x >= 1 && y >= 1;
+                                // Outside the render area but inside the
+                                // level, a draw's texels are undefined.
+                                if c.wide && m == c.mip && l == c.layer && !inside {
+                                    continue;
+                                }
                                 let want = if !inside {
-                                    initial(m, l)
+                                    initial(m, l, x, y)
                                 } else if c.draw {
                                     GREEN
                                 } else {
@@ -634,7 +655,7 @@ fn main() -> std::process::ExitCode {
         instance.destroy_instance(None);
         if failed == 0 {
             println!(
-                "PASS: {} passes into mips 1 and 2 land in that mip's render area only, and a pass through two mips is refused cleanly",
+                "PASS: {} passes into mips 1 to 3 (linear and tiled) land in that mip's render area only, and a pass through two mips is refused cleanly",
                 cases.len()
             );
             0.into()

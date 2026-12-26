@@ -32,6 +32,7 @@
 //! - [`frame`] — [`FrameBuilder`] for accumulating in-frame `FOP_*`
 //!   records into a single byte buffer, ready to be wrapped in
 //!   `OP_GPU_SUBMIT_FRAME`.
+//! - [`tiling`] — tiled image footprints the driver and executor share.
 //! - [`backends`] — backend identification (RDNA3, Gen12LP,
 //!   Ampere-SM86, M-series-Apple7, atrium-gpu-v1, …) used by
 //!   `OP_GPU_HANDSHAKE` and `OP_GPU_SHADER_RESOLVE`.
@@ -53,6 +54,7 @@ pub mod ids;
 pub mod opcodes;
 pub mod payloads;
 pub mod pipeline;
+pub mod tiling;
 
 pub use backends::{
     BackendId, BackendProfile, GpuVendor,

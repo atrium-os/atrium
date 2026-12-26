@@ -168,7 +168,13 @@ impl RenderPassBuilder {
                 if att.pitch_bytes != 0 || att.va & 0xffff != 0 {
                     return Err("an RDNA2 tiled colour attachment needs pitch 0 and a 64 KiB aligned VA");
                 }
+                if !(1..=15).contains(&att.mip_levels) || att.mip_level >= att.mip_levels {
+                    return Err("an RDNA2 tiled colour attachment's mip is past its mip count");
+                }
                 continue;
+            }
+            if att.mip_level != 0 || att.mip_levels != 1 {
+                return Err("an RDNA2 linear colour attachment is one mip of its own");
             }
             // GFX10 has no colour pitch register: a linear target's pitch
             // is its width rounded up to 256 bytes.
@@ -207,11 +213,13 @@ impl RenderPassBuilder {
             }
             g.reg(r::CB_COLOR0_BASE + 0x3c * i, (att.va >> 8) as u32);
             g.reg(r::CB_COLOR0_BASE_EXT + 4 * i, (att.va >> 40) as u32);
-            g.reg(r::CB_COLOR0_VIEW + 0x3c * i, 0);
+            // MIP_LEVEL; MIP0_HEIGHT, MIP0_WIDTH, MAX_MIP: the CB places the
+            // level from mip 0's extent and the mip count.
+            g.reg(r::CB_COLOR0_VIEW + 0x3c * i, att.mip_level << 26);
             g.reg(r::CB_COLOR0_ATTRIB + 0x3c * i, 0);
             g.reg(
                 r::CB_COLOR0_ATTRIB2 + 4 * i,
-                (att.height - 1) | (att.width - 1) << 14,
+                (att.height - 1) | (att.width - 1) << 14 | (att.mip_levels - 1) << 28,
             );
             // COLOR_SW_MODE (linear, or SW_64KB_R_X), RESOURCE_TYPE 2D.
             let sw = if att.tiled_64kb { crate::descriptors::GFX10_SW_MODE_64KB_R_X } else { 0 };
@@ -312,10 +320,10 @@ impl RenderPassBuilder {
         g.reg(r::CB_COLOR_CONTROL, u32::from(any_active_color) << 4 | 0xcc << 16);
 
         let (w, h) = (desc.width, desc.height);
+        self.pass_extent = (w, h);
         self.gfx10_viewport_scissor(Viewport::full(w, h), Scissor::full(w, h));
 
         self.in_render_pass = true;
-        self.pass_extent = (w, h);
         self.pass_sample_count = 1;
         self.num_color_attachments = desc.color_attachments.len();
         self.color_formats = desc.color_attachments.iter().map(|a| a.format).collect();
@@ -353,7 +361,11 @@ impl RenderPassBuilder {
         let br_y = sc.y.saturating_add(sc.height).min(u32::from(u16::MAX));
         let br = br_x | br_y << 16;
         g.regs(r::PA_SC_VPORT_SCISSOR_0_TL, &[tl, br]);
-        g.regs(r::PA_SC_SCREEN_SCISSOR_TL, &[0, 0x4000 | 0x4000 << 16]);
+        // The screen scissor is the pass's extent (a mip's, for a pass into
+        // one): whatever the app's scissor, nothing lands past the level,
+        // which a tiled chain's CB would place in another mip.
+        let (pw, ph) = self.pass_extent;
+        g.regs(r::PA_SC_SCREEN_SCISSOR_TL, &[0, pw.min(0x4000) | ph.min(0x4000) << 16]);
         g.regs(r::PA_SC_GENERIC_SCISSOR_TL, &[1 << 31, 0x4000 | 0x4000 << 16]);
         g.regs(r::PA_SC_WINDOW_SCISSOR_TL, &[tl | 1 << 31, br]);
         g.reg(r::PA_SC_WINDOW_OFFSET, 0);
@@ -956,6 +968,49 @@ mod tests {
         b.set_pipeline(&pipeline()).unwrap();
         let e = b.draw_indirect(0x40_0000, 1, 16).err().unwrap();
         assert!(e.contains("RDNA2"));
+    }
+
+    /// A tiled target's mip goes to the CB as radv's `ac_init_gfx10_cb_surface`
+    /// puts it: MIP_LEVEL in the view, mip 0's extent and MAX_MIP in ATTRIB2.
+    #[test]
+    fn gfx10_tiled_colour_mips_go_to_the_cb_as_radv_puts_them() {
+        let mut p = pass(256, 256);
+        p.color_attachments[0].pitch_bytes = 0;
+        p.color_attachments[0].tiled_64kb = true;
+        p.color_attachments[0].mip_level = 3;
+        p.color_attachments[0].mip_levels = 9;
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&p).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::CB_COLOR0_VIEW], 3 << 26);
+        assert_eq!(regs[&r::CB_COLOR0_ATTRIB2], 255 | 255 << 14 | 8 << 28);
+        assert_eq!(regs[&r::CB_COLOR0_ATTRIB3], 27 << 14 | 1 << 24);
+        // A pass into mip 1 (128x128) whose app scissor and viewport are
+        // mip 0's: the screen scissor keeps every pixel inside the level.
+        let mut q = p.clone();
+        (q.width, q.height) = (128, 128);
+        q.color_attachments[0].mip_level = 1;
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&q).unwrap();
+        b.set_viewport_scissor(Viewport::full(256, 256), Scissor::full(256, 256)).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&(r::PA_SC_SCREEN_SCISSOR_TL + 4)], 128 | 128 << 16);
+        assert_eq!(regs[&(r::PA_SC_WINDOW_SCISSOR_TL + 4)], 256 | 256 << 16);
+        // A mip past the count, a count past 15, and a mip of a linear
+        // target are refused.
+        for (tiled, mip, mips) in [(true, 9, 9), (true, 0, 16), (true, 0, 0), (false, 1, 2), (false, 0, 2)] {
+            let mut q = p.clone();
+            q.color_attachments[0].tiled_64kb = tiled;
+            q.color_attachments[0].mip_level = mip;
+            q.color_attachments[0].mip_levels = mips;
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            assert!(b.begin_render_pass(&q).is_err(), "{tiled} {mip} {mips}");
+        }
     }
 
     /// A D32 depth target in radv's gfx1036 layout (SW_64KB_Z_X, no
