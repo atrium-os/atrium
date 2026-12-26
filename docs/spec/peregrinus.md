@@ -766,7 +766,8 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   the same PR hands the parent's command line to the library and reaps left children). The
   link itself is not fixed: every Atrium `cdylib` has this, and the cure is a linker
   wrapper that leaves the start file out of shared links.
-- **The memory limit is not a hard wall.** The kernel enforces `memoryuse` by looking
+- **The memory limit is not a hard ceiling: an app is ended within about a second of
+  passing it.** The kernel enforces `memoryuse` by looking
   about once a second and killing the process that is over. The hog reached 336 to 848 MiB
   under a 256 MiB limit in this (slow, emulated) guest before it was ended (848 is the most
   seen in about ten runs; the check prints the figure each time); on real
