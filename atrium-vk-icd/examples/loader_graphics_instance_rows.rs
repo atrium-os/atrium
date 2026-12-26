@@ -34,6 +34,11 @@
 //! 14-bit HTILE Z range). The triangle passes draw the quad there, since
 //! the triangle's spill would lose to the instances it overlaps.
 //!
+//! `INSTANCE_ROWS_LUDUS=1` draws Ludus's crate in every pass: a cube of 8
+//! shared corners in a stride-20 binding (vec3 position, vec2 uv) with 36
+//! UINT32 indices, and the row's last 4 bytes (the id) fetched as
+//! R8G8B8A8_UNORM, as Ludus fetches its tint.
+//!
 //! `INSTANCE_ROWS_Z` moves the instances (behind the wall at 0.0004, every
 //! instance must be reported).
 //!
@@ -83,7 +88,7 @@ fn row(i: u32, id: u32) -> [u8; STRIDE] {
 
 /// `in vec2 corner (0); in vec4 a (2), b (3), c (4); in uint id (5)`;
 /// `flat out uint seen (0)`, as `row` describes.
-fn vertex_shader() -> Vec<u32> {
+fn vertex_shader(unorm: bool) -> Vec<u32> {
     let mut b = rspirv::dr::Builder::new();
     b.set_version(1, 0);
     b.capability(Capability::Shader);
@@ -113,7 +118,7 @@ fn vertex_shader() -> Vec<u32> {
     let in_a = input(&mut b, ptr_in_vec4, 2);
     let in_b = input(&mut b, ptr_in_vec4, 3);
     let in_c = input(&mut b, ptr_in_vec4, 4);
-    let in_id = input(&mut b, ptr_in_u32, 5);
+    let in_id = input(&mut b, if unorm { ptr_in_vec4 } else { ptr_in_u32 }, 5);
     let out_id = b.variable(ptr_out_u32, None, StorageClass::Output, None);
     b.decorate(out_id, Decoration::Location, vec![Operand::LiteralBit32(0)]);
     b.decorate(out_id, Decoration::Flat, vec![]);
@@ -127,7 +132,26 @@ fn vertex_shader() -> Vec<u32> {
     let a = b.load(vec4, None, in_a, None, vec![]).expect("a");
     let bv = b.load(vec4, None, in_b, None, vec![]).expect("b");
     let cv = b.load(vec4, None, in_c, None, vec![]).expect("c");
-    let id = b.load(u32_ty, None, in_id, None, vec![]).expect("id");
+    let id = if unorm {
+        // The id's four bytes fetched as R8G8B8A8_UNORM, as Ludus's tint:
+        // id = sum(uint(v[k] * 255 + 0.5) << 8k).
+        let v = b.load(vec4, None, in_id, None, vec![]).expect("tint");
+        let k255 = b.constant_bit32(f32_ty, 255f32.to_bits());
+        let half = b.constant_bit32(f32_ty, 0.5f32.to_bits());
+        let mut id = b.constant_bit32(u32_ty, 0);
+        for k in 0..4u32 {
+            let e = b.composite_extract(f32_ty, None, v, vec![k]).expect("byte");
+            let e = b.f_mul(f32_ty, None, e, k255).expect("mul");
+            let e = b.f_add(f32_ty, None, e, half).expect("add");
+            let e = b.convert_f_to_u(u32_ty, None, e).expect("f2u");
+            let sh = b.constant_bit32(u32_ty, 8 * k);
+            let e = b.shift_left_logical(u32_ty, None, e, sh).expect("shl");
+            id = b.bitwise_or(u32_ty, None, id, e).expect("or");
+        }
+        id
+    } else {
+        b.load(u32_ty, None, in_id, None, vec![]).expect("id")
+    };
     let ex = |b: &mut rspirv::dr::Builder, v, i: u32| b.composite_extract(f32_ty, None, v, vec![i]).expect("extract");
     let (ax, ay, az, aw) = (ex(&mut b, a, 0), ex(&mut b, a, 1), ex(&mut b, a, 2), ex(&mut b, a, 3));
     let (bx, by, bw) = (ex(&mut b, bv, 0), ex(&mut b, bv, 1), ex(&mut b, bv, 3));
@@ -227,6 +251,10 @@ fn main() -> std::process::ExitCode {
     let rows = env_or("INSTANCE_ROWS", 10_000).min(COLS * (H / CH));
     let fresh = env_or("INSTANCE_ROWS_FRESH", 6);
     let depth = env_or("INSTANCE_ROWS_DEPTH", 0) == 1;
+    let ludus = env_or("INSTANCE_ROWS_LUDUS", 0) == 1;
+    if ludus {
+        println!("mesh: Ludus's cube (8 shared corners, stride 20, 36 UINT32 indices), the id fetched as R8G8B8A8_UNORM");
+    }
     // `INSTANCE_ROWS_Z`: the instances' depth (a control: behind the wall,
     // every instance must be reported).
     let row_z = std::env::var("INSTANCE_ROWS_Z").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(ROW_Z);
@@ -302,6 +330,21 @@ fn main() -> std::process::ExitCode {
     let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     let (ib, imem) = buffer(indices.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
     write(imem, 0, &indices);
+    // Ludus's crate: a cube of 8 shared corners (x, y, z, u, v; stride 20)
+    // and 36 UINT32 indices. Seen along z, its front and back faces cover
+    // the cell and its sides are edge-on.
+    let cube: Vec<u8> = (0..8u32)
+        .flat_map(|k| [(k & 1) as f32, (k >> 1 & 1) as f32, (k >> 2) as f32, 0.0, 0.0])
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let faces: [u32; 36] = [
+        0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3,
+    ];
+    let cube_ix: Vec<u8> = faces.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let (kvb, kmem) = buffer(cube.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+    write(kmem, 0, &cube);
+    let (kib, kimem) = buffer(cube_ix.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
+    write(kimem, 0, &cube_ix);
     let out_bytes = u64::from(W * H * 4);
     let (ob, omem) = buffer(out_bytes, vk::BufferUsageFlags::TRANSFER_DST);
 
@@ -440,7 +483,7 @@ fn main() -> std::process::ExitCode {
         )
     }
     .expect("framebuffer");
-    let (vs_code, fs_code) = (vertex_shader(), fragment_shader());
+    let (vs_code, fs_code) = (vertex_shader(ludus), fragment_shader());
     // `INSTANCE_ROWS_SPV=path`: write the vertex shader's SPIR-V there (to
     // compile it offline and read its fetch).
     if let Ok(path) = std::env::var("INSTANCE_ROWS_SPV") {
@@ -455,17 +498,30 @@ fn main() -> std::process::ExitCode {
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
     ];
     let bind = [
-        vk::VertexInputBindingDescription { binding: 0, stride: 8, input_rate: vk::VertexInputRate::VERTEX },
+        vk::VertexInputBindingDescription { binding: 0, stride: if ludus { 20 } else { 8 }, input_rate: vk::VertexInputRate::VERTEX },
         vk::VertexInputBindingDescription { binding: 1, stride: STRIDE as u32, input_rate: vk::VertexInputRate::INSTANCE },
     ];
     let attrs = [
-        vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 0 },
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: if ludus { vk::Format::R32G32B32_SFLOAT } else { vk::Format::R32G32_SFLOAT },
+            offset: 0,
+        },
         vk::VertexInputAttributeDescription { location: 2, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
         vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
         vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 32 },
-        vk::VertexInputAttributeDescription { location: 5, binding: 1, format: vk::Format::R32_UINT, offset: 48 },
+        vk::VertexInputAttributeDescription {
+            location: 5,
+            binding: 1,
+            format: if ludus { vk::Format::R8G8B8A8_UNORM } else { vk::Format::R32_UINT },
+            offset: 48,
+        },
+        // Ludus's uv, which this shader does not read.
+        vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 12 },
     ];
-    let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bind).vertex_attribute_descriptions(&attrs);
+    let attrs = if ludus { &attrs[..] } else { &attrs[..5] };
+    let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bind).vertex_attribute_descriptions(attrs);
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let vp = [vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: 0.0, max_depth: 1.0 }];
     let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: W, height: H } };
@@ -546,7 +602,12 @@ fn main() -> std::process::ExitCode {
             );
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
             let at = |z: f32| [vk::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: z, max_depth: z }];
-            if depth {
+            if depth && ludus {
+                dev.cmd_set_viewport(cb, 0, &at(WALL_Z));
+                dev.cmd_bind_vertex_buffers(cb, 0, &[kvb, wvb], &[0, 0]);
+                dev.cmd_bind_index_buffer(cb, kib, 0, vk::IndexType::UINT32);
+                dev.cmd_draw_indexed(cb, 36, 1, 0, 0, 0);
+            } else if depth {
                 dev.cmd_set_viewport(cb, 0, &at(WALL_Z));
                 dev.cmd_bind_vertex_buffers(cb, 0, &[cvb, wvb], &[0, 0]);
                 dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
@@ -556,14 +617,22 @@ fn main() -> std::process::ExitCode {
             // The triangle's spill would lose to the instances it overlaps
             // at the same depth under GREATER: with depth it is the quad.
             let shape = if depth && shape == 3 { 6 } else { shape };
-            let corner_vb = match shape { 3 => tvb, 24 => mvb, _ => cvb };
+            // Ludus's mode draws its cube in every pass.
+            let shape = if ludus { 36 } else { shape };
+            let corner_vb = match shape { 3 => tvb, 24 => mvb, 36 => kvb, _ => cvb };
             dev.cmd_bind_vertex_buffers(cb, 0, &[corner_vb, vb], &[0, 0]);
-            dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
+            if shape == 36 {
+                dev.cmd_bind_index_buffer(cb, kib, 0, vk::IndexType::UINT32);
+            } else {
+                dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
+            }
             let share = rows.div_ceil(draws);
             for k in 0..draws {
                 let first = k * share;
                 let n = share.min(rows.saturating_sub(first));
-                if n > 0 && shape == 6 {
+                if n > 0 && shape == 36 {
+                    dev.cmd_draw_indexed(cb, 36, n, 0, 0, first);
+                } else if n > 0 && shape == 6 {
                     dev.cmd_draw_indexed(cb, 6, n, 0, 0, first);
                 } else if n > 0 {
                     dev.cmd_draw(cb, shape, n, 0, first);
@@ -676,7 +745,7 @@ fn main() -> std::process::ExitCode {
         dev.free_memory(dmem, None);
         dev.destroy_image(img, None);
         dev.free_memory(img_mem, None);
-        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (wvb, wmem), (rb, rbmem), (ib, imem), (ob, omem)] {
+        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (wvb, wmem), (kvb, kmem), (kib, kimem), (rb, rbmem), (ib, imem), (ob, omem)] {
             dev.destroy_buffer(b, None);
             dev.free_memory(m, None);
         }
