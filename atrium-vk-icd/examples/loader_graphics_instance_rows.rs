@@ -20,6 +20,13 @@
 //!   given a new id, and drawn again in a new submit; then 64 rows at once,
 //!   each in its own small map, before one submit.
 //!
+//! Each instance draws its cell as an indexed quad (6 indices), one large
+//! triangle (3 vertices) or a 24-vertex mesh, so waves hold the vertices of
+//! several instances in different packings. Each pass also copies the rows
+//! buffer to a readback buffer in the same submit, just before the draw,
+//! and compares it with what the host wrote: rows the GPU copied right but
+//! drew wrong are not a stale-memory fault.
+//!
 //! `INSTANCE_ROWS` (default 10000), `INSTANCE_ROWS_FRESH` (default 6);
 //! `INSTANCE_ROWS_BREAK=n` spoils row n of each fresh buffer (a positive
 //! control: those passes must report row n).
@@ -253,6 +260,19 @@ fn main() -> std::process::ExitCode {
         .collect();
     let (cvb, cmem) = buffer(corners.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
     write(cmem, 0, &corners);
+    // The same cell drawn with other vertex counts, so a wave holds the
+    // vertices of other instances: one triangle (0,0) (2,0) (0,2) holding
+    // the cell (its spill is painted over by the later instances right and
+    // below, and falls off the screen at the edges), and a 24-vertex mesh
+    // of four copies of the quad's two triangles.
+    let flat = |pts: &[[f32; 2]]| -> Vec<u8> { pts.iter().flat_map(|c| c.iter().flat_map(|f| f.to_le_bytes())).collect() };
+    let tri3 = flat(&[[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]);
+    let quad6 = [[0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mesh24 = flat(&quad6.repeat(4));
+    let (tvb, tmem) = buffer(tri3.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+    write(tmem, 0, &tri3);
+    let (mvb, mmem) = buffer(mesh24.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+    write(mmem, 0, &mesh24);
     let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     let (ib, imem) = buffer(indices.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER);
     write(imem, 0, &indices);
@@ -335,6 +355,12 @@ fn main() -> std::process::ExitCode {
     }
     .expect("framebuffer");
     let (vs_code, fs_code) = (vertex_shader(), fragment_shader());
+    // `INSTANCE_ROWS_SPV=path`: write the vertex shader's SPIR-V there (to
+    // compile it offline and read its fetch).
+    if let Ok(path) = std::env::var("INSTANCE_ROWS_SPV") {
+        let bytes: Vec<u8> = vs_code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).expect("write SPIR-V");
+    }
     let vs = unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None) }.expect("vs");
     let fs = unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs_code), None) }.expect("fs");
     let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.expect("layout");
@@ -399,26 +425,37 @@ fn main() -> std::process::ExitCode {
         image_extent: vk::Extent3D { width: W, height: H, depth: 1 },
     }];
 
-    // One pass: the rows of `vb` as `draws` draws over equal shares of the
-    // instances, then the target read back.
-    let draw = |vb: vk::Buffer, draws: u32| -> Vec<u32> {
+    // What the GPU reads as the rows: `vb` copied here in the same submit,
+    // just before the draw.
+    let rows_bytes = u64::from(rows) * STRIDE as u64;
+    let (rb, rbmem) = buffer(rows_bytes, vk::BufferUsageFlags::TRANSFER_DST);
+
+    // One pass: the rows of `vb` copied to `rb`, then drawn as `draws`
+    // draws over equal shares of the instances in `shape` (6: the indexed
+    // quad, 3: the triangle, 24: the mesh), then the target read back.
+    // Returns the pixels and the rows as the GPU read them.
+    let draw = |vb: vk::Buffer, draws: u32, shape: u32| -> (Vec<u32>, Vec<u8>) {
         unsafe {
             dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
             dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+            dev.cmd_copy_buffer(cb, vb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: rows_bytes }]);
             dev.cmd_begin_render_pass(
                 cb,
                 &vk::RenderPassBeginInfo::default().render_pass(rp).framebuffer(fb).render_area(area).clear_values(&clears),
                 vk::SubpassContents::INLINE,
             );
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
-            dev.cmd_bind_vertex_buffers(cb, 0, &[cvb, vb], &[0, 0]);
+            let corner_vb = match shape { 3 => tvb, 24 => mvb, _ => cvb };
+            dev.cmd_bind_vertex_buffers(cb, 0, &[corner_vb, vb], &[0, 0]);
             dev.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT16);
             let share = rows.div_ceil(draws);
             for k in 0..draws {
                 let first = k * share;
                 let n = share.min(rows.saturating_sub(first));
-                if n > 0 {
+                if n > 0 && shape == 6 {
                     dev.cmd_draw_indexed(cb, 6, n, 0, 0, first);
+                } else if n > 0 {
+                    dev.cmd_draw(cb, shape, n, 0, first);
                 }
             }
             dev.cmd_end_render_pass(cb);
@@ -431,36 +468,49 @@ fn main() -> std::process::ExitCode {
             let p = dev.map_memory(omem, 0, out_bytes, vk::MemoryMapFlags::empty()).expect("map out");
             let v = std::slice::from_raw_parts(p.cast::<u32>(), (W * H) as usize).to_vec();
             dev.unmap_memory(omem);
-            v
+            let p = dev.map_memory(rbmem, 0, rows_bytes, vk::MemoryMapFlags::empty()).expect("map rows");
+            let r = std::slice::from_raw_parts(p.cast::<u8>(), rows_bytes as usize).to_vec();
+            dev.unmap_memory(rbmem);
+            (v, r)
         }
     };
 
     let mut ids: Vec<u32> = (0..rows).map(|i| 0x1000_0000 | i).collect();
     let all: Vec<u8> = (0..rows).flat_map(|i| row(i, ids[i as usize])).collect();
+    // What the host has written into the rows buffer in use.
+    let mut host = all.clone();
     let mut failed = 0u32;
     let mut checks = 0u32;
-    let mut report = |what: String, bad: Vec<u32>| {
+    // A pass's verdict: its wrong instances, and the rows whose bytes as the
+    // GPU copied them differ from what the host wrote.
+    let mut report = |what: String, (got, seen): (Vec<u32>, Vec<u8>), ids: &[u32], host: &[u8]| {
         checks += 1;
-        if bad.is_empty() {
+        let bad = wrong_instances(&got, ids);
+        let stale: Vec<u32> = (0..rows)
+            .filter(|&i| seen[i as usize * STRIDE..(i as usize + 1) * STRIDE] != host[i as usize * STRIDE..(i as usize + 1) * STRIDE])
+            .collect();
+        if bad.is_empty() && stale.is_empty() {
             println!("ok: {what}");
         } else {
             failed += 1;
-            println!("WRONG: {what}: {}", describe(&bad));
+            println!("WRONG: {what}: drawn {}; rows the GPU copied unlike the host's: {}", describe(&bad), describe(&stale));
         }
     };
 
     // fresh: a new buffer each time, written once before its first draw.
     let mut kept: Option<(vk::Buffer, vk::DeviceMemory)> = None;
     for f in 0..fresh {
-        let (vb, vmem) = buffer(all.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER);
+        let (vb, vmem) = buffer(all.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC);
         write(vmem, 0, &all);
         // The positive control: `INSTANCE_ROWS_BREAK=n` zeroes row n's
         // second vec4 behind the check's back, which must show as row n.
-        if let Some(n) = std::env::var("INSTANCE_ROWS_BREAK").ok().and_then(|v| v.parse::<u64>().ok()) {
-            write(vmem, n * STRIDE as u64 + 16, &[0u8; 16]);
+        host.copy_from_slice(&all);
+        if let Some(n) = std::env::var("INSTANCE_ROWS_BREAK").ok().and_then(|v| v.parse::<usize>().ok()) {
+            write(vmem, (n * STRIDE + 16) as u64, &[0u8; 16]);
+            host[n * STRIDE + 16..n * STRIDE + 32].fill(0);
         }
-        let got = draw(vb, 1);
-        report(format!("fresh buffer {f}: {rows} instances in one draw"), wrong_instances(&got, &ids));
+        let shape = [6, 3, 24][f as usize % 3];
+        report(format!("fresh buffer {f}: {rows} instances of {shape} vertices in one draw"), draw(vb, 1, shape), &ids, &host);
         if let Some((b, m)) = kept.replace((vb, vmem)) {
             unsafe {
                 dev.destroy_buffer(b, None);
@@ -469,8 +519,9 @@ fn main() -> std::process::ExitCode {
         }
     }
     let (vb, vmem) = kept.expect("a buffer");
-    let got = draw(vb, 4);
-    report(format!("split: {rows} instances in four draws by firstInstance"), wrong_instances(&got, &ids));
+    for shape in [6, 3, 24] {
+        report(format!("split: {rows} instances of {shape} vertices in four draws by firstInstance"), draw(vb, 4, shape), &ids, &host);
+    }
 
     // rewrite: one row at a time, then 64 rows in their own maps.
     let mut lcg = 0x1036_5eedu64;
@@ -481,19 +532,22 @@ fn main() -> std::process::ExitCode {
     for k in 0..4 {
         let r = pick();
         ids[r as usize] = 0x2000_0000 | (k << 16) | r;
-        write(vmem, r as u64 * STRIDE as u64, &row(r, ids[r as usize]));
-        let got = draw(vb, 1);
-        report(format!("rewrite of row {r} alone (52 bytes at {})", r as usize * STRIDE), wrong_instances(&got, &ids));
+        let bytes = row(r, ids[r as usize]);
+        write(vmem, r as u64 * STRIDE as u64, &bytes);
+        host[r as usize * STRIDE..(r as usize + 1) * STRIDE].copy_from_slice(&bytes);
+        report(format!("rewrite of row {r} alone (52 bytes at {})", r as usize * STRIDE), draw(vb, 1, 6), &ids, &host);
     }
     for k in 0..64 {
         let r = pick();
         ids[r as usize] = 0x3000_0000 | (k << 16) | r;
-        write(vmem, r as u64 * STRIDE as u64, &row(r, ids[r as usize]));
+        let bytes = row(r, ids[r as usize]);
+        write(vmem, r as u64 * STRIDE as u64, &bytes);
+        host[r as usize * STRIDE..(r as usize + 1) * STRIDE].copy_from_slice(&bytes);
     }
-    let got = draw(vb, 1);
-    report("rewrite of 64 rows, each its own map, then one draw".into(), wrong_instances(&got, &ids));
-    let got = draw(vb, 1);
-    report("the same rows drawn again, unchanged".into(), wrong_instances(&got, &ids));
+    report("rewrite of 64 rows, each its own map, then one draw".into(), draw(vb, 1, 6), &ids, &host);
+    for shape in [6, 3, 24] {
+        report(format!("the same rows drawn again as {shape} vertices, unchanged"), draw(vb, 1, shape), &ids, &host);
+    }
 
     unsafe {
         let _ = dev.device_wait_idle();
@@ -508,7 +562,7 @@ fn main() -> std::process::ExitCode {
         dev.destroy_image_view(view, None);
         dev.destroy_image(img, None);
         dev.free_memory(img_mem, None);
-        for (b, m) in [(vb, vmem), (cvb, cmem), (ib, imem), (ob, omem)] {
+        for (b, m) in [(vb, vmem), (cvb, cmem), (tvb, tmem), (mvb, mmem), (rb, rbmem), (ib, imem), (ob, omem)] {
             dev.destroy_buffer(b, None);
             dev.free_memory(m, None);
         }
