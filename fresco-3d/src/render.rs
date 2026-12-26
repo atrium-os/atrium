@@ -1138,6 +1138,20 @@ mod tests {
     }
 
     #[test]
+    fn the_most_lights_each_reaching_every_cell_are_sorted_to_full_cells() {
+        // The most work a scene can ask of the sorting: every light in
+        // every cell, and each cell choosing its thirty-two.
+        let mut scene = quad_scene();
+        scene.lights = (0..crate::MAX_LIGHTS).map(|i| lamp([0., 0., 3. + i as f32 * 0.01], 1. + (i % 7) as f32, crate::MAX_LIGHT_RANGE)).collect();
+        let began = std::time::Instant::now();
+        let cells = crate::clusters(&scene);
+        println!("256 lights over every cell: sorted in {} us", began.elapsed().as_micros());
+        assert_eq!(cells.cells.len(), 16 * 9 * 24);
+        assert!(cells.cells.iter().all(|cell| cell.len() == crate::MAX_CELL_LIGHTS));
+        assert_eq!(cells.left_out, (crate::MAX_LIGHTS - crate::MAX_CELL_LIGHTS) * cells.cells.len());
+    }
+
+    #[test]
     fn every_light_is_in_each_cell_it_lights_and_a_crowded_cell_keeps_its_strongest() {
         // Sixty-four lights about the view, small and large, some behind
         // the eye and some about it.

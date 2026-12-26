@@ -2807,6 +2807,71 @@ backend or on the iGPU.
   texels: with the sun off the same six scenes differ in 0, 9, 9, 0, 1
   and 1 pixels, which the test asserts. M1 24/24, M2 20/20.
 
+### 9.26 M5.1, step 4 as built: point lights and spots
+
+On the branch; not yet read by the reviewer, nor run on our driver's CPU
+backend or the iGPU. Lights cast no shadow until step 5.
+
+- **The record.** `LIGHT` (0x101b), `fresco_3d::LightParams`: a place,
+  power in watts a colour channel (to 1e9), a range (to 10 km), and for
+  a spot the way it points and its cone's two angles (the outer at most
+  a quarter turn). A scene holds at most 256 (`MAX_LIGHTS`); one more
+  refuses the commit ("capacity"), as a number out of range does.
+- **The formula** (`LightParams::reaching`). A surface facing the light
+  at distance `d` receives `power / (4 pi d^2)` a channel, times the
+  window `clamp(1 - (d / range)^4, 0, 1)^2` (nothing at the range or
+  beyond), times for a spot the square of where the angle from its axis
+  lies between the outer cosine (0) and the inner (1). A spot is a point
+  light masked by its cone, as in glTF: narrowing it does not brighten
+  it. A plain surface adds `E cos / pi` of its colour, a finish adds
+  `Matter::lit` times `E`, and only for a light before the triangle's
+  facing side.
+- **The cells** (D13; `fresco_3d::clusters`, one rule for the reference
+  and the device). The view is cut 16 by 9 by 24, the slices equal steps
+  of the depth's logarithm from 0.1 m to 1 km. A light is in every cell
+  of the box of cells its sphere of reach is seen in (conservative: a
+  test places 60,000 points and finds each light that reaches one in
+  that point's cell). A cell with more than 32 keeps the 32 strongest at
+  its centre (summed power over squared distance; of equals, the
+  earlier) and the worker counts the rest (`lights_left_out`). The most
+  work, 256 lights each over all 3,456 cells, sorts in 9.1 to 9.9 ms
+  (three runs, a cloud core); a scene's usual lights cost microseconds.
+- **The device.** A scene pass names its lights (`Pass::lights`): a
+  table in a uniform block (three `vec4` a light, 12,288 bytes, set 0
+  binding 2) and the cells' lists. **Departure from §9.22's "two small
+  buffers":** the lists are a plain RGBA8 texture, 9 texels by 3,456
+  rows (a count, then 32 numbers), at set 0 binding 3 and read at the
+  nearest texel: the lists are 114 KB and our driver caps a uniform
+  block at 16,384 bytes. The texture is made again only when its bytes
+  change (a still camera and still lights send nothing); a texture
+  written in place is owed. `scene.frag` finds the pixel's cell from its
+  place on the picture and its depth along the view, and adds each of
+  the cell's lights, eight groups of four with an early end.
+- **A game's own surface stage is not lit by lights** (reference and
+  device alike): stage admission (§9.20) allows no loop and no new
+  binding. It is lit by the sun and the environment as before.
+- **Files and the game.** The index's `FLAG_LIGHTS` (32) section holds
+  1 to 256 lights of 52 bytes, each held to the record's limits and a
+  spot's direction to length one; a file's numbers are at most 1e6, so
+  a cooked light's power is. The cooker reads `KHR_lights_punctual`
+  point lights and spots: candela over 683 times 4 pi is our watts; a
+  light with no range ends where it would give a facing surface
+  0.002 W/m² (0.5 to 200 m), noted in the report; lights past 256 are
+  left out by name. `Scene::light` and `Scene::set_light`
+  (`ludus_scene::Light`, `Lamp`); a level's lights are set at load.
+- **As run (llvmpipe, 1280x720).**
+  `point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them`
+  (two point lights and two spots): plain surfaces differ in 2 of
+  921,600 pixels; finishes under the sun in 1,730, with cut-out and
+  blended surfaces 1,752, without the sun 2,428 (0.26%, limit 0.5%).
+  Those are the two placements with a normal texture: a highlight's edge
+  moves with the texture's filtering; the others agree.
+  `a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it`:
+  256 lamps over a batch differ in 304 of 921,587 pixels (fullest cell
+  32, 3,070 left out); forty in one place, 304. A toon ball under a
+  lamp is the stage's picture (1 of 78,896 pixels) while the wall
+  behind it is brighter in 182,115.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

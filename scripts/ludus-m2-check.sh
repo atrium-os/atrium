@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 20
+gate_begin ludus-m2 21
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -73,6 +73,10 @@ ran "the cooker turns glTF into blobs by hash and an index" "
     a_scene_without_indices_or_extras_cooks_plainly
     what_is_left_out_is_named_and_what_cannot_be_kept_is_refused
     every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range"
+ran "a glTF scene's point lights and spots cook to an index's lights, and a level's lights are the lights set by hand" "
+    an_indexs_lights_read_back_as_written_and_none_out_of_range_is_taken
+    point_lights_and_spots_cook_to_watts_a_range_and_a_cone_and_no_more_than_a_scene_holds
+    a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them"
 ran "the runtime simulates, takes input and draws by placements alone" "
     a_ball_falls_rests_and_is_drawn_by_placements_alone
     held_input_moves_the_ball_and_no_input_does_not

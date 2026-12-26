@@ -29,7 +29,9 @@ use fresco_3d::{FinishParams, FINISH};
 use fresco_3d::{StageAssetParams, StagedParams, STAGED, STAGE_ASSET};
 pub use fresco_3d::STAGE_INTERFACE;
 use fresco_3d::{PoseParams, SkinnedParams, POSE, POSE_JOINT_BYTES, SKINNED};
-pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
+pub use fresco_3d::{
+    LightParams as Light, PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun,
+};
 use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
 
 /// Ask a long-lived worker for its counts.
@@ -197,6 +199,10 @@ impl Model {
         self.material
     }
 }
+
+/// A point light or a spot in the scene ([`Scene::light`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Lamp(u32);
 
 /// A source of particles in the scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -622,6 +628,20 @@ impl Scene {
         };
         self.environment = Some(node);
         self.set(node, ENVIRONMENT, environment)
+    }
+
+    /// Put a point light or a spot in the scene: at most
+    /// `fresco_3d::MAX_LIGHTS`, each within the record's limits, or the
+    /// frame that would show it is refused. It casts no shadow.
+    pub fn light(&mut self, light: &Light) -> Result<Lamp> {
+        let lamp = Lamp(self.node()?);
+        self.set_light(lamp, light)?;
+        Ok(lamp)
+    }
+
+    /// Move a light or change it.
+    pub fn set_light(&mut self, lamp: Lamp, light: &Light) -> Result<()> {
+        self.set(lamp.0, fresco_3d::LIGHT, light)
     }
 
     pub fn set_sun(&mut self, sun: &Sun) -> Result<()> {

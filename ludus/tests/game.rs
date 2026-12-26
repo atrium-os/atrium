@@ -72,6 +72,7 @@ fn level(geometry: [u8; 32]) -> Index {
         clips: vec![],
         looks: vec![],
         finishes: vec![],
+        lights: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -607,6 +608,7 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
         clips: vec![],
         looks: vec![],
         finishes: vec![],
+        lights: vec![],
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,
@@ -1081,6 +1083,68 @@ fn a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers() 
     assert!(game.restage(nothing, stage, base, own).is_err());
     game.frame().unwrap();
     game.quit().unwrap();
+}
+
+#[test]
+fn a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them() {
+    let store = Store::new("lights");
+    let geometry = store.put(&cube());
+    const STEPS: u32 = 30;
+    let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()
+    };
+    let lamp = ludus_scene::Light {
+        position: [1.5, 2.0, 1.5],
+        power: [900.0, 600.0, 300.0],
+        range: 9.0,
+        spot: 0,
+        direction: [0.0; 3],
+        cone: [0.0; 2],
+    };
+    let torch = ludus_scene::Light {
+        position: [-2.0, 3.0, 0.0],
+        power: [0.0, 400.0, 1200.0],
+        range: 8.0,
+        spot: 1,
+        direction: [0.0, -1.0, 0.0],
+        cone: [0.3, 0.6],
+    };
+    let play = |lights: Vec<ludus_scene::Light>| {
+        let (scene, seen) = coloured(&store);
+        let mut index = level(geometry);
+        index.lights = lights;
+        let index = Index::decode(&index.encode().unwrap()).unwrap();
+        let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+        for _ in 0..STEPS {
+            game.frame().unwrap();
+        }
+        game.quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let (dark, lit) = (play(Vec::new()), play(vec![lamp.clone(), torch.clone()]));
+
+    // The same play with the lights put in by hand, the torch first
+    // somewhere else and then moved to its place.
+    let (scene, seen) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    for _ in 1..STEPS {
+        game.frame().unwrap();
+    }
+    let mut link = game.link_mut();
+    let scene = link.scene();
+    scene.light(&lamp).unwrap();
+    let moved = scene.light(&ludus_scene::Light { position: [5.0, 1.0, 5.0], ..torch.clone() }).unwrap();
+    scene.set_light(moved, &torch).unwrap();
+    drop(link);
+    game.frame().unwrap();
+    game.quit().unwrap();
+    let expected = seen.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    let (touched, wrong) = (differ(&lit, &dark), differ(&lit, &expected));
+    println!("a level's lights against the lights set by hand: {touched} px lit by them, {wrong} differ");
+    assert!(touched > lit.len() / 20, "the lights reach {touched} px");
+    assert_eq!(wrong, 0);
 }
 
 #[test]

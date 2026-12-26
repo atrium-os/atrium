@@ -32,6 +32,9 @@ use ludus_scene::index::{
 /// The largest scene file, buffer or image the cooker will read.
 const MAX_INPUT_BYTES: u64 = 1 << 30;
 const LUMENS_PER_WATT: f32 = 683.0;
+/// What a light with no range of its own gives a surface facing it where
+/// its reach is made to end, in watts a square metre.
+const LIGHT_FLOOR: f32 = 0.002;
 const MAX_DEPTH: usize = 64;
 
 #[derive(Debug)]
@@ -933,8 +936,49 @@ impl Cook<'_> {
                     direction: (rotation.normalize() * Vec3::Z).normalize().into(),
                     irradiance: [r * watts, g * watts, b * watts],
                 });
-            } else {
+            } else if matches!(light.kind(), Kind::Directional) {
                 self.note(format!("{which}: Ludus draws one directional light; this light is left out"));
+            } else if self.index.lights.len() >= fresco_3d::MAX_LIGHTS {
+                self.note(format!("{which}: a scene holds {} lights; this light is left out", fresco_3d::MAX_LIGHTS));
+            } else {
+                // glTF gives a point light's and a spot's strength in
+                // candela: lumens a steradian, whatever the spot's cone.
+                // Ours is the power of a light as strong every way.
+                let watts = light.intensity() / LUMENS_PER_WATT * 4.0 * std::f32::consts::PI;
+                // The index holds no number over MAX_NUMBER, below the record's own limit.
+                let power = light.color().map(|c| (c * watts).clamp(0.0, ludus_scene::index::MAX_NUMBER));
+                // A light with no range reaches, in glTF, for ever: ours
+                // ends where the brightest channel would give a surface
+                // facing it LIGHT_FLOOR watts a square metre.
+                let range = match light.range() {
+                    Some(range) => range,
+                    None => {
+                        let strongest = power.iter().fold(0.0f32, |a, b| a.max(*b)) / (4.0 * std::f32::consts::PI);
+                        let range = (strongest / LIGHT_FLOOR).sqrt().clamp(0.5, 200.0);
+                        self.note(format!("{which}: this light gives no range; it reaches {range:.1} m"));
+                        range
+                    }
+                };
+                let (spot, direction, cone) = match light.kind() {
+                    Kind::Spot { inner_cone_angle, outer_cone_angle } => {
+                        let outer = outer_cone_angle.clamp(1e-3, std::f32::consts::FRAC_PI_2);
+                        // A glTF light shines along its own -z.
+                        (1, (rotation.normalize() * -Vec3::Z).normalize().into(), [inner_cone_angle.clamp(0.0, outer), outer])
+                    }
+                    _ => (0, [0.0; 3], [0.0; 2]),
+                };
+                let cooked = fresco_3d::LightParams {
+                    position: translation.into(),
+                    power,
+                    range: range.clamp(1e-3, fresco_3d::MAX_LIGHT_RANGE),
+                    spot,
+                    direction,
+                    cone,
+                };
+                if !cooked.valid() {
+                    return refuse(format!("{which}: its light is out of range"));
+                }
+                self.index.lights.push(cooked);
             }
         }
         for child in node.children() {
@@ -996,6 +1040,7 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
             clips: Vec::new(),
             looks: Vec::new(),
             finishes: Vec::new(),
+            lights: Vec::new(),
             models: Vec::new(),
         },
         geometries: BTreeMap::new(),

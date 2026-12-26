@@ -1604,7 +1604,8 @@ impl LightParams {
     fn length(&self) -> f32 {
         self.direction.iter().map(|x| x * x).sum::<f32>().sqrt()
     }
-    fn valid(&self) -> bool {
+    /// Whether every number is one the record takes.
+    pub fn valid(&self) -> bool {
         let placed = self.position.iter().all(|x| x.abs() <= 1e6)
             && self.power.iter().all(|x| (0.0..=MAX_LIGHT_POWER).contains(x))
             && self.range > 0.0
@@ -1737,8 +1738,6 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
         if flip { (count - 1 - last, count - 1 - first) } else { (first, last) }
     };
     let mut cells: Vec<Vec<u8>> = vec![Vec::new(); across * down * slices];
-    let mut crowded: Vec<Vec<usize>> = Vec::new();
-    let mut over: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for (number, light) in snapshot.lights.iter().enumerate().take(MAX_LIGHTS) {
         let c = from_eye(light.position);
         let (x, y, z) = (dot(c, right), dot(c, up), dot(c, forward));
@@ -1751,18 +1750,10 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
         let (s0, s1) = (cell_slice(z - r), cell_slice(z + r));
         for slice in s0..=s1 {
             for row in y0..=y1 {
-                for column in x0..=x1 {
-                    let cell = column + across * (row + down * slice);
-                    match over.get(&cell) {
-                        Some(&list) => crowded[list].push(number),
-                        None if cells[cell].len() < MAX_CELL_LIGHTS => cells[cell].push(number as u8),
-                        None => {
-                            over.insert(cell, crowded.len());
-                            let mut list: Vec<usize> = cells[cell].iter().map(|&n| usize::from(n)).collect();
-                            list.push(number);
-                            crowded.push(list);
-                        }
-                    }
+                let first = across * (row + down * slice);
+                for list in &mut cells[first + x0..=first + x1] {
+                    // At most a scene's lights: each number once.
+                    list.push(number as u8);
                 }
             }
         }
@@ -1770,7 +1761,11 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
     // A crowded cell keeps the strongest at its centre.
     let mut left_out = 0;
     let [near, far] = CELL_DEPTHS;
-    for (cell, list) in over {
+    let mut ranked: Vec<(f32, u8)> = Vec::with_capacity(MAX_LIGHTS);
+    for (cell, list) in cells.iter_mut().enumerate() {
+        if list.len() <= MAX_CELL_LIGHTS {
+            continue;
+        }
         let (column, row, slice) = (cell % across, cell / across % down, cell / (across * down));
         // The middle of the slice's depths, by their logarithm.
         let depth = near * (far / near).powf((slice as f32 + 0.5) / slices as f32);
@@ -1787,12 +1782,15 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
             let strength = light.power.iter().sum::<f32>() / squared;
             if strength.is_nan() { 0.0 } else { strength }
         };
-        let mut ranked: Vec<(f32, usize)> = crowded[list].iter().map(|&number| (strength(number), number)).collect();
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        ranked.clear();
+        ranked.extend(list.iter().map(|&number| (strength(usize::from(number)), number)));
+        // The order is total (strength, then number), so the strongest
+        // thirty-two are the same set however they are found.
+        ranked.select_nth_unstable_by(MAX_CELL_LIGHTS - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         left_out += ranked.len() - MAX_CELL_LIGHTS;
-        let mut kept: Vec<u8> = ranked.into_iter().take(MAX_CELL_LIGHTS).map(|(_, number)| number as u8).collect();
-        kept.sort_unstable();
-        cells[cell] = kept;
+        list.clear();
+        list.extend(ranked[..MAX_CELL_LIGHTS].iter().map(|&(_, number)| number));
+        list.sort_unstable();
     }
     Clusters { cells, left_out }
 }

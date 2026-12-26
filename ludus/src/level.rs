@@ -100,6 +100,9 @@ impl Level {
         if let Some(sun) = &index.sun {
             scene.set_sun(&Sun { direction: sun.direction, irradiance: sun.irradiance })?;
         }
+        for light in &index.lights {
+            scene.light(light)?;
+        }
         if let Some(camera) = &index.camera {
             let view = View {
                 origin: Vec3::from(camera.origin),

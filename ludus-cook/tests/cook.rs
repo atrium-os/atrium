@@ -219,6 +219,88 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     assert!(why.contains("shorter than the scene says"), "{why}");
 }
 
+#[test]
+fn point_lights_and_spots_cook_to_watts_a_range_and_a_cone_and_no_more_than_a_scene_holds() {
+    use std::f32::consts::PI;
+    let dir = Dir::new("lights");
+    let lit = |name: &str, edit: &dyn Fn(&mut Value)| {
+        let at = dir.0.join(name);
+        cook(
+            &triangle(&at, |doc| {
+                doc["extensionsUsed"] = json!(["KHR_lights_punctual"]);
+                edit(doc);
+            }),
+            &at.join("out"),
+            &Options::default(),
+        )
+    };
+    let report = lit("three", &|doc| {
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+            {"type": "point", "color": [1.0, 0.5, 0.25], "intensity": 683.0, "range": 6.0},
+            {"type": "spot", "intensity": 1366.0,
+             "spot": {"innerConeAngle": 0.2, "outerConeAngle": 0.6}},
+            {"type": "point", "intensity": 54.35},
+        ]}});
+        doc["scenes"][0]["nodes"] = json!([0, 1, 2, 3]);
+        doc["nodes"].as_array_mut().unwrap().extend([
+            json!({"name": "bulb", "translation": [1, 2, 3], "extensions": {"KHR_lights_punctual": {"light": 0}}}),
+            // Turned a quarter about x: its -z, the way it shines, is up.
+            json!({"name": "torch", "translation": [0, 1, 0], "rotation": [0.70710678, 0, 0, 0.70710678],
+                   "scale": [2, 2, 2], "extensions": {"KHR_lights_punctual": {"light": 1}}}),
+            json!({"name": "ember", "extensions": {"KHR_lights_punctual": {"light": 2}}}),
+        ]);
+    })
+    .unwrap();
+    let lights = &report.index.lights;
+    assert_eq!(lights.len(), 3);
+    // 683 candela is one watt a steradian: 4 pi watts all round.
+    assert_eq!((lights[0].position, lights[0].range, lights[0].spot), ([1.0, 2.0, 3.0], 6.0, 0));
+    assert!(close(&lights[0].power, &[4.0 * PI, 2.0 * PI, PI]), "{:?}", lights[0].power);
+    assert_eq!((lights[0].direction, lights[0].cone), ([0.0; 3], [0.0; 2]));
+    // A spot's candela are not spread over its cone, and it has no range:
+    // it ends where 2 W/sr give 0.002 W/m², at the square root of 1,000.
+    assert_eq!((lights[1].position, lights[1].spot, lights[1].cone), ([0.0, 1.0, 0.0], 1, [0.2, 0.6]));
+    assert!(close(&lights[1].power, &[8.0 * PI; 3]), "{:?}", lights[1].power);
+    assert!(close(&lights[1].direction, &[0.0, 1.0, 0.0]), "{:?}", lights[1].direction);
+    assert!((lights[1].range - 1000f32.sqrt()).abs() < 1e-3, "{}", lights[1].range);
+    // A fainter light ends nearer.
+    assert!(((lights[2].range) - (54.35f32 / 683.0 / 0.002).sqrt()).abs() < 1e-3, "{}", lights[2].range);
+    assert_eq!(
+        report.notes,
+        ["torch: this light gives no range; it reaches 31.6 m", "ember: this light gives no range; it reaches 6.3 m"]
+    );
+    assert!(lights.iter().all(fresco_3d::LightParams::valid));
+    assert_eq!(Index::decode(&report.index.encode().unwrap()).unwrap().lights, *lights);
+
+    // Strengths beyond the record's are held to it, and a cone wider than
+    // a quarter turn is a quarter turn.
+    let report = lit("held", &|doc| {
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+            {"type": "spot", "intensity": 1e12, "range": 1e9,
+             "spot": {"innerConeAngle": 0.0, "outerConeAngle": 1.5707963}},
+        ]}});
+        doc["nodes"][0]["extensions"] = json!({"KHR_lights_punctual": {"light": 0}});
+    })
+    .unwrap();
+    let held = &report.index.lights[0];
+    assert_eq!((held.power, held.range), ([ludus_scene::index::MAX_NUMBER; 3], fresco_3d::MAX_LIGHT_RANGE));
+    assert!(held.valid() && held.cone[1] <= std::f32::consts::FRAC_PI_2, "{held:?}");
+
+    // One light more than a scene holds is left out by name.
+    let report = lit("many", &|doc| {
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [{"type": "point", "intensity": 100.0, "range": 2.0}]}});
+        let nodes: Vec<Value> = (0..=fresco_3d::MAX_LIGHTS)
+            .map(|n| json!({"translation": [n, 0, 0], "extensions": {"KHR_lights_punctual": {"light": 0}}}))
+            .collect();
+        doc["scenes"][0]["nodes"] = json!((0..=nodes.len()).collect::<Vec<_>>());
+        doc["nodes"].as_array_mut().unwrap().extend(nodes);
+    })
+    .unwrap();
+    assert_eq!(report.index.lights.len(), fresco_3d::MAX_LIGHTS);
+    assert_eq!(report.notes.len(), 1);
+    assert!(report.notes[0].ends_with("a scene holds 256 lights; this light is left out"), "{:?}", report.notes);
+}
+
 /// One opaque white texel, as a PNG.
 const TEXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 

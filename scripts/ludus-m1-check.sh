@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 24
+gate_begin ludus-m1 25
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -132,6 +132,14 @@ ran "a finish's alpha cuts its surface out or blends it with what is behind, alo
     cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them
     a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them
     a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coordinates_or_refused"
+ran "point lights and spots light plain and finished surfaces cell by cell, to the most a scene holds" "
+    a_scene_takes_lights_within_their_limits_and_holds_a_spots_direction_at_length_one
+    a_lights_strength_falls_by_distance_its_window_and_its_cone
+    every_light_is_in_each_cell_it_lights_and_a_crowded_cell_keeps_its_strongest
+    the_most_lights_each_reaching_every_cell_are_sorted_to_full_cells
+    a_quad_is_lit_by_the_lights_before_it_as_worked_by_hand
+    point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them
+    a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "
