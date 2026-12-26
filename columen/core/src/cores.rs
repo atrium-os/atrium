@@ -1688,7 +1688,7 @@ impl<M: Mem> Kernel<M> {
                 // this call (a server that answered and met its next
                 // caller): no core takes it, so the lenders' deadlines
                 // follow here, as when a core takes a thread (review
-                // finding C-L-13).
+                // finding C-L-14).
                 if let Some(s) = t.sched(&self.mem, self.keys)? {
                     self.lenders_follow(s, core)?;
                 }

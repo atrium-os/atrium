@@ -10862,6 +10862,135 @@ fn a_server_two_calls_deep_takes_both_lenders_deadlines_along() {
     }
 }
 
+/// A thread on its reserve that receives and meets a queued caller
+/// goes on at once on the caller's time, and no core takes it: the
+/// caller's deadline is on its core from the end of that receive
+/// (review finding C-L-14), and ends the call there. And with a
+/// caller that itself runs on lent time: both lenders' deadlines.
+#[test]
+fn a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_core() {
+    for deep in [false, true] {
+        let (mut w, a, b, c, _) = run_world();
+        let (first, second, last) = (slot(a, 0), slot(a, 1), slot(c, 3));
+        let (t1, t2, t3) = (object(&w, first), object(&w, second), object(&w, last));
+        let far: Vec<SlotRef> = (0..8)
+            .map(|i| slot(c, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect();
+        for (kind, dst) in [(Kind::Endpoint, far[0]), (Kind::SchedContext, far[1])] {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        let (inner, spare) = (through(3, far[0].index), far[1]);
+        let reserve = object(&w, spare);
+        let control = S::sched_control_slot();
+        let time_of = |w: &World, t: ObjId| {
+            let time = w.model.sched_of(t).expect("a thread with time");
+            let holds = |s: &SlotRef| {
+                w.model
+                    .cap(*s)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.obj == time)
+            };
+            let all = [a, b, c]
+                .into_iter()
+                .flat_map(|n| (0..8).map(move |i| slot(n, i)));
+            all.into_iter().find(holds).expect("its capability")
+        };
+        let (time2, time3) = (time_of(&w, t2), time_of(&w, t3));
+        let lent = w.model.sched_of(t1).unwrap();
+        let put = |w: &mut World, time: SlotRef, on: u8| {
+            w.cored_mut().on = Some(on);
+            assert_eq!(
+                by(w, 0, Op::Configure(control, time, true)),
+                JoinOutcome::Done
+            );
+            w.cored_mut().on = None;
+        };
+        let timers = |w: &World| (w.model.timer_core(t1), w.model.timer_core(t2));
+        let forever = u64::MAX;
+        w.keep_queues();
+        // Who receives on its reserve, and on which core.
+        let (server, its_time, its, core) = if deep {
+            (last, time3, t3, 2)
+        } else {
+            (second, time2, t2, 1)
+        };
+        if deep {
+            // The first server waits to receive, with no time.
+            put(&mut w, time2, 1);
+            assert!(w.take(1));
+            assert_eq!(
+                by(&mut w, 1, Op::RecvUntil(here(0), here(1), forever)),
+                JoinOutcome::Done
+            );
+            assert_eq!(by(&mut w, 0, Op::UnbindSched(time2)), JoinOutcome::Done);
+        }
+        put(&mut w, spare, u8::try_from(core).unwrap());
+        for op in [
+            Op::SetReserve(server, Some(spare)),
+            Op::UnbindSched(its_time),
+        ] {
+            assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        }
+        assert!(w.take(core));
+        assert_eq!(w.cored().joined.running(core), Some(its));
+        assert_eq!(w.model.sched_of(its), Some(reserve));
+        // The call that waits where nobody receives, with a deadline
+        // on core 0, where its time is.
+        let now = w.model.now();
+        let (long, short) = (now + 50, now + 30);
+        let (at, reply) = if deep {
+            assert_eq!(
+                by(&mut w, 0, Op::CallUntil(here(0), long)),
+                JoinOutcome::Done
+            );
+            assert_eq!(
+                by(&mut w, 0, Op::CallUntil(inner, short)),
+                JoinOutcome::Done
+            );
+            assert_eq!(timers(&w), (Some(0), Some(0)));
+            (inner, here(2))
+        } else {
+            assert_eq!(
+                by(&mut w, 0, Op::CallUntil(here(0), short)),
+                JoinOutcome::Done
+            );
+            assert_eq!(w.model.timer_core(t1), Some(0));
+            (here(0), here(1))
+        };
+        // The receive meets it: the thread runs on, on that time, and
+        // every lender's deadline is where it runs.
+        assert_eq!(
+            by(&mut w, core, Op::RecvUntil(at, reply, forever)),
+            JoinOutcome::Done
+        );
+        assert_eq!(w.cored().joined.running(core), Some(its));
+        assert_eq!(w.model.sched_of(its), Some(lent));
+        let here_now = u8::try_from(core).ok();
+        if deep {
+            assert_eq!(timers(&w), (here_now, here_now));
+        } else {
+            assert_eq!(w.model.timer_core(t1), here_now);
+        }
+        // The deadline comes, on that core: the time goes back and
+        // the thread is on its reserve again.
+        w.advance(30);
+        let timed_out = w.cored().seen.timed_out;
+        assert!(w.expire(core));
+        assert_eq!(w.cored().seen.timed_out, timed_out + 1);
+        assert_eq!(w.model.sched_of(its), Some(reserve));
+        assert!(w.model.sched_of(if deep { t2 } else { t1 }) == Some(lent));
+        w.settle();
+    }
+}
+
 /// An endpoint with threads waiting, whose last capability lies in a
 /// CNode made from other memory. Destroying that CNode does not wake
 /// the threads, which would have whoever destroys the CNode pay for

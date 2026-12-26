@@ -4970,7 +4970,8 @@ Review of 2de36fe (no High). Asked for and built:
     C-B-3, C-S1, the lockstep part of C-IPC-5) run again
     against the respread walks; a plant that escapes
     reopens its finding.
-    **C-L-13 (High by my reading: a thread runs on with no
+    **C-L-14 (High, agreed by the reviewer; first written
+    here as C-L-13, a number already taken: a thread runs on with no
     time and nobody is told; mine, found by the spread;
     built 2026-12-26, not reviewed).** The lenders'
     deadlines were brought to the core of the thread that
@@ -4994,7 +4995,32 @@ Review of 2de36fe (no High). Asked for and built:
     deadline differs after a receive), both without it
     (the joined model's check). Both ESCAPE the walk with
     passive servers and no reserves: there a server that
-    receives does not run. No directed test yet: owed.
+    receives does not run. After the reviewer's attack
+    (2026-12-26; built, not reviewed): the rule is an
+    invariant of the joined model, checked after every step
+    of the lockstep: no core runs a thread on lent time
+    while a caller that lent it, at any depth, has its
+    deadline on another core (`LenderElsewhere`). It holds
+    in all 122 lockstep tests. The reviewer's four cases:
+    (1) an answer in a chain and (3) a timer that ends a
+    call in a chain make the next thread ready, and a core
+    takes it; (2) a Call to a passive server likewise.
+    There is no direct switch: a core comes to run a thread
+    in two places only (the take, and the tests' dispatch),
+    and both follow. (4) a caller that already has lenders:
+    the follow walks the whole chain, tested. Directed test
+    `a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_core`,
+    plain and two deep (the receiver meets a server that
+    waits on a client's time: both deadlines come to its
+    core; the deadline then ends the call there and the
+    receiver is on its reserve again). Plants, 7 of 7: no
+    follow at the exit, kernel alone and both, in the walk
+    and in the directed test; only the nearest lender
+    followed, kernel alone and both, in the directed test,
+    and both in the whole lockstep. The invariant finds the
+    plants that are in kernel and model alike at the very
+    step. The count "a fault while the lender's deadline is
+    armed on another core" stays, as a sample.
     **Deadlines with capabilities (reviewed 2026-12-25 of
     359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and

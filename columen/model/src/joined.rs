@@ -932,6 +932,11 @@ pub enum JoinBroken {
     /// A core runs a thread whose object no longer exists: it would save
     /// the registers into whatever the memory is now.
     FreedThread,
+    /// A core runs a thread on lent time, and a caller that lent it
+    /// has its deadline on another core: that timer would take the
+    /// time from a thread its core does not run (review findings
+    /// C-L-1 and C-L-14).
+    LenderElsewhere,
     /// A core runs a thread that cannot run, or runs it in an address
     /// space the thread has no capability to, and no record that still
     /// waits for that core says so. Or two cores run one thread.
@@ -3328,7 +3333,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// to it in that call (a passive server that answers and meets
     /// its next caller in the same entry): no core takes it, so the
     /// lenders' deadlines follow here as they do when a core takes
-    /// a thread (review finding C-L-13). Else such a deadline fires
+    /// a thread (review finding C-L-14). Else such a deadline fires
     /// on the lender's core and takes the time from a thread that
     /// another core runs, which nobody tells.
     fn follow_here(&mut self, core: usize) -> Result<(), JoinError> {
@@ -4094,6 +4099,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .filter(|x| x.thread == r.thread);
             if (!Self::runs(&self.caps, *r) && !told) || twice.count() != 1 {
                 return Err(JoinBroken::RunsStopped);
+            }
+            if let (Some(sched), Ok(on)) = (self.caps.sched_of(r.thread), u8::try_from(core)) {
+                if !told && self.caps.lender_elsewhere(sched, on) {
+                    return Err(JoinBroken::LenderElsewhere);
+                }
             }
             // A core that runs a thread by words that are its
             // SchedContext's no longer neither counts by them nor

@@ -2258,7 +2258,7 @@ are not to be used with app cells.
   that runs the thread which has the lent time: it is put on the
   SchedContext's core at the lending, and moved (for at most eight lenders)
   each time a core takes that thread to run, and at the end of a call after
-  which the calling thread runs on (review finding C-L-13: a thread on its
+  which the calling thread runs on (review finding C-L-14: a thread on its
   reserve that receives and meets a caller with time goes on at once on that
   caller's time, and no core takes it). It does not move when
   `SchedControl.Configure` moves the SchedContext, because the thread runs on

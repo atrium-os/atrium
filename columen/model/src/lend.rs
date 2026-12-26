@@ -314,6 +314,29 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// Whether a caller that lent this time, at any depth, has its
+    /// deadline kept on another core than `core`. For checkers.
+    #[must_use]
+    pub fn lender_elsewhere(&self, sched: ObjId, core: u8) -> bool {
+        let mut at = self.objs.get(usize::from(sched.0)).and_then(|s| s.lent);
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some((reply, _)) = at else {
+                return false;
+            };
+            let Some(r) = self.objs.get(usize::from(reply.0)) else {
+                return true;
+            };
+            let Some((caller, _)) = r.holds else {
+                return true;
+            };
+            if self.timer_core(caller) != Some(core) {
+                return true;
+            }
+            at = r.outer;
+        }
+        false
+    }
+
     /// Whether the thread waits for the answer to a call that lent
     /// its SchedContext: it is bound to no other meanwhile, so that
     /// its deadline stays where the lent time is.
