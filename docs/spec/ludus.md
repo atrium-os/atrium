@@ -393,6 +393,8 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M3 | The same demo on an Atrium guest under Vaahana: signed bundle, game jail, worker jail, Pergola HUD over the viewport, gamepad, Lyra sound, a save | Jail and uid attestation for both jails; the save lands in the persona's key group; a second game is unaffected by killing the first |
 | M4 | A first small playable game on the R9700 through our driver | Frame-time percentiles from at least three runs; Game Mode on; no GPU handle in the game jail |
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
+| M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
+| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
 | M6 | An editor hosted in Artifex | Separate proposal |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
@@ -1581,6 +1583,30 @@ validated stage from the signed bundle.
   per-instance culling and level of detail, skinning in a compute pass,
   animation sampled in the worker, custom vertex or post stages, the
   full material model, point and spot lights, cascaded shadows.
+
+### 9.14 After M5: where each thing left out of it lands
+
+Written at Shankar's word, 2026-12-26. M5.1 and M5.2 are milestones in
+the table above; the rest are follow-ups with the measurement that
+starts them. Nothing here is ruled out except where it says so.
+
+| Left out of M5 | Lands in | What starts it |
+|---|---|---|
+| Full material model: metallic, roughness, normal maps, occlusion, emission, alpha modes (§4.2) | **M5.1** | Next after M5: real game art needs it before anything else here |
+| Point and spot lights, with range and cone (§4.2) | **M5.1** | With the material model: clustered lights, per §5.2 |
+| Shadows past the shadow distance (cascades, or a second coarser map) | **M5.1** | A level that needs shadows beyond the fitted map's 20 m |
+| Morph targets | **M5.2** | A game with faces; a cooked blob of position deltas and a weights record beside the pose |
+| Inverse kinematics | **M5.2** | Runtime only, on M5's poses; foot placement first |
+| Ragdolls | **M5.2** | rapier's joints driving M5's pose records |
+| Per-instance culling and level of detail on the GPU | The scene kernel, §5.5 stage 1 (D8) | A scene where drawing every row of a batch costs measured frame time |
+| Skinning in one compute pass for both passes | A follow-up to M5's skins | A timing in which skinning twice (scene and shadow) shows |
+| Animation sampled in the worker (clip, time, weights on the wire) | A follow-up to M5's animation (D9) | A game near a hundred animated characters, where pose bytes a frame matter |
+| Custom vertex and post-processing stages | After M5's surface stage | The surface stage's admission checks proven on a guest; a vertex stage also needs the shadow pass to run it |
+| Cloth | Not planned | Only if a game asks: costly and rarely essential |
+
+M5.1's parts are each judged by the reference renderer, which already
+traces the full material and any light; M5.2's by fixtures worked by
+hand (a morph at three weights, a two-bone reach, a chain at rest).
 
 ## 10. Where it will not work
 
