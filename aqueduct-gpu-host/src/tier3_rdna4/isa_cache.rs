@@ -16,7 +16,7 @@ use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w39-v4";
+const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w39-v5";
 const MAX_MEM_ENTRIES: usize = 256;
 const MAX_DISK_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
