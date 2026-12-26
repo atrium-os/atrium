@@ -55,6 +55,17 @@ impl RenderPassBuilder {
     /// `DB_RENDER_OVERRIDE` of every pass (0, the default, leaves the
     /// hierarchical tests to the DB; 0x2a forces HiZ and HiS off), and
     /// `late_z` makes every draw `Z_ORDER` `LATE_Z`.
+    /// A diagnostic for the geometry engine: `GE_CNTL.BREAK_WAVE_AT_EOI`
+    /// (no wave holds two instances), `VGT_REUSE_OFF` (no vertex reuse),
+    /// and `VGT_SHADER_STAGES_EN.VS_W32_EN`, which radv also sets for an
+    /// NGG wave32 vertex shader. All off by default.
+    pub fn set_gfx10_ge_tests(&mut self, break_wave_at_eoi: bool, reuse_off: bool, vs_w32_en: bool) -> &mut Self {
+        self.gfx10_break_wave_at_eoi = break_wave_at_eoi;
+        self.gfx10_reuse_off = reuse_off;
+        self.gfx10_vs_w32_en = vs_w32_en;
+        self
+    }
+
     pub fn set_gfx10_db_tests(&mut self, db_render_override: u32, late_z: bool) -> &mut Self {
         self.gfx10_db_render_override = db_render_override;
         self.gfx10_late_z = late_z;
@@ -727,17 +738,17 @@ impl RenderPassBuilder {
         self.g.reg(r::PA_CL_VS_OUT_CNTL, 0);
         self.g.reg(r::VGT_GS_INSTANCE_CNT, 1 << 2);
         self.g.reg(r::VGT_PRIMITIVEID_EN, 0);
-        self.g.reg(r::VGT_REUSE_OFF, 0);
+        self.g.reg(r::VGT_REUSE_OFF, u32::from(self.gfx10_reuse_off));
         self.g.reg(r::GE_MAX_OUTPUT_PER_SUBGROUP, SUBGRP);
         self.g.reg(r::GE_NGG_SUBGRP_CNTL, 1); // PRIM_AMP_FACTOR 1
         self.g
             .reg(r::VGT_GS_ONCHIP_CNTL, SUBGRP | SUBGRP << 11 | SUBGRP << 22);
-        self.g.reg(r::GE_CNTL, SUBGRP | SUBGRP << 9);
+        self.g.reg(r::GE_CNTL, SUBGRP | SUBGRP << 9 | u32::from(self.gfx10_break_wave_at_eoi) << 18);
         // ES_EN REAL, PRIMGEN_EN, MAX_PRIMGRP_IN_WAVE 2, GS_W32_EN,
         // PRIMGEN_PASSTHRU_EN (the shader sends GS_ALLOC_REQ itself).
         self.g.reg(
             r::VGT_SHADER_STAGES_EN,
-            2 << 3 | 1 << 13 | 2 << 15 | 1 << 22 | 1 << 25,
+            2 << 3 | 1 << 13 | 2 << 15 | 1 << 22 | u32::from(self.gfx10_vs_w32_en) << 23 | 1 << 25,
         );
 
         // Pixel shader, wave32.
@@ -967,6 +978,26 @@ mod tests {
     /// target that has no FP16 path is refused.
     /// A wave64 pixel shader: PS_W32_EN clear and VGPRS in granules of 4,
     /// as radv programs gfx1036 by default; wave32 keeps granules of 8.
+    #[test]
+    fn gfx10_ge_tests_override() {
+        let regs_for = |on: bool| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true).set_gfx10_ge_tests(on, on, on);
+            b.begin_render_pass(&pass(8, 8)).unwrap();
+            b.set_pipeline(&pipeline()).unwrap();
+            b.end_render_pass().unwrap();
+            decode(&b.into_dwords().unwrap()).0
+        };
+        let d = regs_for(false);
+        assert_eq!(d[&r::GE_CNTL], 128 | 128 << 9);
+        assert_eq!(d[&r::VGT_REUSE_OFF], 0);
+        assert_eq!(d[&r::VGT_SHADER_STAGES_EN] & 1 << 23, 0);
+        let o = regs_for(true);
+        assert_eq!(o[&r::GE_CNTL], 128 | 128 << 9 | 1 << 18);
+        assert_eq!(o[&r::VGT_REUSE_OFF], 1);
+        assert_eq!(o[&r::VGT_SHADER_STAGES_EN] & 1 << 23, 1 << 23);
+    }
+
     #[test]
     fn gfx10_db_tests_override() {
         let regs_for = |over: u32, late: bool| {

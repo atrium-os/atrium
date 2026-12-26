@@ -1165,12 +1165,30 @@ mod hw {
         })
     }
 
+    /// gfx1036 geometry-engine diagnostics, off by default:
+    /// `ATRIUM_RDNA2_GE_EOI=1` (`GE_CNTL.BREAK_WAVE_AT_EOI`),
+    /// `ATRIUM_RDNA2_REUSE_OFF=1` (`VGT_REUSE_OFF`), `ATRIUM_RDNA2_VS_W32=1`
+    /// (`VGT_SHADER_STAGES_EN.VS_W32_EN`, as radv). Off in a jail.
+    fn rdna2_ge_tests() -> (bool, bool, bool) {
+        static TESTS: OnceLock<(bool, bool, bool)> = OnceLock::new();
+        *TESTS.get_or_init(|| {
+            let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+            let t = (on("ATRIUM_RDNA2_GE_EOI"), on("ATRIUM_RDNA2_REUSE_OFF"), on("ATRIUM_RDNA2_VS_W32"));
+            if t.0 || t.1 || t.2 {
+                log::warn!("geometry engine: break wave at EOI {}, reuse off {}, VS_W32_EN {} (a diagnostic)", t.0, t.1, t.2);
+            }
+            t
+        })
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_gfx10(target::is_gfx10());
         b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
         if target::is_gfx10() {
             let (over, late) = rdna2_db_tests();
             b.set_gfx10_db_tests(over, late);
+            let (eoi, reuse_off, vs_w32) = rdna2_ge_tests();
+            b.set_gfx10_ge_tests(eoi, reuse_off, vs_w32);
         }
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
