@@ -1217,6 +1217,12 @@ rdna2_fe_copy_on(struct rdna2_softc *sc)
 	return (sc->copy_on);
 }
 
+bool
+rdna2_fe_copy_unchecked(struct rdna2_softc *sc)
+{
+	return ((sc->inject & RDNA2_INJECT_COPY_UNCHECKED) != 0);
+}
+
 /*
  * FEAT_CACHE_ISOLATED holds: the upkeep is on (no RDNA2_INJECT_NO_CACHE)
  * and no copy queue is offered (their GCR_REQ layout is unchecked).
@@ -1448,19 +1454,67 @@ fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
 }
 
 /*
- * Stopped: the engine no longer reads the window. Wait (at most 1 s) for
- * the newest submission; if it never lands, reset the engine (which drops
- * it), or halt it if that fails.
+ * Wait while busy(sc, arg) and the engine moves: false once its read
+ * pointer has not moved for 1 s (stuck), or after 10 s in all. Progress
+ * on the shared ring is progress: a copy the engine is still working
+ * through is not stuck, and is not charged for being big.
+ */
+static bool
+cq_wait_moving(struct rdna2_softc *sc, bool (*busy)(struct rdna2_softc *,
+    void *), void *arg)
+{
+	uint32_t r, last = rdna2_sdma_rptr(sc);
+	u_int stall = 0, total = 0;
+
+	while (busy(sc, arg)) {
+		if (stall >= 1000 || total >= 10000)
+			return (false);
+		DELAY(1000);
+		total++;
+		r = rdna2_sdma_rptr(sc);
+		stall = r != last ? 0 : stall + 1;
+		last = r;
+	}
+	return (true);
+}
+
+static bool
+cq_busy(struct rdna2_softc *sc, void *p)
+{
+	return (!cq_idle(sc, p));
+}
+
+/* Any copy queue of VMID `arg` has work on the engine. */
+static bool
+cq_vm_busy(struct rdna2_softc *sc, void *arg)
+{
+	struct rdna2_cq *q;
+	u_int s, vmid = (u_int)(uintptr_t)arg;
+	bool busy = false;
+
+	mtx_lock(&sc->sdma_mtx);
+	for (s = 0; s < nitems(sc->cq_live) && !busy; s++) {
+		if (sc->cq_live[s] == NULL)
+			continue;
+		q = __containerof(sc->cq_live[s], struct rdna2_cq, t);
+		busy = q->vm->vmid == vmid && q->t.any &&
+		    !rdna2_sdma_done(q->t.last) && !cq_dead(&q->t, q->t.last);
+	}
+	mtx_unlock(&sc->sdma_mtx);
+	return (busy);
+}
+
+/*
+ * Stopped: the engine no longer reads the window. Wait for the newest
+ * submission while the engine moves (cq_wait_moving); if it never lands,
+ * reset the engine (which drops it), or halt it if that fails.
  */
 static void
 fe_cq_stop(struct rdna2_softc *sc, void *p)
 {
 	struct rdna2_cq *q = p;
-	u_int i;
 
-	for (i = 0; i < 1000 && !cq_idle(sc, q); i++)
-		DELAY(1000);
-	if (!cq_idle(sc, q)) {
+	if (!cq_wait_moving(sc, cq_busy, q)) {
 		device_printf(sc->dev, "fe: copy queue %u: work %#x did not "
 		    "finish at close\n", q->slot, q->t.last);
 		cq_reset_charged(sc, q);
@@ -1725,6 +1779,23 @@ rdna2_fe_cq_free(struct rdna2_softc *sc, void *q)
 	FE_GATE(sc);
 	fe_cq_free(sc, q);
 	FE_UNGATE(sc);
+}
+
+/*
+ * Wait (cq_wait_moving) for the copy work of VMID `vmid` to land, holding
+ * no front-end lock: a binding a copy uses is being closed, and the
+ * queues are stopped after. false: it did not land.
+ */
+bool
+rdna2_fe_cq_vm_drain(struct rdna2_softc *sc, uint32_t vmid)
+{
+	bool done;
+
+	FE_GATE(sc);
+	done = sc->gpu_dead || cq_wait_moving(sc, cq_vm_busy,
+	    (void *)(uintptr_t)vmid);
+	FE_UNGATE(sc);
+	return (done);
 }
 
 /* --- the service task --- */

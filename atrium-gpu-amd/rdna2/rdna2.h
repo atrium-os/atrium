@@ -350,6 +350,10 @@ struct rdna2_softc {
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
+/* (0x8000: rdna2-dummy-page's.) Copy requests are not checked against the
+ * VM's bindings (fe/vm.rs copy_claim): a client's copy can fault again, so
+ * si_client_test checks the fault stays inside its VM. */
+#define RDNA2_INJECT_COPY_UNCHECKED 0x10000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -505,6 +509,7 @@ bool	rdna2_sdma_quiesce(struct rdna2_softc *sc);
 void	rdna2_sdma_restore(struct rdna2_softc *sc, bool was_on);
 int	rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on);	/* hq_mtx */
 bool	rdna2_sdma_done(uint32_t seq);
+uint32_t	rdna2_sdma_rptr(struct rdna2_softc *sc);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
 void	rdna2_sdma_wedge(struct rdna2_softc *sc);

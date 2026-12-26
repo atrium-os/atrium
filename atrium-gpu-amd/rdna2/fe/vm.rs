@@ -202,11 +202,12 @@ struct Ranges {
     copying: Vec<(u64, u64, usize, u32)>,
 }
 
-/// Room for one more entry (M_WAITOK: never fails).
-fn grow<T>(v: &mut Vec<T>) {
-    if v.len() == v.capacity() {
-        let _ = v.try_reserve(v.len().max(8), M_WAITOK);
+/// Room for `n` more entries, or ENOMEM.
+fn grow<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    if v.capacity() - v.len() < n {
+        v.try_reserve(n.max(v.len()).max(8), M_WAITOK)?;
     }
+    Ok(())
 }
 
 fn swap_remove<T>(v: &mut Vec<T>, i: usize) {
@@ -216,10 +217,13 @@ fn swap_remove<T>(v: &mut Vec<T>, i: usize) {
 }
 
 impl Vm {
-    fn range_add(&self, va: u64, size: u64, writable: bool) {
+    fn range_add(&self, va: u64, size: u64, writable: bool) -> Result<()> {
         let mut r = sx_xlock(&self.ranges);
-        grow(&mut r.binds);
-        let _ = r.binds.push((va, size, writable));
+        grow(&mut r.binds, 1)?;
+        if r.binds.push((va, size, writable)).is_some() {
+            return Err(ENOMEM);
+        }
+        Ok(())
     }
 
     /// Take the binding at `va` out of the copy-checked set. A client's own unbind
@@ -250,7 +254,10 @@ impl Vm {
         submit: impl FnOnce() -> Result<u32>,
     ) -> Result<u32> {
         let mut r = sx_xlock(&self.ranges);
+        // SAFETY: plain read of the device's inject knobs.
+        let unchecked = unsafe { sys::rdna2_fe_copy_unchecked(self.dev.raw()) };
         let within = |r: &Ranges, va: u64, size: u64, w: bool| {
+            unchecked ||
             va.checked_add(size).is_some_and(|end| {
                 r.binds.iter().any(|&(b, n, bw)| (bw || !w) && b <= va && end <= b.saturating_add(n))
             })
@@ -263,14 +270,16 @@ impl Vm {
                 return Err(EINVAL);
             }
         }
+        // Room for every range first: once submitted, each must be recorded, or a
+        // racing unbind would not see it.
+        grow(&mut r.copying, 2 * ops.len())?;
         let seq = submit()?;
         for o in ops {
-            grow(&mut r.copying);
-            let _ = r.copying.push((o.dst_va, o.dst_va + o.size, qid, seq));
+            let mut held = r.copying.push((o.dst_va, o.dst_va.saturating_add(o.size), qid, seq)).is_none();
             if o.op == sys::ATRIUM_GPU_COPY_OP_COPY as u32 {
-                grow(&mut r.copying);
-                let _ = r.copying.push((o.src_va, o.src_va + o.size, qid, seq));
+                held &= r.copying.push((o.src_va, o.src_va.saturating_add(o.size), qid, seq)).is_none();
             }
+            debug_assert!(held, "reserved above");
         }
         Ok(seq)
     }
@@ -766,7 +775,12 @@ impl BoFile {
             unsafe { vm.arena.free(va, self.size) };
             return Err(e);
         }
-        vm.range_add(va, self.size, flags & READONLY == 0);
+        if let Err(e) = vm.range_add(va, self.size, flags & READONLY == 0) {
+            let _ = vm.map(va, None, self.npages(), 0);
+            // SAFETY: the range just taken.
+            unsafe { vm.arena.free(va, self.size) };
+            return Err(e);
+        }
         b[slot] = Some(Binding { vm, va });
         Ok(va)
     }

@@ -787,3 +787,10 @@ rdna2_sdma_free(struct rdna2_softc *sc)
 		sdma_page[i] = NULL;
 	}
 }
+
+/* The engine's read pointer on the kernel ring (it moves while it works). */
+uint32_t
+rdna2_sdma_rptr(struct rdna2_softc *sc)
+{
+	return (gc_r(sc, SDMA0_GFX_RB_RPTR));
+}

@@ -4767,6 +4767,55 @@ copy_queue(struct job *a)
 	so = syncobj();
 	value = 0;
 
+	/*
+	 * With inject 0x10000 (SI_COPY_UNCHECKED=1: copies not checked
+	 * against the bindings) a copy can fault again: the fault stays in
+	 * its VM. A copy into the read-only binding fails with EIO and loses
+	 * its queue, the BO is unchanged, and another VM's copy queue runs.
+	 */
+	if (getenv("SI_COPY_UNCHECKED") != NULL) {
+		int vm2, q5, bo2, r2, so2 = syncobj();
+		uint64_t va2, v2 = 0;
+
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, rva, 4096, 0);
+		r = q4 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		r = q4 < 0 ? errno : copy_submit(q4, ops, 1, 0, so, ++value);
+		if (r == 0)
+			r = so_wait_val(so, value, 5000);
+		check(r == EIO, "9c copy unchecked: a copy into a read-only "
+		    "binding faults, EIO", "%s", r == 0 ? "signalled" :
+		    strerror(r));
+		n = bo_xfer_at(rbo, page, sizeof(page), 0);
+		for (k = 0, bad = 0; n == 0 && k < 1024; k++)
+			bad += page[k] != 0;
+		check(n == 0 && bad == 0, "9c copy unchecked: the read-only BO "
+		    "is unchanged", "%d words changed", bad);
+		r = q4 < 0 ? EBADF : copy_submit(q4, ops, 1, 0, -1, 0);
+		check(r == EIO, "9c copy unchecked: the faulted queue is lost",
+		    "%s", r == 0 ? "accepted" : strerror(r));
+		vm2 = vm_create();
+		q5 = vm2 < 0 ? -1 : queue_create2(vm2,
+		    ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		bo2 = bo_alloc(4096, 0);
+		r2 = q5 < 0 || bo2 < 0 || vm_bind(vm2, bo2, 0, &va2) != 0 ? EIO :
+		    copy_fill_wait(q5, va2, 0x7777u, so2, &v2);
+		check(r2 == 0, "9c copy unchecked: another VM's copy queue runs "
+		    "after the fault", "%s", strerror(r2));
+		if (q4 >= 0)
+			close(q4);
+		q4 = -1;
+		if (q5 >= 0)
+			close(q5);
+		if (bo2 >= 0)
+			close(bo2);
+		if (vm2 >= 0)
+			close(vm2);
+		if (so2 >= 0)
+			close(so2);
+		close(so);
+		so = syncobj();
+		value = 0;
+	}
 	/* Close a queue with 9 MiB in flight, then copy on a new one. */
 	q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CQ_BIG, 0);

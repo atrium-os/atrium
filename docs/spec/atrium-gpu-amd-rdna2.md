@@ -803,8 +803,15 @@ lost), then clears the PTEs and flushes. Before this, such an access faulted,
 and the hubs send a faulting access to their fault-default page, which every
 VM shares (a channel between apps). Memory safety did not depend on it: the
 free order already kept unbound pages until the VM was idle. si_client_test
-9c checks the refusals and the `EBUSY`; the copy-fault containment it used
-to provoke from a client can no longer be reached that way.
+9c checks the refusals and the `EBUSY`. Each request must fit in one binding,
+which no Vulkan copy breaks; the ICD must never merge copy regions across
+buffers (sparse binding would need this revisited). The teardown wait holds
+no front-end lock (`rdna2_fe_cq_vm_drain`), and a copy queue's stop waits
+while the engine's read pointer moves (up to 10 s), charging a reset only
+after 1 s with no progress, so a big copy still running at exit is not
+charged. `kenv hw.atrium_rdna2.inject=0x10000` skips the binding check so
+si_client_test (`SI_COPY_UNCHECKED=1`) can still show a copy fault stays in
+its VM.
 
 ### Doorbells for compute queues (2026-12-21)
 

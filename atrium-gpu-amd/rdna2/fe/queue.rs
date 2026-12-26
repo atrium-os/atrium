@@ -556,6 +556,10 @@ unsafe extern "C" fn queue_ioctl(
 /// what did not land fails, and the queue is lost. Then no copy of this VM reads or
 /// writes the binding when its PTEs go.
 pub fn stop_copy_queues(vm: &Vm) {
+    // First wait for the VM's copy work with no queue lock held (it lands, or the
+    // engine stops moving): then the stops below find it done and do not wait.
+    // SAFETY: plain call on our device.
+    let _ = unsafe { sys::rdna2_fe_cq_vm_drain(vm.dev().raw(), vm.vmid()) };
     let list = sx_xlock(&vm.dev().fe().queues);
     for p in list.iter().flatten() {
         // SAFETY: registered queues are live until they take themselves out, under this lock.
