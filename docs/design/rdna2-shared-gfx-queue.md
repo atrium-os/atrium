@@ -153,10 +153,12 @@ reading them. Two ways, checked in this order:
 - It runs on a kernel compute queue made on a free MEC slot for the
   clean and stopped after (`rdna2_clean_handover`), whatever the new
   queue's kind. On the graphics ring it timed out on almost every
-  handover (run igpu-20261226T160451Z-excl): the graphics pipe seems to
-  keep part of the shader cores for itself, so the waves never all fit.
-  Inject 0x1000 runs it there the old way and logs how many waves got
-  in. LDS and the register files belong to the CU and both pipes share
+  handover (run igpu-20261226T160451Z-excl). Inject 0x1000 runs it
+  there the old way: no wave of it started at all ("0 of 16, then 0 of
+  64", run igpu-20261226T162710Z-gfxleft), so it is not the graphics
+  pipe holding part of the cores back. Why the ME starts none of this
+  VMID 0 dispatch (clients' compute IBs on the graphics ring do run) is
+  open, and no longer in the way. LDS and the register files belong to the CU and both pipes share
   them, so a clean from the MEC covers a graphics queue's next owner too.
 - Order: the clean IB starts with a WAIT_REG_MEM on the graphics ring's
   last fence when that ring runs on across owners (gfx_share). The new
@@ -165,11 +167,16 @@ reading them. Two ways, checked in this order:
 - Open: the parameter cache. A PS reads attributes at the offsets
   `SPI_PS_INPUT_CNTL` names, which the client sets, so it may read past
   what its VS exported into what the last owner's VS left. The compute
-  cleaner does not touch it. `si_leftover` case 7 tests it; if it leaks,
-  the fix is a kernel draw at the handover that exports zeros to every
-  parameter. GDS does not apply (clients get none).
-- Cost: `clean_ms_max` (sysctl), the slowest clean that landed. Under
-  1 ms on the MEC so far.
+  cleaner does not touch it. `si_leftover` case 7 tests it: in run
+  igpu-20261226T162710Z-gfxleft the reader saw none of the writer's
+  marker, even in one VM and with the cleaner off, but read words that
+  were not 0. The case still lacks a positive control (the reader's
+  path reading the marker when its own VS exports it), so it does not
+  yet show that the cache keeps nothing. If it leaks, the fix is a
+  kernel draw at the handover that exports zeros to every parameter.
+  GDS does not apply (clients get none).
+- Cost: `clean_ms_max` (sysctl), the slowest clean that landed: 9 ms
+  over 418 cleans, including making and stopping its queue.
 - The same leak may exist between compute queues of different clients,
   which run side by side; §0 tests it first.
 
@@ -306,5 +313,4 @@ exist, and the review. Each boot needs Shankar's yes.
 - The cleaner runs between jail accounts only.
 - The compute leak has its own HANDOFF row.
 - The cleaner runs on a kernel compute queue of its own, not the
-  graphics ring (2026-12-26, after the graphics ring could not hold all
-  of its waves at once).
+  graphics ring (2026-12-26, after it timed out on the graphics ring).
