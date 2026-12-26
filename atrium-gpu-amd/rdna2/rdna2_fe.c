@@ -793,8 +793,8 @@ fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
  */
 #define RDNA2_EXCL_WAIT_MS	3000
 static int
-fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner,
-    bool *handover)
+fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
+    uint64_t owner, bool *handover)
 {
 	int waited;
 
@@ -809,17 +809,29 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner,
 		mtx_unlock(&sc->hq_mtx);
 		return (EBUSY);
 	}
-	for (waited = 0; sc->excl && sc->excl_n != 0 && sc->excl_owner !=
-	    owner && waited < RDNA2_EXCL_WAIT_MS; waited += 20)
+	/*
+	 * The wait holds reset_sx shared (FE_GATE): a reset owed meanwhile ends
+	 * it at once, so a recovery waits for no more than one poll.
+	 */
+	for (waited = 0; sc->excl && sc->excl_n != 0 && (sc->excl_kind !=
+	    kind || sc->excl_owner != owner) && sc->hq_bad == 0 &&
+	    !sc->gq_bad && waited < RDNA2_EXCL_WAIT_MS; waited += 20)
 		(void)mtx_sleep(&sc->excl_n, &sc->hq_mtx, 0, "rdna2ex",
 		    MAX(1, hz / 50));
-	if (sc->excl && sc->excl_n != 0 && sc->excl_owner != owner) {
+	if (sc->hq_bad != 0 || sc->gq_bad) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EBUSY);
+	}
+	if (sc->excl && sc->excl_n != 0 && (sc->excl_kind != kind ||
+	    sc->excl_owner != owner)) {
 		mtx_unlock(&sc->hq_mtx);
 		return (EUSERS);
 	}
 	*handover = sc->excl_n == 0;
+	sc->excl_kind = kind;
 	sc->excl_owner = owner;
 	sc->excl_n++;
+	q->owner_kind = kind;
 	q->owner = owner;
 	q->held = true;
 	mtx_unlock(&sc->hq_mtx);
@@ -843,9 +855,11 @@ fe_q_inject_fail(struct rdna2_softc *sc)
 
 /* Making the HQD clears the struct: the hold goes back on it. */
 static void
-fe_q_rehold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner)
+fe_q_rehold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
+    uint64_t owner)
 {
 	mtx_lock(&sc->hq_mtx);
+	q->owner_kind = kind;
 	q->owner = owner;
 	q->held = true;
 	mtx_unlock(&sc->hq_mtx);
@@ -875,14 +889,14 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 
 static void *
 fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    uint64_t owner, int *err)
+    uint32_t kind, uint64_t owner, int *err)
 {
 	struct rdna2_hq *q;
 	bool handover;
 	u_int slot;
 
 	q = malloc(sizeof(*q), M_RDNA2FE, M_WAITOK | M_ZERO);
-	if ((*err = fe_q_hold(sc, q, owner, &handover)) != 0) {
+	if ((*err = fe_q_hold(sc, q, kind, owner, &handover)) != 0) {
 		free(q, M_RDNA2FE);
 		return (NULL);
 	}
@@ -893,7 +907,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			*err = fe_vq_new(sc, q);
 		else
 			*err = rdna2_hq_create_gfx(sc, q);
-		fe_q_rehold(sc, q, owner);
+		fe_q_rehold(sc, q, kind, owner);
 		if (*err != 0) {
 			fe_q_release(sc, q);
 			free(q, M_RDNA2FE);
@@ -923,7 +937,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	/* Spread over the pipes: slot k is pipe k % 4, queue k / 4. */
 	*err = fe_q_inject_fail(sc) ? EIO : rdna2_hq_create(sc, q,
 	    slot % RDNA2_HQ_PIPES, slot / RDNA2_HQ_PIPES);
-	fe_q_rehold(sc, q, owner);
+	fe_q_rehold(sc, q, kind, owner);
 	if (*err != 0) {
 		fe_q_free(sc, q);
 		return (NULL);
@@ -1449,7 +1463,7 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 
 void *
 rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    uint64_t owner, int *err)
+    uint32_t kind, uint64_t owner, int *err)
 {
 	void *r = NULL;
 
@@ -1461,7 +1475,7 @@ rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	else if ((*err = rdna2_hq_kiq_ensure(sc)) != 0)
 		*err = EIO;	/* no GL2 flushes: no client queues */
 	else
-		r = fe_q_new(sc, gfx, blame, uid, owner, err);
+		r = fe_q_new(sc, gfx, blame, uid, kind, owner, err);
 	FE_UNGATE(sc);
 	return (r);
 }

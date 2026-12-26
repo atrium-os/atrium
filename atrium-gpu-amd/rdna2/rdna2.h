@@ -154,6 +154,7 @@ struct rdna2_softc {
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
 	 */
 	bool			excl;
+	uint32_t		excl_kind;
 	uint64_t		excl_owner;
 	u_int			excl_n;
 	bool			gq_making;
@@ -386,7 +387,8 @@ struct rdna2_hq {
 	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
 	 */
 	struct rdna2_hq	*ring;
-	uint64_t	owner;		/* rdna2_fe_q_new's; held: counted in excl_n */
+	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
+	uint64_t	owner;
 	bool		held;
 	bool		kiq;
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */

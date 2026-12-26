@@ -70,12 +70,14 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
  * (0 and 0xffffffff: none, a kernel or client-node queue).
  */
 /*
- * owner: who the queue's work is for (fe/vm.rs Vm::owner). With exclusivity
+ * owner_kind, owner: who the queue's work is for (fe/vm.rs Vm::owner). With exclusivity
  * on (sc->excl), only one owner's shader queues are live at once: another
  * owner waits up to RDNA2_EXCL_WAIT_MS, then gets EUSERS.
  */
 void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame,
-	    uint32_t uid, uint64_t owner, int *err);
+	    uint32_t uid, uint32_t owner_kind, uint64_t owner, int *err);
+#define	RDNA2_EXCL_MINTED	1	/* owner: jail << 32 | uid */
+#define	RDNA2_EXCL_VM		2	/* owner: the VM's id, never reused */
 /*
  * The jail or uid owed a GPU reset in the last minute (no new queue or
  * client), or with `mint`, mints are paused after too many charged resets.
