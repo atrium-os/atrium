@@ -20,7 +20,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 19
+gate_begin peregrinus-spawn 20
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -182,6 +182,17 @@ check "the started program sees the command line exactly as its parent wrote it"
 R=$(launch home)
 check "a started program is shown the same home as its parent, C:\\Users\\user, and its file is in the app's own data" "1 1 1 1" \
     "$(has "$R" '^profile: C:\\Users\\user$') $(has "$R" '^PASS winhomeas$') $(has "$R" '^spawn: child exit 0$') $(got "ls /root/.atrium/apps/${IDP}home/*/winhomeas.txt 2>/dev/null | wc -l" | tr -d ' ')"
+# What that program is told: names only (winhomeas prints no values). Six come from portcullisd's
+# clean environment for every app, the rest are the engine's fixed Windows names; the engine's
+# own VAAHANA_* settings are not shown to the program. Anything else (a socket path, a token,
+# a variable of the launching session) fails here.
+ENV_OK=' HOME SHELL USER PATH TERM ATRIUM_APP_DATA COMPUTERNAME USERNAME NUMBER_OF_PROCESSORS PROCESSOR_REVISION PROCESSOR_LEVEL PROCESSOR_IDENTIFIER PROCESSOR_ARCHITECTURE OS PATHEXT ComSpec TMP TEMP HOMEPATH SystemDrive HOMEDRIVE PUBLIC windir SystemRoot CommonProgramFiles(x86) CommonProgramFiles ProgramW6432 ProgramFiles(x86) ProgramFiles ALLUSERSPROFILE ProgramData LOCALAPPDATA APPDATA USERPROFILE '
+ENV_SEEN=$(printf '%s\n' "$R" | sed -n 's/^env: //p')
+ENV_N=$(printf '%s\n' "$ENV_SEEN" | grep -c .)
+ENV_BAD=$(printf '%s\n' "$ENV_SEEN" | while IFS= read -r n; do [ -n "$n" ] || continue; case "$ENV_OK" in *" $n "*) ;; *) printf '%s ' "$n";; esac; done)
+echo "    environment names a started program is told: $ENV_N${ENV_BAD:+; not allowed: $ENV_BAD}"
+check "a started program's environment holds only the allowed names (and is not empty)" "1 none" \
+    "$([ "$ENV_N" -ge 20 ] && echo 1 || echo 0) ${ENV_BAD:-none}"
 
 # Shared memory names are one jail's own: with two apps of this class running, a name made in one
 # can be opened and removed there (the control), and neither opened nor removed from the other.

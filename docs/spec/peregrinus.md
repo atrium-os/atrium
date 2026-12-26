@@ -731,7 +731,7 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
 
 **Checks** (cloud amd64 guest, enforcing):
 
-- `scripts/peregrinus-spawn-vm-check.sh`, 19 of 19 (the last check is in §10.15), with Vaahana's test programs
+- `scripts/peregrinus-spawn-vm-check.sh`, 20 of 20 (the last two checks are in §10.15), with Vaahana's test programs
   `winspawn.exe` and `winrawsys.exe`: before the person allows it the launch is refused
   and names "Start other programs from its own folder"; a person who is not root cannot
   skip that question with `--no-prompt`; a shared memory name made in one app's jail can
@@ -862,8 +862,12 @@ Two follow-ups (Vaahana branch `claude/home-shown-as`, PR 172):
   own table had nothing: no `USERPROFILE`, `APPDATA` or `TEMP` for any Windows program on
   Atrium, started or not. Programs fell back to their own folder or to nothing. The engine
   now asks the dynamic linker for the program's `environ` on every read. The spawn check
-  (19 checks) runs Vaahana's `winhomeas.exe` as a started program and expects its profile
-  folder to read `C:\Users\user` and its file to be in the app's own data. With the
+  (20 checks) runs Vaahana's `winhomeas.exe` as a started program and expects its profile
+  folder to read `C:\Users\user` and its file to be in the app's own data. Now that the
+  environment is real, the check also lists the names in it and fails on any outside a
+  fixed list: the six portcullisd gives every app (`HOME`, `SHELL`, `USER`, `PATH`, `TERM`,
+  `ATRIUM_APP_DATA`) and the engine's 28 fixed Windows names. The engine's own `VAAHANA_*`
+  settings, the bridge's socket path among them, are not shown to the program. With the
   variables present the 7-Zip File Manager's start varied more in the emulated guest (once
   over the check's fixed 12 s), so that check now waits for the window, up to 60 s, and
   prints the time.
