@@ -324,6 +324,26 @@ Limits:
   bridge and its length, and the bridge is off until a measurement shows
   that the wake it hides is worth that.
 
+### 6.5 Fresco apps
+
+An app that draws through Fresco (Pergola, the retained-mode scenegraph
+served by `frescod`) holds no GPU object at all: it sends a content-addressed
+scene, and `frescod` owns every buffer, texture and pipeline it renders
+with. So a Fresco app is always relocatable and needs no manifest opt-in:
+
+- `frescod` places its own rendering by the same rule (§3.2); the scene is
+  the whole state, so a move is `frescod` building the next frame from it on
+  the other GPU (or on its CPU renderer) and dropping the old GPU's caches,
+  with no copy of an app's memory and no fence to carry over.
+- Its texture and glyph caches are rebuilt from the scene's content hashes
+  on the new GPU during the prepare (§6.3), while the old GPU keeps drawing;
+  the switch is a frame boundary.
+- Its pipelines are a fixed set that ships with the OS, so Opifex compiles
+  them for every proven GPU at install (§7) and a move never waits on a
+  compile.
+- An app's own GPU work inside Fresco (a custom compute or shader node) is a
+  Vulkan session of its own and follows §6.3.
+
 ## 7. Compiling at install time
 
 Shaders are compiled for a GPU model by a compiler version; neither changes
