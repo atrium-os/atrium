@@ -460,6 +460,32 @@ with the device's local key. Each step has a command-line form.
 
 ---
 
+### 10.10 As built so far (2026-12-26)
+
+- **R1 done.** Vaahana main e849cb6 (PRs 164 to 166): the Windows runtime and its C shims
+  build and run on FreeBSD 16 amd64. `libperegrinus.so.1` for amd64 and the pin move are
+  still open (the crates here pin 31d6c3b).
+- **R3, command-line half, done.** `scripts/peregrinus-7z-vm-check.sh`, 14 of 14: unmodified
+  7-Zip as a signed bundle through `portcullis launch`, on amd64 `kernel.atrium`, with the
+  unchanged `app` sysfil class enforcing ([gate-amd64](../../peregrinus/gate-amd64/README.md)).
+  Two things it showed: the `app` class has no fork, so one launch is one process and a
+  program that calls `CreateProcess` needs a class with fork (a consent item, as `terminal`
+  is); and the class has no extended attributes, which the runtime now does without.
+- **R2, the mechanism, done; not yet reachable from an app jail.** §10.4 planned to list the
+  guest's code ranges as trapped. Built the other way round, because guest code can appear
+  anywhere and the callers the runtime trusts are few: `hospes_trap.ko` has *allow tables*
+  ([hospes.md §13 R1](hospes.md)), and Vaahana's `rt/native/systrap.rs` (Vaahana PR 167)
+  registers the text of the runtime and its libraries and answers `SIGSYS` from anywhere
+  else with `STATUS_NOT_IMPLEMENTED`. In the guest, outside a jail: `winrawsys.exe` gets
+  `c0000002` with the module and the host's pid without it; threads, exceptions and 7-Zip
+  work with the trap armed. This is the same rule as Columen's trap page (§11).
+- **Open before R2's gate can run in a jail:** the runtime finds the module's system call
+  with `modfind`/`modstat` and its number is assigned at load, and the `app` class allows
+  none of the three. A Windows-lane class needs `modfind`, `modstat` and "the call of module
+  `sys/hospes_trap`", which jaild would resolve to a number when it makes the jail; sysfil
+  profiles cannot name a module's call today. That is a jaild and policy change to design
+  and review, with the fork question above, as one class for the lane.
+
 ## 11. If Columen replaces FreeBSD
 
 Asked by Shankar 2026-12-26: scope now what changes if Columen
