@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 22
+gate_begin ludus-m1 23
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -114,6 +114,17 @@ ran "a game's own surface stage is admitted only within its interface, and a bal
     a_stage_with_an_instruction_outside_the_list_is_refused
     a_model_is_drawn_by_a_stage_from_the_titles_store_if_the_stage_is_admitted
     a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again"
+ran "a material with a finish is lit by the published formula, with each texture in its place, alone, in a batch and under a skin" "
+    a_white_metal_never_sends_back_more_light_than_reaches_it
+    a_white_dielectric_sends_back_what_gltfs_mix_does_and_no_more
+    a_finish_is_lit_by_the_published_formula_with_each_texture_in_its_place
+    surfaces_with_a_finish_are_lit_as_the_reference_lights_them
+    a_normal_texture_stretched_to_a_line_is_left_out_and_nothing_unreal_is_drawn
+    one_image_is_read_as_colour_where_it_is_colour_and_as_numbers_where_it_is_measures
+    a_textures_levels_are_halves_averaged_by_its_reading_and_read_between_by_their_footprint
+    a_finishs_textures_far_off_are_read_at_their_smaller_levels_as_the_reference_reads_them
+    a_texture_whose_levels_are_not_its_halves_is_refused
+    a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

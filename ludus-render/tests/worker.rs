@@ -239,6 +239,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
                 batch: None,
                 pose: None,
                 stage: None,
+                finish: None,
             })
             .collect(),
         camera: camera(),

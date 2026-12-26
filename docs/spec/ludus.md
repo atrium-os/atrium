@@ -2443,7 +2443,8 @@ sort is bounded as the particles' is.
   blending inside one mesh is not sorted.
 - Cut-out surfaces are drawn after the opaque ones: on the iGPU a
   shader that discards loses early depth rejection.
-- Texture levels are a new version of the cooked texture, not a flag:
+- (Replaced as built, §9.24: levels are made from the image by a
+  published rule and are not cooked.) Texture levels are a new version of the cooked texture, not a flag:
   an old reader refuses it by name. Levels are at most
   floor(log2(longest side)) + 1, each level's size follows from the
   header, and the blob's length must match exactly.
@@ -2535,6 +2536,174 @@ where the normal map that needs them arrives.
     our driver refused them on the iGPU, rightly: Vulkan leaves such an
     input undefined. The tests now give the normal, and the renderer's
     own scene pipelines always name it.
+
+### 9.24 M5.1, step 2 as built: a material with a finish
+
+On main since 2026-12-26, reviewed. Built: the contract, the reference, the device
+renderer, the cooker, the game API and texture levels.
+
+- **The record.** `FINISH` (`0x101a`, `FinishParams`) is a material of
+  glTF's metallic-roughness model: base colour and its texture, metal
+  and roughness and the texture that multiplies them (roughness in
+  green, metal in blue), a normal texture and its scale (within 16
+  either way), an occlusion texture (red) and its strength, and what
+  the surface sends of itself with its texture. A model, a batch and a
+  skinned model may name one where they would name a `MATERIAL`; a
+  surface stage draws no finish. **`MATERIAL` is unchanged**, the plain
+  scattering surface, so every scene made before keeps its pixels.
+  Every number is bounded at the record; a texture named needs a mesh
+  with texture coordinates, as the base colour's always did.
+- **How it is lit** (`fresco_3d::render::shaded_at`, and
+  `shaders/scene.frag` built with `FINISH`): by `shade::Matter` (§9.22):
+  the environment's part by `under_sky`, dimmed by the occlusion
+  texture; the sun's by `lit` where the sun is in front of the triangle
+  and unshadowed; the glow added. The eye's direction is the pixel's
+  own ray. The measures, the normal and the occlusion are read as plain
+  numbers (a byte over 255), the base colour and the glow as colour.
+- **The normal texture's frame is the triangle's own**, and this
+  departs from §9.22's "the cooker writes tangents". The two directions
+  in which u and v grow across a triangle follow from its corners and
+  their coordinates; the reference solves for them from the triangle,
+  and the fragment stage solves the same pair from how position and
+  coordinates change across the screen, which is the same pair exactly,
+  since on a flat triangle position is a linear function of the
+  coordinates. Red leans the normal along growing u (made square to the
+  lit normal), green towards *shrinking* v, which is up the image, blue
+  along the lit normal. No tangent stream, no larger vertex, nothing
+  for a cooker to get wrong, and mirrored coordinates need no sign. The
+  cost: the frame turns at each triangle's edge instead of being
+  blended, which shows only on coarse curved meshes with strong normal
+  textures. **A texture with no frame is left out, by one test in both
+  renderers** (`TEXTURE_FRAME`): the two directions must each be of
+  some length, the shorter no less than a hundredth of the longer, and
+  the sine of the angle between them no less than a hundredth. A
+  texture stretched to a line across a triangle, or nearly, keeps the
+  lit normal; a fixture draws one exactly so and one a ten-millionth
+  off (before the test, 42,832 pixels of it differed from the
+  reference; with it, 69, the same as with no normal texture).
+- **On a device.** Per-draw constants are full at 128 bytes and Vulkan
+  promises four descriptor sets, so: the draw's texture set names five
+  images (a lone texture is the first, with white in the rest; no place
+  of a bound set is ever unwritten, the show pass's included), a
+  finish's five are a *group* made once (`Device::create_texture_group`)
+  and named as the draw's texture; plain-number textures are images of
+  their own (`create_texture_plain`), so one image used both ways is
+  held twice; a finish's numbers are sixteen floats in the uniform
+  block at set 3, kept by their bits and shared by every placement
+  with the same finish. Three pipelines (alone, batch, skin) are made
+  when a scene first has a finish.
+- **As run on llvmpipe**: a wall and a floor with all five textures,
+  balls of chalk, plastic, gold and steel and one fully textured ball:
+  136 of 322,536 pixels differ from the reference by more than the
+  stated error; a batch of blocks and two skinned arms in steel, 301 of
+  921,587 and 107 of 749,516. The comparison is shown to see each part:
+  a reference without the finish, with green the other way up, without
+  the normal texture, the measures, the occlusion or the glow, with
+  half the roughness or the metal swapped differs in 87,000 to 265,000
+  pixels. Not yet run on our driver's CPU backend or the iGPU.
+- **From a glTF file to a game.** The cooker gives **every material a
+  finish, by glTF's own defaults** where the file says nothing (all
+  metal, all rough), except a material a surface stage draws. This is
+  a choice: a file that left metal unsaid was drawn matt before and is
+  now drawn as glTF says, as its author's tools show it. The file is
+  not trusted to keep glTF's ranges: a number that is not finite or a
+  normal scale past 16 is refused, the others are brought into range,
+  a texture on a second set of coordinates is refused, and a mesh with
+  any texture of a finish needs coordinates. Emissive is clamped to
+  one a channel: `KHR_materials_emissive_strength` is not read. One
+  cooked image serves as colour or as plain numbers: which it is is
+  decided by what names it, never by the cooked header, and an image
+  named both ways (glTF allows it) is held on the device once for
+  each reading; a fixture names one image as base colour and as
+  measures and shows that either wrong reading would be seen. The
+  scene index carries finishes after the looks under a flag of their
+  own (48 bytes each; a reader from before refuses the flag), bounded
+  on reading as the rest is; `Scene::finish` makes one by hand, and a
+  level's loader makes each material with its finish. A game's check:
+  a level whose ball is polished metal plays the same picture as the
+  finish set by hand (0 pixels differ) and not the plain material's
+  (484 differ).
+- **Texture levels.** A departure from §9.22, which put levels in the
+  cooked texture: a file names the image alone, and the levels are
+  made from it by a published rule (`Texture::levels`), so no file can
+  carry a level that is not its image's, the cooked format and its
+  readers stay as they are, and every renderer of a scene holds the
+  same texels. The rule: each level is half the one before in width
+  and in height, rounded down and no less than one, down to a single
+  texel; a texel is the mean of the two by two under it (the last row
+  or column of an odd side is left out); plain numbers and alpha are
+  averaged as bytes, a half rounded up; colour is averaged as light
+  (the four added in reading order) and the texel is the byte whose
+  light is nearest the mean, the darker of two as near, so the rule
+  has no power function to round differently on two machines. An image held in both readings has a
+  set of levels for each. Only a finish reads levels: a plain
+  material, a stage and a particle read the image alone as before, so
+  no earlier picture moves. The level read (`Levels::level`) is the
+  base-two logarithm of the longer of the two changes of the texture
+  coordinates to the next pixel, across the screen and down it,
+  counted in the image's texels; zero under one texel; no more than
+  the last level; and a reading between two levels is each level's
+  four-texel blend, blended by the level's part. The shader takes the
+  two changes from the screen derivatives and names the level itself
+  (`textureLod`), leaving nothing to a device's own choice of level;
+  the reference takes them from the pixel's partners in its two by two
+  block, on the triangle's plane, which is what a derivative is. There
+  is no anisotropic reading: a floor seen along itself blurs across as
+  well as along. Cost: a third more texture memory for a finish's
+  images, counted in the bytes a frame reports as sent and against a
+  budget: a device holds at most 1 GiB of texels, every level of every
+  texture counted, and refuses the texture that would pass it
+  (`Vulkan::limit_texture_bytes` lowers the budget). The levels are
+  made by the worker when a commit first names the image, which for a
+  level is its load: a 4,096 texel square, the largest, took 0.10 s on
+  four cores of the build container (rows shared among at most eight
+  threads) and smaller images in proportion. An image first named in
+  the middle of play costs that once, beside its upload. Owed if it
+  shows: make the levels off the frame's path and draw the image alone
+  until they are ready, at the price of frames that the reference does
+  not describe. The shader names a level from 0 to 12 whatever the
+  derivatives are (no number that is not one reaches `textureLod`).
+  The normal read from a smaller level is shorter than one and is made
+  one again after it is turned, as at level zero. Roughness is averaged
+  as it is, so a rough and smooth pattern far off is a little shinier
+  than its texels are together (Toksvig's or a like correction is not
+  made). `Device::create_texture_levels`
+  refuses levels that are not the image's halves, more than halve the
+  longer side to one, or of the wrong length. On llvmpipe a wall and a
+  floor under images 256 texels a side, four across each card, with
+  every texture of a finish alternating texel by texel: 312,016
+  pixels compared, 0 differ; against a reference that reads the images
+  alone 304,297 differ (the reference itself differs from that one in
+  304,154), so the picture is the levels'.
+- **As run** (2026-12-26). On Atrium's own driver with its CPU
+  backend `sh scripts/ludus-cpu-driver-check.sh` passes 6 of 6 at
+  `a655df99` (M1 23 of 23, M2 20 of 20), after two faults of that
+  backend that these tests found were fixed there: sampled images told
+  apart by binding without their set (main `fbd69daf5`), and a sampler
+  that read between levels as the nearest one and read level zero past
+  the last (main `178aa463b`). On the iGPU in the jailed gate, igpu-39
+  at `a655df99` with `LUDUS_FIXTURES=1`: 13 host and 60 guest checks,
+  `reference` 25 of 25; the finishes 70 of 322,536 pixels off the
+  reference, the far-off textures 0 of 312,016 (304,238 off a reference
+  without levels), one image both ways 0, the batch 302 of 921,588 and
+  the bent arms 107 of 749,516. That run was on main's driver module
+  built for the guest's kernel (md5 `58d04f00…`, with the wipe between
+  owners) and with the compiler's fix for `textureSize` on gfx1036
+  (branch `rdna2-texsize`, which this test is the hardware check of;
+  before it sizes came out wrong there). igpu-38 before it tested
+  nothing: its module was built for a debug kernel and did not load.
+  **Frame time:** the 1080p play (500 crates, figure, fountain, toon
+  ball) had a median frame of 32.5 ms, drawing 21.0 and showing 11.5,
+  against 24.9, 13.4 and 11.5 at M5's close: drawing costs 7.6 ms
+  more. One run, and two things changed at once (every material of
+  the yard is now lit by the full formula with five texture reads, and
+  the driver module is a newer one), so the share of each is not
+  known; step 7's closing run measures it in three boots, and an
+  opaque finish with no textures could take a shorter shader if the
+  formula is the cost.
+- **Not held to the formula:** the path tracer (`frame_at`, the picture
+  of a worker without a device) traces a finish as the plain surface of
+  its base colour.
 
 ## 10. Where it will not work
 
