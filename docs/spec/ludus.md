@@ -2758,8 +2758,13 @@ backend or on the iGPU.
   not written, by finish pipelines that blend (`Blend::Over`, stage
   built with `SHEER`, which hands on its colour times its alpha); a
   frame they were blended into is shown by the show pass, as one with
-  particles is, and a device that cannot sample its colour target shows
-  the frame without them and counts it (`Renderer::unshown`).
+  particles is. A device that cannot sample its colour target cannot
+  show such a frame, and the renderer refuses the scene by that name
+  (`Unsupported`, "showing a frame with blended surfaces") at its first
+  frame with one: a surface is never left out of what a person sees. (A
+  check's readback needs no show pass and draws them.) The shadow map
+  is still fitted round blended objects' boxes though they cast
+  nothing: resolution spent, nothing wrong.
 - **What this is not.** Two blended objects that pass through each
   other, or a blended mesh whose own triangles overlap on screen out of
   mesh order, are mixed in draw order, not by depth: sorted
@@ -2777,8 +2782,10 @@ backend or on the iGPU.
   `alphaCutoff` (a half where the file gives none) and the base colour
   factor's alpha; the cook's report no longer says transparency is
   drawn opaque. A game sets `ludus_scene::Finish::{opacity, alpha}`.
-- **Device contract.** `PipelineDesc::cut` (above); a finish's pipeline
-  may blend. The finish's own numbers carry alpha and cutoff in their
+- **Device contract.** `PipelineDesc::cut` (above), refused without a
+  fragment stage or texture coordinates, or with a blend, a show, own
+  numbers or a finish; a finish's pipeline may blend. The kept shadow
+  map's key names each draw's pipeline with its texture and constants. The finish's own numbers carry alpha and cutoff in their
   third vector. Twenty-six shader files (`ShaderFiles`), ten of them
   for alpha (`Shaders::alpha`).
 - **As run (llvmpipe, 1280x720).** `reference`'s
@@ -2792,12 +2799,13 @@ backend or on the iGPU.
   holes let the sun reach, 28 are wrong; of 98,501 pixels the blended
   two change, 24 are wrong, 19,535 of them under both; the blended two
   swapped in the scene give the same frame; the shown bytes are the
-  colour encoded. A batch and a skinned mesh, cut out, blended with a
+  colour encoded; the ball with too little of it there would shade
+  12,769 pixels and 12 of them are off. A batch and a skinned mesh, cut out, blended with a
   texture and blended with none: at most 9 pixels see another surface;
   2 to 190 of 921,600 differ in colour, and 2,138 for the batch cut
-  out, whose many small shadows fall along the map's texels (under the
-  half a percent every lighting fixture is held to; not looked into
-  further). M1 24/24, M2 20/20.
+  out. Those are its shadows' edges, many and small, along the map's
+  texels: with the sun off the same six scenes differ in 0, 9, 9, 0, 1
+  and 1 pixels, which the test asserts. M1 24/24, M2 20/20.
 
 ## 10. Where it will not work
 

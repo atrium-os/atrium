@@ -130,7 +130,8 @@ ran "a finish's alpha cuts its surface out or blends it with what is behind, alo
     blended_objects_are_ordered_from_the_farthest_a_batch_as_one_and_no_more_than_the_most
     a_cut_out_surface_is_absent_where_its_alpha_is_low_and_a_blended_one_joins_what_is_behind
     cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them
-    a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them"
+    a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them
+    a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coordinates_or_refused"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

@@ -2155,8 +2155,8 @@ fn sheer_scene() -> (Snapshot, usize) {
 fn sheer_lighting(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> (usize, usize) {
     let lit = shaded_at(reference, WIDTH, HEIGHT).unwrap();
     let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
-    let sun = snapshot.sun.as_ref().unwrap();
-    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let sun = snapshot.sun.as_ref().map_or([0.0; 3], |sun| sun.irradiance);
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun[c] / std::f32::consts::PI).fold(0.0, f32::max);
     let (mut compared, mut wrong) = (0, 0);
     for i in 0..lit.len() {
         if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) {
@@ -2219,6 +2219,9 @@ fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws
         s.geometry.remove(first + 1);
     });
     let unlike_opaque = sheer_lighting(&frame, &scene, &opaque).1;
+    // The ball with too little of it there casts no shadow: the pixels
+    // of other placements that its shadow would darken if it were there.
+    let lit_there = shaded_at(&changed(&|s| s.geometry[first + 3].finish.as_mut().unwrap().opacity = 0.8), WIDTH, HEIGHT).unwrap();
     // The fence's shadow: pixels of other placements that its holes light.
     let lit_whole = shaded_at(&whole, WIDTH, HEIGHT).unwrap();
     let lit = shaded_at(&scene, WIDTH, HEIGHT).unwrap();
@@ -2229,6 +2232,11 @@ fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws
         .collect::<Vec<_>>();
     let through_wrong =
         through.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05 * scale)).count();
+    let shade: Vec<usize> = (0..lit.len())
+        .filter(|&i| seen[i].is_some() && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+        .filter(|&i| (0..3).any(|c| (lit[i][c] - lit_there[i][c]).abs() > 0.1))
+        .collect();
+    let shade_wrong = shade.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05)).count();
     // The blended two: pixels they change, and those where both do.
     let lit_gone = shaded_at(&gone, WIDTH, HEIGHT).unwrap();
     let blended: Vec<usize> =
@@ -2248,11 +2256,14 @@ fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws
         .count();
     let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     common::say(&format!(
-        "alpha: seen {wrong_seen} of {} px disagree, {stray} off outlines; fence {fence} px of {fence_whole} whole, pane {pane}, bubble {bubble}, absent ball {absent}, present ball {present}; lit {wrong} of {compared} differ, {unlike_opaque} unlike every alpha unread; through the fence's holes {} px lit, {through_wrong} wrong; blended {} px, {blended_wrong} wrong, {both} under both; swapped {apart} apart; shown worst {worst}",
+        "alpha: seen {wrong_seen} of {} px disagree, {stray} off outlines; fence {fence} px of {fence_whole} whole, pane {pane}, bubble {bubble}, absent ball {absent}, present ball {present}; lit {wrong} of {compared} differ, {unlike_opaque} unlike every alpha unread; through the fence's holes {} px lit, {through_wrong} wrong; blended {} px, {blended_wrong} wrong, {both} under both; the absent ball would shade {} px, {shade_wrong} of them wrong; swapped {apart} apart; shown worst {worst}",
         seen.len(),
         through.len(),
-        blended.len()
+        blended.len(),
+        shade.len()
     ));
+    assert!(shade.len() > 1_000, "the absent ball's shadow would fall on {} px", shade.len());
+    assert!(shade_wrong * 50 <= shade.len(), "{shade_wrong} of {} px are shaded by a ball that is not there", shade.len());
     assert!(wrong_seen as f64 <= TOLERATED * seen.len() as f64, "{wrong_seen} pixels see another surface");
     assert_eq!(stray, 0, "pixels off any outline see another surface");
     assert!(fence > fence_whole / 3 && fence < 2 * fence_whole / 3, "the fence: {fence} of {fence_whole}");
@@ -2333,9 +2344,19 @@ fn a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draw
             let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
             let unlike = sheer_lighting(&frame, &scene, &dressed(Alpha::Opaque)).1;
             let behind = frame.visibility.iter().filter(|s| s.map(|s| s.0) == Some(0)).count();
+            // Without the sun there is no shadow map to read: what
+            // differs then is the cut itself and the lighting, and the
+            // rest of what differs above is the shadows' edges.
+            let mut unlit = take(&scene);
+            unlit.sun = None;
+            let mut renderer = self::renderer();
+            let dim = renderer.render(&unlit).unwrap();
+            drop(renderer);
+            let (_, wrong_unlit) = sheer_lighting(&dim, &unlit, &unlit);
             common::say(&format!(
-                "{name}, {mode}: seen {wrong_seen} px disagree, {stray} off outlines; lit {wrong} of {compared} differ, {unlike} unlike it opaque; the wall behind in {behind} px"
+                "{name}, {mode}: seen {wrong_seen} px disagree, {stray} off outlines; lit {wrong} of {compared} differ, {wrong_unlit} without the sun, {unlike} unlike it opaque; the wall behind in {behind} px"
             ));
+            assert!(wrong_unlit as f64 <= 0.1 * LIGHT_TOLERATED * compared as f64, "{name}, {mode}: {wrong_unlit} pixels differ without the sun");
             assert!(wrong_seen as f64 <= 2.0 * TOLERATED * seen.len() as f64, "{name}, {mode}: {wrong_seen} pixels see another surface");
             assert_eq!(stray, 0, "{name}, {mode}: pixels off any outline see another surface");
             assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}, {mode}: {compared} compared");
@@ -2343,4 +2364,43 @@ fn a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draw
             assert!(unlike > 5_000, "{name}, {mode}: alpha went unnoticed: {unlike}");
         }
     }
+}
+
+#[test]
+fn a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coordinates_or_refused() {
+    let _alone = common::alone();
+    use ludus_render::device::{Blend, PipelineDesc};
+    let files = ludus_render::ShaderFiles::read(&common::shaders()).unwrap();
+    let shaders = files.shaders();
+    let (vertex, fragment) = (shaders.alpha[6], shaders.alpha[9]);
+    let mut renderer = renderer();
+    let device = renderer.device_mut();
+    let good = PipelineDesc {
+        vertex,
+        fragment: Some(fragment),
+        vertex_stride: 32,
+        normal_offset: None,
+        uv_offset: Some(12),
+        draw_constants: 80,
+        rows: false,
+        skin: None,
+        blend: None,
+        own: false,
+        finish: false,
+        cut: true,
+        show: false,
+    };
+    let refused = |device: &mut dyn Device, desc: &PipelineDesc<'_>| match device.create_pipeline(desc) {
+        Err(ludus_render::device::Error::Invalid(why)) => why,
+        other => panic!("{:?}", other.map(|_| ())),
+    };
+    let shape = "a cut-out's shadow pipeline has a fragment stage and texture coordinates";
+    assert_eq!(refused(device, &PipelineDesc { fragment: None, ..good }), shape);
+    assert_eq!(refused(device, &PipelineDesc { uv_offset: None, ..good }), shape);
+    let kind = "a shadow pipeline neither blends nor shows";
+    assert_eq!(refused(device, &PipelineDesc { blend: Some(Blend::Over), ..good }), kind);
+    assert_eq!(refused(device, &PipelineDesc { show: true, ..good }), kind);
+    assert_eq!(refused(device, &PipelineDesc { own: true, ..good }), kind);
+    assert_eq!(refused(device, &PipelineDesc { finish: true, ..good }), kind);
+    device.create_pipeline(&good).unwrap();
 }

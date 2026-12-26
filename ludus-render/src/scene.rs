@@ -224,10 +224,18 @@ struct Unit {
 }
 
 /// Everything one draw of a shadow pass read: its buffers, index count,
-/// constants and texture, and for a batch or a skinned model its rows or
-/// joints with their version.
-type ShadowRead =
-    (BufferId, BufferId, u32, Vec<u8>, Option<TextureId>, Option<(BufferId, u32, u64)>, Option<(BufferId, u64)>);
+/// constants, texture and pipeline, and for a batch or a skinned model
+/// its rows or joints with their version.
+type ShadowRead = (
+    BufferId,
+    BufferId,
+    u32,
+    Vec<u8>,
+    Option<TextureId>,
+    Option<PipelineId>,
+    Option<(BufferId, u32, u64)>,
+    Option<(BufferId, u64)>,
+);
 
 struct Held {
     /// Keeps the address that keys this entry from being reused.
@@ -315,8 +323,7 @@ pub struct Renderer<D: Device> {
     finishes: HashMap<[u32; 16], (BufferId, u64)>,
     frame: u64,
     readback: Readback,
-    /// Frames shown without their particles or blended surfaces: see
-    /// [`Renderer::unshown`].
+    /// Frames shown without their particles: see [`Renderer::unshown`].
     unshown: u64,
     /// For a measurement: frames in a block, and how long each `render`
     /// took in microseconds, by what it read back (check, then shown).
@@ -939,10 +946,12 @@ impl<D: Device> Renderer<D> {
         self.device.parts()
     }
 
-    /// How many frames had particles or blended surfaces and were shown
-    /// without them: a device that cannot sample its colour target cannot
-    /// show what was blended into it, so a frame read back as shown is the
-    /// scene's without them. A frame read back for a check has them.
+    /// How many frames had particles and were shown without them: a device
+    /// that cannot sample its colour target cannot show what was blended
+    /// into it, so a frame read back as shown is the scene's without its
+    /// particles there. A frame read back for a check has them. A scene
+    /// with a blended surface is refused by such a device and not shown
+    /// without it.
     pub fn unshown(&self) -> u64 {
         self.unshown
     }
@@ -1599,7 +1608,7 @@ impl<D: Device> Renderer<D> {
                     .map(|d| {
                         let rows = d.rows.and_then(|r| versions.get(&r.buffer).copied());
                         let joints = d.joints.and_then(|j| poses.get(&j).copied());
-                        (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture, rows, joints)
+                        (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture, d.pipeline, rows, joints)
                     })
                     .collect();
                 if self.shadow_drawn && reads == self.shadow_holds {
@@ -1696,14 +1705,14 @@ impl<D: Device> Renderer<D> {
             draws.append(&mut cuts);
             // The blended objects, the farthest first, those beyond the
             // most a frame draws left out. A device that cannot show a
-            // frame they were blended into shows it without them.
+            // frame they were blended into draws no such scene: a
+            // surface is not left out of what a person sees.
             let mut blended = 0usize;
             if !sheer.is_empty() {
                 if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
-                    if snapshot.emitters.is_empty() {
-                        self.unshown = self.unshown.saturating_add(1);
-                    }
-                } else {
+                    return Err(Error::Unsupported("showing a frame with blended surfaces: sampling the colour target"));
+                }
+                {
                     let objects = fresco_3d::blended_objects(snapshot);
                     if objects.left_out != self.blended_left_out {
                         self.blended_left_out = objects.left_out;
@@ -2018,8 +2027,8 @@ mod tests {
         let bare = Snapshot { emitters: Vec::new(), ..snapshot };
         renderer.render(&bare).unwrap();
         assert_eq!(renderer.unshown(), 1, "a frame without particles is not counted");
-        // A blended surface likewise: drawn for a check, left out of a
-        // frame this device could not show it in, and counted.
+        // A blended surface is drawn for a check, and a frame this device
+        // could not show it in is refused by name, not shown without it.
         let pane = fresco_3d::GeometrySurface {
             geometry: std::sync::Arc::new(fresco_3d::Geometry {
                 declared: fresco_3d::GeometryParams { vertices: 3, triangles: 1, streams: 0 },
@@ -2040,11 +2049,15 @@ mod tests {
             finish: Some(fresco_3d::Finish { opacity: 0.5, alpha: fresco_3d::Alpha::Blended, ..fresco_3d::Finish::of(0.0, 0.5) }),
         };
         let glazed = Snapshot { geometry: vec![pane], ..bare };
-        renderer.render(&glazed).unwrap();
-        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(0, false)), 2));
+        let scenes = renderer.device.passes.len();
+        match renderer.render(&glazed) {
+            Err(Error::Unsupported(what)) => assert_eq!(what, "showing a frame with blended surfaces: sampling the colour target"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        assert_eq!((renderer.device.passes.len(), renderer.unshown()), (scenes, 1), "no scene pass was drawn");
         renderer.set_readback(Readback::Check);
         renderer.render(&glazed).unwrap();
-        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(1, false)), 2));
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(1, false)), 1));
     }
 
     #[test]

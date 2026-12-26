@@ -932,6 +932,30 @@ mod tests {
         assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = 1.5), "a finish is out of range");
         assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = f32::NAN), "index holds a number out of range");
         assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(-0.5)), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(1.5)), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = -0.0001), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(f32::NAN)), "index holds a number out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = f32::INFINITY), "index holds a number out of range");
+        // The same of bytes no writer of ours made: the alpha's four
+        // numbers are the index's last sixteen bytes.
+        let good = {
+            let mut sheer = index.clone();
+            sheer.finishes[0].opacity = 0.5;
+            sheer.finishes[0].alpha = Alpha::Cut(0.5);
+            sheer.encode().unwrap()
+        };
+        let patched = |at: usize, word: [u8; 4]| {
+            let mut bytes = good.clone();
+            let from = bytes.len() - 16 + at;
+            bytes[from..from + 4].copy_from_slice(&word);
+            Index::decode(&bytes).unwrap_err()
+        };
+        assert_eq!(patched(4, 2.0f32.to_le_bytes()), "a finish is out of range");
+        assert_eq!(patched(4, f32::NAN.to_le_bytes()), "index holds a number out of range");
+        assert_eq!(patched(12, (-1.0f32).to_le_bytes()), "a finish is out of range");
+        assert_eq!(patched(12, f32::INFINITY.to_le_bytes()), "index holds a number out of range");
+        assert_eq!(patched(8, 3u32.to_le_bytes()), "a finish is out of range");
+        assert_eq!(patched(0, 99u32.to_le_bytes()), "an alpha names a material with no finish");
         for len in plain.len()..bytes.len() {
             assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
         }
