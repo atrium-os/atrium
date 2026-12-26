@@ -115,7 +115,11 @@ mint(int ctl, int jail, uint64_t bytes)
 	return (c.out_device_fd);
 }
 
-/* An exportable BO's mapping through its map fd, with every fd closed. */
+/*
+ * An exportable BO's mapping, with every fd closed. A map fd made on a mint
+ * for another jail maps nothing here, so the mapping is the BO fd's own; the
+ * map fd is made and closed to show it keeps no charge of its own.
+ */
 static uint8_t *
 orphan_mapping(int dev)
 {
@@ -127,7 +131,7 @@ orphan_mapping(int dev)
 		return (NULL);
 	map = export_map(bo, &err);
 	p = map >= 0 ? mmap(NULL, BO_BYTES, PROT_READ | PROT_WRITE,
-	    MAP_SHARED, map, 0) : MAP_FAILED;
+	    MAP_SHARED, bo, 0) : MAP_FAILED;
 	if (map >= 0)
 		close(map);
 	close(bo);
@@ -172,6 +176,44 @@ lifetime(void)
 		return;
 	}
 	check(fits(ctl, jail, 3) == 3, "lifetime: the account holds three BOs");
+
+	/* 0. A map fd maps only in the jail its BO is accounted to. */
+	dev = mint(ctl, jail, 3 * BO_BYTES);
+	{
+		int bo = dev >= 0 ? bo_alloc(dev, ATRIUM_GPU_BO_EXPORTABLE) : -1;
+		int err, map = bo >= 0 ? export_map(bo, &err) : -1;
+		void *m = map >= 0 ? mmap(NULL, BO_BYTES, PROT_READ, MAP_SHARED,
+		    map, 0) : MAP_FAILED;
+
+		check(map >= 0 && m == MAP_FAILED && errno == EPERM,
+		    "lifetime: a map fd of jail 4242's BO maps nothing outside that jail (EPERM)");
+		if (m != MAP_FAILED)
+			munmap(m, BO_BYTES);
+		if (map >= 0)
+			close(map);
+		if (bo >= 0)
+			close(bo);
+	}
+	if (dev >= 0)
+		close(dev);
+	dev = mint(ctl, 0, 3 * BO_BYTES);
+	{
+		int bo = dev >= 0 ? bo_alloc(dev, ATRIUM_GPU_BO_EXPORTABLE) : -1;
+		int err, map = bo >= 0 ? export_map(bo, &err) : -1;
+		void *m = map >= 0 ? mmap(NULL, BO_BYTES, PROT_READ, MAP_SHARED,
+		    map, 0) : MAP_FAILED;
+
+		check(m != MAP_FAILED,
+		    "lifetime: a map fd of a jail-less mint maps outside every jail");
+		if (m != MAP_FAILED)
+			munmap(m, BO_BYTES);
+		if (map >= 0)
+			close(map);
+		if (bo >= 0)
+			close(bo);
+	}
+	if (dev >= 0)
+		close(dev);
 
 	/* 1. The charge stays with the mapping, and munmap returns it. */
 	dev = mint(ctl, jail, 3 * BO_BYTES);
@@ -343,8 +385,14 @@ main(void)
 	munmap(bom, BO_BYTES);
 	close(ib);
 	close(share);
-	close(map);
 	close(bo);
+	errno = 0;
+	shm = mmap(NULL, BO_BYTES, PROT_READ, MAP_SHARED, map, 0);
+	check(shm == MAP_FAILED && errno == ENXIO,
+	    "a map fd maps nothing once its BO's fd is closed (ENXIO)");
+	if (shm != MAP_FAILED)
+		munmap(shm, BO_BYTES);
+	close(map);
 	if (keep != MAP_FAILED) {
 		check(keep[100] == 0xa5 && keep[5] == (uint8_t)(5 * 7 + 1),
 		    "the mapping holds the BO's bytes after every fd is closed");

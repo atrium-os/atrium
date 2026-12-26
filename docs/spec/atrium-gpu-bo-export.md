@@ -191,6 +191,18 @@ One export mechanism with two uses:
   `gpu-client` system call class allows `BO_EXPORT_MAP` (0xc0104160), an
   ioctl on the client's own buffer that hands a map fd of that buffer and
   nothing else.
+- A map fd keeps no pages of its own, so passing one elsewhere pins nothing
+  past its owner (rdna2 module 71716a67):
+  - it reaches the pages through the BO fd's lease, which that fd empties when
+    it closes; a map fd mmapped after that gets `ENXIO`;
+  - only a process in the jail the BO is accounted to may mmap it (`EPERM`
+    elsewhere; a jail-less mint's map fd maps only outside every jail);
+  - a mapping keeps the pages and their charge until munmap, and dies with
+    its process, which dies before its jail.
+  `tests/si_export.c` checks both refusals. The app's root is its bundle under
+  a writable overlay, so an app can plant `direct-map` for itself; the
+  executor's one-shot jail has a fresh tmpfs upper that only the executor
+  writes, so its switch is its bundle's.
 - Both sides say once on stderr when the direct path is taken (the ICD:
   "direct map on"; the executor: "a map fd went to a client"), and once when
   they fall back, so a run with the switch on can prove it did not test the

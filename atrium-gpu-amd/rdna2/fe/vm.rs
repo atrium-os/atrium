@@ -230,6 +230,9 @@ pub struct BoFile {
     /// read-only mmap, no export.
     readonly: bool,
     binds: SxLock<[Option<Binding>; MAX_BIND]>,
+    /// An exportable BO's pages as its map fds see them; emptied when this
+    /// fd goes, so a map fd never keeps the pages longer than the BO's owner.
+    lease: Option<Arc<MapLease>>,
     /// An import's own object charge on the importer (the pages stay on the
     /// allocator's account); none for the allocating fd, whose pages carry it.
     _charge: Charge,
@@ -317,7 +320,11 @@ unsafe extern "C" fn bo_ioctl(
                 Ok(c) => c,
                 Err(e) => return e.as_c_type(),
             };
-            let map = Box::new(MapFile { pages: bf.pages.clone(), _charge: charge }, M_WAITOK);
+            let Some(lease) = bf.lease.clone() else { return EPERM.as_c_type() };
+            let map = Box::new(
+                MapFile { lease, jail: bf.pages._charge.account().map(|a| a.blame), _charge: charge },
+                M_WAITOK,
+            );
             match kfile::install(map, (bindings::FREAD | bindings::FWRITE) as c_int) {
                 Ok(fd) => {
                     a.out_map_fd = fd;
@@ -433,10 +440,27 @@ unsafe extern "C" fn share_mmap(
     unsafe { mmap_pages(&sf.pages, map, addr, size, prot, cap_maxprot & PROT_READ, flags, foff, td) }
 }
 
+/// An exportable BO's pages while its allocating fd is open.
+pub struct MapLease {
+    pages: SxLock<Option<Arc<Backing>>>,
+}
+
+// SAFETY: the pages are behind their lock and are shared plain memory.
+unsafe impl Send for MapLease {}
+unsafe impl Sync for MapLease {}
+
 /// A map fd (BO_EXPORT_MAP), for the owner's CPU mapping: mmap read and
 /// write, fstat. No ioctl, no export, no GPU binding.
+///
+/// It keeps no pages of its own: once the BO's fd is closed it maps nothing
+/// (ENXIO), so a map fd passed elsewhere can't hold memory past the owner.
+/// Only a process in the jail the BO is accounted to may map it (`jail`, the
+/// account's blame: a jail id, or a negative tag for a jail-less mint, which
+/// only a process outside every jail may map); a mapping ends with its
+/// process, which ends before its jail.
 pub struct MapFile {
-    pages: Arc<Backing>,
+    lease: Arc<MapLease>,
+    jail: Option<i32>,
     _charge: Charge,
 }
 
@@ -461,8 +485,18 @@ unsafe extern "C" fn map_mmap(
 ) -> c_int {
     // SAFETY: the file is a held MapFile, its f_data the boxed MapFile.
     let mf = unsafe { &*(*fp).f_data.cast::<MapFile>() };
-    // SAFETY: fo_mmap's own arguments, passed on.
-    unsafe { mmap_pages(&mf.pages, map, addr, size, prot, cap_maxprot & (PROT_READ | PROT_WRITE), flags, foff, td) }
+    if let Some(blame) = mf.jail {
+        // SAFETY: plain call on the current thread's credential.
+        let here = unsafe { sys::rdna2_fe_cur_jail() };
+        if here != blame.max(0) {
+            return EPERM.as_c_type();
+        }
+    }
+    let held = sx_xlock(&mf.lease.pages);
+    let Some(pages) = held.as_ref() else { return ENXIO.as_c_type() };
+    // SAFETY: fo_mmap's own arguments, passed on; the mapping takes its own
+    // reference to the pages before the lock is dropped.
+    unsafe { mmap_pages(pages, map, addr, size, prot, cap_maxprot & (PROT_READ | PROT_WRITE), flags, foff, td) }
 }
 
 /// BO_IMPORT_SHARE: a read-only BO fd for a share fd's pages, charged one
@@ -480,6 +514,7 @@ pub fn import_share_fd(dev: Dev, acct: Option<&Arc<Account>>, share_fd: c_int) -
             size: share.size,
             readonly: true,
             binds: SxLock::new([const { None }; MAX_BIND]),
+            lease: None,
             _charge: charge,
         },
         M_WAITOK,
@@ -491,6 +526,9 @@ pub fn import_share_fd(dev: Dev, acct: Option<&Arc<Account>>, share_fd: c_int) -
 
 impl Drop for BoFile {
     fn drop(&mut self) {
+        if let Some(l) = &self.lease {
+            sx_xlock(&l.pages).take();
+        }
         let mut b = sx_xlock(&self.binds);
         for slot in b.iter_mut() {
             if let Some(bind) = slot.take() {
@@ -669,6 +707,12 @@ pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32
         },
         M_WAITOK,
     );
+    let lease = pages.exportable.then(|| {
+        let l = Arc::new(MapLease { pages: SxLock::new(Some(pages.clone())) }, M_WAITOK);
+        // SAFETY: the lease lives in its Arc and never moves.
+        unsafe { sx_init(Pin::new_unchecked(&l.pages), c"rdna2map") };
+        l
+    });
     let bo = Box::new(
         BoFile {
             dev,
@@ -676,6 +720,7 @@ pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32
             size: npages as u64 * PAGE_SIZE,
             readonly: false,
             binds: SxLock::new([const { None }; MAX_BIND]),
+            lease,
             _charge: Charge::none(),
         },
         M_WAITOK,

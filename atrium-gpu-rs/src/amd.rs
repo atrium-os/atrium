@@ -2414,6 +2414,7 @@ pub struct DisplayEvents {
 /// `NOTE_HOTPLUG`), never on vblanks. Borrows the display's fd.
 pub struct EventWatch { kq: RawFd, notes: u32 }
 
+#[cfg(target_os = "freebsd")]
 impl EventWatch {
     pub fn new(dpy: &Display, notes: u32) -> io::Result<Self> {
         // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
@@ -2478,6 +2479,7 @@ impl Drop for EventWatch {
 /// of [`note_output`] bits). Borrows the display's fd.
 pub struct VblankWatch { kq: RawFd }
 
+#[cfg(target_os = "freebsd")]
 impl VblankWatch {
     pub fn new(dpy: &Display, outputs: u32) -> io::Result<Self> {
         // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
@@ -2532,6 +2534,7 @@ impl Drop for VblankWatch {
     }
 }
 
+#[cfg(target_os = "freebsd")]
 impl ResetWatch {
     pub fn new(dpy: &Display) -> io::Result<Self> {
         // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
