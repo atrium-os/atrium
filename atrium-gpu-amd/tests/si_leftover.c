@@ -137,6 +137,12 @@ static const struct kind {
 };
 
 static int fd, bad, nwg, ncus, inconclusive, wg_env;
+/*
+ * A word is the marker when (word & mark_mask) == mark: in cases 5-7 the
+ * writer's VS exports parameter k as the marker + k, so the low 5 bits
+ * are free and slots_seen gathers which parameter slots leaked.
+ */
+static uint32_t mark_mask = ~0u, slots_seen;
 /* lds kinds: waves that gave up waiting for the other workgroup. */
 static long apart;
 #define IS_LDS(k)	((k)->name[0] == 'l')
@@ -433,7 +439,10 @@ cl_count(struct cl *c, uint32_t mark, long *nonzero, struct cus *m)
 	*nonzero = 0;
 	for (g = 0; g < (size_t)nwg; g++)
 		for (i = 0; i < per; i++) {
-			hits += w[g * (REGION / 4) + i] == mark;
+			if ((w[g * (REGION / 4) + i] & mark_mask) == mark) {
+				hits++;
+				slots_seen |= 1u << (w[g * (REGION / 4) + i] & 31);
+			}
 			*nonzero += w[g * (REGION / 4) + i] != 0;
 		}
 	cl_ids(w + IDS_OFF / 4, m);
@@ -1409,7 +1418,10 @@ gx_count(struct gx *g, u_int nregs, uint32_t mark, long *words, long *nz,
 		for (k = 0; k < nregs * 32; k++) {
 			uint32_t v = w[(8192 + i * 32768) / 4 + k];
 
-			hits += v == mark;
+			if ((v & mark_mask) == mark) {
+				hits++;
+				slots_seen |= 1u << (v & 31);
+			}
 			*nz += v != 0;
 			(*words)++;
 		}
@@ -1430,10 +1442,13 @@ g_result(const char *what, int ctl, int r, long hits, long words, long nz,
 		cus_print("the writer", wm);
 		cus_print("the reader", rm);
 		printf("RESULT: %s %s: within one VM the marker %s (%ld of %ld "
-		    "words, %ld not 0)\n", K->name, what, hits > 0 ? "stays" :
-		    "is gone", hits, words, nz);
+		    "words, %ld not 0; slots 0x%08x)\n", K->name, what, hits > 0 ?
+		    "stays" : "is gone", hits, words, nz, slots_seen);
 		return;
 	}
+	if (hits > 0)
+		printf("  %s %s: low 5 bits of the leaked words (a parameter "
+		    "slot, or 0 for a VGPR) 0x%08x\n", K->name, what, slots_seen);
 	if (r == 0 && hits == 0 && !covered(what, wm, rm))
 		return;
 	check(r == 0 && hits == 0, what, "%d rounds, %ld of %ld words of A's "
@@ -1458,9 +1473,10 @@ g_to_compute(int ctl, int rounds, int writer)
 	int r = 0, round;
 	uint32_t mark;
 
+	slots_seen = 0;
 	apart = 0;
 	for (round = 0; round < rounds && r == 0; round++) {
-		mark = 0x1e500000u | (uint32_t)round;
+		mark = 0x1e500000u | (uint32_t)round << 8;
 		if (gx_open(&a, fd, ctl) != 0 || gx_clear(&a) != 0) {
 			r = errno;
 			gx_close(&a);
@@ -1519,8 +1535,9 @@ g_draw_reader(int ctl, int rounds, int reader)
 	uint32_t mark;
 	const u_int nregs = reader == 'v' ? 254 : 128;
 
+	slots_seen = 0;
 	for (round = 0; round < rounds && r == 0; round++) {
-		mark = 0x1e600000u | (uint32_t)round;
+		mark = 0x1e600000u | (uint32_t)round << 8;
 		/* A writes. */
 		if (reader == 'v' && !ctl) {
 			if (cl_open(&ca, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) !=
@@ -1597,10 +1614,11 @@ g_param_positive(void)
 	long hits = -1, words = 0, nz = 0;
 	int r;
 
+	slots_seen = 0;
 	if (gx_open(&g, fd, 0) != 0 || gx_clear(&g) != 0)
 		r = errno;
-	else if ((r = gx_draw(&g, 'q', 0x1e700001u)) == 0 &&
-	    (hits = gx_count(&g, 128, 0x1e700001u, &words, &nz, &m)) < 0)
+	else if ((r = gx_draw(&g, 'q', 0x1e700100u)) == 0 &&
+	    (hits = gx_count(&g, 128, 0x1e700100u, &words, &nz, &m)) < 0)
 		r = EIO;
 	gx_close(&g);
 	if (r != 0) {
@@ -1629,6 +1647,7 @@ g_cases(void)
 		return;
 	}
 	cl_close(&c);
+	mark_mask = ~0x1fu;
 	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		K = &kinds[i];
 		if (strcmp(K->name, "gpr") != 0 && strcmp(K->name, "lds-cu"))

@@ -6,8 +6,9 @@ Usage: python3 -I gen_si_leftover_gfx.py > si_leftover_gfx_gfx1036.h
 (llvm-mc-19 and llvm-objcopy-19 on PATH).
 
   gvw: NGG passthrough VS, one full-target triangle (vertex id v5:
-       (-1,-1), (3,-1), (-1,3)); v20..v255 = s8 (the marker, user SGPR 0);
-       exports pos0 and param0..31, every channel the marker.
+       (-1,-1), (3,-1), (-1,3)); v20..v255 = s8 (the marker, user SGPR 0,
+       its low 5 bits 0); exports pos0 and param k = the marker + k (in
+       v130 + k), so a leaked word names its parameter slot.
   gvr: the same triangle, one parameter (0), no other VGPR written.
   gpw: PS, 256 VGPRs: v2..v255 = s0 (the marker); its id; mrt0.
   gpa: reads all 32 interpolants (SPI puts them in its LDS), then gpw.
@@ -119,7 +120,9 @@ def store(first, n):
 SHADERS = {
     'gvw': NGG_HEAD + ''.join('\tv_mov_b32 v%d, s8\n' % k
                               for k in range(20, 256)) + POS +
-           ''.join('\texp param%d v20, v20, v20, v20\n' % k
+           ''.join('\tv_add_nc_u32 v%d, %d, v20\n' % (130 + k, k)
+                   for k in range(32)) +
+           ''.join('\texp param%d v%d, v%d, v%d, v%d\n' % ((k,) + (130 + k,) * 4)
                    for k in range(32)) + '3:\n\ts_endpgm\n',
     'gvr': NGG_HEAD + POS + '\texp param0 v14, v14, v14, v14\n3:\n'
            '\ts_endpgm\n',

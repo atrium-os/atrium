@@ -383,31 +383,6 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
  */
 #define PRIV_CANARY	0x0051		/* GC segment 0 */
 
-/*
- * Sharing the graphics queue between clients (rdna2_fe.c, virtual
- * queues), root only. Changes only while no client has a graphics queue:
- * EBUSY otherwise.
- */
-static int
-gfx_share_sysctl(SYSCTL_HANDLER_ARGS)
-{
-	struct rdna2_softc *sc = arg1;
-	int v, err;
-
-	v = sc->gq_share;
-	if ((err = sysctl_handle_int(oidp, &v, 0, req)) != 0 ||
-	    req->newptr == NULL)
-		return (err);
-	mtx_lock(&sc->hq_mtx);
-	if ((v != 0) != sc->gq_share && (sc->gq_owner != NULL ||
-	    sc->gq_users != 0 || sc->gq_making))
-		err = EBUSY;
-	else
-		sc->gq_share = v != 0;
-	mtx_unlock(&sc->hq_mtx);
-	return (err);
-}
-
 static int
 priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -640,11 +615,12 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
 	    "live client shader queues of the owner holding the device");
-	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	/* Read-only: kenv hw.atrium_rdna2.gfx_share at attach, until tested. */
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "gfx_share", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
-	    gfx_share_sysctl, "I", "1: client graphics queues share one "
-	    "kernel ring (off by default; changes only with none open)");
+	    "gfx_share", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->gq_share, 0,
+	    "1: client graphics queues share one kernel ring (off by default; "
+	    "kenv hw.atrium_rdna2.gfx_share at attach only, untested)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,

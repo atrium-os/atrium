@@ -143,8 +143,8 @@ struct rdna2_softc {
 	struct rdna2_hq		*gq_owner;
 	bool			gq_bad;
 	/*
-	 * Sharing (kenv hw.atrium_rdna2.gfx_share, sysctl gfx_share; off by
-	 * default): client graphics queues are virtual queues on one kernel
+	 * Sharing (kenv hw.atrium_rdna2.gfx_share at attach only, read-only
+	 * sysctl gfx_share; off by default, untested): client graphics queues are virtual queues on one kernel
 	 * ring, gq_ring, made for the first and stopped after the last
 	 * (gq_users); gq_making while it is made. hq_mtx.
 	 */
