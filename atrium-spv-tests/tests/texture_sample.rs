@@ -94,6 +94,7 @@ fn interpreter_bilinear_centre_of_rgbw_checker() {
         data, width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
         sampler: SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Linear as u32,
             min_filter: FilterMode::Linear as u32,
             wrap_s: WrapMode::ClampToEdge as u32,

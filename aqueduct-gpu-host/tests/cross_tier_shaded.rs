@@ -258,6 +258,7 @@ fn moltenvk_agrees_with_the_interpreter_oracle_on_a_texture_shader() {
         set: 0, binding: 0, data: pixels, width: 2, height: 2, stride_bytes: 8,
         format: 0, // Rgba8Unorm
         sampler: atrium_spv_runtime::SamplerDesc {
+            mip_linear: 0,
             mag_filter: 1, min_filter: 1, // Linear
             wrap_s: 0, wrap_t: 0,         // ClampToEdge
             compare_enable: 0, compare_op: 0,

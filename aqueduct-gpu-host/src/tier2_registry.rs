@@ -4637,6 +4637,7 @@ mod srgb_tests {
             slice_bytes: 0,
         };
         let samp = atrium_spv_runtime::SamplerDesc {
+            mip_linear: 0,
             mag_filter: 0,
             min_filter: 0,
             wrap_s: 0,

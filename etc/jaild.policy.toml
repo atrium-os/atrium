@@ -1434,9 +1434,16 @@ sockopts = [
 # (hospes.md §13 R1). The call can only take system calls away from its
 # caller, so any signed manifest may ask for the class and no consent is
 # needed. No fork: one launch is one process.
+# shm_unlink: the engine backs a Windows named object (a file mapping, an
+# event) with a named shared memory object and removes the name when the last
+# handle closes; one program alone does this too (AkelPad, at start). The
+# kernel keeps such names under the jail's own path, so the call reaches no
+# other jail's (scripts/peregrinus-spawn-vm-check.sh asserts it); without it
+# every name stays until reboot (the base class can make them and cannot
+# remove them).
 [sysfil.profiles.windows]
 include  = ["app"]
-syscalls = ["systrap"]
+syscalls = ["systrap", "shm_unlink"]
 
 # A Windows program that starts other programs (CreateProcess), each a new
 # process of the same launcher in the same jail (peregrinus.md §10.11,
@@ -1444,14 +1451,9 @@ syscalls = ["systrap"]
 # the jail (need:memory_limit) no larger than [sysfil_class_limits] allows,
 # and jaild sets the jail's maxproc from the same row. portcullisd asks the
 # person first ("Start other programs from its own folder").
-# shm_unlink: two processes share a Windows named object (a file mapping, an
-# event) through a named shared memory object, and whoever closes it last
-# removes the name. The kernel keeps such names under the jail's own path,
-# so the call reaches no other jail's; without it every name stays until
-# reboot (the base class can make them and cannot remove them).
 [sysfil.profiles.windows-spawn]
 include  = ["windows", "need:memory_limit"]
-syscalls = ["fork", "vfork", "rfork", "wait4", "wait6", "shm_unlink"]
+syscalls = ["fork", "vfork", "rfork", "wait4", "wait6"]
 
 # The shell and what it runs. rfork: posix_spawn(3) is rfork(RFSPAWN)
 # (cc runs its compiler and linker that way; M0 gate).
