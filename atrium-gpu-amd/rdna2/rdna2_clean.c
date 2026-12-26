@@ -156,25 +156,40 @@ clean_shape(struct rdna2_softc *sc)
 	return (EIO);
 }
 
-/* The code pages, made and mapped on first use, kept until detach. */
+/*
+ * The code pages, made and mapped on first use, kept until detach. The
+ * GART is flushed after they are mapped: a translation the hubs cached
+ * for these addresses before (an earlier attach's pages, freed since)
+ * would send the cleaner's fetches and counters elsewhere, and its waves
+ * would never see each other arrive. All or nothing: on an error no page
+ * is kept, so the next clean maps them again.
+ */
 static int
 clean_code(struct rdna2_softc *sc)
 {
-	int err, i;
+	int err = 0, i;
 
-	if (sc->clean_page[0] != NULL)
+	if (sc->clean_page[2] != NULL)
 		return (0);
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 3 && err == 0; i++) {
 		sc->clean_page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF,
 		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
-		if ((err = rdna2_gart_map(sc, CLEAN_CODE_GART + i * PAGE_SIZE,
-		    vtophys(sc->clean_page[i]))) != 0)
-			return (err);
+		err = rdna2_gart_map(sc, CLEAN_CODE_GART + i * PAGE_SIZE,
+		    vtophys(sc->clean_page[i]));
 	}
-	memcpy(sc->clean_page[0], clean_vgpr_lds, sizeof(clean_vgpr_lds));
-	memcpy(sc->clean_page[1], clean_sgpr, sizeof(clean_sgpr));
-	wmb();
-	return (0);
+	if (err == 0) {
+		memcpy(sc->clean_page[0], clean_vgpr_lds,
+		    sizeof(clean_vgpr_lds));
+		memcpy(sc->clean_page[1], clean_sgpr, sizeof(clean_sgpr));
+		wmb();
+		err = rdna2_gart_flush(sc);
+	}
+	if (err != 0) {
+		device_printf(sc->dev, "clean: its pages were not mapped (%d)\n",
+		    err);
+		rdna2_clean_free(sc);
+	}
+	return (err);
 }
 
 /*
@@ -329,6 +344,9 @@ rdna2_clean_free(struct rdna2_softc *sc)
 
 	for (i = 0; i < 3; i++)
 		if (sc->clean_page[i] != NULL) {
+			/* The GART no longer names a page given back. */
+			(void)rdna2_gart_map(sc, CLEAN_CODE_GART + i * PAGE_SIZE,
+			    sc->dummy_pa);
 			contigfree(sc->clean_page[i], PAGE_SIZE, M_DEVBUF);
 			sc->clean_page[i] = NULL;
 		}
