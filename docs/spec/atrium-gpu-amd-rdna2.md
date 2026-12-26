@@ -2053,3 +2053,34 @@ then one line saying the rest go unreported.
   depth fault. A jailed executor gets no environment from the broker, so
   the switch doesn't reach it there; if bisecting a shipped system needs
   that, it can become a broker option.
+- **Left for later (no plan yet, 2026-12-26).** None of these is scheduled;
+  each is picked up when a workload needs it. An image that doesn't qualify
+  renders without HTILE, so none of them is a correctness gap.
+  - *More images*: depth with stencil (D24S8, D32S8), more than one mip,
+    array layers (cube captures, shadow cascades), more than one sample, and
+    depth images with transfer, storage or host usage. Ludus's shadow map
+    and main depth qualify today.
+  - *Other chips*: gfx1036 only. The R9700 (RDNA4) path has no HTILE, and
+    any other chip needs the kernel's GL2 invalidate (`FEAT_CACHE_ISOLATED`)
+    first.
+  - *Decompress*: `DepthHtile::decompress` is built but unused. It is needed
+    once an image with HTILE can reach a reader that doesn't know HTILE
+    (a copy, storage or host access).
+  - *The switch in a jail*: `ATRIUM_RDNA2_HTILE=0` doesn't reach a jailed
+    executor; make it a broker option if a shipped system needs bisecting.
+  - *Case 7's control*: the part-clear pre-submit is still unproven by a
+    test (see "Part clears" and "Check").
+  - *Accepted, not to change*: a reset mid-pass leaving one client's depth
+    wrong until its next clear (see "Accepted").
+  - *Next instead*: colour compression (DCC, RB+) for the W3 fill-rate gap
+    (3.9x behind RADV, see the W1-W5 table) is the larger gain and comes
+    before extending HTILE.
+  - *The Ludus gate's own gaps*, found in the HTILE runs on girivs-ubuntu
+    (igpu-24 to igpu-28, 2026-12-25):
+    `scripts/ludus-jail-gate.sh` copies the broker log before the big play,
+    so that play's executor stderr is lost. Game b's device bytes at open
+    once read 0 (igpu-26), likely a race in when the reading is taken. The
+    reset play's frame-us sample is capped at 4096. The reset check fails
+    when the play ends before the probe (a 1024 shadow map, igpu-25). The
+    ICD offers no `HOST_CACHED` memory type, so the 1080p read-back
+    (about 28 ms a frame) has no cached memory to read from.
