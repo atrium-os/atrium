@@ -1911,15 +1911,25 @@ Limits of this step, on purpose:
   give a layer some joints only, no root motion. A game that wants them
   sets layers and joints itself.
 - Clips are not compressed: 16 or 20 bytes a key.
-- No guest run has played a clip yet. The yard has a figure for it: the
-  fixture written with `--figure` adds a waver, a reed of three joints
-  swayed by a looping clip, which the yard plays whenever its level has
-  one (it reads the clip from its bundle's assets and prints `waver 1`
-  and the joints it sent). On the host a play of 300 steps sends 600
-  joints, 96 bytes a drawn frame to the device, and no placement the
-  plain yard does not send. The iGPU gate takes `LUDUS_BIG_FIGURE=1`
-  with `LUDUS_BIG_PLAY` and then counts one more check, that the waver
-  swayed on the GPU; that has not been run.
+- The yard has a figure for guest runs: the fixture written with
+  `--figure` adds a waver, a reed of three joints swayed by a looping
+  clip, which the yard plays whenever its level has one (it reads the
+  clip from its bundle's assets and prints `waver 1` and the joints it
+  sent). On the host a play of 300 steps sends 600 joints, 96 bytes a
+  drawn frame to the device, and no placement the plain yard does not
+  send.
+
+On the iGPU through our own driver (guest run igpu-30, 2026-12-26,
+commit `b6c1488`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`,
+direct host mapping on): the jailed gate passed, 13 host and 54 guest
+checks, with `LUDUS_BIG_FIGURE=1` beside the pile of 500 crates in the
+big play at 1920 by 1080. It is the first run of a skin and of a cooked
+clip on the GPU: the waver swayed for the play's 600 steps, 1,200
+joints sent, 601 commits, every one shown, exit 0. Frames in that play
+had a median of 23.0 ms (drawing 11.4, showing 11.6), where igpu-29's
+same play without the waver and with the mapping off had 50.2 ms. That
+is one play each, so it says the mapping matters and is not a
+measurement.
 
 ## 10. Where it will not work
 
