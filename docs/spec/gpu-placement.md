@@ -291,6 +291,39 @@ person may quit the app themselves. A reservation may carry a deadline
 after which the person is asked again, never one after which the app is
 stopped.
 
+### 6.4 The CPU executor as a bridge
+
+The CPU executor is a third place a session can run, and every move in
+§6.3 works to and from it the same way. It can hide the waits a GPU makes:
+
+- **A launch while the GPU sleeps.** A relocatable session placed on a
+  sleeping GPU starts on the CPU executor at once, while the GPU wakes
+  (tens to hundreds of milliseconds); the broker moves it to the GPU when
+  the GPU is up and the session's pipelines are compiled for it. The person
+  sees the app at once rather than after the wake.
+- **A move that would otherwise be put off** (the dirty set too large, a
+  pipeline still compiling) can switch to the CPU executor first and on to
+  the target later.
+- **A shorter sleep timer.** If wakes are hidden this way, the deep-sleep
+  delay can be shorter, which is where the energy is.
+
+Limits:
+
+- Only for light sessions: desktop-sized frames of UI, a browser page,
+  video. The broker measures each session's GPU time per frame and uses
+  the bridge only when the CPU executor would hold the frame rate; a
+  game never bridges.
+- A session that may bridge is offered only the features the CPU executor
+  has as well (the feature set of a relocatable session is already the
+  intersection of where it may run).
+- The CPU executor must give the same picture the GPU would, within
+  Vulkan's precision rules; output that differs visibly when it switches
+  is a bug in one of them, found by the same comparison the conformance
+  sweeps run.
+- It costs CPU time and energy while it bridges; the broker logs every
+  bridge and its length, and the bridge is off until a measurement shows
+  that the wake it hides is worth that.
+
 ## 7. Compiling at install time
 
 Shaders are compiled for a GPU model by a compiler version; neither changes
