@@ -2101,6 +2101,11 @@ Limits of this step, on purpose:
   particles draws took 2.75, 2.50 and 2.47 ms on the guest, and the
   1080p play with 500 crates, the waver, the fountain and the toon ball
   showed every frame (median 25.2 ms a frame, one run).
+- Owed: choosing what a full scene draws costs about 2.5 ms for 64,000
+  live particles, over the 2 ms asked of it. It is the worst case, and
+  about 3 ms of the host's 4.7 is the formula itself run for every live
+  particle. The follow-up is to leave out particles outside the view
+  before any are ranked, and to rank only as far as the budget reaches.
 - **Open from that run: batches on the iGPU.** The one failed check is
   the `reference` file, 14 of 16: the two batch tests. In the frame of
   10,000 crates 885 pixels show the wall where a crate should be, in
