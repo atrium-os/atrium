@@ -40,10 +40,11 @@ end faults", 9 "B reads none of A's words".
   translation, but it is not settled while the control fails.
 - **Dummy page:** compute stores (stages 2, 3, 9) and an SDMA fill (8b) to
   unmapped VAs all faulted and wrote nothing there, and next24's handovers
-  found nothing either. So far the channel may not exist on this chip for
-  compute and copy writes: faulting writes look dropped, and only reads see
-  the default page. Draw (CB/DB) and CP writes are untried. Rating: LOW,
-  unproven (the reviewer to confirm).
+  found nothing either. The finding covers only the two writers tried, a
+  compute store and an SDMA fill: for them, faulting writes looked dropped.
+  It says nothing of draw (CB/DB) or CP writes, which are untried, and the
+  check of the page itself had no positive control in this run (next26
+  plants a word to give it one). Rating: LOW, unproven.
 
 ## What passed
 
