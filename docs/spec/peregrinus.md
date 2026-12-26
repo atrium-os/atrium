@@ -1,6 +1,6 @@
 # Peregrinus — Windows & Linux Foreign-App Runtime on Atrium
 
-Status: proposed design specification (2026-12-06)
+Status: proposed design specification (2026-12-06); **revision 2 accepted 2026-12-26** (Shankar; §10). Where §10 and an earlier section differ, §10 wins.
 
 Applies to:
 - Atrium integration layer (`~/src/bsd/peregrinus/`): `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-input`, `peregrinus-bridge`, `peregrinus-runtime` (`libperegrinus.so.1`), `peregrinus-launch`, `peregrinus-pack`, `peregrinus-wrap`
@@ -51,7 +51,7 @@ Atrium targets both `aarch64` (primary) and `x86_64` (`amd64`, port in progress)
 | **`aarch64`** | **Linux x86-64 (ELF)** | `vaahana-x86-user` (`vaahana-codegen-arm64`) + `rt/syscall_freebsd.rs` + `wayland_shim` | **P1 target.** Dynamic binary translation + in-process Linux-to-FreeBSD/Atrium syscall translator; GUI via Wayland -> `FEN1`. |
 | **`aarch64`** | **Linux arm64 (ELF)** | Future `rt/arm64-linux` (`svc 0` `SIGSYS`/trap rewrite -> `rt/syscall_freebsd.rs`) | Low priority; requires replacing Linux `svc 0` (e.g. `SYS_PROCCTL`/trap or static `svc` binary rewrite) with Atrium syscalls. |
 | **`amd64`** | **Windows x86-64 (PE32+)** | **Same-ISA host PE loader + SEH/`GS:` TEB shim + `rt/win/*`** | **P0/P1 parity target.** No cross-ISA JIT needed; trap `syscall`/exceptions, maintain guest `GS:` TEB via `amd64_set_gsbase` (`sysarch`), reuse `rt/win/*` unchanged. |
-| **`amd64`** | **Linux x86-64 (ELF)** | Same-ISA `iced-x86` `syscall`-rewrite JIT -> `rt/syscall_freebsd.rs` (or `vaahana-x86-sys::soft`) | Rewrites raw `syscall` instructions to safe trampoline calls into `rt/syscall_freebsd.rs` (mirrors `vaahana-x86-sys::soft` pattern; W^X `SHM_ANON`). |
+| **`amd64`** | **Linux x86-64 (ELF)** | Native execution; raw `syscall` instructions trap to the runtime through the Hospes K1 `procctl` hook (§10.4) -> `rt/syscall_freebsd.rs` | Revision 2: no instruction rewriting. Only for programs that pass; Linux apps in general use the VM lane (§10.2). |
 | `amd64` / `aarch64` | 32-bit x86 (`PE32` / `i386` ELF) | Deferred (`WOW64`-style thunk or deferred) | Not in V0–V3; `COMPAT_FREEBSD32` remains disabled in the kernel. |
 
 > **Key boundary:** Unlike macOS/Linux, `vaahana-x86-user` currently compiles only for `aarch64` hosts because `vaahana-x86` links `vaahana-codegen-arm64`. Porting the runtime cleanly means factoring `rt/win/*` and `rt/syscall*` behind a `GuestMemory + HostContext` trait so `arm64` JIT (`vaahana-codegen-arm64`) and `amd64` direct/rewrite execution share identical Win32, Linux, `FEN1`, and Fresco logic.
@@ -337,3 +337,123 @@ In the baseline Day-1 layout (§3), `peregrinus-bridge` and Vaahana's translator
 4. **W^X Strategy on FreeBSD (`kern.elf64.allow_wx=0`):** Use **dual-mapped `shm_open(SHM_ANON)`** (`RW` emit view + `RX` execution view, closing `fd` immediately)—zero `mprotect` syscall per JIT block patch, fully compliant with `MAP_WXORX`.
 5. **Fresco Pixel Ingestion:** Ship **Day-1 (V1) with zero `frescod` changes** using **Path A** (`OP_SLOT_SET` + `OP_SLOT_UPDATE_REGION` + `OP_WINDOW_PRESENT_DAMAGE`, tiling `> 16 MiB` frames into `<= 16 MiB` horizontal bands), deferring zero-copy `OP_SLOT_SET_SHM` to Phase 2 / V3.
 6. **Licensing & USB Hygiene:** Zero GPL/LGPL/OFL font embedding (strip/disable `vaahana-x86-user/fonts/` OFL-1.1 Liberation TTFs and resolve from Atrium's read-only `/usr/share/fonts`), and always build `vaahana-usb` with **`--no-default-features`** (`scripts/licence-audit.py` clean across every `peregrinus/` crate).
+
+---
+
+## 10. Revision 2 (accepted 2026-12-26)
+
+From the study [2026-12-26-vaahana-in-atrium.md](../reviews/2026-12-26-vaahana-in-atrium.md),
+whose decisions D1 to D9 Shankar accepted with one change (no X11). That study has the
+reasoning; this section is the design that results.
+
+### 10.1 The security rule and its invariants
+
+The jail is the boundary. The runtime, the translator, the C shims and the guest are all
+on the app's side of it and are never trusted. A foreign app that has taken over its
+runtime must be able to do exactly what a hostile native app with the same `atrium.toml`
+can do. The gate checks each of these:
+
+| # | Invariant |
+| --- | --- |
+| I1 | The runtime's process holds only what the manifest granted. |
+| I2 | No policy lives in `peregrinus-bridge`. Every rule it applies (clipboard activation, link validation, texture budgets, picked files only) is enforced again by the owning service. §3.3 and §7.3 describe convenience, not the guard. |
+| I3 | No code in portcullisd or jaild exists for foreign apps. |
+| I4 | Nothing writable is shared between two apps or two personas: translation caches, VM snapshots and warm VM pools are per app and per persona, or off. |
+| I5 | Everything the app leaves at rest (overlay, translation cache, a VM's profile folder, any VM memory snapshot) is in the persona's key group or in memory only. |
+| I6 | No kernel code is reachable only because an app is foreign. The one exception is `vmm.ko`, reachable only from jails named in `[vmm]`. |
+
+A request to loosen `kern.elf64.allow_wx`, to widen the `app` sysfil profile, or to give
+any part of the runtime authority of its own is refused, not weighed.
+
+### 10.2 Two lanes, fixed per bundle
+
+`peregrinus.toml` gains `lane = "jail" | "vm"`. The packager (or `peregrinus-wrap`) sets
+it. The runtime never guesses and never falls back from one lane to the other.
+
+| Guest | Lane | Engine |
+| --- | --- | --- |
+| Windows x86-64 | jail | Vaahana's Win32 runtime: native on x86-64, translated on arm64 |
+| Linux, command-line and simple programs that pass | jail | Vaahana's Linux layer over FreeBSD calls |
+| Linux, everything else (Electron, toolkit desktops, anything with its own sandbox) | vm | a real Linux kernel in a micro-VM |
+| Plain FreeBSD, same processor | jail | none (§10.5) |
+
+`target` gains `"freebsd"`. The 2026-11-07 decision (Linux apps in a micro-VM) stays the
+default for Linux; the in-jail Linux layer is an optimisation, never a promise.
+
+### 10.3 Host order
+
+x86-64 FreeBSD is the first host, arm64 the second. This reverses §2 and §8: V3 ("amd64
+host parity") becomes the first step, and it is a port of Vaahana's existing native mode
+(`rt/native/`, today x86-64 Linux only) to FreeBSD, not a new loader. The Vaahana pin moves
+from `31d6c3b` to a current commit behind the gate.
+
+### 10.4 System calls in the native lane
+
+On x86-64 the guest's code runs untranslated, so its own `syscall` instructions would
+reach the FreeBSD kernel with foreign numbers. The Hospes K1 `procctl` hook
+([hospes.md](hospes.md), step K1) delivers `SIGSYS` for a `syscall` made from registered
+address ranges. Peregrinus registers every range that holds guest code, so only the
+runtime's own text makes system calls. A Windows guest's raw call gets
+`STATUS_NOT_IMPLEMENTED`, as in the translated lane; a Linux guest's call is served by
+`rt/syscall_freebsd.rs`. No instruction is rewritten. If the hook needs to become
+"everything outside these ranges traps" to cover code the guest maps later, that is one
+generic kernel change reviewed like sysfil, not a Peregrinus feature.
+
+A guest page that is asked to be writable and executable is given one of the two at a
+time and flipped on faults.
+
+### 10.5 Plain FreeBSD apps
+
+- Command-line programs run in workspaces as they do today ([homes.md](homes.md) §5).
+- Graphical programs are **Wayland only**. Vaahana's Wayland-to-Fenestra shim runs as a
+  process in the app's jail and feeds `peregrinus-bridge`. **No X11 and no Xwayland**
+  (Shankar 2026-12-26: not unless there is a compelling reason).
+- The FreeBSD userland the app needs is a user-installed Opifex layer, never in base.
+- System V IPC, 32-bit compatibility and setuid stay off. Programs that need them do
+  not run.
+
+### 10.6 The VM lane
+
+- The monitor (`vaahana user`) is the bundle's entry program, in a jail named in
+  `[vmm]`, in capability mode after start. `allow.vmm_ppt` is never granted.
+- Devices: console, filesystem share, entropy. Network only when the manifest has it;
+  the monitor's user-mode network stack then runs inside the jail's own vnet, so the
+  app's pf rules apply unchanged.
+- Only descriptors that came from Scrinium or from picked workspaces
+  ([pons.md](pons.md)) are exported to the guest.
+- The guest's Wayland shim feeds `peregrinus-bridge`. Vaahana's own viewer is not used;
+  forum-wm draws the chrome.
+- One VM per app per persona. No warm pool across apps. Snapshots follow I5.
+- The guest kernel and userland are a user-installed image, fetched and verified by
+  Opifex on first use. Atrium never ships a Linux kernel.
+- Needed in Vaahana: the x86-64 bhyve backend for micro-VMs.
+
+### 10.7 Opening a foreign file
+
+Opening an `.exe`, an AppImage or a FreeBSD package from Files hands it to
+`peregrinus-wrap` (§7.4). It is never run in place. One consent sheet names the program,
+says it is a foreign app and offers the grants; the default is a window and the app's own
+storage, with no network, files or sound. The result is an ordinary installed app signed
+with the device's local key. Each step has a command-line form.
+
+### 10.8 Windows, 3D and secrets
+
+- Every foreign window carries a visible mark in the chrome forum-wm draws. Consent
+  sheets are always separate system windows.
+- Foreign 3D goes through Atrium's own Vulkan driver with the ordinary `gpu` grant, where
+  the client is already assumed hostile. No Mesa and no Venus in base. It starts when
+  the driver reports the features DXVK and Vaahana's Direct3D 12 layer need. This
+  replaces V4.
+- A foreign app's credential store (DPAPI, credential manager, Secret Service) lives in
+  its overlay for now. An Arca-backed per-app store is later work.
+
+### 10.9 Order of work
+
+| Step | Deliverable | Gate |
+| --- | --- | --- |
+| R1 | `rt/native/` and the Win32 shims on FreeBSD x86-64; pin moved; `libperegrinus.so.1` for amd64 | builds; Vaahana's Windows test programs pass on a FreeBSD amd64 guest |
+| R2 | The trap hook wired for guest code ranges (§10.4) | a test program's raw `syscall` gets `STATUS_NOT_IMPLEMENTED` with `sysfil.denied` unchanged |
+| R3 | Real programs in an enforcing jail: 7-Zip's `7z.exe`, then one window program (Notepad++ or SumatraPDF) | `scripts/peregrinus-vm-gate.sh` with those and one check per invariant I1 to I6 |
+| R4 | `lane` and `target = "freebsd"` in `peregrinus-manifest`; the Wayland shim in a jail | one FreeBSD Wayland program in a window |
+| R5 | The VM lane (§10.6) | one Linux graphical app in a micro-VM on bhyve |
+| R6 | The foreign mark, the open-a-file flow (§10.7) | end to end from Files |

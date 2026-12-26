@@ -1,7 +1,9 @@
 # Vaahana inside Atrium: running Windows, Linux and plain FreeBSD apps
 
-Status: study with a verdict and open decisions (2026-12-26). Nothing here is built by
-this study. Asked by Shankar: can Vaahana, or a flavour of it, be part of Atrium so that
+Status: **accepted 2026-12-26** (Shankar: "we don't support X11 unless there is a compelling
+reason to. Other than that, agreed with all recommendations"). D1 to D9 of §7 stand as
+recommended, with D8 changed: no X11, so no Xwayland. Nothing here is built by this study;
+[peregrinus.md](../spec/peregrinus.md) revision 2 carries the design forward. Asked by Shankar: can Vaahana, or a flavour of it, be part of Atrium so that
 Windows, Linux and plain FreeBSD apps run transparently; is that secure; does it fit
 Atrium's philosophy.
 
@@ -195,8 +197,8 @@ packaging and bridging job:
   §5): a jail with a FreeBSD userland where `pkg` runs.
 - **Graphical programs** need a display protocol. Vaahana's Wayland-to-Fenestra shim
   (today inside its VM agent) can run as a small process in the app's jail and feed the
-  same bridge. X11 programs would need Xwayland as user-installed payload (MIT, but a
-  large C parser; inside the app's jail only).
+  same bridge. **X11 programs are not supported** (Shankar 2026-12-26: no X11 unless
+  there is a compelling reason), so there is no Xwayland, in base or as payload.
 - **A FreeBSD userland as the jail's root**, installed by the person through Opifex
   as a layer, not shipped in base (GTK and Qt are LGPL).
 - **Kernel features Atrium removed on purpose** stay removed: System V IPC, 32-bit
@@ -270,9 +272,9 @@ its own (a shared cache, a system-wide helper, a line in portcullisd) the argume
    bridge for an unpicked path, a clipboard read with no gesture, a second app's cache).
 7. **Correct Vaahana's Tier 2 sentence** about raw system calls.
 
-## 7. Decisions for Shankar
+## 7. Decisions (accepted 2026-12-26)
 
-Each has a recommendation.
+All accepted as recommended, D8 as changed by Shankar.
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
@@ -283,7 +285,7 @@ Each has a recommendation.
 | D5 | Opening a foreign file wraps it into an app with a consent sheet; never run in place; defaults are window and own storage only | yes |
 | D6 | Linux guest images and FreeBSD userlands are user-installed through Opifex, never in base | yes (licence policy requires it) |
 | D7 | Foreign 3D goes through Atrium's own Vulkan driver with the normal `gpu` grant; no Mesa or Venus in base; starts when the driver has the features DXVK and the D3D12 layer need | yes |
-| D8 | FreeBSD graphical apps: Wayland programs first; Xwayland later as user-installed payload; System V IPC stays off | yes |
+| D8 | FreeBSD graphical apps: Wayland programs only. No X11 and no Xwayland unless a compelling reason appears (Shankar's change). System V IPC stays off | accepted as changed |
 | D9 | Foreign windows carry a visible mark in the server-side chrome | yes |
 
 ## 8. First step if the decisions are accepted
