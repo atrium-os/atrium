@@ -56,6 +56,67 @@ layout(set = 3, binding = 0) uniform Own {
 // The colour the surface sends to the eye.
 vec3 surface(Surface s, vec4 own[4]);
 #endif
+#ifdef FINISH
+// A finish (docs/spec/ludus.md §9.24): the surface of
+// `fresco_3d::shade::Matter`, whose two functions the two below repeat.
+// Its four further textures, each white for a finish that names none.
+// Green of the first is roughness and blue is metal.
+layout(set = 1, binding = 1) uniform sampler2D measures;
+// A normal in the surface's own frame: red along growing u, green up the
+// image, blue out of the surface.
+layout(set = 1, binding = 2) uniform sampler2D bumps;
+// Red: how much of the environment's light arrives.
+layout(set = 1, binding = 3) uniform sampler2D opening;
+layout(set = 1, binding = 4) uniform sampler2D glow;
+layout(set = 3, binding = 0) uniform Finish {
+    // Metal, roughness, the normal texture's scale, the occlusion's
+    // strength.
+    vec4 numbers;
+    // What the surface sends of itself; w is one with a normal texture.
+    vec4 emissive;
+    vec4 unused[2];
+} m;
+const float PI = 3.14159265358979;
+// `Matter::lit`: radiance to `v` for each unit of irradiance from `l`.
+vec3 lit_by(vec3 base, float metallic, float roughness, vec3 n, vec3 v, vec3 l) {
+    float nl = dot(n, l);
+    float nv = dot(n, v);
+    if (!(nl > 0.0 && nv > 0.0)) {
+        return vec3(0.0);
+    }
+    vec3 h = v + l;
+    float len = length(h);
+    if (!(len > 1e-6)) {
+        return vec3(0.0);
+    }
+    h /= len;
+    float nh = clamp(dot(n, h), 0.0, 1.0);
+    float vh = clamp(dot(v, h), 0.0, 1.0);
+    float alpha = clamp(roughness, 0.045, 1.0);
+    alpha *= alpha;
+    float a2 = alpha * alpha;
+    float spread = nh * nh * (a2 - 1.0) + 1.0;
+    float facing = a2 / (PI * spread * spread);
+    float seen = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+    float rise = 1.0 - vh;
+    rise = rise * rise * rise * rise * rise;
+    vec3 head_on = vec3(0.04) + (base - vec3(0.04)) * metallic;
+    vec3 scattered = base * (1.0 - metallic);
+    vec3 fresnel = head_on + (vec3(1.0) - head_on) * rise;
+    return (scattered * (vec3(1.0) - fresnel) / PI + fresnel * facing * seen) * nl;
+}
+// `Matter::under_sky`: radiance to `v` under an even sky of one.
+vec3 under_sky(vec3 base, float metallic, float roughness, vec3 n, vec3 v) {
+    float nv = clamp(dot(n, v), 0.0, 1.0);
+    float r = clamp(roughness, 0.045, 1.0);
+    vec4 q = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+    float scale = -1.04 * a004 + q.z;
+    float bias = a004 + q.w;
+    vec3 head_on = vec3(0.04) + (base - vec3(0.04)) * metallic;
+    return base * (1.0 - metallic) + head_on * scale + vec3(bias);
+}
+#endif
 layout(location = 0) out vec4 colour;
 // x: the placement, counted from one so that zero is the environment.
 // y: the bits of the distance from the eye.
@@ -81,7 +142,14 @@ void main() {
     }
     vec3 light = f.environment.rgb;
     float cosine = dot(n, f.sun_direction.xyz);
+#ifdef FINISH
+    // How much of the sun's light arrives here; the finish's own normal
+    // says below how much of it is sent on.
+    float sunlit = 0.0;
+    if (f.sun_direction.w > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
+#else
     if (f.sun_direction.w > 0.0 && cosine > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
+#endif
         vec4 s = f.shadow_from_rel * vec4(rel + facing * f.shadow_bias.x, 1.0);
         float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
         // A map fitted near the eye reaches only so far: over the last of
@@ -89,7 +157,11 @@ void main() {
         // length, w: where it begins; zeros for a map of everything).
         float faded = clamp((length(rel) - f.shadow_bias.w) * f.shadow_bias.z, 0.0, 1.0);
         float lit_by_sun = s.z - f.shadow_bias.y <= nearest ? 1.0 : faded;
+#ifdef FINISH
+        sunlit = lit_by_sun;
+#else
         light += f.sun_irradiance.rgb * cosine * lit_by_sun;
+#endif
     }
     vec3 reflectance = d.reflectance;
     uint id = d.id;
@@ -97,7 +169,46 @@ void main() {
     reflectance *= tint;
     id += instance;
 #endif
-#ifdef SURFACE
+#ifdef FINISH
+    vec3 colour_here = reflectance * textureLod(base, st, 0.0).rgb;
+    vec4 measured = textureLod(measures, st, 0.0);
+    float metallic = m.numbers.x * measured.b;
+    float roughness = m.numbers.y * measured.g;
+    if (m.emissive.w > 0.0) {
+        // The triangle's directions of growing u and growing v, from how
+        // position and coordinates change across the screen: the pair
+        // that explains both changes (`mapped_normal` in the reference).
+        vec3 px = dFdx(rel);
+        vec3 py = dFdy(rel);
+        vec2 sx = dFdx(st);
+        vec2 sy = dFdy(st);
+        float det = sx.x * sy.y - sy.x * sx.y;
+        vec3 along = (px * sy.y - py * sx.y) / det;
+        vec3 down = (py * sx.x - px * sy.x) / det;
+        vec3 t = along - n * dot(n, along);
+        float tl = length(t);
+        if (tl > 1e-18 && tl < 1e18) {
+            t /= tl;
+            vec3 b = cross(n, t);
+            if (dot(b, down) > 0.0) {
+                b = -b;
+            }
+            vec3 bump = textureLod(bumps, st, 0.0).xyz * 2.0 - 1.0;
+            vec3 turned = t * (bump.x * m.numbers.z) + b * (bump.y * m.numbers.z) + n * bump.z;
+            float turned_len = length(turned);
+            if (turned_len > 1e-6 && turned_len < 1e6) {
+                n = turned / turned_len;
+            }
+        }
+    }
+    vec3 to_eye = -normalize(rel);
+    float open = 1.0 + m.numbers.w * (textureLod(opening, st, 0.0).r - 1.0);
+    vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
+    // The frame's sun is already divided by pi, for the plain surface.
+    sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
+    sent += m.emissive.rgb * textureLod(glow, st, 0.0).rgb;
+    vec4 lit = vec4(sent, 1.0);
+#elif defined(SURFACE)
     vec4 lit = vec4(surface(Surface(reflectance * textureLod(base, st, 0.0).rgb, n, st, light), o.own), 1.0);
 #else
     vec4 lit = vec4(reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);

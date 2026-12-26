@@ -1651,3 +1651,202 @@ fn a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again() {
     assert!((5..=6).contains(&levels) && wrong as f64 <= 0.002 * ball as f64, "{levels} levels, {wrong} of {ball} differ");
     assert!(differing(&frame, &snapshot).1 > ball / 4, "other numbers made no difference");
 }
+
+/// A ball with texture coordinates (u round it, v from its top down) and
+/// its own normals.
+fn globe(rings: u32, segments: u32) -> Arc<Geometry> {
+    let bare = sphere(rings, segments);
+    let uvs = (0..=rings)
+        .flat_map(|r| (0..=segments).map(move |s| [s as f32 / segments as f32, r as f32 / rings as f32]))
+        .collect();
+    let mut declared = bare.declared.clone();
+    declared.streams |= fresco_3d::HAS_UVS | fresco_3d::HAS_NORMALS;
+    Arc::new(Geometry { declared, uvs, normals: bare.positions.clone(), ..(*bare).clone() })
+}
+
+/// A texture of `side` texels a side, each texel what `texel` gives for
+/// its place in 0..1 squared.
+fn drawn(side: u32, texel: impl Fn(f32, f32) -> [f32; 3]) -> Arc<Texture> {
+    let mut rgba = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            let colour = texel((x as f32 + 0.5) / side as f32, (y as f32 + 0.5) / side as f32);
+            rgba.extend(colour.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8));
+            rgba.push(255);
+        }
+    }
+    Arc::new(Texture { width: side, height: side, rgba, asset: [0; 32] })
+}
+
+/// The numbers of a finish with no textures.
+fn finish(metallic: f32, roughness: f32) -> fresco_3d::Finish {
+    fresco_3d::Finish {
+        metallic,
+        roughness,
+        metallic_roughness: None,
+        normal: None,
+        normal_scale: 1.0,
+        occlusion: None,
+        occlusion_strength: 1.0,
+        emissive: [0.0; 3],
+        emissive_texture: None,
+    }
+}
+
+/// A wall and a floor with every texture a finish has, and balls of
+/// chalk, plastic, gold and brushed steel in front, one of them textured.
+fn finished_scene() -> Snapshot {
+    let (card, globe) = (card(), globe(24, 36));
+    let waves = |u: f32, v: f32| ((u * 6.0 * std::f32::consts::TAU).sin(), (v * 4.0 * std::f32::consts::TAU).cos());
+    // Ripples: a normal leaning a little along u and v, encoded.
+    let ripples = drawn(64, |u, v| {
+        let (a, b) = waves(u, v);
+        let lean = [0.35 * a, 0.25 * b, 1.0f32];
+        let long = lean.iter().map(|x| x * x).sum::<f32>().sqrt();
+        lean.map(|x| x / long * 0.5 + 0.5)
+    });
+    // Rougher to the right, metal in the lower half.
+    let measures = drawn(64, |u, v| [0.0, 0.25 + 0.7 * u, if v > 0.5 { 1.0 } else { 0.0 }]);
+    let opening = drawn(64, |u, v| [0.4 + 0.6 * (0.5 + 0.5 * waves(u, v).0), 0.0, 0.0]);
+    let lamps = drawn(64, |u, v| if (u * 8.0).fract() < 0.2 && (v * 8.0).fract() < 0.2 { [1.0, 0.6, 0.2] } else { [0.0; 3] });
+    let paint = painted(64, [1.0, 0.9, 0.8]);
+    let all = fresco_3d::Finish {
+        metallic_roughness: Some(measures.clone()),
+        normal: Some(ripples.clone()),
+        normal_scale: 0.8,
+        occlusion: Some(opening.clone()),
+        occlusion_strength: 0.7,
+        emissive: [2.0, 1.5, 1.0],
+        emissive_texture: Some(lamps.clone()),
+        ..finish(1.0, 1.0)
+    };
+    let place = |geometry: &Arc<Geometry>, rows: [[f32; 4]; 3], reflectance: [f32; 3], texture: Option<&Arc<Texture>>, finish: fresco_3d::Finish| {
+        GeometrySurface {
+            geometry: geometry.clone(),
+            surface: PhysicalSurfaceParams { mesh: 0, reflectance },
+            world_from_mesh: Some(rows),
+            texture: texture.cloned(),
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: Some(finish),
+        }
+    };
+    let ball = |x: f32, y: f32, z: f32, size: f32| [[size, 0., 0., x], [0., size, 0., y], [0., 0., size, z]];
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            place(&card, [[1.8, 0., 0., 0.], [0., 1.0, 0., 0.3], [0., 0., 1., -1.5]], [0.9, 0.9, 0.9], Some(&paint), all.clone()),
+            place(&card, [[1.8, 0., 0., 0.], [0., 0., 1., -0.7], [0., -1.6, 0., 0.1]], [0.8, 0.8, 0.8], None, all.clone()),
+            // Chalk, plastic, gold, brushed steel.
+            place(&globe, ball(-1.1, -0.25, 0.3, 0.33), [0.8, 0.3, 0.2], None, finish(0.0, 1.0)),
+            place(&globe, ball(-0.4, -0.3, 0.6, 0.3), [0.2, 0.5, 0.8], None, finish(0.0, 0.3)),
+            place(&globe, ball(0.35, -0.3, 0.5, 0.3), [1.0, 0.77, 0.34], None, finish(1.0, 0.35)),
+            place(&globe, ball(1.05, -0.25, 0.2, 0.33), [0.6, 0.6, 0.65], None, finish(1.0, 0.6)),
+            // Every texture on a ball, whose coordinates turn with it.
+            place(&globe, ball(0.0, 0.75, -0.3, 0.45), [0.9, 0.9, 0.9], Some(&paint), all),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
+        sun: Some(sun([0.6, 0.7, 0.5])),
+        emitters: Vec::new(),
+    }
+}
+
+/// Of the pixels where the frame and the reference see the same
+/// placement, how many differ in colour by more than the stated error of
+/// the scene's light plus a fiftieth of the reference's own colour (a
+/// highlight is many times the light that makes it).
+fn finish_lighting(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> (usize, usize) {
+    let lit = shaded_at(reference, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().unwrap();
+    let scale = (0..3)
+        .map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI)
+        .fold(0.0, f32::max);
+    let (mut compared, mut wrong) = (0, 0);
+    for i in 0..lit.len() {
+        if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) || seen[i].is_none() {
+            continue;
+        }
+        compared += 1;
+        if (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > LIGHT_ERROR * (scale + lit[i][c].abs())) {
+            wrong += 1;
+        }
+    }
+    (compared, wrong)
+}
+
+#[test]
+fn surfaces_with_a_finish_are_lit_as_the_reference_lights_them() {
+    let _alone = common::alone();
+    let scene = finished_scene();
+    let mut renderer = renderer();
+    let frame = renderer.render(&scene).unwrap();
+    // The same again: every pipeline, group and number is now kept.
+    let again = renderer.render(&scene).unwrap();
+    drop(renderer);
+    assert_eq!(again.uploaded_bytes, 0, "a finish was sent again");
+    assert!(frame.colour.iter().flatten().all(|x| x.is_finite()), "numbers that are not finite in the frame");
+    let (compared, wrong) = finish_lighting(&frame, &scene, &scene);
+    common::say(&format!("finishes: {compared} px compared, {wrong} differ"));
+    assert!(compared > WIDTH * HEIGHT / 4, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+
+    // The comparison sees each part of a finish: a reference without it
+    // is a different picture.
+    let without = |change: &dyn Fn(&mut fresco_3d::Finish)| {
+        let mut other = take(&scene);
+        for placed in &mut other.geometry {
+            if let Some(finish) = &mut placed.finish {
+                change(finish);
+            }
+        }
+        finish_lighting(&frame, &scene, &other).1
+    };
+    let least = 5.0 * LIGHT_TOLERATED * compared as f64;
+    for (what, differ) in [
+        ("the finish itself", {
+            let mut plain = take(&scene);
+            plain.geometry.iter_mut().for_each(|placed| placed.finish = None);
+            finish_lighting(&frame, &scene, &plain).1
+        }),
+        ("green up the image", without(&|f| f.normal_scale = -f.normal_scale)),
+        ("the normal texture", without(&|f| f.normal = None)),
+        ("roughness in green", without(&|f| f.metallic_roughness = None)),
+        ("occlusion", without(&|f| f.occlusion = None)),
+        ("the glow", without(&|f| f.emissive_texture = None)),
+        ("roughness", without(&|f| f.roughness *= 0.5)),
+        ("metal", without(&|f| f.metallic = 1.0 - f.metallic)),
+    ] {
+        common::say(&format!("finishes, a reference without {what}: {differ} differ"));
+        assert!(differ as f64 > least, "{what} went unnoticed: {differ} of {compared} pixels");
+    }
+}
+
+#[test]
+fn a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them() {
+    let _alone = common::alone();
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let cases = [
+        ("a batch of blocks", crowd(6)),
+        ("two bent arms", arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))])),
+    ];
+    for (name, plain) in cases {
+        let mut scene = rounded(&plain);
+        // Everything but the wall behind: steel, a little rough.
+        for placed in scene.geometry.iter_mut().skip(1) {
+            placed.finish = Some(finish(1.0, 0.4));
+        }
+        let mut renderer = renderer();
+        let frame = renderer.render(&scene).unwrap();
+        drop(renderer);
+        let (compared, wrong) = finish_lighting(&frame, &scene, &scene);
+        let unlike = finish_lighting(&frame, &scene, &rounded(&plain)).1;
+        common::say(&format!("{name}, with a finish: {compared} px compared, {wrong} differ, {unlike} unlike the plain material's"));
+        assert!(compared > WIDTH * HEIGHT / 4, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(unlike as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "{name}: the finish went unnoticed");
+    }
+}

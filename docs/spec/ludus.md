@@ -2536,6 +2536,68 @@ where the normal map that needs them arrives.
     input undefined. The tests now give the normal, and the renderer's
     own scene pipelines always name it.
 
+### 9.24 M5.1, step 2 as built so far: a material with a finish
+
+Not on main; in review. What is built is the contract, the reference
+and the device renderer; the game API, the cooker and texture levels
+follow.
+
+- **The record.** `FINISH` (`0x101a`, `FinishParams`) is a material of
+  glTF's metallic-roughness model: base colour and its texture, metal
+  and roughness and the texture that multiplies them (roughness in
+  green, metal in blue), a normal texture and its scale (within 16
+  either way), an occlusion texture (red) and its strength, and what
+  the surface sends of itself with its texture. A model, a batch and a
+  skinned model may name one where they would name a `MATERIAL`; a
+  surface stage draws no finish. **`MATERIAL` is unchanged**, the plain
+  scattering surface, so every scene made before keeps its pixels.
+  Every number is bounded at the record; a texture named needs a mesh
+  with texture coordinates, as the base colour's always did.
+- **How it is lit** (`fresco_3d::render::shaded_at`, and
+  `shaders/scene.frag` built with `FINISH`): by `shade::Matter` (§9.22):
+  the environment's part by `under_sky`, dimmed by the occlusion
+  texture; the sun's by `lit` where the sun is in front of the triangle
+  and unshadowed; the glow added. The eye's direction is the pixel's
+  own ray. The measures, the normal and the occlusion are read as plain
+  numbers (a byte over 255), the base colour and the glow as colour.
+- **The normal texture's frame is the triangle's own**, and this
+  departs from §9.22's "the cooker writes tangents". The two directions
+  in which u and v grow across a triangle follow from its corners and
+  their coordinates; the reference solves for them from the triangle,
+  and the fragment stage solves the same pair from how position and
+  coordinates change across the screen, which is the same pair exactly,
+  since on a flat triangle position is a linear function of the
+  coordinates. Red leans the normal along growing u (made square to the
+  lit normal), green towards *shrinking* v, which is up the image, blue
+  along the lit normal. No tangent stream, no larger vertex, nothing
+  for a cooker to get wrong, and mirrored coordinates need no sign. The
+  cost: the frame turns at each triangle's edge instead of being
+  blended, which shows only on coarse curved meshes with strong normal
+  textures. A triangle whose coordinates span no area keeps its lit
+  normal.
+- **On a device.** Per-draw constants are full at 128 bytes and Vulkan
+  promises four descriptor sets, so: the draw's texture set names five
+  images (a lone texture is the first, with white in the rest), a
+  finish's five are a *group* made once (`Device::create_texture_group`)
+  and named as the draw's texture; plain-number textures are images of
+  their own (`create_texture_plain`), so one image used both ways is
+  held twice; a finish's numbers are sixteen floats in the uniform
+  block at set 3, kept by their bits and shared by every placement
+  with the same finish. Three pipelines (alone, batch, skin) are made
+  when a scene first has a finish.
+- **As run on llvmpipe**: a wall and a floor with all five textures,
+  balls of chalk, plastic, gold and steel and one fully textured ball:
+  136 of 322,536 pixels differ from the reference by more than the
+  stated error; a batch of blocks and two skinned arms in steel, 301 of
+  921,587 and 107 of 749,516. The comparison is shown to see each part:
+  a reference without the finish, with green the other way up, without
+  the normal texture, the measures, the occlusion or the glow, with
+  half the roughness or the metal swapped differs in 87,000 to 265,000
+  pixels. Not yet run on our driver's CPU backend or the iGPU.
+- **Not held to the formula:** the path tracer (`frame_at`, the picture
+  of a worker without a device) traces a finish as the plain surface of
+  its base colour.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

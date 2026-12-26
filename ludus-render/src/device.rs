@@ -129,6 +129,15 @@ pub struct PipelineDesc<'a> {
     /// buffer, and the pipeline takes no rows, skin or blend and shows
     /// nothing.
     pub own: bool,
+    /// A scene pipeline whose fragment stage lights a finish: it reads the
+    /// draw's finish numbers as `vec4[4]` in the uniform block at set 3,
+    /// binding 0, and beside the draw's texture four more of its group at
+    /// set 1: bindings 1 to 3 as plain numbers, a byte over 255 (measures,
+    /// a normal, occlusion), and binding 4 decoded from sRGB like binding
+    /// 0; each white where the group names none. Every draw with this
+    /// pipeline names an own buffer. It may take rows or a skin; it is no
+    /// surface stage's, blends nothing and shows nothing.
+    pub finish: bool,
 }
 
 /// How a blending pipeline's colour joins the colour already drawn.
@@ -157,6 +166,8 @@ pub struct Draw {
     /// Exactly the pipeline's `draw_constants` bytes.
     pub constants: Vec<u8>,
     /// What a scene pipeline's fragment stage samples; white if `None`.
+    /// For a finish pipeline a group names all five of its textures, and
+    /// a lone texture is the first of five with the others white.
     pub texture: Option<TextureId>,
     /// Drawn with this pipeline in place of the pass's; it must be of the
     /// same kind (scene or shadow).
@@ -212,6 +223,19 @@ pub trait Device {
     /// An image of four bytes a texel, rows top to bottom: sRGB-encoded red,
     /// green and blue, then alpha. `rgba` is exactly `width * height * 4` long.
     fn create_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<TextureId>;
+    /// The same image read as plain numbers, a byte over 255, with no
+    /// decoding: what a finish pipeline samples at bindings 1 to 3.
+    fn create_texture_plain(&mut self, _width: u32, _height: u32, _rgba: &[u8]) -> Result<TextureId> {
+        Err(Error::Unsupported("textures of plain numbers"))
+    }
+    /// The five textures of one finish, for a draw to name as its
+    /// texture: the base colour, the measures, the normal, the occlusion
+    /// and the glow; white where `None`. The second, third and fourth are
+    /// plain textures and the others are not. A group is destroyed as a
+    /// texture is, and ends with the first of its members to be destroyed.
+    fn create_texture_group(&mut self, _members: [Option<TextureId>; 5]) -> Result<TextureId> {
+        Err(Error::Unsupported("groups of textures"))
+    }
     /// Unknown ids are ignored.
     fn destroy_texture(&mut self, texture: TextureId);
     /// A square depth image of this many pixels a side for shadow passes.

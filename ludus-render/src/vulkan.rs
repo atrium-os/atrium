@@ -36,7 +36,11 @@ const MAX_TEXTURES: u32 = 1024;
 /// Joints buffers alive at once.
 const MAX_POSES: u32 = 256;
 /// Own-number buffers at once: a few materials a stage, a few stages.
-const MAX_OWNS: u32 = 64;
+const MAX_OWNS: u32 = 1024;
+/// Groups of textures one device may hold.
+const MAX_GROUPS: u32 = 1024;
+/// A texture of plain numbers: the bytes as they are, over 255.
+const TEXTURE_PLAIN: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// What the vertex stage's block of joints spans: every joints buffer is
 /// this long on the device, zero past its joints.
 const JOINTS_BLOCK: u64 = (MAX_JOINTS * JOINT_BYTES) as u64;
@@ -82,9 +86,15 @@ struct Pipeline {
 #[derive(Clone, Copy)]
 struct Texture {
     image: Image,
-    /// Set 1 for a draw that samples it.
+    /// Set 1 for a draw that samples it: itself, then white four times.
     set: vk::DescriptorSet,
+    /// Read as plain numbers and not as colour.
+    plain: bool,
 }
+
+/// How many textures a draw's set names: the base colour and a finish's
+/// four more.
+const GROUP: usize = 5;
 
 struct ShadowTarget {
     image: Image,
@@ -138,6 +148,8 @@ pub struct Vulkan {
     texture_sets: vk::DescriptorPool,
     texture_sampler: vk::Sampler,
     textures: HashMap<u32, Texture>,
+    /// Each group's set, and the five textures it names.
+    groups: HashMap<u32, (vk::DescriptorSet, [u32; GROUP])>,
     /// What a draw without a texture samples. Its id is never handed out.
     white: u32,
     colour_out: Buffer,
@@ -250,6 +262,7 @@ impl Vulkan {
             texture_sets: vk::DescriptorPool::null(),
             texture_sampler: vk::Sampler::null(),
             textures: HashMap::new(),
+            groups: HashMap::new(),
             white: 0,
             colour_out: Buffer::default(),
             visibility_out: Buffer::default(),
@@ -706,15 +719,19 @@ impl Vulkan {
         // layout's binding 0.
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-        // Two more than the limit: the white texture and the show pass's set.
+        let bindings: [_; GROUP] = std::array::from_fn(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        });
+        // Two more sets than textures and groups: the white texture and
+        // the show pass's set. Each names five images.
+        let sets = MAX_TEXTURES + MAX_GROUPS + 2;
         let sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: MAX_TEXTURES + 2,
+            descriptor_count: sets * GROUP as u32,
         }];
         // SAFETY: the device is live, each create-info and the arrays it
         // borrows outlive its call, and each handle is stored in `self` as
@@ -732,7 +749,7 @@ impl Vulkan {
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                        .max_sets(MAX_TEXTURES + 2)
+                        .max_sets(sets)
                         .pool_sizes(&sizes),
                     None,
                 )
@@ -799,7 +816,7 @@ impl Vulkan {
                 )
                 .map_err(failed("create own pool"))?;
         }
-        self.white = self.texture(1, 1, &[255; 4])?;
+        self.white = self.texture(1, 1, &[255; 4], false)?;
         if self.show_pass != vk::RenderPass::null() {
             let info = vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::NEAREST)
@@ -843,7 +860,7 @@ impl Vulkan {
     }
 
     /// Create a texture and its set, and fill it, waiting for the copy.
-    fn texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<u32> {
+    fn texture(&mut self, width: u32, height: u32, rgba: &[u8], plain: bool) -> Result<u32> {
         let id = self.id()?;
         let size = u64::try_from(rgba.len()).map_err(|_| Error::Invalid("texture size"))?;
         let mut image = Image::default();
@@ -853,7 +870,7 @@ impl Vulkan {
         let filled = (|| {
             self.image(
                 extent,
-                TEXTURE,
+                if plain { TEXTURE_PLAIN } else { TEXTURE },
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,
                 &mut image,
@@ -952,31 +969,46 @@ impl Vulkan {
                     )
                     .map_err(failed("allocate texture set"))?;
                 set = sets.first().copied().ok_or(Error::Device("no texture set".into()))?;
-                let images = [vk::DescriptorImageInfo {
-                    sampler: self.texture_sampler,
-                    image_view: image.view,
-                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                }];
-                let writes = [vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&images)];
-                device.update_descriptor_sets(&writes, &[]);
             }
+            // Itself first; the white texture, or itself while it is
+            // becoming the white texture, in the other four places.
+            let white = self.textures.get(&self.white).map_or(image.view, |white| white.image.view);
+            self.name_group(set, [image.view, white, white, white, white]);
             Ok(())
         })();
         self.release(staging);
         match filled {
             Ok(()) => {
-                self.textures.insert(id, Texture { image, set });
+                self.textures.insert(id, Texture { image, set, plain });
                 Ok(id)
             }
             Err(e) => {
-                self.release_texture(Texture { image, set });
+                self.release_texture(Texture { image, set, plain });
                 Err(e)
             }
         }
+    }
+
+    /// Write the five images a texture set names.
+    fn name_group(&self, set: vk::DescriptorSet, views: [vk::ImageView; GROUP]) {
+        let images = views.map(|image_view| {
+            [vk::DescriptorImageInfo {
+                sampler: self.texture_sampler,
+                image_view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }]
+        });
+        let writes: [_; GROUP] = std::array::from_fn(|binding| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&images[binding])
+        });
+        // SAFETY: the set is live and of the texture layout, whose five
+        // bindings these writes match; each view is a live texture's, in
+        // the layout named, and nothing submitted still reads the set.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
     fn release_texture(&self, texture: Texture) {
@@ -1184,13 +1216,17 @@ impl Vulkan {
                 }
                 if !pipeline.shadow {
                     let named = draw.texture.map_or(self.white, |t| t.0);
-                    let Some(texture) = self.textures.get(&named) else { continue };
+                    let set = match (self.textures.get(&named), self.groups.get(&named)) {
+                        (Some(texture), _) => texture.set,
+                        (None, Some((set, _))) => *set,
+                        (None, None) => continue,
+                    };
                     device.cmd_bind_descriptor_sets(
                         commands,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline.layout,
                         1,
-                        &[texture.set],
+                        &[set],
                         &[],
                     );
                 }
@@ -1598,6 +1634,9 @@ impl Device for Vulkan {
         if desc.own && (desc.fragment.is_none() || desc.rows || desc.skin.is_some() || desc.blend.is_some() || desc.show) {
             return Err(Error::Invalid("a surface stage's pipeline is a plain scene pipeline"));
         }
+        if desc.finish && (desc.fragment.is_none() || desc.own || desc.blend.is_some() || desc.show) {
+            return Err(Error::Invalid("a finish's pipeline is a scene pipeline that neither blends nor shows"));
+        }
         if desc.show && self.show_pass == vk::RenderPass::null() {
             return Err(Error::Unsupported("sampling the colour target"));
         }
@@ -1803,7 +1842,7 @@ impl Device for Vulkan {
                         shadow,
                         rows: desc.rows,
                         skin: desc.skin.is_some(),
-                        own: desc.own,
+                        own: desc.own || desc.finish,
                         show: desc.show,
                     },
                 );
@@ -1828,12 +1867,77 @@ impl Device for Vulkan {
         if self.textures.len() > MAX_TEXTURES as usize {
             return Err(Error::Invalid("too many textures"));
         }
-        self.texture(width, height, rgba).map(TextureId)
+        self.texture(width, height, rgba, false).map(TextureId)
+    }
+
+    fn create_texture_plain(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<TextureId> {
+        if !(1..=MAX_TEXTURE_SIDE).contains(&width) || !(1..=MAX_TEXTURE_SIDE).contains(&height) {
+            return Err(Error::Invalid("texture extent"));
+        }
+        if u64::try_from(rgba.len()) != Ok(u64::from(width) * u64::from(height) * 4) {
+            return Err(Error::Invalid("texture bytes"));
+        }
+        if self.textures.len() > MAX_TEXTURES as usize {
+            return Err(Error::Invalid("too many textures"));
+        }
+        self.texture(width, height, rgba, true).map(TextureId)
+    }
+
+    fn create_texture_group(&mut self, members: [Option<TextureId>; 5]) -> Result<TextureId> {
+        if self.groups.len() >= MAX_GROUPS as usize {
+            return Err(Error::Invalid("too many groups of textures"));
+        }
+        let mut views = [vk::ImageView::null(); GROUP];
+        let mut ids = [self.white; GROUP];
+        for (place, member) in members.iter().enumerate() {
+            let id = member.map_or(self.white, |t| t.0);
+            let texture = self.textures.get(&id).ok_or(Error::Invalid("a group's texture"))?;
+            // Colour where colour is read and plain numbers where they
+            // are; white is one in either reading.
+            if member.is_some() && texture.plain != (1..=3).contains(&place) {
+                return Err(Error::Invalid("a group's texture is of the other kind"));
+            }
+            views[place] = texture.image.view;
+            ids[place] = id;
+        }
+        let id = self.id()?;
+        let layouts = [self.texture_layout];
+        // SAFETY: the device, the pool and the layout are live, and the
+        // pool has a set for every group it may hold.
+        let set = unsafe {
+            self.device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.texture_sets)
+                        .set_layouts(&layouts),
+                )
+                .map_err(failed("allocate group set"))?
+                .first()
+                .copied()
+                .ok_or(Error::Device("no group set".into()))?
+        };
+        self.name_group(set, views);
+        self.groups.insert(id, (set, ids));
+        Ok(TextureId(id))
     }
 
     fn destroy_texture(&mut self, texture: TextureId) {
         if texture.0 == self.white {
             return;
+        }
+        // A group, or a texture and with it every group that names it.
+        let ended: Vec<u32> = self
+            .groups
+            .iter()
+            .filter(|(id, (_, members))| **id == texture.0 || members.contains(&texture.0))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ended {
+            if let Some((set, _)) = self.groups.remove(&id) {
+                // SAFETY: the set came from this pool, which allows single
+                // sets to be freed, and every pass was waited for.
+                let _ = unsafe { self.device.free_descriptor_sets(self.texture_sets, &[set]) };
+            }
         }
         if let Some(texture) = self.textures.remove(&texture.0) {
             self.release_texture(texture);
@@ -2016,7 +2120,7 @@ impl Vulkan {
         if u32::try_from(draw.constants.len()) != Ok(constants) {
             return Err(Error::Invalid("draw constants"));
         }
-        if draw.texture.is_some_and(|t| !self.textures.contains_key(&t.0)) {
+        if draw.texture.is_some_and(|t| !self.textures.contains_key(&t.0) && !self.groups.contains_key(&t.0)) {
             return Err(Error::Invalid("texture"));
         }
         Ok(())

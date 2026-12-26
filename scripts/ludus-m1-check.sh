@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 22
+gate_begin ludus-m1 23
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -114,6 +114,12 @@ ran "a game's own surface stage is admitted only within its interface, and a bal
     a_stage_with_an_instruction_outside_the_list_is_refused
     a_model_is_drawn_by_a_stage_from_the_titles_store_if_the_stage_is_admitted
     a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again"
+ran "a material with a finish is lit by the published formula, with each texture in its place, alone, in a batch and under a skin" "
+    a_white_metal_never_sends_back_more_light_than_reaches_it
+    a_white_dielectric_sends_back_what_gltfs_mix_does_and_no_more
+    a_finish_is_lit_by_the_published_formula_with_each_texture_in_its_place
+    surfaces_with_a_finish_are_lit_as_the_reference_lights_them
+    a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

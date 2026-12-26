@@ -33,10 +33,14 @@ pub struct Shaders<'a> {
     pub particle_fragment: &'a [u32],
     pub show_vertex: &'a [u32],
     pub show_fragment: &'a [u32],
+    /// The scene's fragment stage for a material with a finish, alone
+    /// (also under a skin) and for a batch.
+    pub scene_finish_fragment: &'a [u32],
+    pub scene_finish_rows_fragment: &'a [u32],
 }
 
-/// The twelve stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 12]);
+/// The fourteen stages as `shaders/build.sh` leaves them in a directory.
+pub struct ShaderFiles([Vec<u32>; 14]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
@@ -55,8 +59,10 @@ impl ShaderFiles {
             "particle.frag.spv",
             "show.vert.spv",
             "show.frag.spv",
+            "scene.finish.frag.spv",
+            "scene.finish.rows.frag.spv",
         ];
-        let mut words: [Vec<u32>; 12] = Default::default();
+        let mut words: [Vec<u32>; 14] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
             let path = dir.join(name);
             let bytes = std::fs::read(&path)
@@ -70,7 +76,7 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment] =
             &self.0;
         Shaders {
             scene_vertex,
@@ -85,6 +91,8 @@ impl ShaderFiles {
             particle_fragment,
             show_vertex,
             show_fragment,
+            scene_finish_fragment,
+            scene_finish_rows_fragment,
         }
     }
 }
@@ -230,7 +238,20 @@ pub struct Renderer<D: Device> {
     sprayed: HashMap<u32, HeldRows>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
-    textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
+    /// The second part of the key: read as plain numbers, not as colour.
+    textures: HashMap<(usize, bool), (Arc<Texture>, TextureId, u64)>,
+    /// The stages a finish's pipelines are made of when a scene first has
+    /// one: the scene's vertex stage for a batch and under a skin, then
+    /// the two finish fragment stages.
+    finish_stages: [Vec<u32>; 4],
+    /// The pipelines of a finish: alone, for a batch, under a skin.
+    finish: Option<[PipelineId; 3]>,
+    /// The groups of textures finishes are drawn with, by their members,
+    /// and the frame each was last drawn in.
+    groups: HashMap<[Option<TextureId>; 5], (TextureId, u64)>,
+    /// Finish numbers on the device, by their bits, and the frame each
+    /// was last drawn in.
+    finishes: HashMap<[u32; 16], (BufferId, u64)>,
     frame: u64,
     readback: Readback,
     /// Frames shown without their particles: see [`Renderer::unshown`].
@@ -672,6 +693,7 @@ impl<D: Device> Renderer<D> {
             skin: None,
             blend: None,
             own: false,
+            finish: false,
             show: false,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
@@ -685,6 +707,7 @@ impl<D: Device> Renderer<D> {
             skin: None,
             blend: None,
             own: false,
+            finish: false,
             show: false,
         })?;
         let rows_pipeline = device.create_pipeline(&PipelineDesc {
@@ -698,6 +721,7 @@ impl<D: Device> Renderer<D> {
             skin: None,
             blend: None,
             own: false,
+            finish: false,
             show: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
@@ -711,6 +735,7 @@ impl<D: Device> Renderer<D> {
             skin: None,
             blend: None,
             own: false,
+            finish: false,
             show: false,
         })?;
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -724,6 +749,7 @@ impl<D: Device> Renderer<D> {
             skin: Some(VERTEX_STRIDE),
             blend: None,
             own: false,
+            finish: false,
             show: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -737,6 +763,7 @@ impl<D: Device> Renderer<D> {
             skin: Some(VERTEX_STRIDE),
             blend: None,
             own: false,
+            finish: false,
             show: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
@@ -771,6 +798,15 @@ impl<D: Device> Renderer<D> {
             shadow_cut: 0,
             held: HashMap::new(),
             textures: HashMap::new(),
+            finish_stages: [
+                shaders.scene_rows_vertex.to_vec(),
+                shaders.scene_skin_vertex.to_vec(),
+                shaders.scene_finish_fragment.to_vec(),
+                shaders.scene_finish_rows_fragment.to_vec(),
+            ],
+            finish: None,
+            groups: HashMap::new(),
+            finishes: HashMap::new(),
             frame: 0,
             readback: Readback::Check,
             unshown: 0,
@@ -859,6 +895,7 @@ impl<D: Device> Renderer<D> {
             skin: None,
             blend: None,
             own: true,
+            finish: false,
             show: false,
         })?;
         self.staged.insert(stage.asset, pipeline);
@@ -882,6 +919,7 @@ impl<D: Device> Renderer<D> {
                     skin: None,
                     blend: Some(blend),
                     own: false,
+                    finish: false,
                     show: false,
                 })
             };
@@ -897,6 +935,7 @@ impl<D: Device> Renderer<D> {
                 skin: None,
                 blend: None,
                 own: false,
+                finish: false,
                 show: true,
             }) {
                 Ok(show) => Some(show),
@@ -999,15 +1038,123 @@ impl<D: Device> Renderer<D> {
 
     /// The device's copy of a scene's texture, made when first seen.
     fn texture(&mut self, texture: &Arc<Texture>, uploaded: &mut u64) -> Result<TextureId> {
-        let key = Arc::as_ptr(texture) as usize;
+        self.texture_as(texture, false, uploaded)
+    }
+
+    /// A scene's texture on the device, read as colour or, `plain`, as
+    /// the numbers its bytes are. One image may be held both ways.
+    fn texture_as(&mut self, texture: &Arc<Texture>, plain: bool, uploaded: &mut u64) -> Result<TextureId> {
+        let key = (Arc::as_ptr(texture) as usize, plain);
         if !self.textures.contains_key(&key) {
             *uploaded += texture.rgba.len() as u64;
-            let id = self.device.create_texture(texture.width, texture.height, &texture.rgba)?;
+            let id = if plain {
+                self.device.create_texture_plain(texture.width, texture.height, &texture.rgba)?
+            } else {
+                self.device.create_texture(texture.width, texture.height, &texture.rgba)?
+            };
             self.textures.insert(key, (texture.clone(), id, 0));
         }
         let entry = self.textures.get_mut(&key).ok_or(Error::Invalid("texture"))?;
         entry.2 = self.frame;
         Ok(entry.1)
+    }
+
+    /// What a draw of a placement with a finish names beside its mesh:
+    /// the pipelines of a finish, the group of its five textures and its
+    /// numbers, each made once and kept while frames draw it.
+    fn finished(
+        &mut self,
+        base: Option<&Arc<Texture>>,
+        finish: &fresco_3d::Finish,
+        uploaded: &mut u64,
+    ) -> Result<([PipelineId; 3], TextureId, BufferId)> {
+        let pipelines = match self.finish {
+            Some(pipelines) => pipelines,
+            None => {
+                let [rows_vertex, skin_vertex, fragment, rows_fragment] = &self.finish_stages;
+                let stages = [
+                    (&self.scene_vertex, fragment, false, None, VERTEX_STRIDE),
+                    (rows_vertex, rows_fragment, true, None, VERTEX_STRIDE),
+                    (skin_vertex, fragment, false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+                ];
+                let mut made = [PipelineId(0); 3];
+                for (slot, (vertex, fragment, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+                    *slot = self.device.create_pipeline(&PipelineDesc {
+                        vertex,
+                        fragment: Some(fragment),
+                        vertex_stride,
+                        normal_offset: Some(NORMAL_OFFSET),
+                        uv_offset: Some(12),
+                        draw_constants: DRAW_CONSTANTS,
+                        rows,
+                        skin,
+                        blend: None,
+                        own: false,
+                        finish: true,
+                        show: false,
+                    })?;
+                }
+                self.finish = Some(made);
+                made
+            }
+        };
+        let mut members = [None; 5];
+        let named = [
+            (base, false),
+            (finish.metallic_roughness.as_ref(), true),
+            (finish.normal.as_ref(), true),
+            (finish.occlusion.as_ref(), true),
+            (finish.emissive_texture.as_ref(), false),
+        ];
+        for (slot, (texture, plain)) in members.iter_mut().zip(named) {
+            if let Some(texture) = texture {
+                *slot = Some(self.texture_as(texture, plain, uploaded)?);
+            }
+        }
+        let group = match self.groups.get_mut(&members) {
+            Some((group, seen)) => {
+                *seen = self.frame;
+                *group
+            }
+            None => {
+                let group = self.device.create_texture_group(members)?;
+                self.groups.insert(members, (group, self.frame));
+                group
+            }
+        };
+        let numbers = [
+            finish.metallic,
+            finish.roughness,
+            finish.normal_scale,
+            finish.occlusion_strength,
+            finish.emissive[0],
+            finish.emissive[1],
+            finish.emissive[2],
+            if finish.normal.is_some() { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let key = numbers.map(f32::to_bits);
+        let own = match self.finishes.get_mut(&key) {
+            Some((own, seen)) => {
+                *seen = self.frame;
+                *own
+            }
+            None => {
+                let bytes: Vec<u8> = numbers.iter().flat_map(|x| x.to_le_bytes()).collect();
+                *uploaded += bytes.len() as u64;
+                let own = self.device.create_buffer(BufferUse::Own, &bytes)?;
+                self.finishes.insert(key, (own, self.frame));
+                own
+            }
+        };
+        Ok((pipelines, group, own))
     }
 
     /// Put a batch's rows on the device, sending only what changed, and
@@ -1068,11 +1215,6 @@ impl<D: Device> Renderer<D> {
     }
 
     fn draw(&mut self, snapshot: &Snapshot) -> Result<Frame> {
-        // No pipeline here follows the finish formula; a finish drawn as
-        // a plain material would be the wrong surface, shown as if right.
-        if snapshot.geometry.iter().any(|placed| placed.finish.is_some()) {
-            return Err(Error::Unsupported("a material with a finish"));
-        }
         self.frame += 1;
         let clip = clip_from_world(&snapshot.camera)?;
         let eye = snapshot.camera.origin;
@@ -1313,6 +1455,31 @@ impl<D: Device> Renderer<D> {
                     }
                     None => None,
                 };
+                // A placement with a finish: its pipelines, the group of
+                // its textures in place of its one, and its numbers.
+                let placement = unit.first.checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i));
+                let finished = match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
+                    Some((placed, finish)) => Some(self.finished(placed.texture.as_ref(), finish, &mut uploaded)?),
+                    None => None,
+                };
+                if let Some(([alone, rows, skin], group, own)) = finished {
+                    draws.push(Draw {
+                        vertices: *vertices,
+                        indices: *indices,
+                        index_count: *index_count,
+                        constants: constants(&clip, if unit.rows.is_some() { &IDENTITY } else { &placed[unit.first].3 }, eye, *reflectance, id),
+                        texture: Some(group),
+                        pipeline: Some(match (unit.rows, unit.joints) {
+                            (Some(_), _) => rows,
+                            (None, Some(_)) => skin,
+                            (None, None) => alone,
+                        }),
+                        rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
+                        joints: unit.joints.map(|(buffer, _)| buffer),
+                        own: Some(own),
+                    });
+                    continue;
+                }
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
@@ -1399,6 +1566,21 @@ impl<D: Device> Renderer<D> {
             let keep = rows.frame == frame;
             if !keep {
                 device.destroy_buffer(rows.buffer);
+            }
+            keep
+        });
+        // A group before its members: a texture's end ends its groups.
+        self.groups.retain(|_, (id, seen)| {
+            let keep = *seen == frame;
+            if !keep {
+                device.destroy_texture(*id);
+            }
+            keep
+        });
+        self.finishes.retain(|_, (own, seen)| {
+            let keep = *seen == frame;
+            if !keep {
+                device.destroy_buffer(*own);
             }
             keep
         });
@@ -1558,6 +1740,8 @@ mod tests {
             particle_fragment: &[],
             show_vertex: &[],
             show_fragment: &[],
+            scene_finish_fragment: &[],
+            scene_finish_rows_fragment: &[],
         };
         let snapshot = Snapshot {
             surfaces: Vec::new(),
@@ -1620,6 +1804,8 @@ mod tests {
             particle_fragment: &[],
             show_vertex: &[],
             show_fragment: &[],
+            scene_finish_fragment: &[],
+            scene_finish_rows_fragment: &[],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {
