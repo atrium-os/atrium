@@ -48,8 +48,9 @@ pub enum Left {
     /// It lacks features the kernel needs.
     Features(features::Missing),
     /// Its timer counts down at another rate than the boot
-    /// processor's.
-    Timer,
+    /// processor's: the last rate it measured, 0 for a measurement
+    /// that said nothing.
+    Timer(u64),
     /// A control register did not take its value.
     Control(control::Refused),
     /// It has more memory type ranges than are compared.
@@ -87,7 +88,7 @@ impl Left {
             Left::NotGiven(_) => left::NOT_GIVEN,
             Left::Extended(_) | Left::OtherRegisters(_) => left::EXTENDED,
             Left::Calls(_) => left::CALLS,
-            Left::Controller(_) | Left::Timer => left::CONTROLLER,
+            Left::Controller(_) | Left::Timer(_) => left::CONTROLLER,
         }
     }
 }
@@ -155,8 +156,8 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
     // A timer that counts down counts here as fast as on the boot
     // processor, or this one is left out: one rate sets them all.
     if let Some((rate, hz)) = expect.once {
-        if !crate::once_alike(p, hz, rate).map_err(Left::Controller)? {
-            return Err(Left::Timer);
+        if let Err(measured) = crate::once_alike(p, hz, rate).map_err(Left::Controller)? {
+            return Err(Left::Timer(measured));
         }
     }
     crate::timer_on(p, expect.once.is_some()).map_err(Left::Controller)?;
