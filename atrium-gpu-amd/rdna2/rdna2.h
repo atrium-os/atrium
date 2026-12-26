@@ -316,6 +316,19 @@ struct rdna2_softc {
 	u_int			cleans;
 };
 
+/*
+ * kenv hw.atrium_rdna2.inject bits. Every bit is reserved here, on main,
+ * before any branch uses it, so two branches never take the same one:
+ *   0x1 .. 0x4000     defined below (main)
+ *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page; not for main)
+ *   0x10000           COPY_UNCHECKED    (rdna2-copy-bound)
+ *   0x20000           SETTLE_SHORT      (rdna2-copy-bound)
+ *   0x40000           SETTLE_NOHEAD     (rdna2-copy-bound)
+ *   0x80000           DUMMY_PLANT       (rdna2-dummy-page)
+ *   0x100000          DEAD_WIDEN        (rdna2-dead-range)
+ *   0x200000          DEAD_NONE         (rdna2-dead-range)
+ *   0x400000 and up   free: take the next one here first
+ */
 #define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
 #define RDNA2_INJECT_HQD_STUCK	0x2	/* the first queue stop fails */
 #define RDNA2_INJECT_FAULT_QUIET 0x4	/* no fault lines, only the count */

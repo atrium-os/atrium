@@ -90,6 +90,8 @@ pub struct Tier2Registry {
     /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
     fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
+    /// Per-FS image slots (lazy, cached): see [`Self::fs_image_slots`].
+    fs_image_slots_by_id: Mutex<HashMap<Tier2ShaderId, Option<Arc<atrium_spv_ir::ImageSlots>>>>,
     /// Per-VS input records (lazy, cached): see [`Self::vs_inputs`].
     vs_inputs_by_id: Mutex<HashMap<Tier2ShaderId, Option<Arc<[VsInput]>>>>,
     /// Per shader id: each graphics stage's uniform blocks in the order
@@ -139,9 +141,12 @@ pub(crate) const FS_TABLE_MAX_SLOTS: u32 = 1024;
 /// translate counts as taking derivatives with no slots, which still gets
 /// it a table of valid helper pointers (it would not compile either).
 fn fs_table_use_of(spirv: &[u8]) -> Option<FsTableUse> {
-    let Ok(m) = atrium_spv_frontend::translate(spirv) else {
+    let Ok(mut m) = atrium_spv_frontend::translate(spirv) else {
         return Some(FsTableUse { derivatives: true, slots: 0 });
     };
+    // Slots as the compiled code numbers them (`fs_image_slots`); a module
+    // the pass refuses was not compiled and draws nothing.
+    let _ = atrium_spv_ir::assign_cpu_image_slots(&mut m);
     let mut table = false;
     let mut derivatives = false;
     let mut slots = 0u32;
@@ -188,6 +193,7 @@ impl Tier2Registry {
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            fs_image_slots_by_id: Mutex::new(HashMap::new()),
             vs_inputs_by_id: Mutex::new(HashMap::new()),
             uniform_blocks_by_id: Mutex::new(HashMap::new()),
             fs_input_bytes_by_id: Mutex::new(HashMap::new()),
@@ -414,6 +420,23 @@ impl Tier2Registry {
         lanes
     }
 
+    /// Which bound image fills each slot of this fragment shader's
+    /// descriptor table, from its own SPIR-V and the same pass the
+    /// compiler ran (`atrium_spv_ir::assign_cpu_image_slots`). `None`, and
+    /// the draw is refused, when the module does not translate or the
+    /// pass refuses it.
+    pub fn fs_image_slots(&self, id: Tier2ShaderId) -> Option<Arc<atrium_spv_ir::ImageSlots>> {
+        if let Some(l) = self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return l.clone();
+        }
+        let slots = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .and_then(|mut m| atrium_spv_ir::assign_cpu_image_slots(&mut m).ok())
+            .map(Arc::new);
+        self.cache_if_held(&self.fs_image_slots_by_id, id, slots.clone());
+        slots
+    }
+
     /// Where a vertex shader's compiled code reads each of its Location
     /// inputs in one vertex's record, from its own SPIR-V, in Location
     /// order. Vertex assembly packs a vertex to exactly this layout, so
@@ -512,6 +535,7 @@ impl Tier2Registry {
             self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
@@ -528,6 +552,7 @@ impl Tier2Registry {
             + self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
@@ -4612,6 +4637,7 @@ mod srgb_tests {
             slice_bytes: 0,
         };
         let samp = atrium_spv_runtime::SamplerDesc {
+            mip_linear: 0,
             mag_filter: 0,
             min_filter: 0,
             wrap_s: 0,

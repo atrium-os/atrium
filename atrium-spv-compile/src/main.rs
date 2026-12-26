@@ -486,6 +486,11 @@ fn compile(args: &Args, spirv: &[u8])
     // single-use FMul→FAdd into one FMADD — the measured ~1.3× gap to LLVM
     // on compute-heavy shaders (bench_fs_codegen).
     atrium_spv_ir::fuse_fma(&mut module);
+    // The CPU backends take an image's descriptor-table slot from its
+    // binding; images of several sets get distinct slots, which the host
+    // reads from the same pass (`Tier2Registry::fs_image_slots`).
+    atrium_spv_ir::assign_cpu_image_slots(&mut module)
+        .map_err(CompileError::Unsupported)?;
     let frontend_us = t_frontend.elapsed().as_micros();
 
     // 4. Backend.
