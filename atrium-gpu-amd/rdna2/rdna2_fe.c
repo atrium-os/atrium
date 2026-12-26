@@ -1773,7 +1773,8 @@ rdna2_fe_wait_tick(struct rdna2_softc *sc, struct rdna2_fe_wait *w)
 {
 	uint32_t r;
 
-	if (w->total_ms >= RDNA2_FE_SETTLE_MS)
+	if (w->total_ms >= ((sc->inject & RDNA2_INJECT_SETTLE_SHORT) != 0 ?
+	    10 : RDNA2_FE_SETTLE_MS))
 		return (false);
 	pause_sbt("rdna2cw", SBT_1MS, 0, 0);
 	w->total_ms++;

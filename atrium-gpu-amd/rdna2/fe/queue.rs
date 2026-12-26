@@ -60,12 +60,20 @@ pub const HANG_MS: i64 = 4000;
 /// Copy requests per submission, and their bytes in all (atrium_gpu_amd_abi.h).
 const COPY_MAX_OPS: usize = sys::ATRIUM_GPU_COPY_MAX_OPS as usize;
 const COPY_MAX_BYTES: u64 = 256 << 20;
+/// A copy queue's bytes in flight (its pending submissions'): past it, EAGAIN as
+/// for a full ring. With RDNA2_FE_CQ slots (16) this bounds what the engine can
+/// hold to 16 GiB, under RDNA2_FE_SETTLE_MS (30 s) at anything over 0.6 GB/s, so
+/// a settle that reaches its cap finds a client's work stuck, not an innocent
+/// one queued behind work that is still running.
+const COPY_QUEUE_INFLIGHT: u64 = 1 << 30;
 const COPY_OP_SIZE: usize = size_of::<sys::atrium_gpu_copy_op>();
 // The kernel IB window keeps a slot per pending submission (rdna2_fe.h).
 const _: () = assert!(MAX_PENDING <= sys::RDNA2_FE_CQ_IBS as usize);
 
 struct Pending {
     seq: u32,
+    /// A copy submission's bytes (COPY_QUEUE_INFLIGHT).
+    bytes: u64,
     n: usize,
     outs: [Option<FileRef<SyncObj>>; MAX_DEPS],
     vals: [u64; MAX_DEPS],
@@ -96,6 +104,8 @@ struct QState {
     /// Lost to a fault or hang: refuses new work with EIO.
     lost: bool,
     seqno: u64,
+    /// The pending submissions' bytes (a copy queue's; COPY_QUEUE_INFLIGHT).
+    inflight: u64,
 }
 
 pub struct Queue {
@@ -175,6 +185,7 @@ impl QState {
         if let Some(mut p) = self.ring[self.head].take() {
             if self.copy {
                 vm.copy_release(self.hw.as_ptr() as usize, p.seq);
+                self.inflight -= p.bytes;
             }
             p.finish(error);
             vm.busy.fetch_sub(1, Ordering::AcqRel);
@@ -241,7 +252,7 @@ impl Drop for Queue {
             drop(st);
             let mine = &seqs[..n];
             let dev = self.dev;
-            let how = settle(
+            let mut how = settle(
                 dev,
                 || {
                     mine.iter().any(|&s| {
@@ -252,6 +263,15 @@ impl Drop for Queue {
                 },
                 |s| mine.contains(&s),
             );
+            if how == Settled::Capped {
+                // SAFETY: plain read of the engine's fence.
+                let head = unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) };
+                if mine.contains(&head) {
+                    how = Settled::Stuck;
+                } else {
+                    let _ = charge_ring_head(dev, head);
+                }
+            }
             st = sx_xlock(&self.state);
             // SAFETY: from rdna2_fe_cq_new: stopped (its work landed, or the engine was
             // reset or halted), so the engine no longer reads its window; what landed is
@@ -339,7 +359,8 @@ impl Queue {
                 return Err(ErrCode::from(r));
             }
         }
-        let mut p = Pending { seq: 0, n: 0, outs: [const { None }; MAX_DEPS], vals: [0; MAX_DEPS] };
+        let bytes: u64 = ops[..nops].iter().map(|o| o.size).sum();
+        let mut p = Pending { seq: 0, bytes, n: 0, outs: [const { None }; MAX_DEPS], vals: [0; MAX_DEPS] };
         for i in 0..a.out_dep_count as usize {
             let addr = a.out_dep_ptr.checked_add((i * pt_size) as u64).ok_or(EINVAL)?;
             let pt: sys::atrium_gpu_syncobj_point = UserSlice::new(addr, pt_size).read_obj()?;
@@ -362,7 +383,7 @@ impl Queue {
         if st.lost {
             return Err(EIO);
         }
-        if st.len == MAX_PENDING {
+        if st.len == MAX_PENDING || st.inflight + bytes > COPY_QUEUE_INFLIGHT {
             return Err(EAGAIN);
         }
         let mut seq: u32 = 0;
@@ -406,6 +427,7 @@ impl Queue {
         let tail = (st.head + st.len) % MAX_PENDING;
         st.ring[tail] = Some(p);
         st.len += 1;
+        st.inflight += bytes;
         self.vm.busy.fetch_add(1, Ordering::AcqRel);
         st.seqno += 1;
         a.out_seqno = st.seqno;
@@ -503,6 +525,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
                 copy,
                 faults0,
                 ring: [const { None }; MAX_PENDING],
+                inflight: 0,
                 head: 0,
                 len: 0,
                 head_since: 0,
@@ -611,6 +634,33 @@ pub fn settle(dev: Dev, mut pending: impl FnMut() -> bool, ours: impl Fn(u32) ->
             return Settled::Capped;
         }
     }
+}
+
+/// The settle cap passed with the engine on submission `head`: reset it charged to
+/// the queue whose work that is, if it is a live one (a closing queue's own settle
+/// charges itself). Its work and everyone's on the engine is dropped. false: no
+/// live queue owns `head` (the caller's stop resets, uncharged).
+pub fn charge_ring_head(dev: Dev, head: u32) -> bool {
+    let list = sx_xlock(&dev.fe().queues);
+    for p in list.iter().flatten() {
+        // SAFETY: registered queues are live until they take themselves out, under this lock.
+        let q = unsafe { p.as_ref() };
+        if !q.copy {
+            continue;
+        }
+        let mut st = sx_xlock(&q.state);
+        let owns = (0..st.len).any(|i| st.ring[(st.head + i) % MAX_PENDING].as_ref().is_some_and(|p| p.seq == head));
+        if owns {
+            // SAFETY: our live copy queue; stop does not wait.
+            unsafe { sys::rdna2_fe_cq_stop(q.dev.raw(), st.hw.as_ptr(), true) };
+            st.retire(q.dev, &q.vm);
+            if st.len != 0 && !st.lost {
+                st.lose(q.dev, &q.vm, "its work held the copy engine past the settle cap");
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// Stop every copy queue of `vm` (teardown of a binding whose copies did not land:

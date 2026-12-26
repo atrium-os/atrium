@@ -735,9 +735,19 @@ impl BoFile {
         if copying {
             let vm = &bind.vm;
             let (lo, hi) = (bind.va, bind.va.saturating_add(self.size));
-            let how = super::queue::settle(vm.dev(), || vm.copying_overlaps(lo, hi), |s| vm.copying_has(s));
-            if how != super::queue::Settled::Landed {
-                super::queue::stop_copy_queues(vm, how == super::queue::Settled::Stuck);
+            use super::queue::{Settled, charge_ring_head, settle, stop_copy_queues};
+            let mut how = settle(vm.dev(), || vm.copying_overlaps(lo, hi), |s| vm.copying_has(s));
+            if how == Settled::Capped {
+                // SAFETY: plain read of the engine's fence.
+                let head = unsafe { sys::rdna2_fe_sdma_stuck(vm.dev().raw()) };
+                if vm.copying_has(head) {
+                    how = Settled::Stuck;
+                } else {
+                    let _ = charge_ring_head(vm.dev(), head);
+                }
+            }
+            if how != Settled::Landed {
+                stop_copy_queues(vm, how == Settled::Stuck);
             }
         }
         let n = self.npages();

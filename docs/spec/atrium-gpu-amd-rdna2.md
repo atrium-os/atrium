@@ -805,10 +805,18 @@ waits the same way for its own outstanding work. Such a wait ends a reset
 charged to the app only when the engine's read pointer has not moved for
 1 s and the oldest work not landed is the app's own (by sequence number,
 the rule `fe_cq_hang` uses); stuck on another app's work, it waits for
-that queue's own hang check; still moving after 30 s (or another app's
-hang never reset), the engine is reset uncharged (`copy_uncharged`). So a
-normal exit loses nothing, and an app whose work queued behind another's
-is never charged. Before this, such an access faulted,
+that queue's own hang check. At the 30 s cap the reset is charged to the
+owner of the oldest work not landed (the ring head), if a live queue owns
+it (`charge_ring_head`); only work no live queue owns is reset uncharged
+(`copy_uncharged`). The cap is not reached by legitimate work: a submission
+carries at most 256 MiB (`ATRIUM_GPU_COPY_MAX_BYTES`; the ICD splits larger
+copies) and a copy queue holds at most 1 GiB in flight (EAGAIN past it, as
+for a full ring), so the engine's 16 copy-queue slots hold at most 16 GiB,
+under 30 s at anything over 0.6 GB/s (si_client_test 9e measures the
+rate). So a normal exit loses nothing, and an app whose work queued behind
+another's is never charged. Open: a teardown's wait can hold an exiting
+process up to 30 s; the follow-up is to leave the binding mapped with its
+pages kept and let a taskqueue settle, clear, flush and free it. Before this, such an access faulted,
 and the hubs send a faulting access to their fault-default page, which every
 VM shares (a channel between apps). Memory safety did not depend on it: the
 free order already kept unbound pages until the VM was idle. si_client_test
@@ -816,8 +824,11 @@ free order already kept unbound pages until the VM was idle. si_client_test
 which no Vulkan copy breaks; the ICD must never merge copy regions across
 buffers (sparse binding would need this revisited). `kenv hw.atrium_rdna2.inject=0x10000` skips the binding check so
 si_client_test (`SI_COPY_UNCHECKED=1`) can still show a copy fault stays in
-its VM; `SI_COPY_BEHIND=1` (inject SDMA_HANG) checks that B, exiting with work
-behind A's hung copy, is not charged (`copy_charges`, `copy_charge_uid`).
+its VM. 9d (`SI_COPY_BEHIND=1`, inject SDMA_HANG) and 9e (`SI_COPY_MOVING=1`,
+inject 0x20000: a 10 ms cap) use two minted clients, A and B: B exits with
+work behind A's hung (9d) or still-moving (9e) copies, and exactly one
+reset is charged, to A's uid (`copy_charges`, `copy_charge_uid`); B mints
+again and A, banned, cannot; nothing is reset uncharged.
 
 ### Doorbells for compute queues (2026-12-21)
 

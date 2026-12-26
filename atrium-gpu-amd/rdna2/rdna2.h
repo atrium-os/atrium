@@ -357,6 +357,9 @@ struct rdna2_softc {
  * VM's bindings (fe/vm.rs copy_claim): a client's copy can fault again, so
  * si_client_test checks the fault stays inside its VM. */
 #define RDNA2_INJECT_COPY_UNCHECKED 0x10000
+/* A settle wait's cap is 10 ms, not RDNA2_FE_SETTLE_MS: si_client_test
+ * 9e reaches it behind copy work that is still moving. */
+#define RDNA2_INJECT_SETTLE_SHORT 0x20000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
