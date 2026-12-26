@@ -613,6 +613,10 @@ rdna2_attach(device_t dev)
 	    "the slowest clean that landed, in ms (it is given CLEAN_MS)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dummy_dirty", CTLFLAG_RD, &sc->dummy_dirty, 0,
+	    "handovers that found the fault-default page written (zeroed)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
 	    "live client shader queues of the owner holding the device");
 	/* Read-only: kenv hw.atrium_rdna2.gfx_share at attach, until tested. */

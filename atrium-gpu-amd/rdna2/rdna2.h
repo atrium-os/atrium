@@ -172,6 +172,7 @@ struct rdna2_softc {
 	bool			clean_reset;
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
+	u_int			dummy_dirty;	/* handovers that found it non-zero */
 	u_int			clean_hangs;	/* inject 0x800: hung so far */
 	uint32_t		excl_kind;
 	uint64_t		excl_owner;
