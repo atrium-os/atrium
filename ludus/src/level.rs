@@ -65,6 +65,8 @@ impl Level {
                         occlusion_strength: finish.occlusion_strength,
                         emissive: finish.emissive,
                         emissive_texture: named(finish.emissive_texture)?,
+                        opacity: finish.opacity,
+                        alpha: finish.alpha,
                     };
                     scene.finish(material.base_colour, texture, &finish)?
                 }

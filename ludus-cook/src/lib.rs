@@ -434,10 +434,21 @@ impl Cook<'_> {
             occlusion_strength: occlusion_strength.clamp(0.0, 1.0),
             emissive: emissive.map(|x| x.clamp(0.0, 1.0)),
             emissive_texture,
+            // glTF: an opaque material's alpha is not read at all.
+            opacity: match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 1.0,
+                _ if a.is_finite() => a.clamp(0.0, 1.0),
+                _ => return refuse(format!("{which}: its alpha is not a finite number")),
+            },
+            alpha: match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => ludus_scene::index::Alpha::Opaque,
+                gltf::material::AlphaMode::Blend => ludus_scene::index::Alpha::Blended,
+                gltf::material::AlphaMode::Mask => match material.alpha_cutoff().unwrap_or(0.5) {
+                    cutoff if cutoff.is_finite() => ludus_scene::index::Alpha::Cut(cutoff.clamp(0.0, 1.0)),
+                    _ => return refuse(format!("{which}: its alpha cutoff is not a finite number")),
+                },
+            },
         };
-        if a != 1.0 || material.alpha_mode() != gltf::material::AlphaMode::Opaque {
-            self.note(format!("{which}: transparency is not drawn yet; it is drawn opaque"));
-        }
         if !material.double_sided() {
             self.note("single-sided materials are drawn on both sides".into());
         }

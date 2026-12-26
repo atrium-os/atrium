@@ -191,7 +191,6 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     assert_eq!(
         report.notes,
         [
-            "material shiny: transparency is not drawn yet; it is drawn opaque",
             "single-sided materials are drawn on both sides",
         ]
     );
@@ -244,6 +243,8 @@ fn every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range() {
         occlusion_strength: 1.0,
         emissive: [0.0; 3],
         emissive_texture: None,
+        opacity: 1.0,
+        alpha: ludus_scene::index::Alpha::Opaque,
     };
     // The helper's material says only that it is no metal.
     let report = attempt(&|_| {}).unwrap();
@@ -259,6 +260,30 @@ fn every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range() {
     })
     .unwrap();
     assert_eq!(report.index.finishes, [Finish { metallic: 0.5, roughness: 0.25, emissive: [1.0, 0.25, 0.0], ..plain }]);
+
+    // How its alpha is read: glTF's three modes, the cutoff a half
+    // where the file gives none, and an opaque material's alpha not read
+    // at all.
+    use ludus_scene::index::Alpha;
+    let mut alpha = |mode: Value, factor: f32| {
+        let mut material = json!({"doubleSided": true, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, factor]}});
+        for (key, value) in mode.as_object().unwrap() {
+            material[key] = value.clone();
+        }
+        let report = attempt(&|doc| doc["materials"][0] = material.clone()).unwrap();
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let finish = report.index.finishes[0];
+        // The alpha survives the index's own bytes.
+        let again = ludus_scene::index::Index::decode(&report.index.encode().unwrap()).unwrap();
+        assert_eq!(again.finishes, report.index.finishes);
+        (finish.opacity, finish.alpha)
+    };
+    assert_eq!(alpha(json!({}), 0.25), (1.0, Alpha::Opaque));
+    assert_eq!(alpha(json!({"alphaMode": "OPAQUE"}), 0.25), (1.0, Alpha::Opaque));
+    assert_eq!(alpha(json!({"alphaMode": "BLEND"}), 0.25), (0.25, Alpha::Blended));
+    assert_eq!(alpha(json!({"alphaMode": "MASK"}), 0.75), (0.75, Alpha::Cut(0.5)));
+    assert_eq!(alpha(json!({"alphaMode": "MASK", "alphaCutoff": 0.9}), 1.0), (1.0, Alpha::Cut(0.9)));
+    assert_eq!(alpha(json!({"alphaMode": "MASK", "alphaCutoff": 7.0}), 1.0), (1.0, Alpha::Cut(1.0)));
 
     // Every texture of a finish, each the file's one image: cooked once.
     let textured = |doc: &mut Value| {

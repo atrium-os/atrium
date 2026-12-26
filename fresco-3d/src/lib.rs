@@ -869,6 +869,38 @@ pub struct FinishParams {
     /// colour.
     pub emissive: [f32; 3],
     pub emissive_texture: u32,
+    /// How much of the surface is there, 0..=1; times the alpha of the
+    /// base colour texture. Read as [`FinishParams::alpha_mode`] says.
+    pub alpha: f32,
+    /// [`ALPHA_OPAQUE`], [`ALPHA_CUT`] or [`ALPHA_BLENDED`].
+    pub alpha_mode: u32,
+    /// For [`ALPHA_CUT`]: the surface is there where its alpha is no
+    /// less than this, 0..=1.
+    pub alpha_cutoff: f32,
+}
+
+/// The surface is all there: its alpha is not read.
+pub const ALPHA_OPAQUE: u32 = 0;
+/// The surface is there, whole, where its alpha reaches the cutoff, and
+/// absent elsewhere: not seen, not lit, and casting no shadow. The test
+/// reads the base colour texture's alpha from the image alone, whatever
+/// its footprint, so that every pass of every renderer cuts alike.
+pub const ALPHA_CUT: u32 = 1;
+/// The surface's colour times its alpha joins what is behind it times
+/// the rest. It is no one's nearest surface, casts no shadow, and hides
+/// nothing; see [`blended_objects`] for the order.
+pub const ALPHA_BLENDED: u32 = 2;
+/// The most blended objects a frame draws; of more, the farthest are
+/// left out.
+pub const MAX_BLENDED: usize = 4096;
+
+/// A resolved finish's [`FinishParams::alpha_mode`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Alpha {
+    Opaque,
+    /// The cutoff.
+    Cut(f32),
+    Blended,
 }
 
 impl FinishParams {
@@ -880,6 +912,9 @@ impl FinishParams {
             && self.normal_scale.abs() <= MAX_NORMAL_SCALE
             && unit(&self.occlusion_strength)
             && self.emissive.iter().all(|v| (0.0..=1e6).contains(v))
+            && unit(&self.alpha)
+            && self.alpha_mode <= ALPHA_BLENDED
+            && unit(&self.alpha_cutoff)
     }
 }
 
@@ -897,6 +932,87 @@ pub struct Finish {
     pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<Arc<Texture>>,
+    /// The record's alpha: times the base colour texture's.
+    pub opacity: f32,
+    pub alpha: Alpha,
+}
+
+impl Finish {
+    /// A finish of these two numbers and nothing else: no texture, no
+    /// glow, all there.
+    pub fn of(metallic: f32, roughness: f32) -> Self {
+        Self {
+            metallic,
+            roughness,
+            metallic_roughness: None,
+            normal: None,
+            normal_scale: 1.0,
+            occlusion: None,
+            occlusion_strength: 1.0,
+            emissive: [0.0; 3],
+            emissive_texture: None,
+            opacity: 1.0,
+            alpha: Alpha::Opaque,
+        }
+    }
+}
+
+/// The blended objects of a scene in the order a frame draws them,
+/// farthest first: each a run of geometry placements (`first`, `count`),
+/// one for a model and every row for a batch. An object's distance is
+/// from the eye to the centre of its mesh's box where the placement puts
+/// it (a pose is not looked at), and for a batch to the centre of the box
+/// about its rows' centres; equal distances go by placement number. Of
+/// more than [`MAX_BLENDED`] the farthest are left out and counted.
+/// Within an object nothing is sorted: rows in row order, triangles in
+/// the mesh's order.
+pub struct BlendedObjects {
+    pub order: Vec<(usize, usize)>,
+    pub left_out: usize,
+}
+
+pub fn blended_objects(snapshot: &Snapshot) -> BlendedObjects {
+    let centre = |placed: &GeometrySurface| -> [f32; 3] {
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in &placed.geometry.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let [x, y, z]: [f32; 3] = std::array::from_fn(|k| if lo[k] <= hi[k] { (lo[k] + hi[k]) * 0.5 } else { 0.0 });
+        match &placed.world_from_mesh {
+            Some(rows) => rows.map(|[a, b, c, d]| a * x + b * y + c * z + d),
+            None => [x, y, z],
+        }
+    };
+    let mut objects: Vec<(f32, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while let Some(placed) = snapshot.geometry.get(i) {
+        let mut count = 1;
+        if let Some(batch) = &placed.batch {
+            while snapshot.geometry.get(i + count).and_then(|next| next.batch.as_ref()).is_some_and(|next| next.node == batch.node) {
+                count += 1;
+            }
+        }
+        if placed.finish.as_ref().is_some_and(|finish| finish.alpha == Alpha::Blended) {
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for row in snapshot.geometry.iter().skip(i).take(count) {
+                let c = centre(row);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(c[k]);
+                    hi[k] = hi[k].max(c[k]);
+                }
+            }
+            let squared: f32 = (0..3).map(|k| ((lo[k] + hi[k]) * 0.5 - snapshot.camera.origin[k]).powi(2)).sum();
+            // A distance that is no number sorts as the farthest.
+            objects.push((if squared.is_nan() { f32::INFINITY } else { squared }, i, count));
+        }
+        i += count;
+    }
+    objects.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let left_out = objects.len().saturating_sub(MAX_BLENDED);
+    BlendedObjects { order: objects.into_iter().skip(left_out).map(|(_, first, count)| (first, count)).collect(), left_out }
 }
 
 /// Name a cooked surface stage in the title's asset store by its SHA-256,
@@ -1522,6 +1638,12 @@ impl Snapshot {
                         occlusion_strength: m.occlusion_strength,
                         emissive: m.emissive,
                         emissive_texture: textured(m.emissive_texture)?,
+                        opacity: m.alpha,
+                        alpha: match m.alpha_mode {
+                            ALPHA_CUT => Alpha::Cut(m.alpha_cutoff),
+                            ALPHA_BLENDED => Alpha::Blended,
+                            _ => Alpha::Opaque,
+                        },
                     };
                     (m.base_colour, m.base_colour_texture, None, Some(finish))
                 }
@@ -4178,6 +4300,9 @@ mod geometry_tests {
             occlusion_strength: 1.0,
             emissive: [0.0; 3],
             emissive_texture: 0,
+            alpha: 1.0,
+            alpha_mode: ALPHA_OPAQUE,
+            alpha_cutoff: 0.5,
         };
         set(&mut s, 6, MODEL, ModelParams { geometry: 1, material: 7, world_from_mesh: place }).unwrap();
 
@@ -4322,6 +4447,10 @@ mod geometry_tests {
             FinishParams { occlusion_strength: 2.0, ..plain.clone() },
             FinishParams { emissive: [f32::INFINITY, 0.0, 0.0], ..plain.clone() },
             FinishParams { base_colour: [1.5, 0.0, 0.0], ..plain.clone() },
+            FinishParams { alpha: 1.5, ..plain.clone() },
+            FinishParams { alpha: f32::NAN, ..plain.clone() },
+            FinishParams { alpha_mode: 3, ..plain.clone() },
+            FinishParams { alpha_cutoff: -0.1, ..plain.clone() },
         ] {
             assert_eq!(set(&mut s, 8, FINISH, bad), Err("invalid"));
         }

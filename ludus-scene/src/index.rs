@@ -66,6 +66,12 @@ const FLAG_LOOKS: u32 = 4;
 /// surface sends of itself (3×f32) and that light's texture (u32 or
 /// NONE). A reader from before finishes refuses the flag.
 const FLAG_FINISHES: u32 = 8;
+/// After the finishes: `u32 alphas`, then for each finish that is not
+/// all there and opaque its `u32 material`, its alpha (f32, 0..=1), how
+/// the alpha is read (u32: 1 cut-out, 2 blended, 0 opaque) and the
+/// cut-out's cutoff (f32, 0..=1). Each names a material with a finish,
+/// once. A reader from before alpha refuses the flag.
+const FLAG_ALPHAS: u32 = 16;
 /// As `fresco_3d::MAX_NORMAL_SCALE`: the most a normal texture is scaled
 /// by, either way.
 pub const MAX_NORMAL_SCALE: f32 = 16.0;
@@ -141,6 +147,30 @@ pub struct Finish {
     pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<u32>,
+    /// How much of the surface is there, 0..=1, times the alpha of the
+    /// material's texture; read as `alpha` says.
+    pub opacity: f32,
+    pub alpha: Alpha,
+}
+
+/// How a finish's alpha is read (`fresco_3d::ALPHA_OPAQUE` and its
+/// fellows).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Alpha {
+    /// Not at all: the surface is all there.
+    Opaque,
+    /// The surface is there where its alpha reaches this cutoff, 0..=1.
+    Cut(f32),
+    /// The surface's colour joins what is behind it by its alpha.
+    Blended,
+}
+
+impl Finish {
+    /// Whether the finish says anything of alpha: one that is all there
+    /// and opaque is written without.
+    fn has_alpha(&self) -> bool {
+        (self.opacity, self.alpha) != (1.0, Alpha::Opaque)
+    }
 }
 
 /// One joint of a skin.
@@ -279,7 +309,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES | FLAG_ALPHAS) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -489,6 +519,8 @@ impl Index {
                     occlusion_strength: r.f32()?,
                     emissive: r.floats()?,
                     emissive_texture: textured(&mut r)?,
+                    opacity: 1.0,
+                    alpha: Alpha::Opaque,
                 };
                 if finish.material >= materials
                     || out.finishes.iter().any(|f| f.material == finish.material)
@@ -503,6 +535,36 @@ impl Index {
                     return Err("a finish is out of range");
                 }
                 out.finishes.push(finish);
+            }
+        }
+        if flags & FLAG_ALPHAS != 0 {
+            let alphas = r.u32()?;
+            if alphas == 0 || alphas as usize > out.finishes.len() {
+                return Err("index holds alphas for finishes it lacks");
+            }
+            let mut named = Vec::new();
+            for _ in 0..alphas {
+                let (material, opacity, mode, cutoff) = (r.u32()?, r.f32()?, r.u32()?, r.f32()?);
+                let Some(finish) = out.finishes.iter_mut().find(|f| f.material == material) else {
+                    return Err("an alpha names a material with no finish");
+                };
+                if named.contains(&material) {
+                    return Err("an alpha names a material with no finish");
+                }
+                named.push(material);
+                if !colour(&[opacity, cutoff, 0.0]) {
+                    return Err("a finish is out of range");
+                }
+                finish.opacity = opacity;
+                finish.alpha = match mode {
+                    0 => Alpha::Opaque,
+                    1 => Alpha::Cut(cutoff),
+                    2 => Alpha::Blended,
+                    _ => return Err("a finish is out of range"),
+                };
+                if (finish.opacity, finish.alpha) == (1.0, Alpha::Opaque) {
+                    return Err("an alpha that says nothing");
+                }
             }
         }
         if !r.0.is_empty() {
@@ -532,7 +594,8 @@ impl Index {
         let flags = if self.camera.is_some() { FLAG_CAMERA } else { 0 }
             | if self.sun.is_some() { FLAG_SUN } else { 0 }
             | if self.looks.is_empty() { 0 } else { FLAG_LOOKS }
-            | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES };
+            | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES }
+            | if self.finishes.iter().any(Finish::has_alpha) { FLAG_ALPHAS } else { 0 };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -631,6 +694,21 @@ impl Index {
                 floats(&mut out, &[finish.occlusion_strength]);
                 floats(&mut out, &finish.emissive);
                 out.extend_from_slice(&finish.emissive_texture.unwrap_or(NONE).to_le_bytes());
+            }
+        }
+        let alphas = self.finishes.iter().filter(|finish| finish.has_alpha()).count();
+        if alphas != 0 {
+            out.extend_from_slice(&count(alphas)?.to_le_bytes());
+            for finish in self.finishes.iter().filter(|finish| finish.has_alpha()) {
+                let (mode, cutoff) = match finish.alpha {
+                    Alpha::Opaque => (0u32, 0.0),
+                    Alpha::Cut(cutoff) => (1, cutoff),
+                    Alpha::Blended => (2, 0.0),
+                };
+                out.extend_from_slice(&finish.material.to_le_bytes());
+                floats(&mut out, &[finish.opacity]);
+                out.extend_from_slice(&mode.to_le_bytes());
+                floats(&mut out, &[cutoff]);
             }
         }
         Self::decode(&out)?;
@@ -819,6 +897,8 @@ mod tests {
             occlusion_strength: 0.75,
             emissive: [2.0, 0.5, 0.0],
             emissive_texture: Some(0),
+            opacity: 1.0,
+            alpha: Alpha::Opaque,
         };
         let look = Look { material: 1, stage: [7; 32], own: [0.0; 16] };
         let mut index = sample();
@@ -829,6 +909,29 @@ mod tests {
         assert_eq!(Index::decode(&bytes).unwrap(), index);
         // The finish is all that was added, at the end, under its flag.
         assert_eq!(bytes.len(), plain.len() + 4 + 48);
+        // Its alpha, where it says anything of it, is sixteen bytes more
+        // under a flag of its own, and comes back as written.
+        for (opacity, alpha) in [(0.5, Alpha::Blended), (1.0, Alpha::Cut(0.25)), (0.75, Alpha::Opaque)] {
+            let mut sheer = index.clone();
+            sheer.finishes[0].opacity = opacity;
+            sheer.finishes[0].alpha = alpha;
+            let with = sheer.encode().unwrap();
+            assert_eq!(with.len(), bytes.len() + 4 + 16);
+            assert_eq!(Index::decode(&with).unwrap(), sheer);
+            for len in bytes.len()..with.len() {
+                assert!(Index::decode(&with[..len]).is_err(), "{len} bytes of an alpha were read");
+            }
+        }
+        let alpha_refused = |change: &dyn Fn(&mut Index)| {
+            let mut other = index.clone();
+            other.finishes[0].opacity = 0.5;
+            other.finishes[0].alpha = Alpha::Cut(0.5);
+            change(&mut other);
+            other.encode().unwrap_err()
+        };
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = 1.5), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = f32::NAN), "index holds a number out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(-0.5)), "a finish is out of range");
         for len in plain.len()..bytes.len() {
             assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
         }

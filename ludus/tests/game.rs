@@ -1104,6 +1104,8 @@ fn a_levels_finish_is_the_finish_set_by_hand_and_no_plain_material() {
         occlusion_strength: 1.0,
         emissive: [0.0, 0.0, 0.2],
         emissive_texture: None,
+        opacity: 1.0,
+        alpha: index::Alpha::Opaque,
     };
     let play = |finishes: Vec<index::Finish>| {
         let (scene, seen) = coloured(&store);
@@ -1140,6 +1142,8 @@ fn a_levels_finish_is_the_finish_set_by_hand_and_no_plain_material() {
         occlusion_strength: finish.occlusion_strength,
         emissive: finish.emissive,
         emissive_texture: None,
+        opacity: 1.0,
+        alpha: ludus_scene::Alpha::Opaque,
     };
     let material = scene.finish([0.8, 0.1, 0.1], None, &by_hand).unwrap();
     let at = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 3.0], [0.0, 0.0, 0.5, 0.0]];

@@ -390,7 +390,56 @@ impl Accel {
         index
     }
 
+    #[cfg(test)]
     fn nearest(&self, o: V, d: V) -> Option<(&Triangle, f32)> {
+        self.nearest_where(o, d, &|_, _| true)
+    }
+
+    /// Every hit of the ray nearer than `within`, in no order: the
+    /// triangle's place among the triangles, the triangle, the distance.
+    fn each(&self, o: V, d: V, within: f32, visit: &mut dyn FnMut(usize, &Triangle, f32)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv: V = d.map(|x| 1.0 / x);
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let node = &self.nodes[stack[top] as usize];
+            let (mut near, mut far) = (0.0f32, within);
+            for i in 0..3 {
+                let (a, b) = ((node.lo[i] - o[i]) * inv[i], (node.hi[i] - o[i]) * inv[i]);
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+            if near > far {
+                continue;
+            }
+            if node.count == 0 {
+                let here = stack[top];
+                if top + 2 > stack.len() {
+                    return;
+                }
+                stack[top] = node.first;
+                stack[top + 1] = here + 1;
+                top += 2;
+                continue;
+            }
+            let (first, count) = (node.first as usize, node.count as usize);
+            for &t in &self.order[first..first + count] {
+                let t = t as usize;
+                if let Some(distance) = hit_distance(&self.tris[t], o, d) {
+                    if distance < within {
+                        visit(t, &self.tris[t], distance);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The nearest hit among those `accept` lets stand.
+    fn nearest_where(&self, o: V, d: V, accept: &dyn Fn(&Triangle, f32) -> bool) -> Option<(&Triangle, f32)> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -428,13 +477,53 @@ impl Accel {
             for &t in &self.order[first..first + count] {
                 let t = t as usize;
                 if let Some(distance) = hit_distance(&self.tris[t], o, d) {
-                    if closer((distance, t), best) {
+                    if closer((distance, t), best) && accept(&self.tris[t], distance) {
                         best = Some((distance, t));
                     }
                 }
             }
         }
         best.map(|(distance, t)| (&self.tris[t], distance))
+    }
+}
+
+/// How a triangle's placement reads its alpha.
+fn alpha_of(snapshot: &Snapshot, tri: &Triangle) -> crate::Alpha {
+    placed(snapshot, tri).and_then(|placed| placed.finish.as_ref()).map_or(crate::Alpha::Opaque, |finish| finish.alpha)
+}
+
+/// How much of a finish's surface is there at `p` on `tri`, by the image
+/// alone: the finish's alpha times its base colour texture's.
+fn opacity(snapshot: &Snapshot, tri: &Triangle, p: V) -> f32 {
+    let Some(placed) = placed(snapshot, tri) else { return 1. };
+    let Some(finish) = &placed.finish else { return 1. };
+    match &placed.texture {
+        Some(texture) => finish.opacity * texture.sample_plain(coordinates(tri, p))[3],
+        None => finish.opacity,
+    }
+}
+
+/// The scene's triangles that can be someone's nearest surface and cast
+/// a shadow (`solid`: all but the blended ones, a cut-out one where it
+/// is there), and the blended ones.
+struct Seen<'a> {
+    snapshot: &'a Snapshot,
+    solid: Accel,
+    sheer: Accel,
+}
+
+impl<'a> Seen<'a> {
+    fn new(snapshot: &'a Snapshot) -> Result<Self, &'static str> {
+        let (sheer, solid): (Vec<_>, Vec<_>) =
+            triangles(snapshot)?.into_iter().partition(|tri| alpha_of(snapshot, tri) == crate::Alpha::Blended);
+        Ok(Self { snapshot, solid: Accel::new(solid), sheer: Accel::new(sheer) })
+    }
+
+    fn nearest(&self, o: V, d: V) -> Option<(&Triangle, f32)> {
+        self.solid.nearest_where(o, d, &|tri, t| match alpha_of(self.snapshot, tri) {
+            crate::Alpha::Cut(cutoff) => opacity(self.snapshot, tri, add(o, scale(d, t))) >= cutoff,
+            _ => true,
+        })
     }
 }
 fn sample(mut x: u32) -> f32 {
@@ -473,7 +562,7 @@ pub const MAX_EXTENT: usize = 4096;
 /// on a triangle facing `facing`, before the surface's reflectance:
 /// irradiance by the cosine over pi, or nothing in shadow, or where the
 /// sun is behind the triangle or behind `n`.
-fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
+fn sunlight(accel: &Seen<'_>, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
     let cos = dot(n, sun.direction);
     if cos <= 0. || !sun_reaches(accel, sun, o, facing) {
         return [0.; 3];
@@ -483,7 +572,7 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
 
 /// Whether the sun's light arrives at `o` on a triangle facing `facing`:
 /// the sun is in front of the triangle and nothing stands in the way.
-fn sun_reaches(accel: &Accel, sun: &crate::SunParams, o: V, facing: V) -> bool {
+fn sun_reaches(accel: &Seen<'_>, sun: &crate::SunParams, o: V, facing: V) -> bool {
     dot(facing, sun.direction) > 0. && accel.nearest(o, sun.direction).is_none()
 }
 
@@ -545,7 +634,8 @@ fn shaded(
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
-    let accel = Accel::new(triangles(snapshot)?);
+    let accel = Seen::new(snapshot)?;
+    let ranks = ranks(snapshot);
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let (right, up, forward) = crate::facing(c);
@@ -561,9 +651,10 @@ fn shaded(
                 scale(c.vertical, v),
             ));
             let hit = accel.nearest(c.origin, dir);
-            let mut colour = match hit {
-                None => env,
-                Some((tri, t)) => {
+            // What a triangle sends to the eye from where the ray meets
+            // it, and for a finish how much of it is there.
+            let sent = |tri: &Triangle, t: f32| -> (V, f32) {
+                {
                     let facing = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
                     let at = add(c.origin, scale(dir, t));
                     let o = add(at, scale(facing, 0.0002));
@@ -574,7 +665,7 @@ fn shaded(
                     }
                     let (base, uv) = base_at(snapshot, tri, at);
                     let placement = placed(snapshot, tri);
-                    match placement.and_then(|placed| placed.stage.as_ref()) {
+                    let colour = match placement.and_then(|placed| placed.stage.as_ref()) {
                         Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
                         None => match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
                             Some((placed, finish)) => {
@@ -597,13 +688,33 @@ fn shaded(
                                 } else {
                                     Read { levels: &levels, across: [0.; 2], down: [0.; 2] }
                                 };
-                                finished(tri, placed, finish, tri.r, n, uv, dir, env, sun, &read)
+                                let there = match &placed.texture {
+                                    Some(texture) => finish.opacity * read.at(texture, true, uv)[3],
+                                    None => finish.opacity,
+                                };
+                                return (finished(tri, placed, finish, tri.r, n, uv, dir, env, sun, &read), there);
                             }
                             None => mul(base, light),
                         },
-                    }
+                    };
+                    (colour, 1.)
                 }
             };
+            let mut colour = hit.map_or(env, |(tri, t)| sent(tri, t).0);
+            // The blended surfaces in front of that, each object's in the
+            // order a frame draws them and each triangle's as it lies in
+            // its mesh: the colour times how much is there, over the rest.
+            let mut sheer = Vec::new();
+            accel.sheer.each(c.origin, dir, hit.map_or(f32::INFINITY, |(_, t)| t), &mut |place, tri, t| {
+                if let Some(rank) = ranks.get(tri.placement as usize).copied().flatten() {
+                    sheer.push((rank, place, t));
+                }
+            });
+            sheer.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            for (_, place, t) in sheer {
+                let (lit, there) = sent(&accel.sheer.tris[place], t);
+                colour = add(scale(lit, there), scale(colour, 1. - there));
+            }
             // A particle's square lies across the eye's line of sight;
             // the ray meets its plane where it has gone as far forward as
             // the particle's centre is.
@@ -635,6 +746,19 @@ fn shaded(
             [colour[0], colour[1], colour[2], 1.]
         })
         .collect())
+}
+
+/// For each placement, where its object comes among the blended ones a
+/// frame draws ([`crate::blended_objects`]); `None` for a placement that
+/// is not blended or is left out.
+fn ranks(snapshot: &Snapshot) -> Vec<Option<usize>> {
+    let mut ranks = vec![None; snapshot.surfaces.len() + snapshot.geometry.len()];
+    for (rank, (first, count)) in crate::blended_objects(snapshot).order.into_iter().enumerate() {
+        for slot in ranks.iter_mut().skip(snapshot.surfaces.len() + first).take(count) {
+            *slot = Some(rank);
+        }
+    }
+    ranks
 }
 
 /// Every triangle of the scene in world space.
@@ -725,7 +849,7 @@ pub fn primary_at(
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
-    let accel = Accel::new(triangles(snapshot)?);
+    let accel = Seen::new(snapshot)?;
     let c = &snapshot.camera;
     Ok((0..width * height)
         .map(|pixel| {
@@ -753,7 +877,9 @@ pub fn frame_at(
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
-    let accel = Accel::new(triangles(snapshot)?);
+    // A cut-out surface is traced where it is there; a blended one is
+    // not traced at all.
+    let accel = Seen::new(snapshot)?;
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let mut image = Vec::with_capacity(width * height);
@@ -925,6 +1051,142 @@ mod tests {
             },
             texture: None,
         }
+    }
+
+    /// A pane a metre in front of the quad's plane, two wide and two
+    /// high about the middle of the picture, with this finish and this
+    /// texture, its colour `tint` under the environment alone.
+    fn pane(z: f32, tint: [f32; 3], texture: Option<std::sync::Arc<crate::Texture>>, finish: crate::Finish) -> crate::GeometrySurface {
+        crate::GeometrySurface {
+            geometry: std::sync::Arc::new(crate::Geometry {
+                declared: crate::GeometryParams { vertices: 4, triangles: 2, streams: crate::HAS_UVS },
+                asset: None,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                normals: Vec::new(),
+                uvs: vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+                skin: Vec::new(),
+                joints: 0,
+            }),
+            surface: PhysicalSurfaceParams { mesh: 0, reflectance: tint },
+            world_from_mesh: Some([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., z]]),
+            texture,
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: Some(finish),
+        }
+    }
+
+    #[test]
+    fn a_cut_out_surface_is_absent_where_its_alpha_is_low_and_a_blended_one_joins_what_is_behind() {
+        // Chalk that sends back its colour under a white sky: no metal,
+        // rough, so a pane's colour under the environment alone is its
+        // tint times what `under_sky` gives, the same for every pane.
+        let chalk = |alpha: crate::Alpha, opacity: f32| crate::Finish { opacity, alpha, ..crate::Finish::of(0.0, 1.0) };
+        // Left half there, right half not: four texels, white, so that
+        // a quarter and three quarters of the way across lie between two
+        // texels that agree.
+        let halves = std::sync::Arc::new(crate::Texture {
+            width: 4,
+            height: 1,
+            rgba: vec![255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0],
+            asset: [0; 32],
+        });
+        let (w, h) = (64, 64);
+        // Pixels: a pane at z = 1, two wide, fills the picture seen from
+        // z = 2; column 16 reads its left texels and column 47 its right.
+        // The quad lies behind the left half only.
+        let (left, right) = (32 * w + 16, 32 * w + 47);
+
+        let mut scene = quad_scene();
+        scene.sun = Some(crate::SunParams { direction: [0., 0., 1.], irradiance: [1.; 3] });
+        let alone = shaded_at(&scene, w, h).unwrap();
+        scene.geometry.push(pane(1.0, [0.9, 0.1, 0.1], Some(halves.clone()), chalk(crate::Alpha::Cut(0.5), 1.0)));
+        let seen = primary_at(&scene, w, h).unwrap();
+        let lit = shaded_at(&scene, w, h).unwrap();
+        // Where the pane is there it is the nearest surface, and the quad
+        // behind it is in its shadow; where it is cut away the quad is
+        // seen and the sun reaches it as if no pane were there.
+        assert!(matches!(seen[left], Some((1, t)) if (t - 1.0).abs() < 0.2), "{:?}", seen[left]);
+        assert!(matches!(seen[right], None), "{:?}", seen[right]);
+        assert_eq!(lit[right], alone[right]);
+        assert!(lit[left][0] > 2.0 * lit[left][1], "the pane's red: {:?}", lit[left]);
+        // A cutoff the alpha never reaches cuts the whole pane away: the
+        // quad is seen and sunlit as if no pane were there.
+        scene.geometry[0].finish = Some(chalk(crate::Alpha::Cut(1.0), 0.9));
+        assert_eq!(shaded_at(&scene, w, h).unwrap(), alone);
+        assert!(primary_at(&scene, w, h).unwrap().iter().all(|s| !matches!(s, Some((1, _)))));
+        // The path tracer cuts it alike.
+        let traced = frame_at(&scene, w, h).unwrap();
+        let bare = frame_at(&quad_scene_with_sun(), w, h).unwrap();
+        assert_eq!(traced, bare);
+
+        // Blended: half there. No one's nearest surface; its colour
+        // times a half over the colour behind times a half. The right
+        // half, with the texture's alpha of nothing, changes nothing.
+        let mut scene = quad_scene();
+        let alone = shaded_at(&scene, w, h).unwrap();
+        scene.geometry.push(pane(1.0, [0.9, 0.1, 0.1], Some(halves.clone()), chalk(crate::Alpha::Opaque, 1.0)));
+        let solid = shaded_at(&scene, w, h).unwrap();
+        scene.geometry[0].finish = Some(chalk(crate::Alpha::Blended, 0.5));
+        let seen = primary_at(&scene, w, h).unwrap();
+        let lit = shaded_at(&scene, w, h).unwrap();
+        assert_eq!(seen[left], primary_at(&quad_scene(), w, h).unwrap()[left]);
+        for k in 0..3 {
+            assert!((lit[left][k] - (0.5 * solid[left][k] + 0.5 * alone[left][k])).abs() < 1e-6, "{:?}", lit[left]);
+        }
+        assert_eq!(lit[right], alone[right]);
+
+        // Two blended panes: the farther object first whatever their
+        // order in the scene, so the nearer one's colour is on top.
+        let near = pane(1.5, [0.1, 0.1, 0.9], None, chalk(crate::Alpha::Blended, 0.5));
+        let far = pane(1.0, [0.9, 0.1, 0.1], None, chalk(crate::Alpha::Blended, 0.5));
+        let colour = |tint: [f32; 3]| {
+            let mut one = quad_scene();
+            one.geometry.push(pane(1.0, tint, None, chalk(crate::Alpha::Opaque, 1.0)));
+            shaded_at(&one, w, h).unwrap()[left]
+        };
+        let (red, blue) = (colour([0.9, 0.1, 0.1]), colour([0.1, 0.1, 0.9]));
+        for panes in [[near.clone(), far.clone()], [far.clone(), near.clone()]] {
+            let mut both = quad_scene();
+            both.geometry.extend(panes);
+            let lit = shaded_at(&both, w, h).unwrap()[left];
+            for k in 0..3 {
+                let want = 0.5 * blue[k] + 0.5 * (0.5 * red[k] + 0.5 * alone[left][k]);
+                assert!((lit[k] - want).abs() < 1e-6, "{lit:?}");
+            }
+        }
+        // A blended pane behind an opaque surface is not seen, and one
+        // casts no shadow.
+        let mut hidden = quad_scene();
+        hidden.geometry.push(pane(-1.0, [0.9, 0.1, 0.1], None, chalk(crate::Alpha::Blended, 0.5)));
+        assert_eq!(shaded_at(&hidden, w, h).unwrap()[left], alone[left]);
+        let mut sunny = quad_scene_with_sun();
+        let unshadowed = shaded_at(&sunny, w, h).unwrap();
+        sunny.geometry.push(pane(1.0, [0.9, 0.1, 0.1], None, chalk(crate::Alpha::Blended, 0.0)));
+        assert_eq!(shaded_at(&sunny, w, h).unwrap(), unshadowed);
+
+        // The order a frame draws them in: farthest first, equal
+        // distances by place, and of too many the farthest left out.
+        let mut many = quad_scene();
+        many.geometry.push(pane(1.5, [0.5; 3], None, chalk(crate::Alpha::Blended, 0.5)));
+        many.geometry.push(pane(0.5, [0.5; 3], None, chalk(crate::Alpha::Opaque, 1.0)));
+        many.geometry.push(pane(-3.0, [0.5; 3], None, chalk(crate::Alpha::Blended, 0.5)));
+        many.geometry.push(pane(1.5, [0.5; 3], None, chalk(crate::Alpha::Blended, 0.5)));
+        let objects = crate::blended_objects(&many);
+        assert_eq!((objects.order.as_slice(), objects.left_out), (&[(2, 1), (0, 1), (3, 1)][..], 0));
+        let one = many.geometry[0].clone();
+        many.geometry.extend(std::iter::repeat(one).take(crate::MAX_BLENDED));
+        let objects = crate::blended_objects(&many);
+        assert_eq!((objects.order.len(), objects.left_out), (crate::MAX_BLENDED, 3));
+        assert!(!objects.order.contains(&(2, 1)), "the farthest was kept");
+    }
+
+    fn quad_scene_with_sun() -> Snapshot {
+        let mut scene = quad_scene();
+        scene.sun = Some(crate::SunParams { direction: [0., 0., 1.], irradiance: [1.; 3] });
+        scene
     }
 
     #[test]

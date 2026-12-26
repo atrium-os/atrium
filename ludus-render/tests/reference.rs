@@ -1680,17 +1680,7 @@ fn drawn(side: u32, texel: impl Fn(f32, f32) -> [f32; 3]) -> Arc<Texture> {
 
 /// The numbers of a finish with no textures.
 fn finish(metallic: f32, roughness: f32) -> fresco_3d::Finish {
-    fresco_3d::Finish {
-        metallic,
-        roughness,
-        metallic_roughness: None,
-        normal: None,
-        normal_scale: 1.0,
-        occlusion: None,
-        occlusion_strength: 1.0,
-        emissive: [0.0; 3],
-        emissive_texture: None,
-    }
+    fresco_3d::Finish::of(metallic, roughness)
 }
 
 /// A wall and a floor with every texture a finish has, and balls of

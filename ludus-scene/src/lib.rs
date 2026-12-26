@@ -97,7 +97,16 @@ pub struct Finish {
     pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<Texture>,
+    /// How much of the surface is there, 0..=1, times the alpha of the
+    /// material's texture; read as `alpha` says. A cut-out surface is
+    /// absent where that is under its cutoff; a blended one's colour
+    /// joins what is behind it, casts no shadow and is drawn after the
+    /// opaque scene, the farthest object first.
+    pub opacity: f32,
+    pub alpha: Alpha,
 }
+
+pub use index::Alpha;
 
 /// A game's own surface stage, from the title's assets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -378,6 +387,16 @@ impl Scene {
             occlusion_strength: finish.occlusion_strength,
             emissive: finish.emissive,
             emissive_texture: named(finish.emissive_texture),
+            alpha: finish.opacity,
+            alpha_mode: match finish.alpha {
+                Alpha::Opaque => fresco_3d::ALPHA_OPAQUE,
+                Alpha::Cut(_) => fresco_3d::ALPHA_CUT,
+                Alpha::Blended => fresco_3d::ALPHA_BLENDED,
+            },
+            alpha_cutoff: match finish.alpha {
+                Alpha::Cut(cutoff) => cutoff,
+                _ => 0.0,
+            },
         };
         self.set(node, FINISH, &params)?;
         Ok(Material(node))
