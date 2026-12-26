@@ -64,9 +64,9 @@ The broker places a client once, when its session opens (the first
 `OP_GPU_HANDSHAKE` on its door). It never moves a running session: moving
 means rebuilding every buffer, image, pipeline and in-flight fence on the
 other GPU. A placement that has become wrong (the power source changed, the
-window moved to another display) takes effect for the app's next session.
-The one exception is a person reserving a GPU (§6), where relocatable
-sessions move while they run.
+window moved to another display) takes effect for the app's next session,
+except for relocatable sessions, which the broker may move while they run
+(§6.3): when a person reserves a GPU (§6), and to let a GPU sleep (§3.3).
 
 ### 3.1 Inputs, in order
 
@@ -109,6 +109,31 @@ sessions move while they run.
 
 The broker writes each placement and its reason to its log and its
 `drawing` file, so a person can see why an app drew where it did.
+
+### 3.3 Letting a GPU sleep: moving what is left
+
+A placement made while the dGPU was awake anyway (a game was running, so a
+browser opened then was put beside it) goes stale when that work ends: the
+dGPU then stays awake for the browser alone. So the broker looks again
+whenever a session closes or the posture or power source changes:
+
+- If a GPU holds only relocatable sessions, no scanout, and §3.2 would now
+  place each of them elsewhere, the broker moves them (§6.3), one at a time,
+  and the GPU may then sleep.
+- Hysteresis: the GPU must have been in that state for a while (proposed
+  30 s) before anything moves, and a session moved once is not moved again
+  for a few minutes, so a game that starts and stops does not bounce the
+  browser between GPUs.
+- A move happens between the session's frames, when it has nothing in
+  flight for longer than its quiesce takes; a session busy throughout (a
+  video, a WebGL demo) waits for a quieter moment, and a move that would
+  stall a shown frame past one refresh is put off.
+- Moves go the other way only for a reason in §3.1 (the posture went to
+  `performance`, the window moved to the dGPU's display), never to fill a
+  GPU that is awake anyway.
+- The broker logs each move with its reason and its pause, and the move
+  policy is on only after the saving has been measured on the machine
+  (§5 item 3); before that it moves only on a reservation.
 
 ## 4. Showing a frame drawn on the other GPU
 
@@ -239,10 +264,8 @@ stopped.
 
 ## 7. Open questions
 
-- Should the OS ask an app to start a new session when its placement goes
-  stale (on battery, a game left Game Mode)? Proposed: moving a relocatable
-  session (§6.3) for this as well, never a game, and only when the saving
-  is measured to be worth the pause.
+- The hysteresis times in §3.3, and whether a person may pin an app to a
+  GPU so it never moves.
 - How long a quiesce may take before the drain reports a session as stuck,
   and whether a stuck move rolls back (the old objects are freed only after
   the new ones run, so it can).
