@@ -113,6 +113,9 @@
  *                per vertex and a flat int through the GFX12 attribute
  *                ring, the PS interpolates them; every inside pixel is
  *                checked against CPU barycentrics (within 3/255).
+ *  24 gfx owner  (rdna2) the device's one graphics queue: a second client
+ *                gets EUSERS after the driver's 3 s wait, then the queue
+ *                once the first closes it.
  *
  * Prints one PASS/FAIL line per check and a summary; exit 0 only if all
  * passed.
@@ -3295,6 +3298,59 @@ tri10_offered(void)
 	return (r);
 }
 
+/*
+ * 24 (rdna2): one graphics queue on the device. While a client holds it a
+ * second QUEUE_CREATE of family GFX waits the driver's 3 s for it, then
+ * gets EUSERS, not the EBUSY of a ban (which executors wait out); once
+ * the first is closed the second gets it.
+ */
+static double
+mono_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (ts.tv_sec + ts.tv_nsec / 1e9);
+}
+
+static void
+gfx_owner(void)
+{
+	struct job a, b;
+	double t0, dt;
+	int qa, qb, r;
+
+	job_init(&a);
+	job_init(&b);
+	if (job_open(&a, "24a") != 0 || job_open(&b, "24b") != 0) {
+		check(0, "24 gfx owner", "setup failed");
+		goto out;
+	}
+	qa = queue_create2(a.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	check(qa >= 0, "24 gfx owner: the first client gets the gfx queue",
+	    "%s", qa >= 0 ? "ok" : strerror(errno));
+	if (qa < 0)
+		goto out;
+	t0 = mono_s();
+	qb = queue_create2(b.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	r = qb >= 0 ? 0 : errno;
+	dt = mono_s() - t0;
+	check(r == EUSERS && dt < 5.0, "24 gfx owner: a second gets EUSERS "
+	    "after the 3 s wait", "%s after %.1f s",
+	    r == 0 ? "accepted" : strerror(r), dt);
+	if (qb >= 0)
+		close(qb);
+	close(qa);
+	qb = queue_create2(b.vm, ATRIUM_GPU_QUEUE_FAMILY_GFX, 0, 0);
+	check(qb >= 0, "24 gfx owner: the second gets it once the first is "
+	    "closed", "%s", qb >= 0 ? "ok" : strerror(errno));
+	if (qb >= 0)
+		close(qb);
+out:
+	job_close(&b);
+	job_close(&a);
+}
+
 /* NGG subgroup: up to 128 vertices and primitives (4 wave32s). */
 #define TRI10_SUBGRP	128u
 
@@ -5152,6 +5208,12 @@ main(int argc, char **argv)
 			} else
 				printf("SKIP: 22, 23 gfx1036 triangles (no gfx "
 				    "queue: kenv hw.atrium_rdna2.gfx=1 offers it)\n");
+		}
+		if (!skipped(24, "gfx owner")) {
+			if (tri10_offered())
+				gfx_owner();
+			else
+				printf("SKIP: 24 gfx owner (no gfx queue)\n");
 		}
 		gpu_reset(&a);
 		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */
