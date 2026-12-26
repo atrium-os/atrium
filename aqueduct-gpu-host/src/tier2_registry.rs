@@ -81,6 +81,8 @@ pub struct Tier2Registry {
     /// modulation (no arithmetic / swizzle / builtins). Such a draw is a
     /// glyph/sprite blit; the textured-rect fast path inlines the sample.
     texblit_by_id: Mutex<HashMap<Tier2ShaderId, bool>>,
+    /// Per-FS `discard` use (lazy, cached): see [`Self::fs_discards`].
+    discards_by_id: Mutex<HashMap<Tier2ShaderId, bool>>,
     /// Per-shader use of the fragment descriptor table (lazy, cached),
     /// read from the SPIR-V: see [`FsTableUse`].
     fs_table_by_id: Mutex<HashMap<Tier2ShaderId, Option<FsTableUse>>>,
@@ -190,6 +192,7 @@ impl Tier2Registry {
             varying_bytes_by_id: Mutex::new(HashMap::new()),
             pixel_invariant_by_id: Mutex::new(HashMap::new()),
             texblit_by_id: Mutex::new(HashMap::new()),
+            discards_by_id: Mutex::new(HashMap::new()),
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
@@ -478,6 +481,21 @@ impl Tier2Registry {
         result
     }
 
+    /// Whether this fragment shader can `discard` (`OpKill` or
+    /// `OpTerminateInvocation` in its own SPIR-V). Such a draw tests and
+    /// writes depth after the shader has run, on the per-pixel path,
+    /// and drops a fragment whose `out_depth` holds
+    /// `FS_DISCARD_DEPTH_BITS`. A module that cannot be walked counts as
+    /// discarding: that only costs the fast paths.
+    pub fn fs_discards(&self, id: Tier2ShaderId) -> bool {
+        if let Some(&b) = self.discards_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return b;
+        }
+        let result = self.get_spirv(id).is_none_or(|s| spirv_has_discard(&s));
+        self.cache_if_held(&self.discards_by_id, id, result);
+        result
+    }
+
     fn compute_texblit(&self, id: Tier2ShaderId) -> bool {
         use atrium_spv_ir::Op;
         let m = match self.get_spirv(id)
@@ -538,6 +556,7 @@ impl Tier2Registry {
             self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.discards_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         }
     }
@@ -555,6 +574,7 @@ impl Tier2Registry {
             + self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.discards_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
@@ -663,6 +683,9 @@ impl Tier2Registry {
                            // no primitive -> treat as front-facing.
                         0, // gl_PrimitiveID: no primitive index.
                     );
+                }
+                if discarded(out_depth) {
+                    continue;
                 }
                 let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
                 pixels[idx    ] = f32_to_u8(out_color[0]);
@@ -1469,12 +1492,11 @@ impl Tier2Registry {
             let lin = (py as usize) * (width as usize) + (px as usize);
             let window_z = depth_min + ndc_z * (depth_max - depth_min);
 
-            // Depth test + write.
-            if let Some(db) = depth_buffer.as_deref_mut() {
+            // Depth test now, write once the shader has kept the fragment.
+            if let Some(db) = depth_buffer.as_deref() {
                 if !depth_compare(window_z, db[lin], draw.depth_compare_op) {
                     continue;
                 }
-                if draw.depth_write { db[lin] = window_z; }
             }
 
             let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
@@ -1493,6 +1515,12 @@ impl Tier2Registry {
                     1, // gl_FrontFacing: points are front-facing.
                     v as u32, // gl_PrimitiveID = point index.
                 );
+            }
+            if discarded(out_depth) {
+                continue;
+            }
+            if let (Some(db), true) = (depth_buffer.as_deref_mut(), draw.depth_write) {
+                db[lin] = window_z;
             }
 
             let idx = lin * 4;
@@ -1673,11 +1701,11 @@ impl Tier2Registry {
                 // Window depth interpolates linearly along the line.
                 let window_z = wz0 + (wz1 - wz0) * t;
 
-                if let Some(db) = depth_buffer.as_deref_mut() {
+                // Depth test now, write once the shader has kept the fragment.
+                if let Some(db) = depth_buffer.as_deref() {
                     if !depth_compare(window_z, db[lin], draw.depth_compare_op) {
                         continue;
                     }
-                    if draw.depth_write { db[lin] = window_z; }
                 }
 
                 let mut out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
@@ -1696,6 +1724,12 @@ impl Tier2Registry {
                         1, // gl_FrontFacing: lines are front-facing.
                         s as u32, // gl_PrimitiveID = segment index.
                     );
+                }
+                if discarded(out_depth) {
+                    continue;
+                }
+                if let (Some(db), true) = (depth_buffer.as_deref_mut(), draw.depth_write) {
+                    db[lin] = window_z;
                 }
 
                 let idx = lin * 4;
@@ -1894,6 +1928,32 @@ fn resolve_depth_stencil(
 /// directed edge A→B, negative on the other, zero on the
 /// edge itself.
 #[inline]
+/// `OpKill` (252) or `OpTerminateInvocation` (4416) anywhere in a SPIR-V
+/// module; true for a module whose instruction stream does not walk.
+fn spirv_has_discard(bytes: &[u8]) -> bool {
+    const OP_KILL: u32 = 252;
+    const OP_TERMINATE_INVOCATION: u32 = 4416;
+    let words: Vec<u32> = bytes.chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut i = 5;
+    while i < words.len() {
+        let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        if op == OP_KILL || op == OP_TERMINATE_INVOCATION || count == 0 {
+            return true;
+        }
+        i += count;
+    }
+    i != words.len()
+}
+
+/// The fragment was discarded: its shader left `FS_DISCARD_DEPTH_BITS`
+/// in `out_depth`.
+#[inline]
+fn discarded(out_depth: f32) -> bool {
+    out_depth.to_bits() == atrium_spv_ir::FS_DISCARD_DEPTH_BITS
+}
+
 fn edge_fn(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
@@ -2731,7 +2791,9 @@ fn rasterize_stripe(
 ) {
     // The fast paths write attachment 0 in the draw's format; anything
     // else takes the scalar store below.
-    let scalar_only = task.wide || draw.color_slots & 1 == 0;
+    // Only the per-pixel loop below resolves depth after a discarding
+    // shader has run.
+    let scalar_only = task.wide || draw.color_slots & 1 == 0 || draw.fs_discards;
     let tile_y = task.stripe_y;
     let stripe_pixel_y = tile_y * TILE_SIZE;
 
@@ -3074,7 +3136,8 @@ fn rasterize_stripe(
                 // Shaders that write gl_FragDepth defer this to the
                 // late-Z block below (after the FS), where the
                 // shader-produced depth is known.
-                if !setup.fs_writes_depth {
+                let late_depth = setup.fs_writes_depth || draw.fs_discards;
+                if !late_depth {
                     if !resolve_depth_stencil(
                         task.depth.as_deref_mut(),
                         task.stencil.as_deref_mut(),
@@ -3218,6 +3281,11 @@ fn rasterize_stripe(
                     }
                     atrium_spv_runtime::quad_final_begin();
                     atrium_spv_runtime::quad_set_lane(my_lane);
+                    // The probes wrote their own lanes' outputs here (a
+                    // discard among them): the real call starts from the
+                    // same seeds as a draw without derivatives.
+                    out_color = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
+                    out_depth = window_z;
                 }
                 // SAFETY: fs_main is a dlopened C-ABI
                 // function whose signature was checked at
@@ -3271,11 +3339,18 @@ fn rasterize_stripe(
                 // to [minDepth, maxDepth]) and resolve depth +
                 // stencil + depth-write against it; a failing
                 // fragment is discarded before the colour scatter.
-                if setup.fs_writes_depth {
-                    let eff = out_depth.clamp(
-                        setup.depth_min.min(setup.depth_max),
-                        setup.depth_min.max(setup.depth_max),
-                    );
+                if discarded(out_depth) {
+                    continue;
+                }
+                if late_depth {
+                    let eff = if setup.fs_writes_depth {
+                        out_depth.clamp(
+                            setup.depth_min.min(setup.depth_max),
+                            setup.depth_min.max(setup.depth_max),
+                        )
+                    } else {
+                        window_z
+                    };
                     if !resolve_depth_stencil(
                         task.depth.as_deref_mut(),
                         task.stencil.as_deref_mut(),
@@ -3985,6 +4060,10 @@ pub struct DrawTriangle<'a> {
     /// instead of the interpolated `gl_FragCoord.z`.  False keeps
     /// the early-Z path (depth test + write before the FS).
     pub fs_writes_depth: bool,
+    /// The fragment shader can `discard` ([`Tier2Registry::fs_discards`]):
+    /// depth and stencil are resolved after it runs, on the per-pixel
+    /// path, and a discarded fragment changes nothing.
+    pub fs_discards: bool,
 
     /// When true, the primary colour attachment is a BGRA-order
     /// format (`VK_FORMAT_B8G8R8A8_*`), so the FS's RGBA output
@@ -4141,6 +4220,7 @@ impl Default for DrawTriangle<'_> {
             instance_index: 0,
             primitive_id: 0,
             fs_writes_depth: false,
+            fs_discards: false,
             swap_rb: false,
             color_slots: u8::MAX,
             provoking_vertex: 0,

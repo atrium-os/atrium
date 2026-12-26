@@ -432,7 +432,7 @@ fn translate_one(
         if let Some(&off) = iface.input_varying_byte_offset.get(spv_var_id) {
             input_varying_byte_offset.insert(value.id, off);
         }
-        if iface.frag_depth_var == Some(*spv_var_id) {
+        if iface.frag_depth_var == Some(*spv_var_id) || *spv_var_id == DISCARD_DEPTH_KEY {
             frag_depth_output = Some(value.id);
         }
         if iface.sample_mask_var == Some(*spv_var_id) {
@@ -1128,12 +1128,37 @@ fn translate_inst(
             });
             Ok(())
         }
+        SpvOp::Kill | SpvOp::TerminateInvocation if iface.native_subgroups => {
+            insts.push(Inst { op: Op::Discard, result: None, source_spirv_offset });
+            Ok(())
+        }
+        // The CPU tiers' fragment ABI has no discard result: the stage
+        // writes `FS_DISCARD_DEPTH_BITS` to `out_depth` (through the
+        // FragDepth variable, or one made for it) and returns, and the
+        // host drops the fragment.
         SpvOp::Kill | SpvOp::TerminateInvocation => {
+            let depth = match iface.frag_depth_var {
+                Some(var) => resolve_variable(var, types, iface, id_map, next_value_id)?
+                    .ok_or_else(|| FrontendError::Malformed("FragDepth variable unknown".into()))?,
+                None => id_map.entry(DISCARD_DEPTH_KEY)
+                    .or_insert_with(|| fresh_value(
+                        Type::Pointer(atrium_spv_ir::StorageClass::Output, Box::new(Type::F32)),
+                        next_value_id))
+                    .clone(),
+            };
+            let bits = fresh_value(Type::U32, next_value_id);
+            let nan = fresh_value(Type::F32, next_value_id);
             insts.push(Inst {
-                op: if iface.native_subgroups { Op::Discard } else { Op::Return },
-                result: None,
+                op: Op::ConstInt {
+                    value: i64::from(atrium_spv_ir::FS_DISCARD_DEPTH_BITS),
+                    kind: atrium_spv_ir::IntKind::U32,
+                },
+                result: Some(bits.clone()),
                 source_spirv_offset,
             });
+            insts.push(Inst { op: Op::Bitcast(bits, Type::F32), result: Some(nan.clone()), source_spirv_offset });
+            insts.push(Inst { op: Op::Store { ptr: depth, value: nan }, result: None, source_spirv_offset });
+            insts.push(Inst { op: Op::Return, result: None, source_spirv_offset });
             Ok(())
         }
         SpvOp::Return
@@ -8820,6 +8845,11 @@ fn alloc_or_get_result(
     id_map.insert(result_id, v.clone());
     v
 }
+
+/// The `id_map` key of the `out_depth` pointer a discard writes when the
+/// module has no FragDepth variable. No SPIR-V id is `u32::MAX` (ids are
+/// below the module's bound, itself a `u32`).
+const DISCARD_DEPTH_KEY: Word = Word::MAX;
 
 fn fresh_value(ty: Type, next_value_id: &mut u32) -> Value {
     let id = ValueId(*next_value_id);

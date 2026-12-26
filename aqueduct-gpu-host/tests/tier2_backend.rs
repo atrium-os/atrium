@@ -4084,3 +4084,130 @@ fn tier2_backend_sampled_images_are_told_apart_by_set() {
         assert_eq!(got, vec![1.0, 1.0, 1.0, 0.0], "colour at ({x},{y})");
     }
 }
+
+/// `out = (0, g, 0, 1)` where `gl_FragCoord.x` falls in an even column,
+/// `discard` in an odd one; `g` is `dFdx(gl_FragCoord.x)` (1) when
+/// `derivative`, else 1, taken before the discard.
+fn build_discard_odd_columns_fs(derivative: bool) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, SelectionControl, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let ptr_in = b.type_pointer(None, StorageClass::Input, v4);
+    let coord = b.variable(ptr_in, None, StorageClass::Input, None);
+    b.decorate(coord, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
+    let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
+    let out = b.variable(ptr_out, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let zero = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let one_i = b.constant_bit32(i32t, 1);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let fc = b.load(v4, None, coord, None, vec![]).unwrap();
+    let x = b.composite_extract(f32t, None, fc, vec![0]).unwrap();
+    let g = if derivative { b.d_pdx(f32t, None, x).unwrap() } else { one };
+    let xi = b.convert_f_to_s(i32t, None, x).unwrap();
+    let odd_bit = b.bitwise_and(i32t, None, xi, one_i).unwrap();
+    let odd = b.i_equal(boolt, None, odd_bit, one_i).unwrap();
+    let kill = b.id();
+    let keep = b.id();
+    b.selection_merge(keep, SelectionControl::NONE).unwrap();
+    b.branch_conditional(odd, kill, keep, vec![]).unwrap();
+    b.begin_block(Some(kill)).unwrap();
+    b.kill().unwrap();
+    b.begin_block(Some(keep)).unwrap();
+    let c = b.composite_construct(v4, None, vec![zero, g, zero, one]).unwrap();
+    b.store(out, c, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![coord, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A discarded fragment changes nothing: green at z 0.3 discards its odd
+/// columns, so blue at z 0.7 drawn after (depth LESS, written) shows
+/// there and only there. With `dFdx` taken before the discard, a
+/// neighbour's discard in the same 2x2 quad does not drop the pixel.
+#[test]
+fn tier2_backend_a_discarded_fragment_leaves_colour_and_depth_alone() {
+    use aqueduct_gpu::frame::{BindVertexBufCmd, DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+    use aqueduct_gpu::{
+        Tier2DepthState, VertexAttributeDesc, VertexBindingDesc,
+        VertexFormat, VertexInputState,
+    };
+    for derivative in [false, true] {
+        let (_cache, registry) = tier2_registry();
+        let vs_id = registry.register(&build_passthrough_vs_d5()).expect("vs");
+        let fs_cut = registry.register(&build_discard_odd_columns_fs(derivative)).expect("fs");
+        let fs_blue = registry.register(&build_constant_color_spirv([0.0, 0.0, 1.0, 1.0])).unwrap();
+        let backend = Tier2Backend::new(registry);
+        let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF801);
+        let (pipe_cut, pipe_blue) = (ResourceId::new(IdNamespace::IcdRuntime, 0xF802),
+                                     ResourceId::new(IdNamespace::IcdRuntime, 0xF803));
+        let (vbuf_near, vbuf_far) = (ResourceId::new(IdNamespace::IcdRuntime, 0xF804),
+                                     ResourceId::new(IdNamespace::IcdRuntime, 0xF805));
+        backend.image_created(image_id, 8, 8);
+        let layout = VertexInputState {
+            bindings: vec![VertexBindingDesc { binding: 0, stride: 12, per_instance: false }],
+            attributes: vec![VertexAttributeDesc {
+                location: 0, binding: 0, format: VertexFormat::R32g32b32Sfloat, offset: 0,
+            }],
+        };
+        let depth_on = Some(Tier2DepthState { test_enable: true, write_enable: true, ..Default::default() });
+        for (pipe, fs) in [(pipe_cut, fs_cut), (pipe_blue, fs_blue)] {
+            backend.bind_pipeline_vs(pipe, vs_id);
+            backend.bind_pipeline(pipe, fs);
+            backend.bind_layout(pipe, layout.clone());
+            backend.bind_raster_state(pipe, depth_on, None, &[], None, Default::default(), None, false);
+        }
+        // A triangle over the whole target at depth z.
+        let tri = |z: f32| -> Vec<u8> {
+            [[-1.0f32, -1.0, z], [3.0, -1.0, z], [-1.0, 3.0, z]]
+                .iter().flatten().flat_map(|f| f.to_le_bytes()).collect()
+        };
+        for (id, z) in [(vbuf_near, 0.3), (vbuf_far, 0.7)] {
+            backend.buffer_created(id, 36);
+            backend.buffer_write_bytes(id, 0, &tri(z)).unwrap();
+        }
+        let mut fb = FrameBuilder::new(8192);
+        let mut begin = [0u8; 12];
+        begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+        fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+        fb.push_set_viewport(SetViewportCmd {
+            x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+        }).unwrap();
+        for (pipe, vbuf) in [(pipe_cut, vbuf_near), (pipe_blue, vbuf_far)] {
+            fb.push(FrameOp::BindPipeline, &pipe.raw().to_le_bytes()).unwrap();
+            fb.push_bind_vertex_buf(BindVertexBufCmd { binding: 0, buffer_id: vbuf.raw(), offset: 0 }).unwrap();
+            fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+        }
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+        backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF806), 1, fb.as_bytes());
+
+        assert_eq!(backend.draw_count(), 2, "derivative {derivative}: a draw was skipped");
+        let px = backend.read_image_pixels(image_id).unwrap();
+        for y in 0..8 {
+            for x in 0..8 {
+                let i = (y * 8 + x) * 4;
+                let want = if x % 2 == 1 { [0, 0, 255, 255] } else { [0, 255, 0, 255] };
+                assert_eq!(&px[i..i + 4], &want, "derivative {derivative}: ({x},{y})");
+            }
+        }
+    }
+}
