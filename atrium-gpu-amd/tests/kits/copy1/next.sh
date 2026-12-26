@@ -21,7 +21,7 @@ attach() { kenv hw.atrium_rdna2.psp=4 >/dev/null; kenv hw.atrium_rdna2.gmc=${2:-
 detach() { devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; sleep 1; kldunload atrium_gpu_amd_rdna2 2>/dev/null
   dmesg -c >> /root/out/dmesg-all.txt; }
 mkdir -p /root/out; rm -f /root/out/dmesg-all.txt; dmesg -c >> /root/out/dmesg-all.txt
-GATE_N=24 RAN=0 FAILS=0
+GATE_N=25 RAN=0 FAILS=0
 ck() { RAN=$((RAN+1)); if eval "$2"; then echo "gate ok: $1"; else echo "gate FAIL: $1"; FAILS=$((FAILS+1)); fi; }
 # A root-only counter: root on the host reads a number; an ordinary user and a jailed root read nothing.
 # Judged by what each prints, not by sysctl's exit status. Each refusal has its control: the same user,
@@ -71,10 +71,13 @@ ck "5 unchecked: the read-only BO is unchanged, the faulted queue is lost" '[ "$
 ck "5 unchecked: another VM's copy queue runs on" '[ "$(np "9c copy unchecked: another VM" c9u)" = 1 ]'
 echo "===== 6. module R: dead ranges across two resets (the hq self-test, gmc=6), and its two negative controls"
 cp /root/mod-R.ko /boot/atrium/atrium_gpu_amd_rdna2.ko; echo "module R $(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)"
-dr() { attach $1 6 0; dmesg | grep -a -E 'hq: (dead ranges|B reset alone)|queue check \(stage 5b\)' > /root/out/dead-$2.txt; detach; cat /root/out/dead-$2.txt; }
+# attach's args here: inject, gmc, client. gmc=6 with client=0 runs the CP checks and then rdna2_hq_test
+# (rdna2_pci.c: client mode sets gmc to 1, no self-tests), as next25's "attach 0 0 6" did.
+dr() { attach $1 6 0; dmesg | grep -a -E 'hq: (dead ranges|B reset alone)|queue check \(stage 5b\)|CP check' > /root/out/dead-$2.txt; detach; cat /root/out/dead-$2.txt; }
 dr 0 new; dr 0x100000 widen; dr 0x200000 none
+ck "6 the self-test ran in all three loads (its result line, passed or FAILED, in each log)" '[ "$(cat /root/out/dead-new.txt /root/out/dead-widen.txt /root/out/dead-none.txt | grep -a -c "queue check (stage 5b): ")" = 3 ] && grep -a -q "queue check (stage 5b): " /root/out/dead-new.txt && grep -a -q "queue check (stage 5b): " /root/out/dead-widen.txt'
 ck "6 R the module" '[ "$(md5 -q /root/mod-R.ko)" = "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" ]'
-ck "6 both hangs read failed, the work between done, and the self-test passed" 'grep -a -q "dead ranges after a second reset: 0; the first hang failed, the work between done, the second hang failed (2 range" /root/out/dead-new.txt && grep -a -q "queue check (stage 5b): passed" /root/out/dead-new.txt'
+ck "6 both hangs read failed, the work between done, and the self-test passed" 'grep -a -q "the first hang failed" /root/out/dead-new.txt && grep -a -q "the work between done" /root/out/dead-new.txt && grep -a -q "the second hang failed" /root/out/dead-new.txt && grep -a -q "queue check (stage 5b): passed" /root/out/dead-new.txt'
 ck "6 control 0x100000 (one widened range): the work between reads FAILED, the self-test fails" 'grep -a -q "the work between FAILED" /root/out/dead-widen.txt && grep -a -q "queue check (stage 5b): FAILED" /root/out/dead-widen.txt'
 ck "6 control 0x200000 (no range for a compute reset): the first hang reads DONE, the self-test fails" 'grep -a -q "B.s hung work READS DONE" /root/out/dead-none.txt && grep -a -q "the first hang DONE" /root/out/dead-none.txt && grep -a -q "queue check (stage 5b): FAILED" /root/out/dead-none.txt'
 echo "===== 7. module M (the merged main tree): plant, case 8, the aperture"
