@@ -1708,6 +1708,11 @@ Limits of this step, on purpose:
   to last. Two crates far apart in a large batch rewrite what lies
   between. Runs, as the wire already sends, are the change to make if a
   measurement asks for it.
+- New rows for a committed batch are staged in a copy of the whole
+  batch, made at the first `ROWS` record of a commit: 52 bytes a row, so
+  3.4 MB for a batch of 65,536. It is charged to the grant like any
+  staged edit and is within the budget, but rewriting a few rows of a
+  very large batch every frame is not free on the worker's side.
 - A batch casts and is culled as one box. Per-row culling is the scene
   kernel's (§9.14).
 - A row cannot be removed, only moved or the whole batch replaced.
