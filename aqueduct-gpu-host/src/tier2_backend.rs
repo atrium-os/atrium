@@ -2897,15 +2897,17 @@ impl Tier2Backend {
         // side state (blend / uniforms / derivatives / sample_count)
         // is snapshotted once into the batch's `OwnedDraw`.
         for t in 0..tri_count {
-            let (i0, i1, i2) = match topology {
+            // `pv` is the provoking vertex's place in the triple: strip
+            // triangle t's is vertex t, fan triangle t's is vertex t + 1.
+            let (i0, i1, i2, pv) = match topology {
                 PrimitiveTopology::TriangleStrip => if t & 1 == 0 {
-                    (t, t + 1, t + 2)
+                    (t, t + 1, t + 2, 0)
                 } else {
-                    (t + 1, t, t + 2)
+                    (t + 1, t, t + 2, 1)
                 },
                 // Fan: every triangle shares vertex 0.
-                PrimitiveTopology::TriangleFan => (0, t + 1, t + 2),
-                _ => (3*t, 3*t + 1, 3*t + 2),
+                PrimitiveTopology::TriangleFan => (0, t + 1, t + 2, 1),
+                _ => (3*t, 3*t + 1, 3*t + 2, 0),
             };
             let v0 = &assembled.bytes[i0*stride .. (i0+1)*stride];
             let v1 = &assembled.bytes[i1*stride .. (i1+1)*stride];
@@ -2945,6 +2947,7 @@ impl Tier2Backend {
                 fs_writes_depth,
                 swap_rb,
                 color_slots: fs_color_slots,
+                provoking_vertex: pv,
                 srgb_target,
                 vs_storage_table: vs_ssbo_table.as_ref()
                     .map_or(0, |t| t.as_ptr() as usize),
@@ -4380,7 +4383,8 @@ impl Tier2Backend {
         // slides a 3-wide window with parity-driven swap,
         // breaking the window on restart sentinels in
         // `raw_indices` (`u32::MAX`).
-        let mut triples: Vec<(usize, usize, usize)> =
+        // (i0, i1, i2, place of the provoking vertex in the triple).
+        let mut triples: Vec<(usize, usize, usize, u8)> =
             Vec::with_capacity(tri_count);
         match topology {
             PrimitiveTopology::TriangleStrip => {
@@ -4400,7 +4404,7 @@ impl Tier2Backend {
                     }
                     if win_len == 3 {
                         let (a, b, c) = (win[0], win[1], win[2]);
-                        triples.push(if parity { (b, a, c) } else { (a, b, c) });
+                        triples.push(if parity { (b, a, c, 1) } else { (a, b, c, 0) });
                         parity = !parity;
                     }
                 }
@@ -4419,7 +4423,7 @@ impl Tier2Backend {
                         (None, _) => origin = Some(pos),
                         (Some(_), None) => prev = Some(pos),
                         (Some(o), Some(p)) => {
-                            triples.push((o, p, pos));
+                            triples.push((o, p, pos, 1));
                             prev = Some(pos);
                         }
                     }
@@ -4427,7 +4431,7 @@ impl Tier2Backend {
             }
             _ => {
                 for t in 0..tri_count {
-                    triples.push((3*t, 3*t + 1, 3*t + 2));
+                    triples.push((3*t, 3*t + 1, 3*t + 2, 0));
                 }
             }
         }
@@ -4464,7 +4468,7 @@ impl Tier2Backend {
         // P1b.2: batch the index list's triangles into the pass-
         // level accumulator; the whole pass rasterizes in one
         // dispatch at flush time.
-        for (prim_idx, &(i0, i1, i2)) in triples.iter().enumerate() {
+        for (prim_idx, &(i0, i1, i2, pv)) in triples.iter().enumerate() {
             let v0 = &assembled.bytes[i0*stride .. (i0+1)*stride];
             let v1 = &assembled.bytes[i1*stride .. (i1+1)*stride];
             let v2 = &assembled.bytes[i2*stride .. (i2+1)*stride];
@@ -4502,6 +4506,7 @@ impl Tier2Backend {
                 fs_writes_depth,
                 swap_rb,
                 color_slots: fs_color_slots,
+                provoking_vertex: pv,
                 srgb_target,
                 ..Default::default()
             };

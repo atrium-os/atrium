@@ -745,6 +745,19 @@ bound buffers and writes pixels.
               colour / depth / stencil write
 ```
 
+**`Flat` inputs.** The daemon reads which 4-byte varying lanes the
+fragment shader takes through `Flat` inputs from its SPIR-V
+(`Tier2Registry::fs_flat_lanes`), and keeps the provoking vertex's bits
+for them before clipping. At every pixel those lanes get exactly those
+bits; the interpolator's value for them is thrown away, so an integer
+whose bits are a float NaN or denormal reaches the shader unchanged, also
+on the pieces a clipped triangle becomes. The provoking vertex is
+Vulkan's first-vertex choice: vertex 3t of list triangle t, vertex t of
+strip triangle t, vertex t + 1 of fan triangle t (assembly records where
+it sits in the reordered triple as `DrawTriangle::provoking_vertex`), and
+the first vertex of a line. `NoPerspective` is still interpolated with
+perspective.
+
 ### 8.2 Performance budget
 
 Aspirational, not blocking on first iteration:

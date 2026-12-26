@@ -2955,3 +2955,252 @@ fn tier2_registry_refuses_a_uniform_block_array() {
     let err = registry.register(&fs).expect_err("a uniform-block array must not compile");
     assert!(err.to_string().contains("LoadIndexed"), "refused for another reason: {err}");
 }
+
+/// Vertex-less VS for the `flat` tests. Vertex i sits at
+/// x = (i >> 1) - 1, y = 2 (i & 1) - 1; with `clip`, odd vertices are
+/// behind the near plane (z = -1). It passes the flat outputs
+/// `uint id = i * 0x10001 + 0x7FC00001` (a NaN as a float) at Location 0
+/// and `vec4 tint = (i / 4 + 1/8, i / 4 + 1/8, i / 4 + 1/8, 1)` at Location 1.
+fn build_flat_vs(clip: bool) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let u32t = b.type_int(32, 0);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let per_vertex = b.type_struct(vec![v4]);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+    b.member_decorate(per_vertex, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.decorate(per_vertex, Decoration::Block, vec![]);
+    let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_out_u32 = b.type_pointer(None, StorageClass::Output, u32t);
+    let ptr_in_i32 = b.type_pointer(None, StorageClass::Input, i32t);
+    let in_idx = b.variable(ptr_in_i32, None, StorageClass::Input, None);
+    b.decorate(in_idx, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
+    let out_id = b.variable(ptr_out_u32, None, StorageClass::Output, None);
+    b.decorate(out_id, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(out_id, Decoration::Flat, vec![]);
+    let out_tint = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out_tint, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    b.decorate(out_tint, Decoration::Flat, vec![]);
+    let c0i = b.constant_bit32(i32t, 0);
+    let c1i = b.constant_bit32(i32t, 1);
+    let c_mul = b.constant_bit32(u32t, 0x10001);
+    let c_add = b.constant_bit32(u32t, 0x7FC0_0001);
+    let c2f = b.constant_bit32(f32t, 2.0f32.to_bits());
+    let c1f = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let c0f = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let c_quarter = b.constant_bit32(f32t, 0.25f32.to_bits());
+    let c_eighth = b.constant_bit32(f32t, 0.125f32.to_bits());
+    let c_half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let c_back = b.constant_bit32(f32t, 1.5f32.to_bits());
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let idx = b.load(i32t, None, in_idx, None, vec![]).unwrap();
+    let col = b.shift_right_arithmetic(i32t, None, idx, c1i).unwrap();
+    let row = b.bitwise_and(i32t, None, idx, c1i).unwrap();
+    let colf = b.convert_s_to_f(f32t, None, col).unwrap();
+    let rowf = b.convert_s_to_f(f32t, None, row).unwrap();
+    let x = b.f_sub(f32t, None, colf, c1f).unwrap();
+    let ym = b.f_mul(f32t, None, rowf, c2f).unwrap();
+    let y = b.f_sub(f32t, None, ym, c1f).unwrap();
+    let z = if clip {
+        let back = b.f_mul(f32t, None, rowf, c_back).unwrap();
+        b.f_sub(f32t, None, c_half, back).unwrap()
+    } else { c0f };
+    let pos = b.composite_construct(v4, None, vec![x, y, z, c1f]).unwrap();
+    let dst = b.access_chain(ptr_out_v4, None, pv_var, vec![c0i]).unwrap();
+    b.store(dst, pos, None, vec![]).unwrap();
+    let iu = b.bitcast(u32t, None, idx).unwrap();
+    let m = b.i_mul(u32t, None, iu, c_mul).unwrap();
+    let id = b.i_add(u32t, None, m, c_add).unwrap();
+    b.store(out_id, id, None, vec![]).unwrap();
+    let fi = b.convert_s_to_f(f32t, None, idx).unwrap();
+    let q = b.f_mul(f32t, None, fi, c_quarter).unwrap();
+    let t = b.f_add(f32t, None, q, c_eighth).unwrap();
+    let tint = b.composite_construct(v4, None, vec![t, t, t, c1f]).unwrap();
+    b.store(out_tint, tint, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_idx, pv_var, out_id, out_tint]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// FS for the `flat` tests: `flat in uint id` (Location 0) and
+/// `flat in vec4 tint` (Location 1) out as `uvec2(id, id)` to slot 0 and
+/// `tint` to slot 1.
+fn build_flat_fs() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let v4 = b.type_vector(f32t, 4);
+    let uv2 = b.type_vector(u32t, 2);
+    let void_fn = b.type_function(void, vec![]);
+    let in_u = b.type_pointer(None, StorageClass::Input, u32t);
+    let in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let out_uv2 = b.type_pointer(None, StorageClass::Output, uv2);
+    let out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let id_in = b.variable(in_u, None, StorageClass::Input, None);
+    b.decorate(id_in, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(id_in, Decoration::Flat, vec![]);
+    let tint_in = b.variable(in_v4, None, StorageClass::Input, None);
+    b.decorate(tint_in, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    b.decorate(tint_in, Decoration::Flat, vec![]);
+    let id_out = b.variable(out_uv2, None, StorageClass::Output, None);
+    b.decorate(id_out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let tint_out = b.variable(out_v4, None, StorageClass::Output, None);
+    b.decorate(tint_out, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let id = b.load(u32t, None, id_in, None, vec![]).unwrap();
+    let pair = b.composite_construct(uv2, None, vec![id, id]).unwrap();
+    b.store(id_out, pair, None, vec![]).unwrap();
+    let tint = b.load(v4, None, tint_in, None, vec![]).unwrap();
+    b.store(tint_out, tint, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![id_in, tint_in, id_out, tint_out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Draws `count` vertices of `topology` with the flat shaders into an 8×8
+/// R32G32_UINT target and an RGBA32F target, by `vkCmdDraw` or through an
+/// identity index buffer. Returns both targets' pixels.
+fn draw_flat(
+    topology: aqueduct_gpu::Tier2PrimitiveTopology,
+    count: u32,
+    clip: bool,
+    indexed: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    use aqueduct_gpu::frame::{
+        BindIndexBufCmd, ClearAttachment, ClearAttachmentsCmd, ClearRect, DrawCmd,
+        DrawIndexedCmd, FrameBuilder, IndexType, SetViewportCmd,
+    };
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_flat_vs(clip)).expect("vs");
+    let fs_id = registry.register(&build_flat_fs()).expect("fs");
+    let backend = Tier2Backend::new(registry);
+    let ids = [
+        ResourceId::new(IdNamespace::IcdRuntime, 0xF501),
+        ResourceId::new(IdNamespace::IcdRuntime, 0xF502),
+    ];
+    for (id, fmt) in ids.iter().zip([R32G32_UINT, R32G32B32A32_SFLOAT]) {
+        backend.image_created(*id, 8, 8);
+        backend.set_image_format(*id, fmt);
+    }
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF520);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    backend.bind_pipeline_raster_state(pipeline_id, None, None, &[], None,
+        topology, None, false);
+    let ibuf = ResourceId::new(IdNamespace::IcdRuntime, 0xF530);
+    if indexed {
+        let idx: Vec<u8> = (0..count).flat_map(|i| i.to_le_bytes()).collect();
+        backend.buffer_created(ibuf, idx.len() as u64);
+        backend.buffer_write_bytes(ibuf, 0, &idx).unwrap();
+    }
+
+    let mut fb = FrameBuilder::new(8192);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&ids[0].raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    let mut mrt = Vec::new();
+    mrt.extend_from_slice(&1u32.to_le_bytes());
+    mrt.extend_from_slice(&ids[1].raw().to_le_bytes());
+    fb.push(FrameOp::BindColorAttachments, &mrt).unwrap();
+    fb.push_clear_attachments(&ClearAttachmentsCmd {
+        attachments: (0..2u32)
+            .map(|k| ClearAttachment { aspect_mask: 1, color_attachment: k, clear_value: [0; 16] })
+            .collect(),
+        rects: vec![ClearRect { x: 0, y: 0, width: 8, height: 8, base_array_layer: 0, layer_count: 1 }],
+    }).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    if indexed {
+        fb.push_bind_index_buf(BindIndexBufCmd {
+            buffer_id: ibuf.raw(), index_type: IndexType::Uint32, offset: 0,
+        }).unwrap();
+        fb.push_draw_indexed(DrawIndexedCmd {
+            index_count: count, instance_count: 1, first_index: 0,
+            vertex_offset: 0, first_instance: 0,
+        }).unwrap();
+    } else {
+        fb.push_draw(DrawCmd { vertex_count: count, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    }
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF521), 1, fb.as_bytes());
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    (backend.read_image_pixels(ids[0]).unwrap(), backend.read_image_pixels(ids[1]).unwrap())
+}
+
+/// `flat` inputs, integer and float, take the provoking vertex's value
+/// bit for bit (Vulkan's first-vertex rule: list triangle t's vertex 3t,
+/// strip's t, fan's t + 1), for direct and indexed draws and for a
+/// triangle the near plane cuts into a fan of pieces. The integers are
+/// NaNs as floats, so arithmetic on them would show.
+#[test]
+fn tier2_backend_flat_inputs_take_the_provoking_vertex_unchanged() {
+    use aqueduct_gpu::Tier2PrimitiveTopology as T;
+    let id_of = |i: u32| i.wrapping_mul(0x10001).wrapping_add(0x7FC0_0001);
+    let tint_of = |i: u32| (i as f32) * 0.25 + 0.125;
+    let cases: [(&str, T, u32, bool, Vec<u32>); 4] = [
+        ("list", T::TriangleList, 6, false, vec![0, 3]),
+        ("strip", T::TriangleStrip, 6, false, vec![0, 1, 2, 3]),
+        // The fan's triangle 1 lies under triangle 2, so vertex 2 never shows.
+        ("fan", T::TriangleFan, 6, false, vec![1, 3, 4]),
+        ("clipped list", T::TriangleList, 3, true, vec![0]),
+    ];
+    for (name, topology, count, clip, provoking) in cases {
+        for indexed in [false, true] {
+            let what = format!("{name}{}", if indexed { ", indexed" } else { "" });
+            let (ids, tints) = draw_flat(topology, count, clip, indexed);
+            let mut seen = std::collections::BTreeSet::new();
+            for p in 0..64 {
+                let id = u32::from_le_bytes(ids[p * 8..p * 8 + 4].try_into().unwrap());
+                if id == 0 { continue; }
+                let v = provoking.iter().copied().find(|&v| id_of(v) == id)
+                    .unwrap_or_else(|| panic!("{what}: pixel {p} has id {id:#x}, \
+                        no provoking vertex's"));
+                assert_eq!(&ids[p * 8 + 4..p * 8 + 8], &id.to_le_bytes(), "{what}: pixel {p}");
+                for c in 0..3 {
+                    let got = f32::from_le_bytes(tints[p * 16 + c * 4..p * 16 + c * 4 + 4]
+                        .try_into().unwrap());
+                    assert_eq!(got.to_bits(), tint_of(v).to_bits(),
+                        "{what}: pixel {p} tint {got}, vertex {v}'s is {}", tint_of(v));
+                }
+                seen.insert(v);
+            }
+            assert_eq!(seen.len(), provoking.len(),
+                "{what}: only vertices {seen:?} of {provoking:?} were seen");
+        }
+    }
+}
