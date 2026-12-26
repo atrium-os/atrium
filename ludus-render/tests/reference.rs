@@ -113,6 +113,7 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         surface: PhysicalSurfaceParams { mesh: 0, reflectance: [grey, grey * 0.5, 1.0 - grey] },
         world_from_mesh: rows,
         texture: None,
+        batch: None,
     }
 }
 
@@ -289,6 +290,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
             surface: PhysicalSurfaceParams { mesh: 0, reflectance },
             world_from_mesh: Some(rows),
             texture: texture.cloned(),
+            batch: None,
         }
     };
     Snapshot {
@@ -370,6 +372,7 @@ fn take(s: &Snapshot) -> Snapshot {
                 surface: g.surface.clone(),
                 world_from_mesh: g.world_from_mesh,
                 texture: g.texture.clone(),
+                batch: None,
             })
             .collect(),
         camera: s.camera.clone(),

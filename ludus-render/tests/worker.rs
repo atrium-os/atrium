@@ -240,6 +240,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
                 surface: fresco_3d::PhysicalSurfaceParams { mesh: 1, reflectance: [0.9; 3] },
                 world_from_mesh: Some(placement(i, FRAMES - 1)),
                 texture: Some(texture.clone()),
+                batch: None,
             })
             .collect(),
         camera: camera(),

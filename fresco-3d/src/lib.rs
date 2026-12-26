@@ -320,6 +320,22 @@ pub const ACCEPT: u16 = 6;
 /// Sent by the worker, unasked, when a frame for an accepted version is
 /// published: the version it shows and the count of such frames, as `u64`s.
 pub const FRAME: u16 = 7;
+/// Replace rows of a batch that is committed or staged: node id and first
+/// row (`u32` LE each), then whole rows. The commit publishes them.
+pub const ROWS: u16 = 10;
+/// [`ROWS`] header: node id and first row.
+pub const ROWS_HEADER: usize = 8;
+/// One geometry drawn with one material once for each of its rows. Its
+/// rows arrive in [`DATA`] records, stream [`STREAM_ROWS`], and must be
+/// complete before the commit.
+pub const BATCH: u32 = 0x1014;
+pub const STREAM_ROWS: u8 = 0;
+/// A row on the wire: twelve `f32` (three rows mapping [x, y, z, 1] to world
+/// metres), then a tint of four bytes, 0..=255 for 0..=1, that multiplies
+/// the material's colour (the fourth is kept and not used).
+pub const BATCH_ROW_BYTES: usize = 52;
+/// Rows one batch may hold.
+pub const MAX_BATCH_ROWS: u32 = 1 << 16;
 /// A geometry loaded by content hash from the title's asset store.
 pub const GEOMETRY_ASSET: u32 = 0x100f;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
@@ -612,6 +628,95 @@ pub struct ModelParams {
     pub world_from_mesh: [[f32; 4]; 3],
 }
 
+/// The declaration a [`BATCH`] record carries.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BatchParams {
+    pub geometry: u32,
+    pub material: u32,
+    pub rows: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchRow {
+    pub world_from_mesh: [[f32; 4]; 3],
+    pub tint: [u8; 4],
+}
+
+impl BatchRow {
+    /// A row from its [`BATCH_ROW_BYTES`] bytes, placed as validly as any
+    /// instance: finite, bounded and not flattened.
+    fn from_wire(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; BATCH_ROW_BYTES] = bytes.try_into().ok()?;
+        let mut world_from_mesh = [[0f32; 4]; 3];
+        for (slot, chunk) in world_from_mesh.iter_mut().flatten().zip(bytes.chunks_exact(4)) {
+            *slot = f32::from_le_bytes(chunk.try_into().ok()?);
+        }
+        let placed = PhysicalInstanceParams {
+            surface: PhysicalSurfaceParams { mesh: 0, reflectance: [0.; 3] },
+            world_from_mesh,
+        };
+        let tint = bytes.get(48..)?.try_into().ok()?;
+        placed.valid().then_some(Self { world_from_mesh, tint })
+    }
+
+    pub fn to_wire(&self) -> [u8; BATCH_ROW_BYTES] {
+        let mut out = [0; BATCH_ROW_BYTES];
+        for (chunk, v) in out.chunks_exact_mut(4).zip(self.world_from_mesh.iter().flatten()) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        out[48..].copy_from_slice(&self.tint);
+        out
+    }
+}
+
+/// A retained batch: its declaration and the rows received so far.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub declared: BatchParams,
+    pub rows: Vec<BatchRow>,
+}
+
+impl Batch {
+    /// The declared size, charged in full when the record is staged.
+    fn charge(&self) -> Option<usize> {
+        128usize.checked_add(usize::try_from(self.declared.rows).ok()?.checked_mul(BATCH_ROW_BYTES)?)
+    }
+
+    fn complete(&self) -> bool {
+        self.rows.len() == self.declared.rows as usize
+    }
+
+    /// Whole rows from `bytes`, each valid, or nothing.
+    fn parse(bytes: &[u8]) -> Result<Vec<BatchRow>, &'static str> {
+        if bytes.is_empty() || bytes.len() % BATCH_ROW_BYTES != 0 {
+            return Err("invalid");
+        }
+        bytes.chunks_exact(BATCH_ROW_BYTES).map(|row| BatchRow::from_wire(row).ok_or("invalid")).collect()
+    }
+
+    /// Append rows, in order, up to the declared count.
+    fn append(&mut self, stream: u8, bytes: &[u8]) -> Result<(), &'static str> {
+        if stream != STREAM_ROWS {
+            return Err("invalid");
+        }
+        let rows = Self::parse(bytes)?;
+        if rows.len() > (self.declared.rows as usize).saturating_sub(self.rows.len()) {
+            return Err("invalid");
+        }
+        self.rows.extend(rows);
+        Ok(())
+    }
+
+    /// Replace rows from `first`, all of which it already has.
+    fn write(&mut self, first: u32, bytes: &[u8]) -> Result<(), &'static str> {
+        let rows = Self::parse(bytes)?;
+        let first = usize::try_from(first).map_err(|_| "invalid")?;
+        let end = first.checked_add(rows.len()).ok_or("invalid")?;
+        self.rows.get_mut(first..end).ok_or("invalid")?.copy_from_slice(&rows);
+        Ok(())
+    }
+}
+
 /// A retained mesh above the small-mesh caps.
 #[derive(Clone, Debug)]
 pub struct Geometry {
@@ -782,6 +887,9 @@ pub struct GeometrySurface {
     /// The texture whose colour multiplies the surface's reflectance. The
     /// geometry then has UVs.
     pub texture: Option<Arc<Texture>>,
+    /// For a row of a batch: the batch's node and the row's number. The
+    /// rows of one batch follow one another in row order.
+    pub batch: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -865,37 +973,62 @@ impl Snapshot {
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
         let mut geometry_triangles = 0u64;
-        for n in nodes.values() {
+        // What a model or a batch draws: its geometry, its material and
+        // the material's texture, which needs a geometry with UVs.
+        let drawn = |geometry: u32, material: u32| {
+            let (Some(Node::Geometry(g)), Some(Node::Material(material))) =
+                (nodes.get(&geometry), nodes.get(&material))
+            else {
+                return Err("invalid");
+            };
+            let texture = match material.base_colour_texture {
+                0 => None,
+                id => match nodes.get(&id) {
+                    Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => Some(t.clone()),
+                    _ => return Err("invalid"),
+                },
+            };
+            Ok((g, material.base_colour, texture))
+        };
+        for (&id, n) in nodes {
             let (surface, transform) = match n {
                 Node::Mesh(_) | Node::Colour(_) | Node::Texture(_) | Node::Material(_) => continue,
                 Node::Model(model) => {
-                    let (Some(Node::Geometry(g)), Some(Node::Material(material))) =
-                        (nodes.get(&model.geometry), nodes.get(&model.material))
-                    else {
-                        return Err("invalid");
-                    };
-                    let texture = match material.base_colour_texture {
-                        0 => None,
-                        id => match nodes.get(&id) {
-                            Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => {
-                                Some(t.clone())
-                            }
-                            _ => return Err("invalid"),
-                        },
-                    };
+                    let (g, reflectance, texture) = drawn(model.geometry, model.material)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
                     geometry.push(GeometrySurface {
                         geometry: g.clone(),
-                        surface: PhysicalSurfaceParams {
-                            mesh: model.geometry,
-                            reflectance: material.base_colour,
-                        },
+                        surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
                         world_from_mesh: Some(model.world_from_mesh),
                         texture,
+                        batch: None,
                     });
+                    continue;
+                }
+                Node::Batch(batch) => {
+                    if !batch.complete() {
+                        return Err("invalid");
+                    }
+                    let (g, base, texture) = drawn(batch.declared.geometry, batch.declared.material)?;
+                    geometry_triangles +=
+                        u64::from(g.declared.triangles) * u64::from(batch.declared.rows);
+                    if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
+                        return Err("capacity");
+                    }
+                    for (number, row) in (0u32..).zip(&batch.rows) {
+                        // The tint as a shader reads it: a byte over 255.
+                        let reflectance = [0, 1, 2].map(|c| base[c] * (f32::from(row.tint[c]) / 255.0));
+                        geometry.push(GeometrySurface {
+                            geometry: g.clone(),
+                            surface: PhysicalSurfaceParams { mesh: batch.declared.geometry, reflectance },
+                            world_from_mesh: Some(row.world_from_mesh),
+                            texture: texture.clone(),
+                            batch: Some((id, number)),
+                        });
+                    }
                     continue;
                 }
                 Node::Geometry(g) => {
@@ -942,6 +1075,7 @@ impl Snapshot {
                         surface: surface.clone(),
                         world_from_mesh: transform.copied(),
                         texture: None,
+                        batch: None,
                     });
                     continue;
                 }
@@ -1115,6 +1249,7 @@ enum Node {
     Texture(Arc<Texture>),
     Material(MaterialParams),
     Model(ModelParams),
+    Batch(Arc<Batch>),
     Camera(PhysicalCameraParams),
 }
 impl Node {
@@ -1124,6 +1259,7 @@ impl Node {
             Self::Mesh(m) => checked_mesh_charge(m.positions.len(), m.triangles.len()).unwrap_or(usize::MAX),
             Self::Geometry(g) => g.charge().unwrap_or(usize::MAX),
             Self::Texture(t) => t.charge(),
+            Self::Batch(b) => b.charge().unwrap_or(usize::MAX),
             _ => 128,
         }
     }
@@ -1187,6 +1323,13 @@ impl Node {
                 }
                 Self::Model(m)
             }
+            BATCH => {
+                let declared: BatchParams = decode_exact(&p.params)?;
+                if !(1..=MAX_BATCH_ROWS).contains(&declared.rows) {
+                    return Err("invalid");
+                }
+                Self::Batch(Arc::new(Batch { declared, rows: Vec::new() }))
+            }
             SUN => {
                 let sun: SunParams = decode_exact(&p.params)?;
                 if !sun.valid() {
@@ -1227,6 +1370,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             }
             Node::Material(m) => (MATERIAL, fresco_protocol::encode(m)),
             Node::Model(m) => (MODEL, fresco_protocol::encode(m)),
+            Node::Batch(b) => (BATCH, fresco_protocol::encode(&b.declared)),
         };
         let payload = fresco_protocol::encode(&SceneNodeSetPayload {
             node_id: id,
@@ -1241,20 +1385,22 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             u32::try_from(payload.len()).map_err(|_| "output")?,
         );
         aqueduct::envelope::write_message(&mut raw, header, &payload).map_err(|_| "output")?;
-        if let Some(g) = match node {
+        let streams: Vec<(u8, Vec<u8>)> = match node {
             // A geometry from the store is recorded by its name alone.
-            Node::Geometry(g) if g.asset.is_none() => Some(g),
-            _ => None,
-        } {
-            let streams: [(u8, Vec<u8>); 4] = [
+            Node::Geometry(g) if g.asset.is_none() => vec![
                 (STREAM_POSITIONS, g.positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_TRIANGLES, g.triangles.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_NORMALS, g.normals.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_UVS, g.uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
-            ];
+            ],
+            Node::Batch(b) => vec![(STREAM_ROWS, b.rows.iter().flat_map(BatchRow::to_wire).collect())],
+            _ => Vec::new(),
+        };
+        {
             for (stream, bytes) in &streams {
-                // 4080 is a multiple of every element size and fits a record.
-                for chunk in bytes.chunks(4080) {
+                // 4056 is a multiple of every element size (a row's 52 too)
+                // and fits a record.
+                for chunk in bytes.chunks(4056) {
                     let mut payload = id.to_le_bytes().to_vec();
                     payload.push(*stream);
                     payload.extend_from_slice(chunk);
@@ -1445,11 +1591,43 @@ impl Session {
                 .ok_or("invalid")?;
             let stream = *payload.get(4).ok_or("invalid")?;
             let bytes = payload.get(DATA_HEADER..).ok_or("invalid")?;
-            let Some(Some(Node::Geometry(staged))) = self.edits.get_mut(&id) else {
+            match self.edits.get_mut(&id) {
+                // Staged geometry has one holder until its commit publishes it.
+                Some(Some(Node::Geometry(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                _ => Err("invalid"),
+            }
+        })();
+        if let Err(e) = result {
+            self.failed = Some(e);
+        }
+        result
+    }
+
+    /// One [`ROWS`] record: replace rows a batch already has, staged in
+    /// this transaction or committed. The committed batch is untouched until
+    /// the commit; its copy is staged and charged like any edit.
+    pub fn rows(&mut self, payload: &[u8]) -> Result<(), &'static str> {
+        let result = (|| {
+            if let Some(e) = self.failed {
+                return Err(e);
+            }
+            let word = |at: usize| {
+                payload.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("invalid")
+            };
+            let (id, first) = (word(0)?, word(4)?);
+            let bytes = payload.get(ROWS_HEADER..).ok_or("invalid")?;
+            if !self.edits.contains_key(&id) {
+                let Some(Node::Batch(held)) = self.active.get(&id) else {
+                    return Err("invalid");
+                };
+                let copy = Node::Batch(Arc::new(Batch::clone(held)));
+                self.stage(id, Some(copy))?;
+            }
+            let Some(Some(Node::Batch(staged))) = self.edits.get_mut(&id) else {
                 return Err("invalid");
             };
-            // Staged geometry has one holder until its commit publishes it.
-            Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes)
+            Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes)
         })();
         if let Err(e) = result {
             self.failed = Some(e);
@@ -2656,6 +2834,161 @@ mod geometry_tests {
         // sRGB 188 is half of full linear light, to within a byte's step.
         assert!((srgb_to_linear(188) - 0.5).abs() < 0.01);
         assert_eq!((srgb_to_linear(0), srgb_to_linear(255)), (0., 1.));
+    }
+
+    #[test]
+    fn a_batch_is_its_rows_as_placements_and_takes_new_rows_only_at_a_commit() {
+        let store = Store::new("batch");
+        let quad = store.put(&cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, None).unwrap());
+        // Row `i`: the quad at a tenth of its size, `i` to the right, tinted.
+        let row = |i: u32, tint: [u8; 4]| BatchRow {
+            world_from_mesh: [[0.1, 0., 0., i as f32], [0., 0.1, 0., 0.], [0., 0., 0.1, 0.]],
+            tint,
+        };
+        let wire = |rows: &[BatchRow]| rows.iter().flat_map(BatchRow::to_wire).collect::<Vec<u8>>();
+        let send = |s: &mut Session, id: u32, bytes: &[u8]| {
+            let mut payload = id.to_le_bytes().to_vec();
+            payload.push(STREAM_ROWS);
+            payload.extend_from_slice(bytes);
+            s.data(&payload)
+        };
+        let write = |s: &mut Session, id: u32, first: u32, bytes: &[u8]| {
+            let mut payload = [id.to_le_bytes(), first.to_le_bytes()].concat();
+            payload.extend_from_slice(bytes);
+            s.rows(&payload)
+        };
+        let rows: Vec<BatchRow> = (0..100).map(|i| row(i, [255, (i * 2) as u8, 0, 255])).collect();
+
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 4, BATCH, BatchParams { geometry: 1, material: 3, rows: 100 }).unwrap();
+        // In two records, as a long batch arrives.
+        send(&mut s, 4, &wire(&rows[..60])).unwrap();
+        send(&mut s, 4, &wire(&rows[60..])).unwrap();
+        s.commit(0, |_, snapshot, graph, _| {
+            assert_eq!(snapshot.geometry.len(), 100);
+            for (i, placed) in (0u32..).zip(&snapshot.geometry) {
+                assert_eq!(placed.batch, Some((4, i)));
+                assert_eq!(placed.world_from_mesh, Some(rows[i as usize].world_from_mesh));
+                let green = 0.5 * (f32::from((i * 2) as u8) / 255.0);
+                assert_eq!(placed.surface.reflectance, [0.5, green, 0.]);
+            }
+            // The capture carries the declaration and every row.
+            assert!(graph.len() > 100 * BATCH_ROW_BYTES, "{}", graph.len());
+            Ok(())
+        })
+        .unwrap();
+
+        // Rows written to the committed batch show only after a commit.
+        let moved = row(7, [0, 0, 255, 255]);
+        write(&mut s, 4, 40, &wire(&[moved, moved])).unwrap();
+        s.commit(1, |_, snapshot, _, _| {
+            assert_eq!(snapshot.geometry.len(), 100);
+            for i in [40, 41] {
+                assert_eq!(snapshot.geometry[i].world_from_mesh, Some(moved.world_from_mesh));
+                assert_eq!(snapshot.geometry[i].surface.reflectance, [0., 0., 0.5]);
+            }
+            assert_eq!(snapshot.geometry[39].world_from_mesh, Some(rows[39].world_from_mesh));
+            assert_eq!(snapshot.geometry[42].world_from_mesh, Some(rows[42].world_from_mesh));
+            Ok(())
+        })
+        .unwrap();
+
+        // Each of these fails its commit and leaves version 2 on show.
+        let refuse = |s: &mut Session, reason: &str| {
+            assert_eq!(s.commit(2, |_, _, _, _| panic!("bad batch drawn")), Err(reason));
+            assert_eq!(s.version, 2);
+        };
+        // Rows past the end, a row range that wraps, half a row, no rows.
+        assert_eq!(write(&mut s, 4, 99, &wire(&[moved, moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 4, u32::MAX, &wire(&[moved, moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 4, 0, &wire(&[moved])[..51]), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 4, 0, &[]), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // Rows for a node that is not a batch, or is not there.
+        assert_eq!(write(&mut s, 3, 0, &wire(&[moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(write(&mut s, 77, 0, &wire(&[moved])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A row that is not a number, one flattened to nothing, one a
+        // million and one metres away.
+        let mut bad = moved;
+        bad.world_from_mesh[1][3] = f32::NAN;
+        assert_eq!(write(&mut s, 4, 0, &wire(&[bad])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        bad.world_from_mesh = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 0., 0.]];
+        assert_eq!(write(&mut s, 4, 0, &wire(&[bad])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        bad.world_from_mesh = [[1., 0., 0., 1.000_001e6], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        assert_eq!(write(&mut s, 4, 0, &wire(&[bad])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A batch declared with no rows, with too many, or committed short.
+        assert_eq!(set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 0 }), Err("invalid"));
+        refuse(&mut s, "invalid");
+        assert_eq!(
+            set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: MAX_BATCH_ROWS + 1 }),
+            Err("invalid")
+        );
+        refuse(&mut s, "invalid");
+        set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 3 }).unwrap();
+        send(&mut s, 5, &wire(&rows[..2])).unwrap();
+        refuse(&mut s, "invalid");
+        // More rows than declared; rows on another stream.
+        set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 3 }).unwrap();
+        assert_eq!(send(&mut s, 5, &wire(&rows[..4])), Err("invalid"));
+        refuse(&mut s, "invalid");
+        set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 1 }).unwrap();
+        let mut payload = 5u32.to_le_bytes().to_vec();
+        payload.push(1);
+        payload.extend_from_slice(&wire(&rows[..1]));
+        assert_eq!(s.data(&payload), Err("invalid"));
+        refuse(&mut s, "invalid");
+        // A batch naming a geometry that is not there.
+        set(&mut s, 5, BATCH, BatchParams { geometry: 99, material: 3, rows: 1 }).unwrap();
+        send(&mut s, 5, &wire(&rows[..1])).unwrap();
+        refuse(&mut s, "invalid");
+        // More rows than the grant holds: charged when declared.
+        assert_eq!(set(&mut s, 5, BATCH, BatchParams { geometry: 1, material: 3, rows: 2000 }), Err("capacity"));
+        refuse(&mut s, "capacity");
+        // The scene before all that is still the one held.
+        s.commit(2, |_, snapshot, _, _| {
+            assert_eq!(snapshot.geometry.len(), 100);
+            assert_eq!(snapshot.geometry[40].surface.reflectance, [0., 0., 0.5]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_batch_counts_every_row_against_the_triangle_limit() {
+        let store = Store::new("batch-triangles");
+        // 2,000 triangles a row: 525 rows pass the limit of 2^20.
+        let n = 1001u32;
+        let positions: Vec<[f32; 3]> = (0..=n).map(|i| [i as f32, (i % 2) as f32, 0.]).collect();
+        let triangles: Vec<[u32; 3]> = (0..2000).map(|i| [i % (n - 1), i % (n - 1) + 1, i % (n - 1) + 2]).collect();
+        let strip = store.put(&cook_geometry(&positions, &triangles, None, None).unwrap());
+        let place = BatchRow { world_from_mesh: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]], tint: [255; 4] };
+        for (rows, outcome) in [(525u32, Err("capacity")), (524, Ok(()))] {
+            let mut s = Session::new(1 << 20).unwrap();
+            s.set_assets(store.open());
+            view(&mut s);
+            set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: strip }).unwrap();
+            set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+            set(&mut s, 4, BATCH, BatchParams { geometry: 1, material: 3, rows }).unwrap();
+            for _ in 0..rows {
+                let mut payload = 4u32.to_le_bytes().to_vec();
+                payload.push(STREAM_ROWS);
+                payload.extend_from_slice(&place.to_wire());
+                s.data(&payload).unwrap();
+            }
+            assert_eq!(s.commit(0, |_, _, _, _| Ok(())).map(|_| ()), outcome, "{rows} rows");
+        }
     }
 
     #[test]
