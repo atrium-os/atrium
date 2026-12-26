@@ -20,6 +20,7 @@
 #include "rdna2_fe.h"
 #include "rdna2_gc.h"
 
+#include <sys/priv.h>
 #include <sys/sysctl.h>
 
 /* SOC15 fixed offsets, needed before discovery (bytes in BAR5). */
@@ -446,6 +447,24 @@ gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
 }
 #endif
 
+/*
+ * A device-wide counter only root on the host may read: one app could
+ * otherwise watch another's faults, charges or handovers through it
+ * (a plain CTLFLAG_RD sysctl is readable by every user and in every
+ * jail). priv_check(PRIV_DRIVER) refuses jailed root too.
+ */
+static int
+priv_uint_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = *(volatile u_int *)arg1;
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -734,14 +753,14 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_ms_max", CTLFLAG_RD, &sc->clean_ms_max, 0,
 	    "the slowest clean that landed, in ms (it is given CLEAN_MS)");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "ih_faults", CTLFLAG_RD, &sc->ih_faults, 0,
-	    "UTCL2 page-fault entries the IH has seen");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    "ih_faults", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->ih_faults, 0,
+	    priv_uint_sysctl, "IU", "UTCL2 page-fault entries the IH has seen");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "dummy_dirty", CTLFLAG_RD, &sc->dummy_dirty, 0,
-	    "handovers that found the fault-default page written (zeroed)");
+	    "dummy_dirty", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->dummy_dirty, 0,
+	    priv_uint_sysctl, "IU", "handovers that found the fault-default page written (zeroed)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
