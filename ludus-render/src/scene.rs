@@ -617,6 +617,8 @@ impl<D: Device> Renderer<D> {
             draw_constants: DRAW_CONSTANTS,
             rows: false,
             skin: None,
+            blend: None,
+            show: false,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
@@ -626,6 +628,8 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
             skin: None,
+            blend: None,
+            show: false,
         })?;
         let rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.scene_rows_vertex,
@@ -635,6 +639,8 @@ impl<D: Device> Renderer<D> {
             draw_constants: DRAW_CONSTANTS,
             rows: true,
             skin: None,
+            blend: None,
+            show: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_rows_vertex,
@@ -644,6 +650,8 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: true,
             skin: None,
+            blend: None,
+            show: false,
         })?;
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.scene_skin_vertex,
@@ -653,6 +661,8 @@ impl<D: Device> Renderer<D> {
             draw_constants: DRAW_CONSTANTS,
             rows: false,
             skin: Some(VERTEX_STRIDE),
+            blend: None,
+            show: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_skin_vertex,
@@ -662,6 +672,8 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
             skin: Some(VERTEX_STRIDE),
+            blend: None,
+            show: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
@@ -1015,6 +1027,7 @@ impl<D: Device> Renderer<D> {
                         clear: [0.; 4],
                         frame_constants: &[],
                         draws: &draws,
+                        show: None,
                     })?;
                     self.shadow_holds = reads;
                     self.shadow_drawn = true;
@@ -1050,6 +1063,7 @@ impl<D: Device> Renderer<D> {
                 clear: [env[0], env[1], env[2], 1.0],
                 frame_constants: &frame_constants(snapshot, view.as_ref()),
                 draws: &draws,
+                show: None,
             })
         })();
         for buffer in transient {

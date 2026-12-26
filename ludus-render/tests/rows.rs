@@ -111,6 +111,8 @@ impl Rig {
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows,
                     skin: None,
+                    blend: None,
+                    show: false,
                 })
                 .unwrap()
         };
@@ -135,7 +137,7 @@ impl Rig {
     /// Shadow pass then scene pass of `draws` (shadow, scene), and what the scene pass left.
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> (Vec<[f32; 4]>, Vec<u32>) {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None })
             .unwrap();
         self.device
             .render(&Pass {
@@ -144,6 +146,7 @@ impl Rig {
                 clear: [0., 0., 0., 1.],
                 frame_constants: &frame_constants(),
                 draws: scene,
+                show: None,
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -262,6 +265,7 @@ fn rows_are_refused_where_they_do_not_fit() {
             clear: [0.; 4],
             frame_constants: &[],
             draws: &[draw],
+            show: None,
         })
     };
     let draw = |pipeline, rows| Draw {

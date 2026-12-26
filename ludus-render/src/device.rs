@@ -87,7 +87,8 @@ pub struct PipelineDesc<'a> {
     /// Where in a vertex its two-float texture coordinate is, for a vertex
     /// stage that reads one at location 1.
     pub uv_offset: Option<u32>,
-    /// Bytes of per-draw constants the stages read.
+    /// Bytes of per-draw constants the stages read: a multiple of four, and
+    /// not zero but for a show pipeline.
     pub draw_constants: u32,
     /// The vertex stage reads an instance's row: its three placing rows at
     /// locations 2, 3 and 4 and its tint at location 5. Every draw with
@@ -100,6 +101,29 @@ pub struct PipelineDesc<'a> {
     /// set 2, binding 0. Every draw with this pipeline names joints, and
     /// the pipeline takes no rows.
     pub skin: Option<u32>,
+    /// A scene pipeline that adds to what is drawn instead of replacing
+    /// it: its colour is combined with the colour already there, it is
+    /// hidden by nearer fragments drawn before it and hides nothing
+    /// itself, and it writes neither visibility nor the shown colour. A
+    /// pass that draws with one names a [`Pass::show`].
+    pub blend: Option<Blend>,
+    /// A show pipeline: drawn after a scene pass's draws, into the shown
+    /// colour alone, every pixel of it. Its fragment stage samples the
+    /// pass's finished colour at set 1, binding 0, unfiltered, with (0, 0)
+    /// the top left texel's corner and (1, 1) the bottom right's, and its
+    /// one output is the bytes shown. It reads no frame constants, takes
+    /// no rows, skin or blend, and a backend may not have one.
+    pub show: bool,
+}
+
+/// How a blending pipeline's colour joins the colour already drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blend {
+    /// The sum of the two: the colour's alpha is not read.
+    Add,
+    /// The colour, already multiplied by its alpha, over the other: the
+    /// colour plus the other times one minus alpha.
+    Over,
 }
 
 /// The instances of one draw: `count` rows of a [`BufferUse::Rows`] buffer
@@ -142,6 +166,11 @@ pub struct Pass<'a> {
     /// block; a shadow pass takes none.
     pub frame_constants: &'a [u8],
     pub draws: &'a [Draw],
+    /// After a scene pass's draws, write the shown colour again from the
+    /// finished colour: one draw, whose pipeline is a show pipeline. A
+    /// scene pass with a blending draw needs it for what
+    /// [`Readback::Shown`] reads to be the frame; `None` for a shadow pass.
+    pub show: Option<&'a Draw>,
 }
 
 pub trait Device {

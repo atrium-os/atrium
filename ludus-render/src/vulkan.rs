@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use ash::vk;
 
-use crate::device::{JOINT_BYTES, MAX_JOINTS, 
+use crate::device::{Blend, JOINT_BYTES, MAX_JOINTS, 
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
     TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, ROW_BYTES,
 };
@@ -71,6 +71,8 @@ struct Pipeline {
     rows: bool,
     /// Its vertex stage reads a draw's joints.
     skin: bool,
+    /// Drawn after a scene pass, into the shown colour alone.
+    show: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +95,7 @@ pub struct Vulkan {
     instance: ash::Instance,
     device: ash::Device,
     queue: vk::Queue,
+    physical: vk::PhysicalDevice,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     extent: vk::Extent2D,
@@ -129,6 +132,13 @@ pub struct Vulkan {
     /// The scene pass's third target, and its copy for the host.
     shown: Image,
     shown_out: Buffer,
+    /// The pass a show pipeline draws in, into the shown colour alone, and
+    /// the set through which it samples the finished colour. Null on a
+    /// device that cannot sample its colour target.
+    show_pass: vk::RenderPass,
+    show_framebuffer: vk::Framebuffer,
+    show_sampler: vk::Sampler,
+    show_set: vk::DescriptorSet,
     pool: vk::CommandPool,
     commands: vk::CommandBuffer,
     fence: vk::Fence,
@@ -198,6 +208,7 @@ impl Vulkan {
             instance,
             device,
             queue,
+            physical,
             memory,
             name,
             extent: vk::Extent2D { width, height },
@@ -226,6 +237,10 @@ impl Vulkan {
             readback: Readback::Check,
             shown: Image::default(),
             shown_out: Buffer::default(),
+            show_pass: vk::RenderPass::null(),
+            show_framebuffer: vk::Framebuffer::null(),
+            show_sampler: vk::Sampler::null(),
+            show_set: vk::DescriptorSet::null(),
             pool: vk::CommandPool::null(),
             commands: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -387,9 +402,17 @@ impl Vulkan {
 
     fn build_target(&mut self, family: u32) -> Result<()> {
         let attachment = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
+        // SAFETY: the instance and the adapter are live.
+        let colour_as = unsafe {
+            self.instance.get_physical_device_format_properties(self.physical, COLOUR)
+        };
+        // A show pass samples the finished colour, where the device can.
+        let sampled = colour_as.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+        let colour_usage =
+            if sampled { attachment | vk::ImageUsageFlags::SAMPLED } else { attachment };
         let mut image = Image::default();
         let made =
-            self.image(self.extent, COLOUR, attachment, vk::ImageAspectFlags::COLOR, &mut image);
+            self.image(self.extent, COLOUR, colour_usage, vk::ImageAspectFlags::COLOR, &mut image);
         self.colour = image;
         made?;
         let mut image = Image::default();
@@ -492,6 +515,38 @@ impl Vulkan {
         // SAFETY: the views match the render pass's attachments and extent.
         self.framebuffer = unsafe { self.device.create_framebuffer(&info, None) }
             .map_err(failed("create framebuffer"))?;
+        if sampled {
+            let attachments = [vk::AttachmentDescription::default()
+                .format(SHOWN)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                // Every pixel is drawn.
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];
+            let subpasses = [vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&colours[..1])];
+            let info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(&subpasses)
+                .dependencies(&after);
+            // SAFETY: the device is live; `info` and its arrays outlive the call.
+            self.show_pass = unsafe { self.device.create_render_pass(&info, None) }
+                .map_err(failed("create show pass"))?;
+            let views = [self.shown.view];
+            let info = vk::FramebufferCreateInfo::default()
+                .render_pass(self.show_pass)
+                .attachments(&views)
+                .width(self.extent.width)
+                .height(self.extent.height)
+                .layers(1);
+            // SAFETY: the view matches the show pass's attachment and extent.
+            self.show_framebuffer = unsafe { self.device.create_framebuffer(&info, None) }
+                .map_err(failed("create show framebuffer"))?;
+        }
 
         let pixels = u64::from(self.extent.width) * u64::from(self.extent.height);
         let mut buffer = Buffer::default();
@@ -637,10 +692,10 @@ impl Vulkan {
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(1)
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-        // One more than the limit, for the white texture.
+        // Two more than the limit: the white texture and the show pass's set.
         let sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: MAX_TEXTURES + 1,
+            descriptor_count: MAX_TEXTURES + 2,
         }];
         // SAFETY: the device is live, each create-info and the arrays it
         // borrows outlive its call, and each handle is stored in `self` as
@@ -658,7 +713,7 @@ impl Vulkan {
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                        .max_sets(MAX_TEXTURES + 1)
+                        .max_sets(MAX_TEXTURES + 2)
                         .pool_sizes(&sizes),
                     None,
                 )
@@ -703,6 +758,45 @@ impl Vulkan {
                 .map_err(failed("create joints pool"))?;
         }
         self.white = self.texture(1, 1, &[255; 4])?;
+        if self.show_pass != vk::RenderPass::null() {
+            let info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+            let layouts = [self.texture_layout];
+            // SAFETY: the device, the pool, the layout and the colour
+            // target's view are live; each handle is stored in `self` as
+            // soon as it exists, and nothing uses the set yet.
+            unsafe {
+                self.show_sampler =
+                    self.device.create_sampler(&info, None).map_err(failed("create show sampler"))?;
+                self.show_set = self
+                    .device
+                    .allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(self.texture_sets)
+                            .set_layouts(&layouts),
+                    )
+                    .map_err(failed("allocate show set"))?
+                    .first()
+                    .copied()
+                    .ok_or(Error::Device("no show set".into()))?;
+                let images = [vk::DescriptorImageInfo {
+                    sampler: self.show_sampler,
+                    image_view: self.colour.view,
+                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                }];
+                let writes = [vk::WriteDescriptorSet::default()
+                    .dst_set(self.show_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&images)];
+                self.device.update_descriptor_sets(&writes, &[]);
+            }
+        }
         Ok(())
     }
 
@@ -1081,6 +1175,88 @@ impl Vulkan {
                 device.cmd_draw_indexed(commands, draw.index_count, instances.1, 0, 0, instances.0);
             }
             device.cmd_end_render_pass(commands);
+            let shown_by = pass.show.and_then(|draw| {
+                let pipeline = self.pipelines.get(&draw.pipeline?.0)?;
+                let (vertices, _) = self.buffers.get(&draw.vertices.0)?;
+                let (indices, _) = self.buffers.get(&draw.indices.0)?;
+                Some((draw, pipeline, vertices.buffer, indices.buffer))
+            });
+            if let Some((draw, pipeline, vertices, indices)) = shown_by {
+                let colour = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                // The finished colour is sampled, then left as the copies
+                // expect it.
+                let to_sampled = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.colour.image)
+                    .subresource_range(colour);
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_sampled],
+                );
+                let begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.show_pass)
+                    .framebuffer(self.show_framebuffer)
+                    .render_area(area);
+                device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
+                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
+                device.cmd_set_viewport(commands, 0, &[viewport]);
+                device.cmd_set_scissor(commands, 0, &[area]);
+                device.cmd_bind_descriptor_sets(
+                    commands,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline.layout,
+                    1,
+                    &[self.show_set],
+                    &[],
+                );
+                device.cmd_bind_vertex_buffers(commands, 0, &[vertices], &[0]);
+                device.cmd_bind_index_buffer(commands, indices, 0, vk::IndexType::UINT32);
+                if !draw.constants.is_empty() {
+                    device.cmd_push_constants(
+                        commands,
+                        pipeline.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        &draw.constants,
+                    );
+                }
+                device.cmd_draw_indexed(commands, draw.index_count, 1, 0, 0, 0);
+                device.cmd_end_render_pass(commands);
+                let to_copied = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_READ)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.colour.image)
+                    .subresource_range(colour);
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_copied],
+                );
+            }
             if split {
                 run()?;
                 took[1] = Some(began.elapsed());
@@ -1314,7 +1490,7 @@ impl Device for Vulkan {
 
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId> {
         let constants = usize::try_from(desc.draw_constants).unwrap_or(usize::MAX);
-        if constants == 0 || constants > MAX_DRAW_CONSTANTS || constants % 4 != 0 {
+        if (constants == 0 && !desc.show) || constants > MAX_DRAW_CONSTANTS || constants % 4 != 0 {
             return Err(Error::Invalid("draw constants size"));
         }
         if desc.vertex_stride < 12 || desc.vertex_stride > 2048 {
@@ -1335,6 +1511,15 @@ impl Device for Vulkan {
         if desc.skin.is_some() && desc.rows {
             return Err(Error::Invalid("a pipeline that skins takes no rows"));
         }
+        if desc.fragment.is_none() && (desc.blend.is_some() || desc.show) {
+            return Err(Error::Invalid("a shadow pipeline neither blends nor shows"));
+        }
+        if desc.show && (desc.rows || desc.skin.is_some() || desc.blend.is_some()) {
+            return Err(Error::Invalid("a show pipeline takes no rows, skin or blend"));
+        }
+        if desc.show && self.show_pass == vk::RenderPass::null() {
+            return Err(Error::Unsupported("sampling the colour target"));
+        }
         let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout];
         let shadow = desc.fragment.is_none();
         let device = &self.device;
@@ -1346,7 +1531,8 @@ impl Device for Vulkan {
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
                         .set_layouts(&set_layouts)
-                        .push_constant_ranges(&ranges),
+                        // A show pipeline may read none.
+                        .push_constant_ranges(if constants == 0 { &ranges[..0] } else { &ranges[..] }),
                     None,
                 )
                 .map_err(failed("create pipeline layout"))?;
@@ -1446,8 +1632,8 @@ impl Device for Vulkan {
                     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
                         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
                     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                        .depth_test_enable(true)
-                        .depth_write_enable(true)
+                        .depth_test_enable(!desc.show)
+                        .depth_write_enable(!desc.show && desc.blend.is_none())
                         .depth_compare_op(if shadow {
                             vk::CompareOp::LESS
                         } else {
@@ -1455,9 +1641,34 @@ impl Device for Vulkan {
                         });
                     let written = vk::PipelineColorBlendAttachmentState::default()
                         .color_write_mask(vk::ColorComponentFlags::RGBA);
-                    let targets = [written, written, written];
-                    let blend = vk::PipelineColorBlendStateCreateInfo::default()
-                        .attachments(if shadow { &targets[..0] } else { &targets[..] });
+                    // A blending pipeline changes the colour alone.
+                    let kept = vk::PipelineColorBlendAttachmentState::default()
+                        .color_write_mask(vk::ColorComponentFlags::empty());
+                    let blended = |other| {
+                        vk::PipelineColorBlendAttachmentState::default()
+                            .color_write_mask(vk::ColorComponentFlags::RGBA)
+                            .blend_enable(true)
+                            .color_blend_op(vk::BlendOp::ADD)
+                            .src_color_blend_factor(vk::BlendFactor::ONE)
+                            .dst_color_blend_factor(other)
+                            .alpha_blend_op(vk::BlendOp::ADD)
+                            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                    };
+                    let targets = match desc.blend {
+                        None => [written, written, written],
+                        Some(Blend::Add) => [blended(vk::BlendFactor::ONE), kept, kept],
+                        Some(Blend::Over) => [blended(vk::BlendFactor::ONE_MINUS_SRC_ALPHA), kept, kept],
+                    };
+                    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
+                        if shadow {
+                            &targets[..0]
+                        } else if desc.show {
+                            &targets[..1]
+                        } else {
+                            &targets[..]
+                        },
+                    );
                     let info = vk::GraphicsPipelineCreateInfo::default()
                         .stages(stages)
                         .vertex_input_state(&input)
@@ -1469,7 +1680,13 @@ impl Device for Vulkan {
                         .color_blend_state(&blend)
                         .dynamic_state(&dynamic)
                         .layout(layout)
-                        .render_pass(if shadow { self.shadow_pass } else { self.render_pass })
+                        .render_pass(if shadow {
+                            self.shadow_pass
+                        } else if desc.show {
+                            self.show_pass
+                        } else {
+                            self.render_pass
+                        })
                         .subpass(0);
                     device
                         .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
@@ -1496,6 +1713,7 @@ impl Device for Vulkan {
                         shadow,
                         rows: desc.rows,
                         skin: desc.skin.is_some(),
+                        show: desc.show,
                     },
                 );
                 Ok(PipelineId(id))
@@ -1578,7 +1796,14 @@ impl Device for Vulkan {
     fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
         let pipeline =
             self.pipelines.remove(&pass.pipeline.0).ok_or(Error::Invalid("unknown pipeline"))?;
-        let checked = pass.draws.iter().try_for_each(|draw| self.check(draw, &pipeline));
+        let checked = pass.draws.iter().try_for_each(|draw| self.check(draw, &pipeline)).and_then(|()| {
+            let Some(show) = pass.show else { return Ok(()) };
+            let shows = show.pipeline.and_then(|own| self.pipelines.get(&own.0)).is_some_and(|own| own.show);
+            if pipeline.shadow || !shows || show.rows.is_some() || show.joints.is_some() {
+                return Err(Error::Invalid("a pass's show draw"));
+            }
+            self.check_buffers(show, show.pipeline.and_then(|own| self.pipelines.get(&own.0)).map_or(0, |own| own.constants))
+        });
         let result = checked.and_then(|()| self.submit(pass, &pipeline));
         if pipeline.shadow {
             if let Some(target) = self.targets.get_mut(&pass.shadow.0) {
@@ -1654,7 +1879,7 @@ impl Vulkan {
             None => pass,
             Some(own) => {
                 let own = self.pipelines.get(&own.0).ok_or(Error::Invalid("a draw's pipeline"))?;
-                if own.shadow != pass.shadow {
+                if own.shadow != pass.shadow || own.show {
                     return Err(Error::Invalid("a draw's pipeline is not of its pass's kind"));
                 }
                 own
@@ -1678,6 +1903,11 @@ impl Vulkan {
             (true, Some(joints)) if self.joints.contains_key(&joints.0) => {}
             _ => return Err(Error::Invalid("joints for a pipeline that skins none, or none for one that does")),
         }
+        self.check_buffers(draw, pipeline.constants)
+    }
+
+    /// A draw's vertices, indices, constants and texture are what was made.
+    fn check_buffers(&self, draw: &Draw, constants: u32) -> Result<()> {
         let Some((_, BufferUse::Vertex)) = self.buffers.get(&draw.vertices.0) else {
             return Err(Error::Invalid("vertex buffer"));
         };
@@ -1687,7 +1917,7 @@ impl Vulkan {
         if u64::from(draw.index_count) > indices.bytes / 4 {
             return Err(Error::Invalid("index count"));
         }
-        if u32::try_from(draw.constants.len()) != Ok(pipeline.constants) {
+        if u32::try_from(draw.constants.len()) != Ok(constants) {
             return Err(Error::Invalid("draw constants"));
         }
         if draw.texture.is_some_and(|t| !self.textures.contains_key(&t.0)) {
@@ -1726,6 +1956,7 @@ impl Drop for Vulkan {
             self.device.destroy_descriptor_pool(self.joints_sets, None);
             self.device.destroy_descriptor_set_layout(self.joints_layout, None);
             self.device.destroy_sampler(self.texture_sampler, None);
+            self.device.destroy_sampler(self.show_sampler, None);
             self.device.destroy_descriptor_pool(self.texture_sets, None);
             self.device.destroy_descriptor_set_layout(self.texture_layout, None);
             self.device.destroy_sampler(self.sampler, None);
@@ -1740,6 +1971,8 @@ impl Drop for Vulkan {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
             }
+            self.device.destroy_framebuffer(self.show_framebuffer, None);
+            self.device.destroy_render_pass(self.show_pass, None);
             self.device.destroy_framebuffer(self.framebuffer, None);
             self.device.destroy_render_pass(self.render_pass, None);
             for image in [self.colour, self.visibility, self.depth, self.shown] {

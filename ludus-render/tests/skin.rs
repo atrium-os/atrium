@@ -143,6 +143,8 @@ impl Rig {
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows: false,
                     skin: skin.then_some(20),
+                    blend: None,
+                    show: false,
                 })
                 .unwrap()
         };
@@ -174,7 +176,7 @@ impl Rig {
 
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> Picture {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None })
             .unwrap();
         self.device
             .render(&Pass {
@@ -183,6 +185,7 @@ impl Rig {
                 clear: [0., 0., 0., 1.],
                 frame_constants: &frame_constants(),
                 draws: scene,
+                show: None,
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -326,6 +329,7 @@ fn joints_are_refused_where_they_do_not_fit() {
             clear: [0.; 4],
             frame_constants: &[],
             draws: &[draw],
+            show: None,
         })
     };
     let (skins, strip) = (Some(rig.shadow_skin), rig.strip);
@@ -348,6 +352,8 @@ fn joints_are_refused_where_they_do_not_fit() {
         draw_constants: 64,
         rows,
         skin,
+        blend: None,
+        show: false,
     };
     assert!(rig.device.create_pipeline(&desc(true, Some(20))).is_err());
     assert!(rig.device.create_pipeline(&desc(false, Some(21))).is_err());

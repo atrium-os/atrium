@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 18
+gate_begin ludus-m1 19
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -87,6 +87,9 @@ ran "a jointed arm is seen, lit and shadowed as the reference poses it, folded b
     a_skinned_model_is_its_mesh_where_its_pose_puts_it
     skins_and_poses_are_refused_where_they_do_not_fit
     a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it"
+ran "a blending pipeline adds to what is drawn, is hidden by what is nearer and hides nothing, and the show pass shows the finished colour" "
+    a_blending_pipeline_adds_to_what_is_drawn_and_hides_nothing
+    the_show_pass_shows_the_finished_colour"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "
