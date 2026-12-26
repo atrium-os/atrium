@@ -74,7 +74,10 @@ layout(set = 3, binding = 0) uniform Finish {
     vec4 numbers;
     // What the surface sends of itself; w is one with a normal texture.
     vec4 emissive;
-    vec4 unused[2];
+    // x: how much of the surface is there, times its base colour
+    // texture's alpha; y: a cut-out's cutoff.
+    vec4 sheer;
+    vec4 unused;
 } m;
 const float PI = 3.14159265358979;
 // `Matter::lit`: radiance to `v` for each unit of irradiance from `l`.
@@ -197,11 +200,22 @@ void main() {
     float roughness = m.numbers.y;
     float open = 1.0;
     vec3 glowing = m.emissive.rgb;
+    float there = m.sheer.x;
 #else
     // How the coordinates change to the next pixel across and down.
     vec2 sx = dFdx(st);
     vec2 sy = dFdy(st);
-    vec3 colour_here = reflectance * levelled(base, st, sx, sy).rgb;
+#ifdef CUT
+    // A cut-out surface is absent where its alpha, read from the image
+    // alone, is under its cutoff (`opacity` in the reference): the same
+    // test its shadow is cut by.
+    if (m.sheer.x * textureLod(base, st, 0.0).a < m.sheer.y) {
+        discard;
+    }
+#endif
+    vec4 based = levelled(base, st, sx, sy);
+    vec3 colour_here = reflectance * based.rgb;
+    float there = m.sheer.x * based.a;
     vec4 measured = levelled(measures, st, sx, sy);
     float metallic = m.numbers.x * measured.b;
     float roughness = m.numbers.y * measured.g;
@@ -244,7 +258,13 @@ void main() {
     // The frame's sun is already divided by pi, for the plain surface.
     sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
     sent += glowing;
+#ifdef SHEER
+    // A blended surface: its colour times how much of it is there, for
+    // a pipeline that adds what is behind it times the rest.
+    vec4 lit = vec4(sent * there, there);
+#else
     vec4 lit = vec4(sent, 1.0);
+#endif
 #elif defined(SURFACE)
     vec4 lit = vec4(surface(Surface(reflectance * textureLod(base, st, 0.0).rgb, n, st, light), o.own), 1.0);
 #else

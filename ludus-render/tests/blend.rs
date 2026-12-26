@@ -83,6 +83,7 @@ impl Rig {
                 show,
                 own: false,
                 finish: false,
+                cut: false,
             })
         };
         let scene = pipeline("scene.vert", Some("scene.frag"), 128, false, None, false).unwrap();

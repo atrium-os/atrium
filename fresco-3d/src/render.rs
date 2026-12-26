@@ -1079,6 +1079,42 @@ mod tests {
     }
 
     #[test]
+    fn blended_objects_are_ordered_from_the_farthest_a_batch_as_one_and_no_more_than_the_most() {
+        let sheer = crate::Finish { opacity: 0.5, alpha: crate::Alpha::Blended, ..crate::Finish::of(0.0, 1.0) };
+        let at = |z: f32, finish: &crate::Finish| pane(z, [1.; 3], None, finish.clone());
+        let row = |z: f32, row: u32| crate::GeometrySurface {
+            batch: Some(crate::InBatch { node: 5, row, base: [1.; 3], tint: [255; 4] }),
+            ..at(z, &sheer)
+        };
+        // The eye is at z = 2 looking down -z. An opaque pane and a
+        // cut-out are no blended objects; two panes at one distance go
+        // by their place in the scene; a batch is one object, as far as
+        // the middle of its rows.
+        let mut scene = quad_scene();
+        scene.surfaces.clear();
+        scene.geometry = vec![
+            at(0.5, &sheer),
+            at(-3.0, &crate::Finish::of(0.0, 1.0)),
+            at(-1.0, &sheer),
+            at(-2.0, &crate::Finish { alpha: crate::Alpha::Cut(0.5), ..sheer.clone() }),
+            row(-4.0, 0),
+            row(0.0, 1),
+            row(-0.5, 2),
+            at(-1.0, &sheer),
+            at(-5.0, &sheer),
+        ];
+        let objects = crate::blended_objects(&scene);
+        // Distances: pane 8 is 7 away; the batch's middle is at z = -2,
+        // 4 away; panes 2 and 7 are 3 away; pane 0 is a metre and a half.
+        assert_eq!((objects.order, objects.left_out), (vec![(8, 1), (4, 3), (2, 1), (7, 1), (0, 1)], 0));
+        // More than a frame draws: the farthest are left out and counted.
+        scene.geometry = (0..crate::MAX_BLENDED + 3).map(|i| at(-(i as f32) * 0.01, &sheer)).collect();
+        let objects = crate::blended_objects(&scene);
+        assert_eq!((objects.order.len(), objects.left_out), (crate::MAX_BLENDED, 3));
+        assert_eq!((objects.order[0], objects.order[crate::MAX_BLENDED - 1]), ((crate::MAX_BLENDED - 1, 1), (0, 1)));
+    }
+
+    #[test]
     fn a_cut_out_surface_is_absent_where_its_alpha_is_low_and_a_blended_one_joins_what_is_behind() {
         // Chalk that sends back its colour under a white sky: no metal,
         // rough, so a pane's colour under the environment alone is its

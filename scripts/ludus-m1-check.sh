@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 23
+gate_begin ludus-m1 24
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -126,6 +126,11 @@ ran "a material with a finish is lit by the published formula, with each texture
     a_texture_whose_levels_are_not_its_halves_is_refused
     a_finish_that_names_no_texture_is_drawn_as_one_whose_textures_are_all_white
     a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them"
+ran "a finish's alpha cuts its surface out or blends it with what is behind, alone, in a batch and under a skin, shadow and all" "
+    blended_objects_are_ordered_from_the_farthest_a_batch_as_one_and_no_more_than_the_most
+    a_cut_out_surface_is_absent_where_its_alpha_is_low_and_a_blended_one_joins_what_is_behind
+    cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them
+    a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

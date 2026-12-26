@@ -2,8 +2,16 @@
 // Depth from the sun: the same vertices under the sun's projection.
 layout(push_constant) uniform Draw {
     mat4 clip_from_mesh;
+#ifdef CUT
+    // x: how much of a cut-out's surface is there; y: its cutoff.
+    vec4 sheer;
+#endif
 } d;
 layout(location = 0) in vec3 position;
+#ifdef CUT
+layout(location = 1) in vec2 uv;
+layout(location = 0) out vec2 st;
+#endif
 #ifdef ROWS
 layout(location = 2) in vec4 row0;
 layout(location = 3) in vec4 row1;
@@ -31,4 +39,7 @@ void main() {
         + weight.w * put(joint.w, p), 1.0);
 #endif
     gl_Position = d.clip_from_mesh * p;
+#ifdef CUT
+    st = uv;
+#endif
 }

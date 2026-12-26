@@ -40,10 +40,16 @@ pub struct Shaders<'a> {
     /// The finish stages for a finish that names no texture.
     pub scene_finish_bare_fragment: &'a [u32],
     pub scene_finish_bare_rows_fragment: &'a [u32],
+    /// The stages of a finish whose alpha is read: the finish fragment
+    /// stage of a cut-out, alone and for a batch; of a blended finish,
+    /// alone and for a batch; of a blended finish that names no texture,
+    /// alone and for a batch; then a cut-out's shadow: its vertex stage
+    /// alone, for a batch and under a skin, and its fragment stage.
+    pub alpha: [&'a [u32]; 10],
 }
 
-/// The fourteen stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 16]);
+/// The stages as `shaders/build.sh` leaves them in a directory.
+pub struct ShaderFiles([Vec<u32>; 26]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
@@ -66,8 +72,18 @@ impl ShaderFiles {
             "scene.finish.rows.frag.spv",
             "scene.finish.bare.frag.spv",
             "scene.finish.bare.rows.frag.spv",
+            "scene.finish.cut.frag.spv",
+            "scene.finish.cut.rows.frag.spv",
+            "scene.finish.sheer.frag.spv",
+            "scene.finish.sheer.rows.frag.spv",
+            "scene.finish.bare.sheer.frag.spv",
+            "scene.finish.bare.sheer.rows.frag.spv",
+            "shadow.cut.vert.spv",
+            "shadow.cut.rows.vert.spv",
+            "shadow.cut.skin.vert.spv",
+            "cut.frag.spv",
         ];
-        let mut words: [Vec<u32>; 16] = Default::default();
+        let mut words: [Vec<u32>; 26] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
             let path = dir.join(name);
             let bytes = std::fs::read(&path)
@@ -81,7 +97,7 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] =
             &self.0;
         Shaders {
             scene_vertex,
@@ -100,8 +116,24 @@ impl ShaderFiles {
             scene_finish_rows_fragment,
             scene_finish_bare_fragment,
             scene_finish_bare_rows_fragment,
+            alpha: [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9],
         }
     }
+}
+
+/// How a finish's alpha has its placement drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// All there: its alpha is not read.
+    Solid,
+    /// Absent where its alpha times its texture's is under the cutoff:
+    /// the two numbers.
+    Cut([f32; 2]),
+    /// Its colour joins what is behind it; it casts no shadow.
+    Sheer,
+    /// A cut-out with no texture whose alpha is under its cutoff: all of
+    /// it is absent.
+    Absent,
 }
 
 /// Clip-space depth of everything: with `w` the distance in image-plane
@@ -119,6 +151,9 @@ const SKINNED_STRIDE: u32 = 40;
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
 const SHADOW_CONSTANTS: u32 = 64;
+/// A cut-out's shadow draw: the same, then how much of the surface is
+/// there, its cutoff and two zeros.
+const CUT_SHADOW_CONSTANTS: u32 = SHADOW_CONSTANTS + 16;
 /// A particle draw's constants: see `Draw` in `shaders/particle.vert`.
 /// Surface stages a renderer keeps a pipeline for.
 const MAX_STAGE_PIPELINES: usize = 64;
@@ -261,9 +296,17 @@ pub struct Renderer<D: Device> {
     /// the two finish fragment stages, then the two of a finish that
     /// names no texture.
     finish_stages: [Vec<u32>; 6],
+    /// [`Shaders::alpha`], kept as the finish stages are.
+    alpha_stages: [Vec<u32>; 10],
     /// The pipelines of a finish: alone, for a batch, under a skin; for
-    /// a finish with a texture, then for one with none.
-    finish: [Option<[PipelineId; 3]>; 2],
+    /// a finish with a texture, for one with none, for a cut-out, for a
+    /// blended one with a texture and for a blended one with none.
+    finish: [Option<[PipelineId; 3]>; 5],
+    /// The shadow pipelines of a cut-out: alone, for a batch, under a skin.
+    cut_shadows: Option<[PipelineId; 3]>,
+    /// How many blended objects the last frame left out as beyond
+    /// `fresco_3d::MAX_BLENDED`: said when it changes.
+    blended_left_out: usize,
     /// The groups of textures finishes are drawn with, by their members,
     /// and the frame each was last drawn in.
     groups: HashMap<[Option<TextureId>; 5], (TextureId, u64)>,
@@ -272,7 +315,8 @@ pub struct Renderer<D: Device> {
     finishes: HashMap<[u32; 16], (BufferId, u64)>,
     frame: u64,
     readback: Readback,
-    /// Frames shown without their particles: see [`Renderer::unshown`].
+    /// Frames shown without their particles or blended surfaces: see
+    /// [`Renderer::unshown`].
     unshown: u64,
     /// For a measurement: frames in a block, and how long each `render`
     /// took in microseconds, by what it read back (check, then shown).
@@ -712,6 +756,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: false,
             finish: false,
+            cut: false,
             show: false,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
@@ -726,6 +771,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: false,
             finish: false,
+            cut: false,
             show: false,
         })?;
         let rows_pipeline = device.create_pipeline(&PipelineDesc {
@@ -740,6 +786,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: false,
             finish: false,
+            cut: false,
             show: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
@@ -754,6 +801,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: false,
             finish: false,
+            cut: false,
             show: false,
         })?;
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -768,6 +816,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: false,
             finish: false,
+            cut: false,
             show: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -782,6 +831,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: false,
             finish: false,
+            cut: false,
             show: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
@@ -824,7 +874,10 @@ impl<D: Device> Renderer<D> {
                 shaders.scene_finish_bare_fragment.to_vec(),
                 shaders.scene_finish_bare_rows_fragment.to_vec(),
             ],
-            finish: [None; 2],
+            alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
+            finish: [None; 5],
+            cut_shadows: None,
+            blended_left_out: 0,
             groups: HashMap::new(),
             finishes: HashMap::new(),
             frame: 0,
@@ -886,10 +939,10 @@ impl<D: Device> Renderer<D> {
         self.device.parts()
     }
 
-    /// How many frames had particles and were shown without them: a device
-    /// that cannot sample its colour target cannot show what was blended
-    /// into it, so a frame read back as shown is the scene's without its
-    /// particles there. A frame read back for a check has them.
+    /// How many frames had particles or blended surfaces and were shown
+    /// without them: a device that cannot sample its colour target cannot
+    /// show what was blended into it, so a frame read back as shown is the
+    /// scene's without them. A frame read back for a check has them.
     pub fn unshown(&self) -> u64 {
         self.unshown
     }
@@ -916,6 +969,7 @@ impl<D: Device> Renderer<D> {
             blend: None,
             own: true,
             finish: false,
+            cut: false,
             show: false,
         })?;
         self.staged.insert(stage.asset, pipeline);
@@ -940,6 +994,7 @@ impl<D: Device> Renderer<D> {
                     blend: Some(blend),
                     own: false,
                     finish: false,
+                    cut: false,
                     show: false,
                 })
             };
@@ -956,6 +1011,7 @@ impl<D: Device> Renderer<D> {
                 blend: None,
                 own: false,
                 finish: false,
+                cut: false,
                 show: true,
             }) {
                 Ok(show) => Some(show),
@@ -1092,6 +1148,7 @@ impl<D: Device> Renderer<D> {
         &mut self,
         base: Option<&Arc<Texture>>,
         finish: &fresco_3d::Finish,
+        how: How,
         uploaded: &mut u64,
     ) -> Result<([PipelineId; 3], Option<TextureId>, BufferId)> {
         // A finish that names no texture is drawn by stages that read
@@ -1101,19 +1158,33 @@ impl<D: Device> Renderer<D> {
             && finish.normal.is_none()
             && finish.occlusion.is_none()
             && finish.emissive_texture.is_none();
-        let pipelines = match self.finish[usize::from(bare)] {
+        // A cut-out reads its texture's alpha, so it has one.
+        let slot = match (how, bare) {
+            (How::Sheer, false) => 3,
+            (How::Sheer, true) => 4,
+            (How::Cut(_), false) => 2,
+            (_, bare) => usize::from(bare),
+        };
+        let pipelines = match self.finish[slot] {
             Some(pipelines) => pipelines,
             None => {
                 let [rows_vertex, skin_vertex, textured, textured_rows, bare_fragment, bare_rows] = &self.finish_stages;
-                let (fragment, rows_fragment) = if bare { (bare_fragment, bare_rows) } else { (textured, textured_rows) };
+                let [cut, cut_rows, sheer, sheer_rows, bare_sheer, bare_sheer_rows, ..] = &self.alpha_stages;
+                let (fragment, rows_fragment) = match slot {
+                    0 => (textured, textured_rows),
+                    1 => (bare_fragment, bare_rows),
+                    2 => (cut, cut_rows),
+                    3 => (sheer, sheer_rows),
+                    _ => (bare_sheer, bare_sheer_rows),
+                };
                 let stages = [
                     (&self.scene_vertex, fragment, false, None, VERTEX_STRIDE),
                     (rows_vertex, rows_fragment, true, None, VERTEX_STRIDE),
                     (skin_vertex, fragment, false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
                 ];
                 let mut made = [PipelineId(0); 3];
-                for (slot, (vertex, fragment, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
-                    *slot = self.device.create_pipeline(&PipelineDesc {
+                for (made, (vertex, fragment, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+                    *made = self.device.create_pipeline(&PipelineDesc {
                         vertex,
                         fragment: Some(fragment),
                         vertex_stride,
@@ -1122,13 +1193,16 @@ impl<D: Device> Renderer<D> {
                         draw_constants: DRAW_CONSTANTS,
                         rows,
                         skin,
-                        blend: None,
+                        // A blended finish hands on its colour times how
+                        // much of it is there.
+                        blend: (slot >= 3).then_some(Blend::Over),
                         own: false,
                         finish: true,
+                        cut: false,
                         show: false,
                     })?;
                 }
-                self.finish[usize::from(bare)] = Some(made);
+                self.finish[slot] = Some(made);
                 made
             }
         };
@@ -1166,8 +1240,11 @@ impl<D: Device> Renderer<D> {
             finish.emissive[1],
             finish.emissive[2],
             if finish.normal.is_some() { 1.0 } else { 0.0 },
-            0.0,
-            0.0,
+            finish.opacity,
+            match how {
+                How::Cut([_, cutoff]) => cutoff,
+                _ => 0.0,
+            },
             0.0,
             0.0,
             0.0,
@@ -1190,6 +1267,36 @@ impl<D: Device> Renderer<D> {
             }
         };
         Ok((pipelines, group, own))
+    }
+
+    /// The shadow pipelines of a cut-out, made when a scene first has one.
+    fn cut_shadows(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.cut_shadows {
+            return Ok(made);
+        }
+        let [.., vertex, rows_vertex, skin_vertex, fragment] = &self.alpha_stages;
+        let stages =
+            [(vertex, false, None, VERTEX_STRIDE), (rows_vertex, true, None, VERTEX_STRIDE), (skin_vertex, false, Some(VERTEX_STRIDE), SKINNED_STRIDE)];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: Some(fragment),
+                vertex_stride,
+                normal_offset: None,
+                uv_offset: Some(12),
+                draw_constants: CUT_SHADOW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: false,
+                cut: true,
+                show: false,
+            })?;
+        }
+        self.cut_shadows = Some(made);
+        Ok(made)
     }
 
     /// Put a batch's rows on the device, sending only what changed, and
@@ -1371,6 +1478,34 @@ impl<D: Device> Renderer<D> {
             if let Some((node, bytes)) = open.take() {
                 self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
             }
+            // How each unit's finish has it drawn, and what its draws name
+            // for it: its pipelines, the group of its textures in place of
+            // its one, and its numbers.
+            let mut dressed = Vec::with_capacity(units.len());
+            for unit in &units {
+                let placement = unit.first.checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i));
+                dressed.push(match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
+                    Some((placed, finish)) => {
+                        let how = match (finish.alpha, &placed.texture) {
+                            (fresco_3d::Alpha::Opaque, _) => How::Solid,
+                            (fresco_3d::Alpha::Blended, _) => How::Sheer,
+                            (fresco_3d::Alpha::Cut(cutoff), Some(_)) => How::Cut([finish.opacity, cutoff]),
+                            // Without a texture its alpha is one number.
+                            (fresco_3d::Alpha::Cut(cutoff), None) if finish.opacity < cutoff => How::Absent,
+                            (fresco_3d::Alpha::Cut(_), None) => How::Solid,
+                        };
+                        match how {
+                            How::Absent => (how, None),
+                            _ => (how, Some(self.finished(placed.texture.as_ref(), finish, how, &mut uploaded)?)),
+                        }
+                    }
+                    None => (How::Solid, None),
+                });
+            }
+            let cut_shadows = match dressed.iter().any(|(how, _)| matches!(how, How::Cut(_))) {
+                true => Some(self.cut_shadows()?),
+                false => None,
+            };
             // What each unit can shadow from: a placement's box where it is,
             // or the box of all a batch's rows, already in world space.
             let boxes: Vec<_> = (0..units.len())
@@ -1411,22 +1546,40 @@ impl<D: Device> Renderer<D> {
                     Some(view) => units
                         .iter()
                         .zip(&view.casts)
-                        .filter(|(_, casts)| **casts)
-                        .map(|(unit, _)| {
+                        .zip(&dressed)
+                        // A blended surface casts no shadow, and one that
+                        // is absent none.
+                        .filter(|((_, casts), (how, _))| **casts && !matches!(how, How::Sheer | How::Absent))
+                        .map(|((unit, _), (how, finished))| {
                             let (vertices, indices, index_count, rows, _, _) = &placed[unit.first];
-                            let mut constants = Vec::with_capacity(SHADOW_CONSTANTS as usize);
+                            let mut constants = Vec::with_capacity(CUT_SHADOW_CONSTANTS as usize);
                             // A batch's rows place its mesh; the draw adds nothing.
                             matrix(&view.rows, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
+                            // A cut-out's shadow is cut as its colour is:
+                            // by its base texture, the first of its group.
+                            let cut = match (how, cut_shadows, finished) {
+                                (How::Cut(numbers), Some(pipelines), Some((_, group, _))) => {
+                                    constants.extend([numbers[0], numbers[1], 0.0, 0.0].iter().flat_map(|x| x.to_le_bytes()));
+                                    Some((pipelines, *group))
+                                }
+                                _ => None,
+                            };
+                            let which = match (unit.rows, unit.joints) {
+                                (Some(_), _) => 1,
+                                (None, Some(_)) => 2,
+                                (None, None) => 0,
+                            };
                             Draw {
                                 vertices: *vertices,
                                 indices: *indices,
                                 index_count: *index_count,
                                 constants,
-                                texture: None,
-                                pipeline: match (unit.rows, unit.joints) {
-                                    (Some(_), _) => Some(self.shadow_rows_pipeline),
-                                    (None, Some(_)) => Some(self.shadow_skin_pipeline),
-                                    (None, None) => None,
+                                texture: cut.and_then(|(_, group)| group),
+                                pipeline: match (cut, which) {
+                                    (Some((pipelines, _)), which) => Some(pipelines[which]),
+                                    (None, 1) => Some(self.shadow_rows_pipeline),
+                                    (None, 2) => Some(self.shadow_skin_pipeline),
+                                    (None, _) => None,
                                 },
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
@@ -1468,7 +1621,14 @@ impl<D: Device> Renderer<D> {
             }
 
             let mut draws = Vec::with_capacity(units.len());
-            for unit in &units {
+            // After everything opaque the cut-outs, then the blended
+            // objects by where their first placement is in the scene.
+            let mut cuts = Vec::new();
+            let mut sheer: HashMap<usize, Draw> = HashMap::new();
+            for (unit, (how, finished)) in units.iter().zip(dressed) {
+                if how == How::Absent {
+                    continue;
+                }
                 let (vertices, indices, index_count, rows, _, reflectance) = &placed[unit.first];
                 // Placements are numbered from one; a batch's draw carries
                 // its first row's number and the device adds the row's.
@@ -1492,15 +1652,8 @@ impl<D: Device> Renderer<D> {
                     }
                     None => None,
                 };
-                // A placement with a finish: its pipelines, the group of
-                // its textures in place of its one, and its numbers.
-                let placement = unit.first.checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i));
-                let finished = match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
-                    Some((placed, finish)) => Some(self.finished(placed.texture.as_ref(), finish, &mut uploaded)?),
-                    None => None,
-                };
                 if let Some(([alone, rows, skin], group, own)) = finished {
-                    draws.push(Draw {
+                    let draw = Draw {
                         vertices: *vertices,
                         indices: *indices,
                         index_count: *index_count,
@@ -1514,7 +1667,14 @@ impl<D: Device> Renderer<D> {
                         rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                         joints: unit.joints.map(|(buffer, _)| buffer),
                         own: Some(own),
-                    });
+                    };
+                    match how {
+                        How::Sheer => {
+                            sheer.insert(unit.first.saturating_sub(snapshot.surfaces.len()), draw);
+                        }
+                        How::Cut(_) => cuts.push(draw),
+                        _ => draws.push(draw),
+                    }
                     continue;
                 }
                 draws.push(Draw {
@@ -1533,10 +1693,40 @@ impl<D: Device> Renderer<D> {
                     own: staged.map(|(_, own)| own),
                 });
             }
-            // Particles after everything opaque. A frame they were blended
-            // into is shown by the show pass.
+            draws.append(&mut cuts);
+            // The blended objects, the farthest first, those beyond the
+            // most a frame draws left out. A device that cannot show a
+            // frame they were blended into shows it without them.
+            let mut blended = 0usize;
+            if !sheer.is_empty() {
+                if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+                    if snapshot.emitters.is_empty() {
+                        self.unshown = self.unshown.saturating_add(1);
+                    }
+                } else {
+                    let objects = fresco_3d::blended_objects(snapshot);
+                    if objects.left_out != self.blended_left_out {
+                        self.blended_left_out = objects.left_out;
+                        if objects.left_out > 0 {
+                            eprintln!(
+                                "ludus-render: {} blended objects beyond the {} a frame draws; the farthest are not drawn",
+                                objects.left_out,
+                                fresco_3d::MAX_BLENDED
+                            );
+                        }
+                    }
+                    for (first, _) in objects.order {
+                        if let Some(draw) = sheer.remove(&first) {
+                            draws.push(draw);
+                            blended += 1;
+                        }
+                    }
+                }
+            }
+            // Particles after those. A frame anything was blended into is
+            // shown by the show pass.
             let sprayed = self.spray(snapshot, &clip, &mut uploaded)?;
-            let show = match (&self.sprays, sprayed.is_empty(), self.readback) {
+            let show = match (&self.sprays, sprayed.is_empty() && blended == 0, self.readback) {
                 (Some(sprays), false, Readback::Shown) => {
                     let pipeline =
                         sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
@@ -1781,6 +1971,7 @@ mod tests {
             scene_finish_rows_fragment: &[],
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
+            alpha: [&[]; 10],
         };
         let snapshot = Snapshot {
             surfaces: Vec::new(),
@@ -1824,8 +2015,36 @@ mod tests {
         let frame = renderer.render(&snapshot).unwrap();
         assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(0, false)), 1));
         assert_eq!(frame.shown.len(), 16);
-        renderer.render(&Snapshot { emitters: Vec::new(), ..snapshot }).unwrap();
+        let bare = Snapshot { emitters: Vec::new(), ..snapshot };
+        renderer.render(&bare).unwrap();
         assert_eq!(renderer.unshown(), 1, "a frame without particles is not counted");
+        // A blended surface likewise: drawn for a check, left out of a
+        // frame this device could not show it in, and counted.
+        let pane = fresco_3d::GeometrySurface {
+            geometry: std::sync::Arc::new(fresco_3d::Geometry {
+                declared: fresco_3d::GeometryParams { vertices: 3, triangles: 1, streams: 0 },
+                asset: None,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                triangles: vec![[0, 1, 2]],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                skin: Vec::new(),
+                joints: 0,
+            }),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: None,
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: Some(fresco_3d::Finish { opacity: 0.5, alpha: fresco_3d::Alpha::Blended, ..fresco_3d::Finish::of(0.0, 0.5) }),
+        };
+        let glazed = Snapshot { geometry: vec![pane], ..bare };
+        renderer.render(&glazed).unwrap();
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(0, false)), 2));
+        renderer.set_readback(Readback::Check);
+        renderer.render(&glazed).unwrap();
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(1, false)), 2));
     }
 
     #[test]
@@ -1847,6 +2066,7 @@ mod tests {
             scene_finish_rows_fragment: &[],
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
+            alpha: [&[]; 10],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {

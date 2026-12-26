@@ -151,6 +151,7 @@ impl Rig {
                     blend: None,
                     own: false,
                     finish: false,
+                    cut: false,
                     show: false,
                 })
                 .unwrap()
@@ -368,6 +369,7 @@ fn joints_are_refused_where_they_do_not_fit() {
         blend: None,
         own: false,
         finish: false,
+        cut: false,
         show: false,
     };
     assert!(rig.device.create_pipeline(&desc(true, Some(32))).is_err());

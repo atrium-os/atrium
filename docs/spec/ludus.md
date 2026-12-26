@@ -487,7 +487,8 @@ Textures, materials and models:
   is 8-byte magic `LUDUSTEX`, `u32` format (1), width, height, texel format
   (1: four bytes a texel, sRGB-encoded red, green and blue, then alpha), then
   the texels, rows top to bottom, nothing after. Sides up to 4096.
-  `cook_texture` writes it. Alpha is carried and not used.
+  `cook_texture` writes it. Alpha is read by a finish whose alpha mode
+  says so (§9.25) and by nothing else.
 - **Material, node op 0x1012**: a base colour in zero to one and a texture
   node id, or zero for none.
 - **Model, node op 0x1013**: a geometry node, a material node and a world
@@ -2712,6 +2713,91 @@ renderer, the cooker, the game API and texture levels.
 - **Not held to the formula:** the path tracer (`frame_at`, the picture
   of a worker without a device) traces a finish as the plain surface of
   its base colour.
+
+### 9.25 M5.1, step 3 as built: alpha modes
+
+Built 2026-12-26 on the branch; not yet reviewed, run on the CPU
+backend or on the iGPU.
+
+- **The record.** `FinishParams` gains `alpha` (how much of the surface
+  is there, 0 to 1), `alpha_mode` (`ALPHA_OPAQUE` 0, `ALPHA_CUT` 1,
+  `ALPHA_BLENDED` 2) and `alpha_cutoff` (0 to 1); anything else is
+  refused at the record. How much of a surface is there at a point is
+  that alpha times its base colour texture's alpha there. A plain
+  `MATERIAL` has no alpha, and an opaque finish reads none: its
+  texture's alpha changes nothing, as glTF says.
+- **Cut-out.** The surface is absent where its alpha is under the
+  cutoff: not seen (the visibility pass shows what is behind), not lit,
+  and no shadow cast from there. The test reads the image itself, never
+  a smaller level, in both passes, so a surface and its shadow are cut
+  alike at any distance; where it is there it is lit as an opaque
+  finish, its colour read by its footprint as before. On a device the
+  scene pass draws it with the finish stage built with `CUT` (a
+  `discard`), after the opaque surfaces; the shadow pass draws it with
+  a pipeline that has a fragment stage (`PipelineDesc::cut`,
+  `shaders/cut.frag`: the same test, from the base texture and two
+  numbers in the draw's constants). A cut-out with no texture has one
+  alpha: it is drawn as an opaque finish or, under its cutoff, not at
+  all.
+- **Blended.** The surface's colour, lit as a finish, times how much of
+  it is there, over what is behind it times the rest. It is nobody's
+  nearest surface (visibility never names it), casts no shadow, hides
+  nothing and is hidden by nearer opaque and cut-out surfaces. Its
+  alpha for the mix is read by its footprint with its colour.
+  **Order** (`fresco_3d::blended_objects`, the one rule for the
+  reference and the device): objects from the farthest, an object being
+  a model placement or all the rows of a batch; the distance is from
+  the eye to the centre of the mesh's box where the placement puts it
+  (a pose is not looked at), for a batch to the centre of the box about
+  its rows' centres; equal distances go by placement number. Within an
+  object nothing is sorted: rows in row order, triangles in the mesh's
+  order, back faces and front faces alike. At most `MAX_BLENDED`
+  (4,096) objects a frame; of more, the farthest are left out, the
+  renderer says so when the count changes. Blended surfaces are drawn
+  after the cut-outs and before the particles, with depth tested and
+  not written, by finish pipelines that blend (`Blend::Over`, stage
+  built with `SHEER`, which hands on its colour times its alpha); a
+  frame they were blended into is shown by the show pass, as one with
+  particles is, and a device that cannot sample its colour target shows
+  the frame without them and counts it (`Renderer::unshown`).
+- **What this is not.** Two blended objects that pass through each
+  other, or a blended mesh whose own triangles overlap on screen out of
+  mesh order, are mixed in draw order, not by depth: sorted
+  transparency by object is what §9.22 accepted, and order-independent
+  transparency stays out (§9.14). Particles are drawn after every
+  blended surface, wherever they are. A blended surface is not in the
+  path tracer's picture; a cut-out is cut there too.
+- **The index and the cooker.** The scene index carries alpha in a
+  section of its own after the finishes (flag 16: a count, then for
+  each finish that says anything of alpha its material, alpha, mode and
+  cutoff, 16 bytes); a finish that is all there and opaque is written
+  as before, so every index cooked before reads unchanged, and an alpha
+  that names no finish, names one twice or says nothing is refused. The
+  cooker reads glTF's `alphaMode` (`OPAQUE`, `MASK`, `BLEND`),
+  `alphaCutoff` (a half where the file gives none) and the base colour
+  factor's alpha; the cook's report no longer says transparency is
+  drawn opaque. A game sets `ludus_scene::Finish::{opacity, alpha}`.
+- **Device contract.** `PipelineDesc::cut` (above); a finish's pipeline
+  may blend. The finish's own numbers carry alpha and cutoff in their
+  third vector. Twenty-six shader files (`ShaderFiles`), ten of them
+  for alpha (`Shaders::alpha`).
+- **As run (llvmpipe, 1280x720).** `reference`'s
+  `cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them`
+  (the finish fixture with a fence cut by its texture, a pane of glass
+  with a fading texture, a bubble with none behind it, and two cut-out
+  balls without textures): 66 of 921,600 pixels see another surface,
+  none off an outline; the fence is seen in 40,900 of the 81,796 pixels
+  it would cover whole; 177 of 921,534 pixels differ in colour, 175,066
+  from the scene with every alpha unread; of 19,664 pixels the fence's
+  holes let the sun reach, 28 are wrong; of 98,501 pixels the blended
+  two change, 24 are wrong, 19,535 of them under both; the blended two
+  swapped in the scene give the same frame; the shown bytes are the
+  colour encoded. A batch and a skinned mesh, cut out, blended with a
+  texture and blended with none: at most 9 pixels see another surface;
+  2 to 190 of 921,600 differ in colour, and 2,138 for the batch cut
+  out, whose many small shadows fall along the map's texels (under the
+  half a percent every lighting fixture is held to; not looked into
+  further). M1 24/24, M2 20/20.
 
 ## 10. Where it will not work
 

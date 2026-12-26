@@ -79,6 +79,8 @@ struct Pipeline {
     constants: u32,
     /// Depth only, into a shadow target.
     shadow: bool,
+    /// Its fragment stage samples a draw's texture.
+    textured: bool,
     /// Its vertex stage reads an instance's row.
     rows: bool,
     /// Its vertex stage reads a draw's joints.
@@ -1290,7 +1292,7 @@ impl Vulkan {
                     device.cmd_bind_vertex_buffers(commands, 1, &[buffer.buffer], &[0]);
                     instances = (rows.first, rows.count);
                 }
-                if !pipeline.shadow {
+                if pipeline.textured {
                     let named = draw.texture.map_or(self.white, |t| t.0);
                     let set = match (self.textures.get(&named), self.groups.get(&named)) {
                         (Some(texture), _) => texture.set,
@@ -1701,8 +1703,12 @@ impl Device for Vulkan {
         if desc.skin.is_some() && desc.rows {
             return Err(Error::Invalid("a pipeline that skins takes no rows"));
         }
-        if desc.fragment.is_none() && (desc.blend.is_some() || desc.show) {
+        let shadow = desc.fragment.is_none() || desc.cut;
+        if shadow && (desc.blend.is_some() || desc.show || desc.own || desc.finish) {
             return Err(Error::Invalid("a shadow pipeline neither blends nor shows"));
+        }
+        if desc.cut && (desc.fragment.is_none() || desc.uv_offset.is_none()) {
+            return Err(Error::Invalid("a cut-out's shadow pipeline has a fragment stage and texture coordinates"));
         }
         if desc.show && (desc.rows || desc.skin.is_some() || desc.blend.is_some()) {
             return Err(Error::Invalid("a show pipeline takes no rows, skin or blend"));
@@ -1710,14 +1716,13 @@ impl Device for Vulkan {
         if desc.own && (desc.fragment.is_none() || desc.rows || desc.skin.is_some() || desc.blend.is_some() || desc.show) {
             return Err(Error::Invalid("a surface stage's pipeline is a plain scene pipeline"));
         }
-        if desc.finish && (desc.fragment.is_none() || desc.own || desc.blend.is_some() || desc.show) {
-            return Err(Error::Invalid("a finish's pipeline is a scene pipeline that neither blends nor shows"));
+        if desc.finish && (desc.fragment.is_none() || desc.own || desc.show) {
+            return Err(Error::Invalid("a finish's pipeline is a scene pipeline that shows nothing"));
         }
         if desc.show && self.show_pass == vk::RenderPass::null() {
             return Err(Error::Unsupported("sampling the colour target"));
         }
         let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout, self.own_layout];
-        let shadow = desc.fragment.is_none();
         let device = &self.device;
         // SAFETY: the device is live, each create-info and the arrays it
         // borrows outlive its call, and the shader modules are destroyed
@@ -1734,8 +1739,9 @@ impl Device for Vulkan {
                 .map_err(failed("create pipeline layout"))?;
             let vertex = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(desc.vertex), None);
-            // A shadow pipeline's fragment stage is the vertex module again,
-            // never used: only the first stage is handed to the pipeline.
+            // A shadow pipeline without a fragment stage: the vertex module
+            // again, never used, since only the first stage is handed to
+            // the pipeline.
             let fragment = device.create_shader_module(
                 &vk::ShaderModuleCreateInfo::default().code(desc.fragment.unwrap_or(desc.vertex)),
                 None,
@@ -1752,7 +1758,7 @@ impl Device for Vulkan {
                             .module(*fragment)
                             .name(c"main"),
                     ];
-                    let stages = if shadow { &stages[..1] } else { &stages[..] };
+                    let stages = if desc.fragment.is_none() { &stages[..1] } else { &stages[..] };
                     let bindings = [
                         vk::VertexInputBindingDescription::default()
                             .binding(0)
@@ -1916,6 +1922,7 @@ impl Device for Vulkan {
                         layout,
                         constants: desc.draw_constants,
                         shadow,
+                        textured: !shadow || desc.cut,
                         rows: desc.rows,
                         skin: desc.skin.is_some(),
                         own: desc.own || desc.finish,

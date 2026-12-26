@@ -6,8 +6,9 @@ cd "$(dirname "$0")"
 glslang=${GLSLANG:-glslangValidator}
 for src in *.vert *.frag; do
     "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
-    # A particle's stages and the show pass's have one form each.
-    case $src in particle.* | show.*) continue ;; esac
+    # A particle's stages, the show pass's and a cut-out's shadow have one
+    # form each.
+    case $src in particle.* | show.* | cut.*) continue ;; esac
     # The same stage for a batch: each instance placed by its row.
     "$glslang" --quiet -V --target-env vulkan1.0 -DROWS -o "${src%.*}.rows.${src##*.}.spv" "$src"
     # The scene's fragment stage for a material with a finish, alone and
@@ -17,7 +18,22 @@ for src in *.vert *.frag; do
         "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DROWS -o scene.finish.rows.frag.spv "$src"
         # And for a finish that names no texture, which reads none.
         "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -o scene.finish.bare.frag.spv "$src"
-        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -DROWS -o scene.finish.bare.rows.frag.spv "$src" ;;
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -DROWS -o scene.finish.bare.rows.frag.spv "$src"
+        # For a cut-out finish, which leaves out where it is absent, and
+        # for a blended one, with a texture and without.
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DCUT -o scene.finish.cut.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DCUT -DROWS -o scene.finish.cut.rows.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DSHEER -o scene.finish.sheer.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DSHEER -DROWS -o scene.finish.sheer.rows.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -DSHEER -o scene.finish.bare.sheer.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DBARE -DSHEER -DROWS -o scene.finish.bare.sheer.rows.frag.spv "$src" ;;
+    esac
+    # A cut-out's shadow: the shadow's vertex stages handing on the
+    # texture coordinates its fragment stage cuts by.
+    case $src in shadow.vert)
+        "$glslang" --quiet -V --target-env vulkan1.0 -DCUT -o shadow.cut.vert.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DCUT -DROWS -o shadow.cut.rows.vert.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DCUT -DSKIN -o shadow.cut.skin.vert.spv "$src" ;;
     esac
     # The same vertex stage for a skinned mesh: each vertex moved by its joints.
     case $src in *.vert)

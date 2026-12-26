@@ -2104,3 +2104,243 @@ fn a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them
         assert!(unlike as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "{name}: the finish went unnoticed");
     }
 }
+
+/// The finish fixture with surfaces whose alpha is read in front of it:
+/// a fence with holes cut by its texture's alpha, a pane of glass whose
+/// texture says how much of it is there, a bubble with no texture
+/// behind the pane, and two small cut-out balls with no texture, the
+/// first with less there than its cutoff and the second with more.
+/// Returns the scene and where those five are among its placements.
+fn sheer_scene() -> (Snapshot, usize) {
+    let mut scene = finished_scene();
+    let first = scene.geometry.len();
+    let (card, globe) = (card(), globe(16, 24));
+    let texels = |alpha: &dyn Fn(u32, u32) -> u8| {
+        let mut rgba = Vec::new();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                rgba.extend([200 - 2 * x as u8, 120 + y as u8, 90, alpha(x, y)]);
+            }
+        }
+        Arc::new(Texture { width: 64, height: 64, rgba, asset: [0; 32] })
+    };
+    let holes = texels(&|x, y| if (x / 16 + y / 16) % 2 == 0 { 0 } else { 255 });
+    let fading = texels(&|x, _| 40 + 3 * x as u8);
+    let place = |geometry: &Arc<Geometry>, rows: [[f32; 4]; 3], reflectance: [f32; 3], texture: Option<&Arc<Texture>>, opacity: f32, alpha: fresco_3d::Alpha, metallic: f32, roughness: f32| GeometrySurface {
+        geometry: geometry.clone(),
+        surface: PhysicalSurfaceParams { mesh: 0, reflectance },
+        world_from_mesh: Some(rows),
+        texture: texture.cloned(),
+        batch: None,
+        pose: None,
+        stage: None,
+        finish: Some(fresco_3d::Finish { opacity, alpha, ..finish(metallic, roughness) }),
+    };
+    let at = |x: f32, y: f32, z: f32, w: f32, h: f32| [[w, 0., 0., x], [0., h, 0., y], [0., 0., w, z]];
+    use fresco_3d::Alpha;
+    scene.geometry.extend([
+        place(&card, at(-0.9, 0.05, 1.2, 0.5, 0.5), [0.9, 0.9, 0.9], Some(&holes), 1.0, Alpha::Cut(0.5), 0.0, 0.8),
+        place(&card, at(0.7, 0.1, 1.4, 0.6, 0.45), [0.6, 0.9, 1.0], Some(&fading), 0.8, Alpha::Blended, 0.0, 0.2),
+        place(&globe, at(0.45, 0.0, 1.0, 0.3, 0.3), [1.0, 0.8, 0.9], None, 0.4, Alpha::Blended, 1.0, 0.3),
+        place(&globe, at(-0.2, 0.6, 1.3, 0.2, 0.2), [0.9, 0.2, 0.2], None, 0.3, Alpha::Cut(0.5), 0.0, 0.5),
+        place(&globe, at(0.0, -0.55, 1.3, 0.15, 0.15), [0.2, 0.9, 0.2], None, 0.8, Alpha::Cut(0.5), 0.0, 0.5),
+    ]);
+    (scene, first)
+}
+
+/// Of all a frame's pixels where it and the reference see the same
+/// placement or both see none, how many differ in colour from the
+/// reference's picture of `reference` (`finish_lighting`'s measure, with
+/// the pixels of the environment, which a blended surface may be before).
+fn sheer_lighting(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> (usize, usize) {
+    let lit = shaded_at(reference, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().unwrap();
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let (mut compared, mut wrong) = (0, 0);
+    for i in 0..lit.len() {
+        if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        compared += 1;
+        if (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > LIGHT_ERROR * (scale + lit[i][c].abs())) {
+            wrong += 1;
+        }
+    }
+    (compared, wrong)
+}
+
+#[test]
+fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them() {
+    let _alone = common::alone();
+    use fresco_3d::Alpha;
+    let (scene, first) = sheer_scene();
+    let number = |k: usize| u32::try_from(first + k).unwrap();
+    let mut renderer = renderer();
+    let frame = renderer.render(&scene).unwrap();
+    // The two blended objects the other way round in the scene: the
+    // frame orders them by distance, so the picture is the same.
+    let mut swapped = take(&scene);
+    swapped.geometry.swap(first + 1, first + 2);
+    let other = renderer.render(&swapped).unwrap();
+    // As shown: the blended surfaces are in the bytes shown.
+    let mut expected = Vec::new();
+    ludus_render::display::encode(&frame.colour, &mut expected).unwrap();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    let shown = renderer.render(&scene).unwrap();
+    drop(renderer);
+
+    // What is seen: the fence only where it is there, the pane and the
+    // bubble nowhere, the ball with too little of it nowhere and the
+    // other as any surface.
+    let seen = primary_at(&scene, WIDTH, HEIGHT).unwrap();
+    let wrong_seen = disagreements(&frame, &seen);
+    let stray = off_outlines(&frame, &seen);
+    let count = |k: usize| frame.visibility.iter().filter(|s| s.map(|s| s.0) == Some(number(k))).count();
+    let (fence, pane, bubble, absent, present) = (count(0), count(1), count(2), count(3), count(4));
+    let fence_whole = {
+        let mut whole = take(&scene);
+        whole.geometry[first].finish.as_mut().unwrap().alpha = Alpha::Opaque;
+        primary_at(&whole, WIDTH, HEIGHT).unwrap().iter().filter(|s| s.map(|s| s.0) == Some(number(0))).count()
+    };
+    // How it is lit, against the reference and against three scenes
+    // that are not this one: every alpha unread, the fence whole (its
+    // shadow too), and the blended two gone.
+    let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+    let changed = |change: &dyn Fn(&mut Snapshot)| {
+        let mut other = take(&scene);
+        change(&mut other);
+        other
+    };
+    let opaque = changed(&|s| s.geometry.iter_mut().skip(first).for_each(|p| p.finish.as_mut().unwrap().alpha = Alpha::Opaque));
+    let whole = changed(&|s| s.geometry[first].finish.as_mut().unwrap().alpha = Alpha::Opaque);
+    let gone = changed(&|s| {
+        s.geometry.remove(first + 2);
+        s.geometry.remove(first + 1);
+    });
+    let unlike_opaque = sheer_lighting(&frame, &scene, &opaque).1;
+    // The fence's shadow: pixels of other placements that its holes light.
+    let lit_whole = shaded_at(&whole, WIDTH, HEIGHT).unwrap();
+    let lit = shaded_at(&scene, WIDTH, HEIGHT).unwrap();
+    let scale = 1.0f32;
+    let through = (0..lit.len())
+        .filter(|&i| seen[i].is_some_and(|s| s.0 < number(0)) && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+        .filter(|&i| (0..3).any(|c| (lit[i][c] - lit_whole[i][c]).abs() > 0.1 * scale))
+        .collect::<Vec<_>>();
+    let through_wrong =
+        through.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05 * scale)).count();
+    // The blended two: pixels they change, and those where both do.
+    let lit_gone = shaded_at(&gone, WIDTH, HEIGHT).unwrap();
+    let blended: Vec<usize> =
+        (0..lit.len()).filter(|&i| (0..3).any(|c| (lit[i][c] - lit_gone[i][c]).abs() > 0.02)).collect();
+    let blended_wrong = blended
+        .iter()
+        .filter(|&&i| frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+        .filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > LIGHT_ERROR * (1.0 + lit[i][c].abs())))
+        .count();
+    let only_pane = shaded_at(&changed(&|s| drop(s.geometry.remove(first + 2))), WIDTH, HEIGHT).unwrap();
+    let only_bubble = shaded_at(&changed(&|s| drop(s.geometry.remove(first + 1))), WIDTH, HEIGHT).unwrap();
+    let differs = |a: &[[f32; 4]], b: &[[f32; 4]], i: usize| (0..3).any(|c| (a[i][c] - b[i][c]).abs() > 0.02);
+    let both = blended.iter().filter(|&&i| differs(&lit, &only_pane, i) && differs(&lit, &only_bubble, i)).count();
+    // The swapped scene's frame against this one's.
+    let apart = (0..frame.colour.len())
+        .filter(|&i| (0..3).any(|c| (frame.colour[i][c] - other.colour[i][c]).abs() > 1e-4 * (1.0 + frame.colour[i][c].abs())))
+        .count();
+    let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    common::say(&format!(
+        "alpha: seen {wrong_seen} of {} px disagree, {stray} off outlines; fence {fence} px of {fence_whole} whole, pane {pane}, bubble {bubble}, absent ball {absent}, present ball {present}; lit {wrong} of {compared} differ, {unlike_opaque} unlike every alpha unread; through the fence's holes {} px lit, {through_wrong} wrong; blended {} px, {blended_wrong} wrong, {both} under both; swapped {apart} apart; shown worst {worst}",
+        seen.len(),
+        through.len(),
+        blended.len()
+    ));
+    assert!(wrong_seen as f64 <= TOLERATED * seen.len() as f64, "{wrong_seen} pixels see another surface");
+    assert_eq!(stray, 0, "pixels off any outline see another surface");
+    assert!(fence > fence_whole / 3 && fence < 2 * fence_whole / 3, "the fence: {fence} of {fence_whole}");
+    assert_eq!((pane, bubble, absent), (0, 0, 0), "a blended or absent surface was seen");
+    assert!(present > 500, "the cut-out ball that is there: {present} px");
+    assert!(compared > WIDTH * HEIGHT * 9 / 10, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    assert!(unlike_opaque > 20_000, "alpha went unnoticed: {unlike_opaque}");
+    assert!(through.len() > 2_000, "the fence's holes light {} px", through.len());
+    assert!(through_wrong * 50 <= through.len(), "{through_wrong} of {} px through the holes", through.len());
+    assert!(blended.len() > 30_000 && both > 2_000, "blended {} px, {both} under both", blended.len());
+    assert!(blended_wrong * 100 <= blended.len(), "{blended_wrong} of {} blended px", blended.len());
+    assert!(apart * 1000 <= frame.colour.len(), "{apart} px apart with the blended two swapped in the scene");
+    assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
+}
+
+/// The same scene with texture coordinates on every mesh, from where
+/// each vertex is in its mesh.
+fn mapped(snapshot: &Snapshot) -> Snapshot {
+    let mut made = std::collections::HashMap::new();
+    let mut out = take(snapshot);
+    for placed in &mut out.geometry {
+        let key = Arc::as_ptr(&placed.geometry) as usize;
+        let source = placed.geometry.clone();
+        placed.geometry = made
+            .entry(key)
+            .or_insert_with(|| {
+                let uvs = source.positions.iter().map(|p| [p[0] * 0.9 + 0.5, (p[1] + 0.5 * p[2]) * 0.9 + 0.5]).collect();
+                let mut declared = source.declared.clone();
+                declared.streams |= fresco_3d::HAS_UVS;
+                Arc::new(Geometry { declared, uvs, ..(*source).clone() })
+            })
+            .clone();
+    }
+    out
+}
+
+#[test]
+fn a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them() {
+    let _alone = common::alone();
+    use fresco_3d::Alpha;
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let mut rgba = Vec::new();
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            rgba.extend([255, 230, 200, if (x / 8 + y / 8) % 2 == 0 { 40 } else { 230 }]);
+        }
+    }
+    let holes = Arc::new(Texture { width: 32, height: 32, rgba, asset: [0; 32] });
+    let cases = [
+        ("a batch of blocks", crowd(6)),
+        ("two bent arms", arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))])),
+    ];
+    for (name, plain) in cases {
+        let plain = mapped(&rounded(&plain));
+        let modes = [
+            ("cut out", Some(&holes), 1.0, Alpha::Cut(0.5)),
+            ("blended, with a texture", Some(&holes), 0.9, Alpha::Blended),
+            ("blended, with none", None, 0.5, Alpha::Blended),
+        ];
+        for (mode, texture, opacity, alpha) in modes {
+            let dressed = |alpha: Alpha| {
+                let mut scene = take(&plain);
+                // Everything but the wall behind.
+                for placed in scene.geometry.iter_mut().skip(1) {
+                    placed.texture = texture.cloned();
+                    placed.finish = Some(fresco_3d::Finish { opacity, alpha, ..finish(0.2, 0.5) });
+                }
+                scene
+            };
+            let scene = dressed(alpha);
+            let mut renderer = renderer();
+            let frame = renderer.render(&scene).unwrap();
+            drop(renderer);
+            let seen = primary_at(&scene, WIDTH, HEIGHT).unwrap();
+            let (wrong_seen, stray) = (disagreements(&frame, &seen), off_outlines(&frame, &seen));
+            let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+            let unlike = sheer_lighting(&frame, &scene, &dressed(Alpha::Opaque)).1;
+            let behind = frame.visibility.iter().filter(|s| s.map(|s| s.0) == Some(0)).count();
+            common::say(&format!(
+                "{name}, {mode}: seen {wrong_seen} px disagree, {stray} off outlines; lit {wrong} of {compared} differ, {unlike} unlike it opaque; the wall behind in {behind} px"
+            ));
+            assert!(wrong_seen as f64 <= 2.0 * TOLERATED * seen.len() as f64, "{name}, {mode}: {wrong_seen} pixels see another surface");
+            assert_eq!(stray, 0, "{name}, {mode}: pixels off any outline see another surface");
+            assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}, {mode}: {compared} compared");
+            assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}, {mode}: {wrong} of {compared} pixels differ");
+            assert!(unlike > 5_000, "{name}, {mode}: alpha went unnoticed: {unlike}");
+        }
+    }
+}

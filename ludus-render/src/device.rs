@@ -135,9 +135,15 @@ pub struct PipelineDesc<'a> {
     /// set 1: bindings 1 to 3 as plain numbers, a byte over 255 (measures,
     /// a normal, occlusion), and binding 4 decoded from sRGB like binding
     /// 0; each white where the group names none. Every draw with this
-    /// pipeline names an own buffer. It may take rows or a skin; it is no
-    /// surface stage's, blends nothing and shows nothing.
+    /// pipeline names an own buffer. It may take rows or a skin and may
+    /// blend; it is no surface stage's and shows nothing.
     pub finish: bool,
+    /// A shadow pipeline that leaves out where a cut-out surface is
+    /// absent: it has a fragment stage, which samples the draw's texture
+    /// at set 1, binding 0 and reads the draw's constants, and depth is
+    /// written where that stage does not discard. It takes texture
+    /// coordinates, may take rows or a skin, and is nothing else.
+    pub cut: bool,
 }
 
 /// How a blending pipeline's colour joins the colour already drawn.
