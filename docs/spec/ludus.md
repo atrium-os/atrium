@@ -2333,8 +2333,8 @@ girivs-ubuntu.
 
 ### 9.22 M5.1: renderer breadth, the design
 
-Chosen by Shankar as the next milestone on 2026-12-26. Proposed here;
-D12 to D14 are open until he accepts them. Nothing below is built.
+Chosen by Shankar as the next milestone on 2026-12-26, and D12 to D14
+accepted by him the same day as recommended. Built step by step below.
 
 **Where it starts.** A surface today is one colour and one texture,
 shaded flat (the triangle's own normal) under a uniform environment and
@@ -2486,6 +2486,6 @@ D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 | D9 | Where animation is sampled | **In the game process**: the game sends a finished pose per character per frame; sampling in the worker (clip, time, weights) is a later crowd path and leaves pose records valid |
 | D10 | The animation code | **Our own sampler and blender** in `ludus` on `glam`; `bevy_animation` would bring Bevy's asset and reflection crates |
 | D11 | Order of M5 | Driver check, **batches**, skins and poses, animation, particles, the custom stage last |
-| D12 | M5.1: the environment's part in a shiny surface | *Proposed:* the uniform environment with the analytic specular term; an environment image is a follow-up (§9.22) |
-| D13 | M5.1: how many lights reach a pixel | *Proposed:* clustered lights, built by the worker on the CPU each frame (§9.22) |
-| D14 | M5.1: long sun shadows | *Proposed:* three cascades to 200 m in one atlas (§9.22) |
+| D12 | M5.1: the environment's part in a shiny surface | **The uniform environment** with the analytic specular term; an environment image is a follow-up (§9.22) |
+| D13 | M5.1: how many lights reach a pixel | **Clustered lights**, built by the worker on the CPU each frame (§9.22) |
+| D14 | M5.1: long sun shadows | **Three cascades** to 200 m in one atlas (§9.22) |
