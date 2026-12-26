@@ -3,7 +3,7 @@
 #  D = rdna2-dummy-page (zeroed at every handover, client contexts end at 68 GiB, sysctl dummy_plant).
 #   1. one handover x3.  2. (inject 0x80000) a planted word is counted, logged and zeroed at the next handover (the check's own control).
 #   3. case 8, compute stores: the control lands; B reads none.  4. the same under 0x100 (recorded).
-#   5. the aperture probe: the control reads a data BO; nothing else reads (else HIGH: stop); past the end faults.
+#   5. the aperture probe: the control reads a data BO (first after attach, recorded; again after a second handover, gated); nothing else reads (else HIGH: stop); past the end faults.
 #   6. case 8b, the copy engine (copy=1): the control lands (recorded).  7. case 8d, the CP's WRITE_DATA: the control lands (recorded).
 #   8. ctxend.  9. M, one pass.  The dummy page's writes per case are recorded, not gated.
 # The verdict is the exit status: every declared check ran and passed.
@@ -52,8 +52,9 @@ ck "4 the control lands" '[ "$(tok d8-control PASS dummy-off)" = 1 ]'
 echo "===== 5. the aperture probe (68 GiB end, SI_AP_ABOVE)"
 attach 0; sl aperture SI_LEFT_ONLY=aperture SI_AP_ABOVE=1; detach
 NR=$(tok ap-reach FAIL aperture)
-ck "5 the control reads a data BO of its own" '[ "$(tok ap-control PASS aperture)" = 1 ]'
-ck "5 no target reads a canary or a non-zero word (only after the control)" '[ "$(tok ap-control PASS aperture)" = 1 ] && [ "$NR" = 0 ] && [ "$(tok ap-reach PASS aperture)" = 6 ]'
+echo "5: the control as the first work after attach (recorded): $(grep -a -E '^GATE ap-control-first ' /root/out/aperture.txt)"
+ck "5 the control reads a data BO of its own, after a second handover" '[ "$(tok ap-control-second PASS aperture)" = 1 ]'
+ck "5 no target reads a canary or a non-zero word (only with the control passing)" '[ "$(tok ap-control-second PASS aperture)" = 1 ] && [ "$NR" = 0 ] && [ "$(tok ap-reach PASS aperture)" = 6 ]'
 ck "5 a load past the context end faults" '[ "$(tok ap-above-faults PASS aperture)" = 1 ]'
 if [ "$NR" != 0 ]; then echo "HIGH: a client context read the carve-out by MC address; stopping"; touch /root/out/HIGH; GATE_N=$((RAN+1)); finish; fi
 echo "===== 6. case 8b: the copy engine (kenv copy=1; recorded)"

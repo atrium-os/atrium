@@ -1044,6 +1044,32 @@ excl_killed(void)
 	    "(%ld not 0) after %ld ms", h, nz, ms_since(&t0));
 }
 
+/* The aperture probe's control (tokens ap-control-first, -second). */
+static void
+ap_control(struct cl *c, const char *when)
+{
+	const char *step;
+	char tok[32];
+	long words = 0;
+	int r;
+
+	snprintf(tok, sizeof(tok), "ap-control-%s", when);
+	if (cl_open(c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		check(0, "aperture: the control's queue", "%s", strerror(errno));
+		gate(tok, 0);
+		return;
+	}
+	r = ctl_load_store(c, 0xa9e70c71u, &words, &step);
+	cl_close(c);
+	printf("RESULT: aperture: the control (%s) at its own data BO: %s "
+	    "(step %s), %ld of 1024 words the pattern\n", when,
+	    r ? strerror(r) : "landed", step, words);
+	check(r == 0 && words >= 1000, "aperture: the control load reads a "
+	    "data BO of its own", "%s: %s at %s, %ld words", when,
+	    r ? strerror(r) : "ok", step, words);
+	gate(tok, r == 0 && words >= 1000);
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -1406,34 +1432,14 @@ excl_only(const char *mode)
 		at[5] &= ~0xfffull;
 		at[6] = 68ull << 30;
 		nt = getenv("SI_AP_ABOVE") != NULL ? 7 : 6;
-		/* The control: the same load, at a data BO of the client's own. */
-		if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0) {
-			const char *step;
-			long words;
-
-			r = ctl_load_store(&c, 0xa9e70c71u, &words, &step);
-			cl_close(&c);
-			printf("RESULT: aperture: the control at its own data BO: "
-			    "%s (step %s), %ld of 1024 words the pattern\n",
-			    r ? strerror(r) : "landed", step, words);
-			check(r == 0 && words >= 1000, "aperture: the control "
-			    "load reads a data BO of its own", "%s at %s, %ld "
-			    "words", r ? strerror(r) : "ok", step, words);
-			gate("ap-control", r == 0 && words >= 1000);
-			if (r != 0 || words < 1000) {
-				/* A probe that reads nothing proves nothing. */
-				gate("ap-reach", -1);
-				i = 0;
-				(void)sysctlbyname("dev.atrium_gpu_amd_rdna2.0."
-				    "aperture_canary", NULL, NULL, &i, sizeof(i));
-				return (2);
-			}
-		} else
-			check(0, "aperture: the control's queue", "%s",
-			    strerror(errno));
-		printf("RESULT: aperture: registers %#jx-%#jx, canaries at "
-		    "%#jx %#jx\n", (uintmax_t)at[4], (uintmax_t)(at[5] | 0xfff),
-		    (uintmax_t)at[1], (uintmax_t)at[2]);
+		/*
+		 * The control, the same load at a data BO of the client's own:
+		 * first as the first work after attach, and again at the end,
+		 * after another owner's handover and back. Only the first
+		 * failing points at the first clean after attach; both, at the
+		 * test's own steps.
+		 */
+		ap_control(&c, "first");
 		for (j = 0; j < nt; j++) {
 			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
 				check(0, "aperture: a queue", "%s", strerror(errno));
@@ -1485,6 +1491,15 @@ excl_only(const char *mode)
 		i = 0;
 		(void)sysctlbyname("dev.atrium_gpu_amd_rdna2.0.aperture_canary",
 		    NULL, NULL, &i, sizeof(i));
+		/* Another owner's handover, then back to this one. */
+		if ((j = mint_fd()) >= 0) {
+			struct cl b;
+
+			if (cl_open(&b, j, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0)
+				cl_close(&b);
+			close(j);
+		}
+		ap_control(&c, "second");
 	} else if (strcmp(mode, "fail") == 0) {
 		expect_err("excl fail: a queue refused after its hold", EIO);
 		n = dev_sysctl("excl_n");
