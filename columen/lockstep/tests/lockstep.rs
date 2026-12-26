@@ -16445,6 +16445,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         }
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
+        if REGISTERS_TOO.get() {
+            // Each thread's time on a core of its own, so that three
+            // cores run threads at once.
+            for (k, time) in [slot(a, 2), slot(a, 3), slot(c, 4)].into_iter().enumerate() {
+                w.cored_mut().on = u8::try_from(k).ok();
+                let op = Op::Configure(S::sched_control_slot(), time, true);
+                assert_eq!(w.apply(&op), Ok(true));
+            }
+            w.cored_mut().on = None;
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;

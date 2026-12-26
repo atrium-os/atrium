@@ -4931,10 +4931,20 @@ Review of 2de36fe (no High). Asked for and built:
     on another core and removes no mapping, so it opens no
     record. Asserted in every walk with faults (the call
     is never `Waiting` and the core does not wait after
-    it). No plant: there is no line whose change makes a
-    fault open a record; that the measure fires is shown
-    by the directed tests where a Suspend of a thread on
-    another core is `Waiting`.
+    it). Positive control (the reviewer's ask, 2026-12-26):
+    a plant in kernel and model alike has a fault stop the
+    third thread as Suspend would. It ESCAPED every walk
+    with faults at first, and that showed a gap of the
+    walks, not of the assertion: their three threads' time
+    is on core 0 from the world's making, so two cores
+    hardly ever run threads at once there and no call of
+    those walks waits for another core. The walk with
+    registers now puts each thread's time on a core of its
+    own (two or three cores ran threads at 91 of 409 faults
+    that met a running core in the last run), and there the
+    plant is found by the assertion. Owed: the same spread
+    for the other walks with deadlines and faults (it moves
+    their rare counts, so each wants its own look).
     **Deadlines with capabilities (reviewed 2026-12-25 of
     359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and
