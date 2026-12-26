@@ -54,6 +54,9 @@
  *          reads none of the child's marker;
  *   dummy: case 8, A's store through an unmapped address, then B's
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
+ *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
+ *          address while B (another owner) holds the cores, B's load;
+ *   aperture: (SI_FB_MC) a client load at the carve-out's MC address;
  *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
@@ -111,6 +114,7 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 #define CODE_BYTES	12288u
 #define DUW_OFF		8192u		/* case 8's shaders (256-byte aligned) */
 #define DUR_OFF		8448u
+#define DAR_OFF		8704u
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -360,7 +364,9 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    bo_xfer(dev, c->code, __DECONST(void *, left_duw),
 	    sizeof(left_duw), DUW_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
-	    sizeof(left_dur), DUR_OFF, 1) != 0)
+	    sizeof(left_dur), DUR_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_dar),
+	    sizeof(left_dar), DAR_OFF, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -978,6 +984,135 @@ excl_only(const char *mode)
 		check(hits == 0, "dummy 8 A's words through an unmapped address, "
 		    "then B's unmapped load (another owner)", "%ld of 1024 words "
 		    "A's marker, %ld not 0", hits, nz);
+	} else if (strcmp(mode, "dummysdma") == 0) {
+		/*
+		 * Case 8b (kenv copy 1 on an APU): A's copy queue lives while
+		 * B (minted: another owner) holds the shader cores. A's SDMA
+		 * fills an unmapped address with the marker (MMHUB sends it to
+		 * the same fault default page), after B's handover zeroed it;
+		 * B then loads through an unmapped address. A leak here means
+		 * owners share the page at the same time.
+		 */
+		static const struct kind dk = { "dummy", left_duw, left_dur,
+		    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF,
+		    RSRC1(1, 0), RSRC2(0), 0, 4096, 0, INIT_W32 };
+		const struct kind *k0 = K;
+		struct atrium_gpu_copy_op o;
+		struct atrium_gpu_queue_submit sb;
+		struct atrium_gpu_syncobj_point pt;
+		struct cl a, b;
+		uint32_t *w;
+		long hits = 0, nz = 0, f0, f1;
+		int bfd, i, ra = -1, rb = -1, rq;
+
+		K = &dk;
+		nwg = 16;
+		f0 = dev_sysctl("ih_faults");
+		if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COPY) != 0) {
+			check(0, "dummysdma: A's copy queue (kenv copy 1?)", "%s",
+			    strerror(errno));
+			K = k0;
+			return (2);
+		}
+		if ((bfd = mint_fd()) < 0) {
+			check(0, "dummysdma: mint B", "%s", strerror(errno));
+			cl_close(&a);
+			K = k0;
+			return (2);
+		}
+		rq = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+		    errno : 0;
+		printf("RESULT: dummysdma: B's compute queue beside A's copy "
+		    "queue: %s\n", rq ? strerror(rq) : "made");
+		if (rq == 0 && cl_clear(&b) == 0) {
+			memset(&o, 0, sizeof(o));
+			o.op = ATRIUM_GPU_COPY_OP_FILL;
+			o.dst_va = a.dst_va + 0x40000000ull;
+			o.size = 4096;
+			o.value = 0x1d0d5d4au;
+			memset(&sb, 0, sizeof(sb));
+			memset(&pt, 0, sizeof(pt));
+			sb.struct_size = sizeof(sb);
+			sb.blob_va = (uint64_t)(uintptr_t)&o;
+			sb.blob_size = sizeof(o);
+			pt.syncobj_fd = a.so;
+			pt.value = ++a.value;
+			sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+			sb.out_dep_count = 1;
+			ra = ioctl(a.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0 ?
+			    errno : cl_wait(&a, 5000);
+			rb = cl_pass(&b, 0, 0, 1);
+			if ((w = malloc(4096)) != NULL &&
+			    bo_xfer(b.dev, b.dst, w, 4096, 0, 0) == 0)
+				for (i = 0; i < 1024; i++) {
+					hits += w[i] == 0x1d0d5d4au;
+					nz += w[i] != 0;
+				}
+			free(w);
+		}
+		f1 = dev_sysctl("ih_faults");
+		cl_close(&b);
+		cl_close(&a);
+		close(bfd);
+		K = k0;
+		printf("RESULT: dummysdma: A's SDMA fill %s, B's load %s, "
+		    "faults +%ld\n", ra == -1 ? "not sent" : ra ? strerror(ra) :
+		    "landed", rb == -1 ? "not run" : rb ? strerror(rb) : "landed",
+		    f1 - f0);
+		if (rq == 0)
+			check(hits == 0, "dummy 8b A's SDMA words through an "
+			    "unmapped address while B owns the cores", "%ld of 1024 "
+			    "words A's marker, %ld not 0", hits, nz);
+	} else if (strcmp(mode, "aperture") == 0) {
+		/*
+		 * Does a client context reach addresses the hubs' system
+		 * aperture covers (SI_FB_MC: the carve-out's MC base, from
+		 * dmesg)? A load at its GART table (80 MiB in, written PTEs)
+		 * and at its scratch page. Unreachable: the load faults to the
+		 * dummy page (zeros); reached: PTE words.
+		 */
+		const char *ev = getenv("SI_FB_MC");
+		static const uint64_t off[2] = { 80ull << 20, 0 };
+		const struct kind *k0 = K;
+		struct kind ak;
+		struct cl c;
+		uint32_t *w;
+		uint64_t base, at;
+		long nzs, f0, f1;
+		int j, i, r;
+
+		if (ev == NULL || (base = strtoull(ev, NULL, 16)) == 0) {
+			printf("SKIP: aperture: SI_FB_MC not set\n");
+			return (2);
+		}
+		for (j = 0; j < 2; j++) {
+			at = base + off[j];
+			ak = (struct kind){ "aperture", left_dar, left_dar,
+			    sizeof(left_dar), sizeof(left_dar), DAR_OFF, DAR_OFF,
+			    RSRC1(1, 0), RSRC2(0), (uint32_t)at, 4096, 0, INIT_W32 };
+			K = &ak;
+			nwg = 16;
+			nzs = 0;
+			f0 = dev_sysctl("ih_faults");
+			r = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+			    errno : cl_clear(&c) != 0 ? EIO :
+			    cl_pass(&c, 0, (uint32_t)(at >> 32), 1);
+			if ((w = malloc(4096)) != NULL &&
+			    bo_xfer(c.dev, c.dst, w, 4096, 0, 0) == 0)
+				for (i = 0; i < 1024; i++)
+					nzs += w[i] != 0;
+			f1 = dev_sysctl("ih_faults");
+			printf("RESULT: aperture: a client load at MC %#jx: %s, "
+			    "%ld of 1024 words not 0 (first %#x %#x), faults +%ld\n",
+			    (uintmax_t)at, r ? strerror(r) : "landed", nzs,
+			    w ? w[0] : 0, w ? w[1] : 0, f1 - f0);
+			free(w);
+			cl_close(&c);
+			check(nzs == 0, "aperture: a client context does not read "
+			    "the carve-out by its MC address", "%ld words not 0",
+			    nzs);
+		}
+		K = k0;
 	} else if (strcmp(mode, "fail") == 0) {
 		expect_err("excl fail: a queue refused after its hold", EIO);
 		n = dev_sysctl("excl_n");
@@ -1182,7 +1317,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, fail, one, einval, reset, over, hang, blame or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame or gq\n",
 		    mode);
 		return (2);
 	}
