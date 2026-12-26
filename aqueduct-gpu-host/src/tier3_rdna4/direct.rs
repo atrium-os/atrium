@@ -7523,14 +7523,14 @@ mod hw {
                         }
                     }
                     FrameOp::PipelineBarrier => {
-                        let dst_stage = match body.len() {
+                        let (src_stage, dst_stage) = match body.len() {
                             12 => {
                                 let w = words_exact::<3>(body, "PipelineBarrier")?;
-                                w[1]
+                                (w[0], w[1])
                             }
                             20 => {
                                 let w = words_exact::<5>(body, "PipelineBarrier")?;
-                                w[1]
+                                (w[0], w[1])
                             }
                             n => {
                                 return Err(format!(
@@ -7540,10 +7540,14 @@ mod hw {
                         };
                         // Inside a pass (a subpass self-dependency) on
                         // gfx1036: the earlier draws' pixels finish and land
-                        // before the later draws read, across bins.
+                        // before the later draws read, across bins; from the
+                        // fragment tests or the colour output (or a stage
+                        // mask that holds them), the CB and DB too.
                         if target::is_gfx10() {
                             if let Some(rb) = active_rp.as_mut().and_then(|rp| rp.rp_builder.as_mut()) {
-                                rb.gfx10_in_pass_barrier().map_err(|e| format!("in-pass barrier: {e}"))?;
+                                const ATTACHMENT_STAGES: u32 = 0x100 | 0x200 | 0x400 | 0x8000 | 0x1_0000;
+                                rb.gfx10_in_pass_barrier(src_stage & ATTACHMENT_STAGES != 0)
+                                    .map_err(|e| format!("in-pass barrier: {e}"))?;
                             }
                         }
                         if comp_has_work {

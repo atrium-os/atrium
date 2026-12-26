@@ -56,7 +56,12 @@ impl RenderPassBuilder {
     /// in one bin run before the earlier draws' pixels in the others,
     /// `PS_PARTIAL_FLUSH` waits for the earlier draws' pixel shaders, and
     /// `acquire_l1` drops the shader caches so their writes are seen.
-    pub fn gfx10_in_pass_barrier(&mut self) -> Result<&mut Self, &'static str> {
+    /// With `attachments` (the barrier's source has the colour-output or
+    /// fragment-test stages) the CB and DB caches, and the DB's HTILE
+    /// lines, are written back first and the acquire is `acquire_all`, as
+    /// `end_render_pass` does, so a later read of an attachment through a
+    /// descriptor sees the earlier draws' colour and depth.
+    pub fn gfx10_in_pass_barrier(&mut self, attachments: bool) -> Result<&mut Self, &'static str> {
         if !self.gfx10 {
             return Err("gfx10_in_pass_barrier is for RDNA2 (gfx1036) only");
         }
@@ -66,8 +71,22 @@ impl RenderPassBuilder {
         const BREAK_BATCH: u32 = 14;
         const PS_PARTIAL_FLUSH: u32 = 16;
         self.g.packet(op::EVENT_WRITE, &[BREAK_BATCH]);
+        const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
+        const DB_CACHE_FLUSH_AND_INV: u32 = 42;
+        const FLUSH_AND_INV_DB_META: u32 = 44;
         self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
-        self.g.0.acquire_l1();
+        if attachments {
+            if self.depth_format.is_some() {
+                self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+                if self.depth_htile_bound {
+                    self.g.packet(op::EVENT_WRITE, &[FLUSH_AND_INV_DB_META]);
+                }
+            }
+            self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+            self.g.0.acquire_all();
+        } else {
+            self.g.0.acquire_l1();
+        }
         Ok(self)
     }
 
@@ -925,9 +944,9 @@ mod tests {
     fn gfx10_in_pass_barrier_breaks_the_batch_and_waits_for_pixels() {
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true).set_gfx10_binning(true);
-        assert!(b.gfx10_in_pass_barrier().is_err(), "outside a pass");
+        assert!(b.gfx10_in_pass_barrier(false).is_err(), "outside a pass");
         b.begin_render_pass(&pass(8, 8)).unwrap();
-        b.gfx10_in_pass_barrier().unwrap();
+        b.gfx10_in_pass_barrier(false).unwrap();
         b.end_render_pass().unwrap();
         let dw = b.into_dwords().unwrap();
         let ev = |e: u32| [3 << 30 | (op::EVENT_WRITE as u32) << 8, e];
@@ -937,7 +956,18 @@ mod tests {
         assert_eq!((acq >> 8) & 0xff, op::ACQUIRE_MEM as u32, "then ACQUIRE_MEM");
         assert_eq!(dw[at + 11], 1 << 7 | 1 << 8 | 1 << 9, "GLK, GLV and GL1 invalidated");
         let mut g12 = RenderPassBuilder::new();
-        assert!(g12.gfx10_in_pass_barrier().is_err(), "gfx10 only");
+        assert!(g12.gfx10_in_pass_barrier(false).is_err(), "gfx10 only");
+        // From the colour output: the CB written back, then acquire_all.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let before = b.g.0.dw.len();
+        b.gfx10_in_pass_barrier(true).unwrap();
+        let mut acq = Blob::default();
+        acq.acquire_all();
+        let tail: Vec<u32> = b.g.0.dw[before..].to_vec();
+        let want: Vec<u32> = [ev(14), ev(16 | 4 << 8), ev(22)].concat().into_iter().chain(acq.dw.iter().copied()).collect();
+        assert_eq!(tail, want, "BREAK_BATCH, PS_PARTIAL_FLUSH, CACHE_FLUSH_AND_INV, acquire_all");
     }
 
     #[test]
