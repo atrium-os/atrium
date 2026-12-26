@@ -4715,43 +4715,54 @@ copy_queue(struct job *a)
 	/* The compute queue beside it. */
 	run_clean(a, "9c copy: a compute queue runs on beside copy work");
 
-	/* A copy into a read-only binding faults: EIO, queue lost. */
+	/*
+	 * A copy names bound memory only (fe/vm.rs copy_claim): into a
+	 * read-only binding, from an unmapped VA, or into the window where
+	 * nothing is bound, it is refused at submit with EINVAL, and the queue
+	 * runs on. (Such an access would fault, and a faulting access goes to
+	 * the hubs' fault-default page, which every VM shares.)
+	 */
 	memset(page, 0, sizeof(page));
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, rva, 4096, 0);
 	r = copy_submit(q, ops, 1, 0, so, ++value);
 	if (r == 0)
-		r = so_wait_val(so, value, 5000);
-	check(r == EIO, "9c copy: a copy into a read-only binding fails "
-	    "with EIO", "%s", r == 0 ? "signalled" : strerror(r));
+		(void)so_wait_val(so, value, 5000);
+	else
+		value--;
+	check(r == EINVAL, "9c copy: a copy into a read-only binding is "
+	    "refused with EINVAL", "%s", r == 0 ? "accepted" : strerror(r));
 	n = bo_xfer_at(rbo, page, sizeof(page), 0);
 	for (k = 0, bad = 0; n == 0 && k < 1024; k++)
 		bad += page[k] != 0;
 	check(n == 0 && bad == 0, "9c copy: the read-only BO is unchanged",
 	    "%d words changed", bad);
-	r = copy_submit(q, ops, 1, 0, -1, 0);
-	check(r == EIO, "9c copy: the lost copy queue refuses new work",
-	    "%s", r == 0 ? "accepted" : strerror(r));
-	/* A failed syncobj stays failed: a fresh one from here. */
-	close(so);
-	so = syncobj();
-	value = 0;
-
-	/* A new copy queue on the same VM; then a fault from unmapped VA. */
-	q2 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
-	n = q2 < 0 ? errno : 0;
-	r = q2 < 0 ? 0 : copy_fill_wait(q2, dva, 0x2222u, so, &value);
-	check(n == 0 && r == 0, "9c copy: a new copy queue on the faulted "
-	    "VM runs", "create %s, fill %s", n == 0 ? "ok" : "failed",
-	    r == 0 ? "ok" : strerror(r));
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva + (1ull << 30), dva, 8192,
 	    0);
-	r = q2 < 0 ? EBADF : copy_submit(q2, ops, 1, 0, so, ++value);
+	r = copy_submit(q, ops, 1, 0, -1, 0);
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva + (1ull << 30), 4096, 1);
+	n = copy_submit(q, ops, 1, 0, -1, 0);
+	check(r == EINVAL && n == EINVAL, "9c copy: a copy from, and a fill "
+	    "into, VA where nothing is bound are refused with EINVAL", "%s, %s",
+	    r == 0 ? "accepted" : strerror(r), n == 0 ? "accepted" :
+	    strerror(n));
+	r = copy_fill_wait(q, dva, 0x2222u, so, &value);
+	check(r == 0, "9c copy: the queue runs on after the refusals", "%s",
+	    strerror(r));
+	/* A client may not unbind what a pending copy uses: EBUSY. */
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CQ_BIG, 0);
+	for (k = 0, n = 0; k < 8 && n == 0; k++)
+		n = copy_submit(q, ops, 1, 0, so, ++value);
+	if (n != 0)
+		value--;
+	r = vm_unbind(vm, dbo, 0);
 	n = r;
-	if (r == 0)
-		r = so_wait_val(so, value, 5000);
-	check(n == 0 && r == EIO, "9c copy: a copy from unmapped VA is "
-	    "accepted, then fails with EIO", "submit %s, then %s",
-	    n == 0 ? "ok" : "refused", r == 0 ? "signalled" : strerror(r));
+	(void)so_wait_val(so, value, 5000);
+	check(r != 0 && n == EBUSY, "9c copy: unbinding a BO a pending copy "
+	    "writes is refused with EBUSY", "%s", r == 0 ? "unbound (the "
+	    "copies may have landed first: rerun)" : strerror(n));
+	if (r == 0 && vm_bind(vm, dbo, 0, &dva) != 0)
+		check(0, "9c copy: rebind", "%s", strerror(errno));
+	q2 = -1;
 	close(so);
 	so = syncobj();
 	value = 0;

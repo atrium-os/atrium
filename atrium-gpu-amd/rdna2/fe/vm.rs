@@ -34,6 +34,7 @@ use kpi::prelude::*;
 use kpi::sync::arc::Arc;
 use kpi::sync::sx::{SxLock, sx_init, sx_xlock};
 use kpi::usercopy::UserSlice;
+use kpi::vec::Vec;
 use kpi::vmem::{Fit, VmemArena};
 
 const PAGE_SIZE: u64 = bindings::PAGE_SIZE as u64;
@@ -121,6 +122,9 @@ pub struct Vm {
     pub busy: AtomicU32,
     /// Pages unbound while `busy`; freed once it is 0.
     deferred: SxLock<Deferred>,
+    /// What a copy request may name: the bound ranges, and those pending copies use.
+    /// Lock order: a queue's state, then this; a BO's bindings, then this.
+    ranges: SxLock<Ranges>,
     /// On the minting client's account, if any; queues made on this VM charge it too.
     charge: Charge,
     /// Who holds the shader cores while this VM's queues live (rdna2_fe_q_new), as a
@@ -189,6 +193,102 @@ impl Vm {
     }
 }
 
+/// A VM's bound ranges (va, bytes, GPU-writable), and the ranges its pending copies
+/// read or write (lo, hi, the queue, the submission), so that a copy names only
+/// bound memory and a client cannot unbind what a copy still uses: an unbound
+/// range's accesses would go to the hubs' fault-default page, which is shared.
+struct Ranges {
+    binds: Vec<(u64, u64, bool)>,
+    copying: Vec<(u64, u64, usize, u32)>,
+}
+
+/// Room for one more entry (M_WAITOK: never fails).
+fn grow<T>(v: &mut Vec<T>) {
+    if v.len() == v.capacity() {
+        let _ = v.try_reserve(v.len().max(8), M_WAITOK);
+    }
+}
+
+fn swap_remove<T>(v: &mut Vec<T>, i: usize) {
+    let last = v.len() - 1;
+    v.swap(i, last);
+    let _ = v.pop();
+}
+
+impl Vm {
+    fn range_add(&self, va: u64, size: u64, writable: bool) {
+        let mut r = sx_xlock(&self.ranges);
+        grow(&mut r.binds);
+        let _ = r.binds.push((va, size, writable));
+    }
+
+    /// Take the binding at `va` out of the copy-checked set. A client's own unbind
+    /// (`client`) is refused with EBUSY while a pending copy uses [va, va + size);
+    /// teardown is never refused. Ok(true): a pending copy uses it (stop the VM's copy
+    /// queues before its PTEs go).
+    fn range_remove(&self, va: u64, size: u64, client: bool) -> Result<bool> {
+        let mut r = sx_xlock(&self.ranges);
+        let end = va.saturating_add(size);
+        let busy = r.copying.iter().any(|&(lo, hi, _, _)| lo < end && va < hi);
+        if busy && client {
+            return Err(EBUSY);
+        }
+        if let Some(i) = r.binds.iter().position(|&(v, _, _)| v == va) {
+            swap_remove(&mut r.binds, i);
+        }
+        Ok(busy)
+    }
+
+    /// A copy submission's requests: each source wholly inside one binding and each
+    /// destination wholly inside one writable binding, or EINVAL. Then `submit` runs
+    /// under the same lock, and on success (its sequence number) the ranges are held
+    /// for queue `qid` until `copy_release`.
+    pub fn copy_claim(
+        &self,
+        ops: &[sys::atrium_gpu_copy_op],
+        qid: usize,
+        submit: impl FnOnce() -> Result<u32>,
+    ) -> Result<u32> {
+        let mut r = sx_xlock(&self.ranges);
+        let within = |r: &Ranges, va: u64, size: u64, w: bool| {
+            va.checked_add(size).is_some_and(|end| {
+                r.binds.iter().any(|&(b, n, bw)| (bw || !w) && b <= va && end <= b.saturating_add(n))
+            })
+        };
+        for o in ops {
+            if !within(&r, o.dst_va, o.size, true) {
+                return Err(EINVAL);
+            }
+            if o.op == sys::ATRIUM_GPU_COPY_OP_COPY as u32 && !within(&r, o.src_va, o.size, false) {
+                return Err(EINVAL);
+            }
+        }
+        let seq = submit()?;
+        for o in ops {
+            grow(&mut r.copying);
+            let _ = r.copying.push((o.dst_va, o.dst_va + o.size, qid, seq));
+            if o.op == sys::ATRIUM_GPU_COPY_OP_COPY as u32 {
+                grow(&mut r.copying);
+                let _ = r.copying.push((o.src_va, o.src_va + o.size, qid, seq));
+            }
+        }
+        Ok(seq)
+    }
+
+    /// Copy submission `seq` of queue `qid` landed or failed: its ranges are free.
+    pub fn copy_release(&self, qid: usize, seq: u32) {
+        let mut r = sx_xlock(&self.ranges);
+        let mut i = 0;
+        while i < r.copying.len() {
+            if r.copying[i].2 == qid && r.copying[i].3 == seq {
+                swap_remove(&mut r.copying, i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Owner kinds (Vm::owner, RDNA2_FE_EXCL_* in rdna2_fe.h).
 const OWNER_MINTED: u32 = sys::RDNA2_FE_EXCL_MINTED as u32;
 const OWNER_NODE: u32 = sys::RDNA2_FE_EXCL_NODE as u32;
@@ -225,6 +325,7 @@ pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
             arena,
             busy: AtomicU32::new(0),
             deferred: SxLock::new(Deferred::new()),
+            ranges: SxLock::new(Ranges { binds: Vec::new(), copying: Vec::new() }),
             charge,
             owner,
             _count: ObjCount::new(dev, sys::RDNA2_FE_VM as u32),
@@ -233,6 +334,8 @@ pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
     );
     // SAFETY: boxed, never moves again.
     unsafe { sx_init(Pin::new_unchecked(&vm.deferred), c"rdna2vmdf") };
+    // SAFETY: as above.
+    unsafe { sx_init(Pin::new_unchecked(&vm.ranges), c"rdna2vmrg") };
     kfile::install(vm, (bindings::FREAD | bindings::FWRITE) as c_int)
 }
 
@@ -561,7 +664,9 @@ impl Drop for BoFile {
         let mut b = sx_xlock(&self.binds);
         for slot in b.iter_mut() {
             if let Some(bind) = slot.take() {
-                self.take_out(bind);
+                // Teardown: never refused.
+                let copying = bind.vm.range_remove(bind.va, self.size, false).unwrap_or(true);
+                self.take_out(bind, copying);
             }
         }
     }
@@ -595,7 +700,12 @@ impl BoFile {
     }
 
     /// Unmap one binding; hand the pages to the VM if it may still be using them.
-    fn take_out(&self, bind: Binding) {
+    /// `copying`: a pending copy uses it, so the VM's copy queues are stopped first
+    /// (their work lands, or the engine is reset and charged), before the PTEs go.
+    fn take_out(&self, bind: Binding, copying: bool) {
+        if copying {
+            super::queue::stop_copy_queues(&bind.vm);
+        }
         let n = self.npages();
         if let Err(e) = bind.vm.map(bind.va, None, n, 0) {
             // The PTEs are cleared whatever the flush said; keep the pages until the VM goes.
@@ -656,6 +766,7 @@ impl BoFile {
             unsafe { vm.arena.free(va, self.size) };
             return Err(e);
         }
+        vm.range_add(va, self.size, flags & READONLY == 0);
         b[slot] = Some(Binding { vm, va });
         Ok(va)
     }
@@ -667,9 +778,12 @@ impl BoFile {
             .iter_mut()
             .find(|x| x.as_ref().is_some_and(|x| core::ptr::eq(x.vm.as_ptr(), vm.as_ptr())))
             .ok_or(ENOENT)?;
+        let va = slot.as_ref().ok_or(ENOENT)?.va;
+        // EBUSY while a pending copy uses it: the binding stays.
+        let copying = vm.range_remove(va, self.size, true)?;
         let bind = slot.take().ok_or(ENOENT)?;
         drop(b);
-        self.take_out(bind);
+        self.take_out(bind, copying);
         Ok(())
     }
 

@@ -790,6 +790,22 @@ without `copy` 28/28; SDMA, CP and queue checks and frescod 8/8 ×3 pass.
 Open: a dGPU (gfx10.3.0/.2/.4/.5) also needs VRAM heaps before a
 copy queue earns its keep; this module serves system memory only.
 
+**Copies name bound memory only (2026-12-26, branch `rdna2-copy-bound`).** A
+copy or fill whose source is not wholly inside one binding of the VM, or whose
+destination is not wholly inside one writable binding, is refused at submit
+with `EINVAL` (`fe/vm.rs` `copy_claim`, under the VM's range lock, which also
+holds the submission's ranges until it lands or fails). A client's own
+`VM_UNBIND` of a binding a pending copy reads or writes is refused with
+`EBUSY`. Teardown (the BO's last close, process exit) is never refused: it
+stops the VM's copy queues first (each waits at most 1 s for its work, else
+the engine is reset and charged; what did not land fails and the queue is
+lost), then clears the PTEs and flushes. Before this, such an access faulted,
+and the hubs send a faulting access to their fault-default page, which every
+VM shares (a channel between apps). Memory safety did not depend on it: the
+free order already kept unbound pages until the VM was idle. si_client_test
+9c checks the refusals and the `EBUSY`; the copy-fault containment it used
+to provoke from a client can no longer be reached that way.
+
 ### Doorbells for compute queues (2026-12-21)
 
 A submit rings the queue's doorbell instead of relying on the MEC's

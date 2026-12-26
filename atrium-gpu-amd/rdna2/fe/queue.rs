@@ -173,6 +173,9 @@ impl QState {
     /// Finish the oldest entry with `error` (0: signalled).
     fn pop(&mut self, vm: &Vm, error: c_int) {
         if let Some(mut p) = self.ring[self.head].take() {
+            if self.copy {
+                vm.copy_release(self.hw.as_ptr() as usize, p.seq);
+            }
             p.finish(error);
             vm.busy.fetch_sub(1, Ordering::AcqRel);
         }
@@ -338,17 +341,23 @@ impl Queue {
         }
         let mut seq: u32 = 0;
         let r = if copy {
-            // SAFETY: our live copy queue; `ops[..nops]` were checked by read_copy_ops, and
-            // the packets made from them run under our VM's VMID.
-            unsafe {
-                sys::rdna2_fe_cq_submit(
-                    self.dev.raw(),
-                    st.hw.as_ptr(),
-                    ops.as_ptr(),
-                    nops as u32,
-                    self.vm.vmid(),
-                    &mut seq,
-                )
+            let hw = st.hw.as_ptr();
+            let (dev, vmid) = (self.dev, self.vm.vmid());
+            // Every range is checked against the VM's bindings and held, under one lock.
+            let claim = self.vm.copy_claim(&ops[..nops], hw as usize, || {
+                let mut s: u32 = 0;
+                // SAFETY: our live copy queue; `ops[..nops]` were checked by read_copy_ops
+                // and lie in the VM's bindings, and the packets made from them run under
+                // our VM's VMID.
+                let r = unsafe { sys::rdna2_fe_cq_submit(dev.raw(), hw, ops.as_ptr(), nops as u32, vmid, &mut s) };
+                check(r).map(|()| s)
+            });
+            match claim {
+                Ok(s) => {
+                    seq = s;
+                    0
+                }
+                Err(e) => e.as_c_type(),
             }
         } else {
             // SAFETY: our live queue; the IB runs under our VM's VMID.
@@ -539,5 +548,27 @@ unsafe extern "C" fn queue_ioctl(
         sys::RDNA2_RS_IOC_QUEUE_SUBMIT => super::ioctl::with_arg(&mut d, |a| errno(q.submit(a))),
         sys::RDNA2_RS_IOC_QUEUE_MAP2 => EOPNOTSUPP.as_c_type(), // kernel-mode queues only
         _ => ENOTTY.as_c_type(),
+    }
+}
+
+/// Stop every copy queue of `vm` (teardown of a binding a pending copy uses): each
+/// waits, at most 1 s, for its work to land, else the engine is reset (charged);
+/// what did not land fails, and the queue is lost. Then no copy of this VM reads or
+/// writes the binding when its PTEs go.
+pub fn stop_copy_queues(vm: &Vm) {
+    let list = sx_xlock(&vm.dev().fe().queues);
+    for p in list.iter().flatten() {
+        // SAFETY: registered queues are live until they take themselves out, under this lock.
+        let q = unsafe { p.as_ref() };
+        if !q.copy || !core::ptr::eq(q.vm.as_ptr(), core::ptr::from_ref(vm)) {
+            continue;
+        }
+        let mut st = sx_xlock(&q.state);
+        // SAFETY: our live copy queue (stop is a bounded wait, idempotent).
+        unsafe { sys::rdna2_fe_cq_stop(q.dev.raw(), st.hw.as_ptr()) };
+        st.retire(q.dev, &q.vm);
+        if st.len != 0 && !st.lost {
+            st.lose(q.dev, &q.vm, "a binding its work used was closed");
+        }
     }
 }
