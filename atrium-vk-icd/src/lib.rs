@@ -1864,6 +1864,8 @@ unsafe fn direct_map_region(dev: &AtriumDevice, region: aqueduct_gpu::ids::Resou
     if ptr == libc::MAP_FAILED {
         return fallback(format!("mmap: {}", std::io::Error::last_os_error()));
     }
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| eprintln!("atrium-vk-icd: direct map on: host-visible memory mapped from the executor's BO"));
     Some(DirectMap { ptr: ptr.cast(), len })
 }
 
@@ -10434,9 +10436,14 @@ pub unsafe extern "C" fn vkMapMemory(
         (end, matches!(mem.mapping, HostMapping::PendingUnmap(_)))
     };
     // Direct: the app's pointer is into the executor's BO; nothing to pull.
+    // One attempt at a time, so two racing maps of one memory end with one
+    // mapping: the second finds it mapped and is refused.
+    static DIRECT_MAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _direct_guard = direct_map_enabled().then(|| DIRECT_MAP_LOCK.lock().unwrap_or_else(|p| p.into_inner()));
     let want_direct = {
         let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
         let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+        if matches!(mem.mapping, HostMapping::Mapped(_)) { return VK_ERROR_MEMORY_MAP_FAILED; }
         if mem.direct.is_none() && direct_map_enabled() && matches!(mem.mapping, HostMapping::Fresh) {
             mem.region_id.map(|r| (r, mem.size))
         } else {
@@ -12471,6 +12478,12 @@ pub unsafe extern "C" fn vkBindImageMemory(
 
     let region_id = match dev.memories.lock() {
         Ok(m) => match m.get(&memory) {
+            // The app's mapping shows the executor's buffer BO, never an
+            // image's storage, so an image can't bind directly mapped memory.
+            Some(am) if am.direct.is_some() => {
+                eprintln!("atrium-vk-icd: vkBindImageMemory refused: memory {memory:#x} is mapped directly (ATRIUM_VK_DIRECT_MAP), and an image cannot bind it");
+                return ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw();
+            }
             Some(am) => am.region_id,
             None     => return VK_ERROR_INITIALIZATION_FAILED,
         },

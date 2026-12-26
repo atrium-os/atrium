@@ -181,6 +181,24 @@ One export mechanism with two uses:
   failure leaves the copy path, logged once per process.
 - `HOST_COHERENT` stays: `si_map_speed` found both directions clean with no
   flush (run 2026-12-26 04:29Z).
+- Both sides say once on stderr when the direct path is taken (the ICD:
+  "direct map on"; the executor: "a map fd went to a client"), and once when
+  they fall back, so a run with the switch on can prove it did not test the
+  copy path.
+- One map attempt at a time in a process: two threads racing to map one
+  memory end with one mapping and one map fd, and the loser is refused
+  (`tests/direct_map.rs`, which fails 7 runs in 10 without the lock).
+- **Gaps.**
+  - Mapping memory and then binding an image to it is refused
+    (`VK_ERROR_OUT_OF_DEVICE_MEMORY`, logged by name), though Vulkan allows
+    linear images in host-visible memory. Binding first and mapping after
+    falls back to the copy path cleanly.
+  - A BVH whose storage is in directly mapped memory can be changed by the app
+    after it is built. That is no worse than what buffer device address already
+    allows inside the client's own VM. The refit copies the BVH once and parses
+    the copy with every offset and range checked against the header's size,
+    and the header's size against the copy (`atrium-rdna4-rt`
+    `validate_header_for_refit`, `walk_and_refit_boxes`).
 
 ### 3.3 Shared surface (use 2)
 

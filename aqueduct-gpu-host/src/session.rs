@@ -640,6 +640,8 @@ impl Session {
                 }))?;
                 self.conn.send_message_with_fds(CLASS_GPU, m.op, flag::IS_RESPONSE, &bytes, &[fd.as_raw_fd()])?;
                 self.mapped_regions.insert(req.region_id);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("direct-map: a map fd went to a client ({size} bytes)"));
                 Ok(())
             }
             Err(why) => self.send_response(m.op, &Result::<MemoryMapFdResponse, String>::Err(why)),
