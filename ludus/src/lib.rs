@@ -9,11 +9,13 @@
 //!
 //! ```text
 //! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
+//!               Simulate::Animate   clips move on, and pose their rigs
 //!               Simulate::Physics   one physics step
 //!               Simulate::Settle    bodies' poses written to their Transforms
 //! PostUpdate    Draw                changed Transforms, Rigs and View to scene edits, one commit
 //! ```
 
+pub mod anim;
 pub mod host;
 pub mod save;
 pub mod sound;
@@ -37,6 +39,7 @@ pub use physics::{Body, Physics};
 
 /// What a game needs in scope.
 pub mod prelude {
+    pub use crate::anim::{Animator, Clips};
     pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Rig, Row, Simulate, View};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -51,6 +54,7 @@ pub const TICK_RATE: f64 = 60.0;
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Simulate {
     Control,
+    Animate,
     Physics,
     Settle,
 }
@@ -102,6 +106,8 @@ pub struct Rig {
     model: ludus_scene::Skinned,
     pose: ludus_scene::Pose,
     skin: std::sync::Arc<index::Skin>,
+    /// Which of the index's skins that is.
+    skin_index: u32,
     /// One for each joint of the skin, in its order: a parent comes before
     /// its children.
     pub joints: Vec<Transform>,
@@ -122,6 +128,10 @@ impl Rig {
     pub fn skin(&self) -> &index::Skin {
         &self.skin
     }
+    /// The skin's place in the level's index.
+    pub fn skin_index(&self) -> u32 {
+        self.skin_index
+    }
     /// Where the skin's author left joint `at`, relative to its parent.
     pub fn rest(&self, at: usize) -> Option<Transform> {
         self.skin.joints.get(at).map(rest)
@@ -132,11 +142,12 @@ impl Rig {
         model: ludus_scene::Skinned,
         pose: ludus_scene::Pose,
         skin: std::sync::Arc<index::Skin>,
+        skin_index: u32,
         at: &Transform,
     ) -> Self {
         let joints: Vec<Transform> = skin.joints.iter().map(rest).collect();
         let sent = joint_rows(&skin, &joints);
-        Self { model, pose, skin, joints, placed: placement(at), sent }
+        Self { model, pose, skin, skin_index, joints, placed: placement(at), sent }
     }
 }
 
@@ -409,7 +420,8 @@ impl Game {
             app.update();
         }
         app.init_resource::<Input>();
-        app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Physics, Simulate::Settle).chain());
+        app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
+        app.add_systems(FixedUpdate, anim::animate.in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
         app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));

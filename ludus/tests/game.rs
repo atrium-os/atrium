@@ -693,3 +693,100 @@ fn a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints() {
     println!("the same against the arm left straight: {stale} differ");
     assert!(stale > 500, "an arm left straight went unnoticed ({stale})");
 }
+
+#[test]
+fn a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time() {
+    use ludus::anim::{Animator, Clips};
+    use ludus_scene::clip::{Clip, Mode, Path, Track};
+    let store = Store::new("clip");
+    let (positions, triangles, skin) = arm();
+    let skinned = store.put(&cook_skinned_geometry(&positions, &triangles, None, None, Some(&skin)).unwrap());
+    // The elbow turns a quarter about z in a second.
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let turn = |joints| Clip {
+        joints,
+        duration: 1.0,
+        tracks: vec![Track {
+            joint: 1,
+            path: Path::Rotation,
+            mode: Mode::Linear,
+            times: vec![0.0, 1.0],
+            values: vec![0., 0., 0., 1., 0., 0., half, half],
+        }],
+    };
+    let mut level = arm_level(skinned, true);
+    let bend = store.put(&turn(3).encode().unwrap());
+    level.clips.push(index::ClipRef { name: "bend".into(), skin: 0, hash: bend });
+    let read = |hash: &[u8; 32]| {
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::read(store.0.join(name)).map_err(|e| e.to_string())
+    };
+
+    // A clip is taken only as the bytes its name says, for a skin its size.
+    let clips = Clips::load(&level, read).unwrap();
+    let why = Clips::load(&level, |_| Ok(turn(3).encode().unwrap()[..40].to_vec())).unwrap_err();
+    assert!(why.contains("clip bend: its bytes are not the ones its name says"), "{why}");
+    let mut other = level.clone();
+    other.clips[0].hash = store.put(&turn(2).encode().unwrap());
+    let why = Clips::load(&other, read).unwrap_err();
+    assert!(why.contains("clip bend: it moves 2 joints and its skin has 3"), "{why}");
+    let mut twice = level.clone();
+    twice.clips.push(level.clips[0].clone());
+    assert!(Clips::load(&twice, read).unwrap_err().contains("two clips of one skin have this name"));
+    let mut lost = level.clone();
+    lost.clips[0].hash = [0; 32];
+    assert!(Clips::load(&lost, read).unwrap_err().starts_with("clip bend: "));
+
+    let (scene, drawn) = watched(&store);
+    let mut game = Game::open(scene, &level, Clock::Stepped).unwrap();
+    let arm_entity = game.named("arm").unwrap();
+    let clip = clips.get(game.app.world().get::<Rig>(arm_entity).unwrap(), "bend").unwrap();
+    assert!(clips.get(game.app.world().get::<Rig>(arm_entity).unwrap(), "wave").is_none());
+    let mut animator = Animator::default();
+    animator.play(clip, false);
+    game.app.world_mut().entity_mut(arm_entity).insert(animator);
+    // Thirty steps of a sixtieth: half a second, half way between the two
+    // keys, which is an eighth of a turn exactly. Each step moved the
+    // elbow and the hand in the mesh, and nothing else was sent.
+    for _ in 0..30 {
+        game.frame().unwrap();
+    }
+    let time = game.app.world().get::<Animator>(arm_entity).unwrap().layers()[0].time;
+    assert!((time - 0.5).abs() < 1e-5, "{time}");
+    assert_eq!((game.link().joints, game.link().last_placements), (60, 0));
+    let turned = game.app.world().get::<Rig>(arm_entity).unwrap().joints[1].rotation;
+    assert!(turned.dot(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)).abs() > 1.0 - 1e-6, "{turned:?}");
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same arm bent here by `angle` about the elbow at (1.2, 1), by
+    // the published rule, and drawn as a plain model.
+    let picture = |angle: f32| {
+        let (sin, cos) = angle.sin_cos();
+        let bent: Vec<[f32; 3]> = positions
+            .iter()
+            .zip(&skin)
+            .map(|(p, held)| {
+                let (x, y) = (p[0] - 1.2, p[1] - 1.0);
+                let moved = [1.2 + cos * x - sin * y, 1.0 + sin * x + cos * y];
+                let stays = f32::from(held[4]) / 255.0;
+                [p[0] * stays + moved[0] * (1.0 - stays), p[1] * stays + moved[1] * (1.0 - stays), p[2]]
+            })
+            .collect();
+        let plain = store.put(&cook_geometry(&bent, &triangles, None, None).unwrap());
+        let (scene, seen) = watched(&store);
+        Game::open(scene, &arm_level(plain, false), Clock::Stepped).unwrap().quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let by_hand = picture(std::f32::consts::FRAC_PI_4);
+    let seen = by_hand.iter().flatten().count();
+    assert!(seen > 1000, "only {seen} pixels of the arm are in view");
+    let differ = drawn.iter().zip(&by_hand).filter(|(a, b)| a != b).count();
+    println!("a clip half a second in against the arm bent an eighth turn by hand: {seen} px of arm, {differ} differ");
+    assert!(differ * 2_000 <= drawn.len(), "{differ} pixels differ from the arm bent by hand");
+    // The comparison does notice a clip a tenth of a second behind.
+    let late = picture(0.4 * std::f32::consts::FRAC_PI_2);
+    let stale = drawn.iter().zip(&late).filter(|(a, b)| a != b).count();
+    println!("the same against the arm a tenth of a second behind: {stale} differ");
+    assert!(stale > 60, "a clip a tenth of a second behind went unnoticed ({stale})");
+}
