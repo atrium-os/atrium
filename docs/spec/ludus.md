@@ -1516,6 +1516,72 @@ What is still not as it will ship:
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
 
+### 9.13 M5: characters and effects, the design
+
+Accepted 2026-12-26 (D9 to D11). Nothing here is built until a step's
+as-built section says so. The game still holds no GPU object: a crowd is
+a batch record, a character is a model with a skin and a pose the game
+edits, an effect is an emitter described by numbers, a custom look is a
+validated stage from the signed bundle.
+
+- **Instance batches.** A `BATCH` record names a model and carries rows
+  of placement and tint (12 floats and 4 bytes, 52 bytes a row) in the
+  bounded data chunks; the game edits a range of rows. One instanced draw
+  per batch in the scene pass and one in the shadow pass, rows in a
+  device buffer patched in place. A batch casts as one box. The oracle
+  expands a batch into its instances. Fixture: 10,000 crates against the
+  reference, and the same scene as 10,000 models gives the same picture.
+- **Skins and poses.** Geometry blob version 2 adds four joint numbers
+  and four weights a vertex (weights are bytes that sum to 255). A skin
+  blob holds the joint count, parents and inverse binds. A model may name
+  a skin; a `POSE` record carries its joint transforms, 48 bytes a joint.
+  Linear blend skinning in the vertex shader of both passes; the oracle
+  skins on the CPU by the same rule. A pose is read by the shadow pass,
+  so the kept map's key takes the pose's version. Fixture: a jointed arm
+  in three poses, one with a joint turned 170°.
+- **Animation (D9, D10).** The cooker writes clips: per joint, keyed
+  translation, rotation and scale, step or linear; cubic-spline tracks
+  are resampled at cook time and the cooker says so. `ludus` plays a
+  clip, blends clips by weight and cross-fades, on the fixed step, with
+  normalised quaternion interpolation. Fixture: two clips blended at
+  fixed times against values worked by hand, then frames against the
+  reference.
+- **Particles.** An `EMITTER` record: place, rate, lifetime, a cone of
+  starting velocities, gravity, size and colour at birth and death, a
+  texture, a blend mode, a seed, a ceiling on live particles. A
+  particle's place is a closed formula of its seed and age, so the worker
+  keeps no particle state and the oracle evaluates the same formula.
+  Camera-facing quads, one instanced draw an emitter, depth-tested and
+  not depth-written, after the opaque scene; additive first, alpha
+  sorted within one emitter. No collision, lighting or shadows from
+  particles. Fixture: a fountain at three times.
+- **A game's own surface stage.** SPIR-V in the bundle with a declared
+  interface (base colour, normal, UV, arriving light, time, up to 16
+  floats of its own) and one colour out; a material names it by hash.
+  Admitted under the extension policy
+  ([which games may activate an extension](fresco-rendering-stack.md#which-games-may-activate-an-extension));
+  refused whole for a loop without a constant bound, a write to memory
+  or a resource the interface does not name. It cannot move vertices or
+  write depth. Its judge is the same SPIR-V on the CPU backend. Fixture:
+  a toon ramp on the yard's ball.
+- **Device interface.** It gains instanced draws with per-instance rows,
+  buffers changed in place (the kept map's rule that a buffer never
+  changes gets a version for these), a table of joint transforms the
+  vertex shader reads, and blending with depth test without depth write.
+  Step 1 checks each on the CPU backend and the iGPU.
+- **Limits.** At most 256 joints a skin; joint numbers checked against
+  the skin at load; a pose carries exactly the skin's joint count; every
+  float finite and in range; rows, poses and live particles charged to
+  the grant with negotiated ceilings; pose and row bytes a commit
+  bounded; a custom stage that fails a check is refused by name.
+- **Met when** all five fixtures pass in the jailed iGPU gate and the
+  yard plays there with a batch, an animated figure and an emitter, with
+  the frame time measured three times beside M4's.
+- **Not in M5:** morph targets, inverse kinematics, ragdolls, cloth,
+  per-instance culling and level of detail, skinning in a compute pass,
+  animation sampled in the worker, custom vertex or post stages, the
+  full material model, point and spot lights, cascaded shadows.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
@@ -1532,6 +1598,7 @@ What is still not as it will ship:
 ## 11. Decisions
 
 D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages the same day.
+D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 
 | | Question | Recommendation |
 |---|---|---|
@@ -1543,3 +1610,6 @@ D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages th
 | D6 | First real-time technique | **Raster first**, ray-traced shadows and reflections as a later tier; the path tracer stays the reference |
 | D7 | Game code language at the start | **Rust**, with the C ABI for `ludus-scene`; scripting later |
 | D8 | GPU-side scene kernel (§5.5) | **Stage 1 now** (event-driven passes over an edit ring); **stage 2** (resident kernel put to sleep and woken by the driver) built and measured once CWSR is armed |
+| D9 | Where animation is sampled | **In the game process**: the game sends a finished pose per character per frame; sampling in the worker (clip, time, weights) is a later crowd path and leaves pose records valid |
+| D10 | The animation code | **Our own sampler and blender** in `ludus` on `glam`; `bevy_animation` would bring Bevy's asset and reflection crates |
+| D11 | Order of M5 | Driver check, **batches**, skins and poses, animation, particles, the custom stage last |
