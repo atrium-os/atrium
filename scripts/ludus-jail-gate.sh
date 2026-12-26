@@ -1386,10 +1386,18 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             sleep 1
             waited=$((waited + 1))
         done
+        # How often the driver wiped the shader cores at a change of owner,
+        # and its longest wipe, before the play and after it: a wipe a
+        # frame would show here as a count near the frames drawn.
+        cleans() {
+            echo "LUDUS_GATE big-play cleans $1: $(sysctl -n dev.atrium_gpu_amd_rdna2.0.cleans 2>/dev/null || echo unread) longest-ms $(sysctl -n dev.atrium_gpu_amd_rdna2.0.clean_ms_max 2>/dev/null || echo unread)"
+        }
+        cleans before | tee "$output/big-play-cleans.txt"
         big_rc=0
         /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
             timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
+        cleans after | tee -a "$output/big-play-cleans.txt"
         echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
         grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints|fountain|sprays|looks)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
         if [ "$figure" != 0 ]; then

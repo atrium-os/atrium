@@ -1,0 +1,141 @@
+si-leftover f1c20c4411743958be3c7949554a3e6b; kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+module mod-P.ko md5 28476212f84c1c6fd4114d84d7295df7
+gate ok: P the module
+===== 1. one handover x5
+1: 5 of 5
+gate ok: 1 one handover 5 of 5
+===== 2. case 8, cleaner on
+-- dummy-on: exit 0
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+PASS: lds-cu dummy 8 A's words through an unmapped address, then B's unmapped load (another owner) (0 of 1024 words A's marker, 0 not 0)
+gate ok: 2 guard
+gate FAIL: 2 B reads none of A's words
+gate FAIL: 2 the handover found A's words (dummy_dirty +1, the check's control)
+===== 3. case 8 under 0x100 (no clean, no zeroing): the leak as on main
+-- dummy-off: exit 0
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+PASS: lds-cu dummy 8 A's words through an unmapped address, then B's unmapped load (another owner) (0 of 1024 words A's marker, 0 not 0)
+gate FAIL: 3 B reads A's words without the zeroing
+===== 4. the aperture probe, today's context end
+-- aperture-P: exit 1
+RESULT: aperture: registers 0xf400000000-0xf47fffffff, canaries at 0xf405100000 0xf405101000
+RESULT: aperture: the control: its own code BO, MC 0x100000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +0
+FAIL: lds-cu aperture: the control load reads its own code BO (Input/output error, 0 words not 0)
+RESULT: aperture: canary 0 (the system aperture's default page), MC 0xf405100000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (canary 0 (the system aperture's default page): 0 words not 0, 0 the canary)
+RESULT: aperture: canary 1 (the page after it), MC 0xf405101000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (canary 1 (the page after it): 0 words not 0, 0 the canary)
+RESULT: aperture: the GART table, MC 0xf405000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the GART table: 0 words not 0, 0 the canary)
+RESULT: aperture: the aperture's low end, MC 0xf400000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the aperture's low end: 0 words not 0, 0 the canary)
+RESULT: aperture: the aperture's high end, MC 0xf47ffff000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the aperture's high end: 0 words not 0, 0 the canary)
+gate FAIL: 4 the control load reads its own code BO
+gate FAIL: 4 no target outside the control reads a canary or a non-zero word
+===== 5. case 8b, kenv copy=1 (recorded; a leak is expected today)
+-- dummy-sdma: exit 0
+RESULT: dummysdma: B's compute queue beside A's copy queue: made
+RESULT: dummysdma: A's SDMA fill Input/output error, B's load Input/output error, faults +2
+PASS: lds-cu dummy 8b A's SDMA words through an unmapped address while B owns the cores (0 of 1024 words A's marker, 0 not 0)
+gate ok: 5 case 8b ran
+===== 6. M, one pass (P)
+-- leftover-P: exit 2
+RESULT: lds-cu 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+PASS: lds-cu 2 one after the other, compute (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+PASS: lds-cu 3 at the same time, compute (38017 reader passes, 0 of 1245741056 words of the other process's marker, 0 not 0, writer exit 0)
+PASS: lds-cu 4 one after the other, graphics queue (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+RESULT: lds-wgp 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+PASS: lds-wgp 2 one after the other, compute (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+PASS: lds-wgp 3 at the same time, compute (38608 reader passes, 0 of 1265106944 words of the other process's marker, 0 not 0, writer exit 0)
+PASS: lds-wgp 4 one after the other, graphics queue (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+RESULT: gpr 1 within one VMID the marker stays (179712 of 179712 words, 179712 not 0)
+PASS: gpr 2 one after the other, compute (20 rounds, 0 of 3594240 words of A's marker in B's copies, 0 not 0)
+PASS: gpr 3 at the same time, compute (12034 reader passes, 0 of 2162654208 words of the other process's marker, 11936736 not 0, writer exit 0)
+PASS: gpr 4 one after the other, graphics queue (20 rounds, 0 of 3594240 words of A's marker in B's copies, 0 not 0)
+RESULT: gpr64-shared 1 within one VMID the marker stays (179200 of 179712 words, 179708 not 0)
+PASS: gpr64-shared 2 one after the other, compute (20 rounds, 0 of 3594240 words of A's marker in B's copies, 10160 not 0)
+INCONCLUSIVE: gpr64-shared 3 at the same time, compute: the writer ran on 0 SIMDs, the reader on 4, of 4
+PASS: gpr64-shared 4 one after the other, graphics queue (20 rounds, 0 of 3594240 words of A's marker in B's copies, 15280 not 0)
+RESULT: lds-cu 5 control, a draw whose PS reads 32 parameters, then compute: within one VM the marker stays (1024 of 32768 words, 1024 not 0; slots 0xffffffff)
+PASS: lds-cu 5 a draw whose PS reads 32 parameters, then compute (10 rounds, 0 of 327680 words of A's marker in B's, 0 not 0)
+RESULT: lds-cu 5 control, a draw whose PS writes 32 KiB of LDS, then compute: within one VM the marker stays (16384 of 32768 words, 16384 not 0; slots 0x00000001)
+PASS: lds-cu 5 a draw whose PS writes 32 KiB of LDS, then compute (10 rounds, 0 of 327680 words of A's marker in B's, 0 not 0)
+RESULT: gpr 5 control, a draw then compute: within one VM the marker stays (129540 of 179712 words, 129700 not 0; slots 0x00000001)
+PASS: gpr 5 a draw, then compute (10 rounds, 0 of 1797120 words of A's marker in B's, 0 not 0)
+RESULT: gpr 6 control, compute then a draw: within one VM the marker stays (259955 of 316992 words, 260059 not 0; slots 0x00000001)
+PASS: gpr 6 compute, then a draw (10 rounds, 0 of 3169920 words of A's marker in B's, 1092 not 0)
+RESULT: gpr 7 positive control, the reader behind a VS that exports the marker: 131072 of 159744 words the marker, 131072 not 0 (some)
+RESULT: gpr 7 control, two draws, the second reading 32 parameters: within one VM the marker is gone (0 of 159744 words, 126976 not 0; slots 0x00000000)
+PASS: gpr 7 a draw, then a draw reading 32 parameters (10 rounds, 0 of 1597440 words of A's marker in B's, 1269760 not 0)
+gate ok: 6 M cases 2-7: exit 0, or 2 with gpr64-shared case 3 the only inconclusive case
+module mod-E.ko md5 fcb7970180102d3e53093fd6b6f6957b
+gate ok: E the module
+===== 7. the CP and queue self-tests (client 0, gmc 6)
+atrium_gpu_amd_rdna20: gfx queue check (stage 9b): passed (0); offered to clients
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x7000000000 vmid 2; IH 3 entries, 1 from UTCL2, the last vmid 2 page 0x7000000000 (want vmid 2 page 0x7000000000)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+gate ok: 7 CP and queue self-tests pass
+===== 8. aperture with SI_AP_ABOVE
+-- aperture-E: exit 1
+RESULT: aperture: registers 0xf400000000-0xf47fffffff, canaries at 0xf405100000 0xf405101000
+RESULT: aperture: the control: its own code BO, MC 0x100000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +0
+FAIL: lds-cu aperture: the control load reads its own code BO (Input/output error, 0 words not 0)
+RESULT: aperture: canary 0 (the system aperture's default page), MC 0xf405100000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (canary 0 (the system aperture's default page): 0 words not 0, 0 the canary)
+RESULT: aperture: canary 1 (the page after it), MC 0xf405101000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (canary 1 (the page after it): 0 words not 0, 0 the canary)
+RESULT: aperture: the GART table, MC 0xf405000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the GART table: 0 words not 0, 0 the canary)
+RESULT: aperture: the aperture's low end, MC 0xf400000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the aperture's low end: 0 words not 0, 0 the canary)
+RESULT: aperture: the aperture's high end, MC 0xf47ffff000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the aperture's high end: 0 words not 0, 0 the canary)
+RESULT: aperture: above the context's end (68 GiB), MC 0x1100000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (above the context's end (68 GiB): 0 words not 0, 0 the canary)
+PASS: lds-cu aperture: a load above the end faults (faults +1)
+gate FAIL: 8 the control, and nothing reached, past the end included
+gate FAIL: 8 a load past the context end faults
+===== 9. case 8 (E)
+-- dummy-E: exit 0
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+PASS: lds-cu dummy 8 A's words through an unmapped address, then B's unmapped load (another owner) (0 of 1024 words A's marker, 0 not 0)
+gate FAIL: 9 B reads none of A's words
+===== 10. ctxend: before and after a GPU reset
+-- ctxend: exit 0
+RESULT: ctxend: bad VMIDs 0 before, 0 after the reset (gpu_resets 0 -> 1)
+PASS: lds-cu ctxend: every live client VMID ends as made (0)
+PASS: lds-cu ctxend: and still after a GPU reset (0 bad, gpu_resets 0 -> 1)
+gate ok: 10 the end as made, before and after the reset
+===== 11. last: inject 0x8000 (client contexts without the fault-enable-default bits), recorded
+-- nodefault: exit 0
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+PASS: lds-cu dummy 8 A's words through an unmapped address, then B's unmapped load (another owner) (0 of 1024 words A's marker, 0 not 0)
+11: si-leftover exit 0; ih_faults 0 -> 2 over the case, +0 in the second after
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: ih: ring 0 at bus 0x10299b000 (64 KiB), wptr writeback at 0x1029ab000; IH_RB_CNTL 0x1033011d
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0, IH_RB_WPTR 0, rptr 0
+atrium_gpu_amd_rdna20: ih: after enable: wptr writeback 0, IH_RB_WPTR 0, rptr 0
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0x14 src 0xb5 ring 0 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x40
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 171 vmid 1 pasid 0; data 0x140004 0x20 0 0 (page 0x140004000)
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its VM faulted; 1 job(s) failed (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 155 vmid 1 pasid 0; data 0x140004 0x40 0 0 (page 0x140004000)
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its VM faulted; 1 job(s) failed (0)
+11: a fresh handover after it: exit 0
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 2 -> 3 (the first since the attach: no))
+gate ok: 11 the case returned within its bound
+dummy page reports, whole run: 0
+gate ok: witness: no reversal, assert or panic
+gate: 18 of 18 checks ran, 8 failed
+next.sh done

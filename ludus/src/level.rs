@@ -37,13 +37,40 @@ impl Level {
         for hash in &index.textures {
             textures.push(scene.texture_asset(*hash)?);
         }
+        // Each material's finish, found once: by the material's place.
+        let mut finishes: Vec<Option<&index::Finish>> = vec![None; index.materials.len()];
+        for finish in &index.finishes {
+            let slot = usize::try_from(finish.material).ok().and_then(|at| finishes.get_mut(at));
+            *slot.ok_or(ludus_scene::Error::Protocol(LACKS))? = Some(finish);
+        }
         let mut materials = Vec::new();
         for material in &index.materials {
             let texture = match material.texture {
                 Some(at) => Some(*at_index(&textures, at).ok_or(ludus_scene::Error::Protocol(LACKS))?),
                 None => None,
             };
-            materials.push((scene.material(material.base_colour, texture)?, None));
+            let made = match finishes.get(materials.len()).copied().flatten() {
+                Some(finish) => {
+                    let named = |at: Option<u32>| match at {
+                        Some(at) => at_index(&textures, at).copied().map(Some).ok_or(ludus_scene::Error::Protocol(LACKS)),
+                        None => Ok(None),
+                    };
+                    let finish = ludus_scene::Finish {
+                        metallic: finish.metallic,
+                        roughness: finish.roughness,
+                        measures: named(finish.measures)?,
+                        normal: named(finish.normal)?,
+                        normal_scale: finish.normal_scale,
+                        occlusion: named(finish.occlusion)?,
+                        occlusion_strength: finish.occlusion_strength,
+                        emissive: finish.emissive,
+                        emissive_texture: named(finish.emissive_texture)?,
+                    };
+                    scene.finish(material.base_colour, texture, &finish)?
+                }
+                None => scene.material(material.base_colour, texture)?,
+            };
+            materials.push((made, None));
         }
         let mut stages: Vec<([u8; 32], ludus_scene::Stage)> = Vec::new();
         for look in &index.looks {

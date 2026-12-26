@@ -71,7 +71,8 @@ ran "the scene index reads back, and a damaged one is refused" "
 ran "the cooker turns glTF into blobs by hash and an index" "
     the_yard_cooks_to_what_its_author_wrote
     a_scene_without_indices_or_extras_cooks_plainly
-    what_is_left_out_is_named_and_what_cannot_be_kept_is_refused"
+    what_is_left_out_is_named_and_what_cannot_be_kept_is_refused
+    every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range"
 ran "the runtime simulates, takes input and draws by placements alone" "
     a_ball_falls_rests_and_is_drawn_by_placements_alone
     held_input_moves_the_ball_and_no_input_does_not
@@ -98,6 +99,8 @@ ran "a spray run by the game is its emitter set by hand, and the yard's fountain
     the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step"
 ran "a material's surface function cooks to a stage a worker admits, a look set by the game is the stage set by hand, and the yard's toon ball costs no step a byte" "
     a_look_is_kept_for_a_material_the_index_has_once_and_never_under_a_skin
+    a_finish_is_kept_for_a_material_once_with_textures_the_index_has_and_numbers_in_range
+    a_levels_finish_is_the_finish_set_by_hand_and_no_plain_material
     a_materials_surface_function_cooks_to_a_stage_a_worker_admits
     a_stage_built_with_the_optimiser_is_admitted_too
     a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers

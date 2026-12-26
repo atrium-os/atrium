@@ -124,12 +124,27 @@ pub(crate) fn run_vaahana_target(
             // An app jail's system call class has no extended attributes, and each refused
             // call is logged: the engine keeps no hidden or system bit and asks for none.
             #[cfg(target_arch = "x86_64")]
-            let env = &[env, &[("VAAHANA_NO_FILE_XATTR".to_owned(), "1".to_owned())]].concat();
+            // An app's home has a name that means nothing to a person (`/nonexistent`, in the
+            // app's own data): the program is shown it as `C:\Users\user`. The name is the same
+            // for every app and person, so it tells the program nothing about either.
+            let env = &[
+                env,
+                &[
+                    ("VAAHANA_NO_FILE_XATTR".to_owned(), "1".to_owned()),
+                    ("VAAHANA_HOME_AS".to_owned(), WINDOWS_HOME_AS.to_owned()),
+                ],
+            ]
+            .concat();
             vaahana_x86_user::run_windows_pe(entry, args, env)
                 .map_err(|e| format!("vaahana run_windows_pe: {e}"))
         }
     }
 }
+
+/// What a Windows program sees in place of its home directory, as the engine takes it
+/// (`C:\Users\user`).
+#[cfg(all(feature = "vaahana-engine", target_arch = "x86_64"))]
+const WINDOWS_HOME_AS: &str = "/Users/user";
 
 #[cfg(feature = "vaahana-engine")]
 pub(crate) fn prepare_vaahana_execution(

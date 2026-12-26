@@ -1,0 +1,4 @@
+RESULT: ctxend: bad VMIDs 0 before, 0 after the reset (gpu_resets 0 -> 1)
+PASS: lds-cu ctxend: every live client VMID ends as made (0)
+PASS: lds-cu ctxend: and still after a GPU reset (0 bad, gpu_resets 0 -> 1)
+si_leftover ctxend: PASS

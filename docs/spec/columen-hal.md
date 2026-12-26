@@ -4368,8 +4368,16 @@ left out as before.
 - **The rate** is said by no processor. `once_measured` at boot, on the boot
   processor: with the timer masked, three times, it counts down from all ones
   while the time counter makes a hundredth of a second's counts (a bounded
-  number of looks), the count read after the counter's last reading so that the
-  rate comes out higher, never lower. The three must be within one part in
+  number of looks). At each end the count is read between two readings of the
+  counter, and only a reading no longer than twice the shortest of sixteen
+  counts; the timer's counts are set against the least the counter can have
+  made between the two, so that the rate comes out higher, never lower, and
+  too high by no more than the two readings took of the whole. On a machine
+  whose readings are slow the whole is longer than a hundredth of a second: as
+  long as makes the two readings an eighth of the tolerance (review finding
+  C-F-4: with the count read once after the counter, an emulated machine's
+  slow readings made the measurements differ by up to a quarter of a percent
+  and started processors were left out). The three must be within one part in
   1024; the highest is kept, as counts of the timer for 2^32 of the counter's
   (`apic::once_rate`, rounded up, one word in `Facts`, `Setup` and `Machine`):
   a higher rate sets more counts for the same time ahead, so the timer is late

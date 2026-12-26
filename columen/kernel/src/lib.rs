@@ -161,6 +161,9 @@ pub const TIMER_LOOKS: u32 = 1 << 21;
 /// counts down is measured against it: the wait has an end on a
 /// counter that stands still too.
 pub const ONCE_LOOKS: u32 = 1 << 28;
+/// How many readings of that timer are made to find how short one
+/// can be, and how many at most to get one that short.
+pub const ONCE_TRIES: u32 = 16;
 /// Within one part in how many three measurements of that timer
 /// must agree.
 pub const ONCE_AGREE: u64 = 1024;
@@ -186,30 +189,68 @@ pub fn timer_on<P: Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused>
     Ok(())
 }
 
+/// One reading of a timer that counts down, between two readings of
+/// the time counter: the counter before, the counter after, and the
+/// timer's count.
+fn once_look<P: Platform>(p: &mut P) -> (u64, u64, u32) {
+    let before = p.time();
+    let count = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
+    (before, p.time(), count)
+}
+
+/// A reading that took no longer than `tight` counts of the time
+/// counter, the first of [`ONCE_TRIES`] at most: one that a
+/// hypervisor, or an emulator's own work, came into the middle of
+/// says little of when the timer had that count.
+fn once_tight<P: Platform>(p: &mut P, tight: u64) -> Option<(u64, u64, u32)> {
+    (0..ONCE_TRIES)
+        .map(|_| once_look(p))
+        .find(|(before, after, _)| after.wrapping_sub(*before) <= tight)
+}
+
 /// One measurement of a timer that counts down against a time
-/// counter that makes `hz` counts a second, over a hundredth of a
-/// second, with the timer masked ([`apic::once_rate`]). The timer's
-/// count is read after the counter's last reading, so that the rate
-/// comes out higher, never lower: a timer set by it is late, never
-/// early. `None` for a timer that ran down or did not count.
+/// counter that makes `hz` counts a second, with the timer masked
+/// ([`apic::once_rate`]). The timer is read at each end between two
+/// readings of the counter, and only readings as short as twice the
+/// shortest of [`ONCE_TRIES`] count. The counts the timer made
+/// between its two readings are set against the least the counter
+/// can have made between them (from after the first to before the
+/// second), so that the rate comes out higher, never lower: a timer
+/// set by it is late, never early. It is too high by no more than
+/// the two readings took of the whole, and the whole is a hundredth
+/// of a second or, on a machine whose readings are slow, as long as
+/// makes that a quarter of what two measurements may differ by
+/// ([`ONCE_AGREE`]): on an emulated machine a reading took up to a
+/// five-hundredth of the old fixed window, and processors were left
+/// out for it (review finding C-F-4). `None` for a timer that ran
+/// down or did not count, or where no reading was short.
 fn once_measure<P: Platform>(p: &mut P, hz: u64) -> Option<u64> {
-    let span = (hz / 100).max(1);
     p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
-    let from = p.time();
-    let mut counted = 0;
-    for _ in 0..ONCE_LOOKS {
-        counted = p.time().wrapping_sub(from);
-        if counted >= span {
-            break;
+    let shortest = (0..ONCE_TRIES)
+        .map(|_| once_look(p))
+        .map(|(before, after, _)| after.wrapping_sub(before))
+        .min()?;
+    let tight = shortest.saturating_mul(2).max(1);
+    let span = (hz / 100)
+        .max(tight.saturating_mul(ONCE_AGREE).saturating_mul(8))
+        .max(1);
+    let first = once_tight(p, tight);
+    let mut last = None;
+    if let Some((_, from, _)) = first {
+        for _ in 0..ONCE_LOOKS {
+            if p.time().wrapping_sub(from) >= span {
+                last = once_tight(p, tight);
+                break;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
     }
-    let left = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
     p.set_msr(apic::msr::INITIAL, 0);
-    if left == 0 || counted < span {
+    let ((_, from, high), (to, _, low)) = (first?, last?);
+    if low == 0 {
         return None;
     }
-    apic::once_rate(u32::MAX.wrapping_sub(left), counted).map(core::num::NonZeroU64::get)
+    apic::once_rate(high.wrapping_sub(low), to.wrapping_sub(from)).map(core::num::NonZeroU64::get)
 }
 
 /// Whether two rates are within one part in [`ONCE_AGREE`].
@@ -255,7 +296,9 @@ pub fn once_measured<P: Platform>(
 /// Whether this processor's timer counts down at the rate the boot
 /// processor measured: one measurement, again where it does not
 /// agree, [`ONCE_ROUNDS`] times at most. The timers of one machine
-/// count from one clock; this is what says so of this machine.
+/// count from one clock; this is what says so of this machine. Where
+/// none agrees, the answer is the last rate measured (0 for a
+/// measurement that said nothing), for the boot to say.
 ///
 /// # Errors
 /// What the controller did not take.
@@ -263,14 +306,16 @@ pub fn once_alike<P: Platform>(
     p: &mut P,
     hz: u64,
     rate: core::num::NonZeroU64,
-) -> Result<bool, apic::Refused> {
+) -> Result<Result<(), u64>, apic::Refused> {
     apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, true)?;
+    let mut last = 0;
     for _ in 0..ONCE_ROUNDS {
-        if once_measure(p, hz).is_some_and(|own| once_agree(own, rate.get())) {
-            return Ok(true);
+        last = once_measure(p, hz).unwrap_or(0);
+        if last != 0 && once_agree(last, rate.get()) {
+            return Ok(Ok(()));
         }
     }
-    Ok(false)
+    Ok(Err(last))
 }
 
 /// How many slots the root task's first CNode has, as a power of two.

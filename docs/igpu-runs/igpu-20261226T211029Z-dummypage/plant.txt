@@ -1,0 +1,6 @@
+RESULT: plant: dummy_dirty 0 -> 1 after the first handover, 1 after the second
+PASS: lds-cu plant: the handover counts the planted word (0 -> 1)
+GATE plant-count PASS
+PASS: lds-cu plant: and zeroed it (the next handover counts nothing) (1 -> 1)
+GATE plant-zeroed PASS
+si_leftover plant: PASS

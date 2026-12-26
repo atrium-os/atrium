@@ -7,10 +7,10 @@
 # against the jail's process and memory limits, which this check runs into on
 # purpose.
 #
-#   ARCH=amd64 WINSPAWN=<winspawn.exe> WINRAWSYS=<winrawsys.exe> HOSPES_TRAP_KO=<hospes_trap.ko> \
+#   ARCH=amd64 WINSPAWN=<winspawn.exe> WINRAWSYS=<winrawsys.exe> WINHOMEAS=<winhomeas.exe> HOSPES_TRAP_KO=<hospes_trap.ko> \
 #       sh scripts/peregrinus-spawn-vm-check.sh [out-dir]
 #
-# WINSPAWN and WINRAWSYS are Vaahana's test programs (tests/windows/build.sh).
+# WINSPAWN, WINRAWSYS and WINHOMEAS are Vaahana's test programs (tests/windows/build.sh).
 #
 # Needs the guest of scripts/peregrinus-window-vm-check.sh (which should pass
 # first): amd64, kernel.atrium with systrap(2) and resource limits on
@@ -20,10 +20,10 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 18
+gate_begin peregrinus-spawn 20
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
-: "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
+: "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
 has() { printf '%s\n' "$1" | grep -c -- "$2"; }
 T=x86_64-unknown-freebsd
@@ -35,6 +35,7 @@ IDP=org.atrium.peregrinus.sp$(date +%s)
 # name:memory limit in MiB (- = the plain windows class):fixed arguments of winspawn.exe
 APPS="raw:512:run winrawsys.exe
 line:512:run winspawn.exe echo a|b x
+home:512:run winhomeas.exe
 sleep:512:run winspawn.exe sleep 15000
 wait:512:run winspawn.exe sleep 15000
 many:4096:many 200
@@ -89,7 +90,7 @@ int main(int c, char **v) {
 EOF
 "$CC_x86_64_unknown_freebsd" --target=$T --sysroot="$SYSROOT" -fuse-ld=lld -static -O1 -o "$S/shmprobe" "$W/shmprobe.c" \
     >"$W/build.log" 2>&1 || gate_abort "the shared memory probe did not build ($W/build.log)"
-cp "$WINSPAWN" "$S/win/winspawn.exe"; cp "$WINRAWSYS" "$S/win/winrawsys.exe"
+cp "$WINSPAWN" "$S/win/winspawn.exe"; cp "$WINRAWSYS" "$S/win/winrawsys.exe"; cp "$WINHOMEAS" "$S/win/winhomeas.exe"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
 # One line per app for the guest: id suffix, pack options.
 printf '%s\n' "$APPS" | while IFS=: read -r name mem args; do
@@ -145,8 +146,8 @@ install() {
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$IDP$1\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$IDP$1\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
 }
-for n in raw line sleep wait many leave hog big plain; do install $n; done
-check "all nine installed by the package daemon" 9 "$(grep -c '"answer":"done"' "$W/install.log")"
+for n in raw line home sleep wait many leave hog big plain; do install $n; done
+check "all ten installed by the package daemon" 10 "$(grep -c '"answer":"done"' "$W/install.log")"
 M=$(got "cat $P/app-raw/atrium.toml"); MP=$(got "cat $P/app-plain/atrium.toml")
 check "the manifest asks for the windows-spawn class with a memory limit; the plain one for windows with none" "1 1 1 0" \
     "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "512M"') $(has "$MP" '^syscalls = "windows"$') $(has "$MP" 'resources')"
@@ -168,7 +169,7 @@ R=$(got "mv /etc/atrium/developer-mode /etc/atrium/developer-mode.pgsp 2>/dev/nu
   mv /etc/atrium/developer-mode.pgsp /etc/atrium/developer-mode 2>/dev/null; id -u pgperson | sed 's/^/uid=/'")
 check "a person who is not root cannot skip the question with --no-prompt: refused by the daemon, nothing runs" "1 1 0 0 0" \
     "$(has "$R" '^uid=1977$') $(has "$R" 'no-prompt needs developer mode') $(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:')"
-for n in raw line sleep wait many leave hog big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
+for n in raw line home sleep wait many leave hog big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
 
 R=$(launch raw)
 check "a started program runs, and its own system call instruction is trapped there too" "1 1 1 1" \
@@ -176,6 +177,22 @@ check "a started program runs, and its own system call instruction is trapped th
 R=$(launch line)
 check "the started program sees the command line exactly as its parent wrote it" "1 1" \
     "$(has "$R" '^line: winspawn.exe echo "a b" x$') $(has "$R" '^spawn: child exit 0$')"
+# The home is shown to a Windows program as C:\Users\user (peregrinus.md §10.15), and a program
+# it starts is shown the same: the child makes a file there and reads it back by that name.
+R=$(launch home)
+check "a started program is shown the same home as its parent, C:\\Users\\user, and its file is in the app's own data" "1 1 1 1" \
+    "$(has "$R" '^profile: C:\\Users\\user$') $(has "$R" '^PASS winhomeas$') $(has "$R" '^spawn: child exit 0$') $(got "ls /root/.atrium/apps/${IDP}home/*/winhomeas.txt 2>/dev/null | wc -l" | tr -d ' ')"
+# What that program is told: names only (winhomeas prints no values). Six come from portcullisd's
+# clean environment for every app, the rest are the engine's fixed Windows names; the engine's
+# own VAAHANA_* settings are not shown to the program. Anything else (a socket path, a token,
+# a variable of the launching session) fails here.
+ENV_OK=' HOME SHELL USER PATH TERM ATRIUM_APP_DATA COMPUTERNAME USERNAME NUMBER_OF_PROCESSORS PROCESSOR_REVISION PROCESSOR_LEVEL PROCESSOR_IDENTIFIER PROCESSOR_ARCHITECTURE OS PATHEXT ComSpec TMP TEMP HOMEPATH SystemDrive HOMEDRIVE PUBLIC windir SystemRoot CommonProgramFiles(x86) CommonProgramFiles ProgramW6432 ProgramFiles(x86) ProgramFiles ALLUSERSPROFILE ProgramData LOCALAPPDATA APPDATA USERPROFILE '
+ENV_SEEN=$(printf '%s\n' "$R" | sed -n 's/^env: //p')
+ENV_N=$(printf '%s\n' "$ENV_SEEN" | grep -c .)
+ENV_BAD=$(printf '%s\n' "$ENV_SEEN" | while IFS= read -r n; do [ -n "$n" ] || continue; case "$ENV_OK" in *" $n "*) ;; *) printf '%s ' "$n";; esac; done)
+echo "    environment names a started program is told: $ENV_N${ENV_BAD:+; not allowed: $ENV_BAD}"
+check "a started program's environment holds only the allowed names (and is not empty)" "1 none" \
+    "$([ "$ENV_N" -ge 20 ] && echo 1 || echo 0) ${ENV_BAD:-none}"
 
 # Shared memory names are one jail's own: with two apps of this class running, a name made in one
 # can be opened and removed there (the control), and neither opened nor removed from the other.

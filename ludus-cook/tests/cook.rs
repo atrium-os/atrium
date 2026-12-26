@@ -191,8 +191,6 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     assert_eq!(
         report.notes,
         [
-            "material shiny: metalness and roughness are not drawn yet; it is drawn matt",
-            "material shiny: emission is not drawn yet",
             "material shiny: transparency is not drawn yet; it is drawn opaque",
             "single-sided materials are drawn on both sides",
         ]
@@ -220,6 +218,118 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     }
     let why = refused(attempt(&|doc| doc["buffers"][0]["uri"] = json!("data:application/octet-stream;base64,AAAA")));
     assert!(why.contains("shorter than the scene says"), "{why}");
+}
+
+/// One opaque white texel, as a PNG.
+const TEXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+#[test]
+fn every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range() {
+    use ludus_scene::index::Finish;
+    let dir = Dir::new("finish");
+    let mut n = 0;
+    let mut attempt = |edit: &dyn Fn(&mut Value)| {
+        n += 1;
+        let at = dir.0.join(n.to_string());
+        cook(&triangle(&at, |doc| edit(doc)), &at.join("out"), &Options::default())
+    };
+    let plain = Finish {
+        material: 0,
+        metallic: 1.0,
+        roughness: 1.0,
+        measures: None,
+        normal: None,
+        normal_scale: 1.0,
+        occlusion: None,
+        occlusion_strength: 1.0,
+        emissive: [0.0; 3],
+        emissive_texture: None,
+    };
+    // The helper's material says only that it is no metal.
+    let report = attempt(&|_| {}).unwrap();
+    assert_eq!(report.index.finishes, [Finish { metallic: 0.0, ..plain }]);
+    // A material that says nothing is glTF's: all metal, all rough.
+    let report = attempt(&|doc| doc["materials"][0] = json!({"doubleSided": true})).unwrap();
+    assert_eq!(report.index.finishes, [plain]);
+    // Its numbers as written, and brought into range where the file
+    // strays from glTF's.
+    let report = attempt(&|doc| {
+        doc["materials"][0] = json!({"doubleSided": true, "emissiveFactor": [1, 0.25, 0],
+            "pbrMetallicRoughness": {"metallicFactor": 0.5, "roughnessFactor": 0.25}});
+    })
+    .unwrap();
+    assert_eq!(report.index.finishes, [Finish { metallic: 0.5, roughness: 0.25, emissive: [1.0, 0.25, 0.0], ..plain }]);
+
+    // Every texture of a finish, each the file's one image: cooked once.
+    let textured = |doc: &mut Value| {
+        let mut bytes = Vec::new();
+        for x in [0.0f32, 0., 1., 0., 0., 1.] {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        let uri = format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+        doc["buffers"].as_array_mut().unwrap().push(json!({"uri": uri, "byteLength": 24}));
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({"buffer": 1, "byteOffset": 0, "byteLength": 24}));
+        doc["accessors"].as_array_mut().unwrap().push(json!({"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}));
+        doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = json!(1);
+        doc["images"] = json!([{"uri": TEXEL}]);
+        doc["samplers"] = json!([{"wrapS": 10497, "wrapT": 10497}]);
+        doc["textures"] = json!([{"source": 0, "sampler": 0}]);
+        doc["materials"][0] = json!({"doubleSided": true,
+            "normalTexture": {"index": 0, "scale": -0.5},
+            "occlusionTexture": {"index": 0, "strength": 0.75},
+            "emissiveTexture": {"index": 0}, "emissiveFactor": [1, 1, 1],
+            "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}}});
+    };
+    let report = attempt(&textured).unwrap();
+    assert_eq!(report.index.textures.len(), 1);
+    assert_eq!(
+        report.index.finishes,
+        [Finish {
+            measures: Some(0),
+            normal: Some(0),
+            normal_scale: -0.5,
+            occlusion: Some(0),
+            occlusion_strength: 0.75,
+            emissive: [1.0; 3],
+            emissive_texture: Some(0),
+            ..plain
+        }]
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    let refused = |result: Result<ludus_cook::Report, ludus_cook::Error>| result.unwrap_err().to_string();
+    // A texture of the finish on a mesh with no coordinates to read it at.
+    let why = refused(attempt(&|doc| {
+        textured(doc);
+        doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove("TEXCOORD_0");
+    }));
+    assert!(why.contains("its material has a texture and the mesh has no UVs"), "{why}");
+    let why = refused(attempt(&|doc| {
+        textured(doc);
+        doc["materials"][0]["occlusionTexture"]["texCoord"] = json!(1);
+    }));
+    assert!(why.contains("its occlusion texture uses a second UV set"), "{why}");
+    let why = refused(attempt(&|doc| {
+        textured(doc);
+        doc["materials"][0]["normalTexture"]["scale"] = json!(17);
+    }));
+    assert!(why.contains("its normal texture is scaled past 16"), "{why}");
+    // A texture the file does not have: refused, by the reader or here.
+    assert!(attempt(&|doc| {
+        textured(doc);
+        doc["materials"][0]["normalTexture"]["index"] = json!(3);
+    })
+    .is_err());
+    // Numbers outside glTF's ranges never reach the index as written.
+    for (factor, value) in [("metallicFactor", 5.0), ("roughnessFactor", -2.0)] {
+        match attempt(&|doc| doc["materials"][0]["pbrMetallicRoughness"][factor] = json!(value)) {
+            Ok(report) => {
+                let finish = report.index.finishes[0];
+                assert!((0.0..=1.0).contains(&finish.metallic) && (0.0..=1.0).contains(&finish.roughness), "{finish:?}");
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 fn arm(dir: &Path) -> PathBuf {

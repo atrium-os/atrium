@@ -196,10 +196,12 @@ clean_code(struct rdna2_softc *sc, bool flush)
 }
 
 /*
- * After a clean that did not land, its waves stopped: the dummy page (the
- * fault default and every unmapped entry's target) must still be zero. A
- * cleaner that ran by unflushed entries wrote its counters there; then it
- * is reported and zeroed, so no later unmapped read sees them.
+ * At every handover, after the clean (its ACQUIRE_MEM wrote GL2 back) and
+ * with its waves stopped: the dummy page is zeroed. It is the hubs' fault
+ * default for every context, so a client's access to an unmapped address
+ * reads or writes it: unzeroed, the last owner could leave words there
+ * for the next owner's unmapped reads. A cleaner that ran by unflushed
+ * entries wrote its counters there too. Counted (dummy_dirty) and said.
  */
 static void
 clean_dummy_check(struct rdna2_softc *sc)
@@ -215,6 +217,7 @@ clean_dummy_check(struct rdna2_softc *sc)
 			n++;
 	if (n == 0)
 		return;
+	sc->dummy_dirty++;
 	device_printf(sc->dev, "clean: the dummy page held %u non-zero words "
 	    "(the first two %#x %#x): zeroed\n", n, d[0], d[1]);
 	memset(sc->dummy, 0, PAGE_SIZE);
@@ -378,7 +381,7 @@ rdna2_clean_handover(struct rdna2_softc *sc)
 		device_printf(sc->dev, "clean: the cleaner's queue was not made "
 		    "(%d)\n", err);
 	rdna2_hq_stop(sc, cq);		/* no-op when it was not made */
-	if (err != 0)
+	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) == 0)	/* the control: none */
 		clean_dummy_check(sc);
 	rdna2_hq_free(cq);
 	mtx_lock(&sc->hq_mtx);
