@@ -346,6 +346,36 @@ aperture_canary_sysctl(SYSCTL_HANDLER_ARGS)
 	return (rdna2_gmc_canary(sc, v, sc->canary_mc));
 }
 
+/*
+ * sysctl ctx_end_bad: the live client VMIDs whose context end on the GC
+ * hub is not the one they were made with (after a reset, too); a negative
+ * when none is live, so "0" always means some were checked.
+ */
+static int
+ctx_end_bad_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int bad = 0, live = 0;
+	u_int v;
+
+	sx_xlock(&sc->vm_sx);
+	for (v = 1; v < 16; v++) {
+		if ((sc->vmids_used & (1u << v)) == 0)
+			continue;
+		live++;
+		if (rdna2_hub_ctx_end(sc, v) != sc->vmid_last[v]) {
+			device_printf(sc->dev, "vm: VMID %u ends at %#jx, made "
+			    "with %#jx\n", v, (uintmax_t)rdna2_hub_ctx_end(sc, v),
+			    (uintmax_t)sc->vmid_last[v]);
+			bad++;
+		}
+	}
+	sx_xunlock(&sc->vm_sx);
+	if (live == 0)
+		bad = -1;
+	return (sysctl_handle_int(oidp, &bad, 0, req));
+}
+
 /* sysctl dev.atrium_gpu_amd_rdna2.N.power_sample: write 1, one sample. */
 static int
 power_sample_sysctl(SYSCTL_HANDLER_ARGS)
@@ -596,6 +626,11 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ap_hi", CTLFLAG_RD, &sc->ap_hi, 0,
 	    "the GC hub's system aperture, high MC byte (read back)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ctx_end_bad", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    ctx_end_bad_sysctl, "I",
+	    "live client VMIDs whose context end is not as made (-1: none live)");
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "fb_mc", CTLFLAG_RD, &sc->fb_mc, 0,

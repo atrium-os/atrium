@@ -931,3 +931,17 @@ rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo, uint64_t *hi)
 	*lo = (uint64_t)hr(&h, h.g->sys_low) << 18;
 	*hi = (uint64_t)hr(&h, h.g->sys_high) << 18 | 0x3ffff;
 }
+
+/* VMID `vmid`'s context end on the GC hub, as the register holds it (a
+ * page number; 0 when the hub is not there). */
+uint64_t
+rdna2_hub_ctx_end(struct rdna2_softc *sc, u_int vmid)
+{
+	struct hub h;
+
+	if (vmid == 0 || vmid >= NUM_CTX || !hub_open(sc, true, &h))
+		return (0);
+	return ((uint64_t)hr(&h, h.g->ctx0_end_lo + vmid *
+	    h.g->ctx_addr_distance) | (uint64_t)hr(&h, h.g->ctx0_end_lo +
+	    vmid * h.g->ctx_addr_distance + 1) << 32);
+}

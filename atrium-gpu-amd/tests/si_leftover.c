@@ -54,6 +54,7 @@
  *          reads none of the child's marker;
  *   dummy: case 8, A's store through an unmapped address, then B's
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
+ *   ctxend: the client context end read back, before and after a reset;
  *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
  *          address while B (another owner) holds the cores, B's load;
  *   aperture: canaries in two driver pages; client loads at them, the
@@ -997,6 +998,38 @@ excl_only(const char *mode)
 		check(hits == 0, "dummy 8 A's words through an unmapped address, "
 		    "then B's unmapped load (another owner)", "%ld of 1024 words "
 		    "A's marker, %ld not 0", hits, nz);
+	} else if (strcmp(mode, "ctxend") == 0) {
+		/*
+		 * The client context's end (68 GiB) as the GC hub holds it,
+		 * with a queue live, then again after a GPU reset (sysctl
+		 * recover, as D's) with the same VM live.
+		 */
+		struct timespec t0;
+		struct cl c;
+		long e0, e1, r0, r1 = -1;
+		int one = 1;
+
+		if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			check(0, "ctxend: a queue", "%s", strerror(errno));
+			return (2);
+		}
+		e0 = dev_sysctl("ctx_end_bad");
+		r0 = dev_sysctl("gpu_resets");
+		if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover", NULL, NULL,
+		    &one, sizeof(one)) == 0) {
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+			    ms_since(&t0) < 10000)
+				usleep(10000);
+		}
+		e1 = dev_sysctl("ctx_end_bad");
+		cl_close(&c);
+		printf("RESULT: ctxend: bad VMIDs %ld before, %ld after the reset "
+		    "(gpu_resets %ld -> %ld)\n", e0, e1, r0, r1);
+		check(e0 == 0, "ctxend: every live client VMID ends as made",
+		    "%ld", e0);
+		check(r1 == r0 + 1 && e1 == 0, "ctxend: and still after a GPU "
+		    "reset", "%ld bad, gpu_resets %ld -> %ld", e1, r0, r1);
 	} else if (strcmp(mode, "dummysdma") == 0) {
 		/*
 		 * Case 8b (kenv copy 1 on an APU): A's copy queue lives while
