@@ -97,13 +97,8 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/columen-image.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 export CARGO_TARGET_DIR="${COLUMEN_IMAGE_DIR:-${TMPDIR:-/tmp}/columen-image}"
 cd "$WORK"
-PIN="$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
-[ -n "$PIN" ] || { echo "columen-image: no toolchain is pinned in rust-toolchain.toml" >&2; exit 1; }
-export RUSTUP_TOOLCHAIN="$PIN"
-case "$(rustc --version 2>/dev/null)" in
-    *nightly*) ;;
-    *) echo "columen-image: the pinned toolchain $PIN is not installed with rustup" >&2; exit 1 ;;
-esac
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+columen_toolchain || exit 1
 
 # The first program, which the loader carries beside the kernel and
 # the kernel builds the first cell from. A test or smoke kernel gets

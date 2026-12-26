@@ -93,6 +93,9 @@ pub struct PipelineDesc<'a> {
     /// Where in a vertex its two-float texture coordinate is, for a vertex
     /// stage that reads one at location 1.
     pub uv_offset: Option<u32>,
+    /// Where in a vertex its three-float normal is, for a vertex stage
+    /// that reads one at location 8.
+    pub normal_offset: Option<u32>,
     /// Bytes of per-draw constants the stages read: a multiple of four, and
     /// not zero but for a show pipeline.
     pub draw_constants: u32,

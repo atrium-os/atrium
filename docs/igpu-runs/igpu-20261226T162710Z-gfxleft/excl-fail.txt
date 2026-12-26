@@ -1,0 +1,4 @@
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+PASS: lds-cu excl fail: the next queue (made)
+si_leftover fail: PASS

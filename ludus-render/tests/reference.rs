@@ -331,7 +331,7 @@ fn textured_surfaces_match_the_reference_in_light_and_shadow() {
 
     let first = renderer.render(&snapshot).unwrap();
     // The card's vertices and indices once, and the texture once.
-    assert_eq!(first.uploaded_bytes, 4 * 20 + 2 * 12 + 256 * 256 * 4);
+    assert_eq!(first.uploaded_bytes, 4 * 32 + 2 * 12 + 256 * 256 * 4);
     let mut times = Vec::new();
     let mut frame = first;
     for _ in 0..3 {
@@ -365,7 +365,7 @@ fn textured_surfaces_match_the_reference_in_light_and_shadow() {
     // A scene with another texture, and its own copy of the card, sends
     // both and gives the old ones back.
     let swapped = renderer.render(&other).unwrap();
-    assert_eq!(swapped.uploaded_bytes, 4 * 20 + 2 * 12 + 256 * 256 * 4);
+    assert_eq!(swapped.uploaded_bytes, 4 * 32 + 2 * 12 + 256 * 256 * 4);
     let (compared, wrong, _) = lighting(&swapped, &other);
     assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64);
 }
@@ -552,7 +552,7 @@ fn held_geometry_is_not_sent_again_when_only_placements_change() {
     let first = renderer.render(&snapshot).unwrap();
     // One sphere's worth of bytes for five placements.
     let ball = &snapshot.geometry[0].geometry;
-    let once = (ball.positions.len() * 20 + ball.triangles.len() * 12) as u64;
+    let once = (ball.positions.len() * 32 + ball.triangles.len() * 12) as u64;
     assert_eq!(first.uploaded_bytes, once);
 
     snapshot.geometry[1].world_from_mesh = Some([[0.5, 0., 0., -0.9], [0., 0.5, 0., 0.5], [0., 0., 0.5, 0.6]]);
@@ -825,6 +825,112 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
 }
 
+/// The same scene with every mesh given normals: at each vertex, the way
+/// from the mesh's own origin to it. A ball's are then its true ones, and
+/// a block or an arm is lit as if it were rounded. A mesh placed many
+/// times stays one mesh.
+fn rounded(snapshot: &Snapshot) -> Snapshot {
+    let mut made = std::collections::HashMap::new();
+    let mut out = take(snapshot);
+    for placed in &mut out.geometry {
+        let key = Arc::as_ptr(&placed.geometry) as usize;
+        let source = placed.geometry.clone();
+        placed.geometry = made
+            .entry(key)
+            .or_insert_with(|| {
+                let normals = source
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        let long = p.iter().map(|x| x * x).sum::<f32>().sqrt();
+                        if long > 0.0 { p.map(|x| x / long) } else { [0.0, 0.0, 1.0] }
+                    })
+                    .collect();
+                let mut declared = source.declared.clone();
+                declared.streams |= fresco_3d::HAS_NORMALS;
+                Arc::new(Geometry { declared, normals, ..(*source).clone() })
+            })
+            .clone();
+    }
+    out
+}
+
+#[test]
+fn meshes_with_normals_are_lit_by_them_blended_as_the_reference_lights_them() {
+    let _alone = common::alone();
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let mut balls = scenes().swap_remove(1).1;
+    balls.sun = Some(sun([0.5, 0.7, 0.6]));
+    // Coarse, so that a ball's facets show where it is lit flat.
+    let coarse = sphere(8, 12);
+    for placed in &mut balls.geometry {
+        placed.geometry = coarse.clone();
+    }
+    // Placed plainly and under rows that stretch and shear, as rows of a
+    // batch, and under a pose.
+    let cases = [
+        ("five balls", balls),
+        ("a batch of blocks", crowd(6)),
+        ("two bent arms", arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))])),
+    ];
+    for (name, flat) in cases {
+        let smooth = rounded(&flat);
+        let mut renderer = renderer();
+        let frame = renderer.render(&smooth).unwrap();
+        let (compared, wrong, unlit) = lighting(&frame, &smooth);
+        // The same meshes without normals, to see that the normals are
+        // what lit the first: a renderer that ignored them would draw this.
+        let plain = renderer.render(&flat).unwrap();
+        drop(renderer);
+        let changed = frame
+            .colour
+            .iter()
+            .zip(&plain.colour)
+            .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.05))
+            .count();
+        common::say(&format!(
+            "{name}, by their normals: {compared} px compared, {unlit} not reached by the sun, {wrong} differ, {changed} px unlike the flat mesh's"
+        ));
+        assert!(compared > WIDTH * HEIGHT / 4, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(changed > 2000, "{name}: only {changed} pixels are lit unlike the flat mesh");
+    }
+}
+
+#[test]
+fn a_normal_of_nothing_and_a_placement_squashed_flat_put_nothing_unreal_in_a_frame() {
+    let _alone = common::alone();
+    let mut balls = scenes().swap_remove(1).1;
+    balls.sun = Some(sun([0.5, 0.7, 0.6]));
+    let coarse = sphere(8, 12);
+    // Every normal zero: the mesh says it has normals and gives none.
+    let mut declared = coarse.declared.clone();
+    declared.streams |= fresco_3d::HAS_NORMALS;
+    let none = Arc::new(Geometry { declared, normals: vec![[0.0; 3]; coarse.positions.len()], ..(*coarse).clone() });
+    let flat = Snapshot { geometry: balls.geometry.iter().map(|p| GeometrySurface { geometry: coarse.clone(), ..p.clone() }).collect(), ..take(&balls) };
+    let zeroed = Snapshot { geometry: balls.geometry.iter().map(|p| GeometrySurface { geometry: none.clone(), ..p.clone() }).collect(), ..take(&balls) };
+    // Real normals under rows that squash one axis, then all three, to
+    // almost nothing: the second moves every normal out of range.
+    let mut squashed = rounded(&flat);
+    squashed.geometry[1].world_from_mesh = Some([[0.5, 0., 0., 0.9], [0., 0.5, 0., 0.2], [0., 0., 1e-30, 0.6]]);
+    squashed.geometry[2].world_from_mesh = Some([[1e-12, 0., 0., -1.8], [0., 1e-12, 0., -0.3], [0., 0., 1e-12, -0.5]]);
+    let mut renderer = renderer();
+    let plain = renderer.render(&flat).unwrap();
+    let frame = renderer.render(&zeroed).unwrap();
+    let unlike = frame.colour.iter().zip(&plain.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 1e-4)).count();
+    assert_eq!(unlike, 0, "a mesh whose normals are all zero is not drawn flat");
+    let frame = renderer.render(&squashed).unwrap();
+    drop(renderer);
+    let unreal = frame.colour.iter().flatten().filter(|x| !x.is_finite()).count();
+    assert_eq!(unreal, 0, "a squashed placement put numbers that are not finite in the frame");
+    let reference = shaded_at(&squashed, WIDTH, HEIGHT).unwrap();
+    assert!(reference.iter().flatten().all(|x| x.is_finite()), "the reference's frame has numbers that are not finite");
+    let (compared, wrong, _) = lighting(&frame, &squashed);
+    common::say(&format!("squashed placements: {compared} px compared, {wrong} differ, none unreal"));
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+}
+
 /// A wall and, over it, `side` by `side` small blocks as one batch (node 9),
 /// each with its own turn, height and tint.
 fn crowd(side: u32) -> Snapshot {
@@ -895,7 +1001,7 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
     // The wall, one block and the rows: nothing a row more.
     let wall = &snapshot.geometry[0].geometry;
     let block = &snapshot.geometry[1].geometry;
-    let meshes = ((wall.positions.len() + block.positions.len()) * 20
+    let meshes = ((wall.positions.len() + block.positions.len()) * 32
         + (wall.triangles.len() + block.triangles.len()) * 12) as u64;
     assert_eq!(first.uploaded_bytes, meshes + u64::from(rows) * 52);
     let wrong = disagreements(&first, &reference);
@@ -1037,7 +1143,7 @@ fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
 
     let first = renderer.render(&snapshot).unwrap();
     let wall = &snapshot.geometry[0].geometry;
-    let meshes = ((wall.positions.len() + 8) * 20 + (wall.triangles.len() + 12) * 12) as u64;
+    let meshes = ((wall.positions.len() + 8) * 32 + (wall.triangles.len() + 12) * 12) as u64;
     assert_eq!(first.uploaded_bytes, meshes + 10_000 * 52, "one crate's mesh and 52 bytes a crate");
     let mut times = Vec::new();
     let mut frame = first;
@@ -1188,7 +1294,7 @@ fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
     // for both arms.
     let rest = arms(&arm, &wall, bent(0., 0.));
     let first = renderer.render(&rest).unwrap();
-    let meshes = (wall.positions.len() * 20 + arm.positions.len() * 28 + (wall.triangles.len() + arm.triangles.len()) * 12) as u64;
+    let meshes = (wall.positions.len() * 32 + arm.positions.len() * 40 + (wall.triangles.len() + arm.triangles.len()) * 12) as u64;
     assert_eq!(first.uploaded_bytes, meshes + 3 * 48);
     compare("an arm at rest", &first, &rest);
     assert_eq!(renderer.render(&rest).unwrap().uploaded_bytes, 0);

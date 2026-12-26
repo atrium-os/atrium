@@ -1,0 +1,13 @@
+PASS: lds-cu excl hang: a handover whose clean hangs (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: counted as a driver fault (clean_faults 1, want 1)
+PASS: lds-cu excl hang: reset, still owed a clean, the device lives (clean_reset 0, clean_owed 1, gpu_dead 0 after 0 ms)
+PASS: lds-cu excl hang: a handover whose clean hangs (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: counted as a driver fault (clean_faults 2, want 2)
+PASS: lds-cu excl hang: reset, still owed a clean, the device lives (clean_reset 0, clean_owed 1, gpu_dead 0 after 0 ms)
+PASS: lds-cu excl hang: a handover whose clean hangs (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: counted as a driver fault (clean_faults 3, want 3)
+PASS: lds-cu excl hang: reset, still owed a clean, the device lives (clean_reset 0, clean_owed 1, gpu_dead 0 after 0 ms)
+PASS: lds-cu excl hang: 3 faults in 60 s, none tried (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: refused at once (clean_faults 3, 1 ms)
+PASS: lds-cu excl hang: after the window, a clean lands before the queue is let in (made 61 s after the first fault, cleans 0 -> 1, clean_owed 0)
+si_leftover hang: PASS

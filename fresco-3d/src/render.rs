@@ -45,6 +45,55 @@ struct Triangle {
     placement: u32,
     /// Texture coordinates at `a`, `a + e1` and `a + e2`; zero without any.
     uv: [[f32; 2]; 3],
+    /// The mesh's normals at those corners, in world space; zeros for a
+    /// mesh that gives none.
+    normals: [V; 3],
+}
+
+/// How far along `e1` and `e2` of `tri` the point `p` on it lies, or
+/// `None` for a triangle with no area.
+fn within(tri: &Triangle, p: V) -> Option<(f32, f32)> {
+    let v = sub(p, tri.a);
+    let (d00, d01, d11) = (dot(tri.e1, tri.e1), dot(tri.e1, tri.e2), dot(tri.e2, tri.e2));
+    let (d20, d21) = (dot(v, tri.e1), dot(v, tri.e2));
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-30 {
+        return None;
+    }
+    Some(((d11 * d20 - d01 * d21) / denom, (d00 * d21 - d01 * d20) / denom))
+}
+
+/// The normal a surface is lit by at `p` on `tri`, given the triangle's
+/// own normal `facing` already turned to the eye: the mesh's normals
+/// blended between the corners and brought to length one, turned to the
+/// side `facing` is on; `facing` itself where the mesh gives none. This
+/// is the rule a renderer's fragment stage follows.
+fn lit_normal(tri: &Triangle, p: V, facing: V) -> V {
+    let Some((b1, b2)) = within(tri, p) else { return facing };
+    let [n0, n1, n2] = tri.normals;
+    let n = add(n0, add(scale(sub(n1, n0), b1), scale(sub(n2, n0), b2)));
+    // Normals of length one blend to something between a half and one
+    // wherever they mean a direction; anything else, and anything not
+    // finite, is no normal.
+    let long = dot(n, n).sqrt();
+    if !(long > 0.5 && long < 2.0) {
+        return facing;
+    }
+    let n = scale(n, 1. / long);
+    if dot(n, facing) < 0. { scale(n, -1.) } else { n }
+}
+
+/// The lengths between which a moved normal is still a direction; outside
+/// them, and where it is not finite, the vertex has no normal.
+pub const MOVED_NORMAL: (f32, f32) = (1e-18, 1e18);
+
+/// A mesh normal moved by three rows as a normal is: by the cofactors of
+/// the rows' turning and scaling part, so that it stays square to the
+/// surface under any scaling. Not brought to length one.
+pub fn moved_normal(rows: &[[f32; 4]; 3], n: V) -> V {
+    let column = |k: usize| [rows[0][k], rows[1][k], rows[2][k]];
+    let (c0, c1, c2) = (column(0), column(1), column(2));
+    add(scale(cross(c1, c2), n[0]), add(scale(cross(c2, c0), n[1]), scale(cross(c0, c1), n[2])))
 }
 
 /// The reflectance of `tri` at the point `p` on it: its own, times its
@@ -61,14 +110,7 @@ fn placed<'a>(snapshot: &'a Snapshot, tri: &Triangle) -> Option<&'a crate::Geome
 /// The reflectance of `tri` at `p`, and the texture coordinates there
 /// (zero for a triangle with none).
 fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
-    let v = sub(p, tri.a);
-    let (d00, d01, d11) = (dot(tri.e1, tri.e1), dot(tri.e1, tri.e2), dot(tri.e2, tri.e2));
-    let (d20, d21) = (dot(v, tri.e1), dot(v, tri.e2));
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() < 1e-30 {
-        return (tri.r, [0.; 2]);
-    }
-    let (b1, b2) = ((d11 * d20 - d01 * d21) / denom, (d00 * d21 - d01 * d20) / denom);
+    let Some((b1, b2)) = within(tri, p) else { return (tri.r, [0.; 2]) };
     let [uv0, uv1, uv2] = tri.uv;
     let uv = [
         uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
@@ -86,7 +128,9 @@ fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
 pub struct SurfaceInputs {
     /// The material's colour times its texture's there.
     pub base: [f32; 3],
-    /// The triangle's normal, turned to face the eye, length one.
+    /// The normal the surface is lit by, length one: the mesh's own,
+    /// blended, on the eye's side of the triangle; the triangle's where
+    /// the mesh gives none.
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     /// The light arriving: the environment's, and the sun's where it
@@ -286,12 +330,13 @@ pub(super) fn frame(snapshot: &Snapshot) -> Result<Vec<[f32; 4]>, &'static str> 
 /// Largest view edge the reference renderer accepts.
 pub const MAX_EXTENT: usize = 4096;
 
-/// What the sun adds at `o` on a diffuse surface facing `n`, before the
-/// surface's reflectance: irradiance by the cosine over pi, or nothing in
-/// shadow or facing away.
-fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V) -> V {
+/// What the sun adds at `o` on a diffuse surface lit by the normal `n`
+/// on a triangle facing `facing`, before the surface's reflectance:
+/// irradiance by the cosine over pi, or nothing in shadow, or where the
+/// sun is behind the triangle or behind `n`.
+fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
     let cos = dot(n, sun.direction);
-    if cos <= 0. || accel.nearest(o, sun.direction).is_some() {
+    if cos <= 0. || dot(facing, sun.direction) <= 0. || accel.nearest(o, sun.direction).is_some() {
         return [0.; 3];
     }
     scale(sun.irradiance, cos / std::f32::consts::PI)
@@ -299,8 +344,10 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V) -> V {
 
 /// The lighting a real-time renderer is checked against, through the centre
 /// of each pixel: the surface's reflectance times the environment with
-/// nothing in the way, plus the sun with its exact shadow. Flat shading from
-/// the triangle's own normal, turned to face the eye. No light bounces.
+/// nothing in the way, plus the sun with its exact shadow. A surface is
+/// lit by its mesh's normals, blended across each triangle, and by the
+/// triangle's own where the mesh gives none; both on the eye's side. No
+/// light bounces.
 /// Then the scene's particles, each emitter's in the order they are drawn,
 /// where nothing opaque is nearer along the pixel's ray.
 ///
@@ -348,12 +395,13 @@ pub fn shaded_as(
             let mut colour = match hit {
                 None => env,
                 Some((tri, t)) => {
-                    let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
+                    let facing = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
                     let at = add(c.origin, scale(dir, t));
-                    let o = add(at, scale(n, 0.0002));
+                    let o = add(at, scale(facing, 0.0002));
+                    let n = lit_normal(tri, at, facing);
                     let mut light = env;
                     if let Some(sun) = &snapshot.sun {
-                        light = add(light, sunlight(&accel, sun, o, n));
+                        light = add(light, sunlight(&accel, sun, o, n, facing));
                     }
                     let (base, uv) = base_at(snapshot, tri, at);
                     match placed(snapshot, tri).and_then(|placed| placed.stage.as_ref()) {
@@ -415,6 +463,7 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
                 r: s.reflectance,
                 placement,
                 uv: [[0.; 2]; 3],
+                normals: [[0.; 3]; 3],
             });
         }
     }
@@ -432,12 +481,29 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
                 None => [x, y, z],
             })
         };
+        // The mesh's normal at a vertex, where the placement puts it: a
+        // pose first, then the placement's rows, each as a normal moves.
+        let normal = |i: u32| -> Option<V> {
+            let n = match &placed.pose {
+                Some((_, pose)) => g.posed_normal(i as usize, &pose.joints)?,
+                None => *g.normals.get(i as usize)?,
+            };
+            let n = match &placed.world_from_mesh {
+                Some(rows) => moved_normal(rows, n),
+                None => n,
+            };
+            // No normal where the rows flatten it to nothing or carry
+            // it out of range.
+            let long = dot(n, n).sqrt();
+            (long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1).then(|| scale(n, 1. / long))
+        };
         for idx in &g.triangles {
             let (Some(a), Some(b), Some(c)) = (at(idx[0]), at(idx[1]), at(idx[2])) else {
                 return Err("invalid");
             };
             let (e1, e2) = (sub(b, a), sub(c, a));
             let uv = idx.map(|i| g.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
+            let normals = idx.map(|i| normal(i).unwrap_or([0.; 3]));
             tris.push(Triangle {
                 a,
                 e1,
@@ -446,6 +512,7 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
                 r: placed.surface.reflectance,
                 placement,
                 uv,
+                normals,
             });
         }
     }
@@ -525,7 +592,7 @@ pub fn frame_at(
                 o = add(at, scale(n, 0.0002));
                 throughput = mul(throughput, reflectance(snapshot, tri, at));
                 if let Some(sun) = &snapshot.sun {
-                    total = add(total, mul(throughput, sunlight(&accel, sun, o, n)));
+                    total = add(total, mul(throughput, sunlight(&accel, sun, o, n, n)));
                 }
                 // Wrapping keeps the sequence defined for views past 8 million pixels.
                 let key = (pixel as u32)
@@ -551,7 +618,7 @@ mod tests {
 
     fn triangle(a: V, b: V, c: V) -> Triangle {
         let (e1, e2) = (sub(b, a), sub(c, a));
-        Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: [0.5; 3], placement: 0, uv: [[0.; 2]; 3] }
+        Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: [0.5; 3], placement: 0, uv: [[0.; 2]; 3], normals: [[0.; 3]; 3] }
     }
 
     /// `count` small triangles scattered through a 10 m cube, some of them

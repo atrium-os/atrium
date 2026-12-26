@@ -267,7 +267,7 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	struct timeval t0, t1;
 	bool sdma_was;
 	u_int i, recent = 0, queues = 0;
-	bool charged;
+	bool charged, driver;
 	int err, err2, ms;
 
 	/*
@@ -296,8 +296,11 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	sc->culprits_more = false;
 	sc->sdma_charged = sc->sdma_anon = false;
 	sc->recover_anon = false;
+	/* A failed clean's reset: bounded by RDNA2_CLEAN_FAULTS_MAX instead. */
+	driver = sc->recover_driver;
+	sc->recover_driver = false;
 	mtx_unlock(&sc->hq_mtx);
-	for (i = 0; !charged && i < nitems(sc->reset_ticks); i++)
+	for (i = 0; !charged && !driver && i < nitems(sc->reset_ticks); i++)
 		if (sc->reset_ticks[i] != 0 &&
 		    ticks - sc->reset_ticks[i] < RECOVER_WINDOW_S * hz)
 			recent++;
@@ -365,7 +368,7 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	else
 		atomic_add_rel_int(&sc->gpu_resets_ok, 1);
 	sc->gpu_resets++;
-	if (!charged) {
+	if (!charged && !driver) {
 		for (i = nitems(sc->reset_ticks) - 1; i > 0; i--)
 			sc->reset_ticks[i] = sc->reset_ticks[i - 1];
 		sc->reset_ticks[0] = ticks != 0 ? ticks : 1;

@@ -1225,6 +1225,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         serial,
         "columen: IMAGE FOR A MACHINE WITHOUT AN IOMMU, an emulator's"
     );
+    let _ = writeln!(serial, "columen: built by {}", env!("COLUMEN_BUILT_BY"));
     let booted = match columen_kernel::boot(&mut machine, &mut serial, handover) {
         Ok(booted) => booted,
         Err(_) => {

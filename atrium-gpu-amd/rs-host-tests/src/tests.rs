@@ -1095,3 +1095,32 @@ fn gfx10_plan_types_and_regions() {
     // A v2 (RDNA4) CP file is refused for a GC 10.3 plan.
     assert!(matches!(gfx10_plan(Gfx10File::Pfp, &fw_file(2, 0, &[0; 7], 8), &mut out), Err(FwError::UnknownVersion { .. })));
 }
+
+#[test]
+fn gc_info_from_silicon() {
+    // gfx1036 (Ryzen 9 9900X iGPU): one SE, one SA, one WGP, 1024 VGPRs a
+    // lane, 16 waves a SIMD, 64 KiB of LDS a CU: the shape the cleaner fills.
+    let d = Discovery::parse(include_bytes!("../data/gfx1036-discovery.bin")).unwrap();
+    let g = d.gc_info().unwrap().unwrap();
+    assert_eq!(
+        (g.num_se, g.num_sa_per_se, g.num_wgp0_per_sa, g.num_wgp1_per_sa),
+        (1, 1, 1, 0)
+    );
+    assert_eq!((g.num_gprs, g.wave_size, g.max_waves_per_simd, g.lds_size_kib), (1024, 32, 16, 64));
+    // The R9700 (Navi48): 4 SEs of 2 SAs of 4 WGPs.
+    let d = Discovery::parse(include_bytes!("../data/r9700-discovery.bin")).unwrap();
+    let g = d.gc_info().unwrap().unwrap();
+    assert_eq!((g.num_se, g.num_sa_per_se, g.num_wgp0_per_sa), (4, 2, 4));
+    assert_eq!((g.max_waves_per_simd, g.lds_size_kib), (16, 64));
+}
+
+#[test]
+fn gc_info_refuses_a_bad_table() {
+    let mut b = include_bytes!("../data/gfx1036-discovery.bin").to_vec();
+    b[0x31c + 12] ^= 1; // a GC word: the table's checksum no longer holds
+    let size = u16::from_le_bytes([b[10], b[11]]) as usize;
+    let sum = checksum(&b[10..size]).to_le_bytes(); // the binary's still does
+    b[8..10].copy_from_slice(&sum);
+    let d = Discovery::parse(&b).unwrap();
+    assert_eq!(d.gc_info(), Err(DiscoveryError::BadGcTable));
+}

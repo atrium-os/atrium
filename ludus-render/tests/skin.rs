@@ -125,7 +125,7 @@ struct Rig {
     shadow_skin: PipelineId,
     target: TargetId,
     ground: (BufferId, BufferId),
-    /// The strip with its skin, 28 bytes a vertex.
+    /// The strip with its skin, 40 bytes a vertex.
     strip: BufferId,
     strip_indices: BufferId,
 }
@@ -136,16 +136,18 @@ impl Rig {
         common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, skin: bool| {
+            let vertex_name = vertex;
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
             device
                 .create_pipeline(&PipelineDesc {
                     vertex: &vertex,
                     fragment: fragment.as_deref(),
-                    vertex_stride: if skin { 28 } else { 20 },
+                    vertex_stride: if skin { 40 } else { 32 },
                     uv_offset: fragment.is_some().then_some(12),
+                    normal_offset: (fragment.is_some() && vertex_name.starts_with("scene")).then_some(20),
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows: false,
-                    skin: skin.then_some(20),
+                    skin: skin.then_some(32),
                     blend: None,
                     own: false,
                     show: false,
@@ -158,13 +160,13 @@ impl Rig {
         let shadow_skin = pipeline("shadow.skin.vert", None, true);
         let target = device.create_shadow_target(1024).unwrap();
         let corners = [[-0.5f32, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
-        let vertices = floats(corners.iter().flat_map(|c| [c[0], c[1], 0.0, c[0] + 0.5, c[1] + 0.5]));
+        let vertices = floats(corners.iter().flat_map(|c| [c[0], c[1], 0.0, c[0] + 0.5, c[1] + 0.5, 0.0, 0.0, 0.0]));
         let vertices = device.create_buffer(BufferUse::Vertex, &vertices).unwrap();
         let indices: Vec<u8> = [0u32, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
         let indices = device.create_buffer(BufferUse::Index, &indices).unwrap();
         let mut bytes = Vec::new();
         for (at, held) in strip() {
-            bytes.extend(floats([at[0], at[1], at[2], 0.0, 0.0]));
+            bytes.extend(floats([at[0], at[1], at[2], 0.0, 0.0, 0.0, 0.0, 0.0]));
             // The first two joints, by weights that sum to 255.
             bytes.extend_from_slice(&[0, 1, 0, 0, 255 - held, held, 0, 0]);
         }
@@ -224,7 +226,7 @@ impl Rig {
             .into_iter()
             .flat_map(|(at, held)| {
                 let p = skinned(at, held, joints);
-                floats([p[0], p[1], p[2], 0.0, 0.0])
+                floats([p[0], p[1], p[2], 0.0, 0.0, 0.0, 0.0, 0.0])
             })
             .collect();
         let vertices = self.device.create_buffer(BufferUse::Vertex, &bytes).unwrap();
@@ -356,8 +358,9 @@ fn joints_are_refused_where_they_do_not_fit() {
     let desc = |rows, skin| PipelineDesc {
         vertex: &vertex,
         fragment: None,
-        vertex_stride: 28,
+        vertex_stride: 40,
         uv_offset: None,
+        normal_offset: None,
         draw_constants: 64,
         rows,
         skin,
@@ -365,8 +368,8 @@ fn joints_are_refused_where_they_do_not_fit() {
         own: false,
         show: false,
     };
-    assert!(rig.device.create_pipeline(&desc(true, Some(20))).is_err());
-    assert!(rig.device.create_pipeline(&desc(false, Some(21))).is_err());
+    assert!(rig.device.create_pipeline(&desc(true, Some(32))).is_err());
+    assert!(rig.device.create_pipeline(&desc(false, Some(33))).is_err());
     assert!(rig.device.create_pipeline(&desc(false, Some(u32::MAX))).is_err());
-    assert!(rig.device.create_pipeline(&desc(false, Some(20))).is_ok());
+    assert!(rig.device.create_pipeline(&desc(false, Some(32))).is_ok());
 }

@@ -25,7 +25,9 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 219
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+columen_toolchain || gate_abort "the pinned toolchain cannot be used"
+gate_begin columen-smoke 220
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -138,6 +140,11 @@ check "the run ended through the kernel's exit port, booted" 33 "$code"
 check "the loader ran" 1 "$(has '^columen-boot: loading the kernel')"
 check "the loader left the firmware" 1 "$(has '^columen-boot: leaving the firmware')"
 check "the kernel was entered" 1 "$(has '^columen: kernel entered')"
+# The image says which compiler built it, and it is the one the tree
+# pins (review finding C-K-1: two machines once booted different
+# builds of one commit).
+check "the kernel was built by the pinned compiler: $COLUMEN_RUSTC" 1 \
+    "$(grep -a -c -F -- "columen: built by $COLUMEN_RUSTC" "$RUN/serial.log" || true)"
 check "the control registers were set and read back" 1 "$(has '^columen: processor ok, control registers set and read back')"
 check "the loader's addresses were unmapped and the kernel ran on" 1 "$(has '^columen: lower half unmapped')"
 check "the firmware's tables list the processors the machine has" 1 \

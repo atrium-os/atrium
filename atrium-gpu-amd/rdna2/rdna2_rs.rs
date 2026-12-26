@@ -35,6 +35,25 @@ pub unsafe extern "C" fn atrium_rdna2_discovery_parse(
     ipinfo::fill(b, o)
 }
 
+/// The GC table of the discovery binary into `out`: 0, or a negative code.
+///
+/// # Safety
+/// `bin` points to `len` readable bytes; `out` is a writable
+/// `struct rdna2_gc_info` (same layout as `discovery::GcInfo`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atrium_rdna2_gc_info(
+    bin: *const u8,
+    len: usize,
+    out: *mut discovery::GcInfo,
+) -> i32 {
+    if bin.is_null() || out.is_null() {
+        return ipinfo::E_TRUNCATED;
+    }
+    // SAFETY: per the contract above.
+    let (b, o) = unsafe { (core::slice::from_raw_parts(bin, len), &mut *out) };
+    ipinfo::fill_gc(b, o)
+}
+
 #[allow(dead_code)]
 #[path = "../rs/fw.rs"]
 pub mod fw;

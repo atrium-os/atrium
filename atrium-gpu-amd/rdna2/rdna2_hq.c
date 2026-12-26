@@ -488,6 +488,23 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 }
 
 /*
+ * The address the queue's fences are written to and the last fence's
+ * number, for another queue to wait on; false when it is not live.
+ * hq_mtx held.
+ */
+bool
+rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
+    uint32_t *seq)
+{
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (q == NULL || !q->live)
+		return (false);
+	*va = hq_gart(q, HQ_WB) + WB_FENCE;
+	*seq = q->seq;
+	return (true);
+}
+
+/*
  * Queue `n` dwords and a fence after them; *seq gets the fence's number.
  * ENOSPC when the ring has no room (the caller waits on an earlier fence).
  */
@@ -498,16 +515,23 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	volatile uint32_t *wb = hq_wb(q);
 	u_int used;
 
-	if (!q->live)
-		return (EIO);	/* stopped, or lost to a GPU reset */
-	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
-	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW)
-		return (ENOSPC);
-	/* hq_mtx: rdna2_hq_idle sees wptr, seq and polling agree. */
+	/*
+	 * hq_mtx: rdna2_hq_idle sees wptr, seq and polling agree, and two
+	 * clients of the shared graphics ring check room and write in turn.
+	 */
 	mtx_lock(&sc->hq_mtx);
+	if (!q->live) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EIO);	/* stopped, or lost to a GPU reset */
+	}
+	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENOSPC);
+	}
 	hq_put(sc, q, dw, n);
-	mtx_unlock(&sc->hq_mtx);
 	*seq = q->seq;
+	mtx_unlock(&sc->hq_mtx);
 	return (0);
 }
 
@@ -600,6 +624,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
+	sc->clean_reset = false;	/* reset: a handover may clean again */
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;
@@ -677,6 +702,20 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		if (err2 != 0)
 			hq_mark_bad(sc, q, "would not reset", true);
 		else {
+			/*
+			 * What had not landed never runs: a dead range, so
+			 * other clients of a shared ring see EIO, not done.
+			 * A range already dead is widened, never dropped
+			 * (work between that lands as failed, not done).
+			 */
+			uint32_t fence = hq_wb(q)[WB_FENCE / 4];
+
+			if ((int32_t)(q->seq - fence) > 0) {
+				if (!q->dead)
+					q->dead_lo = fence + 1;
+				q->dead = true;
+				q->dead_hi = q->seq;
+			}
 			hq_wb(q)[WB_FENCE / 4] = q->seq;
 			err2 = gq_program(sc, q);
 		}
@@ -752,6 +791,17 @@ out:
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
 	q->live = false;
+	mtx_unlock(&sc->hq_mtx);
+}
+
+/* Kill VMID `vmid`'s waves (a virtual queue's hung or closing work). */
+void
+rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid)
+{
+	mtx_lock(&sc->hq_mtx);
+	(void)rdna2_rlc_safe_mode(sc, true);
+	sq_kill_vmid(sc, vmid);
+	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
 }
 

@@ -68,12 +68,14 @@ impl Rig {
         common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, constants, rows, blend, show| {
+            let vertex_name = vertex;
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
             device.create_pipeline(&PipelineDesc {
                 vertex: &vertex,
                 fragment: fragment.as_deref(),
-                vertex_stride: 20,
+                vertex_stride: 32,
                 uv_offset: fragment.is_some().then_some(12),
+                normal_offset: (fragment.is_some() && vertex_name.starts_with("scene")).then_some(20),
                 draw_constants: constants,
                 rows,
                 skin: None,
@@ -95,7 +97,7 @@ impl Rig {
         assert!(pipeline("particle.vert", Some("particle.frag"), 0, true, Some(Blend::Add), false).is_err());
         let target = device.create_shadow_target(64).unwrap();
         let mut mesh = |corners: &[[f32; 4]], indices: &[u32]| {
-            let vertices = floats(corners.iter().flat_map(|c| [c[0], c[1], 0.0, c[2], c[3]]));
+            let vertices = floats(corners.iter().flat_map(|c| [c[0], c[1], 0.0, c[2], c[3], 0.0, 0.0, 0.0]));
             let indices: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             (
                 device.create_buffer(BufferUse::Vertex, &vertices).unwrap(),
