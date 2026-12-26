@@ -88,6 +88,7 @@ fn interpreter_image_fetch_at_one_zero() {
         data: pixels, width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
         sampler: SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Nearest as u32,
             min_filter: FilterMode::Nearest as u32,
             wrap_s: WrapMode::ClampToEdge as u32,

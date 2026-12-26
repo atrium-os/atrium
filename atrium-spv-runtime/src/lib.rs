@@ -267,6 +267,10 @@ pub struct SamplerDesc {
     pub min_lod: f32,
     /// `VkSamplerCreateInfo::maxLod` (`VK_LOD_CLAMP_NONE` is 1000.0).
     pub max_lod: f32,
+    /// `VkSamplerCreateInfo::mipmapMode`: non-zero (LINEAR) blends the
+    /// two levels an explicit LOD lies between by its fraction; 0
+    /// (NEAREST) reads the nearest level.
+    pub mip_linear: u32,
 }
 
 /// The sampler's LOD clamp (Vulkan "LOD operation": `clamp(lambda, minLod,
@@ -952,20 +956,43 @@ pub unsafe extern "C" fn atrium_tex_sample_2d(
 }
 
 /// Resolve a `(base TexDesc, lod)` pair to the descriptor
-/// that holds the texel data for that mip level.  Falls
-/// back to the base descriptor when `lod` is out of range
-/// (or `mip_descs` is null), keeping behaviour well-defined
-/// for single-mip bindings.
+/// that holds the texel data for that mip level.  A `lod`
+/// past the last level reads the last level (Vulkan clamps
+/// the level to `levelCount - 1`); a single-mip binding (or
+/// null `mip_descs`) always reads the base descriptor.
 #[inline]
 unsafe fn pick_tex_mip<'a>(tex: &'a TexDesc, lod: i32) -> &'a TexDesc {
     if lod <= 0 || tex.mip_count <= 1 || tex.mip_descs.is_null() {
         return tex;
     }
-    let l = lod as u32;
-    if l >= tex.mip_count {
-        return tex;
-    }
+    let l = (lod as u32).min(tex.mip_count - 1);
+    // SAFETY: `mip_descs` holds `mip_count` descriptors (TexDesc's
+    // contract) and `l < mip_count`.
     &*tex.mip_descs.add(l as usize)
+}
+
+/// A read at an explicit LOD: the sampler's clamp, then the nearest level
+/// (NEAREST), or the two levels the LOD lies between blended by its
+/// fraction (LINEAR; a LOD at or past the last level reads the last).
+/// `read` samples one level.
+///
+/// # Safety
+/// `tex` as for [`pick_tex_mip`].
+unsafe fn read_at_lod(tex: &TexDesc, s: &SamplerDesc, lod: f32,
+                      read: impl Fn(&TexDesc) -> [f32; 4]) -> [f32; 4] {
+    let l = clamp_lod(s, lod);
+    if s.mip_linear == 0 || !(l > 0.0) || tex.mip_count <= 1 || tex.mip_descs.is_null() {
+        return read(pick_tex_mip(tex, l.round() as i32));
+    }
+    let l = l.min((tex.mip_count - 1) as f32);
+    let low = l.floor();
+    let part = l - low;
+    let a = read(pick_tex_mip(tex, low as i32));
+    if part <= 0.0 {
+        return a;
+    }
+    let b = read(pick_tex_mip(tex, low as i32 + 1));
+    std::array::from_fn(|k| a[k] * (1.0 - part) + b[k] * part)
 }
 
 /// Fetch a single texel by integer coordinates (no
@@ -1057,15 +1084,16 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_array_lod(
     u: f32, v: f32, layer: f32, lod: f32,
     out_rgba: *mut f32,
 ) {
-    let mip = pick_tex_mip(&*tex, clamp_lod(&*samp, lod).round() as i32);
-    let layers = mip.depth.max(1);
-    let l_idx = (layer.round() as i32)
-        .clamp(0, (layers as i32) - 1) as u32;
-    let slice_off = (l_idx as usize) * (mip.slice_bytes as usize);
-    let mut t = *mip;
-    t.data = mip.data.add(slice_off);
     let s = &*samp;
-    let rgba = sample_2d_impl(&t, s, u, v);
+    let rgba = read_at_lod(&*tex, s, lod, |mip| {
+        let layers = mip.depth.max(1);
+        let l_idx = (layer.round() as i32)
+            .clamp(0, (layers as i32) - 1) as u32;
+        let slice_off = (l_idx as usize) * (mip.slice_bytes as usize);
+        let mut t = *mip;
+        t.data = mip.data.add(slice_off);
+        sample_2d_impl(&t, s, u, v)
+    });
     let out = std::slice::from_raw_parts_mut(out_rgba, 4);
     out.copy_from_slice(&rgba);
 }
@@ -1084,21 +1112,22 @@ pub unsafe extern "C" fn atrium_tex_sample_cube_lod(
     x: f32, y: f32, z: f32, lod: f32,
     out_rgba: *mut f32,
 ) {
-    let mip = pick_tex_mip(&*tex, clamp_lod(&*samp, lod).round() as i32);
-    let ax = x.abs(); let ay = y.abs(); let az = z.abs();
-    let (face, sc, tc, ma) = if ax >= ay && ax >= az {
-        if x >= 0.0 { (0u32, -z, -y, ax) } else { (1u32, z, -y, ax) }
-    } else if ay >= az {
-        if y >= 0.0 { (2u32, x, z, ay) } else { (3u32, x, -z, ay) }
-    } else if z >= 0.0 { (4u32, x, -y, az) } else { (5u32, -x, -y, az) };
-    let inv_ma = if ma == 0.0 { 0.0 } else { 1.0 / ma };
-    let u = 0.5 * (sc * inv_ma + 1.0);
-    let v = 0.5 * (tc * inv_ma + 1.0);
-    let slice_off = (face as usize) * (mip.slice_bytes as usize);
-    let mut face_tex = *mip;
-    face_tex.data = mip.data.add(slice_off);
     let s = &*samp;
-    let rgba = sample_2d_impl(&face_tex, s, u, v);
+    let rgba = read_at_lod(&*tex, s, lod, |mip| {
+        let ax = x.abs(); let ay = y.abs(); let az = z.abs();
+        let (face, sc, tc, ma) = if ax >= ay && ax >= az {
+            if x >= 0.0 { (0u32, -z, -y, ax) } else { (1u32, z, -y, ax) }
+        } else if ay >= az {
+            if y >= 0.0 { (2u32, x, z, ay) } else { (3u32, x, -z, ay) }
+        } else if z >= 0.0 { (4u32, x, -y, az) } else { (5u32, -x, -y, az) };
+        let inv_ma = if ma == 0.0 { 0.0 } else { 1.0 / ma };
+        let u = 0.5 * (sc * inv_ma + 1.0);
+        let v = 0.5 * (tc * inv_ma + 1.0);
+        let slice_off = (face as usize) * (mip.slice_bytes as usize);
+        let mut face_tex = *mip;
+        face_tex.data = mip.data.add(slice_off);
+        sample_2d_impl(&face_tex, s, u, v)
+    });
     let out = std::slice::from_raw_parts_mut(out_rgba, 4);
     out.copy_from_slice(&rgba);
 }
@@ -1202,12 +1231,8 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_lod(
     u: f32, v: f32, lod: f32,
     out_rgba: *mut f32,
 ) {
-    // Round-to-nearest int LOD for mip selection (single-
-    // level fallback when out of range).
-    let lod_i = clamp_lod(&*samp, lod).round() as i32;
-    let t = pick_tex_mip(&*tex, lod_i);
     let s = &*samp;
-    let rgba = sample_2d_impl(t, s, u, v);
+    let rgba = read_at_lod(&*tex, s, lod, |t| sample_2d_impl(t, s, u, v));
     let out = std::slice::from_raw_parts_mut(out_rgba, 4);
     out.copy_from_slice(&rgba);
 }
@@ -2005,6 +2030,7 @@ mod tests {
     fn nearest_sample_at_centre_is_exact_texel() {
         let (_pixels, desc) = checker();
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Nearest as u32,
             min_filter: FilterMode::Nearest as u32,
             wrap_s: WrapMode::ClampToEdge as u32,
@@ -2025,6 +2051,7 @@ compare_enable: 0, compare_op: 0,
     fn bilinear_at_geometric_centre_averages_four() {
         let (_pixels, desc) = checker();
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Linear as u32,
             min_filter: FilterMode::Linear as u32,
             wrap_s: WrapMode::ClampToEdge as u32,
@@ -2139,6 +2166,7 @@ compare_enable: 0, compare_op: 0,
             depth: 1, slice_bytes: 0,
         };
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Nearest as u32,
             min_filter: FilterMode::Nearest as u32,
             wrap_s: WrapMode::ClampToEdge as u32,
@@ -2187,6 +2215,7 @@ compare_enable: 0, compare_op: 0,
             depth: 6, slice_bytes: 4,
         };
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Nearest as u32,
             min_filter: FilterMode::Nearest as u32,
             wrap_s: WrapMode::ClampToEdge as u32,
@@ -2249,6 +2278,7 @@ compare_enable: 0, compare_op: 0,
             mip_descs: mip_array.as_ptr(),
         };
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Nearest as u32,
             min_filter: FilterMode::Nearest as u32,
             wrap_s: WrapMode::ClampToEdge as u32,
@@ -2275,8 +2305,25 @@ compare_enable: 0, compare_op: 0,
                 &base as *const _, &samp as *const _,
                 0.5, 0.5, 5.0, out_oob.as_mut_ptr());
         }
-        assert_eq!(out_oob, [1.0, 0.0, 0.0, 1.0],
-            "out-of-range LOD falls back to base (red)");
+        assert_eq!(out_oob, [0.0, 0.0, 1.0, 1.0],
+            "a LOD past the last level reads the last level (blue)");
+        // LINEAR between levels blends the two by the LOD's fraction;
+        // NEAREST takes the nearer, and both stop at the last level.
+        let blended = SamplerDesc { mip_linear: 1, ..samp };
+        for (lod, nearest, linear) in [
+            (0.25, [1.0, 0.0, 0.0, 1.0], [0.75, 0.0, 0.25, 1.0]),
+            (0.75, [0.0, 0.0, 1.0, 1.0], [0.25, 0.0, 0.75, 1.0]),
+            (-1.0, [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            (7.5, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
+        ] {
+            let (mut n, mut l) = ([0.0f32; 4], [0.0f32; 4]);
+            unsafe {
+                atrium_tex_sample_2d_lod(&base, &samp, 0.5, 0.5, lod, n.as_mut_ptr());
+                atrium_tex_sample_2d_lod(&base, &blended, 0.5, 0.5, lod, l.as_mut_ptr());
+            }
+            assert_eq!(n, nearest, "NEAREST at LOD {lod}");
+            assert_eq!(l, linear, "LINEAR at LOD {lod}");
+        }
         // The sampler clamps the LOD first, as Vulkan does: max_lod 0
         // pins an explicit LOD 1 to level 0.
         let pinned = SamplerDesc { max_lod: 0.0, ..samp };
@@ -2321,6 +2368,7 @@ compare_enable: 0, compare_op: 0,
         let mut tex_b = tex_a;
         tex_b.width = 99; // make the descriptors distinguishable
         let samp_a = SamplerDesc {
+            mip_linear: 0,
             mag_filter: FilterMode::Nearest as u32,
             min_filter: FilterMode::Nearest as u32,
             wrap_s: WrapMode::ClampToEdge as u32,
@@ -3021,6 +3069,7 @@ compare_enable: 0, compare_op: 0,
             slice_bytes: 16, mip_count: 2, mip_descs: mips.as_ptr(),
         };
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
 compare_enable: 0, compare_op: 0,
             min_lod: 0.0, max_lod: 1000.0,
@@ -3074,6 +3123,7 @@ compare_enable: 0, compare_op: 0,
             slice_bytes: 4, mip_count: 2, mip_descs: mips.as_ptr(),
         };
         let samp = SamplerDesc {
+            mip_linear: 0,
             mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
 compare_enable: 0, compare_op: 0,
             min_lod: 0.0, max_lod: 1000.0,

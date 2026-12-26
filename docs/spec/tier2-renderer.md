@@ -761,6 +761,15 @@ images were kept by binding alone, so a second set's binding 1 replaced
 the first set's (Ludus's shadow map at set 0 binding 1 beside its
 material set 1 bindings 0 to 4).
 
+**A read at an explicit LOD follows the sampler's mipmap mode.** The
+`_lod` helpers (2D, 2D array, cube; an implicit LOD reaches them as an
+explicit one) clamp the LOD to the sampler's `[minLod, maxLod]`, then a
+LINEAR sampler (`SamplerDesc::mip_linear`, from `mipmapMode`) blends the
+two levels the LOD lies between by its fraction and a NEAREST one reads
+the nearer. A LOD past the last level reads the last level, as Vulkan
+clamps it to `levelCount - 1`; before, it read level 0, and a LINEAR
+sampler was read as NEAREST (Ludus's finish textures far off).
+
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,
 for every access chain into one, the largest byte it can reach (constant
