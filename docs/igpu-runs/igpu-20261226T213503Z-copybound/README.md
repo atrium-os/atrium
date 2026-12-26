@@ -8,7 +8,8 @@ One boot of the iGPU guest (gfx1036), on Shankar's yes at 21:14:26Z. Kit
 2ed5824f. Beside it: Orbis's light 2-core check.
 
 **Verdict: FAIL, 19 of 24.** The copy queues and the merged driver passed
-every check that tests them; all 5 failures are the kit's own.
+every other check. Of the 5 failures, 3 are the kit's own (stage 6 never ran)
+and 2 are unknown until the rerun (the root-only counters).
 
 ## Passed
 - **Copy queues (module C, copy=1), every arm:** 9c x3 (fills, copies, the
@@ -27,12 +28,19 @@ every check that tests them; all 5 failures are the kit's own.
   the code-BO target's clear now lands (next26's EINVAL is gone).
 - WITNESS clean over all 15 attaches.
 
-## Failed: the kit
+## Failed
 - **Stage 6 (dead ranges, 3 checks): the self-test never ran.** Client
   mode (client=1) sets gmc to 1, "no self-tests" (rdna2_pci.c), so stage 5b
   is skipped; the kit attached R with client=1. Fixed in the kit (client=0),
   f4da851af. Module R is untested.
-- **Root-only counters (2 checks):** the check judged sysctl's exit status
-  and logged nothing, so which reader passed or failed is unknown. The kit
-  now judges what each reader prints and logs every step, with its
-  controls (f4da851af).
+- **Root-only counters (2 checks): unknown.** The check judged sysctl's
+  exit status and logged nothing, so this run cannot say whether the handler
+  refused. From reading sbin/sysctl/sysctl.c (not a result): when a read
+  fails, show_var returns 1 without a message, and parse() still returns 0
+  for a plain read, so sysctl(8) exits 0 with nothing printed. A correct
+  refusal would then make "su nobody sysctl ... && fail" fail, which would
+  account for both. The kit now judges what each reader prints (root a
+  number; nobody and a jailed root nothing; each with a kern.ostype
+  control) and logs every step to rootonly.txt (d073b4fec).
+- Stage 6 now also checks that the self-test's result line is in each of
+  its three logs, so a stage that does not run says so.
