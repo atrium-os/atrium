@@ -2207,7 +2207,8 @@ So the RDNA2 command builder sets `VGT_REUSE_OFF` 1 for every pipeline, at
 the cost of vertex shading that reuse would have saved. The open question
 is why reuse is wrong here, which `NO_MSG` may answer.
 `ATRIUM_RDNA2_REUSE_ON=1` on an unjailed executor turns reuse back on, to
-reproduce the fault, and `ATRIUM_RDNA2_REUSE_BLOCK=<n>` writes
-`VGT_VERTEX_REUSE_BLOCK_CNTL`, which we set to 14 and radv leaves alone on
-gfx10. `loader_graphics_instance_rows` with
+reproduce the fault, and `ATRIUM_RDNA2_REUSE_BLOCK=<n>` (or `none`) writes
+(or leaves unwritten) `VGT_VERTEX_REUSE_BLOCK_CNTL`, which we set to 14 and radv leaves alone on
+gfx10. `ATRIUM_RDNA2_NO_MSG=1` sets `PRIMGEN_PASSTHRU_NO_MSG` and compiles
+vertex shaders without GS_ALLOC_REQ, as radv does. `loader_graphics_instance_rows` with
 `INSTANCE_ROWS_LUDUS=1` is its test, with a 33x33 shared-corner grid pass.

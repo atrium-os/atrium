@@ -878,7 +878,7 @@ mod hw {
     // (`target`): GFX12 as before, or GFX10.3 on the RDNA2 iGPU.
 
     fn targeted(o: &CompilerOptions) -> CompilerOptions {
-        CompilerOptions { target: target::get(), ..o.clone() }
+        CompilerOptions { target: target::get(), ngg_no_msg: target::rdna2_no_msg(), ..o.clone() }
     }
 
     fn compile_rdna4(f: &atrium_gir::Function) -> Result<Binary, atrium_rdna4_compiler::Error> {
@@ -1183,13 +1183,15 @@ mod hw {
         })
     }
 
-    /// A diagnostic, unset by default:
-    /// `ATRIUM_RDNA2_REUSE_BLOCK=<n>` writes `VGT_VERTEX_REUSE_BLOCK_CNTL`.
-    fn rdna2_reuse_block() -> Option<u32> {
-        static DEPTH: OnceLock<Option<u32>> = OnceLock::new();
+    /// A diagnostic, unset by default: `ATRIUM_RDNA2_REUSE_BLOCK=<n>`
+    /// writes `VGT_VERTEX_REUSE_BLOCK_CNTL`, and `=none` leaves it
+    /// unwritten (as radv on gfx10).
+    fn rdna2_reuse_block() -> Option<Option<u32>> {
+        static DEPTH: OnceLock<Option<Option<u32>>> = OnceLock::new();
         *DEPTH.get_or_init(|| {
-            let d = std::env::var("ATRIUM_RDNA2_REUSE_BLOCK").ok()?.parse::<u32>().ok().filter(|&d| d <= 0xff)?;
-            log::warn!("geometry engine: VGT_VERTEX_REUSE_BLOCK_CNTL {d} (a diagnostic)");
+            let v = std::env::var("ATRIUM_RDNA2_REUSE_BLOCK").ok()?;
+            let d = if v == "none" { None } else { Some(v.parse::<u32>().ok().filter(|&d| d <= 0xff)?) };
+            log::warn!("geometry engine: VGT_VERTEX_REUSE_BLOCK_CNTL {d:?} (a diagnostic)");
             Some(d)
         })
     }
@@ -1202,6 +1204,7 @@ mod hw {
             b.set_gfx10_db_tests(over, late);
             let (eoi, reuse_off, vs_w32) = rdna2_ge_tests();
             b.set_gfx10_ge_tests(eoi, reuse_off, vs_w32);
+            b.set_gfx10_no_msg(target::rdna2_no_msg());
             if let Some(d) = rdna2_reuse_block() {
                 b.set_gfx10_reuse_block(d);
             }

@@ -139,6 +139,8 @@ pub(crate) struct Isel<'a> {
     /// RDNA2 (GFX10.3) target: the workgroup id is in the three SGPRs
     /// after the user SGPRs, not GFX12's architected TTMP registers.
     pub(crate) gfx10: bool,
+    /// gfx1036: the pipeline sets PRIMGEN_PASSTHRU_NO_MSG; no GS_ALLOC_REQ.
+    pub(crate) ngg_no_msg: bool,
     /// Total workgroup LDS bytes needed (including ray query BVH traversal stack).
     pub lds_bytes: u32,
     pub(crate) ray_queries: HashMap<u32, crate::rt::RayQueryRegs>,
@@ -803,6 +805,7 @@ impl<'a> Isel<'a> {
             has_mem_barrier,
             robust_buffer_access: false,
             gfx10: false,
+            ngg_no_msg: false,
             lds_bytes: f.workgroup_bytes,
             ray_queries: HashMap::new(),
             rq_stack_base: HashMap::new(),
@@ -7407,19 +7410,22 @@ impl<'a> Isel<'a> {
             let lane = self.lane_id();
             lane_keep = Some(lane);
             let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
-            // Wave 0 of the group asks for export space: m0 = prims << 12 |
-            // verts, from gs_tg_info (s2). S_BFE sets SCC when non-zero.
-            let l_skip = self.label();
-            let w = s(self);
-            self.salu("S_BFE_U32", w, vec![O::PS(3), O::Imm(0x40018)]);
-            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip });
-            let (v, p) = (s(self), s(self));
-            self.salu("S_BFE_U32", v, vec![O::PS(2), O::Imm(0x9000c)]);
-            self.salu("S_BFE_U32", p, vec![O::PS(2), O::Imm(0x90016)]);
-            self.salu("S_LSHL_B32", p, vec![p, O::Imm(12)]);
-            self.salu("S_OR_B32", O::PS(M0), vec![v, p]);
-            self.mi.push(MI::Sopp { name: "S_SENDMSG", imm: MSG_GS_ALLOC_REQ });
-            self.mi.push(MI::Label(l_skip));
+            // With PRIMGEN_PASSTHRU_NO_MSG the GE allocates without a message.
+            if !self.ngg_no_msg {
+                // Wave 0 of the group asks for export space: m0 = prims << 12 |
+                // verts, from gs_tg_info (s2). S_BFE sets SCC when non-zero.
+                let l_skip = self.label();
+                let w = s(self);
+                self.salu("S_BFE_U32", w, vec![O::PS(3), O::Imm(0x40018)]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip });
+                let (v, p) = (s(self), s(self));
+                self.salu("S_BFE_U32", v, vec![O::PS(2), O::Imm(0x9000c)]);
+                self.salu("S_BFE_U32", p, vec![O::PS(2), O::Imm(0x90016)]);
+                self.salu("S_LSHL_B32", p, vec![p, O::Imm(12)]);
+                self.salu("S_OR_B32", O::PS(M0), vec![v, p]);
+                self.mi.push(MI::Sopp { name: "S_SENDMSG", imm: MSG_GS_ALLOC_REQ });
+                self.mi.push(MI::Label(l_skip));
+            }
             // Primitive export (vertex-only NGG: the packed primitive in v0).
             let (np, c) = (s(self), s(self));
             self.salu("S_BFE_U32", np, vec![O::PS(3), O::Imm(0x80008)]);

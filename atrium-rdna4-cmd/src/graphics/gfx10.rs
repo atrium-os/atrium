@@ -51,10 +51,17 @@ impl RenderPassBuilder {
         self
     }
 
-    /// A diagnostic: `VGT_VERTEX_REUSE_BLOCK_CNTL` (14 by default; radv
-    /// leaves it at the reset value on gfx10).
-    pub fn set_gfx10_reuse_block(&mut self, depth: u32) -> &mut Self {
-        self.gfx10_reuse_block = depth & 0xff;
+    /// A diagnostic: `VGT_SHADER_STAGES_EN.PRIMGEN_PASSTHRU_NO_MSG`, for
+    /// vertex shaders compiled to send no GS_ALLOC_REQ. Off by default.
+    pub fn set_gfx10_no_msg(&mut self, on: bool) -> &mut Self {
+        self.gfx10_no_msg = on;
+        self
+    }
+
+    /// A diagnostic: `VGT_VERTEX_REUSE_BLOCK_CNTL` (14 by default), or
+    /// `None` to leave it unwritten, as radv does on gfx10.
+    pub fn set_gfx10_reuse_block(&mut self, depth: Option<u32>) -> &mut Self {
+        self.gfx10_reuse_block = depth.map(|d| d & 0xff);
         self
     }
 
@@ -187,7 +194,9 @@ impl RenderPassBuilder {
         // parameter-cache lines / 3) when binning; MAX_PRIM_PER_BATCH 1023.
         g.reg(r::PA_SC_BINNER_CNTL_1, if self.gfx10_binning { 84 } else { 15 } | 1023 << 16);
         g.reg(r::PA_SC_NGG_MODE_CNTL, 512);
-        g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, self.gfx10_reuse_block);
+        if let Some(d) = self.gfx10_reuse_block {
+            g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, d);
+        }
         g.reg(r::GE_MIN_VTX_INDX, 0);
         g.reg(r::GE_INDX_OFFSET, 0);
         g.reg(r::GE_MAX_VTX_INDX, u32::MAX);
@@ -754,10 +763,12 @@ impl RenderPassBuilder {
             .reg(r::VGT_GS_ONCHIP_CNTL, SUBGRP | SUBGRP << 11 | SUBGRP << 22);
         self.g.reg(r::GE_CNTL, SUBGRP | SUBGRP << 9 | u32::from(self.gfx10_break_wave_at_eoi) << 18);
         // ES_EN REAL, PRIMGEN_EN, MAX_PRIMGRP_IN_WAVE 2, GS_W32_EN,
-        // PRIMGEN_PASSTHRU_EN (the shader sends GS_ALLOC_REQ itself).
+        // PRIMGEN_PASSTHRU_EN (the shader sends GS_ALLOC_REQ itself, unless
+        // PRIMGEN_PASSTHRU_NO_MSG is set).
         self.g.reg(
             r::VGT_SHADER_STAGES_EN,
-            2 << 3 | 1 << 13 | 2 << 15 | 1 << 22 | u32::from(self.gfx10_vs_w32_en) << 23 | 1 << 25,
+            2 << 3 | 1 << 13 | 2 << 15 | 1 << 22 | u32::from(self.gfx10_vs_w32_en) << 23 | 1 << 25
+                | u32::from(self.gfx10_no_msg) << 26,
         );
 
         // Pixel shader, wave32.

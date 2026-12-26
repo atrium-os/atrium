@@ -554,6 +554,10 @@ fn collect_array_length_buffers(r: &atrium_gir::Region, buffers: &mut Vec<(u32, 
 /// Compile options.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// gfx1036 vertex shader: send no GS_ALLOC_REQ, for a pipeline with
+    /// `VGT_SHADER_STAGES_EN.PRIMGEN_PASSTHRU_NO_MSG` set (radv's way on
+    /// Navi23 and later). A diagnostic, off by default.
+    pub ngg_no_msg: bool,
     /// VGPR budget per lane (at most 256). Values that do not fit are
     /// spilled to scratch.
     pub max_vgprs: u32,
@@ -633,6 +637,7 @@ impl Default for Options {
             mrt_remap: [0, 1, 2, 3],
             robust_buffer_access: false,
             target: Target::Gfx12,
+            ngg_no_msg: false,
         }
     }
 }
@@ -855,6 +860,7 @@ pub fn compile_with_abi_fp16(
     is.rt_wave31_bvh_spill = o.rt_wave31_bvh_spill && is.rt_fast_traversal;
     is.robust_buffer_access = o.robust_buffer_access;
     is.gfx10 = gfx10;
+    is.ngg_no_msg = gfx10 && o.ngg_no_msg;
     if o.stream_nt_opt && !gfx10 {
         is.enable_stream_nt_buffers();
     }

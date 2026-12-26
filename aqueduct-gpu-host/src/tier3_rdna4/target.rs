@@ -43,6 +43,21 @@ pub(crate) fn is_gfx10() -> bool {
     get() == Target::Gfx1036
 }
 
+/// A gfx1036 diagnostic, off by default: `ATRIUM_RDNA2_NO_MSG=1` sets
+/// `PRIMGEN_PASSTHRU_NO_MSG` and compiles vertex shaders without
+/// GS_ALLOC_REQ, as radv does on this chip.
+pub(crate) fn rdna2_no_msg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    is_gfx10()
+        && *ON.get_or_init(|| {
+            let on = std::env::var("ATRIUM_RDNA2_NO_MSG").is_ok_and(|v| v == "1");
+            if on {
+                log::warn!("geometry engine: PRIMGEN_PASSTHRU_NO_MSG, no GS_ALLOC_REQ (a diagnostic)");
+            }
+            on
+        })
+}
+
 /// Refuse work GFX10.3 does not have yet.
 pub(crate) fn require_gfx12(what: &str) -> Result<(), String> {
     if is_gfx10() {
