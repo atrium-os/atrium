@@ -652,11 +652,17 @@ What it took, beyond §10.12:
 
 Found and not changed:
 
-- **The app's home is `/nonexistent`.** Launched by `portcullis launch` the program has no
-  `HOME`, the engine falls back to the account's home, and the registry, Documents and the
-  rest land under `<overlay>/nonexistent/`. They are inside the app's own data, so nothing
-  leaks, but the path is wrong. The launcher should give a Windows program a home in its
-  overlay.
+- **The app's home is `/nonexistent`, as every Atrium app's is.** portcullisd gives an
+  entry the home of its app account (`clean_env`, `HOME`), each app account is made with
+  home `/nonexistent` (`ensure_passwd`), and the launcher makes that directory in the
+  app's overlay and gives it to the app. So the registry, Documents and the rest land under
+  `<overlay>/nonexistent/`: inside the app's own data, kept across launches, nothing
+  leaks. It is not a fault of the Windows lane and nothing here changes it (an earlier
+  version of this note said the launcher should give a Windows program its own home).
+  [portcullis.md](portcullis.md)'s layout says `$HOME` is `<overlay>/home/`; making that
+  true is a change for every app and its stored data, and about 35 check scripts name the
+  present path. It is listed in HANDOFF under Peregrinus as a question for the portcullis
+  owner, not as Peregrinus work.
 - **An app's overlay cannot be removed with `rm -r` after the app deleted files in it**
   through the union mount: the whiteouts are hidden from readdir and the directory is "not
   empty" (the runtime's own socket folder under `.peregrinus` is enough). Whatever removes
