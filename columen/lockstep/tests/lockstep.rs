@@ -2333,9 +2333,22 @@ impl World {
                     self.copy_long(before, sender, t, tag);
                     self.seen.long_answered += self.seen.long_copied - had;
                 }
-                (Some(_), None) => {
+                (Some(was), None) => {
                     if next.remove(&t.0).is_some() {
                         self.seen.words_gone += 1;
+                    }
+                    // An answer to a fault report brings the thread
+                    // no word: a long one leaves its buffer as it
+                    // was, which the comparison of the buffers sees.
+                    let beyond = ((tag.info >> 16) & 0xff) > 6;
+                    let own = sender.and_then(|s| before.thread_buffer(s));
+                    let other = before.thread_buffer(t).is_some_and(|b| Some(b) != own);
+                    if matches!(was, Wait::Answering { fault: true, .. })
+                        && matches!(op, Op::Reply(..) | Op::ReplyRecv(..))
+                        && beyond
+                        && other
+                    {
+                        LONG_TO_FAULT.set(LONG_TO_FAULT.get() + 1);
                     }
                 }
                 // It began to wait for something that brings words
@@ -13306,13 +13319,13 @@ fn three_cores_run_threads_alike_in_both() {
 #[test]
 fn three_cores_take_threads_from_their_queues_alike_in_both() {
     threads_on_cores(false, true);
-    ran_together(15);
+    ran_together(170);
 }
 
 #[test]
 fn three_cores_that_answer_first_take_threads_from_their_queues_alike_in_both() {
     threads_on_cores(true, true);
-    ran_together(20);
+    ran_together(190);
 }
 
 /// The same with cores that answer every record that waits for them
@@ -13554,6 +13567,9 @@ fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: boo
         w.registers = registers;
         if ready {
             w.keep_queues();
+            if (seed / 2) % 2 == 0 {
+                spread(&mut w);
+            }
         }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
@@ -15836,6 +15852,9 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
         let mut w = driver_world().0;
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
+        if (seed / 2) % 2 == 0 {
+            spread(&mut w);
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -15859,7 +15878,7 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
             assert!(total.arrived_woke > 0, "{total:?}");
         }
     }
-    ran_together(4);
+    ran_together(200);
 }
 
 /// What a thread, or whoever holds its capabilities, does about time:
@@ -16075,6 +16094,9 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
+        if (seed / 2) % 2 == 0 {
+            spread(&mut w);
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -16104,7 +16126,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
     }
-    ran_together(8);
+    ran_together(30);
 }
 
 /// Calls and receives with deadlines beside time and threads that
@@ -17328,6 +17350,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     }
 }
 
+thread_local! {
+    /// The walk with budgets: the words last given to each context
+    /// by `SchedControl.Configure`, and how often such words were
+    /// given again to a context that had spent some of that budget.
+    static SAME_WORDS: std::cell::RefCell<Vec<(SlotRef, u64, u64, u8)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SAME_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A step of the walk with budgets: `SchedControl.Configure` with
 /// small budgets and periods on any core, a thread that gives up its
 /// core, or a step of the walk with time.
@@ -17349,7 +17380,7 @@ fn budget_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) -> Optio
             w.call_on(core, &op);
             None
         }
-        3..=21 => {
+        roll @ 3..=21 => {
             let core = rng.below(CORES);
             if w.cored().joined.is_waiting(core) {
                 w.retire(core);
@@ -17357,13 +17388,33 @@ fn budget_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) -> Optio
             }
             let budget = rng.below(5) as u64;
             let period = budget + rng.below(6) as u64;
-            let op = Op::ConfigureBudget(
-                S::sched_control_slot(),
+            let mut words = (
                 slot_of(w, rng, Kind::SchedContext),
                 budget,
                 period,
                 rng.below(CORES) as u8,
             );
+            // The same words again, now and then, for a context that
+            // has spent some of its budget: they change nothing.
+            let spent = SAME_WORDS.with_borrow(|given| {
+                given.iter().copied().find(|last| {
+                    let cap = w.model.slot_view(last.0).ok().and_then(|v| v.cap);
+                    cap.is_some_and(|c| {
+                        w.model.slice_of(c.obj) == Some((last.1, last.2))
+                            && w.model.left_of(c.obj).is_some_and(|left| left < last.1)
+                    })
+                })
+            });
+            if let (3..=7, Some(last)) = (roll, spent) {
+                words = last;
+                SAME_AGAIN.set(SAME_AGAIN.get() + 1);
+            }
+            SAME_WORDS.with_borrow_mut(|given| {
+                given.retain(|last| last.0 != words.0);
+                given.push(words);
+            });
+            let (sched, budget, period, on) = words;
+            let op = Op::ConfigureBudget(S::sched_control_slot(), sched, budget, period, on);
             w.call_on(core, &op)
         }
         22..=28 => {
@@ -17422,7 +17473,11 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         }
         let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
+        SAME_WORDS.with_borrow_mut(Vec::clear);
         w.keep_queues();
+        if (seed / 2) % 2 == 0 {
+            spread(&mut w);
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -17466,7 +17521,10 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         // Counts were left out of a budget's charge.
         assert!(total.uncounted > worlds / 10, "{total:?}");
     }
-    ran_together(20);
+    ran_together(35);
+    let again = SAME_AGAIN.get();
+    println!("the same words again for a budget partly spent: {again}");
+    assert!(only.is_some() || again > worlds / 4, "{again}");
 }
 
 /// The walk of every call among three cores with queues, and time in
@@ -17483,6 +17541,9 @@ fn every_call_among_three_cores_meets_deadlines_alike_in_both() {
         let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
+        if (seed / 2) % 2 == 0 {
+            spread(&mut w);
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -17501,7 +17562,7 @@ fn every_call_among_three_cores_meets_deadlines_alike_in_both() {
     }
     println!("{total:?}");
     assert!(total.timed_out > 0 && total.expired > 0, "{total:?}");
-    ran_together(25);
+    ran_together(120);
 }
 
 /// A Device taken back with a handler on every vector of every core:
@@ -18076,9 +18137,110 @@ fn long_messages_go_from_buffer_to_buffer_alike_in_both() {
 }
 
 thread_local! {
+    /// Long answers to fault reports, where the thread that faulted
+    /// has a buffer that is not the answerer's.
+    static LONG_TO_FAULT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An answer to a fault report with more words than the registers
+/// hold reaches no buffer: the thread that faulted finds its
+/// registers and its buffer as they were, and goes on with no answer
+/// (kernel spec §4.3a). The handler answers every report, and every
+/// other answer is long; after each step the buffers hold what the
+/// harness says, which for the faulter's is what it held before.
+#[test]
+fn a_long_answer_to_a_fault_report_leaves_the_faulters_buffer_as_it_was() {
+    let (mut w, a, _, c, d) = run_world();
+    let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+        (0..8)
+            .map(|i| slot(cnode, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect()
+    };
+    let (far, own) = (empty(&w, c), empty(&w, d));
+    let free = [far[0], far[1], own[0], own[1]];
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    let kinds = [Kind::Endpoint, Kind::Reply, Kind::Frame, Kind::Frame];
+    for (kind, dst) in kinds.into_iter().zip(&free) {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![*dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (faulter, handler) = (slot(a, 0), slot(a, 1));
+    let f = object(&w, faulter);
+    for op in [
+        Op::SetBuffer(faulter, free[2]),
+        Op::SetBuffer(handler, free[3]),
+        Op::SetFaultEndpoint(faulter, Some(ep)),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    w.longs = true;
+    LONG_TO_FAULT.set(0);
+    assert!(w.dispatch(1, handler));
+    assert_eq!(
+        by(&mut w, 1, Op::RecvUntil(ep, reply, u64::MAX)),
+        JoinOutcome::Done
+    );
+    for round in 0..6 {
+        if w.cored().joined.running(0).is_none() {
+            assert!(w.dispatch(0, faulter), "round {round}");
+        }
+        assert_eq!(by(&mut w, 0, Op::Faulted), JoinOutcome::Done);
+        w.settle();
+        assert!(
+            matches!(
+                w.model.wait_of(f),
+                Some(Wait::Answering { fault: true, .. })
+            ),
+            "round {round}: {:?} {:?}",
+            w.model.wait_of(f),
+            w.model.wait_of(object(&w, handler))
+        );
+        if w.cored().joined.running(1).is_none() {
+            assert!(w.dispatch(1, handler), "round {round}");
+        }
+        // The harness makes every other message long: here every
+        // other answer is.
+        if round % 2 == 0 {
+            w.messages |= 1;
+        }
+        by(&mut w, 1, Op::ReplyRecv(reply, ep, u64::MAX, None));
+        w.settle();
+        assert_eq!(w.model.wait_of(f), None, "round {round}");
+        assert!(w.model.answer(f).is_none() && w.model.can_run(f));
+    }
+    let long = LONG_TO_FAULT.get();
+    println!("long answers to fault reports: {long}");
+    assert!(long >= 2, "{long}");
+}
+
+thread_local! {
     /// Steps of this test's worlds with cores, and those after which
     /// two cores or more ran threads (review finding C-W-1).
     static TOGETHER: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Every SchedContext's time on a core of its own, in turn, so that
+/// the cores run threads at once (review finding C-W-1). The walks
+/// with queues do it in half their worlds; in the rest all time is
+/// where the world put it, and threads meet on one core.
+fn spread(w: &mut World) {
+    let times = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::SchedContext));
+    for (k, time) in times.into_iter().enumerate() {
+        w.cored_mut().on = u8::try_from(k % CORES).ok();
+        let op = Op::Configure(S::sched_control_slot(), time, true);
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    w.cored_mut().on = None;
 }
 
 /// The walk was among cores: after more than `floor` in a thousand

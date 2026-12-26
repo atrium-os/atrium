@@ -4986,23 +4986,81 @@ Review of 2de36fe (no High). Asked for and built:
     time, 1 escapes everything, below. The two plants of
     C-L-1 (no follow at the take; kernel alone, both): 11
     and 19 lockstep tests fail. No closed finding reopens.
-    Not rerun: the plants of C-T, C-S1 and C-B-3, whose
-    runners test the model's clock tests and the walks with
-    time, budgets and interrupts; those walks were not
-    respread (their share of steps with two cores running
-    is 1 to 4 in a hundred, as it was when the findings
-    closed), so a rerun would repeat the closure.
-    **Open, Low, mine (2026-12-26): an answer to a fault
-    report with more words than registers.** The plant "the
-    kernel copies an answer's buffered words to a thread
-    that waits with a fault report" escapes every test:
-    core, kernel crate and lockstep. The rule (the answer's
-    label and words are ignored, kernel spec §4.3a) is kept
-    by one condition in the kernel's reply that nothing
-    exercises, since no walk with faults has long messages
-    and no directed test answers a report with one. Owed: a
-    directed test (handler and faulter with buffers, a long
-    answer, the faulter's buffer as it was).
+    **The walks with time, budgets and interrupts respread
+    too, and the plants of C-T, C-S1 and C-B-3 rerun
+    (2026-12-26, the reviewer's three asks; built, not
+    reviewed).** (1) The same half-and-half spread (`spread`
+    in the lockstep: every SchedContext's time on a core of
+    its own in every other world) in the walks with time,
+    budgets, interrupts, every call with deadlines, and the
+    two with registers and queues. Steps after which two
+    cores or more ran threads, in a hundred, before and
+    after: time 1.8 and 6.0, budgets 4.0 and 6.9,
+    interrupts 1.0 and 41, every call 5.2 and 24.5, take
+    3.1 and 33.8, answer first 4.4 and 38; each walk asserts
+    a floor a little under its share. No test failed for
+    the spread: no sibling of C-L-14 came up (a budget
+    charged on the wrong core, an overrun counted on a core
+    that no longer runs the context, an interrupt's
+    uncounted time crossing cores were looked for by the
+    plants below). The plants, 124 in nine runners (clock,
+    budgets in model and core, uncounted time, interrupts
+    in model and core), against those walks: 91 found; 17
+    have no place in today's code and 2 did not build as
+    my runner paired them (owed: re-anchor these 19); 14
+    escape the walks, and of those 8 are found by the
+    directed tests that first found them (model tests of
+    the clock, budgets and interrupts; the lockstep's
+    directed test of a vector given again), 3 are
+    equivalent (a filled budget that keeps its old period:
+    a budget is filled only at its period's end or after,
+    where the old period counts as none; a core not told
+    of a thread that joined beside one that left, and an
+    arrival that goes by the vector alone, both not found
+    when they were written either), and 3 are these.
+    **Lost since it was written, found again:** "the same
+    words again make the budget whole" (core) failed the
+    budget walk when written and failed nothing now, with
+    or without the spread: the walk gave the same budget,
+    period and core again too rarely. The walk now gives a
+    context that has spent some of its budget its own last
+    words again in a quarter of its configures, counts
+    them and asserts the count; the plant fails it.
+    **Two guard lines no test reaches:** in the core's
+    `charge`, "out of time already: another core ran it
+    out", and at a take, the core's uncounted time set to
+    nothing. A probe that panics in either passes every
+    test of the core, the kernel crate and the lockstep.
+    I believe both cannot be reached since a call that
+    changes whose time a core counts stops that core
+    through a record first, and a core counts whenever its
+    thread stops; both stay as guards, and the reviewer is
+    asked to find a way in. (2) The seven plants with no
+    place in the code: four re-anchored and found (a lent
+    SchedContext bound again, 2 tests; a thread that has
+    lent bound to other time, 12; a fault nobody can hear
+    tells the faulter why, 9; a new root keeps the fault
+    address, 7). Three guarded rules that later findings
+    replaced: the follow at Configure (C-L-5 moved it to
+    the take, held by the plants of C-L-1 and C-L-14), and
+    "the server is told in the status that its answer's
+    capabilities were kept" and "no receive after such an
+    answer" (C-L-6 and C-IPC-4, C-IPC-5: the receive is
+    made and the kept capabilities are said with it; held
+    by the two plants of the kept-capabilities runner,
+    both found). (3) **The open Low is closed by its test
+    (mine; not reviewed): an answer to a fault report with
+    more words than registers.** The plant "the kernel
+    copies an answer's buffered words to a thread that
+    waits with a fault report" escaped every test. The
+    lockstep test
+    `a_long_answer_to_a_fault_report_leaves_the_faulters_buffer_as_it_was`
+    gives the faulter and the handler a buffer each and
+    answers six reports, long ones among them: after every
+    step the faulter's buffer holds what it held, its
+    registers carry no word of the answer, and it has no
+    answer. The plant fails it at word 0 of the faulter's
+    buffer.
     **C-L-14 (High, agreed by the reviewer; first written
     here as C-L-13, a number already taken: a thread runs on with no
     time and nobody is told; mine, found by the spread;

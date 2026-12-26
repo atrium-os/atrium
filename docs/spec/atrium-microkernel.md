@@ -554,7 +554,7 @@ allowance for their own kernel objects (threads, page tables, reply objects).
   C4-2: the first model stored the binding in the shared object, and a holder of a
   copy could take the verifier's grant away and run unchecked code with it.)
 - **Generated code (JIT):** a cell whose manifest grants `jit` (Navigator's live-code
-  engine, Peregrinus with Vaahana's translator) receives from the root task an ExecGrant capability **bound to
+  engine, every Peregrinus cell, whether Vaahana's translator runs in it or foreign code runs natively, since that code is unverified either way) receives from the root task an ExecGrant capability **bound to
   its address space**. A bound grant works only there, and there it also allows frames
   that are not sealed, **if the caller's frame capability has the write right**: a
   JIT runs what it could write. (Review finding C5-2: with the read right alone, a
@@ -3260,6 +3260,13 @@ hardware reasons that would need to have changed.
   many pages per fault, mapping program images eagerly with large pages, and `MapBatch`.
   Executable memory costs one ticket capability per frame on top (§3.5), a handful for
   a program since frames can be large; measure that with the rest at M3.
+  Peregrinus's fault path (a handler thread in the same cell that reads fault
+  messages, for Windows exceptions and guard pages) and its memory path (large sparse
+  reservations, many protection flips of code frames) are among the M3 measurements
+  (peregrinus.md §11.4, asks C3, C4 and C6). **Open, to be decided on those numbers:**
+  an answer to a fault report that carries registers. Today a handler that changes the
+  faulter's context makes four entries (the report, a read of the registers, a write,
+  the answer), because the answer's words are ignored (§4.3a).
   Fault-heavy work (process start, `fork`, big allocations) is the main performance risk.
 - **`fork`:** slow by construction (copy-on-write through the memory manager). Atrium's
   own code mostly uses `posix_spawn` and `pdfork`+`exec`, which avoid most of it.
