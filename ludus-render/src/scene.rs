@@ -10,7 +10,7 @@ use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams, Texture};
 
 use crate::device::{
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
-    TargetId, TextureId,
+    TargetId, ROW_BYTES, TextureId,
 };
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
@@ -18,6 +18,46 @@ pub struct Shaders<'a> {
     pub scene_vertex: &'a [u32],
     pub scene_fragment: &'a [u32],
     pub shadow_vertex: &'a [u32],
+    /// The same three stages for a batch, each instance placed by its row
+    /// (`shaders/build.sh` builds them from the same sources).
+    pub scene_rows_vertex: &'a [u32],
+    pub scene_rows_fragment: &'a [u32],
+    pub shadow_rows_vertex: &'a [u32],
+}
+
+/// The six stages as `shaders/build.sh` leaves them in a directory.
+pub struct ShaderFiles([Vec<u32>; 6]);
+
+impl ShaderFiles {
+    /// Read them from `dir`; a missing or misshapen file is an error that
+    /// names it.
+    pub fn read(dir: &std::path::Path) -> std::io::Result<Self> {
+        let names = [
+            "scene.vert.spv",
+            "scene.frag.spv",
+            "shadow.vert.spv",
+            "scene.rows.vert.spv",
+            "scene.rows.frag.spv",
+            "shadow.rows.vert.spv",
+        ];
+        let mut words: [Vec<u32>; 6] = Default::default();
+        for (name, out) in names.iter().zip(&mut words) {
+            let path = dir.join(name);
+            let bytes = std::fs::read(&path)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() > 1 << 20 {
+                return Err(std::io::Error::other(format!("{}: not SPIR-V", path.display())));
+            }
+            *out = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        }
+        Ok(Self(words))
+    }
+
+    pub fn shaders(&self) -> Shaders<'_> {
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex] =
+            &self.0;
+        Shaders { scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex }
+    }
 }
 
 /// Clip-space depth of everything: with `w` the distance in image-plane
@@ -49,6 +89,25 @@ pub struct Frame {
     pub uploaded_bytes: u64,
 }
 
+/// A batch's rows on the device.
+struct HeldRows {
+    buffer: BufferId,
+    /// What the buffer holds.
+    bytes: Vec<u8>,
+    /// Changes whenever the buffer's contents do: a rows buffer is the one
+    /// kind a device rewrites, so what was drawn from it is known by this.
+    version: u64,
+    frame: u64,
+}
+
+/// One draw of the scene: a placement, or a batch's rows together.
+struct Unit {
+    /// Its first placement, counted from zero.
+    first: usize,
+    /// The rows of a batch: buffer, how many, and their version.
+    rows: Option<(BufferId, u32, u64)>,
+}
+
 struct Held {
     /// Keeps the address that keys this entry from being reused.
     _geometry: Arc<Geometry>,
@@ -64,16 +123,20 @@ pub struct Renderer<D: Device> {
     device: D,
     pipeline: PipelineId,
     shadow_pipeline: PipelineId,
+    rows_pipeline: PipelineId,
+    shadow_rows_pipeline: PipelineId,
     shadow: TargetId,
     shadow_side: u32,
     /// Whether the shadow target holds a completed pass.
     shadow_drawn: bool,
     /// Everything the pass that filled the shadow target read: each draw's
-    /// buffers, index count, constants and texture, in order. A device
-    /// never rewrites a buffer or reuses an id (`Device::create_buffer`),
-    /// and the renderer keeps its one device and shadow target for life,
-    /// so equal draws leave the same map.
-    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>, Option<TextureId>)>,
+    /// buffers, index count, constants and texture, in order, and for a
+    /// batch its rows buffer, their count and their version. A device
+    /// never reuses an id and rewrites only rows (`Device::create_buffer`),
+    /// whose every write changes the version here, and the renderer keeps
+    /// its one device and shadow target for life, so equal draws leave the
+    /// same map.
+    shadow_holds: Vec<(BufferId, BufferId, u32, Vec<u8>, Option<TextureId>, Option<(BufferId, u32, u64)>)>,
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
     /// How far from the eye shadows reach when everything placed is wider
@@ -84,6 +147,8 @@ pub struct Renderer<D: Device> {
     /// How many casters the last shadow map clipped at its reach.
     shadow_cut: usize,
     held: HashMap<usize, Held>,
+    /// Rows on the device, by their batch's node.
+    batches: HashMap<u32, HeldRows>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
@@ -372,6 +437,30 @@ fn constants(
     out
 }
 
+/// One row as the device reads it: where the placement is, then its tint.
+fn row_bytes(placement: &fresco_3d::GeometrySurface, row: &fresco_3d::InBatch, out: &mut Vec<u8>) {
+    let rows = placement.world_from_mesh.unwrap_or([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
+    out.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
+    out.extend_from_slice(&row.tint);
+}
+
+/// The box, in world space, of placements given by their boxes in mesh
+/// space and where each is.
+fn bounds_in_world(placed: &[(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])]) -> [[f32; 3]; 2] {
+    let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for (_, _, _, rows, bounds, _) in placed {
+        for corner in 0..8 {
+            let p: [f64; 3] = std::array::from_fn(|a| f64::from(bounds[(corner >> a) & 1][a]));
+            for (i, r) in rows.iter().enumerate() {
+                let world = (r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]) as f32;
+                low[i] = low[i].min(world);
+                high[i] = high[i].max(world);
+            }
+        }
+    }
+    [low, high]
+}
+
 fn bytes_of(values: impl Iterator<Item = [u8; 4]>) -> Vec<u8> {
     values.flatten().collect()
 }
@@ -440,11 +529,30 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
         })?;
+        let rows_pipeline = device.create_pipeline(&PipelineDesc {
+            vertex: shaders.scene_rows_vertex,
+            fragment: Some(shaders.scene_rows_fragment),
+            vertex_stride: VERTEX_STRIDE,
+            uv_offset: Some(12),
+            draw_constants: DRAW_CONSTANTS,
+            rows: true,
+        })?;
+        let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
+            vertex: shaders.shadow_rows_vertex,
+            fragment: None,
+            vertex_stride: VERTEX_STRIDE,
+            uv_offset: None,
+            draw_constants: SHADOW_CONSTANTS,
+            rows: true,
+        })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
             device,
             pipeline,
             shadow_pipeline,
+            rows_pipeline,
+            shadow_rows_pipeline,
+            batches: HashMap::new(),
             shadow,
             shadow_side,
             shadow_drawn: false,
@@ -513,6 +621,42 @@ impl<D: Device> Renderer<D> {
         self.device.parts()
     }
 
+    /// Put a batch's rows on the device, sending only what changed, and
+    /// give its unit, the last one, their buffer.
+    fn hold_rows(&mut self, node: u32, bytes: Vec<u8>, units: &mut [Unit], uploaded: &mut u64) -> Result<()> {
+        let count = u32::try_from(bytes.len() / ROW_BYTES as usize).map_err(|_| Error::Invalid("rows"))?;
+        let frame = self.frame;
+        let same_size = self.batches.get(&node).is_some_and(|held| held.bytes.len() == bytes.len());
+        if same_size {
+            let held = self.batches.get_mut(&node).ok_or(Error::Invalid("rows"))?;
+            held.frame = frame;
+            // The first and last rows that differ, and all between.
+            let row = ROW_BYTES as usize;
+            let differs = |i: &usize| held.bytes[i * row..(i + 1) * row] != bytes[i * row..(i + 1) * row];
+            let rows = bytes.len() / row;
+            if let Some(first) = (0..rows).find(differs) {
+                let last = (0..rows).rev().find(differs).unwrap_or(first);
+                let range = first * row..(last + 1) * row;
+                self.device.write_buffer(held.buffer, range.start as u64, &bytes[range.clone()])?;
+                *uploaded += range.len() as u64;
+                held.bytes = bytes;
+                held.version = frame;
+            }
+        } else {
+            if let Some(old) = self.batches.remove(&node) {
+                self.device.destroy_buffer(old.buffer);
+            }
+            let buffer = self.device.create_buffer(BufferUse::Rows, &bytes)?;
+            *uploaded += bytes.len() as u64;
+            self.batches.insert(node, HeldRows { buffer, bytes, version: frame, frame });
+        }
+        let held = self.batches.get(&node).ok_or(Error::Invalid("rows"))?;
+        if let Some(unit) = units.last_mut() {
+            unit.rows = Some((held.buffer, count, held.version));
+        }
+        Ok(())
+    }
+
     pub fn device(&self) -> &D {
         &self.device
     }
@@ -545,6 +689,8 @@ impl<D: Device> Renderer<D> {
         // One entry per placement, in id order: its buffers, where it is,
         // its box in mesh space and its reflectance.
         let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> = Vec::new();
+        // The draws those make, in the same order: a batch's rows are one.
+        let mut units: Vec<Unit> = Vec::new();
         // The texture of each placement, in the same order.
         let mut textured: Vec<Option<TextureId>> = Vec::new();
         // Small meshes are a few hundred bytes and are not retained between
@@ -564,9 +710,12 @@ impl<D: Device> Renderer<D> {
                 let indices = self.device.create_buffer(BufferUse::Index, &indices)?;
                 transient.push(indices);
                 let bounds = bounds_of(mesh.positions.iter());
+                units.push(Unit { first: placed.len(), rows: None });
                 placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
                 textured.push(None);
             }
+            // The rows of the batch being read, and which batch.
+            let mut open: Option<(u32, Vec<u8>)> = None;
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
@@ -600,13 +749,39 @@ impl<D: Device> Renderer<D> {
                 held.frame = self.frame;
                 let rows =
                     placement.world_from_mesh.map_or(IDENTITY, |r| r.map(|row| row.map(f64::from)));
+                // A batch's rows follow one another: the first opens a
+                // unit, and each adds its row to what the device will hold.
+                match (&placement.batch, &mut open) {
+                    (Some(row), Some((node, bytes))) if *node == row.node && row.row != 0 => {
+                        row_bytes(placement, row, bytes);
+                    }
+                    (Some(row), _) => {
+                        if let Some((node, bytes)) = open.take() {
+                            self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
+                        }
+                        units.push(Unit { first: placed.len(), rows: None });
+                        let mut bytes = Vec::new();
+                        row_bytes(placement, row, &mut bytes);
+                        open = Some((row.node, bytes));
+                    }
+                    (None, _) => {
+                        if let Some((node, bytes)) = open.take() {
+                            self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
+                        }
+                        units.push(Unit { first: placed.len(), rows: None });
+                    }
+                }
+                let held = self.held.get(&key).ok_or(Error::Invalid("geometry"))?;
+                // A batch's draw carries its material's colour; each row's
+                // tint is in its row.
+                let reflectance = placement.batch.map_or(placement.surface.reflectance, |row| row.base);
                 placed.push((
                     held.vertices,
                     held.indices,
                     held.index_count,
                     rows,
                     held.bounds,
-                    placement.surface.reflectance,
+                    reflectance,
                 ));
                 textured.push(match &placement.texture {
                     None => None,
@@ -628,7 +803,21 @@ impl<D: Device> Renderer<D> {
                 });
             }
 
-            let boxes: Vec<_> = placed.iter().map(|p| (p.4, p.3)).collect();
+            if let Some((node, bytes)) = open.take() {
+                self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
+            }
+            // What each unit can shadow from: a placement's box where it is,
+            // or the box of all a batch's rows, already in world space.
+            let boxes: Vec<_> = (0..units.len())
+                .map(|u| {
+                    let end = units.get(u + 1).map_or(placed.len(), |next| next.first);
+                    let of = &placed[units[u].first..end];
+                    match (units[u].rows, of) {
+                        (None, [one]) => (one.4, one.3),
+                        _ => (bounds_in_world(of), IDENTITY),
+                    }
+                })
+                .collect();
             let view = snapshot
                 .sun
                 .as_ref()
@@ -654,28 +843,38 @@ impl<D: Device> Renderer<D> {
             // name a target that has been drawn once.
             if view.is_some() || !self.shadow_drawn {
                 let draws: Vec<Draw> = match &view {
-                    Some(view) => placed
+                    Some(view) => units
                         .iter()
                         .zip(&view.casts)
                         .filter(|(_, casts)| **casts)
-                        .map(|((vertices, indices, index_count, rows, _, _), _)| {
+                        .map(|(unit, _)| {
+                            let (vertices, indices, index_count, rows, _, _) = &placed[unit.first];
                             let mut constants = Vec::with_capacity(SHADOW_CONSTANTS as usize);
-                            matrix(&view.rows, rows, &mut constants);
+                            // A batch's rows place its mesh; the draw adds nothing.
+                            matrix(&view.rows, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
                             Draw {
                                 vertices: *vertices,
                                 indices: *indices,
                                 index_count: *index_count,
                                 constants,
                                 texture: None,
-                                pipeline: None,
-                                rows: None,
+                                pipeline: unit.rows.map(|_| self.shadow_rows_pipeline),
+                                rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                             }
                         })
                         .collect(),
                     None => Vec::new(),
                 };
-                let reads: Vec<_> =
-                    draws.iter().map(|d| (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture)).collect();
+                // A draw's rows, with the version of what their buffer held.
+                let versions: HashMap<BufferId, (BufferId, u32, u64)> =
+                    units.iter().filter_map(|u| u.rows).map(|r| (r.0, r)).collect();
+                let reads: Vec<_> = draws
+                    .iter()
+                    .map(|d| {
+                        let rows = d.rows.and_then(|r| versions.get(&r.buffer).copied());
+                        (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture, rows)
+                    })
+                    .collect();
                 if self.shadow_drawn && reads == self.shadow_holds {
                     self.shadow_passes.1 += 1;
                 } else {
@@ -693,18 +892,21 @@ impl<D: Device> Renderer<D> {
                 }
             }
 
-            let mut draws = Vec::with_capacity(placed.len());
-            for ((id, (vertices, indices, index_count, rows, _, reflectance)), texture) in
-                (1u32..).zip(&placed).zip(&textured)
-            {
+            let mut draws = Vec::with_capacity(units.len());
+            for unit in &units {
+                let (vertices, indices, index_count, rows, _, reflectance) = &placed[unit.first];
+                // Placements are numbered from one; a batch's draw carries
+                // its first row's number and the device adds the row's.
+                let id = u32::try_from(unit.first + 1).map_err(|_| Error::Invalid("placements"))?;
+                let rows = if unit.rows.is_some() { &IDENTITY } else { rows };
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
                     index_count: *index_count,
                     constants: constants(&clip, rows, eye, *reflectance, id),
-                    texture: *texture,
-                    pipeline: None,
-                    rows: None,
+                    texture: textured[unit.first],
+                    pipeline: unit.rows.map(|_| self.rows_pipeline),
+                    rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                 });
             }
             self.device.render(&Pass {
@@ -726,6 +928,13 @@ impl<D: Device> Renderer<D> {
             if !keep {
                 device.destroy_buffer(held.vertices);
                 device.destroy_buffer(held.indices);
+            }
+            keep
+        });
+        self.batches.retain(|_, rows| {
+            let keep = rows.frame == frame;
+            if !keep {
+                device.destroy_buffer(rows.buffer);
             }
             keep
         });
@@ -825,7 +1034,14 @@ mod tests {
 
     #[test]
     fn a_device_without_a_needed_feature_is_refused_by_that_features_name() {
-        let shaders = Shaders { scene_vertex: &[], scene_fragment: &[], shadow_vertex: &[] };
+        let shaders = Shaders {
+            scene_vertex: &[],
+            scene_fragment: &[],
+            shadow_vertex: &[],
+            scene_rows_vertex: &[],
+            scene_rows_fragment: &[],
+            shadow_rows_vertex: &[],
+        };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {
             Err(Error::Unsupported(what)) => assert_eq!(what, "sampled 32-bit float depth"),

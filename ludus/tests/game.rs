@@ -94,9 +94,10 @@ fn worker(store: &Store) -> (Scene, mpsc::Receiver<u64>) {
     let assets = Assets::new(std::fs::File::open(&store.0).unwrap().into());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let (vertex, fragment, shadow) = (spirv("scene.vert"), spirv("scene.frag"), spirv("shadow.vert"));
+        let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders")))
+            .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
         let device = Vulkan::new(320, 180).expect("a Vulkan adapter");
-        let shaders = Shaders { scene_vertex: &vertex, scene_fragment: &fragment, shadow_vertex: &shadow };
+        let shaders = files.shaders();
         let mut renderer = Renderer::new(device, &shaders, 1024).unwrap();
         let mut frames = 0;
         let config = Config { token: [7; 16], generation: 1, grant: 1 << 20, assets: Some(assets) };
@@ -217,9 +218,10 @@ fn a_lost_worker_ends_the_game_with_an_error() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let assets = Assets::new(std::fs::File::open(&store.0).unwrap().into());
     let served = std::thread::spawn(move || {
-        let (vertex, fragment, shadow) = (spirv("scene.vert"), spirv("scene.frag"), spirv("shadow.vert"));
+        let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders")))
+            .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
         let device = Vulkan::new(64, 36).expect("a Vulkan adapter");
-        let shaders = Shaders { scene_vertex: &vertex, scene_fragment: &fragment, shadow_vertex: &shadow };
+        let shaders = files.shaders();
         let mut renderer = Renderer::new(device, &shaders, 256).unwrap();
         let config = Config { token: [7; 16], generation: 1, grant: 1 << 20, assets: Some(assets) };
         // A worker that serves one owner and is then cut off.

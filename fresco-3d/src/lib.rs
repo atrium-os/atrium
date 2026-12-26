@@ -887,9 +887,19 @@ pub struct GeometrySurface {
     /// The texture whose colour multiplies the surface's reflectance. The
     /// geometry then has UVs.
     pub texture: Option<Arc<Texture>>,
-    /// For a row of a batch: the batch's node and the row's number. The
-    /// rows of one batch follow one another in row order.
-    pub batch: Option<(u32, u32)>,
+    /// For a row of a batch. The rows of one batch follow one another in
+    /// row order, and share its geometry and texture.
+    pub batch: Option<InBatch>,
+}
+
+/// Which row of which batch a placement is, and what its reflectance was
+/// made of: the material's colour times the row's tint over 255.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InBatch {
+    pub node: u32,
+    pub row: u32,
+    pub base: [f32; 3],
+    pub tint: [u8; 4],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1026,7 +1036,7 @@ impl Snapshot {
                             surface: PhysicalSurfaceParams { mesh: batch.declared.geometry, reflectance },
                             world_from_mesh: Some(row.world_from_mesh),
                             texture: texture.clone(),
-                            batch: Some((id, number)),
+                            batch: Some(InBatch { node: id, row: number, base, tint: row.tint }),
                         });
                     }
                     continue;
@@ -2871,7 +2881,8 @@ mod geometry_tests {
         s.commit(0, |_, snapshot, graph, _| {
             assert_eq!(snapshot.geometry.len(), 100);
             for (i, placed) in (0u32..).zip(&snapshot.geometry) {
-                assert_eq!(placed.batch, Some((4, i)));
+                let tint = [255, (i * 2) as u8, 0, 255];
+                assert_eq!(placed.batch, Some(InBatch { node: 4, row: i, base: [0.5; 3], tint }));
                 assert_eq!(placed.world_from_mesh, Some(rows[i as usize].world_from_mesh));
                 let green = 0.5 * (f32::from((i * 2) as u8) / 255.0);
                 assert_eq!(placed.surface.reflectance, [0.5, green, 0.]);
