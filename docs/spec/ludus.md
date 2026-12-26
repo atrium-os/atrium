@@ -1638,13 +1638,83 @@ small squares twice, as one instanced draw and one placement at a time,
 and requires the same colour and the same visibility number at every
 pixel; then part of the rows, a row rewritten, and both kinds of pipeline
 in one pass; a second test tries each refusal. `ludus-m1-check.sh` counts
-both (15 items).
+both.
 
 | Driver | Result |
 |---|---|
 | llvmpipe (cloud container) | Both pass |
 | Atrium's own, CPU backend | Refusals pass. The picture test fails: colours and positions agree, but 1,305 of 65,536 pixels carry the visibility number of the row before or after. Row zero is never wrong and the error is always one, which is what interpolating an integer's bits as a float would give: the backend does not seem to honour `flat` on a varying. With the driver's thread. |
 | Atrium's own, iGPU | Not yet run |
+
+### 9.16 M5, step 2 as built: batches
+
+A batch is one geometry with one material, drawn once for each of its
+rows. It is one node of the scene, so ten thousand crates cost one of the
+260 nodes a scene may hold, where ten thousand models could not exist.
+
+- **The record** (`fresco-3d`). `BATCH` (0x1014) names a geometry, a
+  material and a number of rows, 1 to 65,536, fixed for the batch's life.
+  Its rows arrive in `DATA` records (stream 0), 52 bytes each: twelve
+  floats that place the mesh in the world, then a four-byte tint that
+  multiplies the material's colour. A row is checked as a model's
+  placement is (finite, bounded, not flattened), and a batch is complete
+  only with all its rows. The new operation `ROWS` (10: node, first row,
+  whole rows) replaces rows the batch already has, in a staged copy the
+  commit publishes; it cannot add rows or reach past the end. A batch is
+  charged 128 bytes and 52 a row against the scene's grant, and every row
+  counts its mesh's triangles against the triangle limit.
+- **What it means.** A snapshot holds a batch as its rows, one placement
+  each, in row order, where the batch's node stands among the models.
+  The reference renderers therefore need nothing new, and a batch is by
+  definition the picture of as many models.
+- **The renderer** (`ludus-render/src/scene.rs`). The rows of one batch
+  are one draw in the scene pass and one in the shadow pass, with the
+  `-DROWS` stages and a rows buffer on the device. The buffer is created
+  when the batch first appears or its length changes; after that only the
+  span from the first changed row to the last is written. The kept shadow
+  map's key holds, for each batch draw, the rows buffer, their count and a
+  version that every write changes, since rows are the one thing a device
+  rewrites. For the sun's view a batch is one box, the union of its rows'
+  boxes, so a batch that reaches into the view is drawn whole into the
+  shadow map. The visibility number of row *i* is the batch's first
+  placement number plus *i*, as if the rows were models.
+- **The game side.** `ludus_scene::Scene::batch`, `set_rows` and
+  `remove_batch`; in the runtime `Game::batch(like, rows, body)` makes one
+  entity a row with a `Transform`, a `Row` (batch, row number, tint) and
+  a body if asked, and the draw step sends each run of neighbouring rows
+  that changed as one `ROWS` record, counted in `Link::rows`. The yard
+  takes `--crates N` and drops a pile of N small crates, each a falling
+  body, as one batch.
+
+What was measured, on llvmpipe in the cloud container (the driver in the
+table is what matters; times there are not product numbers):
+
+| Check | Result |
+|---|---|
+| 576 blocks in one batch against the reference, 1280x720, sunlit | 565 in view; 35 pixels differ in what is seen (0.004%), 0.39% in light (drawn one model at a time: the same count) |
+| The same frame from models and from the batch | Same placement at every pixel within the visibility tolerance |
+| A row moved inside the batch's box | 52 bytes to the device; the frame equals a fresh renderer's (with the rows version left out of the shadow key: 275 pixels lit by a row that had gone) |
+| 10,000 crates in one batch against the reference | 9,668 in view; 104 of 921,600 pixels differ (0.011%, tolerance 0.02%); 520,000 bytes of rows; one crate moved: 52 bytes |
+| 10,000 crates through the game runtime and the wire | 520,000 bytes of rows and under 3% of headers; one moved crate 52 bytes and its header; three neighbours and one apart: two records |
+| 196 crates as a batch and as 196 models, through the runtime | Same picture within one pixel in 5,000 |
+| The yard with `--crates 200` | Every crate falls and is sent as rows only; the level's own placements and the ball's path are those of a play without the pile |
+
+`ludus-m1-check.sh` has 16 items and `ludus-m2-check.sh` 16; both pass on
+llvmpipe.
+
+Limits of this step, on purpose:
+
+- A batch's rows are written to the device as one span, first changed row
+  to last. Two crates far apart in a large batch rewrite what lies
+  between. Runs, as the wire already sends, are the change to make if a
+  measurement asks for it.
+- A batch casts and is culled as one box. Per-row culling is the scene
+  kernel's (§9.14).
+- A row cannot be removed, only moved or the whole batch replaced.
+- A batch has no texture coordinates of its own per row and one material.
+- Not yet run on Atrium's own driver: its CPU backend fails step 1's
+  picture test on the visibility number (§9.15), which this step uses the
+  same way, and the iGPU run waits for a slot.
 
 ## 10. Where it will not work
 

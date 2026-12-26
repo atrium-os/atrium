@@ -853,3 +853,50 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
     let (compared, differ, _) = lighting(&back, &snapshot);
     println!("the frame before the move against the scene after it: {differ} of {compared} differ in light");
 }
+
+#[test]
+fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
+    let mut renderer = renderer();
+    let mut snapshot = crowd(100);
+    snapshot.sun = None;
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let in_view = (1..=10_000).filter(|id| reference.iter().flatten().any(|(seen, _)| seen == id)).count();
+    assert!(in_view > 9_000, "only {in_view} crates are in view");
+
+    let first = renderer.render(&snapshot).unwrap();
+    let wall = &snapshot.geometry[0].geometry;
+    let meshes = ((wall.positions.len() + 8) * 20 + (wall.triangles.len() + 12) * 12) as u64;
+    assert_eq!(first.uploaded_bytes, meshes + 10_000 * 52, "one crate's mesh and 52 bytes a crate");
+    let mut times = Vec::new();
+    let mut frame = first;
+    for _ in 0..3 {
+        let start = Instant::now();
+        frame = renderer.render(&snapshot).unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(frame.uploaded_bytes, 0);
+    }
+    let wrong = disagreements(&frame, &reference);
+    println!(
+        "10,000 crates: {in_view} in view, {wrong} px disagree ({:.4}%), frame ms {:.1} {:.1} {:.1} (render and readback, not a product number)",
+        wrong as f64 * 100.0 / reference.len() as f64, times[0], times[1], times[2]
+    );
+    assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
+    // Each crate is its own tint over the material's colour.
+    let env = snapshot.environment.radiance;
+    for (px, seen) in frame.colour.iter().zip(&frame.visibility) {
+        if let Some((id, _)) = seen {
+            let r = snapshot.geometry[*id as usize].surface.reflectance;
+            let want = [r[0] * env[0], r[1] * env[1], r[2] * env[2]];
+            assert!((0..3).all(|c| (px[c] - want[c]).abs() <= 1e-6), "placement {id}: {px:?} for {want:?}");
+        }
+    }
+
+    // One crate in ten thousand moves: its row is all that is sent.
+    snapshot.geometry[1 + 5_050].world_from_mesh.as_mut().unwrap()[2][3] = 2.0;
+    let moved = renderer.render(&snapshot).unwrap();
+    assert_eq!(moved.uploaded_bytes, 52);
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let wrong = disagreements(&moved, &reference);
+    assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "after a crate moved, {wrong} pixels disagree");
+    assert!(disagreements(&frame, &reference) > 20, "a crate that stayed went unnoticed");
+}

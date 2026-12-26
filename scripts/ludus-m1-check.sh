@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 15
+gate_begin ludus-m1 16
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -75,17 +75,22 @@ ran "the fitted shadow map keeps its size in a turn, moves by texels, and draws 
 ran "a batch's rows are drawn as its placements, follow a rewrite, and are refused where they do not fit" "
     a_batch_is_drawn_as_its_placements_one_at_a_time_and_follows_its_rows
     rows_are_refused_where_they_do_not_fit"
+ran "a batch is seen, lit and shadowed as the reference sees its rows, ten thousand crates among them" "
+    a_batch_is_its_rows_as_placements_and_takes_new_rows_only_at_a_commit
+    a_batch_counts_every_row_against_the_triangle_limit
+    a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
+    ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "
     three_hundred_frames_of_moving_models_over_one_connection
     the_worker_binary_serves_its_standard_input_and_dumps_its_last_frame"
 
-# Three timed frames for each of the seven scene runs, and the adapter they
+# Three timed frames for each of the eight scene runs, and the adapter they
 # came from: a timing without its adapter means nothing.
 adapter=$(sed -n 's/.*adapter: //p' "$log" | head -1)
 timed=$(grep -c 'frame ms [0-9.]* [0-9.]* [0-9.]* ' "$log" || true)
-check "three timed frames for each of seven scene runs" 7 "$timed"
+check "three timed frames for each of eight scene runs" 8 "$timed"
 printf '  adapter: %s\n' "${adapter:-unknown}"
 grep -o '^.*frame ms [0-9.]* [0-9.]* [0-9.]*' "$log" | sed 's/^test [a-z_]* \.\.\. //; s/^/  /'
 gate_end

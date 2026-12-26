@@ -21,7 +21,7 @@ pub mod system;
 mod level;
 mod physics;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use bevy_app::{App, FixedUpdate, PostUpdate};
 use bevy_ecs::prelude::*;
@@ -31,13 +31,13 @@ use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
 pub use level::Level;
-pub use ludus_scene::index::Index;
+pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::Scene;
 pub use physics::{Body, Physics};
 
 /// What a game needs in scope.
 pub mod prelude {
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Simulate, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Row, Simulate, View};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
     pub use bevy_math::{Quat, Vec3};
@@ -73,6 +73,23 @@ impl Drawn {
     }
     pub fn model(&self) -> ludus_scene::Model {
         self.model
+    }
+}
+
+/// An entity the worker draws as one row of a batch. Its `Transform` is
+/// where, as for a [`Drawn`].
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Row {
+    batch: ludus_scene::Batch,
+    row: u32,
+    pub tint: [u8; 3],
+}
+impl Row {
+    pub fn batch(&self) -> ludus_scene::Batch {
+        self.batch
+    }
+    pub fn row(&self) -> u32 {
+        self.row
     }
 }
 
@@ -167,6 +184,12 @@ pub struct Link {
     view: Option<View>,
     /// Set by the first failure; nothing is sent after it.
     fault: Option<String>,
+    /// Each batch's rows as the worker has them.
+    batches: HashMap<ludus_scene::Batch, Vec<ludus_scene::Row>>,
+    /// Something is staged that no frame has committed yet.
+    staged: bool,
+    /// Rows sent, in all.
+    pub rows: u64,
     /// Placements sent, in all and in the last frame that sent any.
     pub placements: u64,
     pub last_placements: u64,
@@ -193,6 +216,7 @@ pub(crate) fn placement(transform: &Transform) -> Placement {
 fn draw(
     mut link: ResMut<Link>,
     mut moved: Query<(&mut Drawn, &Transform), Changed<Transform>>,
+    rows: Query<(&Row, &Transform), Or<(Changed<Transform>, Changed<Row>)>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -210,7 +234,30 @@ fn draw(
                 sent += 1;
             }
         }
-        let mut staged = sent != 0;
+        // Rows that differ from what the worker has, by batch; each run of
+        // neighbours goes as one edit.
+        let mut rows_sent = false;
+        let mut differ: HashMap<ludus_scene::Batch, Vec<u32>> = HashMap::new();
+        for (row, transform) in &rows {
+            let now = ludus_scene::Row { at: placement(transform), tint: row.tint };
+            let has = link.batches.get_mut(&row.batch).and_then(|has| has.get_mut(row.row as usize));
+            let has = has.ok_or(ludus_scene::Error::Protocol("a row of no batch"))?;
+            if *has != now {
+                *has = now;
+                differ.entry(row.batch).or_default().push(row.row);
+            }
+        }
+        for (batch, mut which) in differ {
+            which.sort_unstable();
+            let has = &link.batches[&batch];
+            for run in which.chunk_by(|a, b| a + 1 == *b) {
+                let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+                link.scene.set_rows(batch, run[0], &has[first..=last])?;
+                link.rows += run.len() as u64;
+                rows_sent = true;
+            }
+        }
+        let mut staged = sent != 0 || rows_sent || std::mem::take(&mut link.staged);
         if let Some(view) = view.filter(|v| link.view != Some(**v)) {
             link.scene.set_camera(&view.camera())?;
             link.view = Some(*view);
@@ -262,8 +309,18 @@ impl Game {
         app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));
 
-        let mut link =
-            Link { scene, view: None, fault: None, placements: 0, last_placements: 0, commits: 0, last_bytes: 0 };
+        let mut link = Link {
+            scene,
+            view: None,
+            fault: None,
+            batches: HashMap::new(),
+            staged: false,
+            rows: 0,
+            placements: 0,
+            last_placements: 0,
+            commits: 0,
+            last_bytes: 0,
+        };
         let mut physics = Physics::default();
         Level::build(index, &mut link.scene, &mut physics, app.world_mut())?;
         link.view = app.world().get_resource::<View>().copied();
@@ -322,6 +379,35 @@ impl Game {
         if let Some(mut transform) = world.get_mut::<Transform>(entity) {
             transform.translation = translation;
         }
+    }
+
+    /// A batch drawn with the geometry and material of `like`, a drawn
+    /// entity: one new entity for each of `rows`, with its `Transform`, its
+    /// [`Row`] and, where `body` gives a shape, a body. The next frame
+    /// commits it. The number of rows is the batch's for life.
+    pub fn batch(
+        &mut self,
+        like: Entity,
+        rows: &[(Transform, [u8; 3])],
+        body: Option<(ludus_scene::index::Body, ludus_scene::index::Shape)>,
+    ) -> Result<Vec<Entity>, ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let model = world.get::<Drawn>(like).ok_or(ludus_scene::Error::Protocol("not a drawn entity"))?.model;
+        let wire: Vec<_> = rows.iter().map(|(at, tint)| ludus_scene::Row { at: placement(at), tint: *tint }).collect();
+        let mut link = world.resource_mut::<Link>();
+        let batch = link.scene.batch(model.geometry(), model.material(), &wire)?;
+        link.batches.insert(batch, wire);
+        link.staged = true;
+        let mut entities = Vec::with_capacity(rows.len());
+        for ((at, tint), row) in rows.iter().zip(0u32..) {
+            let solid = body.and_then(|(body, shape)| world.resource_mut::<Physics>().add(body, shape, at));
+            let mut entity = world.spawn((*at, Row { batch, row, tint: *tint }));
+            if let Some(solid) = solid {
+                entity.insert(solid);
+            }
+            entities.push(entity.id());
+        }
+        Ok(entities)
     }
 
     pub fn transform(&self, entity: Entity) -> Option<Transform> {

@@ -16,10 +16,11 @@ use std::os::unix::net::UnixStream;
 
 use aqueduct::{envelope, flag, Header};
 use fresco_3d::{
-    GeometryAssetParams, Limits, MaterialParams, ModelParams, TextureAssetParams, ACCEPT, CAMERA,
-    ENVIRONMENT, FRAME, GEOMETRY_ASSET, HELLO, LIMITS, MATERIAL, MAX_RECORD, MODEL, QUIT, SUN,
-    TEXTURE_ASSET,
+    BatchParams, GeometryAssetParams, Limits, MaterialParams, ModelParams, TextureAssetParams, ACCEPT, BATCH,
+    BATCH_ROW_BYTES, CAMERA, DATA, ENVIRONMENT, FRAME, GEOMETRY_ASSET, HELLO, LIMITS, MATERIAL, MAX_RECORD, MODEL,
+    QUIT, ROWS, ROWS_HEADER, STREAM_ROWS, SUN, TEXTURE_ASSET,
 };
+pub use fresco_3d::MAX_BATCH_ROWS;
 pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
 use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
 
@@ -75,6 +76,46 @@ pub struct Model {
     node: u32,
     geometry: Geometry,
     material: Material,
+}
+
+/// One geometry with one material, drawn once for each of its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Batch {
+    node: u32,
+    rows: u32,
+}
+
+impl Batch {
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+}
+
+/// One of a batch's rows: where it is, and a tint, 0..=255 for zero to
+/// one, that multiplies the material's colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    pub at: Placement,
+    pub tint: [u8; 3],
+}
+
+impl Row {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend(self.at.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        out.extend_from_slice(&[self.tint[0], self.tint[1], self.tint[2], 255]);
+    }
+}
+
+/// Rows a record carries.
+const ROWS_PER_RECORD: usize = (MAX_RECORD - ROWS_HEADER) / BATCH_ROW_BYTES;
+
+impl Model {
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+    pub fn material(&self) -> Material {
+        self.material
+    }
 }
 
 /// What a long-lived worker has done for this scene so far.
@@ -256,6 +297,48 @@ impl Scene {
             world_from_mesh: at,
         };
         self.set(model.node, MODEL, &params)
+    }
+
+    /// A batch of `rows.len()` rows, at least one and no more than
+    /// [`MAX_BATCH_ROWS`]. The number is fixed for the batch's life.
+    pub fn batch(&mut self, geometry: Geometry, material: Material, rows: &[Row]) -> Result<Batch> {
+        let count = u32::try_from(rows.len()).ok().filter(|n| (1..=MAX_BATCH_ROWS).contains(n));
+        let count = count.ok_or(Error::Protocol("rows in a batch"))?;
+        let node = self.node()?;
+        self.set(node, BATCH, &BatchParams { geometry: geometry.0, material: material.0, rows: count })?;
+        let mut payload = Vec::with_capacity(MAX_RECORD);
+        for chunk in rows.chunks(ROWS_PER_RECORD) {
+            payload.clear();
+            payload.extend(node.to_le_bytes());
+            payload.push(STREAM_ROWS);
+            chunk.iter().for_each(|row| row.write(&mut payload));
+            self.send(DATA, 0, &payload)?;
+        }
+        Ok(Batch { node, rows: count })
+    }
+
+    /// Replace the rows from `first` on with `rows`, all of which the batch
+    /// must already have. Only these rows are sent.
+    pub fn set_rows(&mut self, batch: Batch, first: u32, rows: &[Row]) -> Result<()> {
+        let end = u32::try_from(rows.len()).ok().and_then(|n| first.checked_add(n));
+        if end.is_none_or(|end| end > batch.rows) {
+            return Err(Error::Protocol("rows outside their batch"));
+        }
+        let mut payload = Vec::with_capacity(MAX_RECORD);
+        for (i, chunk) in rows.chunks(ROWS_PER_RECORD).enumerate() {
+            payload.clear();
+            payload.extend(batch.node.to_le_bytes());
+            payload.extend((first + (i * ROWS_PER_RECORD) as u32).to_le_bytes());
+            chunk.iter().for_each(|row| row.write(&mut payload));
+            self.send(ROWS, 0, &payload)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_batch(&mut self, batch: Batch) -> Result<()> {
+        let payload = fresco_protocol::encode(&SceneNodeClearPayload { node_id: batch.node })
+            .map_err(|_| Error::Protocol("encode"))?;
+        self.send(control::OP_SCENE_NODE_CLEAR, 0, &payload)
     }
 
     pub fn remove(&mut self, model: Model) -> Result<()> {

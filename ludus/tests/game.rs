@@ -11,16 +11,9 @@ use ludus::prelude::*;
 use ludus::{Index, Link};
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
-use ludus_render::{Renderer, Shaders};
+use ludus_render::Renderer;
 use ludus_scene::index::{self, Camera, Material, Model, Shape, Sun};
 use ludus_scene::Scene;
-
-fn spirv(name: &str) -> Vec<u32> {
-    let path = format!("{}/../ludus-render/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"));
-    bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
-}
 
 struct Store(std::path::PathBuf);
 impl Store {
@@ -426,4 +419,132 @@ mod through_limend {
         };
         assert!(status.success(), "the worker ended with {status}");
     }
+}
+
+/// A worker as [`worker`] makes one, which also hands back what its last
+/// frame saw at each pixel.
+fn watched(store: &Store) -> (Scene, mpsc::Receiver<Vec<Option<u32>>>) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let assets = Assets::new(std::fs::File::open(&store.0).unwrap().into());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders")))
+            .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
+        let device = Vulkan::new(320, 180).expect("a Vulkan adapter");
+        let mut renderer = Renderer::new(device, &files.shaders(), 1024).unwrap();
+        let mut last = Vec::new();
+        let config = Config { token: [7; 16], generation: 1, grant: 4 << 20, assets: Some(assets) };
+        serve(theirs, config, &mut renderer, |_, frame| {
+            last = frame.visibility.iter().map(|seen| seen.map(|(id, _)| id)).collect();
+            Ok(())
+        })
+        .unwrap();
+        tx.send(last).unwrap();
+    });
+    (Scene::connect(ours).unwrap(), rx)
+}
+
+/// Where crate `i` of a square of `side` by `side` stands on the slab.
+fn stood(i: u32, side: u32) -> Transform {
+    let step = 16.0 / side as f32;
+    let at = |n: u32| -8.0 + step * (n as f32 + 0.5);
+    Transform {
+        translation: Vec3::new(at(i % side), step * 0.3, at(i / side)),
+        rotation: Quat::from_rotation_y(i as f32 * 0.37),
+        scale: Vec3::splat(step * 0.3),
+    }
+}
+
+#[test]
+fn ten_thousand_crates_go_as_one_batch_and_a_moved_one_costs_one_row() {
+    let store = Store::new("crates");
+    let geometry = store.put(&cube());
+    let (scene, last) = watched(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let marker = game.named("marker").unwrap();
+    let before = game.link_mut().scene().stats().unwrap();
+
+    let rows: Vec<_> = (0..10_000u32).map(|i| (stood(i, 100), [200, (i % 256) as u8, 90])).collect();
+    let sent = game.link().sent_bytes();
+    let crates = game.batch(marker, &rows, None).unwrap();
+    assert_eq!(crates.len(), 10_000);
+    game.frame().unwrap();
+    // 52 bytes a crate, and the records' headers: under 3% more.
+    let cost = game.link().sent_bytes() - sent;
+    assert!((520_000..536_000).contains(&cost), "ten thousand crates cost {cost} bytes on the wire");
+    let held = game.link_mut().scene().stats().unwrap();
+    assert_eq!(held.device_bytes, before.device_bytes + 520_000, "the crates' mesh was on the device already");
+
+    // A frame in which no crate moves sends no row (the level's ball is
+    // falling, and goes as its own placement); one crate lifted sends its
+    // row.
+    game.frame().unwrap();
+    assert_eq!(game.link().rows, 0);
+    let still = game.link().last_bytes;
+    game.place(crates[5_050], Vec3::new(0.0, 2.0, 0.0));
+    game.frame().unwrap();
+    assert_eq!(game.link().rows, 1);
+    let bytes = game.link().last_bytes - still;
+    assert!((52..52 + 40).contains(&bytes), "one moved crate costs {bytes} bytes");
+    let after = game.link_mut().scene().stats().unwrap();
+    assert_eq!(after.device_bytes, held.device_bytes + 52);
+
+    // Neighbours go together, others apart; a tint is an edit like a move.
+    for at in [10usize, 11, 12, 9_000] {
+        let mut row = game.app.world_mut().get_mut::<Row>(crates[at]).unwrap();
+        row.tint = [10, 250, 10];
+    }
+    game.frame().unwrap();
+    assert_eq!(game.link().rows, 5);
+    let bytes = game.link().last_bytes - still;
+    assert!((4 * 52..4 * 52 + 80).contains(&bytes), "three neighbours and one apart cost {bytes} bytes");
+
+    // The lifted crate is seen: it is placement 3 + 5050, after the level's
+    // three models.
+    game.quit().unwrap();
+    let seen = last.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(seen.iter().flatten().any(|id| *id == 3 + 5_050), "the lifted crate is not in the last frame");
+    let kinds = seen.iter().flatten().filter(|id| **id >= 3).collect::<std::collections::BTreeSet<_>>().len();
+    assert!(kinds > 2_000, "only {kinds} crates are in view");
+}
+
+#[test]
+fn a_batch_of_crates_is_the_picture_of_as_many_models() {
+    let store = Store::new("alike");
+    let geometry = store.put(&cube());
+    let count = 200u32;
+
+    let (scene, as_batch) = watched(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let marker = game.named("marker").unwrap();
+    let rows: Vec<_> = (0..count).map(|i| (stood(i, 14), [255; 3])).collect();
+    game.batch(marker, &rows[..196], None).unwrap();
+    game.frame().unwrap();
+    game.quit().unwrap();
+    let as_batch = as_batch.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    let mut apart = level(geometry);
+    for (at, _) in &rows[..196] {
+        apart.models.push(Model {
+            name: String::new(),
+            geometry: 0,
+            material: 0,
+            translation: at.translation.to_array(),
+            rotation: at.rotation.to_array(),
+            scale: at.scale.to_array(),
+            body: index::Body::None,
+            shape: Shape::None,
+        });
+    }
+    let (scene, as_models) = watched(&store);
+    let game = Game::open(scene, &apart, Clock::Stepped).unwrap();
+    game.quit().unwrap();
+    let as_models = as_models.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    assert_eq!(as_batch.len(), as_models.len());
+    let crates = as_models.iter().flatten().filter(|id| **id >= 3).collect::<std::collections::BTreeSet<_>>().len();
+    assert!(crates > 150, "only {crates} of the models are in view");
+    let differ = as_batch.iter().zip(&as_models).filter(|(a, b)| a != b).count();
+    assert!(differ * 5_000 <= as_batch.len(), "{differ} pixels see another crate");
 }

@@ -518,3 +518,29 @@ fn the_ball_landing_is_heard_and_nothing_is_heard_before_it() {
     let energy: f32 = samples[first * 800..(first + 10) * 800].iter().map(|s| s * s).sum();
     assert!(energy > 1.0, "the knock is a sound, not a click: energy {energy}");
 }
+
+#[test]
+fn a_pile_of_crates_falls_as_one_batch() {
+    let dir = Dir::new("pile");
+    let bundle = bundle(&dir.0);
+    let plain = play(&dir.0, &bundle, "plain", "");
+    let pile = play_with(&dir.0, &bundle, "pile", "", &["--crates", "200"]);
+    let count = |name: &str| *pile.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!(count("crates"), 200);
+    // Every crate fell, so every row was sent again at least once, and none
+    // of that was a placement: the level's own models moved as they do
+    // without the pile.
+    assert!(count("rows") >= 200 * 10, "{} rows were sent", count("rows"));
+    assert_eq!(count("placements"), plain.counts["placements"]);
+    assert_eq!(pile.at["ball"], plain.at["ball"]);
+    // What the device took after the level opened is rows and nothing
+    // else: 52 bytes each, and at least the whole pile once.
+    let rows = count("device-bytes-at-end") - count("device-bytes-at-open");
+    assert!(rows >= 200 * 52 && rows % 52 == 0, "{rows} bytes went to the device after the level");
+    assert_eq!(count("shown"), count("commits"));
+    // The pile is in the picture.
+    let differ = pile.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    assert!(differ > 400, "the pile changed {differ} pixels of the last frame");
+}

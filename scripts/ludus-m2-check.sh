@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 15
+gate_begin ludus-m2 16
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -77,6 +77,10 @@ ran "the runtime simulates, takes input and draws by placements alone" "
     held_input_moves_the_ball_and_no_input_does_not
     a_level_naming_an_asset_the_title_lacks_is_refused
     a_lost_worker_ends_the_game_with_an_error"
+ran "ten thousand crates go as one batch, a moved one costs its row, and a pile of them falls in the yard" "
+    ten_thousand_crates_go_as_one_batch_and_a_moved_one_costs_one_row
+    a_batch_of_crates_is_the_picture_of_as_many_models
+    a_pile_of_crates_falls_as_one_batch"
 ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
     a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "

@@ -398,7 +398,7 @@ fn serve(
         evidence.record(true, h, p, scene.version, mesh_bytes)?;
         let oneway = matches!(
             h.op,
-            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | fresco_3d::DATA
+            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | fresco_3d::DATA | fresco_3d::ROWS
         );
         let expected_flags = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
         let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY
@@ -435,6 +435,10 @@ fn serve(
                 fresco_3d::LIMITS if p.is_empty() => Ok(scene.limits().to_wire().to_vec()),
                 fresco_3d::DATA => {
                     let _ = scene.data(p);
+                    continue;
+                }
+                fresco_3d::ROWS => {
+                    let _ = scene.rows(p);
                     continue;
                 }
                 control::OP_SCENE_NODE_CLEAR => {
