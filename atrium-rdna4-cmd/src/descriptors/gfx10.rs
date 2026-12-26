@@ -190,11 +190,11 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         }
         ImageViewType::Tex2DArray => TYPE_2D_ARRAY,
         ImageViewType::Cube => {
-            if p.array_layers < 6
-                || p.array_layers % 6 != 0
-                || p.array_layers.saturating_sub(p.base_array_layer) < 6
-            {
-                return Err("Cube view requires array_layers >= 6, array_layers % 6 == 0, and array_layers - base_array_layer >= 6");
+            // `array_layers` is the view's end: BASE_ARRAY counts layers, so
+            // the cubes may start at any layer.
+            let faces = p.array_layers.saturating_sub(p.base_array_layer);
+            if faces < 6 || faces % 6 != 0 {
+                return Err("Cube view requires array_layers - base_array_layer to be a non-zero multiple of 6");
             }
             TYPE_CUBE
         }
@@ -227,15 +227,14 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         SW_MODE_64KB_2D if p.format.is_depth_or_view() => {
             return Err("RDNA2 (gfx1036) tiled depth images are single-mip, single-layer so far")
         }
-        // Mips of a single-layer image: the hardware places each level.
-        SW_MODE_GFX10_64KB_R_X if p.array_layers == 1 && (p.mip_levels == 1 || p.byte_size.is_some()) => {
+        // The hardware places each mip and layer from the image's base (the
+        // swizzle XORs the slice into the address, so a layer is never its
+        // own surface): a view names its layers in BASE_ARRAY and DEPTH.
+        SW_MODE_GFX10_64KB_R_X if (p.mip_levels == 1 && p.array_layers == 1) || p.byte_size.is_some() => {
             GFX10_SW_MODE_64KB_R_X
         }
-        SW_MODE_GFX10_64KB_R_X if p.array_layers == 1 => {
-            return Err("an RDNA2 (gfx1036) tiled colour image with mips needs its chain's byte size")
-        }
         SW_MODE_GFX10_64KB_R_X => {
-            return Err("RDNA2 (gfx1036) tiled colour images are single-layer so far")
+            return Err("an RDNA2 (gfx1036) tiled colour image with mips or layers needs its byte size")
         }
         _ => return Err("RDNA2 (gfx1036) SW_MODE_64KB_2D is the depth swizzle; a tiled colour image names SW_MODE_GFX10_64KB_R_X"),
     };
@@ -276,7 +275,7 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         let bits = 16 - bpe.trailing_zeros();
         let (bw, bh) = (1u32 << (bits.div_ceil(2)), 1u32 << (bits / 2));
         let blocks = u64::from(p.width.div_ceil(bw)) * u64::from(p.height.div_ceil(bh));
-        (None, blocks * TILED_64KB_ALIGN_BYTES)
+        (None, blocks * TILED_64KB_ALIGN_BYTES * u64::from(p.array_layers))
     };
     let total = match p.byte_size {
         Some(sz) if sz < total => return Err("image precomputed byte_size is smaller than its footprint"),
@@ -499,8 +498,8 @@ mod tests {
             .unwrap();
             assert_eq!(d[3] >> 20 & 0x1f, GFX10_SW_MODE_64KB_R_X, "{format:?}");
         }
-        // Not 64 KiB aligned, mips without the chain's size, or layers:
-        // refused.
+        // Not 64 KiB aligned, mips without the chain's size, or a 2D view
+        // naming layers: refused.
         let base = ImageDescParams { va: 0x80_0000, width: 256, height: 256, sw_mode: SW_MODE_GFX10_64KB_R_X, ..ImageDescParams::default() };
         assert!(build_image_descriptor_gfx10(&ImageDescParams { va: 0x80_0100, ..base }).is_err());
         assert!(build_image_descriptor_gfx10(&ImageDescParams { mip_levels: 2, last_level: 1, ..base }).is_err());
@@ -517,6 +516,24 @@ mod tests {
             mip_levels: 9, last_level: 8, byte_size: Some(65_536), ..base
         })
         .is_err());
+        // Layers: an array view from the image's base with the layers named
+        // (layer 4 of 6, 2 mips: addrlib's slice is 327680 bytes), and a size
+        // below the layers' blocks, or no size, refused.
+        let arr = ImageDescParams {
+            view_type: ImageViewType::Tex2DArray, array_layers: 5, base_array_layer: 4,
+            mip_levels: 2, last_level: 1, byte_size: Some(6 * 327_680), ..base
+        };
+        let d = build_image_descriptor_gfx10(&arr).unwrap();
+        assert_eq!((d[0], d[3] >> 28, d[3] >> 20 & 0x1f), (0x80_0000 >> 8, TYPE_2D_ARRAY, GFX10_SW_MODE_64KB_R_X));
+        assert_eq!((d[4] & 0x1fff, d[4] >> 16 & 0x1fff), (4, 4), "DEPTH (last layer), BASE_ARRAY");
+        assert!(build_image_descriptor_gfx10(&ImageDescParams { byte_size: Some(4 * 65_536), ..arr }).is_err());
+        assert!(build_image_descriptor_gfx10(&ImageDescParams { byte_size: None, ..arr }).is_err());
+        // A cube from layer 1 of 7: BASE_ARRAY 1, DEPTH 6.
+        let d = build_image_descriptor_gfx10(&ImageDescParams {
+            view_type: ImageViewType::Cube, array_layers: 7, base_array_layer: 1, byte_size: Some(7 * 262_144), ..base
+        })
+        .unwrap();
+        assert_eq!((d[3] >> 28, d[4] & 0x1fff, d[4] >> 16 & 0x1fff), (TYPE_CUBE, 6, 1));
         // The GFX12 builder refuses the gfx10 colour swizzle.
         assert!(super::super::build_image_descriptor(&base).is_err());
     }

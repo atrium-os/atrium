@@ -221,10 +221,13 @@ impl RenderPassBuilder {
                 if !(1..=15).contains(&att.mip_levels) || att.mip_level >= att.mip_levels {
                     return Err("an RDNA2 tiled colour attachment's mip is past its mip count");
                 }
+                if !(1..=8192).contains(&att.layers) || att.layer >= att.layers {
+                    return Err("an RDNA2 tiled colour attachment's layer is past its layer count");
+                }
                 continue;
             }
-            if att.mip_level != 0 || att.mip_levels != 1 {
-                return Err("an RDNA2 linear colour attachment is one mip of its own");
+            if att.mip_level != 0 || att.mip_levels != 1 || att.layer != 0 || att.layers != 1 {
+                return Err("an RDNA2 linear colour attachment is one mip and one layer of its own");
             }
             // GFX10 has no colour pitch register: a linear target's pitch
             // is its width rounded up to 256 bytes.
@@ -263,9 +266,11 @@ impl RenderPassBuilder {
             }
             g.reg(r::CB_COLOR0_BASE + 0x3c * i, (att.va >> 8) as u32);
             g.reg(r::CB_COLOR0_BASE_EXT + 4 * i, (att.va >> 40) as u32);
-            // MIP_LEVEL; MIP0_HEIGHT, MIP0_WIDTH, MAX_MIP: the CB places the
-            // level from mip 0's extent and the mip count.
-            g.reg(r::CB_COLOR0_VIEW + 0x3c * i, att.mip_level << 26);
+            // SLICE_START, SLICE_MAX (the one layer drawn), MIP_LEVEL;
+            // MIP0_HEIGHT, MIP0_WIDTH, MAX_MIP, and MIP0_DEPTH (the last
+            // layer): the CB places the level and layer from mip 0's extent
+            // and the counts, as radv's ac_init_gfx10_cb_surface sets them.
+            g.reg(r::CB_COLOR0_VIEW + 0x3c * i, att.layer | att.layer << 13 | att.mip_level << 26);
             g.reg(r::CB_COLOR0_ATTRIB + 0x3c * i, 0);
             g.reg(
                 r::CB_COLOR0_ATTRIB2 + 4 * i,
@@ -273,7 +278,7 @@ impl RenderPassBuilder {
             );
             // COLOR_SW_MODE (linear, or SW_64KB_R_X), RESOURCE_TYPE 2D.
             let sw = if att.tiled_64kb { crate::descriptors::GFX10_SW_MODE_64KB_R_X } else { 0 };
-            g.reg(r::CB_COLOR0_ATTRIB3 + 4 * i, sw << 14 | 1 << 24);
+            g.reg(r::CB_COLOR0_ATTRIB3 + 4 * i, (att.layers - 1) | sw << 14 | 1 << 24);
             g.reg(r::CB_COLOR0_DCC_CONTROL + 0x3c * i, 0);
             g.reg(r::CB_COLOR0_INFO + 0x3c * i, cb_color_info10(att.format));
         }
@@ -1138,6 +1143,26 @@ mod tests {
         b.end_render_pass().unwrap();
         let (regs, _) = decode(&b.into_dwords().unwrap());
         assert_eq!(regs[&r::CB_COLOR0_VIEW], 3 << 26);
+        // Layer 4 of 6: the base address, the layer named.
+        let mut l = p.clone();
+        l.color_attachments[0].layer = 4;
+        l.color_attachments[0].layers = 6;
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&l).unwrap();
+        b.end_render_pass().unwrap();
+        let (lr, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(lr[&r::CB_COLOR0_VIEW], 4 | 4 << 13 | 3 << 26);
+        assert_eq!(lr[&r::CB_COLOR0_ATTRIB3], 5 | 27 << 14 | 1 << 24);
+        assert_eq!(lr[&r::CB_COLOR0_BASE], regs[&r::CB_COLOR0_BASE]);
+        for (layer, layers) in [(6, 6), (0, 0)] {
+            let mut bad = p.clone();
+            bad.color_attachments[0].layer = layer;
+            bad.color_attachments[0].layers = layers;
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            assert!(b.begin_render_pass(&bad).is_err(), "layer {layer} of {layers}");
+        }
         assert_eq!(regs[&r::CB_COLOR0_ATTRIB2], 255 | 255 << 14 | 8 << 28);
         assert_eq!(regs[&r::CB_COLOR0_ATTRIB3], 27 << 14 | 1 << 24);
         // A pass into mip 1 (128x128) whose app scissor and viewport are

@@ -12335,8 +12335,8 @@ fn tiled_colour_candidate(img: &AtriumImage, gfx1036: bool) -> Option<bool> {
         && img.width >= 64
         && img.height >= 64
         && (img.width > 64 || img.height > 64)
-        && (img.mip_levels == 1 || gfx1036)
-        && img.array_layers == 1
+        // gfx1036 tiles mips and layers too; GFX12 one of each.
+        && ((img.mip_levels == 1 && img.array_layers == 1) || gfx1036)
         && (is_color_4bpp || is_color_8bpp))
         .then_some(is_color_8bpp)
 }
@@ -12466,17 +12466,18 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     let logical = one_layer.saturating_mul(slices);
                     let is_color_4bpp = colour_tile_format(img.format).0;
                     if let Some(is_color_8bpp) = tiled_colour_candidate(&img, device_is_gfx1036(dev)) {
-                        if img.mip_levels > 1 {
-                            // The executor's chain (addrlib's), or the linear
-                            // levels if it keeps the image linear (as it does
-                            // past the chain's checked range).
+                        if img.mip_levels > 1 || img.array_layers > 1 {
+                            // The executor's chain (addrlib's) for every
+                            // layer, or the linear levels if it keeps the
+                            // image linear (as it does past the chain's
+                            // checked range).
                             let chain = aqueduct_gpu::tiling::gfx10_colour_mip_chain(
                                 if is_color_8bpp { 8 } else { 4 },
                                 img.width,
                                 img.height,
                                 img.mip_levels,
                             )
-                            .map_or(0, |c| c.bytes);
+                            .map_or(0, |c| c.bytes.saturating_mul(slices));
                             (chain.max(logical.next_multiple_of(4096)), 65_536u64)
                         } else {
                             let bx = (img.width as u64).div_ceil(128);
