@@ -768,6 +768,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn work_is_counted_at_every_call_and_not_once_a_function() {
+        // One function of four instructions, called from main over and
+        // over: each call is its own instruction and the callee's four.
+        let callee = [i(54, &[VOID, FREE, 0, 2]), i(248, &[FREE + 1]), i(253, &[]), i(56, &[])];
+        let calling = |times: u32| {
+            let body: Vec<Vec<u32>> = (0..times).map(|n| i(57, &[VOID, FREE + 2 + n, FREE])).collect();
+            let mut bytes = stage(&[], &[], &callee, &body);
+            // Room for the calls' ids.
+            bytes[12..16].copy_from_slice(&4096u32.to_le_bytes());
+            admit(&bytes)
+        };
+        assert_eq!(calling(2000).unwrap_err(), "stage: too much work for a pixel");
+        assert_eq!(calling(820).unwrap_err(), "stage: too much work for a pixel");
+        calling(800).unwrap();
+    }
+
+    #[test]
     fn a_stage_that_reaches_past_its_interface_is_refused() {
         // A store to the game's own numbers.
         let (heads, globals) = block(3, CLASS_UNIFORM);

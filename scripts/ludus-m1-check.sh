@@ -106,6 +106,7 @@ ran "a game's own surface stage is admitted only within its interface, and a bal
     the_smallest_stage_is_admitted_and_its_own_numbers_are_read_by_constant_indices
     a_stage_that_is_not_a_module_is_refused
     a_stage_that_could_run_without_end_is_refused
+    work_is_counted_at_every_call_and_not_once_a_function
     a_stage_that_reaches_past_its_interface_is_refused
     a_stage_with_an_instruction_outside_the_list_is_refused
     a_model_is_drawn_by_a_stage_from_the_titles_store_if_the_stage_is_admitted

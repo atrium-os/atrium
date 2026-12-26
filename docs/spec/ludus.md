@@ -2173,10 +2173,16 @@ check's name ("stage: a loop").
 **Which titles.** The stage is title-private: it is read from the
 bundle the title was installed and signed with, and no title can name
 another's. The design said "admitted under the extension policy"; no
-policy lookup is made today, so every title that carries a stage that
-passes the checks may use it. That gate (which titles may bring code
-for the GPU at all) is open, and is the person's and the store's to
-set, not the worker's.
+policy is asked, and none is needed for safety, for this reason: the
+module goes to the driver by `vkCreateShaderModule` in the title's own
+worker, whose GPU session and jailed executor serve that title alone,
+through the host's shader validator, which is the path any app's
+SPIR-V already takes. A stage is therefore no wider than the Vulkan an
+app may send today; the admission check only narrows it, so that the
+system's passes around the call keep their meaning. This holds while a
+stage is never compiled in a renderer shared between titles: one that
+did share would need operand types and structured control flow checked
+too, or a jail of its own.
 
 **The scene.** `STAGE_ASSET` (0x1018) `{ hash, interface }` names a
 module; `interface` is the number of the system stage it was built
@@ -2214,7 +2220,8 @@ refusal's name. Models that share a level material share its look.
 admitted only within its interface, and a ball drawn by a toon stage is
 the stage written again" (22 items): hand-assembled modules for each
 refusal, the real toon module admitted (1,732 words), the system's
-particle stage and a vertex stage refused; a lit, shadowed ball drawn
+particle stage and a vertex stage refused, one small function called
+2,000 times refused for its work (each call counted); a lit, shadowed ball drawn
 by the toon stage against its Rust twin, 1 of 78,896 ball pixels
 differing on llvmpipe, the wall beside it identical to the frame
 without a stage, the same frame again uploading nothing and other
@@ -2225,7 +2232,8 @@ stage a worker admits, a look set by the game is the stage set by
 hand, and the yard's toon ball costs no step a byte" (20 items): the
 cooker's refusals by name (a mistake reported at its own line, a loop,
 a discard, a sampler of its own, seventeen numbers, a path outside the
-scene's directory, no compiler); a look set through the game against
+scene's directory, no compiler), and a branching function built with
+glslang's optimiser admitted as the plain build is; a look set through the game against
 the stage set by hand, 0 pixels differing, a frame with new numbers
 under 300 bytes on the channel; the yard cooked with `--toon` playing
 the same play as the plain yard with the same bytes a step.

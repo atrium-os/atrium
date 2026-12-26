@@ -516,3 +516,44 @@ fn a_materials_surface_function_cooks_to_a_stage_a_worker_admits() {
     let said = cook(&path, &dir.0.join("out"), &plain).unwrap_err().to_string();
     assert!(said.contains("a path must stay inside the scene's directory"), "{said}");
 }
+
+#[test]
+fn a_stage_built_with_the_optimiser_is_admitted_too() {
+    // What a title can write with branches, a helper and a ternary, built
+    // as the cooker builds it and again with glslang's optimiser on: the
+    // worker's check takes both.
+    let surface = "\
+float band(float x, float steps) {
+    return floor(x * steps) / steps;
+}
+vec3 surface(Surface s, vec4 own[4]) {
+    float b = dot(s.light, vec3(0.2126, 0.7152, 0.0722));
+    vec3 c = s.base;
+    if (b > own[0].y) {
+        c *= own[1].rgb;
+    } else if (s.uv.x > 0.5) {
+        c = mix(c, own[2].rgb, band(b, max(own[0].x, 1.0)));
+    }
+    float rim = s.normal.y > 0.0 ? own[3].x : own[3].y;
+    return c * (b + rim);
+}
+";
+    let dir = Dir::new("stage-optimised");
+    let system = std::fs::read_to_string(format!("{}/../ludus-render/shaders/scene.frag", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let source = dir.0.join("stage.frag");
+    std::fs::write(&source, format!("{system}\n#line 1\n{surface}")).unwrap();
+    let mut sizes = Vec::new();
+    for optimise in [None, Some("-Os")] {
+        let module = dir.0.join("stage.spv");
+        let mut build = Command::new("glslangValidator");
+        build.args(["--quiet", "-V", "--target-env", "vulkan1.0", "-DSURFACE"]);
+        build.args(optimise);
+        assert!(build.arg("-o").arg(&module).arg(&source).status().unwrap().success());
+        let bytes = std::fs::read(&module).unwrap();
+        let words = fresco_3d::admit_stage(&bytes).unwrap_or_else(|why| panic!("{optimise:?}: {why}"));
+        sizes.push(words.len());
+    }
+    // The optimiser did rewrite it.
+    assert!(sizes[1] < sizes[0], "{sizes:?}");
+    println!("a branching stage: {} words plain, {} optimised", sizes[0], sizes[1]);
+}

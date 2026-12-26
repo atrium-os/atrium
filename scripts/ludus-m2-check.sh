@@ -99,6 +99,7 @@ ran "a spray run by the game is its emitter set by hand, and the yard's fountain
 ran "a material's surface function cooks to a stage a worker admits, a look set by the game is the stage set by hand, and the yard's toon ball costs no step a byte" "
     a_look_is_kept_for_a_material_the_index_has_once_and_never_under_a_skin
     a_materials_surface_function_cooks_to_a_stage_a_worker_admits
+    a_stage_built_with_the_optimiser_is_admitted_too
     a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers
     the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte"
 ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
