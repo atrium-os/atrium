@@ -116,6 +116,23 @@ pub struct Policy {
     /// just keeps every class at the policy-wide mode.
     #[serde(default)]
     pub sysfil_class_modes: BTreeMap<String, i32>,
+    /// `[sysfil_class_limits.<class>]`: the ceilings of a class whose
+    /// profile carries `need:memory_limit` (see [`SysfilNeed`]). Such a class
+    /// with no row here is refused.
+    #[serde(default)]
+    pub sysfil_class_limits: BTreeMap<String, ClassLimits>,
+}
+
+/// The ceilings of a class that may fork. The jail's own memory limit comes
+/// from whoever asks for the jail (an app's manifest, in the end), so the
+/// policy bounds it: a limit above `memory_max_mb` is refused, not clamped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassLimits {
+    /// The largest `memoryuse` limit, in MiB, a jail of the class may ask for.
+    pub memory_max_mb: u64,
+    /// The jail's `maxproc`, which jaild sets itself.
+    pub maxproc: u32,
 }
 
 /// `[sysfil]`: the system call filter profiles jaild may put on a jail
@@ -139,13 +156,17 @@ pub struct SysfilPolicy {
     /// (see `Policy::sysfil_class_modes`), copied here by `Policy::load`.
     #[serde(skip)]
     pub class_modes: BTreeMap<String, i32>,
+    /// From the policy's top-level `[sysfil_class_limits]`, copied here by
+    /// `Policy::load`.
+    #[serde(skip)]
+    pub class_limits: BTreeMap<String, ClassLimits>,
 }
 
 fn default_sysfil_mode() -> i32 { 2 }
 
 impl Default for SysfilPolicy {
     fn default() -> Self {
-        SysfilPolicy { required: false, mode: default_sysfil_mode(), profiles: BTreeMap::new(), class_modes: BTreeMap::new() }
+        SysfilPolicy { required: false, mode: default_sysfil_mode(), profiles: BTreeMap::new(), class_modes: BTreeMap::new(), class_limits: BTreeMap::new() }
     }
 }
 
@@ -273,6 +294,21 @@ impl SysfilPolicy {
         let mut needs = std::collections::BTreeSet::new();
         self.fold(name, &mut Default::default(), &mut Vec::new(), &mut needs)?;
         Ok(needs.into_iter().collect())
+    }
+
+    /// The ceilings of class `name` when its profile needs a memory limit,
+    /// `None` when it does not. An error when the profile does not resolve,
+    /// or needs a limit and `[sysfil_class_limits]` has no usable row for
+    /// it: a class that may fork is never given without its ceilings.
+    pub fn fork_limits(&self, name: &str) -> Result<Option<ClassLimits>, String> {
+        if !self.needs(name)?.contains(&SysfilNeed::MemoryLimit) {
+            return Ok(None);
+        }
+        match self.class_limits.get(name) {
+            Some(l) if l.memory_max_mb > 0 && l.maxproc > 0 => Ok(Some(*l)),
+            Some(_) => Err(format!("[sysfil_class_limits.{name}]: memory_max_mb and maxproc must be above 0")),
+            None => Err(format!("class {name:?} needs a memory limit and [sysfil_class_limits] has no row for it")),
+        }
     }
 
     fn fold(&self, name: &str,
@@ -1598,6 +1634,7 @@ impl Policy {
             .map_err(|e| PolicyError::Read(path.display().to_string(), e))?;
         let mut policy: Policy = toml::from_str(&bytes)?;
         policy.sysfil.class_modes = policy.sysfil_class_modes.clone();
+        policy.sysfil.class_limits = policy.sysfil_class_limits.clone();
         // An include of that form is a need; a profile so named would let a
         // jaild that does not know the need resolve it as an empty profile.
         if let Some(name) = policy.sysfil.profiles.keys().find(|n| n.starts_with("need:")) {
@@ -1676,6 +1713,14 @@ mod tests {
         assert_eq!(s.needs("forks").unwrap(), vec![SysfilNeed::MemoryLimit]);
         assert_eq!(s.needs("outer").unwrap(), vec![SysfilNeed::MemoryLimit]);
         assert_eq!(s.resolve("forks").unwrap().syscalls.as_deref(), Some("fork,read"), "a need adds nothing to the lists");
+        // A class that needs the limit is refused until the policy gives its ceilings.
+        assert_eq!(s.fork_limits("a").unwrap(), None);
+        assert!(s.fork_limits("forks").unwrap_err().contains("no row"));
+        s.class_limits.insert("forks".into(), ClassLimits { memory_max_mb: 0, maxproc: 8 });
+        assert!(s.fork_limits("forks").unwrap_err().contains("above 0"));
+        s.class_limits.insert("forks".into(), ClassLimits { memory_max_mb: 512, maxproc: 8 });
+        assert_eq!(s.fork_limits("forks").unwrap(), Some(ClassLimits { memory_max_mb: 512, maxproc: 8 }));
+        assert!(s.fork_limits("outer").is_err(), "a row is per class, not inherited through an include");
         // A profile cannot stand in for a need, by include or by name.
         s.profiles.insert("need:noexec_home".into(), SysfilProfile::default());
         assert!(s.resolve("need:noexec_home").is_err());
@@ -1702,7 +1747,20 @@ mod tests {
         assert_eq!(extra, vec!["systrap".to_string()]);
         assert_eq!((w.mode, &w.ioctls, &w.sockopts, &w.families), (2, &app.ioctls, &app.sockopts, &app.families));
         assert_eq!(p.sysfil.needs("windows").unwrap(), vec![]);
-        assert!(p.sysfil.resolve("windows-spawn").is_err(), "the forking class is not shipped until it has run end to end");
+        assert_eq!(p.sysfil.fork_limits("windows").unwrap(), None);
+    }
+
+    #[test]
+    fn the_shipped_windows_spawn_class_adds_only_fork_wait_and_shm_unlink_and_has_its_ceilings() {
+        let p = Policy::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/jaild.policy.toml"))).unwrap();
+        let (s, w) = (p.sysfil.resolve("windows-spawn").unwrap(), p.sysfil.resolve("windows").unwrap());
+        let calls = |x: &SysfilParams| x.syscalls.clone().unwrap().split(',').map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+        let extra: Vec<String> = calls(&s).difference(&calls(&w)).cloned().collect();
+        assert_eq!(extra, ["fork", "rfork", "shm_unlink", "vfork", "wait4", "wait6"]);
+        assert_eq!((s.mode, &s.ioctls, &s.sockopts, &s.families), (2, &w.ioctls, &w.sockopts, &w.families));
+        assert_eq!(p.sysfil.needs("windows-spawn").unwrap(), vec![SysfilNeed::MemoryLimit]);
+        let l = p.sysfil.fork_limits("windows-spawn").unwrap().unwrap();
+        assert!(l.memory_max_mb <= 8192 && l.maxproc <= 128, "{l:?}");
     }
 
     #[test]
@@ -2695,6 +2753,7 @@ mod kani_proofs {
             }),
             sysfil: SysfilPolicy::default(),
             sysfil_class_modes: BTreeMap::new(),
+            sysfil_class_limits: BTreeMap::new(),
         };
 
         let bj = policy.build_jails.as_ref().unwrap();

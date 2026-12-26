@@ -543,12 +543,11 @@ overlay `noexec` answer is recorded.
 `claude/systrap-call`): the kernel holds a lock shared across the call and the module takes
 it exclusively to register and to unload, so no call is in flight when the module goes. The
 module, Hospes's own host library and the tests use the fixed number; nothing looks a
-number up any more. `windows` is in `etc/jaild.policy.toml`. `windows-spawn` is **not
-shipped yet**: its parts are built (the consent item "Start other programs from its own
+number up any more. `windows` is in `etc/jaild.policy.toml`, and so is `windows-spawn`
+since it ran end to end (§10.14): the consent item "Start other programs from its own
 folder"; a profile's `include = [..., "need:memory_limit"]`, which makes jaild give the
 class only to a jail with a memory limit and makes a jaild that does not know the need
-refuse the class), but nothing has run it end to end, so the profile stays out of the
-policy and a manifest that names it fails to launch. A launcher sets
+refuse the class. A launcher sets
 `VAAHANA_SYSCALL_TRAP=require`, and the runtime then refuses to start when it cannot seal.
 Gate: `scripts/peregrinus-rawsys-vm-check.sh`, 11 of 11 in the cloud amd64 guest: in a
 `windows` jail the raw call returns `c0000002` and the program carries on; the same bundle
@@ -559,13 +558,9 @@ Found by the gate: **the app overlay is not `noexec`**: a program an app writes 
 own home runs. That is so for every app, not only foreign ones, and it is inside I1; it is
 recorded here because it is what makes "jump into libc's `execve`" an exit from the trap.
 
-Not built or not run: `windows-spawn` end to end. It needs three things first: portcullisd
-passes no memory ceiling for a foreground app today (`[resources]` are declarations unless
-the app is resident), so jaild would refuse every such jail; a run with the new jaild and
-portcullisd (refused without a limit, starts with one, the fork works, a raw call in the
-child traps); and Vaahana's `CreateProcess` checked in a jail. For later, from the review:
-a `need:` that mounts the overlay `noexec` for the Windows classes, which closes fork plus
-`execve` of a freshly written program. Also open: a Windows app that also needs the network (a
+`windows-spawn` end to end is §10.14. For later, from the review: a `need:` that mounts
+the overlay `noexec` for the Windows classes, which closes fork plus `execve` of a freshly
+written program. Also open: a Windows app that also needs the network (a
 manifest's class replaces `networked`, so the two do not combine yet); loading
 `hospes_trap.ko` at boot in the image; arm64.
 
@@ -674,12 +669,125 @@ Found and not changed:
 - `tests/runtime_tests.rs` of `peregrinus-runtime` does not build on a Linux host
   (`arc4random_buf`); the new test was built for FreeBSD and run in the guest (8 of 8).
 
-Not checked here, in addition to §10.12's list: 7-Zip's own archive commands from the File
-Manager (Add and Extract start `7zG.exe`, which needs `windows-spawn`); drag and drop; the
-clipboard; opening a file picked by the person (the app has no file grant).
+Add and Extract start `7zG.exe`; they are part of this check since §10.14. Not checked
+here, in addition to §10.12's list: drag and drop; the clipboard; opening a file picked by
+the person (the app has no file grant).
 
 Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-runtime` passes with
 `win-shims` on (108 crate versions).
+
+### 10.14 A program that starts programs: `windows-spawn` (as built 2026-12-26)
+
+P4 of §10.11, run end to end. A Windows program calls `CreateProcess`; the program it
+names runs as a second process in the same jail.
+
+**How a child starts.** The engine implements `CreateProcess` by running "this executable"
+again with the program's host path as the first argument and the command line the program
+is to see in `VAAHANA_CMDLINE`. In an Atrium bundle this executable is `bin/launch`, so
+the launcher's runtime has a child mode (`peregrinus-runtime`, `child_start`): when
+`VAAHANA_CMDLINE` is set it runs the first argument instead of the manifest's entry, takes
+the variable out of the environment before any thread starts, and hands the line to the
+engine, which gives it to the program unchanged (quoting included: 7-Zip parses its own
+line). The program must be a regular file, named by its real path, under the bundle's
+guest folder or the app's own home; the line is bounded (8300 bytes). Everything a child
+can name is inside the app's jail, which is the boundary (I1): the check keeps a child
+from being pointed at the rest of the jail's files and is not what confines it. The child
+is an ordinary process of the launcher: same jail, filter, uid and limits; `execve`
+dropped the parent's allow table and the child seals its own before any Windows code runs
+(`require_syscall_trap`, as for the entry); a child with a window opens its own connection
+to frescod.
+
+**The limits.** A class that may fork carries `need:memory_limit` in its profile. Two
+things follow from the policy, never from the class's name:
+
+- `[sysfil_class_limits.<class>]` in `etc/jaild.policy.toml` gives the class's ceilings:
+  `memory_max_mb` (4096 for `windows-spawn`) and `maxproc` (64). A class with the need and
+  no row is refused.
+- portcullisd turns the manifest's `[resources] memory` into the jail's `memoryuse` limit
+  when the manifest's class has the need (`launch_rctl`, the same function that limits
+  background apps), and refuses the launch when the manifest names none or names more
+  than `memory_max_mb`. It is refused, not clamped: the manifest chose the number. jaild
+  checks the same row again on every request (also for an app under the debugger), and
+  adds `maxproc` itself, so a portcullisd that gets it wrong fails closed.
+
+`peregrinus-pack app --native-lane --start-programs <MiB>` writes such a manifest (class
+`windows-spawn`, `[resources] memory`); `--arg` gives the entry fixed arguments.
+
+The class is `windows` plus `fork`, `vfork`, `rfork`, `wait4`, `wait6` and `shm_unlink`.
+The last was found by the File Manager: two processes share a Windows named object (a file
+mapping, an event) through a named shared memory object, and the last to close it removes
+the name. The kernel keeps such names under the jail's own path, so the call reaches no
+other jail's. Without it every name stayed until reboot, since `base` can make them
+(`shm_open2`) and cannot remove them; that is so for every app class and is left open here.
+
+**Checks** (cloud amd64 guest, enforcing):
+
+- `scripts/peregrinus-spawn-vm-check.sh`, 16 of 16, with Vaahana's test programs
+  `winspawn.exe` and `winrawsys.exe`: before the person allows it the launch is refused
+  and names "Start other programs from its own folder"; a started program runs and its own
+  `syscall` instruction returns `c0000002` there too; it sees the command line exactly as
+  its parent wrote it; while the parent waits there are two `launch` processes in one jail
+  with `sysfil.mode` 2, `memoryuse:sigkill` at the declared 512 MiB and `maxproc:deny=64`;
+  the parent gets the child's exit code; a program that starts 200 children gets 63, then
+  an error from `CreateProcess` for each of the rest, and ends cleanly; a child whose
+  parent closed its handles without waiting is out of the process table once the next one
+  has run; a program that touches 1 GiB under a 256 MiB limit is ended; a manifest asking for 8192 MiB is refused
+  with the ceiling named; no call was refused by the filter in any of it; and the same
+  program in the plain `windows` class cannot start anything (`CreateProcess` fails, the
+  kernel logs the refused `rfork`). The guest answered a command over ssh within a second
+  or two while each limit was being hit.
+- `scripts/peregrinus-7zfm-vm-check.sh`, now 19 checks: the File Manager is packed with
+  `--start-programs 1024` and `7zG.exe`. Add on the selected folder brings up 7zG's Add to
+  Archive dialog (two processes in the jail); OK writes `New Foldermade.7z` into the app's
+  data, and the host's own `7z` lists the folder in it; after View, Refresh the archive is
+  in the list; Extract brings up 7zG's dialog, and OK unpacks the folder again. 19 of 19.
+  The older checks are unchanged by all this: window 16 of 16, raw call 11 of 11.
+- Unit tests: `jaild-policy` (the shipped class adds exactly those six calls and has its
+  row; a need with no row refuses), `jaild` (`a_forking_class_needs_a_memory_limit_under_
+  the_policys_ceiling`), `portcullisd` (`launch_rctl_tests`), `peregrinus-runtime`
+  (`child_start_tests`), `peregrinus-pack`. The jaild, portcullisd and runtime tests do
+  not build on a Linux host; they were built for FreeBSD and run in the guest.
+
+**Found on the way.**
+
+- **A library built with the tree's cross-link setup has its own, empty `environ`.**
+  `.cargo/config.toml` and `scripts/cloud-vm.sh env` add the C start file (`Scrt1.o`) to
+  every link, a `cdylib`'s too, and rustc's export list then makes that file's `environ`
+  local to the library. Nothing sets it. In `libperegrinus.so` the engine's `CreateProcess`
+  walked it and crashed; Rust's `std::env::vars` and a `Command`'s inherited environment
+  read the same empty copy (`getenv` and `setenv` go through libc and are right). Fixed
+  for the engine in Vaahana PR 170 (it asks the dynamic linker for the program's `environ`;
+  the same PR hands the parent's command line to the library and reaps left children). The
+  link itself is not fixed: every Atrium `cdylib` has this, and the cure is a linker
+  wrapper that leaves the start file out of shared links.
+- **The memory limit is not a hard wall.** The kernel enforces `memoryuse` by looking
+  about once a second and killing the process that is over. The hog reached 336 to 560 MiB
+  under a 256 MiB limit in this (slow, emulated) guest before it was ended; on real
+  hardware a program can touch far more in a second. It bounds what a runaway app costs
+  over time, not at an instant, and it counts resident memory only (not swap). A hard
+  limit would be `vmemoryuse`, which the engine's large address-space reservations rule
+  out today. Background apps' limits have the same property.
+- **A child nobody waits for stayed in the process table.** The File Manager starts
+  `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
+  each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:
+  64 Adds and the app could start nothing more. Fixed in Vaahana: such children are reaped
+  before the next `CreateProcess` and on each process-handle close, so at most the ones that
+  ended since the last start are in the table (the check allows one).
+- `jaild.policy.toml` on a machine must have `[resource_control] allow_rctl = true` for any
+  such launch (`deploy-portcullis.sh` keeps the machine's own value); with it off jaild
+  refuses the jail (`rctl.disabled`), which is the right failure.
+- `portcullis launch --no-prompt` skips the consent question, so the earlier gates never
+  exercised it; the spawn check launches without it.
+- `peregrinus.toml`'s own `[limits] max_processes = 1` is not enforced by anything and is
+  now untrue for these bundles.
+- Starting a child takes about a second in this guest (a new engine each time); 63 children
+  took 72 s. Not a product number.
+- frescod's headless picture is not redrawn when a client's window goes away until the next
+  input arrives (the Add dialog stayed in the picture after 7zG left).
+
+Not done: a `noexec` home for the class (§10.11); a hard memory wall; a child started
+through a path outside the two folders (refused, no use case yet); `ShellExecute` of a
+document (it would need Monstrator, not a child process).
 
 ## 11. If Columen replaces FreeBSD
 

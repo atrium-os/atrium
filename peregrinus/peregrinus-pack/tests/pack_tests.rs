@@ -544,10 +544,10 @@ fn a_native_lane_bundle_asks_for_the_windows_class_and_keeps_the_shared_runtime(
     assert!(shared.contains("syscalls = \"app\"") && shared.contains("[[shared-runtime]]"));
     assert_eq!(shared, peregrinus_pack::render_app_atrium_toml(&win).unwrap());
     // The native lane: the windows class, and the shared runtime as usual.
-    let native = render_app_atrium_toml_with(&win, &Extras { link: RuntimeLink::SharedNative, system_fonts: false }).unwrap();
+    let native = render_app_atrium_toml_with(&win, &Extras { link: RuntimeLink::SharedNative, system_fonts: false, start_programs_mb: None }).unwrap();
     assert!(native.contains("syscalls = \"windows\"") && native.contains("[[shared-runtime]]"), "{native}");
     assert_eq!(native.replace("syscalls = \"windows\"", "syscalls = \"app\""), shared);
-    assert!(render_app_atrium_toml_with(&spec(Target::LinuxX86_64, IsolationMode::InProcess), &Extras { link: RuntimeLink::SharedNative, system_fonts: false }).is_err());
+    assert!(render_app_atrium_toml_with(&spec(Target::LinuxX86_64, IsolationMode::InProcess), &Extras { link: RuntimeLink::SharedNative, system_fonts: false, start_programs_mb: None }).is_err());
 }
 
 #[test]
@@ -571,7 +571,7 @@ fn system_fonts_adds_the_read_only_font_library_and_nothing_else() {
         archive_out: None,
         signing_key_pem: None,
     };
-    let plain = Extras { link: RuntimeLink::SharedNative, system_fonts: false };
+    let plain = Extras { link: RuntimeLink::SharedNative, system_fonts: false, start_programs_mb: None };
     let fonts = Extras { system_fonts: true, ..plain };
     let without = render_app_atrium_toml_with(&spec(Mode::Gui), &plain).unwrap();
     let with = render_app_atrium_toml_with(&spec(Mode::Gui), &fonts).unwrap();
@@ -586,4 +586,68 @@ fn system_fonts_adds_the_read_only_font_library_and_nothing_else() {
     assert_eq!(with.replace(&section, ""), without);
     // A program with no window draws no text.
     assert!(render_app_atrium_toml_with(&spec(Mode::Cli), &fonts).is_err());
+}
+
+#[test]
+fn starting_programs_asks_for_the_spawn_class_with_a_memory_limit() {
+    use peregrinus_pack::{render_app_atrium_toml_with, Extras, RuntimeLink};
+    let dir = tempfile::tempdir().unwrap();
+    let spec = AppPackSpec {
+        app_id: "org.example.spawn".into(),
+        app_name: "Spawn".into(),
+        app_version: "1".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Gui,
+        isolation: IsolationMode::InProcess,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: dir.path().join("x"),
+        worker_bin: None,
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("x"),
+        archive_out: None,
+        signing_key_pem: None,
+    };
+    let native = Extras { link: RuntimeLink::SharedNative, ..Extras::default() };
+    let plain = render_app_atrium_toml_with(&spec, &native).unwrap();
+    assert!(plain.contains("syscalls = \"windows\"\n") && !plain.contains("[resources]"), "{plain}");
+    let text = render_app_atrium_toml_with(&spec, &Extras { start_programs_mb: Some(1024), ..native }).unwrap();
+    assert!(text.contains("syscalls = \"windows-spawn\"\n"), "{text}");
+    let m = portcullis_toml::Manifest::from_str(&text).unwrap();
+    assert_eq!(m.resources.as_ref().and_then(|r| r.memory.as_deref()), Some("1024M"));
+    // Taking the two changes out gives the manifest without the option: nothing else changed.
+    assert_eq!(text.replace("windows-spawn", "windows").replace("\n[resources]\nmemory = \"1024M\"\n", ""), plain);
+    assert!(render_app_atrium_toml_with(&spec, &Extras { start_programs_mb: Some(0), ..native }).is_err());
+    assert!(render_app_atrium_toml_with(&spec, &Extras { start_programs_mb: Some(512), ..Extras::default() }).is_err(),
+        "not without the native lane");
+}
+
+#[test]
+fn fixed_entry_arguments_land_in_the_peregrinus_manifest_and_are_bounded() {
+    use peregrinus_pack::render_peregrinus_toml_with_args;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = AppPackSpec {
+        app_id: "org.example.args".into(),
+        app_name: "Args".into(),
+        app_version: "1".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: dir.path().join("x"),
+        worker_bin: None,
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("x"),
+        archive_out: None,
+        signing_key_pem: None,
+    };
+    let none = render_peregrinus_toml_with_args(&spec, &[]).unwrap();
+    assert_eq!(none, peregrinus_pack::render_peregrinus_toml(&spec).unwrap());
+    let text = render_peregrinus_toml_with_args(&spec, &["run".into(), "a b".into(), "c\"d".into()]).unwrap();
+    let m = peregrinus_manifest::PeregrinusManifest::parse(&text).unwrap();
+    assert_eq!(m.args, ["run", "a b", "c\"d"]);
+    assert!(render_peregrinus_toml_with_args(&spec, &["a\0b".into()]).is_err(), "the manifest's own checks apply");
 }

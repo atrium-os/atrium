@@ -436,10 +436,10 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
         if class.is_empty() || !class.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
             r.errors.push(format!(
                 "{ctx}.syscalls = {class:?}: a profile name is lowercase letters, digits, '-' and '_'"));
-        } else if !["renderer", "app", "networked", "terminal", "windows"].contains(&class.as_str()) {
+        } else if !["renderer", "app", "networked", "terminal", "windows", "windows-spawn"].contains(&class.as_str()) {
             r.warnings.push(format!(
                 "{ctx}.syscalls = {class:?}: not one of the shipped classes \
-                 (renderer, app, networked, terminal, windows); the launch \
+                 (renderer, app, networked, terminal, windows, windows-spawn); the launch \
                  fails unless jaild's policy defines it"));
         }
         if class == "windows-spawn" {

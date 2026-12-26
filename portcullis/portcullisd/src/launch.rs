@@ -646,7 +646,7 @@ fn launch_inner(
         inspect: inspector.is_some(), uid: app_uid, user: run_as_user.clone(), home: user_home.clone(), args: Vec::new(),
         syscall_class: portcullis_jail::sysfil_class(&manifest.capabilities),
         app_data: None,
-        rctl: background_rctl(&manifest)?,
+        rctl: launch_rctl(&manifest, fork_limits(&manifest)?)?,
         listen_of,
         // An unreadable policy grants nothing.
         resident: manifest.resident().map(|_| {
@@ -1453,25 +1453,49 @@ pub struct AppRun {
     pub grant_groups: Vec<u32>,
 }
 
-/// A background app's `[resources]` as rctl ceilings; `None` for any other
-/// app (its `[resources]` stay declarations). Validation already refused a
-/// resident app without memory and cpu, so a missing one here is refused
-/// again rather than run uncapped.
-pub fn background_rctl(m: &Manifest) -> Result<Option<jaild::protocol::RctlLimits>, LaunchError> {
-    if m.resident().is_none() {
+/// The jail's resource limits from the manifest's `[resources]`, for the two
+/// kinds of app that must have them: one that stays in the background
+/// (memory and cpu), and one whose syscall class may fork, which jaild's
+/// policy marks with `need:memory_limit` (memory, and cpu when named). Any
+/// other app gets none. `fork` is that class's ceilings from the policy,
+/// `None` when the class has no such need: a memory limit above the ceiling
+/// is refused, not clamped, since the manifest chose the number.
+pub fn launch_rctl(m: &Manifest, fork: Option<jaild_policy::ClassLimits>)
+    -> Result<Option<jaild::protocol::RctlLimits>, LaunchError>
+{
+    let fail = |s: String| LaunchError::Failed("resources", s);
+    let res = m.resources.as_ref();
+    let mem = res.and_then(|r| r.memory.as_deref()).and_then(portcullis_overlay::parse_size)
+        .map(|b| (b / (1024 * 1024)).max(1));
+    let cpu = res.and_then(|r| r.cpu).filter(|c| *c > 0);
+    if let Some(l) = fork {
+        match mem {
+            None => return Err(fail("an app that starts other programs must name [resources] memory".into())),
+            Some(mb) if mb > l.memory_max_mb => return Err(fail(format!(
+                "[resources] memory is {mb} MiB; an app that starts other programs may have at most {} MiB",
+                l.memory_max_mb))),
+            Some(_) => {}
+        }
+    }
+    if m.resident().is_some() && (mem.is_none() || cpu.is_none()) {
+        return Err(fail("a background app must name [resources] memory and cpu".into()));
+    }
+    if m.resident().is_none() && fork.is_none() {
         return Ok(None);
     }
-    let res = m.resources.as_ref();
-    let mem = res.and_then(|r| r.memory.as_deref()).and_then(portcullis_overlay::parse_size);
-    let cpu = res.and_then(|r| r.cpu).filter(|c| *c > 0);
-    match (mem, cpu) {
-        (Some(b), Some(c)) => Ok(Some(jaild::protocol::RctlLimits {
-            memoryuse_mb: Some((b / (1024 * 1024)).max(1)),
-            pcpu: Some(c),
-            ..Default::default()
-        })),
-        _ => Err(LaunchError::Failed("resources", "a background app must name [resources] memory and cpu".into())),
-    }
+    Ok(Some(jaild::protocol::RctlLimits { memoryuse_mb: mem, pcpu: cpu, ..Default::default() }))
+}
+
+/// The ceilings of the manifest's syscall class when it may fork, from
+/// jaild's policy (jaild checks the same row again). `None` for a class that
+/// does not.
+pub fn fork_limits(manifest: &Manifest) -> Result<Option<jaild_policy::ClassLimits>, LaunchError> {
+    let fail = |s: String| LaunchError::Failed("sysfil", s);
+    let policy = jaild_policy::Policy::load(JAILD_POLICY)
+        .map_err(|e| fail(format!("{JAILD_POLICY}: {e}")))?;
+    let class = portcullis_jail::sysfil_class(&manifest.capabilities);
+    policy.sysfil.fork_limits(&class)
+        .map_err(|e| fail(format!("{}: class {class:?}: {e}", manifest.app.id)))
 }
 
 /// The entry's whole environment: the account's HOME, SHELL and USER, a
@@ -2677,6 +2701,45 @@ mod recovery_name_tests {
         let renamed = pending_workbook(&path, 0).unwrap();
         assert_eq!(renamed.id, replacement.id);
         assert_eq!(renamed.name, "Proof (2).osheet");
+    }
+}
+
+#[cfg(test)]
+mod launch_rctl_tests {
+    use super::launch_rctl;
+    use jaild_policy::ClassLimits;
+    use portcullis_toml::Manifest;
+
+    fn m(tail: &str) -> Manifest {
+        Manifest::from_str(&format!(
+            "[app]\nid = \"org.example.t\"\nname = \"T\"\nversion = \"1\"\nentry = \"bin/t\"\n{tail}")).unwrap()
+    }
+
+    #[test]
+    fn a_forking_class_gets_its_declared_memory_as_a_limit_and_never_above_the_ceiling() {
+        let cap = Some(ClassLimits { memory_max_mb: 1024, maxproc: 16 });
+        let mem = |r: Result<Option<jaild::protocol::RctlLimits>, _>| r.map(|l| l.map(|l| (l.memoryuse_mb, l.pcpu))).map_err(|_| ());
+        // An ordinary app: its [resources] stay declarations.
+        assert_eq!(mem(launch_rctl(&m("[resources]\nmemory = \"512M\"\n"), None)), Ok(None));
+        assert_eq!(mem(launch_rctl(&m(""), None)), Ok(None));
+        // A class that may fork: memory is required and becomes the limit.
+        assert_eq!(mem(launch_rctl(&m("[resources]\nmemory = \"512M\"\n"), cap)), Ok(Some((Some(512), None))));
+        assert_eq!(mem(launch_rctl(&m("[resources]\nmemory = \"1G\"\ncpu = 150\n"), cap)), Ok(Some((Some(1024), Some(150)))));
+        assert_eq!(mem(launch_rctl(&m(""), cap)), Err(()));
+        assert_eq!(mem(launch_rctl(&m("[resources]\ncpu = 100\n"), cap)), Err(()));
+        assert_eq!(mem(launch_rctl(&m("[resources]\nmemory = \"lots\"\n"), cap)), Err(()));
+        // Above the ceiling is refused, not clamped.
+        assert_eq!(mem(launch_rctl(&m("[resources]\nmemory = \"1025M\"\n"), cap)), Err(()));
+        assert_eq!(mem(launch_rctl(&m("[resources]\nmemory = \"1T\"\n"), cap)), Err(()));
+    }
+
+    #[test]
+    fn a_background_app_still_needs_memory_and_cpu() {
+        let bg = "[background.resident]\nstart = \"manual\"\n";
+        let ok = launch_rctl(&m(&format!("{bg}[resources]\nmemory = \"256M\"\ncpu = 50\n")), None).unwrap().unwrap();
+        assert_eq!((ok.memoryuse_mb, ok.pcpu), (Some(256), Some(50)));
+        assert!(launch_rctl(&m(&format!("{bg}[resources]\nmemory = \"256M\"\n")), None).is_err());
+        assert!(launch_rctl(&m(bg), None).is_err());
     }
 }
 
