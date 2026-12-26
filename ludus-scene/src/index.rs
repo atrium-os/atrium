@@ -59,6 +59,16 @@ const FLAG_SUN: u32 = 2;
 /// stage's hash and sixteen numbers. A reader from before looks refuses
 /// the flag.
 const FLAG_LOOKS: u32 = 4;
+/// After the looks: `u32 finishes`, then each finish as `u32 material`,
+/// metal and roughness (2×f32), the measures texture and the normal
+/// texture (u32 or NONE each), the normal texture's scale (f32), the
+/// occlusion texture (u32 or NONE) and its strength (f32), what the
+/// surface sends of itself (3×f32) and that light's texture (u32 or
+/// NONE). A reader from before finishes refuses the flag.
+const FLAG_FINISHES: u32 = 8;
+/// As `fresco_3d::MAX_NORMAL_SCALE`: the most a normal texture is scaled
+/// by, either way.
+pub const MAX_NORMAL_SCALE: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Body {
@@ -111,6 +121,26 @@ pub struct Look {
     pub material: u32,
     pub stage: [u8; 32],
     pub own: [f32; 16],
+}
+
+/// The finish of a material (glTF's metallic-roughness model); its base
+/// colour and that colour's texture are the material's own. Each texture
+/// is an index into [`Index::textures`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finish {
+    /// An index into [`Index::materials`]; no two finishes name the same,
+    /// and none names a material with a look.
+    pub material: u32,
+    pub metallic: f32,
+    pub roughness: f32,
+    /// Roughness in green and metal in blue, multiplying the two numbers.
+    pub measures: Option<u32>,
+    pub normal: Option<u32>,
+    pub normal_scale: f32,
+    pub occlusion: Option<u32>,
+    pub occlusion_strength: f32,
+    pub emissive: [f32; 3],
+    pub emissive_texture: Option<u32>,
 }
 
 /// One joint of a skin.
@@ -177,6 +207,9 @@ pub struct Index {
     pub models: Vec<Model>,
     /// The materials a stage of the title's own draws.
     pub looks: Vec<Look>,
+    /// The materials with a finish; the others are plain scattering
+    /// surfaces.
+    pub finishes: Vec<Finish>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -246,7 +279,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -295,6 +328,7 @@ impl Index {
             clips: Vec::new(),
             models: Vec::new(),
             looks: Vec::new(),
+            finishes: Vec::new(),
         };
         for _ in 0..geometries {
             out.geometries.push(r.hash()?);
@@ -433,6 +467,44 @@ impl Index {
                 return Err("a model under a skin has no look");
             }
         }
+        if flags & FLAG_FINISHES != 0 {
+            let finishes = r.u32()?;
+            if finishes == 0 || finishes > materials {
+                return Err("index holds finishes for materials it lacks");
+            }
+            let textured = |r: &mut Reader<'_>| match r.u32()? {
+                NONE => Ok(None),
+                t if t < textures => Ok(Some(t)),
+                _ => Err("a finish names a texture the index lacks"),
+            };
+            for _ in 0..finishes {
+                let finish = Finish {
+                    material: r.u32()?,
+                    metallic: r.f32()?,
+                    roughness: r.f32()?,
+                    measures: textured(&mut r)?,
+                    normal: textured(&mut r)?,
+                    normal_scale: r.f32()?,
+                    occlusion: textured(&mut r)?,
+                    occlusion_strength: r.f32()?,
+                    emissive: r.floats()?,
+                    emissive_texture: textured(&mut r)?,
+                };
+                if finish.material >= materials
+                    || out.finishes.iter().any(|f| f.material == finish.material)
+                    || out.looks.iter().any(|l| l.material == finish.material)
+                {
+                    return Err("a finish names a material the index lacks, or one that has a finish or a look");
+                }
+                if !colour(&[finish.metallic, finish.roughness, finish.occlusion_strength])
+                    || finish.normal_scale.abs() > MAX_NORMAL_SCALE
+                    || !light(&finish.emissive)
+                {
+                    return Err("a finish is out of range");
+                }
+                out.finishes.push(finish);
+            }
+        }
         if !r.0.is_empty() {
             return Err("index has bytes left over");
         }
@@ -459,7 +531,8 @@ impl Index {
         }
         let flags = if self.camera.is_some() { FLAG_CAMERA } else { 0 }
             | if self.sun.is_some() { FLAG_SUN } else { 0 }
-            | if self.looks.is_empty() { 0 } else { FLAG_LOOKS };
+            | if self.looks.is_empty() { 0 } else { FLAG_LOOKS }
+            | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -546,6 +619,20 @@ impl Index {
                 floats(&mut out, &look.own);
             }
         }
+        if !self.finishes.is_empty() {
+            out.extend_from_slice(&count(self.finishes.len())?.to_le_bytes());
+            for finish in &self.finishes {
+                out.extend_from_slice(&finish.material.to_le_bytes());
+                floats(&mut out, &[finish.metallic, finish.roughness]);
+                out.extend_from_slice(&finish.measures.unwrap_or(NONE).to_le_bytes());
+                out.extend_from_slice(&finish.normal.unwrap_or(NONE).to_le_bytes());
+                floats(&mut out, &[finish.normal_scale]);
+                out.extend_from_slice(&finish.occlusion.unwrap_or(NONE).to_le_bytes());
+                floats(&mut out, &[finish.occlusion_strength]);
+                floats(&mut out, &finish.emissive);
+                out.extend_from_slice(&finish.emissive_texture.unwrap_or(NONE).to_le_bytes());
+            }
+        }
         Self::decode(&out)?;
         Ok(out)
     }
@@ -574,6 +661,7 @@ mod tests {
             skins: Vec::new(),
             clips: Vec::new(),
             looks: Vec::new(),
+            finishes: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -715,6 +803,71 @@ mod tests {
                 i.looks.push(Look { material: 1, ..i.looks[0] });
             }),
             "index holds looks for materials it lacks"
+        );
+    }
+
+    #[test]
+    fn a_finish_is_kept_for_a_material_once_with_textures_the_index_has_and_numbers_in_range() {
+        let finish = Finish {
+            material: 0,
+            metallic: 1.0,
+            roughness: 0.35,
+            measures: Some(0),
+            normal: Some(0),
+            normal_scale: -0.5,
+            occlusion: None,
+            occlusion_strength: 0.75,
+            emissive: [2.0, 0.5, 0.0],
+            emissive_texture: Some(0),
+        };
+        let look = Look { material: 1, stage: [7; 32], own: [0.0; 16] };
+        let mut index = sample();
+        index.looks.push(look);
+        let plain = index.encode().unwrap();
+        index.finishes.push(finish);
+        let bytes = index.encode().unwrap();
+        assert_eq!(Index::decode(&bytes).unwrap(), index);
+        // The finish is all that was added, at the end, under its flag.
+        assert_eq!(bytes.len(), plain.len() + 4 + 48);
+        for len in plain.len()..bytes.len() {
+            assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut unflagged = bytes.clone();
+        unflagged[28] &= !8;
+        assert_eq!(Index::decode(&unflagged), Err("index has bytes left over"));
+        let mut flagged = plain.clone();
+        flagged[28] |= 8;
+        assert_eq!(Index::decode(&flagged), Err("index is cut short"));
+
+        let refused = |change: &dyn Fn(&mut Index)| {
+            let mut index = sample();
+            index.looks.push(look);
+            index.finishes.push(finish);
+            change(&mut index);
+            index.encode().unwrap_err()
+        };
+        const LACKS: &str = "a finish names a material the index lacks, or one that has a finish or a look";
+        assert_eq!(refused(&|i| i.finishes[0].material = 2), LACKS);
+        assert_eq!(refused(&|i| i.finishes[0].material = 1), LACKS);
+        assert_eq!(refused(&|i| i.finishes.push(i.finishes[0])), LACKS);
+        const TEXTURE: &str = "a finish names a texture the index lacks";
+        assert_eq!(refused(&|i| i.finishes[0].measures = Some(1)), TEXTURE);
+        assert_eq!(refused(&|i| i.finishes[0].normal = Some(7)), TEXTURE);
+        assert_eq!(refused(&|i| i.finishes[0].occlusion = Some(1)), TEXTURE);
+        assert_eq!(refused(&|i| i.finishes[0].emissive_texture = Some(NONE - 1)), TEXTURE);
+        const RANGE: &str = "a finish is out of range";
+        assert_eq!(refused(&|i| i.finishes[0].metallic = 1.5), RANGE);
+        assert_eq!(refused(&|i| i.finishes[0].roughness = -0.1), RANGE);
+        assert_eq!(refused(&|i| i.finishes[0].normal_scale = 16.5), RANGE);
+        assert_eq!(refused(&|i| i.finishes[0].occlusion_strength = 2.0), RANGE);
+        assert_eq!(refused(&|i| i.finishes[0].emissive[1] = -1.0), RANGE);
+        assert_eq!(refused(&|i| i.finishes[0].emissive[0] = f32::NAN), "index holds a number out of range");
+        assert_eq!(
+            refused(&|i| {
+                i.finishes.push(Finish { material: 1, ..i.finishes[0] });
+                i.finishes.push(Finish { material: 0, ..i.finishes[0] });
+            }),
+            "index holds finishes for materials it lacks"
         );
     }
 
