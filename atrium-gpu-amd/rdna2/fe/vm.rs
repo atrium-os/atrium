@@ -187,9 +187,9 @@ impl Vm {
     }
 }
 
-/// Owner kinds (Vm::owner, RDNA2_EXCL_* in rdna2_fe.h).
-const OWNER_MINTED: u32 = sys::RDNA2_EXCL_MINTED as u32;
-const OWNER_VM: u32 = sys::RDNA2_EXCL_VM as u32;
+/// Owner kinds (Vm::owner, RDNA2_FE_EXCL_* in rdna2_fe.h).
+const OWNER_MINTED: u32 = sys::RDNA2_FE_EXCL_MINTED as u32;
+const OWNER_VM: u32 = sys::RDNA2_FE_EXCL_VM as u32;
 /// Unminted VMs' owner ids, never reused (2^64 VMs).
 static NEXT_VM_OWNER: AtomicU64 = AtomicU64::new(1);
 
