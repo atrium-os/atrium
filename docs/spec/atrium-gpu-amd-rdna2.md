@@ -2256,3 +2256,21 @@ executor.
 | `ATRIUM_RDNA2_TILED_COLOR=0` | Linear colour targets |
 | `ATRIUM_RDNA2_FP16_EXPORT=0` | 32-bit colour exports |
 | Module `hw.atrium_rdna2.inject` 0x80 | Client pages mapped MTYPE UC (root only) |
+
+### Leftovers between clients (2026-12-26)
+
+**Until the cleaner and one owner per account are in, two apps on the
+iGPU can read each other's leftovers.** `si_leftover`
+(`atrium-gpu-amd/tests/si_leftover.c`, branch `rdna2-shared-gq`) found that
+nothing clears LDS or the VGPRs and SGPRs between VMIDs on gfx1036. A
+shader reads what another client's shader left, whether the two ran one
+after the other on compute or on the graphics queue, or at the same time on
+compute ([run](../igpu-runs/igpu-20261226T133637Z-leftover/leftover.txt);
+the numbers are in the HANDOFF row). frescod composites on the CPU by
+default (`render_backend.rs`), so window pixels are exposed only with
+`FRESCOD_RENDERER=gpu`; app to app is exposed today. The fix
+([design note](../design/rdna2-shared-gfx-queue.md) §0): a cleaner shader
+that clears all LDS of the WGP, every VGPR and SGPR, at each change of
+account, and one account owning the device at a time (the graphics ring
+and every MEC queue). The R9700 needs `si_leftover` to pass before minted
+apps are allowed there.
