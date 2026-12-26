@@ -10,6 +10,9 @@
 # Needs a running amd64 guest on a kernel.atrium with systrap(2), with the
 # jailed stack deployed and etc/jaild.policy.toml of this tree installed
 # (scripts/peregrinus-rawsys-vm-check.sh does both and should pass first).
+# It puts a throwaway publisher key in the guest's trust list, so it runs only
+# in a guest marked disposable (/etc/atrium-disposable-guest, which
+# `scripts/cloud-vm.sh up` writes), and takes the key out again when it ends.
 #
 # The runtime and the two apps go the way a person's would: published in a
 # signed catalog (made here with throwaway keys), installed by opifexd, which
@@ -22,7 +25,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-window 14
+gate_begin peregrinus-window 16
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINRAWSYS:?winrawsys.exe (Vaahana tests/windows/winrawsys.c)}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -31,6 +34,11 @@ has() { printf '%s\n' "$1" | grep -c -- "$2"; }
 T=x86_64-unknown-freebsd
 W="${PG_WORK:-$(mktemp -d)}"
 G="$ROOT/scripts/peregrinus-vm-gate.sh"
+
+[ "$(got 'test -f /etc/atrium-disposable-guest && echo yes')" = yes ] \
+    || gate_abort "the guest is not marked disposable (/etc/atrium-disposable-guest): this gate changes its trust list"
+# Whatever happens below, the throwaway key leaves the guest's trust list.
+trap 'got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd" >/dev/null 2>&1' EXIT
 
 set -- env   # dash passes no arguments to a sourced file
 . "$ROOT/scripts/cloud-vm.sh" >/dev/null 2>&1
@@ -145,6 +153,11 @@ ask() { got "printf '%s\n' '$1' | nc -U -w 180 $P/opifex.sock"; }
 # Without consent the install is refused: a new shared runtime is an authority the person grants.
 N=$(got "OPIFEX_SOCKET=$P/opifex.sock $P/opifex get org.atrium.peregrinus.wingui 2>&1; test -e /var/lib/atrium/apps/org.atrium.peregrinus.wingui && echo INSTALLED")
 check "opifexd refuses the app until the shared runtime is consented to" "1 0" "$(has "$N" 'requires consent') $(has "$N" 'INSTALLED')"
+# The stand-in may approve only because it is root: the same request from another uid is refused.
+sha=$(ask "{\"op\":\"describe\",\"id\":\"org.atrium.peregrinus.wingui\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
+U=$(got "chmod 755 $P; printf '%s\n' '{\"op\":\"install_approved\",\"id\":\"org.atrium.peregrinus.wingui\",\"manifest_sha256\":\"$sha\",\"for_uid\":65534}' | su -m nobody -c 'nc -U -w 30 $P/opifex.sock'; test -e /var/lib/atrium/apps/org.atrium.peregrinus.wingui && echo INSTALLED")
+check "the approval is refused from a uid that is neither root nor the sheet" "1 0 0" "$(has "$U" '"answer":"error"') $(has "$U" '"answer":"done"') $(has "$U" 'INSTALLED')"
+printf '%s\n' "$U" | head -1 | cut -c1-160 | sed 's/^/    /'
 for id in org.atrium.peregrinus.wingui org.atrium.peregrinus.winraw; do
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$id\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$id\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
@@ -189,5 +202,6 @@ O2=$(run_gui g3)
 check "module loaded again: paints, takes the key, exits 0" "1 1 1" \
     "$(has "$O2" '^WIN_X64_GUI_PAINT_OK') $(has "$O2" '^WIN_X64_GUI_KEY_OK vk=0x41') $(has "$O2" '^rc=0$')"
 check "frescod is still running" 1 "$(got 'pgrep -x frescod | wc -l' | tr -d ' ')"
-got 'pkill -x frescod; pkill -x opifexd' >/dev/null
+got 'pkill -x frescod' >/dev/null
+check "the throwaway key is out of the guest's trust list" 0 "$(got 'rm -f /etc/atrium/publishers/peregrinus-gate.pem; ls /etc/atrium/publishers | grep -c peregrinus-gate')"
 gate_end

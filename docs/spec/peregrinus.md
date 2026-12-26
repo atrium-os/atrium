@@ -465,7 +465,7 @@ with the device's local key. Each step has a command-line form.
 - **R1 done.** Vaahana main e849cb6 (PRs 164 to 166): the Windows runtime and its C shims
   build and run on FreeBSD 16 amd64. `libperegrinus.so.1` for amd64 and the pin move are
   still open (the crates here pin 31d6c3b).
-- **R3, command-line half, done.** `scripts/peregrinus-7z-vm-check.sh`, 14 of 14: unmodified
+- **R3, command-line half, done.** `scripts/peregrinus-7z-vm-check.sh`, 16 of 16: unmodified
   7-Zip as a signed bundle through `portcullis launch`, on amd64 `kernel.atrium`, with the
   unchanged `app` sysfil class enforcing ([gate-amd64](../../peregrinus/gate-amd64/README.md)).
   Two things it showed: the `app` class has no fork, so one launch is one process and a
@@ -574,14 +574,17 @@ manifest's class replaces `networked`, so the two do not combine yet); loading
 An unmodified Windows program with a window runs as a signed app in an enforcing jail of the
 `windows` class on the amd64 kernel.atrium, with the engine as the shared runtime
 `libperegrinus.so.1`: it paints through frescod and receives a key press. Gate:
-`scripts/peregrinus-window-vm-check.sh`, 14 of 14 in the cloud amd64 guest. With R2 (§10.11)
+`scripts/peregrinus-window-vm-check.sh`, 16 of 16 in the cloud amd64 guest. With R2 (§10.11)
 and the 7-Zip half (§10.10) that is R3 for the Windows lane.
 
 - **Delivered the real way.** The gate publishes the runtime and two apps in a signed catalog
   (throwaway keys), opifexd syncs it, fetches the archives and links the one runtime file
   into each app; `portcullis launch` starts them. opifexd refuses the app until the new shared
   runtime is consented to (checked); the gate then approves as the administrator, standing in
-  for the install sheet. No Peregrinus gate did this before on either architecture.
+  for the install sheet, after checking that the same approval from another uid is refused.
+  The gate runs only in a guest marked disposable and takes its throwaway publisher key out
+  of the guest's trust list when it ends. No Peregrinus gate did this before on either
+  architecture.
 - **One engine model for both architectures** (Shankar, 2026-12-26). On x86-64 the engine
   enters the program with every register the program's own; it used to reach its per-thread
   state through local-exec thread-local storage, which a shared object cannot hold, so
