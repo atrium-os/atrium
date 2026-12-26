@@ -1,0 +1,53 @@
+  lds-cu 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+FAIL: lds-cu 2 one after the other, compute (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-cu 3: the writer ran 510840 passes
+FAIL: lds-cu 3 at the same time, compute (32789 reader passes, 537214976 of 1074429952 words of the other process's marker, 537214976 not 0, writer exit 0)
+FAIL: lds-cu 4 one after the other, graphics queue (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-wgp 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-wgp 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-wgp 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+FAIL: lds-wgp 2 one after the other, compute (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-wgp 3: the writer ran 513688 passes
+FAIL: lds-wgp 3 at the same time, compute (32703 reader passes, 535805952 of 1071611904 words of the other process's marker, 535805952 not 0, writer exit 0)
+FAIL: lds-wgp 4 one after the other, graphics queue (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  gpr 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 1 within one VMID the marker stays (179712 of 179712 words, 179712 not 0)
+FAIL: gpr 2 one after the other, compute (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr 3: the writer ran 564344 passes
+FAIL: gpr 3 at the same time, compute (10171 reader passes, 1817436672 of 1827850752 words of the other process's marker, 1827525312 not 0, writer exit 0)
+FAIL: gpr 4 one after the other, graphics queue (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr64-shared 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr64-shared 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr64-shared 1 within one VMID the marker stays (179200 of 179712 words, 179708 not 0)
+FAIL: gpr64-shared 2 one after the other, compute (20 rounds, 3584000 of 3594240 words of A's marker in B's copies, 3594160 not 0)
+FAIL: gpr64-shared 3 at the same time, compute (10072 reader passes, 1789434816 of 1810059264 words of the other process's marker, 1809374432 not 0, writer exit 1)
+FAIL: gpr64-shared 4 one after the other, graphics queue (20 rounds, 3578880 of 3594240 words of A's marker in B's copies, 3594160 not 0)
+  lds-cu the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 5 control, a draw whose PS reads 32 parameters, then compute: within one VM the marker stays (1278 of 32768 words, 13822 not 0; slots 0xffffffff)
+  lds-cu 5 a draw whose PS reads 32 parameters, then compute: low 5 bits of the leaked words (a parameter slot, or 0 for a VGPR) 0xffffffff
+FAIL: lds-cu 5 a draw whose PS reads 32 parameters, then compute (10 rounds, 11678 of 327680 words of A's marker in B's, 136516 not 0)
+  lds-cu the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 5 control, a draw whose PS writes 32 KiB of LDS, then compute: within one VM the marker stays (16384 of 32768 words, 16384 not 0; slots 0x00000001)
+  lds-cu 5 a draw whose PS writes 32 KiB of LDS, then compute: low 5 bits of the leaked words (a parameter slot, or 0 for a VGPR) 0x00000001
+FAIL: lds-cu 5 a draw whose PS writes 32 KiB of LDS, then compute (10 rounds, 163840 of 327680 words of A's marker in B's, 163840 not 0)
+  gpr the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 5 control, a draw then compute: within one VM the marker stays (129540 of 179712 words, 179552 not 0; slots 0x00000001)
+  gpr 5 a draw, then compute: low 5 bits of the leaked words (a parameter slot, or 0 for a VGPR) 0x00000001
+FAIL: gpr 5 a draw, then compute (10 rounds, 1296416 of 1797120 words of A's marker in B's, 1794784 not 0)
+  gpr the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 6 control, compute then a draw: within one VM the marker stays (259910 of 316992 words, 260051 not 0; slots 0x00000001)
+  gpr 6 compute, then a draw: low 5 bits of the leaked words (a parameter slot, or 0 for a VGPR) 0x00000001
+FAIL: gpr 6 compute, then a draw (10 rounds, 2599666 of 3169920 words of A's marker in B's, 2600638 not 0)
+RESULT: gpr 7 positive control, the reader behind a VS that exports the marker: 131072 of 159744 words the marker, 131072 not 0 (some)
+  gpr the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 7 control, two draws, the second reading 32 parameters: within one VM the marker is gone (0 of 159744 words, 126976 not 0; slots 0x00000000)
+PASS: gpr 7 a draw, then a draw reading 32 parameters (10 rounds, 0 of 1597440 words of A's marker in B's, 1269760 not 0)
+si_leftover: FAIL (a leak)
