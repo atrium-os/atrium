@@ -196,9 +196,19 @@ Rust 1.100.1 and Z3 4.16.0 by `scripts/columen-verus-setup.sh`.
 
 ## Build flags that work around a compiler fault
 
-`scripts/columen-check.sh` builds with `-C llvm-args=-enable-shrink-wrap=false`
+`scripts/columen-check.sh` and the kernel build of `scripts/columen-image.sh`
+build with `-C llvm-args=-enable-shrink-wrap=false`
 because of [rust-lang/rust#165204](https://github.com/rust-lang/rust/issues/165204)
 (LLVM since 17 can overwrite a live `r11` in the stack probe of a frame over
 8 pages; wrong values in safe code). Remove the flag when the pinned compiler
 contains the fix (llvm/llvm-project#237885), and check by building the two
-`set_root` variants of the findings register's note T-1 without it.
+`set_root` variants of the findings register's note T-1 without it. Checked
+2026-12-26 on the pinned nightly-2026-11-14 (rustc 1.102, LLVM 23.1.5): the
+reproducer still crashes without the flag. It is kept, with its recipe, in the
+project files (`kernel/t1-reproducer.tar.gz`). The pin it was last run on is in
+`columen/t1-checked-pin`, and the gate stops when `rust-toolchain.toml` names
+another: run the reproducer on the new pin, then write the pin there.
+
+Every Columen script takes its compiler from `scripts/lib/columen-toolchain.sh`,
+which reads the pin in `rust-toolchain.toml` (review finding C-K-1). The kernel
+image prints the compiler that built it, and the smoke run compares.

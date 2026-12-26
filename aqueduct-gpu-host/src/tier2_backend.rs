@@ -508,12 +508,13 @@ struct PassState {
     /// as their uniform area.
     push_constants: Vec<u8>,
     /// Combined-image-sampler descriptor bindings recorded by
-    /// `FrameOp::BindDescriptors` for the current pass.
-    /// Keyed by descriptor binding slot.  Value is
-    /// `(image_id, sampler_id)`.  Consumed at dispatch_draw
+    /// `FrameOp::BindDescriptors` for the current pass, by
+    /// `(set, binding)`; binding a set replaces that set's.  Value is
+    /// `(image_id, sampler_id)`.  Each fragment shader's table slots
+    /// are filled from these by [`Tier2Registry::fs_image_slots`].  Consumed at dispatch_draw
     /// to build the uniforms-buffer descriptor table the
     /// runtime's `atrium_tex_sample_*` helpers read.
-    bound_textures: HashMap<u32, (u32, u32)>,
+    bound_textures: HashMap<(u32, u32), (u32, u32)>,
     /// UNIFORM_BUFFER descriptors bound for the current pass, by
     /// `(set, binding)`: the buffer's daemon-side id and the descriptor's
     /// offset and range. Each stage gets the blocks its own code reads
@@ -1622,10 +1623,11 @@ impl Tier2Backend {
                         u32::from_le_bytes(body[0..4].try_into().unwrap())
                     } else { 0 };
                     if set_index == 0 {
-                        state.bound_textures.clear();
                         state.bound_storage_buffers.clear();
                     }
-                    // Binding a set replaces that set's uniform blocks.
+                    // Binding a set replaces that set's images and uniform
+                    // blocks.
+                    state.bound_textures.retain(|&(set, _), _| set != set_index);
                     state.bound_uniforms.retain(|&(set, _), _| set != set_index);
                     // Graphics-side: stash COMBINED_IMAGE_SAMPLER
                     // and UNIFORM_BUFFER bindings.  dispatch_draw
@@ -1639,7 +1641,7 @@ impl Tier2Backend {
                         in parse_bind_descriptors_combined_image_samplers(body)
                     {
                         state.bound_textures
-                            .insert(binding, (image_id, sampler_id));
+                            .insert((set_index, binding), (image_id, sampler_id));
                     }
                     for (binding, desc)
                         in parse_bind_descriptors_uniform_buffers(body)
@@ -2109,10 +2111,27 @@ impl Tier2Backend {
         // per-triangle loop.
         // (binding, base_ptr, w, h, array_layers, mips)
         type TextureSnap = (u32, *const u8, u32, u32, u32, Vec<(*const u8, u32, u32)>, u32, u32);
+        // The bound image and sampler for each slot of this shader's
+        // table: by binding within its one set, or by the `(set, binding)`
+        // each slot names.
+        let Some(image_slots) = self.registry.fs_image_slots(fs_shader_id) else {
+            log::warn!("Draw target={target_id}: fragment shader images have no table \
+                        layout; draw skipped");
+            return None;
+        };
+        let slot_textures: std::collections::BTreeMap<u32, (u32, u32)> = match &*image_slots {
+            atrium_spv_ir::ImageSlots::OneSet(set) => state.bound_textures.iter()
+                .filter(|((s, _), _)| s == set)
+                .map(|(&(_, b), &v)| (b, v))
+                .collect(),
+            atrium_spv_ir::ImageSlots::Remapped(slots) => slots.iter()
+                .filter_map(|s| state.bound_textures.get(&(s.set, s.binding)).map(|&v| (s.slot, v)))
+                .collect(),
+        };
         let texture_snapshots: Vec<TextureSnap> = {
             let images = self.images.lock().unwrap();
             let depths = self.depth_images.lock().unwrap();
-            state.bound_textures.iter()
+            slot_textures.iter()
                 .map(|(b, (iid, _))| {
                     let (data, w, h, layers, mips, fmt, bpp) = images.get(&(*iid as u64))
                         .filter(|img| img.width > 0 && img.height > 0 && !img.pixels.is_empty())
@@ -2184,7 +2203,7 @@ impl Tier2Backend {
                         fit the fragment table; draw skipped");
             return None;
         }
-        if table.is_some() && (!state.bound_textures.is_empty() || table_slots > 0) {
+        if table.is_some() && (!slot_textures.is_empty() || table_slots > 0) {
             // Sort the snapshot by binding so per-binding
             // slot indices line up with the FS's `Binding`
             // decorations.
@@ -2221,7 +2240,7 @@ impl Tier2Backend {
                 min_lod: 0.0, max_lod: 1000.0,
             };
             for (b, data, w, h, layers, mips, fmt, bpp) in &snaps {
-                let (_, sampler_id) = *state.bound_textures.get(b)
+                let (_, sampler_id) = *slot_textures.get(b)
                     .unwrap_or(&(0, 0));
                 let bpp = *bpp;
                 // depth = array-layer / cube-face count;
@@ -3102,8 +3121,11 @@ impl Tier2Backend {
                 && state.extra_color_targets.is_empty()
                 && state.bound_textures.len() == 1
                 && self.registry.fs_texblit(fs_shader_id)
+                && state.bound_textures.keys().next().is_some_and(|&(set, _)|
+                    self.registry.fs_image_slots(fs_shader_id).as_deref()
+                        == Some(&atrium_spv_ir::ImageSlots::OneSet(set)))
             {
-                let binding = state.bound_textures.keys().next().copied().unwrap();
+                let binding = state.bound_textures.keys().next().map_or(0, |&(_, b)| b);
                 merge_textured_rects(&mut all_setups);
                 Some(binding)
             } else { None };

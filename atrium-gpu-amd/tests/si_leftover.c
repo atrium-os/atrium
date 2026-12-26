@@ -61,6 +61,15 @@
  *          but the cores stay owed a clean; with three in 60 s a handover
  *          is refused at once (EIO); past the window the next handover's
  *          clean lands before its queue is let in;
+ *   one:   one ordinary handover (made, its clean landed);
+ *   einval: (kenv gfx 0) a graphics queue refused with EINVAL, then a
+ *          handover that cleans, x20;
+ *   reset: the first handover after a GPU reset (sysctl recover) cleans
+ *          (SI_LEFT_ROUNDS rounds, 1 to 3);
+ *   blame: (kenv excl 0, gfx_share 1, inject 0x2008) A's endless job on
+ *          the shared graphics ring, B's behind it; the ring's reset
+ *          fails, so a GPU reset follows: charged to A (banned, its next
+ *          queue EBUSY), not B;
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -94,6 +103,8 @@
 #include "si_leftover_gfx1036.h"
 
 #define BIND_CODE	(ATRIUM_GPU_BIND_READONLY | ATRIUM_GPU_BIND_EXEC)
+#define LOOP_OFF	7936u		/* s_sleep 1; s_branch -2: never ends */
+static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 #define CODE_BYTES	8192u
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
@@ -338,7 +349,9 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    bo_xfer(dev, c->code, __DECONST(void *, left_gpr_writer),
 	    sizeof(left_gpr_writer), kinds[2].woff, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_gpr_reader),
-	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0)
+	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_loop),
+	    sizeof(left_loop), LOOP_OFF, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -910,6 +923,82 @@ excl_only(const char *mode)
 		n = dev_sysctl("excl_n");
 		check(n == 0, "excl fail: excl_n after it", "%ld, want 0", n);
 		expect_made("excl fail: the next queue");
+	} else if (strcmp(mode, "one") == 0) {
+		/* One ordinary handover: the queue is made and its clean landed. */
+		long c0 = dev_sysctl("cleans"), c1;
+
+		expect_made("excl one: a handover");
+		c1 = dev_sysctl("cleans");
+		check(c1 == c0 + 1, "excl one: its clean landed", "cleans %ld -> "
+		    "%ld (the first since the attach: %s)", c0, c1,
+		    c0 == 0 ? "yes" : "no");
+	} else if (strcmp(mode, "einval") == 0) {
+		/*
+		 * (kenv gfx 0) A real refusal, not the inject: a graphics queue
+		 * where none is offered (EINVAL), then a handover that must clean
+		 * and land, 20 times.
+		 */
+		long c0 = dev_sysctl("cleans"), r0 = dev_sysctl("gpu_resets");
+		int k, nok = 0, ne = 0;
+		struct cl c;
+
+		for (k = 0; k < 20; k++) {
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 &&
+			    errno == EINVAL)
+				ne++;
+			cl_close(&c);
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0)
+				nok++;
+			else
+				printf("  einval round %d: the next queue: %s\n", k,
+				    strerror(errno));
+			cl_close(&c);
+		}
+		check(ne == 20 && nok == 20 && dev_sysctl("cleans") == c0 + 20 &&
+		    dev_sysctl("gpu_resets") == r0, "excl einval: a graphics queue "
+		    "refused (EINVAL), then a handover that cleans, x20",
+		    "%d EINVAL, %d made, cleans +%ld, gpu_resets +%ld; want 20, "
+		    "20, 20, 0", ne, nok, dev_sysctl("cleans") - c0,
+		    dev_sysctl("gpu_resets") - r0);
+	} else if (strcmp(mode, "reset") == 0) {
+		/*
+		 * The first handover after a GPU reset cleans and lands, x
+		 * SI_LEFT_ROUNDS (default 1: three uncharged resets in 60 s
+		 * give up, so the kit reattaches between rounds).
+		 */
+		const char *ev = getenv("SI_LEFT_ROUNDS");
+		struct timespec t0;
+		long c0, r0, r1;
+		int k, one = 1, nok = 0, rounds = ev ? atoi(ev) : 1;
+		struct cl c;
+
+		if (rounds < 1 || rounds > 3)
+			rounds = 1;
+		for (k = 0; k < rounds; k++) {
+			r0 = dev_sysctl("gpu_resets");
+			if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover", NULL,
+			    NULL, &one, sizeof(one)) != 0) {
+				printf("  reset round %d: recover: %s\n", k,
+				    strerror(errno));
+				break;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+			    ms_since(&t0) < 10000)
+				usleep(10000);
+			c0 = dev_sysctl("cleans");
+			if (r1 == r0 + 1 &&
+			    cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0 &&
+			    dev_sysctl("cleans") == c0 + 1)
+				nok++;
+			else
+				printf("  reset round %d: gpu_resets %ld -> %ld, the "
+				    "first queue after: %s, cleans +%ld\n", k, r0, r1,
+				    strerror(errno), dev_sysctl("cleans") - c0);
+			cl_close(&c);
+		}
+		check(nok == rounds, "excl reset: the first handover after a GPU "
+		    "reset cleans and is made", "%d of %d", nok, rounds);
 	} else if (strcmp(mode, "over") == 0) {
 		c0 = dev_sysctl("cleans");
 		expect_err("excl over: the cleaner's IB does not fit", EIO);
@@ -965,6 +1054,63 @@ excl_only(const char *mode)
 		    "%s %ld s after the first fault, cleans %ld -> %ld, "
 		    "clean_owed %ld", r ? strerror(r) : "made",
 		    ms_since(&tf) / 1000, c0, c1, owed);
+	} else if (strcmp(mode, "blame") == 0) {
+		/*
+		 * kenv excl=0 gfx_share=1, inject 0x2008 (kills leave the waves,
+		 * the shared ring's first reset fails): A's endless job on the
+		 * shared ring, B's behind it. The GPU reset it needs is A's,
+		 * not B's: afterwards A is banned and B is not.
+		 */
+		static const struct kind loopk = { "loop", left_loop, left_loop,
+		    sizeof(left_loop), sizeof(left_loop), LOOP_OFF, LOOP_OFF,
+		    RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
+		const struct kind *k0 = K;
+		struct timespec t0;
+		struct cl a, b, a2, b2;
+		long r0, r1;
+		int fa, fb, ra = -1, rb = -1, na = -1, nb = -1;
+
+		r0 = dev_sysctl("gpu_resets");
+		if ((fa = mint_fd()) < 0 || (fb = mint_fd()) < 0 ||
+		    cl_open(&a, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+		    cl_open(&b, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+			check(0, "excl blame: two minted clients on the shared "
+			    "ring", "%s", strerror(errno));
+			return (2);
+		}
+		K = &loopk;
+		nwg = 1;
+		ra = cl_pass(&a, 1, 0, 0);
+		K = k0;
+		if (ra == 0)
+			rb = cl_pass(&b, 0, 0, 0);
+		if (ra == 0 && rb == 0) {
+			ra = cl_wait(&a, 30000);
+			rb = cl_wait(&b, 30000);
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+		    ms_since(&t0) < 20000)
+			usleep(100000);
+		check(r1 == r0 + 1, "excl blame: the stuck shared ring was reset",
+		    "gpu_resets %ld -> %ld; A %s, B %s", r0, r1, strerror(ra),
+		    strerror(rb));
+		cl_close(&a);
+		cl_close(&b);
+		r0 = dev_sysctl("gpu_resets");
+		check(r0 == r1, "excl blame: closing A and B after the reset "
+		    "resets nothing more (work the reset dropped is finished)",
+		    "gpu_resets %ld -> %ld", r1, r0);
+		na = cl_open(&a2, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ? errno : 0;
+		nb = cl_open(&b2, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ? errno : 0;
+		cl_close(&a2);
+		cl_close(&b2);
+		check(na == EBUSY && nb == 0, "excl blame: charged to A, whose "
+		    "job stuck the ring, not B behind it", "A's next queue %s, "
+		    "B's %s; want EBUSY and made", na ? strerror(na) : "made",
+		    nb ? strerror(nb) : "made");
+		close(fa);
+		close(fb);
 	} else if (strcmp(mode, "gq") == 0) {
 		struct cl c;
 		int r = 0;
@@ -976,7 +1122,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, over, hang or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, one, einval, reset, over, hang, blame or gq\n",
 		    mode);
 		return (2);
 	}

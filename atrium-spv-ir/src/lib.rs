@@ -1750,6 +1750,90 @@ impl Op {
     }
 }
 
+/// Where a fragment stage's sampled images sit in its descriptor table on
+/// the CPU tiers (see [`assign_cpu_image_slots`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSlots {
+    /// Every image is in this one set (or there are none): an image at
+    /// binding `b` is slot `b`, descriptor arrays included, as before sets
+    /// were told apart.
+    OneSet(u32),
+    /// Images from more than one set, each `(set, binding)` at its own
+    /// slot: their place in `(set, binding)` order.
+    Remapped(Vec<ImageSlot>),
+}
+
+/// One `(set, binding)` image and the descriptor-table slot it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSlot {
+    /// `DescriptorSet` decoration.
+    pub set: u32,
+    /// `Binding` decoration.
+    pub binding: u32,
+    /// Descriptor-table slot.
+    pub slot: u32,
+}
+
+/// Gives a fragment stage's sampled images distinct descriptor-table slots
+/// on the CPU tiers, whose backends take an image's slot from the
+/// `binding` of its [`Op::ImageHandle`]. With images in one set nothing
+/// changes. With images in several sets each `ImageHandle` is rewritten to
+/// set 0 and its slot (the place of its `(set, binding)` in sorted order),
+/// and the host fills each slot from the `(set, binding)` it names. A
+/// descriptor array with images in more than one set has no such layout
+/// and is refused, and so is a module with images in several sets that
+/// holds another stage's entry point beside the fragment one. Modules with
+/// no fragment entry point are left alone (`OneSet(0)`).
+pub fn assign_cpu_image_slots(module: &mut Module) -> Result<ImageSlots, String> {
+    if !module.entry_points.iter().any(|e| e.stage == ShaderStage::Fragment) {
+        return Ok(ImageSlots::OneSet(0));
+    }
+    let mut keys: Vec<(u32, u32)> = Vec::new();
+    let mut indexed = false;
+    for f in &module.functions {
+        for i in f.blocks.values().flat_map(|b| &b.insts) {
+            match i.op {
+                Op::ImageHandle { set, binding } => keys.push((set, binding)),
+                Op::ImageHandleIndexed { set, binding, .. } => {
+                    keys.push((set, binding));
+                    indexed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let first_set = keys.first().map_or(0, |k| k.0);
+    if keys.iter().all(|k| k.0 == first_set) {
+        return Ok(ImageSlots::OneSet(first_set));
+    }
+    if indexed {
+        return Err("a descriptor array of images beside images of another set".into());
+    }
+    // The rewrite covers every function, and the host fills only the
+    // fragment table by these slots.
+    if module.entry_points.iter().any(|e| e.stage != ShaderStage::Fragment) {
+        return Err("images of several sets in a module with more than the fragment stage".into());
+    }
+    let slots: Vec<ImageSlot> = keys.iter().zip(0u32..)
+        .map(|(&(set, binding), slot)| ImageSlot { set, binding, slot })
+        .collect();
+    for f in &mut module.functions {
+        for b in f.blocks.values_mut() {
+            for i in &mut b.insts {
+                if let Op::ImageHandle { set, binding } = &mut i.op {
+                    if let Some(s) = slots.iter().find(|s| (s.set, s.binding) == (*set, *binding)) {
+                        *set = 0;
+                        *binding = s.slot;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ImageSlots::Remapped(slots))
+}
+
 /// FMA fusion: rewrite `FAdd(FMul(a, b), c)` (and the symmetric
 /// `FAdd(c, FMul(a, b))`) into `Fma(a, b, c)` when the `FMul`'s scalar-`F32`
 /// result is **used exactly once** (so deleting it is safe) and both ops sit
@@ -2320,7 +2404,11 @@ pub struct Varying {
 /// u64 size }` entries (compute `out_buffer` loses its single-binding
 /// direct-pointer mode), and generated code checks each SSBO access
 /// against `size`.
-pub const TIER2_SHADER_ABI_VERSION: u32 = 5;
+///
+/// v6: a fragment stage's images in several descriptor sets read the
+/// table slots `assign_cpu_image_slots` gives them, which the host fills
+/// by the same pass; a v5 blob reads slot = binding.
+pub const TIER2_SHADER_ABI_VERSION: u32 = 6;
 //
 // History:
 //   v1 -- original tier-2 ABI (Arc 1-149).
@@ -3010,6 +3098,75 @@ mod tests {
         let insts = &module.functions[0].blocks[&BlockId(0)].insts;
         assert_eq!(insts.len(), 2);
         assert!(matches!(insts[0].op, Op::Fma(..)));
+    }
+
+    fn fragment_with_images(ops: Vec<Op>) -> Module {
+        let ty = Type::SampledImage(ImageDimensionality::Dim2D);
+        let mut insts: Vec<Inst> = ops.into_iter().zip(0u32..)
+            .map(|(op, k)| inst(op, Some(val(k, ty.clone())))).collect();
+        insts.push(inst(Op::Return, None));
+        let blk = Block { id: BlockId(0), kind: BlockKind::Linear, insts };
+        let mut f = simple_func(vec![blk], Vec::new(), Type::Void);
+        f.stage = ShaderStage::Fragment;
+        Module {
+            functions: vec![f],
+            entry_points: vec![EntryPoint {
+                stage: ShaderStage::Fragment, function_index: 0, name: "main".into(),
+            }],
+            uniforms: Vec::new(),
+            push_constants_size: 0,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        }
+    }
+
+    fn image_keys(m: &Module) -> Vec<(u32, u32)> {
+        m.functions[0].blocks[&BlockId(0)].insts.iter().filter_map(|i| match i.op {
+            Op::ImageHandle { set, binding } => Some((set, binding)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn cpu_image_slots_tell_sets_apart() {
+        let h = |set, binding| Op::ImageHandle { set, binding };
+        // One set: slots are its bindings, nothing rewritten.
+        let mut one = fragment_with_images(vec![h(1, 3), h(1, 0)]);
+        assert_eq!(assign_cpu_image_slots(&mut one), Ok(ImageSlots::OneSet(1)));
+        assert_eq!(image_keys(&one), vec![(1, 3), (1, 0)]);
+        // Two sets: (set, binding) order, each handle at its slot in set 0.
+        let mut two = fragment_with_images(vec![h(1, 1), h(0, 1), h(1, 0), h(0, 1)]);
+        let want = vec![
+            ImageSlot { set: 0, binding: 1, slot: 0 },
+            ImageSlot { set: 1, binding: 0, slot: 1 },
+            ImageSlot { set: 1, binding: 1, slot: 2 },
+        ];
+        assert_eq!(assign_cpu_image_slots(&mut two), Ok(ImageSlots::Remapped(want)));
+        assert_eq!(image_keys(&two), vec![(0, 2), (0, 0), (0, 1), (0, 0)]);
+        // A descriptor array beside another set's image is refused.
+        let index = val(99, Type::U32);
+        let mut arr = fragment_with_images(vec![h(0, 1), Op::ImageHandleIndexed {
+            set: 1, binding: 0, array_index: index, non_uniform: false,
+        }]);
+        assert!(assign_cpu_image_slots(&mut arr).is_err());
+        // Several sets beside another stage's entry point are refused;
+        // one set there keeps its bindings.
+        let mut both = fragment_with_images(vec![h(0, 1), h(1, 1)]);
+        both.entry_points.push(EntryPoint {
+            stage: ShaderStage::Vertex, function_index: 0, name: "vs".into(),
+        });
+        assert!(assign_cpu_image_slots(&mut both).is_err());
+        assert_eq!(image_keys(&both), vec![(0, 1), (1, 1)]);
+        let mut both_one = fragment_with_images(vec![h(1, 1), h(1, 0)]);
+        both_one.entry_points.push(EntryPoint {
+            stage: ShaderStage::Vertex, function_index: 0, name: "vs".into(),
+        });
+        assert_eq!(assign_cpu_image_slots(&mut both_one), Ok(ImageSlots::OneSet(1)));
+        // A vertex stage is left alone.
+        let mut vs = fragment_with_images(vec![h(0, 1), h(1, 1)]);
+        vs.entry_points[0].stage = ShaderStage::Vertex;
+        assert_eq!(assign_cpu_image_slots(&mut vs), Ok(ImageSlots::OneSet(0)));
+        assert_eq!(image_keys(&vs), vec![(0, 1), (1, 1)]);
     }
 
     #[test]

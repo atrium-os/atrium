@@ -167,6 +167,105 @@ pub(crate) fn prepare_vaahana_execution(
     Ok((rootfs_guard, entry, combined_args))
 }
 
+/// The longest command line a parent may hand a program it starts (the engine's own limit
+/// for the line it writes, with room for the launcher's words).
+#[cfg(feature = "vaahana-engine")]
+pub(crate) const MAX_CHILD_COMMAND_LINE: usize = 8300;
+
+/// A program started by the bundle's Windows program (CreateProcess): the engine runs this
+/// launcher again with the program's path as the first argument and the command line the
+/// program is to see in `VAAHANA_CMDLINE`.
+#[cfg(feature = "vaahana-engine")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ChildStart {
+    pub entry: PathBuf,
+    pub args: Vec<String>,
+    pub line: String,
+}
+
+/// Whether this launch is such a child, from the parent's line (`VAAHANA_CMDLINE`, already
+/// taken out of the environment) and the arguments. The program must be a regular file,
+/// named by its real path, under one of `roots`: the bundle's guest folder or the app's own
+/// folder. Both are inside the app's jail, which is the boundary (peregrinus.md §10.14); the
+/// check keeps a child from being pointed at the rest of the jail's files, no more.
+#[cfg(feature = "vaahana-engine")]
+pub(crate) fn child_start(
+    line: Option<String>,
+    extra_args: &[String],
+    roots: &[PathBuf],
+) -> Result<Option<ChildStart>, String> {
+    let Some(line) = line else { return Ok(None) };
+    if line.len() > MAX_CHILD_COMMAND_LINE || line.contains('\0') {
+        return Err("child start: the command line is too long or has a NUL".into());
+    }
+    let Some((program, args)) = extra_args.split_first() else {
+        return Err("child start: no program named".into());
+    };
+    let real = std::fs::canonicalize(program)
+        .map_err(|e| format!("child start: {program:?}: {e}"))?;
+    if real.as_os_str() != std::ffi::OsStr::new(program) {
+        return Err(format!("child start: {program:?} is not the program's real path"));
+    }
+    let inside = roots.iter().any(|r| {
+        std::fs::canonicalize(r).is_ok_and(|r| real.starts_with(&r) && real != r)
+    });
+    if !inside {
+        return Err(format!("child start: {program:?} is outside the app's folders"));
+    }
+    let meta = std::fs::symlink_metadata(&real)
+        .map_err(|e| format!("child start: {program:?}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("child start: {program:?} is not a regular file"));
+    }
+    Ok(Some(ChildStart { entry: real, args: args.to_vec(), line }))
+}
+
+/// The folders a started program may come from: the top folder of the manifest's entry in
+/// the bundle (`guest/` for a packed app), and the app's own folder.
+#[cfg(feature = "vaahana-engine")]
+fn child_roots(manifest: &PeregrinusManifest, bundle_root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut parts = Path::new(&manifest.entrypoint).components();
+    if let (Some(std::path::Component::Normal(top)), Some(_)) = (parts.next(), parts.next()) {
+        roots.push(bundle_root.join(top));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        roots.push(PathBuf::from(home));
+    }
+    roots
+}
+
+/// `VAAHANA_CMDLINE`, removed from the environment so that the program does not inherit it.
+#[cfg(feature = "vaahana-engine")]
+fn take_parent_line() -> Option<String> {
+    let line = std::env::var_os("VAAHANA_CMDLINE")?;
+    // At the start of a launch, before the runtime starts a thread: no other thread reads
+    // or writes the environment.
+    std::env::remove_var("VAAHANA_CMDLINE");
+    // A line that is not UTF-8 is no line the engine wrote: `child_start` refuses the NUL.
+    Some(line.into_string().unwrap_or_else(|_| "\0".into()))
+}
+
+/// What this launch runs: a program the bundle's own program started, or the manifest's
+/// entry. The last value is the parent's command line for the engine.
+#[cfg(feature = "vaahana-engine")]
+fn resolve_launch(
+    manifest: &PeregrinusManifest,
+    bundle_root: &Path,
+    overlay_base: &Path,
+    extra_args: &[String],
+) -> Result<(Option<rootfs::PrivateDirGuard>, PathBuf, Vec<String>, Option<String>), String> {
+    if manifest.target == Target::WindowsX86_64 {
+        let roots = child_roots(manifest, bundle_root);
+        if let Some(c) = child_start(take_parent_line(), extra_args, &roots)? {
+            return Ok((None, c.entry, c.args, Some(c.line)));
+        }
+    }
+    let (guard, entry, args) =
+        prepare_vaahana_execution(manifest, bundle_root, overlay_base, extra_args)?;
+    Ok((guard, entry, args, None))
+}
+
 #[cfg(feature = "vaahana-engine")]
 pub(crate) fn run_vaahana_engine_cli(
     manifest: &PeregrinusManifest,
@@ -176,9 +275,10 @@ pub(crate) fn run_vaahana_engine_cli(
 ) -> Result<i32, String> {
     let overlay_base =
         rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
-    let (_rootfs_guard, entry, combined_args) =
-        prepare_vaahana_execution(manifest, bundle_root, &overlay_base, extra_args)?;
-    let env = build_vaahana_env_with_theme(manifest.target, None, theme);
+    let (_rootfs_guard, entry, combined_args, parent_line) =
+        resolve_launch(manifest, bundle_root, &overlay_base, extra_args)?;
+    let mut env = build_vaahana_env_with_theme(manifest.target, None, theme);
+    env.extend(parent_line.map(|l| ("VAAHANA_CMDLINE".to_owned(), l)));
     run_vaahana_target(manifest.target, &entry, &combined_args, &env)
 }
 
@@ -194,8 +294,8 @@ fn run_vaahana_engine(
         Mode::Gui => {
             let overlay_base =
                 rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
-            let (_rootfs_guard, entry, combined_args) =
-                prepare_vaahana_execution(manifest, bundle_root, &overlay_base, extra_args)?;
+            let (_rootfs_guard, entry, combined_args, parent_line) =
+                resolve_launch(manifest, bundle_root, &overlay_base, extra_args)?;
             let fresco = fresco_client::Connection::connect_default()
                 .map_err(|e| format!("connect frescod: {e}"))?;
             let tabula = peregrinus_bridge::TabulaClient::connect(
@@ -210,7 +310,8 @@ fn run_vaahana_engine(
             };
             let bridge =
                 bridge_server::FenestraBridgeServer::start(&overlay_base, fresco, tabula, config)?;
-            let env = build_vaahana_env_with_theme(manifest.target, Some(bridge.sock_path()), theme);
+            let mut env = build_vaahana_env_with_theme(manifest.target, Some(bridge.sock_path()), theme);
+            env.extend(parent_line.map(|l| ("VAAHANA_CMDLINE".to_owned(), l)));
             let run_res = run_vaahana_target(manifest.target, &entry, &combined_args, &env);
             let finish_res = bridge.finish();
             match (run_res, finish_res) {
@@ -487,5 +588,60 @@ mod verification {
                 assert!(!(tgt.len() >= 2 && tgt[0] == b'.' && tgt[1] == b'.' && (tgt.len() == 2 || tgt[2] == b'/')));
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "vaahana-engine"))]
+mod child_start_tests {
+    use super::{child_start, ChildStart, MAX_CHILD_COMMAND_LINE};
+    use std::path::PathBuf;
+
+    fn tree() -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("pg-child-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (guest, home, other) = (base.join("guest"), base.join("home"), base.join("other"));
+        for d in [&guest, &home, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        (base.join("guest"), base.join("home"), base.join("other"))
+    }
+
+    #[test]
+    fn a_child_runs_only_a_regular_file_under_the_apps_folders_by_its_real_path() {
+        let (guest, home, other) = tree();
+        let roots = [guest.clone(), home.clone()];
+        let s = |p: &PathBuf| p.to_string_lossy().into_owned();
+        let put = |p: PathBuf| { std::fs::write(&p, b"MZ").unwrap(); p };
+        let (tool, mine, outside) = (put(guest.join("tool.exe")), put(home.join("mine.exe")), put(other.join("x.exe")));
+        let line = || Some("launch tool.exe -a \"b c\"".to_string());
+
+        // No line: an ordinary launch, whatever the arguments.
+        assert_eq!(child_start(None, &[s(&outside)], &roots), Ok(None));
+        // The program and its arguments, and the line as the parent wrote it.
+        assert_eq!(child_start(line(), &[s(&tool), "-a".into(), "b c".into()], &roots), Ok(Some(ChildStart {
+            entry: tool.clone(), args: vec!["-a".into(), "b c".into()], line: line().unwrap() })));
+        assert!(child_start(line(), &[s(&mine)], &roots).unwrap().is_some());
+
+        let refused = |args: &[String]| child_start(line(), args, &roots).unwrap_err();
+        assert!(refused(&[]).contains("no program"));
+        assert!(refused(&[s(&outside)]).contains("outside"));
+        assert!(refused(&[s(&guest)]).contains("outside"), "a root itself is not a program");
+        assert!(refused(&[s(&guest.join("missing.exe"))]).contains("missing.exe"));
+        std::fs::create_dir(guest.join("dir.exe")).unwrap();
+        assert!(refused(&[s(&guest.join("dir.exe"))]).contains("regular file"));
+        // A link out of the folders, and a path that is not the real one, even to a good file.
+        std::os::unix::fs::symlink(&outside, home.join("link.exe")).unwrap();
+        assert!(refused(&[s(&home.join("link.exe"))]).contains("real path"));
+        assert!(refused(&[format!("{}/../guest/tool.exe", s(&guest))]).contains("real path"));
+        assert!(refused(&["tool.exe".into()]).contains("tool.exe"));
+        // The line is bounded like any other argument.
+        let long = Some("x".repeat(MAX_CHILD_COMMAND_LINE + 1));
+        assert!(child_start(long, &[s(&tool)], &roots).unwrap_err().contains("too long"));
+        assert!(child_start(Some("a\0b".into()), &[s(&tool)], &roots).is_err());
+        assert!(child_start(Some("x".repeat(MAX_CHILD_COMMAND_LINE)), &[s(&tool)], &roots).unwrap().is_some());
+        // No folders (an entry at the bundle's top and no home): nothing may be started.
+        assert!(child_start(line(), &[s(&tool)], &[]).unwrap_err().contains("outside"));
+        let _ = std::fs::remove_dir_all(guest.parent().unwrap());
     }
 }

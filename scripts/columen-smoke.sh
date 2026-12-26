@@ -25,7 +25,9 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 219
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+columen_toolchain || gate_abort "the pinned toolchain cannot be used"
+gate_begin columen-smoke 221
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -138,6 +140,11 @@ check "the run ended through the kernel's exit port, booted" 33 "$code"
 check "the loader ran" 1 "$(has '^columen-boot: loading the kernel')"
 check "the loader left the firmware" 1 "$(has '^columen-boot: leaving the firmware')"
 check "the kernel was entered" 1 "$(has '^columen: kernel entered')"
+# The image says which compiler built it, and it is the one the tree
+# pins (review finding C-K-1: two machines once booted different
+# builds of one commit).
+check "the kernel was built by the pinned compiler: $COLUMEN_RUSTC" 1 \
+    "$(grep -a -c -F -- "columen: built by $COLUMEN_RUSTC" "$RUN/serial.log" || true)"
 check "the control registers were set and read back" 1 "$(has '^columen: processor ok, control registers set and read back')"
 check "the loader's addresses were unmapped and the kernel ran on" 1 "$(has '^columen: lower half unmapped')"
 check "the firmware's tables list the processors the machine has" 1 \
@@ -304,6 +311,10 @@ ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | s
 # C-T-11), and the most it zeroed for any one entry: the largest frame
 # is retyped, 2 MiB, and no entry zeroes more than one step of 64 KiB
 # and the header and slot of what it makes (kernel spec 3.4a).
+# Both are there: a step was zeroed (the largest frame is made in the
+# test), and most entries zero nothing.
+check "the longest hold is told apart: with a whole step zeroed, and with nothing zeroed" 1 \
+    "$(has '^columen: TEST the lock was held for at most [1-9][0-9]* counts by an entry that zeroed a whole step, and [1-9][0-9]* by one that zeroed nothing$')"
 check "no entry from the program had the kernel zero more than one step" 1 \
     "$(line '^columen: TEST no entry from the program had the kernel zero more than [0-9][0-9]* bytes$' | awk '{ n = $(NF-1); print (n >= 65536 && n <= 66560) ? 1 : 0 }')"
 check "the kernel says what it did in its longest hold of the lock" 1 \
@@ -624,6 +635,9 @@ check "the waits with a deadline end by it, on this core and on another" 1,1,1 \
 check "a thread that never yields loses its core by it, on this core and on another" 1,1 \
     "$(has '^COLUMEN-TEST budget-ends ok$'),$(has '^COLUMEN-TEST other-core-budget ok$')"
 check "nothing of the program failed" 0,1 "$(has 'FAILED'),$(has '^COLUMEN-TEST last-call ok$')"
+# Which, if any did: a failure that does not come again is otherwise
+# gone with the run's directory.
+grep -a -- 'FAILED' "$RUN/serial.log" | head -20 || true
 # The rate the boot measured is the timer's: a timer that counts
 # faster than the kernel believes interrupts early (C-T-9).
 check "no interrupt of the timer that counts down came before the count it was set for by more than a hair" 1 \

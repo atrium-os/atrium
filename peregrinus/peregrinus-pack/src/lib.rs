@@ -218,11 +218,16 @@ pub struct Extras {
     /// Read Atrium's font library. A program that draws text needs it: an app jail has no
     /// fonts of its own, and the engine carries none.
     pub system_fonts: bool,
+    /// The program starts other programs (CreateProcess): the `windows-spawn` class instead
+    /// of `windows`, which the person is asked about and which a jail gets only with a
+    /// memory limit. The value is that limit in MiB, written as `[resources] memory`
+    /// (peregrinus.md §10.14). Native lane only.
+    pub start_programs_mb: Option<u32>,
 }
 
 impl Default for Extras {
     fn default() -> Self {
-        Extras { link: RuntimeLink::Shared, system_fonts: false }
+        Extras { link: RuntimeLink::Shared, system_fonts: false, start_programs_mb: None }
     }
 }
 
@@ -242,6 +247,12 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
     }
     if link == RuntimeLink::SharedNative && spec.target != Target::WindowsX86_64 {
         return Err(PackError::Manifest("the native lane is for windows-x86_64 bundles only".into()));
+    }
+    if extras.start_programs_mb.is_some() && link != RuntimeLink::SharedNative {
+        return Err(PackError::Manifest("starting other programs is for the native lane only".into()));
+    }
+    if extras.start_programs_mb == Some(0) {
+        return Err(PackError::Manifest("the memory limit of an app that starts programs must be above 0".into()));
     }
     if !is_valid_app_id(&spec.app_id) || spec.app_id.len() > 128 {
         return Err(PackError::Manifest(format!(
@@ -281,7 +292,11 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
     };
     let (class, runtime_section) = match link {
         RuntimeLink::Shared | RuntimeLink::SharedNative => (
-            if link == RuntimeLink::Shared { "app" } else { "windows" },
+            match (link, extras.start_programs_mb) {
+                (RuntimeLink::Shared, _) => "app",
+                (RuntimeLink::SharedNative, None) => "windows",
+                (RuntimeLink::SharedNative, Some(_)) => "windows-spawn",
+            },
             format!(
             "\n[[shared-runtime]]\nid = \"{RUNTIME_ID}\"\ncatalog = \"atrium\"\npublisher = \"platform\"\nabi = \"{}\"\n",
             spec.runtime_abi)),
@@ -290,6 +305,10 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
         format!("\n[capabilities.fonts]\nmode = \"read-only\"\npaths = [\"{SYSTEM_FONTS_DIR}\"]\n")
     } else {
         String::new()
+    };
+    let resources_section = match extras.start_programs_mb {
+        Some(mb) => format!("\n[resources]\nmemory = \"{mb}M\"\n"),
+        None => String::new(),
     };
     let toml_text = format!(
         "[app]\n\
@@ -302,6 +321,7 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
          syscalls = \"{class}\"\n\
          {graphics_line}\
          {fonts_section}\
+         {resources_section}\
          {runtime_section}\
          {worker_section}",
         id = spec.app_id,
@@ -323,6 +343,12 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
 
 /// Render and validate `peregrinus.toml` for the app bundle.
 pub fn render_peregrinus_toml(spec: &AppPackSpec) -> Result<String, PackError> {
+    render_peregrinus_toml_with_args(spec, &[])
+}
+
+/// [`render_peregrinus_toml`] with arguments the entry program is always started with
+/// (before any the launch adds).
+pub fn render_peregrinus_toml_with_args(spec: &AppPackSpec, args: &[String]) -> Result<String, PackError> {
     validate_rel_path("entrypoint", &spec.entrypoint)
         .map_err(|e| PackError::Manifest(e.to_string()))?;
     if spec.guest_image.is_none() && !spec.entrypoint.starts_with("guest/") {
@@ -346,7 +372,7 @@ pub fn render_peregrinus_toml(spec: &AppPackSpec) -> Result<String, PackError> {
         isolation: spec.isolation,
         entrypoint: spec.entrypoint.clone(),
         guest_image: spec.guest_image.clone(),
-        args: Vec::new(),
+        args: args.to_vec(),
         limits: Default::default(),
         display: Default::default(),
     };
@@ -369,6 +395,15 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
 
 /// [`pack_app`] for either way of getting the engine.
 pub fn pack_app_with(spec: &AppPackSpec, extras: &Extras) -> Result<portcullis_toml::Manifest, PackError> {
+    pack_app_with_args(spec, extras, &[])
+}
+
+/// [`pack_app_with`], and the entry program's fixed arguments (`peregrinus.toml` `args`).
+pub fn pack_app_with_args(
+    spec: &AppPackSpec,
+    extras: &Extras,
+    args: &[String],
+) -> Result<portcullis_toml::Manifest, PackError> {
     if !spec.launch_bin.is_file() {
         return Err(PackError::Manifest(format!(
             "launch binary {} does not exist",
@@ -389,7 +424,7 @@ pub fn pack_app_with(spec: &AppPackSpec, extras: &Extras) -> Result<portcullis_t
         }
     }
     let atrium_toml = render_app_atrium_toml_with(spec, extras)?;
-    let peregrinus_toml = render_peregrinus_toml(spec)?;
+    let peregrinus_toml = render_peregrinus_toml_with_args(spec, args)?;
 
     if spec.out_dir.exists() {
         fs::remove_dir_all(&spec.out_dir)?;

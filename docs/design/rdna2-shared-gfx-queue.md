@@ -165,19 +165,25 @@ reading them. Two ways, checked in this order:
   last fence when that ring runs on across owners (gfx_share). The new
   owner's queue is handed back only after the clean's end-of-pipe fence
   landed, so the new owner's first job follows it.
-- Open: the parameter cache. A PS reads attributes at the offsets
-  `SPI_PS_INPUT_CNTL` names, which the client sets, so it may read past
-  what its VS exported into what the last owner's VS left. The compute
-  cleaner does not touch it. `si_leftover` case 7 tests it: in run
-  igpu-20261226T162710Z-gfxleft the reader saw none of the writer's
-  marker, even in one VM and with the cleaner off, but read words that
-  were not 0. The case still lacks a positive control (the reader's
-  path reading the marker when its own VS exports it), so it does not
-  yet show that the cache keeps nothing. If it leaks, the fix is a
-  kernel draw at the handover that exports zeros to every parameter.
+- The parameter cache: closed, as measured. A PS reads attributes at the
+  offsets `SPI_PS_INPUT_CNTL` names, which the client sets, so it might
+  read past what its VS exported into what the last owner's VS left. The
+  compute cleaner does not touch it. `si_leftover` case 7 tests it (run
+  igpu-20261226T170518Z-gfxleft). The positive control proves the reader
+  works: behind a VS that exports the marker it reads 131072 of 159744
+  words as the marker. A later draw in the same VM, after the writer's
+  draw finished, reads 0 of 159744, and across owners 0 with the cleaner
+  on or off. So stale parameters are not readable by a later draw on
+  gfx1036. If a later part or run shows otherwise, the fix is a kernel
+  draw at the handover that exports zeros to every parameter.
+- LDS used by a draw (case 5): closed. Within one VM a PS reading 32
+  parameters (SPI puts them in its LDS) leaves 1278 of 32768 words, and
+  one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
+  without it 11678 and 163840 of 327680 leak (the same run).
   GDS does not apply (clients get none).
-- Cost: `clean_ms_max` (sysctl), the slowest clean that landed: 9 ms
-  over 418 cleans, including making and stopping its queue.
+- Cost: `clean_ms_max` (sysctl), the slowest clean that landed: 9 to
+  10 ms over 418 and 440 cleans (two runs), including making and
+  stopping its queue.
 - The same leak may exist between compute queues of different clients,
   which run side by side; §0 tests it first.
 

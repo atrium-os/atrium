@@ -1433,11 +1433,25 @@ sockopts = [
 # so that a system call instruction in the program's own code traps
 # (hospes.md §13 R1). The call can only take system calls away from its
 # caller, so any signed manifest may ask for the class and no consent is
-# needed. No fork: one launch is one process (a class that forks is
-# peregrinus.md §10.11, not shipped yet).
+# needed. No fork: one launch is one process.
 [sysfil.profiles.windows]
 include  = ["app"]
 syscalls = ["systrap"]
+
+# A Windows program that starts other programs (CreateProcess), each a new
+# process of the same launcher in the same jail (peregrinus.md §10.11,
+# §10.14). The class can fork, so it is given only with a memory limit on
+# the jail (need:memory_limit) no larger than [sysfil_class_limits] allows,
+# and jaild sets the jail's maxproc from the same row. portcullisd asks the
+# person first ("Start other programs from its own folder").
+# shm_unlink: two processes share a Windows named object (a file mapping, an
+# event) through a named shared memory object, and whoever closes it last
+# removes the name. The kernel keeps such names under the jail's own path,
+# so the call reaches no other jail's; without it every name stays until
+# reboot (the base class can make them and cannot remove them).
+[sysfil.profiles.windows-spawn]
+include  = ["windows", "need:memory_limit"]
+syscalls = ["fork", "vfork", "rfork", "wait4", "wait6", "shm_unlink"]
 
 # The shell and what it runs. rfork: posix_spawn(3) is rfork(RFSPAWN)
 # (cc runs its compiler and linker that way; M0 gate).
@@ -1485,6 +1499,16 @@ ioctls = [
 ]
 
 # ---------------------------------------------------------------
+# Ceilings of the classes that may fork (a profile with need:memory_limit).
+# A jail of the class must name a memory limit no larger than memory_max_mb
+# (a larger one is refused, not clamped), and jaild sets its maxproc. A class
+# with the need and no row here is refused.
+# ---------------------------------------------------------------
+[sysfil_class_limits.windows-spawn]
+memory_max_mb = 4096
+maxproc       = 64
+
+# ---------------------------------------------------------------
 # Classes that enforce ahead of [sysfil] mode, once their profile has been
 # learned (jail-sysfil.md §5): never looser than that mode. A top-level
 # table so that a jaild older than it ignores it (and keeps these classes
@@ -1504,3 +1528,4 @@ share-server = 2
 terminal = 2
 usb-driver = 2
 windows = 2
+windows-spawn = 2

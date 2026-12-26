@@ -1,0 +1,259 @@
+#!/bin/sh
+# Peregrinus on x86-64: a Windows program that starts other programs
+# (CreateProcess) in an enforcing jail of the `windows-spawn` class
+# (peregrinus.md §10.14). Each program it starts is a new process of the
+# bundle's launcher in the same jail: it seals its own trap before any Windows
+# code runs, gets the command line exactly as its parent wrote it, and counts
+# against the jail's process and memory limits, which this check runs into on
+# purpose.
+#
+#   ARCH=amd64 WINSPAWN=<winspawn.exe> WINRAWSYS=<winrawsys.exe> HOSPES_TRAP_KO=<hospes_trap.ko> \
+#       sh scripts/peregrinus-spawn-vm-check.sh [out-dir]
+#
+# WINSPAWN and WINRAWSYS are Vaahana's test programs (tests/windows/build.sh).
+#
+# Needs the guest of scripts/peregrinus-window-vm-check.sh (which should pass
+# first): amd64, kernel.atrium with systrap(2) and resource limits on
+# (kern.racct.enable=1), this tree's jailed stack and etc/jaild.policy.toml,
+# and the disposable-guest marker, because this script too puts a throwaway
+# publisher key in the guest's trust list and takes it out when it ends.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/gate.sh"
+gate_begin peregrinus-spawn 18
+V="$ROOT/scripts/vssh"
+export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
+: "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
+got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
+has() { printf '%s\n' "$1" | grep -c -- "$2"; }
+T=x86_64-unknown-freebsd
+W="${1:-${PG_WORK:-$(mktemp -d)}}"; mkdir -p "$W"
+P=/var/tmp/pgsp
+# A new set of app ids each run: an app's data cannot simply be removed for a rerun
+# (peregrinus-7zfm-vm-check.sh says why).
+IDP=org.atrium.peregrinus.sp$(date +%s)
+# name:memory limit in MiB (- = the plain windows class):fixed arguments of winspawn.exe
+APPS="raw:512:run winrawsys.exe
+line:512:run winspawn.exe echo a|b x
+sleep:512:run winspawn.exe sleep 15000
+wait:512:run winspawn.exe sleep 15000
+many:4096:many 200
+leave:512:leave 2000
+hog:256:hog 1024
+big:8192:echo
+plain:-:run winspawn.exe sleep 10"
+
+[ "$(got 'test -f /etc/atrium-disposable-guest && echo yes')" = yes ] \
+    || gate_abort "the guest is not marked disposable (/etc/atrium-disposable-guest): this gate changes its trust list"
+[ "$(got 'sysctl -n kern.racct.enable')" = 1 ] || gate_abort "the guest booted without kern.racct.enable=1: no limit can be enforced"
+# Whatever happens below, the throwaway key leaves the guest's trust list.
+trap 'got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pw userdel pgperson -r; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_sp | cut -d\" \" -f1); do pkill -9 -j \$j; done" >/dev/null 2>&1' EXIT
+
+set -- env   # dash passes no arguments to a sourced file
+. "$ROOT/scripts/cloud-vm.sh" >/dev/null 2>&1
+# The engine's C shims are compiled for the guest, as position-independent code for the library.
+CC_x86_64_unknown_freebsd="${CC_x86_64_unknown_freebsd:-clang}"
+CFLAGS_x86_64_unknown_freebsd="--target=$T --sysroot=$SYSROOT -fPIC"
+export CC_x86_64_unknown_freebsd CFLAGS_x86_64_unknown_freebsd
+build() { (cd "$1" && shift && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --release --target $T "$@" >"$W/build.log" 2>&1) || gate_abort "build failed in $1 ($W/build.log)"; }
+build "$ROOT/peregrinus/peregrinus-pack"
+build "$ROOT/peregrinus/peregrinus-runtime" --features vaahana-engine
+PEREGRINUS_LIB_DIR="$ROOT/peregrinus/peregrinus-runtime/target/$T/release"; export PEREGRINUS_LIB_DIR
+build "$ROOT/peregrinus/peregrinus-launch" --bin launch
+build "$ROOT/portcullis" -p opifex --bin opifex --bin opifexd --bin opifex-check --bin opifex-fetch
+
+S="$W/stage"; rm -rf "$S"; mkdir -p "$S/win"
+O="$ROOT/portcullis/target/$T/release"
+cp "$ROOT/peregrinus/peregrinus-pack/target/$T/release/peregrinus-pack" "$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch" \
+   "$O/opifex" "$O/opifexd" "$O/opifex-check" "$O/opifex-fetch" "$S/" || gate_abort "a built file is missing"
+cp "$PEREGRINUS_LIB_DIR/libperegrinus.so" "$S/libperegrinus.so.1" || gate_abort "no libperegrinus.so"
+# A probe that joins a running jail and makes, opens or removes a shared memory name there.
+cat > "$W/shmprobe.c" <<'EOF'
+#include <sys/param.h>
+#include <sys/jail.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int c, char **v) {
+    if (c != 4 || jail_attach(atoi(v[1])) != 0) { printf("attach errno=%d\n", errno); return 2; }
+    int r = strcmp(v[2], "create") == 0 ? shm_open(v[3], O_RDWR | O_CREAT | O_EXCL, 0666)
+          : strcmp(v[2], "open") == 0 ? shm_open(v[3], O_RDWR, 0)
+          : shm_unlink(v[3]);
+    printf("%s %s\n", v[2], r >= 0 ? "ok" : strerror(errno));
+    return 0;
+}
+EOF
+"$CC_x86_64_unknown_freebsd" --target=$T --sysroot="$SYSROOT" -fuse-ld=lld -static -O1 -o "$S/shmprobe" "$W/shmprobe.c" \
+    >"$W/build.log" 2>&1 || gate_abort "the shared memory probe did not build ($W/build.log)"
+cp "$WINSPAWN" "$S/win/winspawn.exe"; cp "$WINRAWSYS" "$S/win/winrawsys.exe"
+cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
+# One line per app for the guest: id suffix, pack options.
+printf '%s\n' "$APPS" | while IFS=: read -r name mem args; do
+    opts=; [ "$mem" = - ] || opts="--start-programs $mem"
+    for a in $args; do opts="$opts --arg $(printf '%s' "$a" | tr '|' ' ' | sed "s/.*/'&'/")"; done
+    printf '%s %s\n' "$name" "$opts"
+done > "$S/apps.txt"
+tar -C "$S" -czf "$W/stage.tgz" .
+"$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
+
+"$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 shmprobe peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 win/*
+  kldstat -q -n hospes_trap && kldunload hospes_trap; kldload ./hospes_trap.ko
+  # jaild sets limits only where the machine's policy says it may (deploy-portcullis.sh keeps the
+  # target's own answer); this guest's does, for the run.
+  cp jaild.policy.toml /etc/atrium/jaild.policy.toml
+  grep -q '^allow_rctl' /etc/atrium/jaild.policy.toml || printf '\n[resource_control]\nallow_rctl = true\n' >> /etc/atrium/jaild.policy.toml
+  service atrium-jaild restart >/dev/null 2>&1; sleep 3
+  pgrep -x portcullisd >/dev/null || { mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock
+      daemon -f -o $P/portcullisd.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4; }
+  test -S /atrium/sockets/portcullis.sock
+  # A catalog with throwaway keys: three root keys (two sign), a catalog key, a platform key.
+  mkdir k; for n in one two three platform catalog; do
+      openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out k/\$n 2>/dev/null; done
+  ./opifex catalog root-new site --name 'Peregrinus gate' --root k/one --root k/two --root k/three \
+      --catalog k/catalog --platform k/platform
+  ./opifex catalog root-sign site --key k/one; ./opifex catalog root-sign site --key k/two
+  ./peregrinus-pack runtime --lib libperegrinus.so.1 --out rt --arch amd64 --archive rt.insula --sign k/platform
+  mkdir -p web/gate.invalid
+  ./opifex catalog add site rt --arch amd64 --archive rt.insula --url https://gate.invalid/rt.insula
+  cp rt.insula web/gate.invalid/
+  while read -r name opts; do
+      eval \"./peregrinus-pack app --id $IDP\$name --name \\\"Spawn \$name\\\" --launch $P/launch --target windows-x86_64 --mode cli \
+          --native-lane \$opts --entrypoint guest/winspawn.exe --guest $P/win --out app-\$name --archive app-\$name.insula --sign k/platform\"
+      ./opifex catalog add site app-\$name --arch amd64 --archive app-\$name.insula --url https://gate.invalid/app-\$name.insula
+      cp app-\$name.insula web/gate.invalid/
+  done < apps.txt
+  ./opifex catalog head site --key k/catalog
+  openssl ec -in k/platform -pubout -out /etc/atrium/publishers/peregrinus-gate.pem 2>/dev/null
+  pkill -x opifexd || true; sleep 1
+  rm -rf /var/lib/atrium/apps/org.atrium.peregrinus.sp[0-9]*
+  mkdir -p state /var/lib/atrium/apps
+  OPIFEX_SOCKET=$P/opifex.sock OPIFEX_STATE=$P/state OPIFEX_ROOT_TOML=$P/site/root.toml OPIFEX_CHECK=$P/opifex-check \
+      OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='$P/opifex-fetch --dir $P/web' \
+      daemon -f -o $P/opifexd.log $P/opifexd
+  i=0; while [ \$i -lt 50 ] && ! test -S $P/opifex.sock; do sleep 0.2; i=\$((i+1)); done
+  OPIFEX_SOCKET=$P/opifex.sock ./opifex sync $P/site
+  dmesg -c >/dev/null" > "$W/install.log" 2>&1 \
+    || gate_abort "setup failed in the guest: $(tail -2 "$W/install.log" | tr '\n' ' ')"
+ok "module loaded, jaild on this tree's policy, runtime and the test apps published in a signed catalog"
+
+ask() { got "printf '%s\n' '$1' | nc -U -w 180 $P/opifex.sock"; }
+install() {
+    sha=$(ask "{\"op\":\"describe\",\"id\":\"$IDP$1\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
+    ask "{\"op\":\"install_approved\",\"id\":\"$IDP$1\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
+}
+for n in raw line sleep wait many leave hog big plain; do install $n; done
+check "all nine installed by the package daemon" 9 "$(grep -c '"answer":"done"' "$W/install.log")"
+M=$(got "cat $P/app-raw/atrium.toml"); MP=$(got "cat $P/app-plain/atrium.toml")
+check "the manifest asks for the windows-spawn class with a memory limit; the plain one for windows with none" "1 1 1 0" \
+    "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "512M"') $(has "$MP" '^syscalls = "windows"$') $(has "$MP" 'resources')"
+
+# launch NAME [SECONDS]: run the app to its end; its output and exit code.
+launch() { "$V" "timeout ${2:-120} portcullis launch $IDP$1 > $P/$1.out 2>&1 < /dev/null; echo \"rc=\$?\" >> $P/$1.out" >/dev/null 2>&1; got "cat $P/$1.out"; }
+
+# Consent: the class is the person's to allow. (Every launch here is the ordinary one, without
+# --no-prompt, which skips the question.)
+R=$(launch raw)
+check "before the person allows it, the launch is refused, names what is asked, and nothing runs" "0 0 0 1" \
+    "$(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:') $(has "$R" 'Start other programs from its own folder')"
+printf '%s\n' "$R" | grep -- '^ *- ' | head -3 | cut -c1-160 | sed 's/^/    /'
+# Skipping the question is root's, or a person's once root has turned developer mode on; the
+# daemon decides, not the command. A person without it is refused and nothing runs.
+R=$(got "mv /etc/atrium/developer-mode /etc/atrium/developer-mode.pgsp 2>/dev/null
+  id pgperson >/dev/null 2>&1 || pw useradd pgperson -u 1977 -m -d /home/pgperson -s /bin/sh
+  su -m pgperson -c 'portcullis launch --no-prompt ${IDP}raw' < /dev/null 2>&1; echo \"rc=\$?\"
+  mv /etc/atrium/developer-mode.pgsp /etc/atrium/developer-mode 2>/dev/null; id -u pgperson | sed 's/^/uid=/'")
+check "a person who is not root cannot skip the question with --no-prompt: refused by the daemon, nothing runs" "1 1 0 0 0" \
+    "$(has "$R" '^uid=1977$') $(has "$R" 'no-prompt needs developer mode') $(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:')"
+for n in raw line sleep wait many leave hog big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
+
+R=$(launch raw)
+check "a started program runs, and its own system call instruction is trapped there too" "1 1 1 1" \
+    "$(has "$R" 'rawsys: status c0000002') $(has "$R" '^PASS rawsys') $(has "$R" '^spawn: child exit 0$') $(has "$R" '^rc=0$')"
+R=$(launch line)
+check "the started program sees the command line exactly as its parent wrote it" "1 1" \
+    "$(has "$R" '^line: winspawn.exe echo "a b" x$') $(has "$R" '^spawn: child exit 0$')"
+
+# Shared memory names are one jail's own: with two apps of this class running, a name made in one
+# can be opened and removed there (the control), and neither opened nor removed from the other.
+"$V" "cd $P; for a in sleep wait; do (timeout 120 portcullis launch $IDP\$a > \$a.out 2>&1 < /dev/null; echo \"rc=\$?\" >> \$a.out) >/dev/null 2>&1 & done
+  sleep 9; a=\$(jls -h jid name | grep 'peregrinus_sp[0-9]*sleep' | head -1); a=\${a%% *}
+  b=\$(jls -h jid name | grep 'peregrinus_sp[0-9]*wait' | head -1); b=\${b%% *}
+  { echo \"jails=\$a,\$b\"; ./shmprobe \$a create /pgsp-probe; ./shmprobe \$b open /pgsp-probe | sed 's/^/other /'
+    ./shmprobe \$b unlink /pgsp-probe | sed 's/^/other /'; ./shmprobe \$a open /pgsp-probe; ./shmprobe \$a unlink /pgsp-probe
+    ./shmprobe \$a open /pgsp-probe | sed 's/^/after /'; } > shm.out 2>&1
+  i=0; while [ \$i -lt 40 ] && [ \"\$(cat sleep.out wait.out | grep -c '^rc=')\" != 2 ]; do sleep 1; i=\$((i+1)); done" >/dev/null 2>&1
+R=$(got "cat $P/shm.out")
+check "a shared memory name made in one app's jail cannot be opened or removed from another's" "1 1 1 1 1 1 1" \
+    "$(has "$R" '^jails=[0-9][0-9]*,[0-9][0-9]*$') $(has "$R" '^create ok$') $(has "$R" '^other open No such file or directory$') \
+$(has "$R" '^other unlink No such file or directory$') $(has "$R" '^open ok$') $(has "$R" '^unlink ok$') $(has "$R" '^after open No such file or directory$')"
+
+# While a parent waits for its child: two processes of the launcher in one jail, with the limits on it.
+"$V" "cd $P; (timeout 120 portcullis launch ${IDP}sleep > sleep.out 2>&1 < /dev/null; echo \"rc=\$?\" >> sleep.out) >/dev/null 2>&1 &
+  sleep 8; j=\$(jls -h jid name | grep 'peregrinus_sp[0-9]*sleep' | head -1); jid=\${j%% *}; name=\${j#* }
+  echo \"mode=\$(jls -j \$jid -h sysfil.mode | tail -1)\" > sleep.jail
+  ps -J \$jid -o comm= | sort | uniq -c | sed 's/^ */procs=/' >> sleep.jail
+  rctl | grep \"jail:\$name:\" >> sleep.jail" >/dev/null 2>&1
+J=$(got "cat $P/sleep.jail")
+check "parent and child are two launcher processes in one jail, filter enforcing" "1 1" "$(has "$J" '^mode=2$') $(has "$J" '^procs=2 launch$')"
+check "the jail carries the declared memory limit and the policy's process limit" "1 1" \
+    "$(has "$J" ':memoryuse:sigkill=536870912$') $(has "$J" ':maxproc:deny=64$')"
+i=0; while [ $i -lt 30 ] && [ "$(got "grep -c '^rc=' $P/sleep.out")" != 1 ]; do sleep 1; i=$((i+1)); done
+check "the parent gets the child's exit code" "1 1" "$(got "grep -c '^spawn: child exit 3$' $P/sleep.out") $(got "grep -c '^rc=0$' $P/sleep.out")"
+
+# The limits, reached on purpose. The guest must stay responsive while each is hit: a command
+# through ssh is timed in the middle.
+resp() { s=$(date +%s); [ "$(got 'echo here')" = here ] && echo $(( $(date +%s) - s )) || echo 999; }
+"$V" "cd $P; (timeout 120 portcullis launch ${IDP}many > many.out 2>&1 < /dev/null; echo \"rc=\$?\" >> many.out) >/dev/null 2>&1 &" >/dev/null 2>&1
+sleep 3; RT=$(resp)
+i=0; while [ $i -lt 90 ] && [ "$(got "grep -c '^rc=' $P/many.out")" != 1 ]; do sleep 1; i=$((i+1)); done
+R=$(got "cat $P/many.out")
+N=$(printf '%s\n' "$R" | sed -n 's/^spawn: started \([0-9]*\) of 200, first error \([0-9]*\),.*/\1 \2/p')
+echo "    $(printf '%s\n' "$R" | grep '^spawn: started') (guest answered in ${RT}s meanwhile)"
+check "a program that starts 200 children is stopped by the process limit, told so, and ends cleanly" "1 1 1 1 1" \
+    "$([ "${N%% *}" -gt 0 ] 2>/dev/null && [ "${N%% *}" -lt 64 ] && echo 1 || echo 0) $([ "${N##* }" -gt 0 ] 2>/dev/null && echo 1 || echo 0) $(has "$R" '^spawn: children ended$') $(has "$R" '^rc=0$') $([ "$RT" -le 10 ] && echo 1 || echo 0)"
+
+# A child whose parent closes its handles and never waits (as 7-Zip's File Manager does with
+# 7zG.exe) must not stay in the process table once it has ended, where it would count against
+# the limit: the engine reaps such children before it starts the next one.
+"$V" "cd $P; (timeout 120 portcullis launch ${IDP}leave > leave.out 2>&1 < /dev/null; echo \"rc=\$?\" >> leave.out) >/dev/null 2>&1 &" >/dev/null 2>&1
+i=0; while [ $i -lt 60 ] && [ "$(got "grep -c 'started and waited for another' $P/leave.out")" != 1 ]; do sleep 1; i=$((i+1)); done
+L=$(got "ps -J \$(jls -h jid name | grep 'peregrinus_sp[0-9]*leave' | head -1 | cut -d' ' -f1) -o state= -o comm=")
+check "a child nobody waits for is gone from the process table by the time the next one has run" "1 1 0" \
+    "$(got "grep -c '^spawn: left the child' $P/leave.out") $(printf '%s\n' "$L" | grep -c 'launch') $(printf '%s\n' "$L" | grep -c '^Z')"
+i=0; while [ $i -lt 40 ] && [ "$(got "grep -c '^rc=' $P/leave.out")" != 1 ]; do sleep 1; i=$((i+1)); done
+
+"$V" "cd $P; (timeout 120 portcullis launch ${IDP}hog > hog.out 2>&1 < /dev/null; echo \"rc=\$?\" >> hog.out) >/dev/null 2>&1 &" >/dev/null 2>&1
+sleep 3; RT=$(resp)
+i=0; while [ $i -lt 90 ] && [ "$(got "grep -c '^rc=' $P/hog.out")" != 1 ]; do sleep 1; i=$((i+1)); done
+R=$(got "cat $P/hog.out")
+HT=$(printf '%s\n' "$R" | sed -n 's/^hog: touched \([0-9]*\) MiB$/\1/p' | tail -1)
+echo "    last step: ${HT:-none} MiB of 1024 asked, limit 256 (guest answered in ${RT}s meanwhile); $(printf '%s\n' "$R" | grep '^rc=')"
+# The kernel enforces a memory limit by looking about once a second and ending the process
+# that is over: how far past the limit a program gets depends on how fast it touches memory
+# (here, translated, a few hundred MiB). What is checked is that it is ended, not where.
+check "a program that touches 1 GiB under a 256 MiB limit is ended before it gets there" "1 0 0 1" \
+    "$([ "${HT:-0}" -ge 16 ] && [ "${HT:-9999}" -lt 1024 ] && echo 1 || echo 0) $(has "$R" '^hog: all of it$') $(has "$R" '^rc=0$') $([ "$RT" -le 10 ] && echo 1 || echo 0)"
+
+R=$(launch big)
+check "a manifest that asks for more memory than the policy allows the class is refused, not clamped" "0 0 1" \
+    "$(has "$R" '^rc=0$') $(has "$R" '^line:') $(has "$R" '4096 MiB')"
+printf '%s\n' "$R" | grep -v '^rc=' | grep . | head -1 | cut -c1-160 | sed 's/^/    /'
+
+D=$(got "dmesg | grep 'sysfil:.*denied'")
+check "none of the launches so far had a call refused by the filter" 0 "$(printf '%s' "$D" | grep -c denied)"
+printf '%s\n' "$D" | grep . | sort | uniq -c | head -5 | sed 's/^/    /'
+
+# The control: the same program in the plain windows class cannot start anything.
+got 'dmesg -c' >/dev/null
+R=$(launch plain)
+D=$(got "dmesg | grep 'sysfil:.*denied'")
+check "in the plain windows class the same CreateProcess fails, and the kernel logs the refused fork" "1 0 1" \
+    "$(has "$R" '^spawn: could not start') $(has "$R" 'child exit') $([ "$(printf '%s' "$D" | grep -c 'fork')" -gt 0 ] && echo 1 || echo 0)"
+printf '%s\n' "$D" | grep . | sort | uniq -c | head -3 | sed 's/^/    /'
+
+check "the throwaway key is out of the guest's trust list" 0 "$(got 'rm -f /etc/atrium/publishers/peregrinus-gate.pem; ls /etc/atrium/publishers | grep -c peregrinus-gate')"
+gate_end

@@ -79,6 +79,30 @@ pub fn validate_create(
     Ok(())
 }
 
+/// The ceilings of a class that may fork (`need:memory_limit`), checked
+/// against the request: the jail must name a memory limit, and one no larger
+/// than the policy's row for the class. `Ok(None)` for any other class.
+pub fn fork_ceilings(
+    req: &CreateJailRequest,
+    policy: &Policy,
+    name: &str,
+) -> Result<Option<jaild_policy::ClassLimits>, JaildError> {
+    let Some(l) = policy.sysfil.fork_limits(name).map_err(|detail| {
+        JaildError::PolicyViolation { rule: "sysfil.profile", detail }
+    })? else { return Ok(None) };
+    match req.rctl.as_ref().and_then(|r| r.memoryuse_mb) {
+        None | Some(0) => Err(JaildError::PolicyViolation {
+            rule: "sysfil.memory_limit",
+            detail: format!("the {name} class needs a memory limit on the jail (rctl.memoryuse_mb)"),
+        }),
+        Some(mb) if mb > l.memory_max_mb => Err(JaildError::PolicyViolation {
+            rule: "sysfil.memory_limit",
+            detail: format!("memory limit {mb} MiB is above the {name} class's {} MiB", l.memory_max_mb),
+        }),
+        Some(_) => Ok(Some(l)),
+    }
+}
+
 /// The jail's system call filter, resolved from its class
 /// (jail-sysfil.md §5.3). `Ok(None)` = the request asks for no filter.
 pub fn resolve_sysfil(
@@ -88,6 +112,9 @@ pub fn resolve_sysfil(
     let resolve = |name: &str| policy.sysfil.resolve(name).map_err(|detail| {
         JaildError::PolicyViolation { rule: "sysfil.profile", detail }
     });
+    if let Some(name) = &req.syscall_profile {
+        fork_ceilings(req, policy, name)?;
+    }
     match &req.syscall_profile {
         /* An app under the debugger also gets what lldb-server does: the
          * `develop` class, which no app may name for itself. */
@@ -102,17 +129,6 @@ pub fn resolve_sysfil(
             Err(JaildError::PolicyViolation {
                 rule: "sysfil.develop",
                 detail: "the develop class is for workspaces or build jails".into(),
-            })
-        }
-        Some(name)
-            if policy.sysfil.needs(name).map_err(|detail| {
-                    JaildError::PolicyViolation { rule: "sysfil.profile", detail }
-                })?.contains(&jaild_policy::SysfilNeed::MemoryLimit)
-                && req.rctl.as_ref().and_then(|r| r.memoryuse_mb).is_none() =>
-        {
-            Err(JaildError::PolicyViolation {
-                rule: "sysfil.memory_limit",
-                detail: format!("the {name} class needs a memory limit on the jail (rctl.memoryuse_mb)"),
             })
         }
         Some(name) => resolve(name).map(Some),
@@ -1863,6 +1879,45 @@ mod tests {
         p.sysfil.required = true;
         assert!(matches!(validate_create(&r, &p),
             Err(JaildError::PolicyViolation { rule: "sysfil.required", .. })));
+    }
+
+    /// A class that may fork is given only with a memory limit, and one no
+    /// larger than the policy's row for the class; with no row, not at all.
+    /// The debugger's union with `develop` does not get around it.
+    #[test]
+    fn a_forking_class_needs_a_memory_limit_under_the_policys_ceiling() {
+        use crate::protocol::{JailClass, RctlLimits};
+        let mut p = load_sample_policy();
+        p.sysfil.profiles.insert("forks".into(), jaild_policy::SysfilProfile {
+            include: vec!["renderer".into(), "need:memory_limit".into()],
+            syscalls: Some(vec!["fork".into()]), ..Default::default() });
+        let mut r = instance_req("app-org-atrium-navigator-worker--1",
+            "/var/lib/atrium/jails/app-org-atrium-navigator-worker--1",
+            "/bin/navigator-worker", true);
+        r.syscall_profile = Some("forks".into());
+        let mem = |mb| Some(RctlLimits { memoryuse_mb: Some(mb), ..Default::default() });
+        let rule = |r: &CreateJailRequest, p: &Policy| match resolve_sysfil(r, p) {
+            Err(JaildError::PolicyViolation { rule, .. }) => rule,
+            Ok(_) => "ok",
+            Err(_) => "other",
+        };
+        r.rctl = mem(512);
+        assert_eq!(rule(&r, &p), "sysfil.profile", "no ceilings in the policy");
+        p.sysfil.class_limits.insert("forks".into(), jaild_policy::ClassLimits { memory_max_mb: 1024, maxproc: 16 });
+        assert_eq!(rule(&r, &p), "ok");
+        assert_eq!(fork_ceilings(&r, &p, "forks").unwrap().map(|l| l.maxproc), Some(16));
+        r.rctl = mem(1024);
+        assert_eq!(rule(&r, &p), "ok");
+        for bad in [mem(1025), mem(u64::MAX), mem(0), None, Some(RctlLimits { pcpu: Some(50), ..Default::default() })] {
+            r.rctl = bad;
+            assert_eq!(rule(&r, &p), "sysfil.memory_limit", "{:?}", r.rctl);
+        }
+        if let Some(JailClass::App { debug, .. }) = r.class.as_mut() {
+            *debug = true;
+            assert_eq!(rule(&r, &p), "sysfil.memory_limit", "under the debugger too");
+        }
+        r.syscall_profile = Some("renderer".into());
+        assert_eq!(fork_ceilings(&r, &p, "renderer").unwrap(), None);
     }
 
     /// ★ On a kernel without sysfil the filter is dropped (the jail would

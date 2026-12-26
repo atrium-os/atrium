@@ -1,11 +1,14 @@
 #!/bin/sh
 # Peregrinus on x86-64: a real, unmodified Windows application with a window,
-# 7-Zip's File Manager (7zFM.exe with its 7z.dll), runs as a signed app in an
-# enforcing jail of the `windows` class with the engine as the shared runtime
+# 7-Zip's File Manager (7zFM.exe with its 7z.dll and 7zG.exe), runs as a
+# signed app in an enforcing jail with the engine as the shared runtime
 # `libperegrinus.so.1`, shows its window through frescod, takes pointer and
-# key input, and writes only into its own data (peregrinus.md §10.13).
+# key input, and writes only into its own data (peregrinus.md §10.13). Its
+# Add and Extract start a second program, 7zG.exe, so the jail is of the
+# `windows-spawn` class with a memory limit (§10.14,
+# scripts/peregrinus-spawn-vm-check.sh, which should pass first).
 #
-#   ARCH=amd64 SEVENZIP_FM=<dir with 7zFM.exe and 7z.dll> HOSPES_TRAP_KO=<hospes_trap.ko> \
+#   ARCH=amd64 SEVENZIP_FM=<dir with 7zFM.exe, 7zG.exe and 7z.dll> HOSPES_TRAP_KO=<hospes_trap.ko> \
 #       sh scripts/peregrinus-7zfm-vm-check.sh [out-dir]
 #
 # SEVENZIP_FM is the unpacked 64-bit installer from 7-zip.org (24.09 here; the
@@ -24,11 +27,13 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-7zfm 15
+gate_begin peregrinus-7zfm 19
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
-: "${SEVENZIP_FM:?directory with 7zFM.exe and 7z.dll}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
-[ -s "$SEVENZIP_FM/7zFM.exe" ] && [ -s "$SEVENZIP_FM/7z.dll" ] || gate_abort "no 7zFM.exe and 7z.dll in $SEVENZIP_FM"
+: "${SEVENZIP_FM:?directory with 7zFM.exe, 7zG.exe and 7z.dll}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
+[ -s "$SEVENZIP_FM/7zFM.exe" ] && [ -s "$SEVENZIP_FM/7zG.exe" ] && [ -s "$SEVENZIP_FM/7z.dll" ] \
+    || gate_abort "no 7zFM.exe, 7zG.exe and 7z.dll in $SEVENZIP_FM"
+command -v 7z >/dev/null 2>&1 || gate_abort "the host needs 7z (p7zip) to read the archive the app makes"
 python3 -c 'import PIL' 2>/dev/null || gate_abort "the host needs python3 with Pillow"
 got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
 has() { printf '%s\n' "$1" | grep -c -- "$2"; }
@@ -66,7 +71,7 @@ cp "$ROOT/frescod/target/$T/release/frescod" "$ROOT/peregrinus/peregrinus-pack/t
    "$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch" \
    "$O/opifex" "$O/opifexd" "$O/opifex-check" "$O/opifex-fetch" "$S/" || gate_abort "a built file is missing"
 cp "$PEREGRINUS_LIB_DIR/libperegrinus.so" "$S/libperegrinus.so.1" || gate_abort "no libperegrinus.so"
-cp "$SEVENZIP_FM/7zFM.exe" "$SEVENZIP_FM/7z.dll" "$S/fm/"
+cp "$SEVENZIP_FM/7zFM.exe" "$SEVENZIP_FM/7zG.exe" "$SEVENZIP_FM/7z.dll" "$S/fm/"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"
 tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
@@ -99,7 +104,7 @@ put() { "$V" "cat > $2" < "$1"; }
   ./opifex catalog root-sign site --key k/one; ./opifex catalog root-sign site --key k/two
   ./peregrinus-pack runtime --lib libperegrinus.so.1 --out rt --arch amd64 --archive rt.insula --sign k/platform
   ./peregrinus-pack app --id $ID --name '7-Zip File Manager' --launch $P/launch \
-      --target windows-x86_64 --mode gui --native-lane --system-fonts --entrypoint guest/7zFM.exe \
+      --target windows-x86_64 --mode gui --native-lane --system-fonts --start-programs 1024 --entrypoint guest/7zFM.exe \
       --guest $P/fm --out fmapp --archive fmapp.insula --sign k/platform
   mkdir -p web/gate.invalid
   for b in rt fmapp; do
@@ -125,11 +130,11 @@ sha=$(ask "{\"op\":\"describe\",\"id\":\"$ID\"}" | sed -n 's/.*"manifest_sha256"
 ask "{\"op\":\"install_approved\",\"id\":\"$ID\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
 got "portcullis policy grant $ID" >> "$W/install.log"
 A=/var/lib/atrium/apps/$ID
-check "installed by the package daemon, with the published engine library linked in and both Windows files unchanged" "1 1 2" \
-    "$(grep -c '"answer":"done"' "$W/install.log") $(got "sha256 -q $A/usr/lib/libperegrinus.so.1 $P/libperegrinus.so.1 | sort -u | wc -l" | tr -d ' ') $(got "cd $A/guest && sha256 -q 7zFM.exe 7z.dll" | sort | comm -12 - "$(cd "$SEVENZIP_FM" && sha256sum 7zFM.exe 7z.dll | cut -d' ' -f1 | sort > "$W/want.sha"; echo "$W/want.sha")" | wc -l | tr -d ' ')"
+check "installed by the package daemon, with the published engine library linked in and the Windows files unchanged" "1 1 3" \
+    "$(grep -c '"answer":"done"' "$W/install.log") $(got "sha256 -q $A/usr/lib/libperegrinus.so.1 $P/libperegrinus.so.1 | sort -u | wc -l" | tr -d ' ') $(got "cd $A/guest && sha256 -q 7zFM.exe 7zG.exe 7z.dll" | sort | comm -12 - "$(cd "$SEVENZIP_FM" && sha256sum 7zFM.exe 7zG.exe 7z.dll | cut -d' ' -f1 | sort > "$W/want.sha"; echo "$W/want.sha")" | wc -l | tr -d ' ')"
 M=$(got "cat $P/fmapp/atrium.toml")
-check "its manifest asks for the windows class, fresco, the font library read-only and the shared runtime; no network, no files" "1 1 1 1 0 0" \
-    "$(has "$M" '^syscalls = "windows"') $(has "$M" '^graphics = "fresco"') $(has "$M" '^paths = \["/usr/share/fonts/atrium"\]') $(has "$M" '^id = "org.atrium.runtime.peregrinus"') $(has "$M" 'network') $(has "$M" 'filesystem')"
+check "its manifest asks for the windows-spawn class with a memory limit, fresco, the font library read-only and the shared runtime; no network, no files" "1 1 1 1 1 0 0" \
+    "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "1024M"') $(has "$M" '^graphics = "fresco"') $(has "$M" '^paths = \["/usr/share/fonts/atrium"\]') $(has "$M" '^id = "org.atrium.runtime.peregrinus"') $(has "$M" 'network') $(has "$M" 'filesystem')"
 
 # One frame of the screen, as frescod composed it, to out-dir/screen-NAME.png.
 shot() { sleep "${2:-2}"; got "openssl base64 -A -in $P/gui/screen.png" | python3 -I -c 'import sys,base64; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.read()))' "$W/screen-$1.png"; }
@@ -152,7 +157,7 @@ PY
 atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 
 shot empty 1
-"$V" "cd $P; rm -f fm.out fm.jail; (timeout 240 portcullis launch --no-prompt $ID > fm.out 2>&1 < /dev/null; echo \"rc=\$?\" >> fm.out) >/dev/null 2>&1 &
+"$V" "cd $P; rm -f fm.out fm.jail; (timeout 600 portcullis launch --no-prompt $ID > fm.out 2>&1 < /dev/null; echo \"rc=\$?\" >> fm.out) >/dev/null 2>&1 &
   sleep 12; mount | grep 'peregrinus.fm.*/usr/share/fonts/atrium' > fm.mount; for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep peregrinus_fm > fm.jail" >/dev/null 2>&1
 shot open 1
 
@@ -183,7 +188,33 @@ N="New Foldermade"
 check "the folder is in the app's own data, and nowhere else in the guest" "1 0" \
     "$(got "find /root/.atrium/apps/$ID -type d -name '$N' | wc -l" | tr -d ' ') $(got "find / -name '$N' -not -path '/root/.atrium/apps/org.atrium.peregrinus.fm[0-9]*/*' -not -path '/var/lib/atrium/jails/$ID/*' 2>/dev/null | wc -l" | tr -d ' ')"
 
-# File, Exit: the last item of the File menu as it is with a folder selected (it starts with a 7-Zip submenu then).
+# Add (the toolbar's first button) with the folder selected: the File Manager starts 7zG.exe, a
+# second process in the same jail, whose Add to Archive dialog is a window of its own.
+D=/root/.atrium/apps/$ID
+# The launcher's processes in the jail that are running. (The File Manager never waits for 7zG.exe:
+# once ended it stays in the table until the engine reaps it, before the next program starts.)
+procs() { got "ps -J \$(jls -h jid name | grep peregrinus_fm | head -1 | cut -d' ' -f1) -o state= -o comm= | grep -v '^Z' | grep -c 'launch\$'"; }
+dead() { got "ps -J \$(jls -h jid name | grep peregrinus_fm | head -1 | cut -d' ' -f1) -o state= -o comm= | grep -c '^Z'"; }
+until_file() { i=0; while [ $i -lt 40 ] && [ "$(got "find $D $1 | wc -l" | tr -d ' ')" = 0 ]; do sleep 1; i=$((i+1)); done; }
+until_procs() { i=0; while [ $i -lt 40 ] && [ "$(procs)" != "$1" ]; do sleep 1; i=$((i+1)); done; }
+ONE=$(procs)
+click 29 37; shot add 12
+check "Add starts a second program in the same jail, and its Add to Archive dialog is on the screen" "1 2 1 1" \
+    "$ONE $(procs) $(atleast "$(pixels add 0 0 620 500 240 240 240 4)" 150000) $(atleast "$(pixels add 10 240 180 90 0 0 0)" 150)"
+click 348 480; until_file "-name '$N.7z' -size +0"; until_procs 1
+got "openssl base64 -A -in \"\$(find $D -name '$N.7z' | head -1)\"" | python3 -I -c 'import sys,base64; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.read()))' "$W/made.7z"
+check "OK writes the archive into the app's own data, the second program ends, and the archive holds the folder (read on the host)" "1 1 1" \
+    "$(got "find $D -name '$N.7z' | wc -l" | tr -d ' ') $(procs) $(7z l "$W/made.7z" 2>/dev/null | grep -c "D\.\.\.\..* $N\$")"
+# View, Refresh shows the archive; select it and Extract: 7zG.exe again, with its Extract dialog.
+click 89 9; sleep 2; click 132 504; sleep 2
+click 60 153; sleep 1; click 84 37; shot extract 8
+check "the list shows the archive after a refresh, and Extract brings up the second program's dialog" "2 1" \
+    "$(procs) $(atleast "$(pixels extract 0 0 520 270 240 240 240 4)" 80000)"
+click 252 252; until_file "-type d -path '*/$N/$N'"; until_procs 1
+check "OK unpacks the archive: the folder is back, inside the folder Extract named; at most the last 7zG is still in the process table" "1 1 1" \
+    "$(got "find $D -type d -path '*/$N/$N' | wc -l" | tr -d ' ') $(procs) $([ "$(dead)" -le 1 ] && echo 1 || echo 0)"
+
+# File, Exit: the last item of the File menu as it is with a file or folder selected (it starts with a 7-Zip submenu then).
 click 16 10; shot menu 2; click 50 680
 i=0; while [ $i -lt 20 ] && [ "$(got "grep -c '^rc=' $P/fm.out")" != 1 ]; do sleep 1; i=$((i+1)); done
 O=$(got "cat $P/fm.out")

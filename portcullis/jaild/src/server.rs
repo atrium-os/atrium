@@ -1177,13 +1177,22 @@ fn handle_create(
         });
     }
 
+    /* A class that may fork: the validator held its memory limit to the
+     * policy's ceiling, and the process count is the policy's alone. */
+    let fork_maxproc = match &req.syscall_profile {
+        Some(name) => validator::fork_ceilings(req, policy, name)?.map(|l| l.maxproc),
+        None => None,
+    };
     if let Some(l) = &limits {
-        let rules = match &build_rctl {
+        let mut rules = match &build_rctl {
             Some(br) => br.rctl_rules(&req.name).map_err(|detail| JaildError::PolicyViolation {
                 rule: "rctl.name", detail })?,
             None => ffi::rctl_rules(&req.name, l).map_err(|e| JaildError::PolicyViolation {
                 rule: "rctl.name", detail: e.to_string() })?,
         };
+        if let Some(n) = fork_maxproc {
+            rules.push(format!("jail:{}:maxproc:deny={n}", req.name));
+        }
         /* A run that died may have left rules under this name: they would
          * otherwise stack with ours or outlive them. */
         let _ = ffi::remove_jail_rctl(&req.name);

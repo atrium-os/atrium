@@ -49,13 +49,15 @@ cd "$WORK"
 # would check with whatever its default is, another compiler than the
 # one that builds the image (review finding C-K-1). Verus and Kani
 # bring compilers of their own and are run without this.
-PIN="$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
-[ -n "$PIN" ] || gate_abort "no toolchain is pinned in rust-toolchain.toml"
-export RUSTUP_TOOLCHAIN="$PIN"
-case "$(rustc --version 2>/dev/null)" in
-    *nightly*) ;;
-    *) gate_abort "the pinned toolchain $PIN is not installed with rustup" ;;
-esac
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+columen_toolchain || gate_abort "the pinned toolchain cannot be used"
+# The builds here and the kernel's (scripts/columen-image.sh) turn
+# shrink-wrapping off for a fault of the compiler (T-1 above). Whether a
+# compiler still has the fault is found by running the reproducer
+# (columen/TRUSTED.md, "Build flags"), and the pin it was last run on
+# is written down: a moved pin stops here until it has been run again.
+[ "$(cat "$ROOT/columen/t1-checked-pin" 2>/dev/null)" = "$COLUMEN_PIN" ] \
+    || gate_abort "the pin moved to $COLUMEN_PIN: run the T-1 reproducer on it and write the pin in columen/t1-checked-pin"
 
 EXPECT=12
 [ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))
