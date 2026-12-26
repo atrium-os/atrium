@@ -1137,8 +1137,16 @@ mod hw {
         eprintln!("{line}");
     }
 
+    /// gfx1036 primitive batch binning as radv runs it (128x64 bins).
+    /// `ATRIUM_RDNA2_BINNING=0` turns it off, for timing.
+    fn rdna2_binning_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_gfx10(target::is_gfx10());
+        b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())
@@ -7515,14 +7523,14 @@ mod hw {
                         }
                     }
                     FrameOp::PipelineBarrier => {
-                        let dst_stage = match body.len() {
+                        let (src_stage, dst_stage) = match body.len() {
                             12 => {
                                 let w = words_exact::<3>(body, "PipelineBarrier")?;
-                                w[1]
+                                (w[0], w[1])
                             }
                             20 => {
                                 let w = words_exact::<5>(body, "PipelineBarrier")?;
-                                w[1]
+                                (w[0], w[1])
                             }
                             n => {
                                 return Err(format!(
@@ -7530,6 +7538,18 @@ mod hw {
                                 ));
                             }
                         };
+                        // Inside a pass (a subpass self-dependency) on
+                        // gfx1036: the earlier draws' pixels finish and land
+                        // before the later draws read, across bins; from the
+                        // fragment tests or the colour output (or a stage
+                        // mask that holds them), the CB and DB too.
+                        if target::is_gfx10() {
+                            if let Some(rb) = active_rp.as_mut().and_then(|rp| rp.rp_builder.as_mut()) {
+                                const ATTACHMENT_STAGES: u32 = 0x100 | 0x200 | 0x400 | 0x8000 | 0x1_0000;
+                                rb.gfx10_in_pass_barrier(src_stage & ATTACHMENT_STAGES != 0)
+                                    .map_err(|e| format!("in-pass barrier: {e}"))?;
+                            }
+                        }
                         if comp_has_work {
                             comp_blob.cs_partial_flush();
                             if pipeline_barrier_needs_l1_acquire(dst_stage, stream_nt_opt_enabled()) {

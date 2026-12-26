@@ -42,6 +42,54 @@ impl RenderPassBuilder {
         self
     }
 
+    /// GFX10.3 primitive batch binning, as radv runs gfx1036: binning
+    /// allowed, 128x64 bins, one context and one persistent state a bin
+    /// (higher hangs GFX10+, radv says), so no batch breaks on state
+    /// changes. Off: binning disabled on the new scan converter.
+    pub fn set_gfx10_binning(&mut self, on: bool) -> &mut Self {
+        self.gfx10_binning = on;
+        self
+    }
+
+    /// A pipeline barrier inside the pass (a subpass self-dependency):
+    /// `BREAK_BATCH` closes the binner's batch, so no later draw's pixels
+    /// in one bin run before the earlier draws' pixels in the others,
+    /// `PS_PARTIAL_FLUSH` waits for the earlier draws' pixel shaders, and
+    /// `acquire_l1` drops the shader caches so their writes are seen.
+    /// With `attachments` (the barrier's source has the colour-output or
+    /// fragment-test stages) the CB and DB caches, and the DB's HTILE
+    /// lines, are written back first and the acquire is `acquire_all`, as
+    /// `end_render_pass` does, so a later read of an attachment through a
+    /// descriptor sees the earlier draws' colour and depth.
+    pub fn gfx10_in_pass_barrier(&mut self, attachments: bool) -> Result<&mut Self, &'static str> {
+        if !self.gfx10 {
+            return Err("gfx10_in_pass_barrier is for RDNA2 (gfx1036) only");
+        }
+        if !self.in_render_pass || self.pass_ended {
+            return Err("gfx10_in_pass_barrier requires an active render pass");
+        }
+        const BREAK_BATCH: u32 = 14;
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        self.g.packet(op::EVENT_WRITE, &[BREAK_BATCH]);
+        const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
+        const DB_CACHE_FLUSH_AND_INV: u32 = 42;
+        const FLUSH_AND_INV_DB_META: u32 = 44;
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        if attachments {
+            if self.depth_format.is_some() {
+                self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+                if self.depth_htile_bound {
+                    self.g.packet(op::EVENT_WRITE, &[FLUSH_AND_INV_DB_META]);
+                }
+            }
+            self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+            self.g.0.acquire_all();
+        } else {
+            self.g.0.acquire_l1();
+        }
+        Ok(self)
+    }
+
     /// Whether this builder emits GFX10.3 state.
     pub fn is_gfx10(&self) -> bool {
         self.gfx10
@@ -105,7 +153,9 @@ impl RenderPassBuilder {
             r::VGT_TESS_DISTRIBUTION,
             12 | 30 << 8 | 24 << 16 | 24 << 24 | 6 << 29,
         );
-        g.reg(r::PA_SC_BINNER_CNTL_1, 15 | 1023 << 16);
+        // MAX_ALLOC_COUNT is radv's pbb_max_alloc_count - 1 (gfx1036's 256
+        // parameter-cache lines / 3) when binning; MAX_PRIM_PER_BATCH 1023.
+        g.reg(r::PA_SC_BINNER_CNTL_1, if self.gfx10_binning { 84 } else { 15 } | 1023 << 16);
         g.reg(r::PA_SC_NGG_MODE_CNTL, 512);
         g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, 14);
         g.reg(r::GE_MIN_VTX_INDX, 0);
@@ -306,9 +356,23 @@ impl RenderPassBuilder {
         g.reg(r::PA_SC_LINE_CNTL, 0);
         g.reg(r::PA_SU_LINE_CNTL, 8);
         g.reg(r::PA_SC_CLIPRECT_RULE, 0xffff);
+        // Binning on: BINNING_ALLOWED, BIN_SIZE_X_EXTEND 2 (128),
+        // BIN_SIZE_Y_EXTEND 1 (64), one state of each kind a bin,
+        // DISABLE_START_OF_PRIM, FPOVS 63, OPTIMAL_BIN_SELECTION,
+        // FLUSH_ON_BINNING_TRANSITION: 0x19fc00a0, radv's word on gfx1036
+        // (its drm-shim capture). radv_gfx10_compute_bin_size gives 128x64
+        // for every single-sample colour and depth target there: its tag
+        // budgets with one RB never exceed the 128x64 floor.
         // Binning off: DISABLE_BINNING_USE_NEW_SC, DISABLE_START_OF_PRIM,
         // FPOVS 63, OPTIMAL_BIN_SELECTION (radv_get_disabled_binning_state).
-        g.reg(r::PA_SC_BINNER_CNTL_0, 2 | 1 << 18 | 63 << 19 | 1 << 27);
+        // Binning is single-sample only here: radv's bin-size table picks
+        // smaller bins at 4x, and that has not been checked on gfx1036.
+        let binner = if self.gfx10_binning && desc.sample_count == 1 {
+            2 << 4 | 1 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28
+        } else {
+            2 | 1 << 18 | 63 << 19 | 1 << 27
+        };
+        g.reg(r::PA_SC_BINNER_CNTL_0, binner);
         let any_active_color = desc
             .color_attachments
             .iter()
@@ -694,8 +758,15 @@ impl RenderPassBuilder {
         self.g.reg(r::SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
         self.g.reg(
             r::DB_SHADER_CONTROL,
-            // Z_EXPORT_ENABLE, Z_ORDER, KILL_ENABLE.
-            u32::from(s.ps_writes_depth) | s.z_order() << 4 | u32::from(s.ps_uses_kill) << 6,
+            // Z_EXPORT_ENABLE, Z_ORDER, KILL_ENABLE; a shader that writes
+            // memory runs even where the hierarchical test fails or it
+            // exports nothing (EXEC_ON_HIER_FAIL, EXEC_ON_NOOP), as radv
+            // sets them: else a pixel shader with no colour target written
+            // and no depth export is never run.
+            u32::from(s.ps_writes_depth)
+                | s.z_order() << 4
+                | u32::from(s.ps_uses_kill) << 6
+                | u32::from(s.ps_writes_memory) * (1 << 9 | 1 << 10),
         );
 
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
@@ -847,6 +918,25 @@ mod tests {
         assert_eq!(regs[&r::PA_SC_WINDOW_SCISSOR_TL], 1 << 31);
         assert_eq!(regs[&(r::PA_SC_WINDOW_SCISSOR_TL + 4)], 8 | 8 << 16);
         assert_eq!(regs[&r::PA_SC_BINNER_CNTL_0], 2 | 1 << 18 | 63 << 19 | 1 << 27);
+        assert_eq!(regs[&r::PA_SC_BINNER_CNTL_1], 15 | 1023 << 16);
+        // Binning on: radv's gfx1036 words.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true).set_gfx10_binning(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.end_render_pass().unwrap();
+        let (on, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(on[&r::PA_SC_BINNER_CNTL_0], 0x19fc_00a0);
+        assert_eq!(on[&r::PA_SC_BINNER_CNTL_1], 84 | 1023 << 16);
+        // 4x passes are refused on gfx1036 before any binning state; when
+        // they come, the binner takes the disabled word (gfx10_begin) until
+        // a radv 4x capture gives the bin size.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true).set_gfx10_binning(true);
+        let mut d = pass(8, 8);
+        d.sample_count = 4;
+        d.color_attachments[0].sample_count = 4;
+        d.color_attachments[0].pitch_bytes = 0;
+        assert!(b.begin_render_pass(&d).is_err());
         assert_eq!(regs[&r::VGT_PRIMITIVE_TYPE], 4);
         assert!(ops.contains(&op::DRAW_INDEX_AUTO));
         // Nothing lands in a GFX12-only register: the GFX12 PS export
@@ -857,6 +947,36 @@ mod tests {
     /// An FP16 export to an RGBA8 target: FP16_ABGR and RB+'s 8-bit
     /// down-conversion, as radv's gfx1036 stream has them; a mask bit for a
     /// target that has no FP16 path is refused.
+    #[test]
+    fn gfx10_in_pass_barrier_breaks_the_batch_and_waits_for_pixels() {
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true).set_gfx10_binning(true);
+        assert!(b.gfx10_in_pass_barrier(false).is_err(), "outside a pass");
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.gfx10_in_pass_barrier(false).unwrap();
+        b.end_render_pass().unwrap();
+        let dw = b.into_dwords().unwrap();
+        let ev = |e: u32| [3 << 30 | (op::EVENT_WRITE as u32) << 8, e];
+        let want: Vec<u32> = ev(14).into_iter().chain(ev(16 | 4 << 8)).collect();
+        let at = dw.windows(4).position(|w| w == want.as_slice()).expect("BREAK_BATCH then PS_PARTIAL_FLUSH");
+        let acq = dw[at + 4];
+        assert_eq!((acq >> 8) & 0xff, op::ACQUIRE_MEM as u32, "then ACQUIRE_MEM");
+        assert_eq!(dw[at + 11], 1 << 7 | 1 << 8 | 1 << 9, "GLK, GLV and GL1 invalidated");
+        let mut g12 = RenderPassBuilder::new();
+        assert!(g12.gfx10_in_pass_barrier(false).is_err(), "gfx10 only");
+        // From the colour output: the CB written back, then acquire_all.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        let before = b.g.0.dw.len();
+        b.gfx10_in_pass_barrier(true).unwrap();
+        let mut acq = Blob::default();
+        acq.acquire_all();
+        let tail: Vec<u32> = b.g.0.dw[before..].to_vec();
+        let want: Vec<u32> = [ev(14), ev(16 | 4 << 8), ev(22)].concat().into_iter().chain(acq.dw.iter().copied()).collect();
+        assert_eq!(tail, want, "BREAK_BATCH, PS_PARTIAL_FLUSH, CACHE_FLUSH_AND_INV, acquire_all");
+    }
+
     #[test]
     fn gfx10_fp16_export_turns_on_rb_plus() {
         let mut b = RenderPassBuilder::new();
@@ -1271,6 +1391,17 @@ mod tests {
         assert_eq!(m.z_order(), 1);
         // Z_EXPORT_ENABLE and LATE_Z: the test must see the shader's depth.
         assert_eq!(regs[&r::DB_SHADER_CONTROL] & 0x31, 0x01);
+        assert_eq!(regs[&r::DB_SHADER_CONTROL] & (3 << 9), 0, "no memory write: no EXEC_ON_*");
+        // A memory write: EXEC_ON_HIER_FAIL and EXEC_ON_NOOP.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&p).unwrap();
+        let mut mw = pipeline();
+        mw.ps_writes_memory = true;
+        b.set_pipeline(&mw).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::DB_SHADER_CONTROL] & (3 << 9 | 3 << 4), 3 << 9, "EXEC_ON_HIER_FAIL, EXEC_ON_NOOP, LATE_Z");
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true);
         b.begin_render_pass(&p).unwrap();
