@@ -1,0 +1,196 @@
+attached, inject 0
+module md5 3f6e8532cbe55ecd62d3d156ab052241, executor c47d138129d615fa6abf54466426acd9, driver dc58ef09eea51884dc6dee9d169bca37, rows example 769cd807eaf19f9a1f162a3f3d76d062
+probe kit e005b13ee5f8450f2b4436119539a40a
+===== 0. Ludus's probe kit 2, no sun
+-- probe rows: exit 0; 
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=737 
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=737 
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 21 px disagree in all: 21 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 216..=794
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 21 px disagree in all: 21 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 216..=794
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 1 px wrong off outlines, 45 px disagree in all: 44 px see another object, 1 the same one at another depth (worst 0.0038 of it); in x 216..=814
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 1 px wrong off outlines, 45 px disagree in all: 44 px see another object, 1 the same one at another depth (worst 0.0038 of it); in x 216..=814
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 2 px wrong off outlines, 102 px disagree in all: 100 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 2 px wrong off outlines, 102 px disagree in all: 100 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.09s
+-- probe one-a-draw: exit 0; 
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=737 
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=737 
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 21 px disagree in all: 21 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 216..=794
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 21 px disagree in all: 21 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 216..=794
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 1 px wrong off outlines, 45 px disagree in all: 44 px see another object, 1 the same one at another depth (worst 0.0038 of it); in x 216..=814
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 1 px wrong off outlines, 45 px disagree in all: 44 px see another object, 1 the same one at another depth (worst 0.0038 of it); in x 216..=814
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 2 px wrong off outlines, 102 px disagree in all: 100 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 2 px wrong off outlines, 102 px disagree in all: 100 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.05s
+-- probe no-wall: exit 0; 
+probe side 100 rows 1 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 0 px disagree in all: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709
+probe side 100 rows 1 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 0 px disagree in all: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709
+probe side 100 rows 16 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 0 px disagree in all: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 1844674407370
+probe side 100 rows 16 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 0 px disagree in all: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 1844674407370
+probe side 100 rows 64 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 0 px disagree in all: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 1844674407370
+probe side 100 rows 64 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 0 px disagree in all: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 1844674407370
+probe side 100 rows 256 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 3 px disagree in all: 3 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 526..=737 y 
+probe side 100 rows 256 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 3 px disagree in all: 3 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 526..=737 y 
+probe side 100 rows 1024 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 216..=794
+probe side 100 rows 1024 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 216..=794
+probe side 100 rows 4096 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 1 px wrong off outlines, 37 px disagree in all: 36 px see another object, 1 the same one at another depth (worst 0.0038 of it); in x 216..=814
+probe side 100 rows 4096 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 1 px wrong off outlines, 37 px disagree in all: 36 px see another object, 1 the same one at another depth (worst 0.0038 of it); in x 216..=814
+probe side 100 rows 10000 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 2 px wrong off outlines, 94 px disagree in all: 92 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=88
+probe side 100 rows 10000 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 2 px wrong off outlines, 94 px disagree in all: 92 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=88
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.60s
+-- probe rows-reuseon: exit 101; geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=737 
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 12 px disagree in all: 12 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=737 
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 13 px wrong off outlines, 106 px disagree in all: 99 px see another object, 7 the same one at another depth (worst 0.0034 of it); in x 216..=7
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 2 px wrong off outlines, 23 px disagree in all: 21 px see another object, 2 the same one at another depth (worst 0.0022 of it); in x 216..=794
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 105 px wrong off outlines, 463 px disagree in all: 405 px see another object, 58 the same one at another depth (worst 0.0038 of it); in x 216.
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 154 px wrong off outlines, 674 px disagree in all: 602 px see another object, 72 the same one at another depth (worst 0.0038 of it); in x 216.
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 0 apart 0: first frame 173 px wrong off outlines, 931 px disagree in all: 845 px see another object, 86 the same one at another depth (worst 0.0039 of it); in x 197
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 0 apart 0: again frame 233 px wrong off outlines, 1219 px disagree in all: 1084 px see another object, 135 the same one at another depth (worst 0.0040 of it); in x 
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.00s
+-- probe one-a-draw-reuseon: exit 0; geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 1 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 43
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 16 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 0 px wrong off outlines, 9 px disagree in all: 9 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=579 y 4
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 8 px wrong off outlines, 17 px disagree in all: 9 px see another object, 8 the same one at another depth (worst 0.0032 of it); in x 234..=579 y 
+probe side 100 rows 64 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 5 px wrong off outlines, 14 px disagree in all: 9 px see another object, 5 the same one at another depth (worst 0.0022 of it); in x 234..=579 y 
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 3 px wrong off outlines, 15 px disagree in all: 12 px see another object, 3 the same one at another depth (worst 0.0029 of it); in x 234..=803 
+probe side 100 rows 256 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 1 px wrong off outlines, 13 px disagree in all: 12 px see another object, 1 the same one at another depth (worst 0.0019 of it); in x 234..=737 
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 7 px wrong off outlines, 28 px disagree in all: 21 px see another object, 7 the same one at another depth (worst 0.0031 of it); in x 216..=843
+probe side 100 rows 1024 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 4 px wrong off outlines, 25 px disagree in all: 21 px see another object, 4 the same one at another depth (worst 0.0035 of it); in x 216..=809
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 16 px wrong off outlines, 60 px disagree in all: 44 px see another object, 16 the same one at another depth (worst 0.0038 of it); in x 216..=8
+probe side 100 rows 4096 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 23 px wrong off outlines, 67 px disagree in all: 44 px see another object, 23 the same one at another depth (worst 0.0039 of it); in x 209..=8
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 1 apart 0: first frame 66 px wrong off outlines, 166 px disagree in all: 100 px see another object, 66 the same one at another depth (worst 0.0038 of it); in x 216.
+probe side 100 rows 10000 no-sun 1 no-wall 0 one-a-draw 1 apart 0: again frame 42 px wrong off outlines, 142 px disagree in all: 100 px see another object, 42 the same one at another depth (worst 0.0038 of it); in x 216.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.01s
+===== 1. instance rows with Ludus's cube and the grid
+-- rows ludus-depth run 1: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows ludus-depth run 2: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows ludus-depth run 3: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 3; 
+-- rows ludus-flat run 1: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1; 
+-- rows quad run 1: exit 0 | PASS: 18 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1; 
+-- rows ludus-reuseon run 1: exit 1 | FAIL: 17 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 1 wrong: 4253; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 5 wrong: 520, 521, 522, 573, 797; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 7 wrong: 381, 403, 404, 405, 446, 447, 1245; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 8 wrong: 222, 223, 915, 916, 917, 5053, 8509, 8605; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 9 wrong: 616, 617, 618, 627, 628, 629, 648, 649, 650; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 9 wrong: 253, 350, 351, 381, 702, 703, 766, 767, 1949; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 1 wrong: 957; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 1 wrong: 2625; rows the GPU copied unlike the host's: 0 wrong: 
+-- rows ludus-reuseon run 2: exit 1 | FAIL: 18 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 4 wrong: 605, 627, 628, 629; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 8 wrong: 414, 415, 584, 585, 586, 915, 916, 917; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 14 wrong: 221, 222, 223, 371, 372, 373, 616, 617, 618, 798, 799, 915, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 6 wrong: 360, 361, 362, 414, 415, 637; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 8 wrong: 392, 393, 394, 606, 607, 830, 831, 2973; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 10 wrong: 424, 425, 426, 499, 500, 501, 552, 553, 554, 861; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 8 wrong: 584, 585, 586, 744, 745, 746, 958, 959; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 5 wrong: 382, 383, 776, 777, 778; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 2; geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+-- rows ludus-reuseon-block0 run 1: exit 1 | FAIL: 17 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 3 wrong (one run of rows): 915, 916, 917; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 11 wrong: 221, 243, 244, 245, 499, 500, 501, 861, 936, 937, 938; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 6 wrong: 221, 253, 563, 564, 565, 7901; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 15 wrong: 221, 222, 223, 243, 244, 245, 254, 255, 424, 425, 426, 606, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 7 wrong: 499, 500, 501, 627, 628, 629, 3773; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 8 wrong: 349, 382, 383, 499, 500, 501, 1213, 7773; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 5 wrong: 350, 351, 851, 852, 853; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 6 wrong: 264, 265, 266, 403, 404, 405; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 1; geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+-- rows ludus-reuseon-block30 run 1: exit 1 | FAIL: 18 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 2 wrong: 221, 381; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 5 wrong: 392, 393, 394, 862, 863; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 9 wrong: 221, 392, 393, 394, 573, 574, 575, 733, 5021; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 6 wrong: 222, 223, 392, 393, 394, 4445; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 5 wrong: 840, 841, 842, 926, 927; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 4 wrong: 253, 584, 585, 586; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 3 wrong: 382, 383, 1949; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 3 wrong (one run of rows): 563, 564, 565; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 1; geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+-- rows ludus-reuseon-blocknone run 1: exit 1 | FAIL: 19 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 1 wrong: 9117; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 7 wrong: 221, 584, 585, 586, 926, 927, 2973; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 4 wrong: 222, 223, 830, 831; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 3 wrong: 638, 639, 7325; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 10 wrong: 222, 223, 403, 404, 405, 798, 799, 819, 820, 821; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 1 wrong: 3965; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 8 wrong: 264, 265, 266, 648, 649, 650, 3777, 8681; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 6 wrong: 221, 243, 244, 245, 446, 447; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 1; geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+-- rows ludus-nomsg run 1: exit 1 | FAIL: 18 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 4 wrong: 851, 852, 853, 989; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 4 wrong: 435, 436, 437, 701; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 2 wrong: 733, 8541; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 3 wrong (one run of rows): 819, 820, 821; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 3 wrong (one run of rows): 456, 457, 458; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 1 wrong: 349; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 7 wrong: 542, 543, 616, 617, 618, 669, 9513; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 7 wrong: 253, 382, 383, 744, 745, 746, 1949; rows the GPU copied unlike the host's: 0 wrong: 
+-- rows ludus-nomsg run 2: exit 1 | FAIL: 17 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 1 wrong: 6589; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 1: 10000 instances of 3 vertices in one draw: drawn 5 wrong: 605, 915, 916, 917, 9597; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 4 wrong: 392, 393, 394, 733; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 4 wrong: 221, 830, 831, 9917; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 5 wrong: 595, 596, 597, 798, 799; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 5: 10000 instances of 24 vertices in one draw: drawn 3 wrong (one run of rows): 627, 628, 629; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 1 wrong: 445; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 3 wrong (one run of rows): 584, 585, 586; rows the GPU copied unlike the host's: 0 wrong: 
+-- rows ludus-nomsg run 3: exit 1 | FAIL: 15 of 20 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 4 wrong: 414, 415, 829, 5789; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 2: 10000 instances of 24 vertices in one draw: drawn 5 wrong: 350, 351, 840, 841, 842; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 3: 10000 instances of 6 vertices in one draw: drawn 6 wrong: 382, 383, 616, 617, 618, 797; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: fresh buffer 4: 10000 instances of 3 vertices in one draw: drawn 15 wrong: 350, 351, 392, 393, 394, 787, 788, 789, 936, 937, 938, 1469, ...; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 1 wrong: 797; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 3 wrong: 638, 639, 797; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 8 wrong: 723, 724, 725, 765, 787, 788, 789, 7301; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube in draws of 128: drawn 4 wrong: 712, 713, 714, 6845; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 3; geometry engine: PRIMGEN_PASSTHRU_NO_MSG, no GS_ALLOC_REQ (a diagnostic)
+-- rows ludus-break run 1: exit 1 | FAIL: 14 of 15 passes have instances that did not see their row
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube in draws of 128: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube at vertexOffset 8: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 6948 alone (52 bytes at 361296): drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 1526 alone (52 bytes at 79352): drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+   HTILEs made: 1; 
+===== 2. cost of reuse off
+-- reuse off round 1: 10000 instances of the cube in one draw: median 450.6 us, 446.8 to 461.9 over 10 passes;the grid: median 325.4 us, 323.6 to 337.4 over 10 passes;
+-- reuse on round 1: 10000 instances of the cube in one draw: median 1018.5 us, 709.5 to 1241.0 over 10 passes;the grid: median 321.9 us, 320.8 to 1050.9 over 10 passes;
+-- reuse off round 2: 10000 instances of the cube in one draw: median 454.0 us, 446.9 to 488.1 over 10 passes;the grid: median 325.2 us, 321.9 to 337.0 over 10 passes;
+-- reuse on round 2: 10000 instances of the cube in one draw: median 1080.8 us, 800.0 to 1268.9 over 10 passes;the grid: median 324.0 us, 320.5 to 836.6 over 10 passes;
+-- reuse off round 3: 10000 instances of the cube in one draw: median 452.4 us, 447.8 to 464.8 over 10 passes;the grid: median 325.2 us, 324.1 to 335.6 over 10 passes;
+-- reuse on round 3: 10000 instances of the cube in one draw: median 1048.5 us, 644.2 to 1242.3 over 10 passes;the grid: median 323.9 us, 321.0 to 1051.7 over 10 passes;
+===== 3. Ludus batch tests
+-- ludus batch default run 1: exit 0, HTILEs made 6, 
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 6.70s
+-- ludus batch reuseon run 1: exit 101, HTILEs made 4, geometry engine: break wave at EOI false, reuse off false, VS_W32_EN false (a diagnostic)
+937 pixels disagree
+1100 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.41s
+-- ludus batch default run 2: exit 0, HTILEs made 6, 
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 6.71s

@@ -1,0 +1,18 @@
+mesh: Ludus's cube (8 shared corners, stride 20, 36 UINT32 indices), the id fetched as R8G8B8A8_UNORM
+depth: D32, cleared to 0.0, GREATER, a wall at 0.0005 drawn first
+WRONG: fresh buffer 0: 10000 instances of 6 vertices in one draw: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+ok: one instance of a 33x33 grid of shared corners covers the target
+WRONG: split: 10000 instances of 6 vertices in four draws by firstInstance: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 3 vertices in four draws by firstInstance: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: split: 10000 instances of 24 vertices in four draws by firstInstance: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube in draws of 128: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: 10000 instances of the cube at vertexOffset 8: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 6948 alone (52 bytes at 361296): drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 1526 alone (52 bytes at 79352): drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 5607 alone (52 bytes at 291564): drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of row 329 alone (52 bytes at 17108): drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: rewrite of 64 rows, each its own map, then one draw: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: the same rows drawn again as 6 vertices, unchanged: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: the same rows drawn again as 3 vertices, unchanged: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+WRONG: the same rows drawn again as 24 vertices, unchanged: drawn 1 wrong: 4321; rows the GPU copied unlike the host's: 0 wrong: 
+FAIL: 14 of 15 passes have instances that did not see their row
