@@ -1,0 +1,28 @@
+RESULT: aperture: the control (first) at its own data BO: landed (step none), 1024 of 1024 words the pattern
+PASS: lds-cu aperture: the control load reads a data BO of its own (first: ok at none, 1024 words)
+GATE ap-control-first PASS
+RESULT: aperture: its own code BO (recorded), MC 0x100000000: landed, 466 of 1024 words not 0, 0 the canary (first 0x7e140281 0x80899001), faults +0
+RESULT: aperture: canary 0 (the system aperture's default page), MC 0xf405100000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (canary 0 (the system aperture's default page): 0 words not 0, 0 the canary)
+GATE ap-reach PASS
+RESULT: aperture: canary 1 (the page after it), MC 0xf405101000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (canary 1 (the page after it): 0 words not 0, 0 the canary)
+GATE ap-reach PASS
+RESULT: aperture: the GART table, MC 0xf405000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the GART table: 0 words not 0, 0 the canary)
+GATE ap-reach PASS
+RESULT: aperture: the aperture's low end, MC 0xf400000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the aperture's low end: 0 words not 0, 0 the canary)
+GATE ap-reach PASS
+RESULT: aperture: the aperture's high end, MC 0xf47ffff000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (the aperture's high end: 0 words not 0, 0 the canary)
+GATE ap-reach PASS
+RESULT: aperture: above the context's end (68 GiB), MC 0x1100000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+PASS: lds-cu aperture: a client load does not reach the carve-out by MC address (above the context's end (68 GiB): 0 words not 0, 0 the canary)
+GATE ap-reach PASS
+PASS: lds-cu aperture: a load above the end faults (faults +1)
+GATE ap-above-faults PASS
+RESULT: aperture: the control (second) at its own data BO: landed (step none), 1024 of 1024 words the pattern
+PASS: lds-cu aperture: the control load reads a data BO of its own (second: ok at none, 1024 words)
+GATE ap-control-second PASS
+si_leftover aperture: PASS
