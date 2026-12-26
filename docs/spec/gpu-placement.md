@@ -235,6 +235,12 @@ drawing on the old GPU and only a short switch happens between frames:
      target's ISA. This is the slow part (tens of milliseconds to seconds
      for a game-sized set) and the app never waits for it. A pipeline the
      app creates during the prepare is compiled for both GPUs.
+     Compiling is CPU work in the executor (SPIR-V to the target's ISA);
+     the target GPU takes no part, so it can run on spare cores at any
+     time. Compiled pipelines are cached on disk keyed by GPU model, so a
+     session that has run on both GPUs before compiles nothing; and a
+     relocatable session may compile every pipeline for both GPUs when it
+     creates it (`gpu.precompile = "all"`), at a cost in CPU time only.
    - On a minted descriptor for the target, create the same memory,
      buffers, images, views and samplers under the same ids. Buffer device
      addresses and acceleration structures keep their addresses: the
