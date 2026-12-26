@@ -1,0 +1,8 @@
+RESULT: dummysdma: B's compute queue beside A's copy queue: made
+RESULT: dummysdma: the control (A's fill at a mapped address): landed, 1024 of 1024 words
+PASS: dummy dummy 8b the control: A's SDMA fill lands at a mapped address (ok, 1024 words)
+GATE d8b-control PASS
+GATE d8b-ran PASS
+RESULT: dummysdma: A's SDMA fill Input/output error, B's load Input/output error, faults +2
+PASS: lds-cu dummy 8b A's SDMA words through an unmapped address while B owns the cores (0 of 1024 words A's marker, 0 not 0)
+si_leftover dummysdma: PASS
