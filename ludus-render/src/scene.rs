@@ -1993,6 +1993,7 @@ mod tests {
             },
             environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.5; 3] },
             sun: None,
+            lights: Vec::new(),
             emitters: vec![fresco_3d::Emitter {
                 node: 7,
                 params: fresco_3d::EmitterParams {

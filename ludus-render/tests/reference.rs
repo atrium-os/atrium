@@ -137,6 +137,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 environment: environment(),
                 sun: None,
                 emitters: Vec::new(),
+                lights: Vec::new(),
             },
         ),
         (
@@ -154,6 +155,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 environment: environment(),
                 sun: None,
                 emitters: Vec::new(),
+                lights: Vec::new(),
             },
         ),
         (
@@ -165,6 +167,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 environment: environment(),
                 sun: None,
                 emitters: Vec::new(),
+                lights: Vec::new(),
             },
         ),
     ]
@@ -317,6 +320,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.9, 0.6, 0.3])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -394,6 +398,7 @@ fn take(s: &Snapshot) -> Snapshot {
         environment: s.environment.clone(),
         sun: s.sun.clone(),
         emitters: s.emitters.clone(),
+        lights: s.lights.clone(),
     }
 }
 
@@ -977,6 +982,7 @@ fn crowd(side: u32) -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.3, 1.0])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1263,6 +1269,7 @@ fn arms(arm: &Arc<Geometry>, wall: &Arc<Geometry>, joints: [Rows; 3]) -> Snapsho
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.7, 0.6])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1401,6 +1408,7 @@ fn fountain(age: f32, texture: &Arc<Texture>) -> Snapshot {
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.5, 0.7, 0.6])),
+        lights: Vec::new(),
         emitters: vec![
             Emitter { node: 40, params: water, texture: None },
             Emitter { node: 41, params: smoke, texture: Some(texture.clone()) },
@@ -1589,6 +1597,7 @@ fn toon_ball(own: [f32; 16]) -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.5, 0.7, 0.6])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1740,6 +1749,7 @@ fn finished_scene() -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.6, 0.7, 0.5])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
