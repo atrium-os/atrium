@@ -691,7 +691,10 @@ engine, which gives it to the program unchanged (quoting included: 7-Zip parses 
 line). The program must be a regular file, named by its real path, under the bundle's
 guest folder or the app's own home; the line is bounded (8300 bytes). Everything a child
 can name is inside the app's jail, which is the boundary (I1): the check keeps a child
-from being pointed at the rest of the jail's files and is not what confines it. The child
+from being pointed at the rest of the jail's files and is not what confines it. Nor is it
+free of a race: the path is checked and then opened by name, so an app that swaps a
+symbolic link in between gets another of its own files run, which it could have started
+anyway. (Opening by descriptor would close that; the engine takes a path today.) The child
 is an ordinary process of the launcher: same jail, filter, uid and limits; `execve`
 dropped the parent's allow table and the child seals its own before any Windows code runs
 (`require_syscall_trap`, as for the entry); a child with a window opens its own connection
@@ -722,9 +725,12 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
 
 **Checks** (cloud amd64 guest, enforcing):
 
-- `scripts/peregrinus-spawn-vm-check.sh`, 16 of 16, with Vaahana's test programs
+- `scripts/peregrinus-spawn-vm-check.sh`, 18 of 18, with Vaahana's test programs
   `winspawn.exe` and `winrawsys.exe`: before the person allows it the launch is refused
-  and names "Start other programs from its own folder"; a started program runs and its own
+  and names "Start other programs from its own folder"; a person who is not root cannot
+  skip that question with `--no-prompt`; a shared memory name made in one app's jail can
+  be neither opened nor removed from another's (a probe that joins each jail; opening and
+  removing it from its own jail is the control); a started program runs and its own
   `syscall` instruction returns `c0000002` there too; it sees the command line exactly as
   its parent wrote it; while the parent waits there are two `launch` processes in one jail
   with `sysfil.mode` 2, `memoryuse:sigkill` at the declared 512 MiB and `maxproc:deny=64`;
@@ -761,8 +767,9 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   link itself is not fixed: every Atrium `cdylib` has this, and the cure is a linker
   wrapper that leaves the start file out of shared links.
 - **The memory limit is not a hard wall.** The kernel enforces `memoryuse` by looking
-  about once a second and killing the process that is over. The hog reached 336 to 560 MiB
-  under a 256 MiB limit in this (slow, emulated) guest before it was ended; on real
+  about once a second and killing the process that is over. The hog reached 336 to 848 MiB
+  under a 256 MiB limit in this (slow, emulated) guest before it was ended (848 is the most
+  seen in about ten runs; the check prints the figure each time); on real
   hardware a program can touch far more in a second. It bounds what a runaway app costs
   over time, not at an instant, and it counts resident memory only (not swap). A hard
   limit would be `vmemoryuse`, which the engine's large address-space reservations rule
@@ -776,8 +783,12 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
 - `jaild.policy.toml` on a machine must have `[resource_control] allow_rctl = true` for any
   such launch (`deploy-portcullis.sh` keeps the machine's own value); with it off jaild
   refuses the jail (`rctl.disabled`), which is the right failure.
-- `portcullis launch --no-prompt` skips the consent question, so the earlier gates never
-  exercised it; the spawn check launches without it.
+- `portcullis launch --no-prompt` skips the consent question, so the earlier gates (which
+  run as root) never exercised it; the spawn check launches without it. Who may send it
+  is portcullisd's decision, not the command's (`portcullis-policy`'s `launch_gate`): root
+  on the host, or a person once root has made `/etc/atrium/developer-mode`; a jailed app
+  never, and never for a capability only the system grants. The check asserts the refusal
+  for a person.
 - `peregrinus.toml`'s own `[limits] max_processes = 1` is not enforced by anything and is
   now untrue for these bundles.
 - Starting a child takes about a second in this guest (a new engine each time); 63 children

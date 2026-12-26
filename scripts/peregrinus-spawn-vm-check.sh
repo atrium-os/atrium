@@ -20,7 +20,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 16
+gate_begin peregrinus-spawn 18
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -36,6 +36,7 @@ IDP=org.atrium.peregrinus.sp$(date +%s)
 APPS="raw:512:run winrawsys.exe
 line:512:run winspawn.exe echo a|b x
 sleep:512:run winspawn.exe sleep 15000
+wait:512:run winspawn.exe sleep 15000
 many:4096:many 200
 leave:512:leave 2000
 hog:256:hog 1024
@@ -46,7 +47,7 @@ plain:-:run winspawn.exe sleep 10"
     || gate_abort "the guest is not marked disposable (/etc/atrium-disposable-guest): this gate changes its trust list"
 [ "$(got 'sysctl -n kern.racct.enable')" = 1 ] || gate_abort "the guest booted without kern.racct.enable=1: no limit can be enforced"
 # Whatever happens below, the throwaway key leaves the guest's trust list.
-trap 'got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_sp | cut -d\" \" -f1); do pkill -9 -j \$j; done" >/dev/null 2>&1' EXIT
+trap 'got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pw userdel pgperson -r; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_sp | cut -d\" \" -f1); do pkill -9 -j \$j; done" >/dev/null 2>&1' EXIT
 
 set -- env   # dash passes no arguments to a sourced file
 . "$ROOT/scripts/cloud-vm.sh" >/dev/null 2>&1
@@ -66,6 +67,28 @@ O="$ROOT/portcullis/target/$T/release"
 cp "$ROOT/peregrinus/peregrinus-pack/target/$T/release/peregrinus-pack" "$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch" \
    "$O/opifex" "$O/opifexd" "$O/opifex-check" "$O/opifex-fetch" "$S/" || gate_abort "a built file is missing"
 cp "$PEREGRINUS_LIB_DIR/libperegrinus.so" "$S/libperegrinus.so.1" || gate_abort "no libperegrinus.so"
+# A probe that joins a running jail and makes, opens or removes a shared memory name there.
+cat > "$W/shmprobe.c" <<'EOF'
+#include <sys/param.h>
+#include <sys/jail.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int c, char **v) {
+    if (c != 4 || jail_attach(atoi(v[1])) != 0) { printf("attach errno=%d\n", errno); return 2; }
+    int r = strcmp(v[2], "create") == 0 ? shm_open(v[3], O_RDWR | O_CREAT | O_EXCL, 0666)
+          : strcmp(v[2], "open") == 0 ? shm_open(v[3], O_RDWR, 0)
+          : shm_unlink(v[3]);
+    printf("%s %s\n", v[2], r >= 0 ? "ok" : strerror(errno));
+    return 0;
+}
+EOF
+"$CC_x86_64_unknown_freebsd" --target=$T --sysroot="$SYSROOT" -fuse-ld=lld -static -O1 -o "$S/shmprobe" "$W/shmprobe.c" \
+    >"$W/build.log" 2>&1 || gate_abort "the shared memory probe did not build ($W/build.log)"
 cp "$WINSPAWN" "$S/win/winspawn.exe"; cp "$WINRAWSYS" "$S/win/winrawsys.exe"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
 # One line per app for the guest: id suffix, pack options.
@@ -77,7 +100,7 @@ done > "$S/apps.txt"
 tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
 
-"$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 win/*
+"$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 shmprobe peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 win/*
   kldstat -q -n hospes_trap && kldunload hospes_trap; kldload ./hospes_trap.ko
   # jaild sets limits only where the machine's policy says it may (deploy-portcullis.sh keeps the
   # target's own answer); this guest's does, for the run.
@@ -122,8 +145,8 @@ install() {
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$IDP$1\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$IDP$1\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
 }
-for n in raw line sleep many leave hog big plain; do install $n; done
-check "all eight installed by the package daemon" 8 "$(grep -c '"answer":"done"' "$W/install.log")"
+for n in raw line sleep wait many leave hog big plain; do install $n; done
+check "all nine installed by the package daemon" 9 "$(grep -c '"answer":"done"' "$W/install.log")"
 M=$(got "cat $P/app-raw/atrium.toml"); MP=$(got "cat $P/app-plain/atrium.toml")
 check "the manifest asks for the windows-spawn class with a memory limit; the plain one for windows with none" "1 1 1 0" \
     "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "512M"') $(has "$MP" '^syscalls = "windows"$') $(has "$MP" 'resources')"
@@ -137,7 +160,15 @@ R=$(launch raw)
 check "before the person allows it, the launch is refused, names what is asked, and nothing runs" "0 0 0 1" \
     "$(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:') $(has "$R" 'Start other programs from its own folder')"
 printf '%s\n' "$R" | grep -- '^ *- ' | head -3 | cut -c1-160 | sed 's/^/    /'
-for n in raw line sleep many leave hog big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
+# Skipping the question is root's, or a person's once root has turned developer mode on; the
+# daemon decides, not the command. A person without it is refused and nothing runs.
+R=$(got "mv /etc/atrium/developer-mode /etc/atrium/developer-mode.pgsp 2>/dev/null
+  id pgperson >/dev/null 2>&1 || pw useradd pgperson -u 1977 -m -d /home/pgperson -s /bin/sh
+  su -m pgperson -c 'portcullis launch --no-prompt ${IDP}raw' < /dev/null 2>&1; echo \"rc=\$?\"
+  mv /etc/atrium/developer-mode.pgsp /etc/atrium/developer-mode 2>/dev/null; id -u pgperson | sed 's/^/uid=/'")
+check "a person who is not root cannot skip the question with --no-prompt: refused by the daemon, nothing runs" "1 1 0 0 0" \
+    "$(has "$R" '^uid=1977$') $(has "$R" 'no-prompt needs developer mode') $(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:')"
+for n in raw line sleep wait many leave hog big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
 
 R=$(launch raw)
 check "a started program runs, and its own system call instruction is trapped there too" "1 1 1 1" \
@@ -145,6 +176,20 @@ check "a started program runs, and its own system call instruction is trapped th
 R=$(launch line)
 check "the started program sees the command line exactly as its parent wrote it" "1 1" \
     "$(has "$R" '^line: winspawn.exe echo "a b" x$') $(has "$R" '^spawn: child exit 0$')"
+
+# Shared memory names are one jail's own: with two apps of this class running, a name made in one
+# can be opened and removed there (the control), and neither opened nor removed from the other.
+"$V" "cd $P; for a in sleep wait; do (timeout 120 portcullis launch $IDP\$a > \$a.out 2>&1 < /dev/null; echo \"rc=\$?\" >> \$a.out) >/dev/null 2>&1 & done
+  sleep 9; a=\$(jls -h jid name | grep 'peregrinus_sp[0-9]*sleep' | head -1); a=\${a%% *}
+  b=\$(jls -h jid name | grep 'peregrinus_sp[0-9]*wait' | head -1); b=\${b%% *}
+  { echo \"jails=\$a,\$b\"; ./shmprobe \$a create /pgsp-probe; ./shmprobe \$b open /pgsp-probe | sed 's/^/other /'
+    ./shmprobe \$b unlink /pgsp-probe | sed 's/^/other /'; ./shmprobe \$a open /pgsp-probe; ./shmprobe \$a unlink /pgsp-probe
+    ./shmprobe \$a open /pgsp-probe | sed 's/^/after /'; } > shm.out 2>&1
+  i=0; while [ \$i -lt 40 ] && [ \"\$(cat sleep.out wait.out | grep -c '^rc=')\" != 2 ]; do sleep 1; i=\$((i+1)); done" >/dev/null 2>&1
+R=$(got "cat $P/shm.out")
+check "a shared memory name made in one app's jail cannot be opened or removed from another's" "1 1 1 1 1 1 1" \
+    "$(has "$R" '^jails=[0-9][0-9]*,[0-9][0-9]*$') $(has "$R" '^create ok$') $(has "$R" '^other open No such file or directory$') \
+$(has "$R" '^other unlink No such file or directory$') $(has "$R" '^open ok$') $(has "$R" '^unlink ok$') $(has "$R" '^after open No such file or directory$')"
 
 # While a parent waits for its child: two processes of the launcher in one jail, with the limits on it.
 "$V" "cd $P; (timeout 120 portcullis launch ${IDP}sleep > sleep.out 2>&1 < /dev/null; echo \"rc=\$?\" >> sleep.out) >/dev/null 2>&1 &
