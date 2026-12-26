@@ -2418,6 +2418,30 @@ texture levels counted against negotiated ceilings; a light list is
 built by the worker and never taken from the game; a blended scene's
 sort is bounded as the particles' is.
 
+**From the reviewer's read of this design** (2026-12-26), taken in:
+
+- Clusters: each light's bounding sphere is projected to a range of
+  cells and only those are visited; the worst case (256 lights over
+  every cell) gets one timed number on the guest. A cell's 33rd light:
+  the 32 strongest at the cell's centre are kept (power over distance
+  squared, nothing past the range), ties by light number; the
+  reference makes the same cut; lights dropped are counted a frame and
+  said once.
+- Blended surfaces are sorted by object, never by triangle, and at
+  most 4,096 a frame are drawn (the farthest left out, counted);
+  blending inside one mesh is not sorted.
+- Cut-out surfaces are drawn after the opaque ones: on the iGPU a
+  shader that discards loses early depth rejection.
+- Texture levels are a new version of the cooked texture, not a flag:
+  an old reader refuses it by name. Levels are at most
+  floor(log2(longest side)) + 1, each level's size follows from the
+  header, and the blob's length must match exactly.
+- Every field of a light is bounded where emitters' are (finite; power
+  and range under fixed maxima; a cone in (0, a quarter turn]).
+- The shadow atlas is one fixed size a scene, never sized by the game.
+- Tangents come from the mesh or from the cooker; a tangent crate and
+  any new glTF feature pass the licence audit first.
+
 **Met when** every fixture (one per material term, per light kind, per
 alpha mode, per cascade seam) passes in the jailed iGPU gate within
 the published tolerance, and the relit yard plays there with its frame
