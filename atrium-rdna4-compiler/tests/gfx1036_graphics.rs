@@ -185,22 +185,3 @@ fn smooth_pixel_shader_runs_wave64_on_gfx1036() {
         assert!(!b.wave64_safe);
     }
 }
-
-/// `ngg_no_msg` (for PRIMGEN_PASSTHRU_NO_MSG) drops the GS_ALLOC_REQ and
-/// nothing else.
-#[test]
-fn gfx1036_vertex_shader_without_gs_alloc_req() {
-    let Some(g) = gir("shadow.vert") else { return };
-    let attrs = [attr(0, R32G32B32_SFLOAT, 0, 12)];
-    let o = Options { target: Target::Gfx1036, ..Default::default() };
-    let with = decode("shadow.vert", &vertex_fetch::compile_with(&g, &attrs, &o).unwrap().code);
-    let o = Options { ngg_no_msg: true, ..o };
-    let without = decode("shadow.vert no msg", &vertex_fetch::compile_with(&g, &attrs, &o).unwrap().code);
-    assert!(with.contains(&"S_SENDMSG") && !without.contains(&"S_SENDMSG"));
-    let exps = |ops: &[&str]| ops.iter().filter(|o| **o == "EXP").count();
-    assert_eq!(exps(&with), exps(&without));
-    // The same code but the message, the six instructions that build and
-    // guard it, and the wait after it.
-    let body = |ops: &[&str]| ops.iter().filter(|o| **o != "S_CODE_END").count();
-    assert_eq!(body(&with) - body(&without), 8, "with {with:?}\nwithout {without:?}");
-}

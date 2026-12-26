@@ -1716,8 +1716,6 @@ pub struct RenderPassBuilder {
     /// GFX10.3 geometry-engine diagnostics (`set_gfx10_ge_tests`).
     gfx10_break_wave_at_eoi: bool,
     gfx10_reuse_off: bool,
-    gfx10_reuse_block: Option<u32>,
-    gfx10_no_msg: bool,
     gfx10_vs_w32_en: bool,
     /// GFX10.3 packs each face's reference, compare mask and write mask
     /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
@@ -1799,8 +1797,6 @@ impl RenderPassBuilder {
             gfx10_late_z: false,
             gfx10_break_wave_at_eoi: false,
             gfx10_reuse_off: true,
-            gfx10_reuse_block: Some(14),
-            gfx10_no_msg: false,
             gfx10_vs_w32_en: false,
             gfx10_stencil: [[0; 3]; 2],
             next_depth_htile: None,

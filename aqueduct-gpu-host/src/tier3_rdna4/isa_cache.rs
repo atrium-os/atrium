@@ -380,7 +380,7 @@ pub(crate) fn compute_cache_key(kind_tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     // GFX12 keys stay as they were; another target's binaries never share one.
     if super::target::is_gfx10() {
         let mut v: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
-        v.push(if super::target::rdna2_no_msg() { &b"gfx1036-no-msg"[..] } else { &b"gfx1036"[..] });
+        v.push(b"gfx1036");
         v.extend_from_slice(parts);
         return byte_cache().compute_key(kind_tag, &v);
     }
