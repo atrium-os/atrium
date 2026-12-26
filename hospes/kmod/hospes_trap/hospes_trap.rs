@@ -50,6 +50,13 @@ pub struct Table {
     allow_only: AtomicU32,
 }
 
+/// Length of the instruction that enters the kernel: `syscall`, `sysenter`
+/// and `int $0x80` are two bytes each on amd64, `svc` is four on arm64.
+#[cfg(target_arch = "x86_64")]
+const INSN_LEN: usize = 2;
+#[cfg(target_arch = "aarch64")]
+const INSN_LEN: usize = 4;
+
 /// The ranges trap (a library host). A zeroed table is this.
 const TRAP_INSIDE: u32 = 0;
 /// An allow table whose host is still adding its callers: nothing traps.
@@ -67,7 +74,7 @@ impl Table {
         // Read before the count: the state changes after the last range.
         match self.allow_only.load(Ordering::Acquire) {
             TRAP_INSIDE => self.inside(pc),
-            ALLOW_SEALED => !self.inside(pc),
+            ALLOW_SEALED => !self.whole_inside(pc),
             _ => false,
         }
     }
@@ -78,6 +85,17 @@ impl Table {
         self.ranges[..n]
             .iter()
             .any(|r| at >= r.start.load(Ordering::Relaxed) && at < r.end.load(Ordering::Relaxed))
+    }
+
+    /// Is the whole instruction that ends at `pc` inside one range? An allow
+    /// table must not pass an instruction that starts in foreign bytes just
+    /// before a range and ends on the range's first byte.
+    fn whole_inside(&self, pc: usize) -> bool {
+        let n = (self.count.load(Ordering::Acquire) as usize).min(MAX_RANGES);
+        let Some(at) = pc.checked_sub(INSN_LEN) else { return false };
+        self.ranges[..n]
+            .iter()
+            .any(|r| at >= r.start.load(Ordering::Relaxed) && pc <= r.end.load(Ordering::Relaxed))
     }
 
     /// Add `[start, start + len)` to an allow table: text that may still
@@ -106,7 +124,7 @@ impl Table {
             ALLOW_BUILDING => {}
             _ => return EPERM,
         }
-        if !self.inside(caller_pc) {
+        if !self.whole_inside(caller_pc) {
             return EINVAL;
         }
         self.locked.store(1, Ordering::Relaxed);
@@ -279,7 +297,7 @@ mod tests {
         assert_eq!(t.allow_only(0x1010), 0);
         assert!(t.is_allow_only());
         // Inside the ranges: runs. Anywhere else, the null page included: traps.
-        assert!(!t.hit(0x1001));
+        assert!(!t.hit(0x1000 + INSN_LEN));
         assert!(!t.hit(0x8100));
         assert!(t.hit(0x1000));
         assert!(t.hit(0x5000));
@@ -290,6 +308,32 @@ mod tests {
         assert_eq!(t.add(0x5000, 0x10, 1 << 47), EPERM);
         assert_eq!(t.allow_only(0x5000), 0);
         assert!(t.hit(0x5000));
+    }
+
+    #[test]
+    fn an_allow_table_wants_the_whole_instruction_inside() {
+        let t = empty();
+        assert_eq!(t.allow_add(0x1000, 0x100, 1 << 47), 0);
+        assert_eq!(t.allow_only(0x1010), 0);
+        // First whole instruction of the range, and the last one.
+        assert!(!t.hit(0x1000 + INSN_LEN));
+        assert!(!t.hit(0x1100));
+        // Straddles: starts before the range and ends inside it (foreign bytes
+        // placed just before allowed text), for every such offset.
+        for pc in 0x1001..0x1000 + INSN_LEN {
+            assert!(t.hit(pc), "pc {pc:#x}");
+        }
+        // Starts inside and ends past the end.
+        for pc in 0x1101..=0x1100 + INSN_LEN {
+            assert!(t.hit(pc), "pc {pc:#x}");
+        }
+        // Too close to zero to hold an instruction.
+        assert!(t.hit(INSN_LEN - 1));
+        // The seal itself is held to the same test.
+        let u = empty();
+        assert_eq!(u.allow_add(0x1000, 0x100, 1 << 47), 0);
+        assert_eq!(u.allow_only(0x1001), EINVAL);
+        assert_eq!(u.allow_only(0x1101), EINVAL);
     }
 
     #[test]
@@ -322,7 +366,7 @@ mod tests {
         c.copy_from(&t);
         assert!(c.is_allow_only());
         assert_eq!(c.count(), 1);
-        assert!(!c.hit(0x1001));
+        assert!(!c.hit(0x1000 + INSN_LEN));
         assert!(c.hit(0x5000));
         assert_eq!(c.allow_add(0x5000, 0x10, 1 << 47), EPERM);
     }

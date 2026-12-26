@@ -3,16 +3,14 @@
  *
  * allow_only.c -- test of hospes_trap's allow-only mode (HOSPES_TRAP_ALLOW_ONLY).
  *
- * Registers the text of every loaded object except this program, and the
- * signal trampoline, as the only callers allowed; then makes system calls
+ * Registers the text of every loaded object except this program as the only
+ * callers allowed (the kernel adds its signal trampoline); then makes system calls
  * from its own text (must raise SIGSYS and not run) and through libc (must
  * run), in the parent and in a forked child. Prints PASS/FAIL lines and
  * "allow_only: N failed".
  */
 #include <sys/param.h>
 #include <sys/module.h>
-#include <sys/sysctl.h>
-#include <sys/user.h>
 #include <sys/wait.h>
 
 #include <link.h>
@@ -59,6 +57,36 @@ on_sigsys(int sig, siginfo_t *si, void *ucv)
 	uc->uc_mcontext.mc_rax = -78;	/* what the caller sees: not run */
 }
 
+/*
+ * A child tries getpid through `int $0x80` or `sysenter`. Good outcomes: a
+ * signal kills it (SIGSYS from the hook, or the fault a 64-bit process gets
+ * for an entry the kernel does not have), or the instruction returns without
+ * the pid. Bad: it got the pid, so a call ran.
+ */
+static int
+other_entry(int sysenter)
+{
+	int status;
+	long r = 0;
+	pid_t pid;
+
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		long me = getpid();
+
+		signal(SIGSYS, SIG_DFL);
+		if (sysenter)
+			__asm__ volatile("sysenter" : "=a"(r) : "a"(20L) : "rcx", "rdx", "r11", "memory");
+		else
+			__asm__ volatile("int $0x80" : "=a"(r) : "a"(20L) : "rcx", "r11", "memory");
+		_exit(r == me ? 1 : 0);
+	}
+	if (pid < 0 || waitpid(pid, &status, 0) != pid)
+		return (0);
+	return (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) == 0));
+}
+
 static int
 add_object(struct dl_phdr_info *info, size_t size, void *arg)
 {
@@ -85,9 +113,6 @@ int
 main(void)
 {
 	struct module_stat st = { .version = sizeof(st) };
-	struct kinfo_sigtramp kst;
-	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_SIGTRAMP, getpid() };
-	size_t len = sizeof(kst);
 	struct sigaction sa = { .sa_sigaction = on_sigsys, .sa_flags = SA_SIGINFO };
 	int id, n = 0, status;
 	pid_t pid;
@@ -104,10 +129,6 @@ main(void)
 	check(raw_getpid() == getpid(), "before: a call from this program's text runs");
 	check(syscall(trap_nr, OP_ALLOW_ONLY, 0, 0) != 0, "allow-only with no table is refused");
 
-	check(sysctl(mib, 4, &kst, &len, NULL, 0) == 0, "signal trampoline found");
-	check(syscall(trap_nr, OP_ALLOW_ADD, (uintptr_t)kst.ksigtramp_start,
-	    (uintptr_t)kst.ksigtramp_end - (uintptr_t)kst.ksigtramp_start) == 0,
-	    "signal trampoline registered");
 	check(dl_iterate_phdr(add_object, &n) == 0 && n > 0, "library text registered");
 	check(raw_getpid() == getpid(), "while the table is being built nothing traps");
 	check(syscall(trap_nr, OP_ALLOW_ONLY, 0, 0) == 0, "allow-only accepted from libc");
@@ -129,6 +150,10 @@ main(void)
 	}
 	check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
 	    WEXITSTATUS(status) == 0, "a forked child traps the same way");
+
+	/* The other two ways into the kernel must not get a call through either. */
+	check(other_entry(0), "int $0x80 from this program's text runs no system call");
+	check(other_entry(1), "sysenter from this program's text runs no system call");
 
 	printf("allow_only: %d failed\n", failed);
 	return (failed != 0);

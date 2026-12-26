@@ -30,6 +30,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/eventhandler.h>
+#include <sys/exec.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -43,6 +44,7 @@
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
+#include <vm/vm_map.h>
 
 #include <machine/atomic.h>
 #include <machine/cpu.h>
@@ -200,6 +202,9 @@ sys_hospes_trap(struct thread *td, void *uap_)
 	struct hospes_trap_args *uap = uap_;
 	struct proc *p = td->td_proc;
 	struct hospes_trap_table *t, *fresh;
+	struct sysentvec *sv;
+	uintptr_t tramp;
+	size_t tramp_len;
 	int error;
 
 	switch (uap->op) {
@@ -252,9 +257,33 @@ sys_hospes_trap(struct thread *td, void *uap_)
 		 * them, or the process could not make another.
 		 */
 		PROC_LOCK(p);
-		error = p->p_systrap == NULL ? EINVAL :
-		    hospes_trap_allow_only(p->p_systrap,
-		    TRAPF_PC(td->td_frame));
+		t = p->p_systrap;
+		error = t == NULL ? EINVAL : 0;
+		/*
+		 * The kernel's own signal trampoline returns from a handler
+		 * with a system call instruction: it is allowed in every allow
+		 * table, added here because its address is the kernel's to
+		 * know (the shared page moves under ASLR).  A forked child's
+		 * copy has it too, at the same address.  Sealing again finds
+		 * the table locked and adds nothing.
+		 */
+		if (error == 0 && !hospes_trap_is_allow_only(t)) {
+			sv = p->p_sysent;
+			if (PROC_HAS_SHP(p)) {
+				tramp = PROC_SIGCODE(p);
+				tramp_len = (sv->sv_flags & SV_DSO_SIG) == 0 ?
+				    *sv->sv_szsigcode :
+				    (uintptr_t)sv->sv_szsigcode;
+			} else {
+				tramp_len = *sv->sv_szsigcode;
+				tramp = PROC_PS_STRINGS(p) - tramp_len;
+			}
+			error = hospes_trap_allow_add(t, tramp, tramp_len,
+			    VM_MAXUSER_ADDRESS);
+		}
+		if (error == 0)
+			error = hospes_trap_allow_only(t,
+			    TRAPF_PC(td->td_frame));
 		PROC_UNLOCK(p);
 		return (error);
 	case HOSPES_TRAP_COUNT:
