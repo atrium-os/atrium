@@ -49,6 +49,17 @@ struct rdna2_ip_info {
 };
 int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
 	    struct rdna2_ip_info *out);			/* Rust, rdna2_rs.rs */
+/* Same layout as rs/discovery.rs GcInfo: the GC table, unharvested. */
+struct rdna2_gc_info {
+	uint16_t	version_minor;
+	uint32_t	num_se, num_wgp0_per_sa, num_wgp1_per_sa, num_rb_per_se;
+	uint32_t	num_gprs;	/* VGPRs a SIMD lane */
+	uint32_t	wave_size, max_waves_per_simd;
+	uint32_t	lds_size_kib;	/* a CU's */
+	uint32_t	num_sa_per_se;
+};
+int	atrium_rdna2_gc_info(const uint8_t *bin, size_t len,
+	    struct rdna2_gc_info *out);			/* Rust, rdna2_rs.rs */
 int	atrium_rdna2_psp_toc(const uint8_t *bin, size_t len, uint32_t *off,
 	    uint32_t *size);				/* Rust, rdna2_rs.rs */
 /* Same layout as rs/fw.rs IpImage. */
@@ -78,6 +89,8 @@ struct rdna2_softc {
 	struct resource		*regs;		/* BAR5, the register file */
 	int			regs_rid;
 	struct rdna2_ip_info	ip;
+	struct rdna2_gc_info	gcinfo;		/* gcinfo_ok: the table was read */
+	bool			gcinfo_ok;
 	uint32_t		vram_mib;	/* RCC_CONFIG_MEMSIZE */
 	/* NBIO's indirect pair (bytes in BAR5) for registers past BAR5. */
 	bus_size_t		pcie_index, pcie_data;
@@ -129,6 +142,43 @@ struct rdna2_softc {
 	void			*csb_page;
 	struct rdna2_hq		*gq_owner;
 	bool			gq_bad;
+	/*
+	 * Sharing (kenv hw.atrium_rdna2.gfx_share at attach only, read-only
+	 * sysctl gfx_share; off by default, untested): client graphics queues are virtual queues on one kernel
+	 * ring, gq_ring, made for the first and stopped after the last
+	 * (gq_users); gq_making while it is made. hq_mtx.
+	 */
+	bool			gq_share;
+	/*
+	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
+	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
+	 */
+	bool			excl;
+	/*
+	 * A clean that failed with the last owner's queues all stopped
+	 * cleanly is the driver's fault, not the new owner's. clean_owed:
+	 * the cores are not known clean; only a clean that lands clears it
+	 * (a reset wipes neither LDS nor the register files), and every
+	 * handover runs the cleaner anyway. clean_reset: the failed clean's
+	 * reset is not done yet, so no handover (EIO); recover_driver keeps
+	 * that reset off the give-up count. clean_fault_ticks: the last
+	 * RDNA2_CLEAN_FAULTS_MAX faults; that many within
+	 * RDNA2_CLEAN_WINDOW_S refuses handovers (EIO) until the oldest is
+	 * older; a clean that lands clears them. hq_mtx.
+	 */
+	u_int			clean_faults;	/* since attach, for the log */
+	int			clean_fault_ticks[3];
+	bool			clean_owed;
+	bool			clean_reset;
+	bool			recover_driver;
+	u_int			clean_ms_max;	/* the slowest clean that landed */
+	u_int			clean_hangs;	/* inject 0x800: hung so far */
+	uint32_t		excl_kind;
+	uint64_t		excl_owner;
+	u_int			excl_n;
+	bool			gq_making;
+	struct rdna2_hq		*gq_ring;
+	u_int			gq_users;
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -257,6 +307,9 @@ struct rdna2_softc {
 	u_int			ih_overflows;
 	/* kenv hw.atrium_rdna2.inject: RDNA2_INJECT_* (positive controls). */
 	u_int			inject;
+	/* The cleaner (rdna2_clean.c): its code pages, and the runs that landed. */
+	void			*clean_page[3];
+	u_int			cleans;
 };
 
 #define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
@@ -279,6 +332,23 @@ struct rdna2_softc {
  * them: a diagnostic, to tell a stale GL2 line from other faults.
  */
 #define RDNA2_INJECT_VM_UC	0x80
+/* The cleaner is skipped at a handover: the control for si_leftover. */
+#define RDNA2_INJECT_NO_CLEAN	0x100
+/* The next client compute queue fails to be made, after its hold is taken. */
+#define RDNA2_INJECT_QNEW_FAIL	0x200
+/* The cleaner's IB is padded past its 128 dwords: the clean fails, EIO. */
+#define RDNA2_INJECT_CLEAN_OVER	0x400
+/* The cleaner waits for a wave that never comes: its fence times out. */
+#define RDNA2_INJECT_CLEAN_HANG	0x800
+/* A diagnostic only: the cleaner on the new graphics queue's own ring. No
+ * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
+ * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
+#define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
+/* Failed cleans (driver faults) in a window after which none is tried. */
+#define RDNA2_CLEAN_FAULTS_MAX	3
+#define RDNA2_CLEAN_WINDOW_S	60
+/* The cleaner's first N cleans after attach hang (RDNA2_INJECT_CLEAN_HANG). */
+#define RDNA2_CLEAN_HANGS	3
 /* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
 #define RDNA2_GL2_PARKED_MAX	65536ul
 
@@ -343,6 +413,15 @@ struct rdna2_hq {
 	u_int		ran_gen;
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
+	/*
+	 * A client's virtual graphics queue (sc->gq_share): the kernel ring
+	 * its work runs on, else NULL. Its seq is the ring fence of its newest
+	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
+	 */
+	struct rdna2_hq	*ring;
+	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
+	uint64_t	owner;
+	bool		held;
 	bool		kiq;
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;
@@ -368,6 +447,12 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
+void	rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid);
+int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
+int	rdna2_clean_handover(struct rdna2_softc *sc);
+bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint64_t *va, uint32_t *seq);
+void	rdna2_clean_free(struct rdna2_softc *sc);
 #define RDNA2_NO_UID	0xffffffffu
 /* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);

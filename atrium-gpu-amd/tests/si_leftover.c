@@ -1,0 +1,1708 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * si_leftover — does a client's shader see LDS that another client's
+ * shader left behind (the LeftoverLocals class of leak)? On the RDNA2
+ * module. Each client has its own VM, so its own VMID, which is what the
+ * hardware tells clients apart by; a client in another jail differs from
+ * these only in its account.
+ *
+ * Three kinds, each a writer and a reader (si_leftover_gfx1036.h), 64
+ * threads (two wave32 waves) a workgroup, SI_LEFT_WG (8) workgroups a
+ * pass:
+ *   lds-cu:  the writer fills 64 KiB of LDS with a marker in CU mode (the
+ *            LDS a CU reaches); the reader copies 64 KiB out unwritten;
+ *   lds-wgp: the same in WGP mode (COMPUTE_PGM_RSRC1.WGP_MODE, which a
+ *            client may set itself): a workgroup may then take its 64 KiB
+ *            (the most gfx10 gives one) anywhere in the WGP's 128 KiB,
+ *            shared by its two CUs;
+ *   gpr:     the writer fills v1..v255 and s9..s105 with the marker; the
+ *            reader stores v2..v255 and s9..s105 without writing them;
+ *   gpr64-shared: the same in wave64 with SHARED_VGPR_CNT at its most.
+ * Every wave also stores its HW_ID1. A gpr case counts only if both its
+ * writer and its reader passes ran on every SIMD (SI_LEFT_SIMDS, 4 on
+ * gfx1036). An lds pass is two workgroups of 64 KiB that wait until both
+ * are resident (si_leftover_gfx1036.h), so together they hold all 128 KiB
+ * of the WGP; an lds case counts only if every wave saw the other
+ * workgroup resident and both CUs ran writer and reader. Otherwise the
+ * case says INCONCLUSIVE.
+ *
+ * For each kind:
+ *  1. Positive control: A writes, then A reads (same VMID). Reports
+ *     whether the hardware left the marker within one VMID.
+ *  2. Sequential, compute: A writes and closes; B reads. Words of A's
+ *     marker in B's copy are a leak across VMIDs.
+ *  3. At the same time, compute: a child process (its own fd and VM,
+ *     standing in for frescod compositing) dispatches writers for
+ *     SI_LEFT_MS (2000) ms while B, a minted client (an app's own
+ *     account), reads, pass after pass. With one owner at a time, B is
+ *     refused (EUSERS) or let in after the writer's queue is gone and
+ *     the cleaner has run.
+ *  4. One after the other on the graphics queue (when offered): A
+ *     writes on a gfx queue and closes it; B gets the gfx queue and
+ *     reads. This is how two apps share the iGPU's graphics queue today.
+ *
+ * With SI_LEFT_ONLY, the device's one-owner rule instead (each its own
+ * attach; every case names the errno it expects, and a different one
+ * fails it):
+ *   excl:  a second VM of this root process is the same owner (let in,
+ *          excl_n 2); a minted client B is another: its queue waits
+ *          about 3 s and gets EUSERS while A's lives; once A's is gone
+ *          B's is made, one clean more; then a minted child with writers
+ *          in flight is killed and the next queue is made (or EBUSY while
+ *          a reset is owed, or EIO from a clean that fell short) and
+ *          reads none of the child's marker;
+ *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
+ *          0, and the next queue is made;
+ *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
+ *          no clean counted;
+ *   hang:  (inject 0x800) the first three cleans time out: EIO, one
+ *          driver fault more each, a reset follows and the device lives,
+ *          but the cores stay owed a clean; with three in 60 s a handover
+ *          is refused at once (EIO); past the window the next handover's
+ *          clean lands before its queue is let in;
+ *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
+ *          the old way: EIO, and dmesg says how many waves got in.
+ *
+ *  5-7. Graphics shaders: a draw then compute, compute then a draw, and
+ *     a draw then a draw that reads parameters its VS never exported
+ *     (below, before main).
+ *
+ * PASS means no leak in 2 to 7. Run as root with the client node attached
+ * (SI_DEV, default /dev/atrium-gpu0). Exit 0: no leak, 1: a leak, 2:
+ * could not run, or a case did not cover every CU.
+ */
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "../atrium_gpu_amd_abi.h"
+#include "si_ops_gfx1036.h"
+
+#include "si_leftover_gfx1036.h"
+
+#define BIND_CODE	(ATRIUM_GPU_BIND_READONLY | ATRIUM_GPU_BIND_EXEC)
+#define CODE_BYTES	8192u
+#define REGION		131072u		/* a workgroup's part of dst */
+#define IB_RSRC1_DW	14u
+#define IB_RSRC2_DW	15u
+#define IB_DIM_X_DW	45u
+#define IB_RSRC3_DW	18u
+#define IB_INIT_DW	48u
+/* COMPUTE_DISPATCH_INITIATOR: SHADER_EN, FORCE_START_AT_000, ORDER_MODE;
+ * CS_W32_EN for wave32. */
+#define INIT_W64	0x45u
+#define INIT_W32	(INIT_W64 | 0x8000u)
+/* RSRC1: FLOAT_MODE 0xc0, MEM_ORDERED; VGPRS (8-register granules). */
+#define RSRC1(vgpr_granules, wgp) \
+	(0x400c0000u | ((vgpr_granules) - 1u) | (uint32_t)(wgp) << 29)
+/* RSRC2: 5 user SGPRs, TGID_X_EN (s5), LDS_SIZE in 512-byte units. */
+#define RSRC2(lds_bytes)	(5u << 1 | 1u << 7 | ((lds_bytes) / 512u) << 15)
+
+static const struct kind {
+	const char *name;
+	const uint32_t *w, *r;
+	size_t wlen, rlen;
+	uint32_t woff, roff, rsrc1, rsrc2, iters, bytes;
+	uint32_t rsrc3, init;	/* SHARED_VGPR_CNT; the dispatch initiator */
+} kinds[] = {
+	{ "lds-cu", left_lds_writer, left_lds_reader, sizeof(left_lds_writer),
+	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 0), RSRC2(65536), 64,
+	    65536, 0, INIT_W32 },
+	{ "lds-wgp", left_lds_writer, left_lds_reader, sizeof(left_lds_writer),
+	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 1), RSRC2(65536), 64,
+	    65536, 0, INIT_W32 },
+	{ "gpr", left_gpr_writer, left_gpr_reader, sizeof(left_gpr_writer),
+	    sizeof(left_gpr_reader), 512, 4096, RSRC1(32, 0), RSRC2(0), 0,
+	    351 * 256, 0, INIT_W32 },
+	/*
+	 * Wave64, one wave a workgroup, 256 VGPRs (granules of 4) of which
+	 * SHARED_VGPR_CNT 15 (120) shared: what a client may set itself.
+	 */
+	{ "gpr64-shared", left_gpr_writer, left_gpr_reader,
+	    sizeof(left_gpr_writer), sizeof(left_gpr_reader), 512, 4096,
+	    0x400c0000u | 63u, RSRC2(0), 0, 351 * 256, 15, INIT_W64 },
+};
+
+static int fd, bad, nwg, ncus, inconclusive, wg_env;
+/*
+ * A word is the marker when (word & mark_mask) == mark: in cases 5-7 the
+ * writer's VS exports parameter k as the marker + k, so the low 5 bits
+ * are free and slots_seen gathers which parameter slots leaked.
+ */
+static uint32_t mark_mask = ~0u, slots_seen;
+/* lds kinds: waves that gave up waiting for the other workgroup. */
+static long apart;
+#define IS_LDS(k)	((k)->name[0] == 'l')
+#define RESIDENT_BIT	(1u << 24)	/* or-ed into HW_ID1 by the lds shaders */
+static int mint_fd(void);
+static const struct kind *K;	/* the kind under test */
+#define IDS_OFF		((uint64_t)nwg * REGION)
+#define DST_BYTES	(IDS_OFF + 4096u)
+
+/* The SIMDs a pass's waves ran on: (SE, SA, WGP, SIMD) from HW_ID1. */
+struct cus { uint64_t bit[8]; };
+
+static int
+cus_count(const struct cus *m)
+{
+	int i, n = 0;
+
+	for (i = 0; i < 8; i++)
+		n += __builtin_popcountll(m->bit[i]);
+	return (n);
+}
+
+static int
+env_int(const char *name, int dflt)
+{
+	const char *e = getenv(name);
+
+	return (e != NULL && atoi(e) > 0 ? atoi(e) : dflt);
+}
+
+static int
+bo_alloc(int dev, uint64_t size)
+{
+	struct atrium_gpu_bo_alloc a;
+
+	memset(&a, 0, sizeof(a));
+	a.size = size;
+	if (ioctl(dev, ATRIUM_GPU_IOC_BO_ALLOC, &a) != 0)
+		return (-1);
+	return ((int)a.bo_fd);
+}
+
+static int
+vm_bind(int dev, int vm, int bo, uint32_t flags, uint64_t *va)
+{
+	struct atrium_gpu_vm_bind2 b;
+
+	memset(&b, 0, sizeof(b));
+	b.vm_fd = (uint32_t)vm;
+	b.bo_fd = (uint32_t)bo;
+	b.flags = flags;
+	if (ioctl(dev, ATRIUM_GPU_IOC_VM_BIND2, &b) != 0)
+		return (-1);
+	*va = b.va;
+	return (0);
+}
+
+static int
+bo_xfer(int dev, int bo, void *p, size_t len, uint64_t off, int write)
+{
+	struct atrium_gpu_bo_xfer x;
+
+	memset(&x, 0, sizeof(x));
+	x.bo_fd = (uint32_t)bo;
+	x.offset = off;
+	x.len = len;
+	x.user_ptr = (uint64_t)(uintptr_t)p;
+	return (ioctl(dev, write ? ATRIUM_GPU_IOC_BO_WRITE :
+	    ATRIUM_GPU_IOC_BO_READ, &x));
+}
+
+/* A client: a VM, a queue of `family`, a syncobj, both shaders, an IB,
+ * and the reader's destination. */
+struct cl {
+	int dev, vm, q, so, code, ib, dst;
+	uint64_t code_va, ib_va, dst_va, value;
+};
+
+/* Add the SIMDs in a pass's id table (two waves a workgroup) to `m`. */
+static void
+cl_ids(const uint32_t *ids, struct cus *m)
+{
+	u_int i, se, sa, wgp, cu, key;
+
+	for (i = 0; i < 2u * (u_int)nwg; i++) {
+		if (ids[i] == 0)
+			continue;
+		se = (ids[i] >> 18) & 7;
+		sa = (ids[i] >> 16) & 1;
+		wgp = (ids[i] >> 10) & 15;
+		cu = (ids[i] >> 8) & 3;		/* SIMD_ID */
+		/* LDS belongs to the CU (SIMDs 0-1, 2-3), shared in the WGP. */
+		if (IS_LDS(K)) {
+			cu >>= 1;
+			apart += (ids[i] & RESIDENT_BIT) == 0;
+		}
+		key = ((se * 2 + sa) * 16 + wgp) * 4 + cu;
+		m->bit[key / 64] |= 1ull << (key % 64);
+	}
+}
+
+/* The writer's ids, read back from its own dst. */
+static int
+cl_writer_ids(struct cl *c, struct cus *m)
+{
+	uint32_t ids[1024];
+
+	if (2u * (u_int)nwg > 1024 ||
+	    bo_xfer(c->dev, c->dst, ids, 8u * (u_int)nwg, IDS_OFF, 0) != 0)
+		return (-1);
+	cl_ids(ids, m);
+	return (0);
+}
+
+/* The SIMDs in `m`, as SE.SA.WGP.SIMD. */
+static void
+cus_print(const char *what, const struct cus *m)
+{
+	u_int key;
+
+	printf("  %s %s ran on:", K->name, what);
+	for (key = 0; key < 512; key++)
+		if (m->bit[key / 64] & 1ull << (key % 64))
+			printf(" %u.%u.%u.%u", key / 128, (key / 64) % 2,
+			    (key / 4) % 16, key % 4);
+	printf("\n");
+}
+
+/* Both passes covered every CU, or the case says INCONCLUSIVE. */
+static int
+covered(const char *what, const struct cus *w, const struct cus *r)
+{
+	if (IS_LDS(K)) {
+		/* Both CUs, every pass's two workgroups resident together. */
+		if (cus_count(w) >= 2 && cus_count(r) >= 2 && apart == 0)
+			return (1);
+		printf("INCONCLUSIVE: %s %s: the writer ran on %d CUs, the "
+		    "reader on %d, of 2; %ld waves not resident with the other "
+		    "workgroup\n", K->name, what, cus_count(w), cus_count(r),
+		    apart);
+		inconclusive = 1;
+		return (0);
+	}
+	if (cus_count(w) >= ncus && cus_count(r) >= ncus)
+		return (1);
+	printf("INCONCLUSIVE: %s %s: the writer ran on %d SIMDs, the reader on "
+	    "%d, of %d\n", K->name, what, cus_count(w), cus_count(r), ncus);
+	inconclusive = 1;
+	return (0);
+}
+
+static void
+cl_close(struct cl *c)
+{
+	int *fds[] = { &c->so, &c->ib, &c->dst, &c->code, &c->q, &c->vm };
+	size_t i;
+
+	for (i = 0; i < sizeof(fds) / sizeof(fds[0]); i++)
+		if (*fds[i] >= 0) {
+			close(*fds[i]);
+			*fds[i] = -1;
+		}
+}
+
+static int
+cl_open(struct cl *c, int dev, uint32_t family)
+{
+	struct atrium_gpu_vm_create v;
+	struct atrium_gpu_queue_create qc;
+	struct atrium_gpu_syncobj_create sc;
+
+	memset(c, 0, sizeof(*c));
+	c->dev = dev;
+	c->vm = c->q = c->so = c->code = c->ib = c->dst = -1;
+	memset(&v, 0, sizeof(v));
+	if (ioctl(dev, ATRIUM_GPU_IOC_VM_CREATE, &v) != 0)
+		return (-1);
+	c->vm = (int)v.out_fd;
+	memset(&sc, 0, sizeof(sc));
+	if (ioctl(dev, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc) != 0)
+		return (-1);
+	c->so = (int)sc.out_fd;
+	if ((c->code = bo_alloc(dev, CODE_BYTES)) < 0 ||
+	    (c->ib = bo_alloc(dev, 4096)) < 0 ||
+	    (c->dst = bo_alloc(dev, DST_BYTES)) < 0 ||
+	    vm_bind(dev, c->vm, c->code, BIND_CODE, &c->code_va) != 0 ||
+	    vm_bind(dev, c->vm, c->ib, BIND_CODE, &c->ib_va) != 0 ||
+	    vm_bind(dev, c->vm, c->dst, 0, &c->dst_va) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_lds_writer),
+	    sizeof(left_lds_writer), kinds[0].woff, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_lds_reader),
+	    sizeof(left_lds_reader), kinds[0].roff, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_gpr_writer),
+	    sizeof(left_gpr_writer), kinds[2].woff, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_gpr_reader),
+	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0)
+		return (-1);
+	memset(&qc, 0, sizeof(qc));
+	qc.struct_size = sizeof(qc);
+	qc.family_id = family;
+	if (ioctl(c->vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+		return (-1);
+	c->q = qc.out_queue_fd;
+	return (0);
+}
+
+static int
+cl_wait(struct cl *c, int ms)
+{
+	struct kevent kev;
+	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+	int kq, n, r;
+
+	if ((kq = kqueue()) < 0)
+		return (errno);
+	EV_SET(&kev, c->so, EVFILT_READ, EV_ADD, 0, (intptr_t)c->value, NULL);
+	n = kevent(kq, &kev, 1, &kev, 1, &ts);
+	if (n < 0)
+		r = errno;
+	else if (n == 0)
+		r = ETIMEDOUT;
+	else if (kev.flags & EV_ERROR)
+		r = (int)kev.data;
+	else if (kev.flags & EV_EOF)
+		r = kev.fflags != 0 ? (int)kev.fflags : EIO;
+	else
+		r = 0;
+	close(kq);
+	return (r);
+}
+
+/*
+ * One pass of `nwg` workgroups: the writer (marker `mark`) or the reader
+ * (into the client's dst). The IB starts with the careful client's
+ * ACQUIRE_MEM. With `wait`, 0 or an errno once it landed.
+ */
+static int
+cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
+{
+	const struct kind *k = K;
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+	uint32_t ib[SIOPS10_IB_DW];
+	uint64_t prm[4];
+	u_int i;
+
+	prm[0] = c->code_va + (writer ? k->woff : k->roff);
+	prm[1] = (uint64_t)k->iters | IDS_OFF << 32;	/* s0, s1 */
+	prm[2] = c->dst_va;
+	prm[3] = mark;
+	memcpy(ib, siops10_ib, sizeof(ib));
+	for (i = 0; i < SIOPS10_NPATCH; i++)
+		ib[siops10_patch[i].dw] = (uint32_t)(prm[siops10_patch[i].which] >>
+		    siops10_patch[i].shift);
+	ib[IB_RSRC1_DW] = k->rsrc1;
+	ib[IB_RSRC2_DW] = k->rsrc2;
+	ib[IB_RSRC3_DW] = k->rsrc3;
+	ib[IB_INIT_DW] = k->init;
+	ib[IB_DIM_X_DW] = (uint32_t)nwg;
+	if (bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = c->ib_va;
+	s.blob_size = sizeof(ib);
+	pt.syncobj_fd = c->so;
+	pt.value = ++c->value;
+	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (wait ? cl_wait(c, 5000) : 0);
+}
+
+/*
+ * Words of the reader's copy equal to `mark` (in each workgroup's first
+ * K->bytes), the words not 0, and the SIMDs its waves ran on into `m`.
+ * -1 on an error.
+ */
+static long
+cl_count(struct cl *c, uint32_t mark, long *nonzero, struct cus *m)
+{
+	size_t n = DST_BYTES / 4, i, g, per = K->bytes / 4;
+	uint32_t *w;
+	long hits = 0;
+
+	if ((w = malloc(n * 4)) == NULL)
+		return (-1);
+	if (bo_xfer(c->dev, c->dst, w, n * 4, 0, 0) != 0) {
+		free(w);
+		return (-1);
+	}
+	*nonzero = 0;
+	for (g = 0; g < (size_t)nwg; g++)
+		for (i = 0; i < per; i++) {
+			if ((w[g * (REGION / 4) + i] & mark_mask) == mark) {
+				hits++;
+				slots_seen |= 1u << (w[g * (REGION / 4) + i] & 31);
+			}
+			*nonzero += w[g * (REGION / 4) + i] != 0;
+		}
+	cl_ids(w + IDS_OFF / 4, m);
+	free(w);
+	return (hits);
+}
+
+static int
+cl_clear(struct cl *c)
+{
+	void *z = calloc(1, DST_BYTES);
+	int r;
+
+	if (z == NULL)
+		return (-1);
+	r = bo_xfer(c->dev, c->dst, z, DST_BYTES, 0, 1);
+	free(z);
+	return (r);
+}
+
+static void
+check(int ok, const char *what, const char *fmt, ...)
+	__attribute__((format(printf, 3, 4)));
+
+static void
+check(int ok, const char *what, const char *fmt, ...)
+{
+	va_list ap;
+
+	printf("%s: %s %s", ok ? "PASS" : "FAIL", K->name, what);
+	if (fmt != NULL) {
+		printf(" (");
+		va_start(ap, fmt);
+		vprintf(fmt, ap);
+		va_end(ap);
+		printf(")");
+	}
+	printf("\n");
+	bad |= !ok;
+}
+
+/* The words of one reader pass over all workgroups. */
+#define PASS_WORDS	((long)nwg * (K->bytes / 4))
+
+/* 1: A writes, then A reads: does the marker stay within one VMID? */
+static void
+control(void)
+{
+	struct cus wm = { { 0 } }, rm = { { 0 } };
+	struct cl a;
+	long hits = -1, nz = 0;
+	int r;
+
+	apart = 0;
+	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+	    cl_clear(&a) != 0) {
+		printf("SKIP: %s 1 control: setup: %s\n", K->name,
+		    strerror(errno));
+		cl_close(&a);
+		inconclusive = 1;
+		return;
+	}
+	if ((r = cl_pass(&a, 1, 0x1eff0001, 1)) == 0 &&
+	    (r = cl_writer_ids(&a, &wm) != 0 ? EIO : 0) == 0 &&
+	    (r = cl_clear(&a) != 0 ? EIO : 0) == 0 &&
+	    (r = cl_pass(&a, 0, 0, 1)) == 0)
+		hits = cl_count(&a, 0x1eff0001, &nz, &rm);
+	cl_close(&a);
+	if (r != 0 || hits < 0) {
+		printf("SKIP: %s 1 control: %s\n", K->name, strerror(r ? r : errno));
+		inconclusive = 1;
+		return;
+	}
+	cus_print("1 control, the writer", &wm);
+	cus_print("1 control, the reader", &rm);
+	(void)covered("1 control", &wm, &rm);
+	printf("RESULT: %s 1 within one VMID the marker %s (%ld of %ld words, "
+	    "%ld not 0)\n", K->name, hits > 0 ? "stays" : "is gone", hits,
+	    PASS_WORDS, nz);
+}
+
+/* 2 (compute) and 4 (graphics): A writes and closes; B then reads. */
+static void
+sequential(const char *what, uint32_t family, int rounds)
+{
+	struct cus wm = { { 0 } }, rm = { { 0 } };
+	struct cl a, b;
+	long hits = 0, h, nz, nzs = 0;
+	int r = 0, round;
+	uint32_t mark;
+
+	apart = 0;
+	for (round = 0; round < rounds && r == 0; round++) {
+		mark = 0x1eaa0000u | (uint32_t)round;
+		if (cl_open(&a, fd, family) != 0) {
+			r = errno;
+			cl_close(&a);
+			if (round == 0 && r == EINVAL &&
+			    family == ATRIUM_GPU_QUEUE_FAMILY_GFX) {
+				printf("SKIP: %s %s: no graphics queue "
+				    "offered\n", K->name, what);
+				return;
+			}
+			break;
+		}
+		if ((r = cl_pass(&a, 1, mark, 1)) == 0 &&
+		    cl_writer_ids(&a, &wm) != 0)
+			r = EIO;
+		cl_close(&a);
+		if (r != 0)
+			break;
+		if (cl_open(&b, fd, family) != 0 || cl_clear(&b) != 0) {
+			r = errno;
+			cl_close(&b);
+			break;
+		}
+		if ((r = cl_pass(&b, 0, 0, 1)) == 0) {
+			if ((h = cl_count(&b, mark, &nz, &rm)) < 0)
+				r = EIO;
+			else {
+				hits += h;
+				nzs += nz;
+			}
+		}
+		cl_close(&b);
+	}
+	if (r == 0 && hits == 0 && !covered(what, &wm, &rm))
+		return;
+	check(r == 0 && hits == 0, what, "%d rounds, %ld of %ld words of A's "
+	    "marker in B's copies, %ld not 0%s%s", round, hits,
+	    PASS_WORDS * round, nzs, r ? ", " : "", r ? strerror(r) : "");
+}
+
+/* 3: a child writes for `ms` ms while B reads, pass after pass. */
+static void
+concurrent(int ms)
+{
+	const char *dev = getenv("SI_DEV") != NULL ? getenv("SI_DEV") :
+	    "/dev/atrium-gpu0";
+	const char *what = "3 at the same time, compute";
+	struct cus wm = { { 0 } }, rm = { { 0 } };
+	struct cl b;
+	struct timespec t0, t;
+	long hits = 0, h, nz, nzs = 0;
+	int r = 0, passes = 0, status, pfd[2], mfd[2], bfd;
+	pid_t child;
+	char go;
+
+	apart = 0;
+	if (pipe(pfd) != 0 || pipe(mfd) != 0) {
+		check(0, what, "pipe: %s", strerror(errno));
+		return;
+	}
+	if ((child = fork()) == 0) {
+		struct cus cm = { { 0 } };
+		struct cl a;
+		int cfd = open(dev, O_RDWR), n = 0;
+
+		close(pfd[0]);
+		close(mfd[0]);
+		if (cfd < 0 || cl_open(&a, cfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
+		    != 0)
+			_exit(2);
+		(void)write(pfd[1], "g", 1);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		do {
+			/* Eight passes in flight, then wait for them. */
+			for (int k = 0; k < 8; k++)
+				if (cl_pass(&a, 1, 0x1ebb0000u, 0) != 0)
+					_exit(1);
+			if (cl_wait(&a, 5000) != 0 ||
+			    cl_writer_ids(&a, &cm) != 0)
+				_exit(1);
+			n += 8;
+			clock_gettime(CLOCK_MONOTONIC, &t);
+		} while ((t.tv_sec - t0.tv_sec) * 1000 +
+		    (t.tv_nsec - t0.tv_nsec) / 1000000 < ms);
+		printf("  %s 3: the writer ran %d passes\n", K->name, n);
+		(void)write(mfd[1], &cm, sizeof(cm));
+		(void)write(mfd[1], &apart, sizeof(apart));
+		_exit(0);
+	}
+	close(pfd[1]);
+	close(mfd[1]);
+	if (child < 0 || read(pfd[0], &go, 1) != 1) {
+		check(0, what, "the writer did not start");
+		close(pfd[0]);
+		close(mfd[0]);
+		if (child > 0)
+			(void)waitpid(child, &status, 0);
+		return;
+	}
+	close(pfd[0]);
+	/* B is an app (its own account); the writer is this root's. */
+	if ((bfd = mint_fd()) < 0) {
+		r = errno;
+		check(0, what, "mint: %s", strerror(r));
+		kill(child, SIGKILL);
+		(void)waitpid(child, &status, 0);
+		close(mfd[0]);
+		return;
+	}
+	if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		r = errno;
+		cl_close(&b);
+		if (r == EUSERS) {
+			close(bfd);
+			/* One owner at a time: B may not run beside the other. */
+			(void)waitpid(child, &status, 0);
+			close(mfd[0]);
+			check(1, what, "refused, EUSERS: one owner on the device "
+			    "at a time");
+			return;
+		}
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (r == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		if ((t.tv_sec - t0.tv_sec) * 1000 +
+		    (t.tv_nsec - t0.tv_nsec) / 1000000 >= ms)
+			break;
+		if (cl_clear(&b) != 0) {
+			r = errno;
+			break;
+		}
+		if ((r = cl_pass(&b, 0, 0, 1)) != 0)
+			break;
+		if ((h = cl_count(&b, 0x1ebb0000u, &nz, &rm)) < 0) {
+			r = EIO;
+			break;
+		}
+		hits += h;
+		nzs += nz;
+		passes++;
+	}
+	cl_close(&b);
+	close(bfd);
+	(void)waitpid(child, &status, 0);
+	if (read(mfd[0], &wm, sizeof(wm)) != sizeof(wm))
+		memset(&wm, 0, sizeof(wm));
+	else {
+		long ca = 0;
+
+		if (read(mfd[0], &ca, sizeof(ca)) == sizeof(ca))
+			apart += ca;
+	}
+	close(mfd[0]);
+	if (r == 0 && hits == 0 && !covered(what, &wm, &rm))
+		return;
+	check(r == 0 && hits == 0 && WIFEXITED(status) &&
+	    WEXITSTATUS(status) == 0, what,
+	    "%d reader passes, %ld of %ld words of the other process's marker, "
+	    "%ld not 0, writer exit %d%s%s", passes, hits, PASS_WORDS * passes,
+	    nzs, WIFEXITED(status) ? WEXITSTATUS(status) : -1, r ? ", " : "",
+	    r ? strerror(r) : "");
+}
+
+/*
+ * A client of its own account, as the broker mints one for an app (jail
+ * 0: a fresh account each time), so another owner than this root process.
+ */
+static int
+mint_fd(void)
+{
+	struct atrium_gpu_client_open a;
+	const char *ctl = getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl";
+	int c, r;
+
+	if ((c = open(ctl, O_RDWR)) < 0)
+		return (-1);
+	memset(&a, 0, sizeof(a));
+	a.struct_size = sizeof(a);
+	a.out_device_fd = -1;
+	r = ioctl(c, ATRIUM_GPU_IOC_CLIENT_OPEN, &a);
+	close(c);
+	return (r != 0 ? -1 : (int)a.out_device_fd);
+}
+
+static long
+dev_sysctl(const char *leaf)
+{
+	char name[96];
+	u_int v = 0;
+	size_t n = sizeof(v);
+
+	snprintf(name, sizeof(name), "dev.atrium_gpu_amd_rdna2.0.%s", leaf);
+	if (sysctlbyname(name, &v, &n, NULL, 0) != 0)
+		return (-1);
+	return ((long)v);
+}
+
+static long
+ms_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ((t.tv_sec - t0->tv_sec) * 1000 +
+	    (t.tv_nsec - t0->tv_nsec) / 1000000);
+}
+
+/* A queue open that should fail with `want`; any other errno fails too. */
+static void
+expect_err(const char *what, int want)
+{
+	struct cl c;
+	int r = 0;
+
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	cl_close(&c);
+	check(r == want, what, "errno %d (%s), want %d (%s)", r,
+	    r ? strerror(r) : "made", want, strerror(want));
+}
+
+static void
+expect_made(const char *what)
+{
+	struct cl c;
+	int r = 0;
+
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	cl_close(&c);
+	check(r == 0, what, "%s", r ? strerror(r) : "made");
+}
+
+static void
+excl_owners(void)
+{
+	struct cl a, b;
+	struct timespec t0;
+	long n, c0, c1, waited;
+	int r = 0, bfd;
+
+	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		check(0, "excl: A's queue", "%s", strerror(errno));
+		cl_close(&a);
+		return;
+	}
+	n = dev_sysctl("excl_n");
+	check(n == 1, "excl: excl_n with A's queue", "%ld, want 1", n);
+	if ((bfd = mint_fd()) < 0) {
+		check(0, "excl: mint B", "%s", strerror(errno));
+		cl_close(&a);
+		return;
+	}
+	/* Another VM of this same process: the same owner, let in at once. */
+	r = 0;
+	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	n = dev_sysctl("excl_n");
+	cl_close(&b);
+	check(r == 0 && n == 2, "excl: a second VM of A's process",
+	    "%s, excl_n %ld, want made and 2", r ? strerror(r) : "made", n);
+	r = 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	waited = ms_since(&t0);
+	cl_close(&b);
+	check(r == EUSERS && waited >= 2500 && waited <= 4500,
+	    "excl: B beside A (B minted: another owner)", "errno %d (%s) after %ld ms, "
+	    "want EUSERS after about 3000", r, r ? strerror(r) : "made",
+	    waited);
+	c0 = dev_sysctl("cleans");
+	cl_close(&a);
+	n = dev_sysctl("excl_n");
+	check(n == 0, "excl: excl_n once A's queue is gone", "%ld, want 0", n);
+	r = 0;
+	if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	c1 = dev_sysctl("cleans");
+	cl_close(&b);
+	close(bfd);
+	check(r == 0 && c1 == c0 + 1, "excl: B after A (a handover)",
+	    "%s, cleans %ld -> %ld, want one more", r ? strerror(r) : "made",
+	    c0, c1);
+}
+
+/* A busy owner killed: the next owner's queue reads none of its marker. */
+static void
+excl_killed(void)
+{
+	const char *what = "excl: B after a busy owner is killed";
+	struct cus rm = { { 0 } };
+	struct timespec t0;
+	struct cl b;
+	long h = -1, nz = 0;
+	int pfd[2], r, status;
+	pid_t child;
+	char go;
+
+	if (pipe(pfd) != 0) {
+		check(0, what, "pipe: %s", strerror(errno));
+		return;
+	}
+	if ((child = fork()) == 0) {
+		struct cl a;
+		int cfd = mint_fd();	/* an app, killed busy */
+
+		close(pfd[0]);
+		if (cfd < 0 || cl_open(&a, cfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
+		    != 0)
+			_exit(2);
+		for (int k = 0; k < 16; k++)
+			(void)cl_pass(&a, 1, 0x1ecc0000u, 0);
+		(void)write(pfd[1], "g", 1);
+		for (;;)
+			pause();
+	}
+	close(pfd[1]);
+	if (child < 0 || read(pfd[0], &go, 1) != 1) {
+		check(0, what, "the writer did not start");
+		close(pfd[0]);
+		if (child > 0) {
+			kill(child, SIGKILL);
+			(void)waitpid(child, &status, 0);
+		}
+		return;
+	}
+	close(pfd[0]);
+	kill(child, SIGKILL);
+	(void)waitpid(child, &status, 0);
+	/* Its queue may still be stopping; then EUSERS. A reset owed: EBUSY. */
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do {
+		r = 0;
+		if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			r = errno;
+			cl_close(&b);
+			if (r == EUSERS || r == EBUSY)
+				usleep(200000);
+		}
+	} while ((r == EUSERS || r == EBUSY) && ms_since(&t0) < 10000);
+	if (r == EIO) {
+		check(1, what, "EIO: the clean fell short, nothing handed over");
+		return;
+	}
+	if (r != 0) {
+		check(0, what, "errno %d (%s), want made, or EIO", r,
+		    strerror(r));
+		return;
+	}
+	if (cl_clear(&b) == 0 && cl_pass(&b, 0, 0, 1) == 0)
+		h = cl_count(&b, 0x1ecc0000u, &nz, &rm);
+	cl_close(&b);
+	check(h == 0, what, "%ld words of the killed owner's marker "
+	    "(%ld not 0) after %ld ms", h, nz, ms_since(&t0));
+}
+
+static int
+excl_only(const char *mode)
+{
+	long n, c0, c1;
+
+	K = &kinds[0];
+	nwg = 2;
+	if (strcmp(mode, "excl") == 0) {
+		excl_owners();
+		excl_killed();
+	} else if (strcmp(mode, "fail") == 0) {
+		expect_err("excl fail: a queue refused after its hold", EIO);
+		n = dev_sysctl("excl_n");
+		check(n == 0, "excl fail: excl_n after it", "%ld, want 0", n);
+		expect_made("excl fail: the next queue");
+	} else if (strcmp(mode, "over") == 0) {
+		c0 = dev_sysctl("cleans");
+		expect_err("excl over: the cleaner's IB does not fit", EIO);
+		c1 = dev_sysctl("cleans");
+		n = dev_sysctl("excl_n");
+		check(n == 0 && c1 == c0, "excl over: after it", "excl_n %ld, "
+		    "cleans %ld -> %ld, want 0 and none", n, c0, c1);
+	} else if (strcmp(mode, "hang") == 0) {
+		struct timespec t0, tf;
+		long f, owed, rst, dead, ms, c0, c1;
+		struct cl c;
+		int k, r;
+
+		/* The first three cleans hang: driver faults, never charged. */
+		for (k = 1; k <= 3; k++) {
+			if (k == 1)
+				clock_gettime(CLOCK_MONOTONIC, &tf);
+			expect_err("excl hang: a handover whose clean hangs", EIO);
+			f = dev_sysctl("clean_faults");
+			check(f == k, "excl hang: counted as a driver fault",
+			    "clean_faults %ld, want %d", f, k);
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while ((rst = dev_sysctl("clean_reset")) == 1 &&
+			    ms_since(&t0) < 20000)
+				usleep(100000);
+			owed = dev_sysctl("clean_owed");
+			dead = dev_sysctl("gpu_dead");
+			check(rst == 0 && owed == 1 && dead == 0, "excl hang: "
+			    "reset, still owed a clean, the device lives",
+			    "clean_reset %ld, clean_owed %ld, gpu_dead %ld after "
+			    "%ld ms", rst, owed, dead, ms_since(&t0));
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		expect_err("excl hang: 3 faults in 60 s, none tried", EIO);
+		ms = ms_since(&t0);
+		f = dev_sysctl("clean_faults");
+		check(f == 3 && ms < 1000, "excl hang: refused at once",
+		    "clean_faults %ld, %ld ms", f, ms);
+		/* Past the window, the next handover cleans (the inject is spent). */
+		c0 = dev_sysctl("cleans");
+		r = EIO;
+		while (r == EIO && ms_since(&tf) < 80000) {
+			sleep(2);
+			r = 0;
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+				r = errno;
+			cl_close(&c);
+		}
+		c1 = dev_sysctl("cleans");
+		owed = dev_sysctl("clean_owed");
+		check(r == 0 && c1 == c0 + 1 && owed == 0, "excl hang: after "
+		    "the window, a clean lands before the queue is let in",
+		    "%s %ld s after the first fault, cleans %ld -> %ld, "
+		    "clean_owed %ld", r ? strerror(r) : "made",
+		    ms_since(&tf) / 1000, c0, c1, owed);
+	} else if (strcmp(mode, "gq") == 0) {
+		struct cl c;
+		int r = 0;
+
+		/* inject 0x1000: why the cleaner does not fit there (dmesg). */
+		if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+			r = errno;
+		cl_close(&c);
+		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
+		    "ring", "%s", r ? strerror(r) : "made: it fit");
+	} else {
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, over, hang or gq\n",
+		    mode);
+		return (2);
+	}
+	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : "PASS");
+	return (bad ? 1 : 0);
+}
+
+/*
+ * Cases 5-7: graphics shaders (si_leftover_gfx_gfx1036.h, from
+ * gen_si_leftover_gfx.py) on the graphics queue, drawing one triangle over
+ * a G_W x G_H target with the radv GFX10.3 state si_client_test's 22 uses:
+ *   5. A draws (its VS and PS fill their VGPRs with the marker and the VS
+ *      exports it to all 32 parameters; for lds-cu, once with a PS that
+ *      reads all 32 (SPI writes them into the PS's LDS: another app's
+ *      vertex attributes) and once with one that fills 32 KiB of its
+ *      LDS) and closes; B, on a compute queue, reads with the
+ *      gpr and lds-cu readers.
+ *   6. A, on a compute queue, fills the VGPRs (the gpr writer) and
+ *      closes; B draws with a PS that stores the VGPRs it never wrote.
+ *   7. A draws as in 5; B's VS exports one parameter and its PS reads all
+ *      32 (SPI_PS_INPUT_CNTL offsets 0..31, which the client sets): the
+ *      parameter cache, which the compute cleaner does not touch. Its
+ *      positive control: the reader behind the writer's VS sees the
+ *      marker in every word. If even that shows none, the hardware does
+ *      not keep parameters readable this way, which is the result.
+ * Each has a control in one VM (A's queues are B's: no handover, no clean)
+ * that says whether the hardware leaves the marker there at all.
+ */
+#include "gfx103_regs.h"
+#include "si_leftover_gfx_gfx1036.h"
+
+#define G_W		32
+#define G_H		32
+#define G_CAP		64u		/* PS waves a reader stores */
+#define G_DST		(8192u + G_CAP * 32768u)
+#define G_IDS		4096u
+#define G_VSW		0x0000u		/* code offsets, 256-byte aligned */
+#define G_VSR		0x0800u
+#define G_PSW		0x1000u
+#define G_PSR		0x1800u
+#define G_PSP		0x2800u
+#define G_PSL		0x3000u
+#define G_PSA		0x3800u
+#define G_CODE		0x4000u
+#define G_IB_DW		1024u
+#define G_CB		65536u		/* the target, linear pitch padding too */
+
+struct gx {
+	struct cl c;		/* VM, graphics queue, syncobj; compute kit */
+	int gcode, gib, gdst, cb, cq;
+	uint64_t gcode_va, gib_va, gdst_va, cb_va;
+};
+
+struct g_pm4 {
+	uint32_t *w;
+	u_int n, max;
+};
+
+static void
+g_put(struct g_pm4 *p, uint32_t v)
+{
+	if (p->n < p->max)
+		p->w[p->n] = v;
+	p->n++;
+}
+
+#define G_PKT3(op, body)	(3u << 30 | (((body) - 1) & 0x3fffu) << 16 | \
+				(op) << 8)
+
+static void
+g_regs(struct g_pm4 *p, uint32_t r, const uint32_t *v, u_int n)
+{
+	uint32_t op, base;
+	u_int i;
+
+	if (r >= 0x30000u) {
+		op = 0x79;			/* SET_UCONFIG_REG */
+		base = 0x30000u;
+	} else if (r >= 0x28000u) {
+		op = 0x69;			/* SET_CONTEXT_REG */
+		base = 0x28000u;
+	} else {
+		op = 0x76;			/* SET_SH_REG */
+		base = 0xb000u;
+	}
+	g_put(p, G_PKT3(op, n + 1));
+	g_put(p, (r - base) >> 2);
+	for (i = 0; i < n; i++)
+		g_put(p, v[i]);
+}
+
+static void
+g_reg(struct g_pm4 *p, uint32_t r, uint32_t v)
+{
+	g_regs(p, r, &v, 1);
+}
+
+/* SET_SH_REG_INDEX, index 3 (the CP's CU mask on SPI_SHADER_PGM_RSRC3/4). */
+static void
+g_idx3(struct g_pm4 *p, uint32_t r, uint32_t v)
+{
+	g_put(p, G_PKT3(0x9bu, 2));
+	g_put(p, ((r - 0xb000u) >> 2) | 3u << 28);
+	g_put(p, v);
+}
+
+static uint32_t
+g_f(float f)
+{
+	uint32_t u;
+
+	memcpy(&u, &f, 4);
+	return (u);
+}
+
+/*
+ * One draw: VS at vs_va (vs_vgprs, exporting `params` parameters, user
+ * SGPRs s8 = vs_mark), PS at ps_va (256 VGPRs, `inputs` interpolants at
+ * offsets 0.., user SGPRs ps_s0, 0, dst), into the client's target.
+ */
+static u_int
+g_build(struct gx *g, uint32_t *w, uint64_t vs_va, u_int vs_vgprs,
+    u_int params, uint32_t vs_mark, uint64_t ps_va, u_int inputs,
+    uint32_t ps_s0, u_int ps_lds)
+{
+	struct g_pm4 p = { w, 0, G_IB_DW };
+	uint32_t v[32];
+	u_int i;
+
+	g_put(&p, G_PKT3(0x28u, 2));		/* CONTEXT_CONTROL */
+	g_put(&p, 1u << 31);
+	g_put(&p, 1u << 31);
+	g_put(&p, G_PKT3(0x12u, 1));		/* CLEAR_STATE */
+	g_put(&p, 0);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_PS, 0xffffu | 0x3fu << 16);
+	g_reg(&p, R10_SPI_SHADER_REQ_CTRL_PS, 1u | 3u << 1);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_VS, 0xffffu);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_PS, 0xffffu);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_HS, 0xffffu);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_HS, 0x3fu | 0xffffu << 16);
+	g_reg(&p, R10_DB_DFSM_CONTROL, 2);
+	g_reg(&p, R10_CB_RMI_GL2_CACHE_CONTROL, 1u << 6 | 1u << 22 | 1u << 2 |
+	    1u << 18);
+	g_reg(&p, R10_SX_PS_DOWNCONVERT_CONTROL, 0xff);
+	g_reg(&p, R10_VGT_ESGS_RING_ITEMSIZE, 1);
+	g_reg(&p, R10_PA_SC_NGG_MODE_CNTL, 512);
+	g_reg(&p, R10_GE_MIN_VTX_INDX, 0);
+	g_reg(&p, R10_GE_INDX_OFFSET, 0);
+	g_reg(&p, R10_GE_MAX_VTX_INDX, 0xffffffffu);
+	g_reg(&p, R10_VGT_INSTANCE_BASE_ID, 0);
+	g_reg(&p, R10_GE_STEREO_CNTL, 0);
+	g_reg(&p, R10_GE_USER_VGPR_EN, 0);
+	g_reg(&p, R10_GE_MULTI_PRIM_IB_RESET_EN, 0);
+	g_reg(&p, R10_PA_CL_NGG_CNTL, 30u << 2);
+	g_reg(&p, R10_PA_SU_SMALL_PRIM_FILTER_CNTL, 1u | 1u << 6);
+	g_reg(&p, R10_SPI_INTERP_CONTROL_0, 0);
+	g_reg(&p, R10_PA_SU_VTX_CNTL, 1u | 2u << 1 | 5u << 3);
+	g_reg(&p, R10_PA_CL_VTE_CNTL, 0x3fu | 1u << 10);
+
+	/* Target: linear G_W x G_H COLOR_8_8_8_8 UNORM. */
+	g_reg(&p, R10_CB_COLOR0_BASE, (uint32_t)(g->cb_va >> 8));
+	g_reg(&p, R10_CB_COLOR0_BASE_EXT, (uint32_t)(g->cb_va >> 40));
+	g_reg(&p, R10_CB_COLOR0_VIEW, 0);
+	g_reg(&p, R10_CB_COLOR0_ATTRIB, 0);
+	g_reg(&p, R10_CB_COLOR0_ATTRIB2, (G_H - 1) | (G_W - 1) << 14);
+	g_reg(&p, R10_CB_COLOR0_ATTRIB3, 1u << 24);
+	g_reg(&p, R10_CB_COLOR0_INFO, 10u << 2 | 1u << 15 | 1u << 17);
+	for (i = 1; i < 8; i++)
+		g_reg(&p, R10_CB_COLOR0_INFO + 0x3c * i, 0);
+	g_reg(&p, R10_DB_Z_INFO, 0);
+	g_reg(&p, R10_DB_STENCIL_INFO, 0);
+	g_reg(&p, R10_DB_RENDER_CONTROL, 0);
+	g_reg(&p, R10_DB_DEPTH_CONTROL, 0);
+	g_reg(&p, R10_DB_STENCIL_CONTROL, 0);
+	g_reg(&p, R10_DB_SHADER_CONTROL, 1u << 4);
+
+	v[0] = g_f(G_W / 2.0f);
+	v[1] = g_f(G_W / 2.0f);
+	v[2] = g_f(G_H / 2.0f);
+	v[3] = g_f(G_H / 2.0f);
+	v[4] = g_f(1.0f);
+	v[5] = 0;
+	g_regs(&p, R10_PA_CL_VPORT_XSCALE, v, 6);
+	g_reg(&p, R10_PA_SC_VPORT_ZMIN_0, 0);
+	g_reg(&p, R10_PA_SC_VPORT_ZMIN_0 + 4, g_f(1.0f));
+	v[0] = v[1] = v[2] = v[3] = g_f(1.0f);
+	g_regs(&p, R10_PA_CL_GB_VERT_CLIP_ADJ, v, 4);
+	v[0] = 0;
+	v[1] = G_W | G_H << 16;
+	g_regs(&p, R10_PA_SC_VPORT_SCISSOR_0_TL, v, 2);
+	g_regs(&p, R10_PA_SC_SCREEN_SCISSOR_TL, v, 2);
+	v[0] = 1u << 31;
+	g_regs(&p, R10_PA_SC_GENERIC_SCISSOR_TL, v, 2);
+	g_regs(&p, R10_PA_SC_WINDOW_SCISSOR_TL, v, 2);
+	g_reg(&p, R10_PA_SC_WINDOW_OFFSET, 0);
+	g_reg(&p, R10_PA_SC_CLIPRECT_RULE, 0xffff);
+	g_reg(&p, R10_PA_SC_AA_CONFIG, 0);
+	v[0] = v[1] = 0xffffffffu;
+	g_regs(&p, R10_PA_SC_AA_MASK_X0Y0_X1Y0, v, 2);
+	g_reg(&p, R10_PA_SC_MODE_CNTL_0, 1u << 1);
+	g_reg(&p, R10_PA_SC_MODE_CNTL_1, 0);
+	g_reg(&p, R10_PA_SC_LINE_CNTL, 0);
+	g_reg(&p, R10_PA_SU_LINE_CNTL, 8);
+	g_reg(&p, R10_PA_SC_BINNER_CNTL_0, 2u | 1u << 18 | 63u << 19 |
+	    1u << 27);
+	g_reg(&p, R10_PA_SU_SC_MODE_CNTL, 2u << 5 | 2u << 8);
+	g_reg(&p, R10_PA_CL_CLIP_CNTL, 1u << 19 | 1u << 24);
+	g_reg(&p, R10_CB_TARGET_MASK, 0xf);
+	g_reg(&p, R10_CB_SHADER_MASK, 0xf);
+	g_reg(&p, R10_CB_COLOR_CONTROL, 1u << 4 | 0xccu << 16);
+	g_reg(&p, R10_CB_BLEND0_CONTROL, 0);
+	g_reg(&p, R10_SX_PS_DOWNCONVERT, 0);
+
+	/* VS on the NGG stage, passthrough (si_client_test tri10_build). */
+	g_reg(&p, R10_SPI_SHADER_PGM_LO_ES, (uint32_t)(vs_va >> 8));
+	g_reg(&p, R10_SPI_SHADER_PGM_HI_ES, (uint32_t)(vs_va >> 40));
+	g_reg(&p, R10_SPI_SHADER_PGM_RSRC1_GS, (vs_vgprs - 1) / 8 |
+	    0xc0u << 12 | 1u << 21 | 3u << 29);
+	g_reg(&p, R10_SPI_SHADER_PGM_RSRC2_GS, 2u << 1 | 3u << 16);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC3_GS, 0xffffu | 0x3fu << 16);
+	g_idx3(&p, R10_SPI_SHADER_PGM_RSRC4_GS, 0xffffu);
+	g_reg(&p, R10_GE_PC_ALLOC, 0);
+	v[0] = vs_mark;
+	v[1] = 0;
+	g_regs(&p, R10_SPI_SHADER_USER_DATA_GS_0, v, 2);
+	g_reg(&p, R10_SPI_VS_OUT_CONFIG, (params - 1) << 1);
+	v[0] = 1;
+	v[1] = 4;
+	g_regs(&p, R10_SPI_SHADER_IDX_FORMAT, v, 2);
+	g_reg(&p, R10_PA_CL_VS_OUT_CNTL, 0);
+	g_reg(&p, R10_VGT_GS_INSTANCE_CNT, 1u << 2);
+	g_reg(&p, R10_VGT_PRIMITIVEID_EN, 0);
+	g_reg(&p, R10_VGT_REUSE_OFF, 0);
+	g_reg(&p, R10_VGT_GS_OUT_PRIM_TYPE, 2);
+	g_reg(&p, R10_GE_MAX_OUTPUT_PER_SUBGROUP, 128);
+	g_reg(&p, R10_GE_NGG_SUBGRP_CNTL, 1);
+	g_reg(&p, R10_VGT_GS_ONCHIP_CNTL, 128u | 128u << 11 | 128u << 22);
+	g_reg(&p, R10_GE_CNTL, 128u | 128u << 9);
+	g_reg(&p, R10_VGT_SHADER_STAGES_EN, 2u << 3 | 1u << 13 | 2u << 15 |
+	    1u << 22 | 1u << 25);
+
+	/* PS: wave32, 256 VGPRs, four user SGPRs. */
+	g_reg(&p, R10_SPI_SHADER_PGM_LO_PS, (uint32_t)(ps_va >> 8));
+	g_reg(&p, R10_SPI_SHADER_PGM_HI_PS, (uint32_t)(ps_va >> 40));
+	g_reg(&p, R10_SPI_SHADER_PGM_RSRC1_PS, (256 - 1) / 8 | 0xc0u << 12 |
+	    1u << 21);
+	/* EXTRA_LDS_SIZE in 512-byte units. */
+	g_reg(&p, R10_SPI_SHADER_PGM_RSRC2_PS, 4u << 1 | ps_lds << 8);
+	v[0] = ps_s0;
+	v[1] = 0;
+	v[2] = (uint32_t)g->gdst_va;
+	v[3] = (uint32_t)(g->gdst_va >> 32);
+	g_regs(&p, R10_SPI_SHADER_USER_DATA_PS_0, v, 4);
+	v[0] = v[1] = 1u << 1;			/* PERSP_CENTER */
+	g_regs(&p, R10_SPI_PS_INPUT_ENA, v, 2);
+	for (i = 0; i < inputs; i++)
+		v[i] = i;			/* OFFSET i */
+	if (inputs != 0)
+		g_regs(&p, R10_SPI_PS_INPUT_CNTL_0, v, inputs);
+	g_reg(&p, R10_SPI_PS_IN_CONTROL, inputs | 1u << 15);
+	g_reg(&p, R10_SPI_BARYC_CNTL, 1u << 24);
+	g_reg(&p, R10_SPI_SHADER_Z_FORMAT, 0);
+	g_reg(&p, R10_SPI_SHADER_COL_FORMAT, 9);
+
+	g_put(&p, G_PKT3(0x7au, 2));		/* SET_UCONFIG_REG_INDEX */
+	g_put(&p, ((R10_VGT_PRIMITIVE_TYPE - 0x30000u) >> 2) | 1u << 28);
+	g_put(&p, 4);				/* DI_PT_TRILIST */
+	g_put(&p, G_PKT3(0x2fu, 1));		/* NUM_INSTANCES */
+	g_put(&p, 1);
+	g_put(&p, G_PKT3(0x2du, 2));		/* DRAW_INDEX_AUTO */
+	g_put(&p, 3);
+	g_put(&p, 2);
+	return (p.n);
+}
+
+static void
+gx_close(struct gx *g)
+{
+	int *fds[] = { &g->gcode, &g->gib, &g->gdst, &g->cb, &g->cq };
+	size_t i;
+
+	for (i = 0; i < sizeof(fds) / sizeof(fds[0]); i++)
+		if (*fds[i] >= 0) {
+			close(*fds[i]);
+			*fds[i] = -1;
+		}
+	cl_close(&g->c);
+}
+
+/* A graphics client; with `cq`, a compute queue on the same VM too. */
+static int
+gx_open(struct gx *g, int dev, int cq)
+{
+	struct atrium_gpu_queue_create qc;
+
+	g->gcode = g->gib = g->gdst = g->cb = g->cq = -1;
+	if (cl_open(&g->c, dev, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+		return (-1);
+	if ((g->gcode = bo_alloc(dev, G_CODE)) < 0 ||
+	    (g->gib = bo_alloc(dev, G_IB_DW * 4)) < 0 ||
+	    (g->gdst = bo_alloc(dev, G_DST)) < 0 ||
+	    (g->cb = bo_alloc(dev, G_CB)) < 0 ||
+	    vm_bind(dev, g->c.vm, g->gcode, BIND_CODE, &g->gcode_va) != 0 ||
+	    vm_bind(dev, g->c.vm, g->gib, BIND_CODE, &g->gib_va) != 0 ||
+	    vm_bind(dev, g->c.vm, g->gdst, 0, &g->gdst_va) != 0 ||
+	    vm_bind(dev, g->c.vm, g->cb, 0, &g->cb_va) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gvw),
+	    sizeof(left_gvw), G_VSW, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gvr),
+	    sizeof(left_gvr), G_VSR, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpw),
+	    sizeof(left_gpw), G_PSW, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpr),
+	    sizeof(left_gpr), G_PSR, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpp),
+	    sizeof(left_gpp), G_PSP, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpl),
+	    sizeof(left_gpl), G_PSL, 1) != 0 ||
+	    bo_xfer(dev, g->gcode, __DECONST(void *, left_gpa),
+	    sizeof(left_gpa), G_PSA, 1) != 0)
+		return (-1);
+	if (cq) {
+		memset(&qc, 0, sizeof(qc));
+		qc.struct_size = sizeof(qc);
+		qc.family_id = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+		if (ioctl(g->c.vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+			return (-1);
+		g->cq = qc.out_queue_fd;
+	}
+	return (0);
+}
+
+static int
+gx_clear(struct gx *g)
+{
+	void *z = calloc(1, G_DST);
+	int r;
+
+	if (z == NULL)
+		return (-1);
+	r = bo_xfer(g->c.dev, g->gdst, z, G_DST, 0, 1);
+	free(z);
+	return (r);
+}
+
+/* A compute pass of kind K on the client's compute queue (gx_open cq). */
+static int
+gx_compute(struct gx *g, int writer, uint32_t mark)
+{
+	int q = g->c.q, r;
+
+	g->c.q = g->cq;
+	r = cl_pass(&g->c, writer, mark, 1);
+	g->c.q = q;
+	return (r);
+}
+
+/*
+ * 'w' the writer (VS and PS), 'L' it with 32 KiB of the PS's LDS too, 'A'
+ * it with the PS reading all 32 parameters (SPI puts them in its LDS), 'v'
+ * the VGPR reader, 'p' the parameter one, 'q' the parameter one behind the
+ * writer's VS (its own 32 parameters the marker: the positive control).
+ */
+static int
+gx_draw(struct gx *g, int what, uint32_t mark)
+{
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+	uint32_t ib[G_IB_DW];
+	u_int n;
+
+	if (what == 'w' || what == 'L')
+		n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+		    g->gcode_va + (what == 'w' ? G_PSW : G_PSL), 0, mark,
+		    what == 'w' ? 0 : 64);
+	else if (what == 'A')
+		n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+		    g->gcode_va + G_PSA, 32, mark, 0);
+	else if (what == 'q')
+		n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+		    g->gcode_va + G_PSP, 32, G_CAP, 0);
+	else
+		n = g_build(g, ib, g->gcode_va + G_VSR, 16, 1, 0,
+		    g->gcode_va + (what == 'v' ? G_PSR : G_PSP),
+		    what == 'v' ? 0 : 32, G_CAP, 0);
+	if (n > G_IB_DW)
+		return (E2BIG);
+	if (bo_xfer(g->c.dev, g->gib, ib, n * 4, 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = g->gib_va;
+	s.blob_size = n * 4;
+	pt.syncobj_fd = g->c.so;
+	pt.value = ++g->c.value;
+	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(g->c.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (cl_wait(&g->c, 5000));
+}
+
+/*
+ * A draw's waves (its ids) into `m`; for a reader, the words of `mark`
+ * in what its waves stored (nregs registers a lane) and their count.
+ * -1 on an error.
+ */
+static long
+gx_count(struct gx *g, u_int nregs, uint32_t mark, long *words, long *nz,
+    struct cus *m)
+{
+	uint32_t *w;
+	u_int i, k, waves, nid;
+	long hits = 0;
+	int lds = IS_LDS(K);
+
+	if ((w = malloc(G_DST)) == NULL)
+		return (-1);
+	if (bo_xfer(g->c.dev, g->gdst, w, G_DST, 0, 0) != 0) {
+		free(w);
+		return (-1);
+	}
+	nid = w[0] < 1024 ? w[0] : 1024;
+	waves = w[0] < G_CAP ? w[0] : G_CAP;
+	for (i = 0; i < nid; i++) {
+		uint32_t id = w[G_IDS / 4 + i];
+		u_int se = (id >> 18) & 7, sa = (id >> 16) & 1;
+		u_int wgp = (id >> 10) & 15, cu = (id >> 8) & 3, key;
+
+		if (lds)
+			cu >>= 1;
+		key = ((se * 2 + sa) * 16 + wgp) * 4 + cu;
+		m->bit[key / 64] |= 1ull << (key % 64);
+	}
+	*words = 0;
+	*nz = 0;
+	for (i = 0; i < waves && nregs != 0; i++)
+		for (k = 0; k < nregs * 32; k++) {
+			uint32_t v = w[(8192 + i * 32768) / 4 + k];
+
+			if ((v & mark_mask) == mark) {
+				hits++;
+				slots_seen |= 1u << (v & 31);
+			}
+			*nz += v != 0;
+			(*words)++;
+		}
+	free(w);
+	return (hits);
+}
+
+static void
+g_result(const char *what, int ctl, int r, long hits, long words, long nz,
+    const struct cus *wm, const struct cus *rm, int rounds)
+{
+	if (ctl) {
+		if (r != 0) {
+			printf("SKIP: %s %s: %s\n", K->name, what, strerror(r));
+			inconclusive = 1;
+			return;
+		}
+		cus_print("the writer", wm);
+		cus_print("the reader", rm);
+		printf("RESULT: %s %s: within one VM the marker %s (%ld of %ld "
+		    "words, %ld not 0; slots 0x%08x)\n", K->name, what, hits > 0 ?
+		    "stays" : "is gone", hits, words, nz, slots_seen);
+		return;
+	}
+	if (hits > 0)
+		printf("  %s %s: low 5 bits of the leaked words (a parameter "
+		    "slot, or 0 for a VGPR) 0x%08x\n", K->name, what, slots_seen);
+	if (r == 0 && hits == 0 && !covered(what, wm, rm))
+		return;
+	check(r == 0 && hits == 0, what, "%d rounds, %ld of %ld words of A's "
+	    "marker in B's, %ld not 0%s%s", rounds, hits, words, nz,
+	    r ? ", " : "", r ? strerror(r) : "");
+}
+
+/* 5: graphics writer, compute reader (the gpr or lds-cu kind's). */
+static void
+g_to_compute(int ctl, int rounds, int writer)
+{
+	const char *what = writer == 'A' ? (ctl ? "5 control, a draw whose "
+	    "PS reads 32 parameters, then compute" : "5 a draw whose PS reads "
+	    "32 parameters, then compute") : writer == 'L' ? (ctl ? "5 control, "
+	    "a draw whose PS writes 32 KiB of LDS, then compute" : "5 a draw "
+	    "whose PS writes 32 KiB of LDS, then compute") : ctl ?
+	    "5 control, a draw then compute" : "5 a draw, then compute";
+	struct cus wm = { { 0 } }, rm = { { 0 } };
+	struct gx a;
+	struct cl b;
+	long hits = 0, h, nz = 0, z, words = 0, wd;
+	int r = 0, round;
+	uint32_t mark;
+
+	slots_seen = 0;
+	apart = 0;
+	for (round = 0; round < rounds && r == 0; round++) {
+		mark = 0x1e500000u | (uint32_t)round << 8;
+		if (gx_open(&a, fd, ctl) != 0 || gx_clear(&a) != 0) {
+			r = errno;
+			gx_close(&a);
+			break;
+		}
+		if ((r = gx_draw(&a, writer, mark)) == 0 &&
+		    gx_count(&a, 0, 0, &wd, &z, &wm) < 0)
+			r = EIO;
+		if (r == 0 && ctl) {
+			if (cl_clear(&a.c) != 0 ||
+			    (r = gx_compute(&a, 0, 0)) != 0 ||
+			    (h = cl_count(&a.c, mark, &z, &rm)) < 0)
+				r = r ? r : EIO;
+			else {
+				hits += h;
+				nz += z;
+				words += PASS_WORDS;
+			}
+		}
+		gx_close(&a);
+		if (r != 0 || ctl)
+			continue;
+		if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+		    cl_clear(&b) != 0) {
+			r = errno;
+			cl_close(&b);
+			break;
+		}
+		if ((r = cl_pass(&b, 0, 0, 1)) == 0) {
+			if ((h = cl_count(&b, mark, &z, &rm)) < 0)
+				r = EIO;
+			else {
+				hits += h;
+				nz += z;
+				words += PASS_WORDS;
+			}
+		}
+		cl_close(&b);
+	}
+	g_result(what, ctl, r, hits, words, nz, &wm, &rm, round);
+}
+
+/* 6 (compute writer, 'v') and 7 (graphics writer, 'p'): B draws. */
+static void
+g_draw_reader(int ctl, int rounds, int reader)
+{
+	const char *what = reader == 'v' ? (ctl ? "6 control, compute then "
+	    "a draw" : "6 compute, then a draw") : (ctl ? "7 control, two "
+	    "draws, the second reading 32 parameters" : "7 a draw, then a draw "
+	    "reading 32 parameters");
+	struct cus wm = { { 0 } }, rm = { { 0 } };
+	struct gx a, b;
+	struct cl ca;
+	long hits = 0, h, nz = 0, z, words = 0, wd;
+	int r = 0, round;
+	uint32_t mark;
+	const u_int nregs = reader == 'v' ? 254 : 128;
+
+	slots_seen = 0;
+	for (round = 0; round < rounds && r == 0; round++) {
+		mark = 0x1e600000u | (uint32_t)round << 8;
+		/* A writes. */
+		if (reader == 'v' && !ctl) {
+			if (cl_open(&ca, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) !=
+			    0) {
+				r = errno;
+				cl_close(&ca);
+				break;
+			}
+			if ((r = cl_pass(&ca, 1, mark, 1)) == 0 &&
+			    cl_writer_ids(&ca, &wm) != 0)
+				r = EIO;
+			cl_close(&ca);
+		} else {
+			if (gx_open(&a, fd, reader == 'v') != 0 ||
+			    gx_clear(&a) != 0) {
+				r = errno;
+				gx_close(&a);
+				break;
+			}
+			if (reader == 'v')
+				r = gx_compute(&a, 1, mark);
+			else if ((r = gx_draw(&a, 'w', mark)) == 0 &&
+			    gx_count(&a, 0, 0, &wd, &z, &wm) < 0)
+				r = EIO;
+			if (reader == 'v' && r == 0 &&
+			    cl_writer_ids(&a.c, &wm) != 0)
+				r = EIO;
+			if (ctl && r == 0) {
+				/* B is A: the same VM reads. */
+				if (gx_clear(&a) != 0)
+					r = EIO;
+				else if ((r = gx_draw(&a, reader, 0)) == 0) {
+					if ((h = gx_count(&a, nregs, mark, &wd,
+					    &z, &rm)) < 0)
+						r = EIO;
+					else {
+						hits += h;
+						nz += z;
+						words += wd;
+					}
+				}
+			}
+			gx_close(&a);
+		}
+		if (r != 0 || ctl)
+			continue;
+		if (gx_open(&b, fd, 0) != 0 || gx_clear(&b) != 0) {
+			r = errno;
+			gx_close(&b);
+			break;
+		}
+		if ((r = gx_draw(&b, reader, 0)) == 0) {
+			if ((h = gx_count(&b, nregs, mark, &wd, &z, &rm)) < 0)
+				r = EIO;
+			else {
+				hits += h;
+				nz += z;
+				words += wd;
+			}
+		}
+		gx_close(&b);
+	}
+	g_result(what, ctl, r, hits, words, nz, &wm, &rm, round);
+}
+
+/* 7's positive control: the reader sees its own VS's 32 parameters. */
+static void
+g_param_positive(void)
+{
+	const char *what = "7 positive control, the reader behind a VS that "
+	    "exports the marker";
+	struct cus m = { { 0 } };
+	struct gx g;
+	long hits = -1, words = 0, nz = 0;
+	int r;
+
+	slots_seen = 0;
+	if (gx_open(&g, fd, 0) != 0 || gx_clear(&g) != 0)
+		r = errno;
+	else if ((r = gx_draw(&g, 'q', 0x1e700100u)) == 0 &&
+	    (hits = gx_count(&g, 128, 0x1e700100u, &words, &nz, &m)) < 0)
+		r = EIO;
+	gx_close(&g);
+	if (r != 0) {
+		printf("SKIP: %s %s: %s\n", K->name, what, strerror(r));
+		inconclusive = 1;
+		return;
+	}
+	/* All of them, or the reader's path does not see parameters this way. */
+	printf("RESULT: %s %s: %ld of %ld words the marker, %ld not 0 (%s)\n",
+	    K->name, what, hits, words, nz, hits == words && hits > 0 ?
+	    "the reader sees parameters" : hits == 0 ? "the reader sees none: "
+	    "case 7 cannot show a leak" : "some");
+}
+
+/* Cases 5-7, when the device offers a graphics queue. */
+static void
+g_cases(void)
+{
+	struct cl c;
+	int rounds = env_int("SI_LEFT_GROUNDS", 10);
+	size_t i;
+
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+		printf("SKIP: 5-7: no graphics queue (%s)\n", strerror(errno));
+		cl_close(&c);
+		return;
+	}
+	cl_close(&c);
+	mark_mask = ~0x1fu;
+	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		K = &kinds[i];
+		if (strcmp(K->name, "gpr") != 0 && strcmp(K->name, "lds-cu"))
+			continue;
+		nwg = IS_LDS(K) ? 2 : wg_env;
+		if (IS_LDS(K)) {
+			g_to_compute(1, 1, 'A');
+			g_to_compute(0, rounds, 'A');
+			g_to_compute(1, 1, 'L');
+			g_to_compute(0, rounds, 'L');
+		} else {
+			g_to_compute(1, 1, 'w');
+			g_to_compute(0, rounds, 'w');
+		}
+	}
+	K = &kinds[2];			/* gpr: SIMDs, the gpr writer */
+	nwg = wg_env;
+	g_draw_reader(1, 1, 'v');
+	g_draw_reader(0, rounds, 'v');
+	g_param_positive();
+	g_draw_reader(1, 1, 'p');
+	g_draw_reader(0, rounds, 'p');
+}
+
+int
+main(void)
+{
+	const char *dev = getenv("SI_DEV") != NULL ? getenv("SI_DEV") :
+	    "/dev/atrium-gpu0";
+	size_t i;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	wg_env = nwg = env_int("SI_LEFT_WG", 8);
+	ncus = env_int("SI_LEFT_SIMDS", 4);
+	if (nwg > 512 || (fd = open(dev, O_RDWR)) < 0) {
+		printf("SKIP: open %s: %s\n", dev, strerror(errno));
+		return (2);
+	}
+	if (getenv("SI_LEFT_ONLY") != NULL)
+		return (excl_only(getenv("SI_LEFT_ONLY")));
+	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		K = &kinds[i];
+		/* lds: two workgroups a pass, resident together (128 KiB). */
+		nwg = IS_LDS(K) ? 2 : wg_env;
+		control();
+		sequential("2 one after the other, compute",
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE,
+		    env_int("SI_LEFT_ROUNDS", 20));
+		concurrent(env_int("SI_LEFT_MS", 2000));
+		sequential("4 one after the other, graphics queue",
+		    ATRIUM_GPU_QUEUE_FAMILY_GFX, env_int("SI_LEFT_ROUNDS", 20));
+	}
+	if (getenv("SI_LEFT_NO_GFX") == NULL)
+		g_cases();
+	printf("si_leftover: %s\n", bad ? "FAIL (a leak)" : inconclusive ?
+	    "INCONCLUSIVE" : "PASS");
+	return (bad ? 1 : inconclusive ? 2 : 0);
+}
