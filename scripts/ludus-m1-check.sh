@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 21
+gate_begin ludus-m1 22
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -102,6 +102,14 @@ ran "what particles cover is bounded whatever their count and sizes, and a devic
     what_particles_cover_is_bounded_whatever_their_count_and_sizes
     particles_far_too_large_are_drawn_within_the_bound_as_the_reference_draws_them
     a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it"
+ran "a game's own surface stage is admitted only within its interface, and a ball drawn by a toon stage is the stage written again" "
+    the_smallest_stage_is_admitted_and_its_own_numbers_are_read_by_constant_indices
+    a_stage_that_is_not_a_module_is_refused
+    a_stage_that_could_run_without_end_is_refused
+    a_stage_that_reaches_past_its_interface_is_refused
+    a_stage_with_an_instruction_outside_the_list_is_refused
+    a_model_is_drawn_by_a_stage_from_the_titles_store_if_the_stage_is_admitted
+    a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

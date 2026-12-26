@@ -405,6 +405,11 @@ fn run() -> Result<(), String> {
         println!("waver 1");
     }
 
+    // What the level has drawn by a stage of the title's own.
+    if !index.looks.is_empty() {
+        println!("looks {}", index.looks.len());
+    }
+
     // The fountain, where the level has one, sprays from the first step on.
     let fountain = game.named("fountain").and_then(|e| game.transform(e));
     if let Some(basin) = fountain {

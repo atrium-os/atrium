@@ -611,3 +611,30 @@ fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
     assert!(differ > 150, "the fountain changed {differ} pixels of the last frame");
     println!("the fountain: {} emitters sent, {moved} bytes a step, {differ} pixels of the last frame", count("sprays"));
 }
+
+#[test]
+fn the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte() {
+    let dir = Dir::new("toon");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "toon", &["--toon"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let toon = play(&dir.0, &bundle, "toon", "");
+    let count = |name: &str| *toon.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!(count("looks"), 1);
+    assert!(!plain.counts.contains_key("looks"));
+    // The same play: the stage and its numbers went with the level, and
+    // no step sends anything the plain yard does not.
+    assert_eq!(toon.at["ball"], plain.at["ball"]);
+    for same in ["placements", "commits", "shown", "move-bytes"] {
+        assert_eq!(count(same), plain.counts[same], "{same}");
+    }
+    let more = count("level-bytes") - plain.counts["level-bytes"];
+    assert!((1..400).contains(&more), "the look put {more} bytes on the channel");
+    // The ball, and nothing but a ball's worth of the picture, differs.
+    let differ = toon.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    let all = toon.frame.2.len();
+    assert!(differ > 100 && differ < all / 20, "the stage changed {differ} of {all} pixels of the last frame");
+    println!("the toon ball: {more} bytes with the level, {differ} of {all} pixels of the last frame");
+}

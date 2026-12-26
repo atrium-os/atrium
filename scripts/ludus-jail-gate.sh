@@ -1448,7 +1448,7 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
                 HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
                 timeout "$fixture_seconds" /usr/local/bin/portcullis launch "$fix" </dev/null >"$output/fixture-$name.txt" 2>&1 3>&- || fix_rc=$?
             echo "LUDUS_GATE fixture-$name: exit $fix_rc, $(grep -c '' "$output/fixture-$name.txt") lines"
-            grep -E '^(adapter:|test result:|test .* (ok|FAILED)$|fountain aged|cloud:|sprayed-us)|panicked at' "$output/fixture-$name.txt" |
+            grep -E '^(adapter:|test result:|test .* (ok|FAILED)$|fountain aged|cloud:|sprayed-us|a batch of|10,000 crates)|panicked at' "$output/fixture-$name.txt" |
                 sort -u | head -60 | sed "s/^/LUDUS_GATE fixture-$name /"
             check "the renderer's $name tests pass on the GPU in a jail" "0 $tests 0 1" \
                 "$fix_rc $(sed -n 's/^test result: ok\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' "$output/fixture-$name.txt" | head -1) $(grep -c '^adapter: atrium-vk-icd (amd:' "$output/fixture-$name.txt" | awk '{ print ($1 >= 1) + 0 }')"
