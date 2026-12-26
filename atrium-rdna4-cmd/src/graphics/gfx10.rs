@@ -42,6 +42,15 @@ impl RenderPassBuilder {
         self
     }
 
+    /// GFX10.3 primitive batch binning, as radv runs gfx1036: binning
+    /// allowed, 128x64 bins, one context and one persistent state a bin
+    /// (higher hangs GFX10+, radv says), so no batch breaks on state
+    /// changes. Off: binning disabled on the new scan converter.
+    pub fn set_gfx10_binning(&mut self, on: bool) -> &mut Self {
+        self.gfx10_binning = on;
+        self
+    }
+
     /// Whether this builder emits GFX10.3 state.
     pub fn is_gfx10(&self) -> bool {
         self.gfx10
@@ -105,7 +114,9 @@ impl RenderPassBuilder {
             r::VGT_TESS_DISTRIBUTION,
             12 | 30 << 8 | 24 << 16 | 24 << 24 | 6 << 29,
         );
-        g.reg(r::PA_SC_BINNER_CNTL_1, 15 | 1023 << 16);
+        // MAX_ALLOC_COUNT is radv's pbb_max_alloc_count - 1 (gfx1036's 256
+        // parameter-cache lines / 3) when binning; MAX_PRIM_PER_BATCH 1023.
+        g.reg(r::PA_SC_BINNER_CNTL_1, if self.gfx10_binning { 84 } else { 15 } | 1023 << 16);
         g.reg(r::PA_SC_NGG_MODE_CNTL, 512);
         g.reg(r::VGT_VERTEX_REUSE_BLOCK_CNTL, 14);
         g.reg(r::GE_MIN_VTX_INDX, 0);
@@ -306,9 +317,21 @@ impl RenderPassBuilder {
         g.reg(r::PA_SC_LINE_CNTL, 0);
         g.reg(r::PA_SU_LINE_CNTL, 8);
         g.reg(r::PA_SC_CLIPRECT_RULE, 0xffff);
+        // Binning on: BINNING_ALLOWED, BIN_SIZE_X_EXTEND 2 (128),
+        // BIN_SIZE_Y_EXTEND 1 (64), one state of each kind a bin,
+        // DISABLE_START_OF_PRIM, FPOVS 63, OPTIMAL_BIN_SELECTION,
+        // FLUSH_ON_BINNING_TRANSITION: 0x19fc00a0, radv's word on gfx1036
+        // (its drm-shim capture). radv_gfx10_compute_bin_size gives 128x64
+        // for every single-sample colour and depth target there: its tag
+        // budgets with one RB never exceed the 128x64 floor.
         // Binning off: DISABLE_BINNING_USE_NEW_SC, DISABLE_START_OF_PRIM,
         // FPOVS 63, OPTIMAL_BIN_SELECTION (radv_get_disabled_binning_state).
-        g.reg(r::PA_SC_BINNER_CNTL_0, 2 | 1 << 18 | 63 << 19 | 1 << 27);
+        let binner = if self.gfx10_binning {
+            2 << 4 | 1 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28
+        } else {
+            2 | 1 << 18 | 63 << 19 | 1 << 27
+        };
+        g.reg(r::PA_SC_BINNER_CNTL_0, binner);
         let any_active_color = desc
             .color_attachments
             .iter()
@@ -847,6 +870,15 @@ mod tests {
         assert_eq!(regs[&r::PA_SC_WINDOW_SCISSOR_TL], 1 << 31);
         assert_eq!(regs[&(r::PA_SC_WINDOW_SCISSOR_TL + 4)], 8 | 8 << 16);
         assert_eq!(regs[&r::PA_SC_BINNER_CNTL_0], 2 | 1 << 18 | 63 << 19 | 1 << 27);
+        assert_eq!(regs[&r::PA_SC_BINNER_CNTL_1], 15 | 1023 << 16);
+        // Binning on: radv's gfx1036 words.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true).set_gfx10_binning(true);
+        b.begin_render_pass(&pass(8, 8)).unwrap();
+        b.end_render_pass().unwrap();
+        let (on, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(on[&r::PA_SC_BINNER_CNTL_0], 0x19fc_00a0);
+        assert_eq!(on[&r::PA_SC_BINNER_CNTL_1], 84 | 1023 << 16);
         assert_eq!(regs[&r::VGT_PRIMITIVE_TYPE], 4);
         assert!(ops.contains(&op::DRAW_INDEX_AUTO));
         // Nothing lands in a GFX12-only register: the GFX12 PS export

@@ -1586,6 +1586,14 @@ radv's time at every point, 64² with 16384 triangles included (2013 vs
 Each half alone gains nothing: RB+ needs both a 16-bit export and a
 tiled target, and with them the SX's blend bypass is worth another 1.5x.
 What remains is about binning (radv's own `nobinning` costs 8%).
+Primitive batch binning is on by default (branch `rdna2-binning`;
+`ATRIUM_RDNA2_BINNING=0` turns it off): `PA_SC_BINNER_CNTL_0` 0x19fc00a0,
+radv's word in its gfx1036 capture (binning allowed, 128x64 bins, one
+context and one persistent state a bin, so no batch breaks on state
+changes), and `PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT` 84 (256 parameter-cache
+lines / 3, less one). radv's `radv_gfx10_compute_bin_size` gives 128x64 for
+every single-sample target on gfx1036 (one RB: its tag budgets stay under
+that floor), so the word does not depend on the attachments.
 Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
 `V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
 them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and

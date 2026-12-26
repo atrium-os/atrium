@@ -1137,8 +1137,16 @@ mod hw {
         eprintln!("{line}");
     }
 
+    /// gfx1036 primitive batch binning as radv runs it (128x64 bins).
+    /// `ATRIUM_RDNA2_BINNING=0` turns it off, for timing.
+    fn rdna2_binning_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_gfx10(target::is_gfx10());
+        b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())
