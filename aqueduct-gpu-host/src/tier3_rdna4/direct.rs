@@ -1148,9 +1148,30 @@ mod hw {
         *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
     }
 
+    /// gfx1036 depth-test diagnostics, off by default:
+    /// `ATRIUM_RDNA2_DB_OVERRIDE=<u32>` is every pass's `DB_RENDER_OVERRIDE`
+    /// (0x2a forces HiZ and HiS off), `ATRIUM_RDNA2_LATE_Z=1` makes every
+    /// draw `LATE_Z`. A jailed executor gets no environment, so there both
+    /// are off.
+    fn rdna2_db_tests() -> (u32, bool) {
+        static TESTS: OnceLock<(u32, bool)> = OnceLock::new();
+        *TESTS.get_or_init(|| {
+            let over = parse_u32_env("ATRIUM_RDNA2_DB_OVERRIDE").unwrap_or(0);
+            let late = std::env::var("ATRIUM_RDNA2_LATE_Z").is_ok_and(|v| v == "1");
+            if over != 0 || late {
+                log::warn!("depth tests: DB_RENDER_OVERRIDE {over:#x}, late Z {late} (a diagnostic)");
+            }
+            (over, late)
+        })
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_gfx10(target::is_gfx10());
         b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
+        if target::is_gfx10() {
+            let (over, late) = rdna2_db_tests();
+            b.set_gfx10_db_tests(over, late);
+        }
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())

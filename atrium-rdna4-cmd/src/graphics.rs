@@ -1709,6 +1709,10 @@ pub struct RenderPassBuilder {
     gfx10: bool,
     /// GFX10.3 primitive batch binning (`set_gfx10_binning`).
     gfx10_binning: bool,
+    /// GFX10.3 `DB_RENDER_OVERRIDE` and late Z for every draw
+    /// (`set_gfx10_db_tests`).
+    gfx10_db_render_override: u32,
+    gfx10_late_z: bool,
     /// GFX10.3 packs each face's reference, compare mask and write mask
     /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
     /// dynamic update of one field rewrites the others unchanged.
@@ -1785,6 +1789,8 @@ impl RenderPassBuilder {
             last_depth_clamp_zero_one: false,
             gfx10: false,
             gfx10_binning: false,
+            gfx10_db_render_override: 0,
+            gfx10_late_z: false,
             gfx10_stencil: [[0; 3]; 2],
             next_depth_htile: None,
             depth_htile_bound: false,
