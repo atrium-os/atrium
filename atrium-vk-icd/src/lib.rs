@@ -10432,19 +10432,21 @@ pub unsafe extern "C" fn vkMapMemory(
         let Some(end) = end.filter(|&end| offset < end && end <= len) else {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
-        if matches!(mem.mapping, HostMapping::Mapped(_)) { return VK_ERROR_INITIALIZATION_FAILED; }
+        if matches!(mem.mapping, HostMapping::Mapped(_)) { return VK_ERROR_MEMORY_MAP_FAILED; }
         (end, matches!(mem.mapping, HostMapping::PendingUnmap(_)))
     };
     // Direct: the app's pointer is into the executor's BO; nothing to pull.
     // One attempt at a time, so two racing maps of one memory end with one
     // mapping: the second finds it mapped and is refused.
+    // The lock covers only this attempt; the copy path below runs without it.
     static DIRECT_MAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _direct_guard = direct_map_enabled().then(|| DIRECT_MAP_LOCK.lock().unwrap_or_else(|p| p.into_inner()));
+    if direct_map_enabled() {
+    let _direct_guard = DIRECT_MAP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let want_direct = {
         let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
         let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
         if matches!(mem.mapping, HostMapping::Mapped(_)) { return VK_ERROR_MEMORY_MAP_FAILED; }
-        if mem.direct.is_none() && direct_map_enabled() && matches!(mem.mapping, HostMapping::Fresh) {
+        if mem.direct.is_none() && matches!(mem.mapping, HostMapping::Fresh) {
             mem.region_id.map(|r| (r, mem.size))
         } else {
             None
@@ -10463,6 +10465,7 @@ pub unsafe extern "C" fn vkMapMemory(
             *pp_data = unsafe { d.ptr.add(offset as usize) }.cast();
             return VK_SUCCESS;
         }
+    }
     }
     // A void unmap may have encountered a transport error. Preserve those
     // bytes before the invalidate below can replace them with older data.
