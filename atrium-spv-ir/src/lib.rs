@@ -1781,8 +1781,9 @@ pub struct ImageSlot {
 /// set 0 and its slot (the place of its `(set, binding)` in sorted order),
 /// and the host fills each slot from the `(set, binding)` it names. A
 /// descriptor array with images in more than one set has no such layout
-/// and is refused. Modules with no fragment entry point are left alone
-/// (`OneSet(0)`).
+/// and is refused, and so is a module with images in several sets that
+/// holds another stage's entry point beside the fragment one. Modules with
+/// no fragment entry point are left alone (`OneSet(0)`).
 pub fn assign_cpu_image_slots(module: &mut Module) -> Result<ImageSlots, String> {
     if !module.entry_points.iter().any(|e| e.stage == ShaderStage::Fragment) {
         return Ok(ImageSlots::OneSet(0));
@@ -1809,6 +1810,11 @@ pub fn assign_cpu_image_slots(module: &mut Module) -> Result<ImageSlots, String>
     }
     if indexed {
         return Err("a descriptor array of images beside images of another set".into());
+    }
+    // The rewrite covers every function, and the host fills only the
+    // fragment table by these slots.
+    if module.entry_points.iter().any(|e| e.stage != ShaderStage::Fragment) {
+        return Err("images of several sets in a module with more than the fragment stage".into());
     }
     let slots: Vec<ImageSlot> = keys.iter().zip(0u32..)
         .map(|(&(set, binding), slot)| ImageSlot { set, binding, slot })
@@ -2398,7 +2404,11 @@ pub struct Varying {
 /// u64 size }` entries (compute `out_buffer` loses its single-binding
 /// direct-pointer mode), and generated code checks each SSBO access
 /// against `size`.
-pub const TIER2_SHADER_ABI_VERSION: u32 = 5;
+///
+/// v6: a fragment stage's images in several descriptor sets read the
+/// table slots `assign_cpu_image_slots` gives them, which the host fills
+/// by the same pass; a v5 blob reads slot = binding.
+pub const TIER2_SHADER_ABI_VERSION: u32 = 6;
 //
 // History:
 //   v1 -- original tier-2 ABI (Arc 1-149).
@@ -3139,6 +3149,19 @@ mod tests {
             set: 1, binding: 0, array_index: index, non_uniform: false,
         }]);
         assert!(assign_cpu_image_slots(&mut arr).is_err());
+        // Several sets beside another stage's entry point are refused;
+        // one set there keeps its bindings.
+        let mut both = fragment_with_images(vec![h(0, 1), h(1, 1)]);
+        both.entry_points.push(EntryPoint {
+            stage: ShaderStage::Vertex, function_index: 0, name: "vs".into(),
+        });
+        assert!(assign_cpu_image_slots(&mut both).is_err());
+        assert_eq!(image_keys(&both), vec![(0, 1), (1, 1)]);
+        let mut both_one = fragment_with_images(vec![h(1, 1), h(1, 0)]);
+        both_one.entry_points.push(EntryPoint {
+            stage: ShaderStage::Vertex, function_index: 0, name: "vs".into(),
+        });
+        assert_eq!(assign_cpu_image_slots(&mut both_one), Ok(ImageSlots::OneSet(1)));
         // A vertex stage is left alone.
         let mut vs = fragment_with_images(vec![h(0, 1), h(1, 1)]);
         vs.entry_points[0].stage = ShaderStage::Vertex;

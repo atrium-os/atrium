@@ -748,7 +748,11 @@ arrays included). When they span several sets, the compiler runs
 only; the rdna4 path is not touched): each distinct `(set, binding)`
 gets slot k, its place in sorted order, and its handles are rewritten to
 set 0, binding k. A descriptor array beside an image of another set has
-no such layout and the module is refused. The daemon keeps bound images
+no such layout and the module is refused, and so is a module with images
+in several sets that holds another stage's entry point beside the
+fragment one (the vertex table is still filled by binding). Compiled
+blobs carry ABI v6 (`TIER2_SHADER_ABI_VERSION`), so a cached v5 blob,
+which reads slot = binding, is never used against remapped slots. The daemon keeps bound images
 by `(set, binding)` (binding a set replaces only that set's), runs the
 same pass on the shader's own SPIR-V (`Tier2Registry::fs_image_slots`)
 and fills slot k from the image the slot names, a zero texel where
