@@ -852,6 +852,13 @@ queues already had for an engine reset, and the front-end fails those with
 EIO (`rdna2_fe_q_state`, `QState::landed`). The queues take new work at
 once. A queue whose HQD will not take after the reset is the only one lost.
 
+`rdna2_recover` runs only from the front-end's service task (`fe_task`),
+with a service pass (`rdna2_rs_fe_service`) before it and another straight
+after it. That second pass retires every registered queue, so the work a
+reset dropped is failed before any later reset can happen. A dead range
+must never be what keeps dropped work from reading done across two resets
+on its own: calling `rdna2_recover` from anywhere else breaks that.
+
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway
 through a register sequence while GC goes down. The reset runs on the
