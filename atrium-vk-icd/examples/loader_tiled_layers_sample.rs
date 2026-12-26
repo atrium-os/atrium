@@ -5,15 +5,16 @@
 //! swizzle XORs the layer into the address: a layer reached by moving the
 //! address, and not by naming it to the GPU, reads another layer's texels.
 //!
-//! An RGBA8 image 128x128, 3 mips, 6 layers, cube compatible. Texel (x, y)
+//! An RGBA8 image 128x128, 3 mips, 7 layers, cube compatible. Texel (x, y)
 //! of mip m, layer l holds `(x, y, l << 4 | m, 255)` (a buffer copy per
 //! subresource). An 8x8 RGBA8 target samples it with a nearest sampler at
 //! `(i + 0.3) / 8` across and down (away from texel edges), at an explicit
 //! LOD, and each of its 64 pixels must be the texel there exactly:
-//!   - a 2D-array view of all layers, at every (layer, mip): 18 checks;
+//!   - a 2D-array view of all layers, at every (layer, mip): 21 checks;
 //!   - a 2D-array view of layers 2..5, at its layers 0 and 2: layers 2 and 4;
 //!   - a 2D view of layer 4, and one of layer 5's mips 1..3 (LOD 0 is mip 1);
-//!   - a cube view, each face at each mip (the face's texel at (s, t)).
+//!   - cube views of layers 0..6 and 1..7 (BASE_ARRAY counts layers, not
+//!     cubes), each face at each mip (the face's texel at (s, t)).
 //! Then layer 3's mip 1 and layers 0..2's mip 2 are cleared to (17, 34, 51,
 //! 255), and a pass through a view of layer 1's mip 0 and one of layer 4's
 //! mip 2 each draws a full-screen (200, 100, 50, 255); the 2D-array view at
@@ -28,7 +29,7 @@ use rspirv::spirv::{
 
 const W: u32 = 128;
 const MIPS: u32 = 3;
-const LAYERS: u32 = 6;
+const LAYERS: u32 = 7;
 const T: u32 = 8;
 const CLEARED: [u8; 4] = [17, 34, 51, 255];
 const DRAWN: [u8; 4] = [200, 100, 50, 255];
@@ -477,8 +478,8 @@ fn main() -> std::process::ExitCode {
         .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
     let dsl = unsafe { dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
         .expect("set layout");
-    let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 8 }];
-    let dpool = unsafe { dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(8).pool_sizes(&sizes), None) }
+    let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 16 }];
+    let dpool = unsafe { dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(16).pool_sizes(&sizes), None) }
         .expect("descriptor pool");
     let dsls = [dsl];
     let set_for = |v: vk::ImageView| unsafe {
@@ -653,13 +654,17 @@ fn main() -> std::process::ExitCode {
             texel(at(px, level(m)), at(py, level(m)), 5, m)
         });
     }
-    let cube = set_for(view(tex, vk::ImageViewType::CUBE, (0, MIPS), (0, 6)));
-    for f in 0..6 {
-        for m in 0..MIPS {
-            let r = face_rows(f);
-            let pc = [[r[0][0], r[0][1], r[0][2], m as f32], [r[1][0], r[1][1], r[1][2], 0.0], [r[2][0], r[2][1], r[2][2], 0.0]];
-            let got = sample(Kind::Cube, cube, pc);
-            check(&format!("cube face {f} mip {m}"), &got, &|px, py| texel(at(px, level(m)), at(py, level(m)), f, m));
+    for base in [0u32, 1] {
+        let cube = set_for(view(tex, vk::ImageViewType::CUBE, (0, MIPS), (base, 6)));
+        for f in 0..6 {
+            for m in 0..MIPS {
+                let r = face_rows(f);
+                let pc = [[r[0][0], r[0][1], r[0][2], m as f32], [r[1][0], r[1][1], r[1][2], 0.0], [r[2][0], r[2][1], r[2][2], 0.0]];
+                let got = sample(Kind::Cube, cube, pc);
+                check(&format!("cube from layer {base}, face {f} mip {m}"), &got, &|px, py| {
+                    texel(at(px, level(m)), at(py, level(m)), base + f, m)
+                });
+            }
         }
     }
 

@@ -1685,11 +1685,13 @@ layer is the image's base with the layer named, as radv makes them.
 `DirectTarget::layer_view` gives that for the copy, readback and clear
 kernels and the blit (a 2D-array descriptor from `BASE_ARRAY` to the last
 layer, read by the kernel's 2D access); a sampled view names its layers
-the same way (a cube only from a multiple of 6; other cube bases are
-refused by name); a colour target into layer `l` is the image's base with
+the same way (a cube from any layer: `BASE_ARRAY` counts layers); a
+colour target into layer `l` is the image's base with
 `CB_COLOR*_VIEW.SLICE_START`/`SLICE_MAX` `l` and
 `CB_COLOR*_ATTRIB3.MIP0_DEPTH` the last layer, as
-`ac_init_gfx10_cb_surface` sets them. `ClearColorImage` of a layered tiled
+`ac_init_gfx10_cb_surface` sets them (`SLICE_MAX` is that layer too: the
+driver offers no geometry shaders or `shaderOutputLayer`, so no shader picks
+another, and a multiview pass draws each view's layer apart). `ClearColorImage` of a layered tiled
 image clears each subresource through its own view. A resolve into one is
 refused (gfx1036 has no MSAA). `loader_tiled_layers_sample` samples every
 layer and mip through 2D, 2D-array and cube views after an upload,

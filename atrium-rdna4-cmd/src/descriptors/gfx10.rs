@@ -190,11 +190,11 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         }
         ImageViewType::Tex2DArray => TYPE_2D_ARRAY,
         ImageViewType::Cube => {
-            if p.array_layers < 6
-                || p.array_layers % 6 != 0
-                || p.array_layers.saturating_sub(p.base_array_layer) < 6
-            {
-                return Err("Cube view requires array_layers >= 6, array_layers % 6 == 0, and array_layers - base_array_layer >= 6");
+            // `array_layers` is the view's end: BASE_ARRAY counts layers, so
+            // the cubes may start at any layer.
+            let faces = p.array_layers.saturating_sub(p.base_array_layer);
+            if faces < 6 || faces % 6 != 0 {
+                return Err("Cube view requires array_layers - base_array_layer to be a non-zero multiple of 6");
             }
             TYPE_CUBE
         }
@@ -528,6 +528,12 @@ mod tests {
         assert_eq!((d[4] & 0x1fff, d[4] >> 16 & 0x1fff), (4, 4), "DEPTH (last layer), BASE_ARRAY");
         assert!(build_image_descriptor_gfx10(&ImageDescParams { byte_size: Some(4 * 65_536), ..arr }).is_err());
         assert!(build_image_descriptor_gfx10(&ImageDescParams { byte_size: None, ..arr }).is_err());
+        // A cube from layer 1 of 7: BASE_ARRAY 1, DEPTH 6.
+        let d = build_image_descriptor_gfx10(&ImageDescParams {
+            view_type: ImageViewType::Cube, array_layers: 7, base_array_layer: 1, byte_size: Some(7 * 262_144), ..base
+        })
+        .unwrap();
+        assert_eq!((d[3] >> 28, d[4] & 0x1fff, d[4] >> 16 & 0x1fff), (TYPE_CUBE, 6, 1));
         // The GFX12 builder refuses the gfx10 colour swizzle.
         assert!(super::super::build_image_descriptor(&base).is_err());
     }

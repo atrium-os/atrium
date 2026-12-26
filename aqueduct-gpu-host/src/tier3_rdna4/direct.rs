@@ -4309,12 +4309,9 @@ mod hw {
                         .ok_or_else(|| format!("image view {id} layers past the image's {}", t.array_layers))?;
                     let view_type = match view.view_type {
                         WireImageViewType::Tex2D | WireImageViewType::Tex2DArray => ImageViewType::Tex2DArray,
-                        WireImageViewType::Cube if view.base_array_layer % 6 == 0 => ImageViewType::Cube,
-                        _ => {
-                            return Err(format!(
-                                "image view {id} of a layered tiled image must be 2D, 2D array, or a cube from a multiple of 6"
-                            ))
-                        }
+                        // BASE_ARRAY counts layers: a cube may start at any.
+                        WireImageViewType::Cube => ImageViewType::Cube,
+                        _ => return Err(format!("image view {id} of a layered tiled image must be 2D, 2D array or cube")),
                     };
                     (t.gpu_va(), view_type, end, view.base_array_layer, t.layout.total_bytes)
                 } else {
@@ -6148,7 +6145,11 @@ mod hw {
                     let (att_va, att_w, att_h, mip_pitch) = if t.tiled_64kb && (t.mip_levels > 1 || t.array_layers > 1) {
                         // A tiled image's mips and layers: the CB takes the
                         // image's address, mip 0's extent and the counts,
-                        // and places the level and layer itself.
+                        // and places the level and layer itself. SLICE_MAX is
+                        // the layer too: no shader can choose another (the
+                        // driver offers no geometry shaders or
+                        // shaderOutputLayer), and a multiview pass draws
+                        // each view's layer apart.
                         if layer >= t.array_layers {
                             return Err(format!("colour attachment {} layer {layer} is past its {}", cid.raw(), t.array_layers));
                         }
