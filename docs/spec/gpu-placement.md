@@ -305,8 +305,22 @@ an app at install:
   vertex layouts; recorded by playing it, as Steam's Fossilize caches are)
   so the compile covers whole pipelines, not shaders alone.
 - **Where it goes:** the same on-disk cache the executor uses (§6.3), keyed
-  by GPU model, compiler version and pipeline. It is derived data in the
-  app's own volume, so removing the app removes it.
+  by GPU model, compiler version and pipeline.
+- **Who can write it.** The cache holds machine code the GPU runs, so the
+  app must never be able to write it: an app that could would plant its own
+  ISA and have its executor load it as if our compiler had made it. The
+  cache is a directory portcullisd makes for the app in the app's key group
+  (as for any service's per-app data), owned by the executor's uid, mode
+  0700, and not mounted into the app's jail at all. Only the app's executor
+  and Opifex's compile jail write it; removing the app removes it. An entry
+  names the hash of the SPIR-V and pipeline state it was compiled from and
+  the compiler version; the executor loads an entry only under the key it
+  computed itself from what the app sent, and refuses one whose header does
+  not match its key.
+- **Never shared between apps.** Each app has its own cache, even for the
+  same shader, so one app can never fill an entry another app loads. (A
+  shared, system-compiled cache for system components would be written
+  only by Opifex and read-only to every executor; not proposed now.)
 - **How:** in the background, on Laminar's background class, never on
   battery or under `powersave`; the app's first run does not wait for it.
 
