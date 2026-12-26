@@ -126,8 +126,16 @@ fn present<D: Device>(
         Ok(None) | Err(_) => return Ok(()),
     };
     let began = Instant::now();
+    let unshown = renderer.unshown();
     let frame = match renderer.render(&snapshot) {
-        Ok(frame) => frame,
+        Ok(frame) => {
+            if unshown == 0 && renderer.unshown() > 0 {
+                eprintln!(
+                    "ludus-worker: this device cannot sample its colour target: frames are shown without their particles"
+                );
+            }
+            frame
+        }
         Err(Error::Device(what)) => return Err(io::Error::other(what)),
         Err(Error::Unsupported(_) | Error::Invalid(_)) => return Ok(()),
     };

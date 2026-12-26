@@ -292,7 +292,8 @@ pub fn shaded_at(
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let (right, up, forward) = crate::facing(c);
-    let sprays: Vec<_> = snapshot.emitters.iter().map(|e| (e, e.params.drawn(c))).collect();
+    let sprays: Vec<_> =
+        snapshot.emitters.iter().zip(crate::sprayed(snapshot.emitters.iter().map(|e| &e.params), c)).collect();
     Ok((0..width * height)
         .map(|pixel| {
             let u = ((pixel % width) as f32 + 0.5) / width as f32;
@@ -604,7 +605,7 @@ mod tests {
                 spread: 0.0,
                 speed: [0.0; 2],
                 gravity: [0.0; 3],
-                size: [1.0; 2],
+                size: [0.6; 2],
                 colour: [[0.2, 0.0, 0.0, 0.4]; 2],
                 texture: 0,
                 blend,
@@ -620,8 +621,8 @@ mod tests {
     fn particles_join_the_colour_behind_them_where_nothing_is_nearer() {
         // The quad fills the left half of the picture with 0.5 under an
         // environment of one. A particle half a metre in front of it at
-        // x = -1 is 1.5 m from the eye, so on the picture it is the
-        // square from -1 to -1/3 across and a third either side of the
+        // x = -1 is 1.5 m from the eye and 0.6 m across, so on the picture
+        // it is the square a fifth either side of -2/3 across and of the
         // middle line.
         const SIDE: usize = 300;
         let at = |image: &[[f32; 4]], x: f32, y: f32| {
@@ -658,10 +659,13 @@ mod tests {
         close(at(&image, -0.6, 0.0), [0.08 + once * 0.6, 0.3 * 0.6, 0.3 * 0.6], "over, twice");
         // A soft one is all there at its centre and nearly gone at its edge.
         let image = shade(vec![still([-1., 0., 0.5], crate::BLEND_ADD, true)]);
-        let (middle, edge) = (at(&image, -0.667, 0.0)[0] - 0.5, at(&image, -0.36, 0.0)[0] - 0.5);
+        let (middle, edge) = (at(&image, -0.667, 0.0)[0] - 0.5, at(&image, -0.49, 0.0)[0] - 0.5);
         assert!((middle - 0.08).abs() < 1e-3, "a soft particle's middle adds {middle}");
-        // 0.92 of the way out: 1 - 0.92^2 of it is left.
-        assert!((edge - 0.08 * (1.0 - 0.92f32 * 0.92)).abs() < 3e-3, "a soft particle's edge adds {edge}");
+        // The pixel at -0.49 has its middle at column 76.5 of 300, which
+        // is 0.8833 of the way out: 1 - 0.8833^2 of it is left.
+        let out = ((76.5f32 / 150. - 1.) + 2. / 3.) / 0.2;
+        assert!((out - 0.8833).abs() < 1e-3);
+        assert!((edge - 0.08 * (1.0 - out * out)).abs() < 1e-3, "a soft particle's edge adds {edge}");
     }
 
     #[test]

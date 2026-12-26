@@ -220,6 +220,8 @@ pub struct Renderer<D: Device> {
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
     frame: u64,
     readback: Readback,
+    /// Frames shown without their particles: see [`Renderer::unshown`].
+    unshown: u64,
     /// For a measurement: frames in a block, and how long each `render`
     /// took in microseconds, by what it read back (check, then shown).
     compare: Option<(u64, [Vec<u64>; 2])>,
@@ -742,6 +744,7 @@ impl<D: Device> Renderer<D> {
             textures: HashMap::new(),
             frame: 0,
             readback: Readback::Check,
+            unshown: 0,
             compare: None,
         })
     }
@@ -796,6 +799,14 @@ impl<D: Device> Renderer<D> {
     /// See [`Device::parts`].
     pub fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         self.device.parts()
+    }
+
+    /// How many frames had particles and were shown without them: a device
+    /// that cannot sample its colour target cannot show what was blended
+    /// into it, so a frame read back as shown is the scene's without its
+    /// particles there. A frame read back for a check has them.
+    pub fn unshown(&self) -> u64 {
+        self.unshown
     }
 
     /// The pipelines and meshes particles are drawn with, made once.
@@ -858,6 +869,10 @@ impl<D: Device> Renderer<D> {
         if snapshot.emitters.is_empty() {
             return Ok(draws);
         }
+        if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+            self.unshown = self.unshown.saturating_add(1);
+            return Ok(draws);
+        }
         let (add, over, square) = {
             let sprays = self.sprays()?;
             (sprays.add, sprays.over, sprays.square)
@@ -869,8 +884,8 @@ impl<D: Device> Renderer<D> {
             c if c == k => 1.,
             _ => 0.,
         }));
-        for emitter in &snapshot.emitters {
-            let particles = emitter.params.drawn(&snapshot.camera);
+        let drawn = fresco_3d::sprayed(snapshot.emitters.iter().map(|e| &e.params), &snapshot.camera);
+        for (emitter, particles) in snapshot.emitters.iter().zip(drawn) {
             let ceiling = emitter.params.ceiling as usize;
             let count = u32::try_from(particles.len().min(ceiling)).map_err(|_| Error::Invalid("particles"))?;
             if count == 0 {
@@ -1380,6 +1395,115 @@ mod tests {
         fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>> {
             Err(Error::Unsupported(self.0))
         }
+    }
+
+    /// A device that draws nothing and cannot sample its colour target:
+    /// it notes how many draws each pass had and whether it showed. A
+    /// frame's scene pass is its last.
+    #[derive(Default)]
+    struct Unsampled {
+        passes: Vec<(usize, bool)>,
+        made: u32,
+    }
+    impl Device for Unsampled {
+        fn name(&self) -> String {
+            "unsampled".into()
+        }
+        fn extent(&self) -> (u32, u32) {
+            (2, 2)
+        }
+        fn create_buffer(&mut self, _: BufferUse, _: &[u8]) -> Result<BufferId> {
+            self.made += 1;
+            Ok(BufferId(self.made))
+        }
+        fn destroy_buffer(&mut self, _: BufferId) {}
+        fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId> {
+            if desc.show {
+                return Err(Error::Unsupported("sampling the colour target"));
+            }
+            self.made += 1;
+            Ok(PipelineId(self.made))
+        }
+        fn create_texture(&mut self, _: u32, _: u32, _: &[u8]) -> Result<TextureId> {
+            self.made += 1;
+            Ok(TextureId(self.made))
+        }
+        fn destroy_texture(&mut self, _: TextureId) {}
+        fn create_shadow_target(&mut self, _: u32) -> Result<TargetId> {
+            Ok(TargetId(1))
+        }
+        fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
+            self.passes.push((pass.draws.len(), pass.show.is_some()));
+            Ok(())
+        }
+        fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
+            Ok(vec![[0.; 4]; 4])
+        }
+        fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>> {
+            Ok(vec![[0; 2]; 4])
+        }
+    }
+
+    #[test]
+    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
+        let shaders = Shaders {
+            scene_vertex: &[],
+            scene_fragment: &[],
+            shadow_vertex: &[],
+            scene_rows_vertex: &[],
+            scene_rows_fragment: &[],
+            shadow_rows_vertex: &[],
+            scene_skin_vertex: &[],
+            shadow_skin_vertex: &[],
+            particle_vertex: &[],
+            particle_fragment: &[],
+            show_vertex: &[],
+            show_fragment: &[],
+        };
+        let snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: Vec::new(),
+            camera: PhysicalCameraParams {
+                origin: [0., 0., 3.],
+                lower_left: [-1., -1., 2.],
+                horizontal: [2., 0., 0.],
+                vertical: [0., 2., 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.5; 3] },
+            sun: None,
+            emitters: vec![fresco_3d::Emitter {
+                node: 7,
+                params: fresco_3d::EmitterParams {
+                    origin: [0.; 3],
+                    age: 0.5,
+                    rate: 4.0,
+                    lifetime: 1.0,
+                    direction: [0., 1., 0.],
+                    spread: 0.0,
+                    speed: [0.1; 2],
+                    gravity: [0.; 3],
+                    size: [0.2; 2],
+                    colour: [[1.; 4]; 2],
+                    texture: 0,
+                    blend: fresco_3d::BLEND_ADD,
+                    soft: false,
+                    seed: 1,
+                    ceiling: 4,
+                },
+                texture: None,
+            }],
+        };
+        let mut renderer = Renderer::new(Unsampled::default(), &shaders, 1024).unwrap();
+        // Read back for a check, the particles are drawn: one emitter, one draw.
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(1, false)), 0));
+        // Read back as shown, the frame is the scene's without them, and counted.
+        renderer.set_readback(Readback::Shown);
+        let frame = renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(0, false)), 1));
+        assert_eq!(frame.shown.len(), 16);
+        renderer.render(&Snapshot { emitters: Vec::new(), ..snapshot }).unwrap();
+        assert_eq!(renderer.unshown(), 1, "a frame without particles is not counted");
     }
 
     #[test]

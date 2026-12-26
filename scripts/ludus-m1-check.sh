@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 20
+gate_begin ludus-m1 21
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -98,6 +98,10 @@ ran "a fountain and its smoke are where the formula puts them, and seen as the r
     an_emitter_is_taken_charged_for_its_ceiling_and_moved_by_setting_it_again
     particles_join_the_colour_behind_them_where_nothing_is_nearer
     a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages"
+ran "what particles cover is bounded whatever their count and sizes, and a device that cannot show them shows the scene without them" "
+    what_particles_cover_is_bounded_whatever_their_count_and_sizes
+    particles_far_too_large_are_drawn_within_the_bound_as_the_reference_draws_them
+    a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

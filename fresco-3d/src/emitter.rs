@@ -11,6 +11,13 @@ use crate::PhysicalCameraParams;
 pub const MAX_EMITTER_PARTICLES: u32 = 4096;
 /// Particles every emitter of a scene together may have alive at once.
 pub const MAX_SCENE_PARTICLES: u32 = 1 << 16;
+/// The longest side a particle is drawn with, as a part of the longer edge
+/// of the view at the particle's depth.
+pub const MAX_PARTICLE_VIEW: f32 = 0.25;
+/// How much the particles of a scene together may cover in one frame, in
+/// views: what they cost a renderer to fill is bounded by this and the
+/// frame's size, whatever their count and sizes.
+pub const MAX_SCENE_FILL: f64 = 8.0;
 /// [`EmitterParams::blend`]: each particle's colour is added to what is
 /// behind it.
 pub const BLEND_ADD: u8 = 0;
@@ -182,16 +189,101 @@ impl EmitterParams {
     /// they are for an adding emitter, and the farthest in front of the eye
     /// first for one whose particles cover.
     pub fn drawn(&self, camera: &PhysicalCameraParams) -> Vec<Particle> {
-        let mut particles = self.live();
+        let Some(view) = View::of(camera) else { return Vec::new() };
+        let mut particles: Vec<(f32, Particle)> = self
+            .live()
+            .into_iter()
+            .filter_map(|p| view.fitted(p).map(|p| (view.depth(&p), p)))
+            .collect();
         if self.blend == BLEND_OVER {
-            let (_, _, forward) = facing(camera);
-            let depth = |p: &Particle| -> f32 {
-                (0..3).map(|k| (p.centre[k] - camera.origin[k]) * forward[k]).sum()
-            };
             // Stable: particles at one depth keep their order of birth.
-            particles.sort_by(|a, b| depth(b).total_cmp(&depth(a)));
+            particles.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
-        particles
+        particles.into_iter().map(|(_, p)| p).collect()
+    }
+}
+
+/// What every emitter of a scene draws for `camera`, one list an emitter
+/// in the order given, each as [`EmitterParams::drawn`] has it and
+/// together within [`MAX_SCENE_FILL`]: where the particles would cover
+/// more, the farthest from the eye are left out, whichever emitter's
+/// they are. The reference and every renderer draw exactly these.
+pub fn sprayed<'a>(
+    emitters: impl IntoIterator<Item = &'a EmitterParams>,
+    camera: &PhysicalCameraParams,
+) -> Vec<Vec<Particle>> {
+    let mut lists: Vec<Vec<Particle>> = emitters.into_iter().map(|e| e.drawn(camera)).collect();
+    let Some(view) = View::of(camera) else { return lists };
+    let fill = |lists: &[Vec<Particle>]| -> f64 { lists.iter().flatten().map(|p| view.cover(p)).sum() };
+    if fill(&lists) <= MAX_SCENE_FILL {
+        return lists;
+    }
+    // Nearest first; particles at one depth in the order they are drawn.
+    let mut order: Vec<(f32, usize, usize)> = lists
+        .iter()
+        .enumerate()
+        .flat_map(|(e, list)| list.iter().enumerate().map(move |(i, p)| (p, e, i)))
+        .map(|(p, e, i)| (view.depth(p), e, i))
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut kept: Vec<Vec<bool>> = lists.iter().map(|list| vec![false; list.len()]).collect();
+    let mut total = 0.0;
+    for (_, e, i) in order {
+        total += view.cover(&lists[e][i]);
+        if total > MAX_SCENE_FILL {
+            break;
+        }
+        kept[e][i] = true;
+    }
+    for (list, kept) in lists.iter_mut().zip(kept) {
+        let mut kept = kept.into_iter();
+        list.retain(|_| kept.next() == Some(true));
+    }
+    lists
+}
+
+/// A camera as particles need it: where the eye is, which way it looks,
+/// and how wide and high the view is a metre in front of it.
+struct View {
+    eye: [f32; 3],
+    forward: [f32; 3],
+    /// The view's width and height at depth one.
+    extent: [f32; 2],
+}
+
+impl View {
+    /// `None` for a camera that sees nothing: no particle is drawn for it.
+    fn of(camera: &PhysicalCameraParams) -> Option<View> {
+        let (_, _, forward) = facing(camera);
+        let plane: f32 = (0..3).map(|k| (camera.lower_left[k] - camera.origin[k]) * forward[k]).sum();
+        let extent = [length(camera.horizontal) / plane, length(camera.vertical) / plane];
+        (plane > 0.0 && extent.iter().all(|x| x.is_finite() && *x > 0.0)).then_some(View {
+            eye: camera.origin,
+            forward,
+            extent,
+        })
+    }
+
+    /// How far in front of the eye the particle's centre is.
+    fn depth(&self, p: &Particle) -> f32 {
+        (0..3).map(|k| (p.centre[k] - self.eye[k]) * self.forward[k]).sum()
+    }
+
+    /// The particle as it is drawn: no larger than [`MAX_PARTICLE_VIEW`]
+    /// allows where it is, and not at all at or behind the eye, where its
+    /// square is out of every pixel's sight.
+    fn fitted(&self, p: Particle) -> Option<Particle> {
+        let depth = self.depth(&p);
+        let most = MAX_PARTICLE_VIEW * self.extent[0].max(self.extent[1]) * depth;
+        (depth > 0.0 && most > 0.0).then_some(Particle { size: p.size.min(most), ..p })
+    }
+
+    /// The part of the view the particle's square would cover if all of
+    /// it were in the view.
+    fn cover(&self, p: &Particle) -> f64 {
+        let depth = f64::from(self.depth(p));
+        let side = f64::from(p.size);
+        side * side / (f64::from(self.extent[0]) * depth * f64::from(self.extent[1]) * depth)
     }
 }
 
@@ -315,6 +407,75 @@ mod tests {
         assert!(born.windows(2).all(|w| w[0].centre[2] > w[1].centre[2]), "adding: in order of birth");
         let covering = EmitterParams { blend: BLEND_OVER, ..jet }.drawn(&camera);
         assert!(covering.windows(2).all(|w| w[0].centre[2] < w[1].centre[2]), "covering: the farthest first");
+    }
+
+    #[test]
+    fn what_particles_cover_is_bounded_whatever_their_count_and_sizes() {
+        // 16 by 9, two metres wide a metre in front of the eye.
+        let camera = PhysicalCameraParams {
+            origin: [0.0, 0.0, 5.0],
+            lower_left: [-1.0, -0.5625, 4.0],
+            horizontal: [2.0, 0.0, 0.0],
+            vertical: [0.0, 1.125, 0.0],
+        };
+        // 4,000 particles a kilometre across, in a line away from the eye
+        // from one to five metres in front of it.
+        let huge = EmitterParams {
+            origin: [0.0, 0.0, 4.0],
+            age: 3.9995,
+            rate: 1000.0,
+            lifetime: 4.0,
+            direction: [0.0, 0.0, -1.0],
+            spread: 0.0,
+            speed: [1.0, 1.0],
+            gravity: [0.0; 3],
+            size: [1e3, 1e3],
+            colour: [[1.0; 4]; 2],
+            ceiling: MAX_EMITTER_PARTICLES,
+            ..fountain()
+        };
+        assert!(huge.valid());
+        assert_eq!(huge.live().len(), 4000);
+
+        // Each is drawn a quarter of the view's width across where it is.
+        let drawn = huge.drawn(&camera);
+        assert_eq!(drawn.len(), 4000);
+        let view = View::of(&camera).unwrap();
+        for p in &drawn {
+            let depth = 4.0 - p.centre[2] + 1.0;
+            assert!((p.size - 0.5 * depth).abs() <= 1e-5 * depth, "{} at depth {depth}", p.size);
+            // A quarter of the width by four ninths of the height.
+            assert!((view.cover(p) - 1.0 / 9.0).abs() < 1e-5);
+        }
+        // A small particle is drawn its own size.
+        let small = EmitterParams { size: [0.25, 0.25], ..huge.clone() };
+        assert!(small.drawn(&camera).iter().all(|p| p.size == 0.25));
+
+        // Sixteen such emitters are 64,000 particles, and what is drawn of
+        // them covers eight views and no more: 72 ninths, the nearest.
+        let scene: Vec<EmitterParams> = (0..16).map(|seed| EmitterParams { seed, ..huge.clone() }).collect();
+        let lists = sprayed(&scene, &camera);
+        assert_eq!(lists.len(), 16);
+        let all: Vec<&Particle> = lists.iter().flatten().collect();
+        let fill: f64 = all.iter().map(|p| view.cover(p)).sum();
+        assert!(fill <= MAX_SCENE_FILL && fill > MAX_SCENE_FILL - 0.2, "{fill}");
+        assert!((71..=72).contains(&all.len()), "{}", all.len());
+        let farthest = all.iter().map(|p| view.depth(p)).fold(0.0, f32::max);
+        // Everything nearer than the farthest one drawn is drawn.
+        let nearer = |p: &&Particle| view.depth(p) < farthest;
+        let offered: Vec<Particle> = scene.iter().flat_map(|e| e.drawn(&camera)).collect();
+        assert_eq!(all.iter().filter(|p| nearer(p)).count(), offered.iter().filter(nearer).count());
+        // Under the bound nothing is left out, and each list is its
+        // emitter's own.
+        let few: Vec<EmitterParams> = (0..3).map(|seed| EmitterParams { seed, ..fountain() }).collect();
+        let few: Vec<EmitterParams> = few.into_iter().map(|e| EmitterParams { age: 1.125, ..e }).collect();
+        assert_eq!(sprayed(&few, &camera), few.iter().map(|e| e.drawn(&camera)).collect::<Vec<_>>());
+
+        // Behind the eye nothing is drawn, nor for a camera with no view.
+        let behind = EmitterParams { origin: [0.0, 0.0, 9.0], direction: [0.0, 0.0, 1.0], ..huge.clone() };
+        assert!(behind.drawn(&camera).is_empty());
+        let flat = PhysicalCameraParams { horizontal: [0.0; 3], ..camera };
+        assert!(huge.drawn(&flat).is_empty());
     }
 
     #[test]
