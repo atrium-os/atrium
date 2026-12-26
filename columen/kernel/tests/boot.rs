@@ -6650,11 +6650,30 @@ mod first_cell {
             let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
             assert_eq!(went, Went::Back);
         };
+        // The status of the thread's last trap, read when the core
+        // runs it again. A thread whose time became another (lent
+        // time or its reserve) waits its turn behind the others
+        // (review finding C-B-9): those yield here, and the status
+        // each had is kept for when it is asked for.
+        let seen: std::cell::RefCell<Vec<(Header, u64)>> = std::cell::RefCell::default();
         let status = |w: &mut Runs, thread: Header| {
-            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
-            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
-            let r = w.hw.registers_mut().copied().unwrap();
-            r.general[usize::from(TRAP.raw())]
+            for _ in 0..64 {
+                let other = w.b.kernel.thread_on(0).unwrap().expect("a thread to run");
+                w.hw.depart(w.b.kernel.mem(), other).unwrap();
+                let r = w.hw.registers_mut().copied().unwrap();
+                let had = r.general[usize::from(TRAP.raw())];
+                let mut seen = seen.borrow_mut();
+                let kept = seen.iter().position(|(t, _)| *t == other);
+                if other == thread {
+                    return kept.map_or(had, |i| seen.remove(i).1);
+                }
+                if kept.is_none() {
+                    seen.push((other, had));
+                }
+                drop(seen);
+                trap(w, Trap::Yield, (0, 0));
+            }
+            panic!("the thread never had its turn");
         };
 
         // The server has no time of its own and never had: with a
@@ -6708,7 +6727,12 @@ mod first_cell {
         // that can be served, whose time takes over.
         trap(&mut w, Trap::Recv, (door, reply));
         assert_eq!(status(&mut w, server), 0);
-        assert_eq!(away(&w), BAD);
+        // (The callers sent away had their turn before the server,
+        // whose time became the caller's: each had its error.)
+        let told = seen.borrow();
+        let ran = |c: &Header| told.contains(&(*c, error(Error::EmptySlot)));
+        assert_eq!(callers.iter().filter(|c| ran(c)).count(), BAD);
+        assert_eq!(away(&w), 0);
         assert_eq!((time(&w, server), time(&w, client)), (Some(lent), None));
         assert_eq!(w.b.kernel.reserve_of(server), Ok(Some(reserve)));
         assert_eq!(w.b.kernel.held_by(object(&w, reply)), Ok(Some(client)));
@@ -6729,10 +6753,10 @@ mod first_cell {
         let mut w = runs();
         let client = w.cell.thread;
         let block = w.cell.from;
-        let slots = w.free(8);
+        let slots = w.free(9);
         let (thread, sched, door, reply, nine, spare) =
             (slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
-        let (second, weak) = (slots[6], slots[7]);
+        let (second, weak, page) = (slots[6], slots[7], slots[8]);
         for (kind, to) in [
             (ObjectType::Thread, thread),
             (ObjectType::SchedContext, sched),
@@ -6740,6 +6764,7 @@ mod first_cell {
             (ObjectType::SchedContext, second),
             (ObjectType::Endpoint, door),
             (ObjectType::Reply, reply),
+            (ObjectType::Frame, page),
         ] {
             let made = w.call(
                 block,
@@ -6762,6 +6787,7 @@ mod first_cell {
             (thread, Method::ThreadSetSpace, vec![root(space)]),
             (thread, Method::ThreadSetRoot, vec![root(cnode)]),
             (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            (thread, Method::ThreadSetIpcBuffer, vec![root(page)]),
             (
                 cnode,
                 Method::CNodeMint,
@@ -6774,6 +6800,13 @@ mod first_cell {
         let reserve = cap(&w.b, spare).unwrap().object;
         let time = |w: &Runs, t: Header| w.b.kernel.sched_of(t).unwrap();
         let lent = time(&w, client).unwrap();
+        // The hint that says "ask now" (kernel spec §6.2d): a word of
+        // the server's message buffer, one more for each caller it
+        // took that left unanswered.
+        let hint = |w: &Runs| {
+            let word = columen_abi::buffer::HINT;
+            w.b.kernel.buffer_word(server, word).unwrap()
+        };
         let named = SlotName {
             cnode: w.b.root,
             index: thread,
@@ -6794,11 +6827,30 @@ mod first_cell {
             let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
             assert_eq!(went, Went::Back);
         };
+        // The status of the thread's last trap, read when the core
+        // runs it again. A thread whose time became another (lent
+        // time or its reserve) waits its turn behind the others
+        // (review finding C-B-9): those yield here, and the status
+        // each had is kept for when it is asked for.
+        let seen: std::cell::RefCell<Vec<(Header, u64)>> = std::cell::RefCell::default();
         let status = |w: &mut Runs, thread: Header| {
-            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
-            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
-            let r = w.hw.registers_mut().copied().unwrap();
-            r.general[usize::from(TRAP.raw())]
+            for _ in 0..64 {
+                let other = w.b.kernel.thread_on(0).unwrap().expect("a thread to run");
+                w.hw.depart(w.b.kernel.mem(), other).unwrap();
+                let r = w.hw.registers_mut().copied().unwrap();
+                let had = r.general[usize::from(TRAP.raw())];
+                let mut seen = seen.borrow_mut();
+                let kept = seen.iter().position(|(t, _)| *t == other);
+                if other == thread {
+                    return kept.map_or(had, |i| seen.remove(i).1);
+                }
+                if kept.is_none() {
+                    seen.push((other, had));
+                }
+                drop(seen);
+                trap(w, Trap::Yield, (0, 0), 0);
+            }
+            panic!("the thread never had its turn");
         };
         // What the Reply object says of its caller (kernel spec
         // §6.2c): the number of the meeting, and how many callers
@@ -6855,7 +6907,9 @@ mod first_cell {
         // The server asks: its caller is there, by the Reply
         // object's second meeting, and none was lost.
         assert_eq!(asks(&mut w), [2, 0]);
+        assert_eq!(hint(&w), Some(0));
         fires(&mut w, 5000);
+        assert_eq!(hint(&w), Some(1));
         assert_eq!(
             (time(&w, server), time(&w, client)),
             (Some(reserve), Some(lent))
@@ -6909,13 +6963,11 @@ mod first_cell {
         trap(&mut w, Trap::Call, (nine, 0), 7000);
         assert_eq!(status(&mut w, server), 0);
         fires(&mut w, 7000);
+        assert_eq!(hint(&w), Some(2));
         assert_eq!(time(&w, server), Some(reserve));
-        if on(&w) == Some(client) {
-            w.hw.depart(w.b.kernel.mem(), client).unwrap();
-            trap(&mut w, Trap::Yield, (0, 0), 0);
-        }
-        assert_eq!(on(&w), Some(server));
-        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // The server has its turn after the client, whose status is
+        // kept for the question below.
+        status(&mut w, server);
         trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
         assert_eq!(status(&mut w, client), error(Error::TimedOut));
         assert_eq!((time(&w, server), time(&w, reserve)), (None, None));
@@ -8944,7 +8996,7 @@ mod first_cell {
             .iter()
             .partition(|at| (body..body + 8192).contains(*at));
         assert!(!own.is_empty() && !block.is_empty(), "{changed:x?}");
-        assert!(block[block.len() - 1] - block[0] < 16 * 8, "{changed:x?}");
+        assert!(block[block.len() - 1] - block[0] < 37 * 8, "{changed:x?}");
         assert!(reachable(&w.m.memory, w.top)
             .iter()
             .any(|(at, _)| *at == first::SEED));

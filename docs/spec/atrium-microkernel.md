@@ -2313,6 +2313,15 @@ both, and it needs no message.
   lends, where the reserve comes off first and the caller's time is lent as
   in step 1. A thread that makes a call of its own while on its reserve keeps
   it through that wait.
+- **A change of time is a new turn.** Whenever the time a thread runs on
+  becomes another SchedContext, the reserve in place of lent time or lent
+  time in place of the reserve, the core that runs it stops running it at
+  once, counts the old time up to that moment, and the thread waits its turn
+  in the queue of the core the new time is on. That holds with a budget and
+  without (review finding C-B-9). So a server that falls back to its reserve
+  runs behind the threads already waiting there, its timed-out caller among
+  them on a single core, and a reserve never keeps a core that only lent
+  time put its thread on.
 - **Never lent.** A reserve is not lent and is not counted as time a receiver
   has when lending is decided. A `Call` by a thread that runs on its reserve,
   meeting a receiver with no time at all, is refused at the meeting with the
@@ -2464,6 +2473,67 @@ rate.
 - **C-L-4** is closed as a kernel finding (reviewed 2026-12-25, of
   2a9e94b7), and C-L-7 with it. What is left is the rule for the server in
   §6.2b, and the cost for a server that does not ask.
+
+#### 6.2d A hint that says "ask now" (as built 2026-12-26; design reviewed, build not yet)
+
+§6.2c left a server to ask at its give-up points, one trap a question. A
+server that asks often pays for it on every request, and one that asks
+seldom works on for callers that have gone. The hint makes "nothing has
+changed" free, so that the question is asked only when it can say something
+new.
+
+- **What it is.** One word of the server thread's message buffer, word 252
+  (the first after those the layout of §6.1.3 names). The kernel adds one
+  to it whenever a Reply object lets a caller go without an answer and the
+  thread that took that caller in its receive is this thread. It wraps. The
+  server reads the word as plain memory, with no trap; when it is not what
+  it was at the last look, the server asks `Reply.Meeting` for the requests
+  it has in hand. The word says "ask now" and nothing more: which request,
+  and whether one has gone at all, is the question's to say.
+- **What the kernel must remember.** A Reply object that holds a caller
+  names the thread that received with it, by object and birth stamp, from
+  the meeting until it lets the caller go. A thread that is gone, or has no
+  message buffer by then, gets no hint.
+- **A write the thread did not ask for.** Until now the kernel writes a
+  thread's buffer only in that thread's own receive or answer. This write
+  comes when a deadline, a cancellation or the caller's end comes, on any
+  core, while the server may be running on another. It is one word, stored
+  under the kernel's lock in a fixed number of steps. The buffer's frame is
+  already counted as written by the kernel for as long as it is a buffer
+  (it cannot be sealed or run), so no rule of §3.5 is touched.
+- **Why it cannot mislead.** Only the kernel and whoever can write the
+  server's own buffer frame can change the word. A wrong value costs the
+  server a needless question or a missed hint, which leaves it where §6.2c
+  alone would: the answer of `Reply.Meeting` stays the authority.
+- **What it tells whom.** The word counts departures of the server's own
+  callers, which `Reply.Lost` already tells it. A server that maps its
+  buffer's frame into another cell shows that cell the count as well; that
+  is the server's choice, as with every word of its buffer.
+- **What it does not do.** It wakes nobody. A server that waits in a call
+  of its own does not look at memory, and hears of a caller's departure
+  only when that call returns; ending such a call early needs the timeout
+  message of §6.2 or a cancellation by the kernel, and is not in this step.
+- **Bound.** C-L-4's bound, "per call cut short, at most the longest stretch
+  of work between two questions", becomes "between two looks at one word",
+  and a look costs a memory read.
+- **Settled in review.** A count, of 64 bits, and the server compares with
+  the value it last saw. A hint for every server, with lent time or its own:
+  the Reply object alone decides. The write goes to a buffer whose thread
+  runs on another core without telling that core; it is one aligned store,
+  so a read is never torn, and the server may see it late: the answer of
+  `Reply.Meeting` is the authority and no ordering is owed.
+- **The buffer is found when the kernel writes** (review finding C-IPC-7).
+  The Reply object remembers the thread, never a frame. A frame remembered
+  from the meeting could be revoked and be another cell's memory by the time
+  the caller leaves. If the thread has another buffer by then the hint goes
+  to that one; with none, or with the thread gone, nothing is written.
+- **The word is the kernel's alone.** No message reaches word 252 and none
+  carries it: a long message ends at word 233.
+- **As built.** In the model, in the kernel proper and in the lockstep
+  harness, which follows the word of every message buffer after every step.
+  No new call and no change in the traps. Tests and planted faults are in
+  the findings register (C-IPC-7). Not built: a root image case; the word is
+  kernel logic with no processor behaviour of its own.
 
 ### 6.3 Notifications
 

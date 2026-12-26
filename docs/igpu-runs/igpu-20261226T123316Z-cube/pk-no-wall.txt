@@ -1,0 +1,33 @@
+
+running 1 test
+test a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it ... adapter: atrium-vk-icd (amd:4150)
+probe side 100 rows 1 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px disagree: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709551615..=0 y 18446744073709551615..=0; 0 pairs of (seen, wanted), the most: []
+probe side 100 rows 1 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px disagree: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709551615..=0 y 18446744073709551615..=0; 0 pairs of (seen, wanted), the most: []
+probe side 100 rows 16 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px disagree: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709551615..=0 y 18446744073709551615..=0; 0 pairs of (seen, wanted), the most: []
+probe side 100 rows 16 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px disagree: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709551615..=0 y 18446744073709551615..=0; 0 pairs of (seen, wanted), the most: []
+probe side 100 rows 64 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 0 px disagree: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709551615..=0 y 18446744073709551615..=0; 0 pairs of (seen, wanted), the most: []
+probe side 100 rows 64 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 0 px disagree: 0 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 18446744073709551615..=0 y 18446744073709551615..=0; 0 pairs of (seen, wanted), the most: []
+probe side 100 rows 256 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 3 px disagree: 3 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 526..=737 y 690..=716; 3 pairs of (seen, wanted), the most: [(1, (143, 243)), (1, (-1, 173)), (1, (-1, 78))]
+probe side 100 rows 256 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 3 px disagree: 3 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 526..=737 y 690..=716; 3 pairs of (seen, wanted), the most: [(1, (143, 243)), (1, (-1, 173)), (1, (-1, 78))]
+probe side 100 rows 1024 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 33 px disagree: 30 px see another object, 3 the same one at another depth (worst 0.0036 of it); in x 216..=794 y 645..=719; 17 pairs of (seen, wanted), the most: [(10, (-1, 735)), (4, (433, 735)), (3, (733, 733)), (3, (-1, 734)), (1, (1002, -1)), (1, (676, -1))]
+probe side 100 rows 1024 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 41 px disagree: 38 px see another object, 3 the same one at another depth (worst 0.0017 of it); in x 216..=794 y 645..=719; 18 pairs of (seen, wanted), the most: [(13, (-1, 723)), (6, (-1, 724)), (5, (-1, 725)), (2, (722, 722)), (2, (622, 723)), (1, (1002, -1))]
+probe side 100 rows 4096 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 522 px disagree: 453 px see another object, 69 the same one at another depth (worst 0.0038 of it); in x 208..=822 y 469..=717; 126 pairs of (seen, wanted), the most: [(17, (-1, 2217)), (16, (-1, 2600)), (15, (-1, 2216)), (15, (-1, 1000)), (14, (-1, 2239)), (14, (-1, 1001))]
+probe side 100 rows 4096 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 574 px disagree: 509 px see another object, 65 the same one at another depth (worst 0.0039 of it); in x 216..=869 y 474..=719; 131 pairs of (seen, wanted), the most: [(18, (-1, 745)), (17, (-1, 756)), (16, (-1, 991)), (16, (-1, 990)), (15, (-1, 607)), (14, (-1, 2793))]
+probe side 100 rows 10000 no-sun 1 no-wall 1 one-a-draw 0 apart 0: first frame 1274 px disagree: 1138 px see another object, 136 the same one at another depth (worst 0.0038 of it); in x 208..=905 y 67..=717; 304 pairs of (seen, wanted), the most: [(19, (-1, 3400)), (18, (-1, 1599)), (16, (-1, 6729)), (15, (-1, 4328)), (15, (-1, 3401)), (15, (-1, 1598))]
+probe side 100 rows 10000 no-sun 1 no-wall 1 one-a-draw 0 apart 0: again frame 1384 px disagree: 1222 px see another object, 162 the same one at another depth (worst 0.0038 of it); in x 216..=900 y 67..=719; 349 pairs of (seen, wanted), the most: [(16, (-1, 9736)), (15, (-1, 9737)), (14, (-1, 9758)), (14, (-1, 9129)), (14, (-1, 7316)), (14, (-1, 4596))]
+FAILED
+
+failures:
+
+---- a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it stdout ----
+
+thread 'a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it' (100244) panicked at tests/reference.rs:990:5:
+1384 pixels disagree
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.48s
+

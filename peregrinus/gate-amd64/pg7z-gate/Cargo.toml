@@ -1,0 +1,12 @@
+[package]
+name = "pg7z-gate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Entry program of the Peregrinus 7-Zip gate bundle: runs 7za.exe under vaahana-x86 inside the app's jail and checks the jail around it"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+strip = true

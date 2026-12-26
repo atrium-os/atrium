@@ -1006,6 +1006,20 @@ pub mod buffer {
     /// How many of those are named, and what is accepted
     /// ([`crate::Taking`]).
     pub const TAKING: u16 = 251;
+    /// The hint that says "ask now" (spec §6.2d): the kernel adds
+    /// one to this word, and it wraps, whenever a caller that the
+    /// thread took in a receive is let go without an answer (its
+    /// deadline came, its call was cancelled, it ended). It is the
+    /// kernel's word alone: no message reaches it and none carries
+    /// it. A server keeps the value it last saw and, when the word
+    /// is another, asks `Reply.Meeting` for the requests it has in
+    /// hand; that answer is the authority and the word only says
+    /// when to ask. The word is written as the departure happens, on
+    /// whatever core, in one store: a thread may see it late, never
+    /// torn. It is written to the buffer the thread has at that
+    /// moment; a thread with none gets no hint. Whoever else has the
+    /// buffer's frame mapped sees when the thread's callers leave.
+    pub const HINT: u16 = 252;
 
     // 234 words of message, six of capabilities given, three slots.
     const _: () = assert!(

@@ -7,10 +7,9 @@
 //! handler reads the Linux call from the saved registers, asks the [`Handler`] (the shim's
 //! Linux-syscall emulation) and writes the result where Linux would put it.
 //!
-//! - **FreeBSD** (production): our kernel's `hospes_trap.ko`, a dynamic system call
-//!   (`hospes/kmod/hospes_trap`). Its number is looked up with `modfind`/`modstat`, which
-//!   capability mode does not allow, so [`init`] runs before `cap_enter`. Ranges are
-//!   per process; [`lock`] forbids more.
+//! - **FreeBSD** (production): our kernel's `systrap(2)`, answered by `hospes_trap.ko`
+//!   (`hospes/kmod/hospes_trap`). The number is fixed; the call is `ENOSYS` while the module
+//!   is not loaded, which [`init`] checks. Ranges are per process; [`lock`] forbids more.
 //! - **Linux** (development backend): syscall user dispatch, the same mechanism. Linux
 //!   allows one range, of calls that are *not* trapped, so we give it our own text: every
 //!   call from anywhere else (the library) traps. It is per thread, so [`thread_start`]
@@ -150,8 +149,6 @@ mod os {
     use crate::sys::{self, arch_sc};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    const SYS_MODSTAT: usize = 301;
-    const SYS_MODFIND: usize = 303;
     const SYS_SIGACTION: usize = 416;
     const SIGSYS: usize = 12;
     const SA_SIGINFO: u32 = 0x40;
@@ -168,27 +165,13 @@ mod os {
         if err { Err(Errno(v as i32)) } else { Ok(v) }
     }
 
-    /// `struct module_stat` (version 3, MAXMODNAME = MAXPATHLEN).
-    #[repr(C)]
-    struct ModuleStat {
-        version: i32,
-        name: [u8; 1024],
-        refs: i32,
-        id: i32,
-        data: u64,
-    }
+    /// `SYS_systrap` in our kernel's `syscalls.master`.
+    const SYS_SYSTRAP: usize = 608;
 
     pub fn init() -> R<()> {
-        let id = call(SYS_MODFIND, [b"sys/hospes_trap\0".as_ptr() as usize, 0, 0, 0, 0, 0])
-            .map_err(|_| Errno(sys::ENOENT))?;
-        let mut st = ModuleStat { version: core::mem::size_of::<ModuleStat>() as i32, name: [0; 1024], refs: 0, id: 0, data: 0 };
-        call(SYS_MODSTAT, [id, &mut st as *mut ModuleStat as usize, 0, 0, 0, 0])?;
-        // data.intval: the syscall number SYSCALL_MODULE assigned (little-endian low word).
-        let nr = st.data as u32 as usize;
-        if nr == 0 || nr > 1024 {
-            return Err(Errno(sys::ENOENT));
-        }
-        NR.store(nr, Ordering::Release);
+        // A harmless operation tells a kernel with the module from one without.
+        call(SYS_SYSTRAP, [OP_COUNT, 0, 0, 0, 0, 0]).map_err(|_| Errno(sys::ENOENT))?;
+        NR.store(SYS_SYSTRAP, Ordering::Release);
         Ok(())
     }
 

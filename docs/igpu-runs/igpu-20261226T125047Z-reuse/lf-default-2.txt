@@ -1,0 +1,10 @@
+
+running 2 tests
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... adapter: atrium-vk-icd (amd:4150)
+a batch of 576 disagrees: 35 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=809 y 117..=677; 28 pairs of (seen, wanted), the most: [(7, (0, -1)), (2, (200, 174)), (1, (541, 0)), (1, (513, 490)), (1, (467, 0)), (1, (444, 0))]
+ok
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 100 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=883 y 67..=717; 95 pairs of (seen, wanted), the most: [(8, (0, -1)), (1, (9953, 0)), (1, (9825, 0)), (1, (9733, 0)), (1, (9622, 0)), (1, (9474, 8872))]
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 6.71s
+

@@ -15,7 +15,8 @@ impl<M: Mem> Kernel<M> {
     fn clear_run(&mut self, block: Phys) -> Result<(), Fault> {
         self.set_pair(block, cb::RUN_THREAD, None)?;
         self.set_pair(block, cb::RUN_SPACE, None)?;
-        self.set_pair(block, cb::RUN_ROOT, None)
+        self.set_pair(block, cb::RUN_ROOT, None)?;
+        self.set_pair(block, cb::RUN_SCHED, None)
     }
 
     /// The core stops running the thread it runs. The thread goes

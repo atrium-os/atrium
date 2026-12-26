@@ -68,6 +68,11 @@ test_k1() {
     B=$(mktemp -d)/k1vm
     mkdir -p "$B/bin" "$B/fixtures" "$B/vectors"
     cp "$runner" "$cdm" "$ROOT/hospes/target/$T/release/hospes-cdm-check" "$B/bin/"
+    # The allow-table test is plain C against the guest's libc (amd64 only: its raw call is).
+    if [ "$TGT" = amd64 ]; then
+        clang-$LLVM --target=x86_64-unknown-freebsd16 --sysroot="$S" -fuse-ld=lld -O1 -Wall -Werror \
+            -o "$B/bin/allow_only" "$ROOT/hospes/kmod/vm/allow_only.c" >&2
+    fi
     cp "$ROOT"/hospes/fixtures/bin/$A/*.so "$B/fixtures/"
     cp "$ROOT/hospes/test-cdm/bin/$A-clearkey.so" "$B/"
     cp "$ROOT"/hospes/test-cdm/vectors/* "$B/vectors/"

@@ -314,6 +314,7 @@ impl<M: Mem> Kernel<M> {
                 thread: me,
                 space: self.stamped(space)?,
                 root: self.stamped(root)?,
+                sched: self.bound_to(t)?,
             };
             self.set_run(block, run)?;
             // A period of its budget starts, if none runs, and the

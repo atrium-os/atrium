@@ -425,6 +425,28 @@ to four days. It needs the user's consent to download the two libraries (§14 de
   written in Rust per the 2026-11-10 kernel decision, upstreamable as FreeBSD's equivalent of
   Linux's syscall user dispatch. The `SIGSYS` handler answers `rt_sigaction` queries truthfully
   (our trap handler is visible, as Firefox's seccomp handler is, and Widevine runs there).
+  **The call (2026-12-26).** The module no longer takes a loadable-module slot: the kernel has
+  `systrap(2)`, call 608, which the module answers and which is `ENOSYS` without it, so a
+  jail's system call filter can name it and no other module can answer in its place.
+  **Allow tables (2026-12-26, for Peregrinus §10.11; reviewed).** A process's table is one of two kinds for life. A *trap table* is the above:
+  `HOSPES_TRAP_ADD` ranges trap. An *allow table* is the reverse, for a host of foreign code
+  that can appear at any address: `HOSPES_TRAP_ALLOW_ADD` names text that may make system
+  calls (libc, libsys, rtld, the runtime), nothing traps while the table is being built, and
+  `HOSPES_TRAP_ALLOW_ONLY` seals it: from then on a syscall instruction anywhere else raises
+  `SIGSYS` and does not run. The kernel adds its own signal trampoline at the seal (its
+  address is the kernel's to know). The sealing call must itself come from an allowed range;
+  a sealed table takes no more ranges and nothing unseals it. An allow table passes an
+  instruction only when all of it is inside one range (two bytes on amd64, four on arm64),
+  so bytes placed just before allowed text cannot borrow its first byte. `fork` gives the
+  child a copy of a sealed allow table before it first runs (a trap table is still not
+  inherited); `exec` drops either kind, as before. The limit is still 16 ranges.
+  What it does not do: stop foreign code from *jumping into* allowed text. A call made
+  through libc's `syscall()` is an ordinary FreeBSD call, held by sysfil and the jail; and
+  through libc's `execve` foreign code can start a program that has no table at all. So it
+  is a correctness guard against wrong-numbered raw calls, not the boundary, and a jail that
+  relies on it for more should have a sysfil class without exec once the runtime is running. Guest check:
+  `hospes/kmod/vm/allow_only.c`, run by `scripts/hospes-k1-vm.sh test` (12 checks, among them
+  `int $0x80` and `sysenter` from foreign text).
 - **R2. Anti-tamper checks.** The CDM may check `/proc/self/maps`, its own file, debugger
   presence, timing. Hospes answers consistently and has no debugger attached. If a check
   still fails it shows in H0 as a difference between Linux and Hospes, and we do not work

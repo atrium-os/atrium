@@ -274,6 +274,11 @@ struct rdna2_softc {
  * si_cache; FEAT_CACHE_ISOLATED is not reported while it is set.
  */
 #define RDNA2_INJECT_NO_CACHE	0x40
+/*
+ * Every client page mapped MTYPE UC instead of NC, so GL2 does not keep
+ * them: a diagnostic, to tell a stale GL2 line from other faults.
+ */
+#define RDNA2_INJECT_VM_UC	0x80
 /* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
 #define RDNA2_GL2_PARKED_MAX	65536ul
 

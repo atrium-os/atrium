@@ -1,6 +1,6 @@
 # Peregrinus — Windows & Linux Foreign-App Runtime on Atrium
 
-Status: proposed design specification (2026-12-06)
+Status: proposed design specification (2026-12-06); **revision 2 accepted 2026-12-26** (Shankar; §10). Where §10 and an earlier section differ, §10 wins.
 
 Applies to:
 - Atrium integration layer (`~/src/bsd/peregrinus/`): `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-input`, `peregrinus-bridge`, `peregrinus-runtime` (`libperegrinus.so.1`), `peregrinus-launch`, `peregrinus-pack`, `peregrinus-wrap`
@@ -51,7 +51,7 @@ Atrium targets both `aarch64` (primary) and `x86_64` (`amd64`, port in progress)
 | **`aarch64`** | **Linux x86-64 (ELF)** | `vaahana-x86-user` (`vaahana-codegen-arm64`) + `rt/syscall_freebsd.rs` + `wayland_shim` | **P1 target.** Dynamic binary translation + in-process Linux-to-FreeBSD/Atrium syscall translator; GUI via Wayland -> `FEN1`. |
 | **`aarch64`** | **Linux arm64 (ELF)** | Future `rt/arm64-linux` (`svc 0` `SIGSYS`/trap rewrite -> `rt/syscall_freebsd.rs`) | Low priority; requires replacing Linux `svc 0` (e.g. `SYS_PROCCTL`/trap or static `svc` binary rewrite) with Atrium syscalls. |
 | **`amd64`** | **Windows x86-64 (PE32+)** | **Same-ISA host PE loader + SEH/`GS:` TEB shim + `rt/win/*`** | **P0/P1 parity target.** No cross-ISA JIT needed; trap `syscall`/exceptions, maintain guest `GS:` TEB via `amd64_set_gsbase` (`sysarch`), reuse `rt/win/*` unchanged. |
-| **`amd64`** | **Linux x86-64 (ELF)** | Same-ISA `iced-x86` `syscall`-rewrite JIT -> `rt/syscall_freebsd.rs` (or `vaahana-x86-sys::soft`) | Rewrites raw `syscall` instructions to safe trampoline calls into `rt/syscall_freebsd.rs` (mirrors `vaahana-x86-sys::soft` pattern; W^X `SHM_ANON`). |
+| **`amd64`** | **Linux x86-64 (ELF)** | Native execution; raw `syscall` instructions trap to the runtime through the Hospes K1 `procctl` hook (§10.4) -> `rt/syscall_freebsd.rs` | Revision 2: no instruction rewriting. Only for programs that pass; Linux apps in general use the VM lane (§10.2). |
 | `amd64` / `aarch64` | 32-bit x86 (`PE32` / `i386` ELF) | Deferred (`WOW64`-style thunk or deferred) | Not in V0–V3; `COMPAT_FREEBSD32` remains disabled in the kernel. |
 
 > **Key boundary:** Unlike macOS/Linux, `vaahana-x86-user` currently compiles only for `aarch64` hosts because `vaahana-x86` links `vaahana-codegen-arm64`. Porting the runtime cleanly means factoring `rt/win/*` and `rt/syscall*` behind a `GuestMemory + HostContext` trait so `arm64` JIT (`vaahana-codegen-arm64`) and `amd64` direct/rewrite execution share identical Win32, Linux, `FEN1`, and Fresco logic.
@@ -337,3 +337,331 @@ In the baseline Day-1 layout (§3), `peregrinus-bridge` and Vaahana's translator
 4. **W^X Strategy on FreeBSD (`kern.elf64.allow_wx=0`):** Use **dual-mapped `shm_open(SHM_ANON)`** (`RW` emit view + `RX` execution view, closing `fd` immediately)—zero `mprotect` syscall per JIT block patch, fully compliant with `MAP_WXORX`.
 5. **Fresco Pixel Ingestion:** Ship **Day-1 (V1) with zero `frescod` changes** using **Path A** (`OP_SLOT_SET` + `OP_SLOT_UPDATE_REGION` + `OP_WINDOW_PRESENT_DAMAGE`, tiling `> 16 MiB` frames into `<= 16 MiB` horizontal bands), deferring zero-copy `OP_SLOT_SET_SHM` to Phase 2 / V3.
 6. **Licensing & USB Hygiene:** Zero GPL/LGPL/OFL font embedding (strip/disable `vaahana-x86-user/fonts/` OFL-1.1 Liberation TTFs and resolve from Atrium's read-only `/usr/share/fonts`), and always build `vaahana-usb` with **`--no-default-features`** (`scripts/licence-audit.py` clean across every `peregrinus/` crate).
+
+---
+
+## 10. Revision 2 (accepted 2026-12-26)
+
+From the study [2026-12-26-vaahana-in-atrium.md](../reviews/2026-12-26-vaahana-in-atrium.md),
+whose decisions D1 to D9 Shankar accepted with one change (no X11). That study has the
+reasoning; this section is the design that results.
+
+### 10.1 The security rule and its invariants
+
+The jail is the boundary. The runtime, the translator, the C shims and the guest are all
+on the app's side of it and are never trusted. A foreign app that has taken over its
+runtime must be able to do exactly what a hostile native app with the same `atrium.toml`
+can do. The gate checks each of these:
+
+| # | Invariant |
+| --- | --- |
+| I1 | The runtime's process holds only what the manifest granted. |
+| I2 | No policy lives in `peregrinus-bridge`. Every rule it applies (clipboard activation, link validation, texture budgets, picked files only) is enforced again by the owning service. §3.3 and §7.3 describe convenience, not the guard. |
+| I3 | No code in portcullisd or jaild exists for foreign apps. |
+| I4 | Nothing writable is shared between two apps or two personas: translation caches, VM snapshots and warm VM pools are per app and per persona, or off. |
+| I5 | Everything the app leaves at rest (overlay, translation cache, a VM's profile folder, any VM memory snapshot) is in the persona's key group or in memory only. |
+| I6 | No kernel code is reachable only because an app is foreign. The exceptions are `vmm.ko`, reachable only from jails named in `[vmm]`, and `systrap(2)` (`hospes_trap.ko`), reachable from jails of the `windows` classes (§10.11). |
+
+A request to loosen `kern.elf64.allow_wx`, to widen the `app` sysfil profile, or to give
+any part of the runtime authority of its own is refused, not weighed.
+
+### 10.2 Two lanes, fixed per bundle
+
+`peregrinus.toml` gains `lane = "jail" | "vm"`. The packager (or `peregrinus-wrap`) sets
+it. The runtime never guesses and never falls back from one lane to the other.
+
+| Guest | Lane | Engine |
+| --- | --- | --- |
+| Windows x86-64 | jail | Vaahana's Win32 runtime: native on x86-64, translated on arm64 |
+| Linux, command-line and simple programs that pass | jail | Vaahana's Linux layer over FreeBSD calls |
+| Linux, everything else (Electron, toolkit desktops, anything with its own sandbox) | vm | a real Linux kernel in a micro-VM |
+| Plain FreeBSD, same processor | jail | none (§10.5) |
+
+`target` gains `"freebsd"`. The 2026-11-07 decision (Linux apps in a micro-VM) stays the
+default for Linux; the in-jail Linux layer is an optimisation, never a promise.
+
+### 10.3 Host order
+
+x86-64 FreeBSD is the first host, arm64 the second. This reverses §2 and §8: V3 ("amd64
+host parity") becomes the first step, and it is a port of Vaahana's existing native mode
+(`rt/native/`, today x86-64 Linux only) to FreeBSD, not a new loader. The Vaahana pin moves
+from `31d6c3b` to a current commit behind the gate.
+
+### 10.4 System calls in the native lane
+
+On x86-64 the guest's code runs untranslated, so its own `syscall` instructions would
+reach the FreeBSD kernel with foreign numbers. The Hospes K1 `procctl` hook
+([hospes.md](hospes.md), step K1) delivers `SIGSYS` for a `syscall` made from registered
+address ranges. Peregrinus registers every range that holds guest code, so only the
+runtime's own text makes system calls. A Windows guest's raw call gets
+`STATUS_NOT_IMPLEMENTED`, as in the translated lane; a Linux guest's call is served by
+`rt/syscall_freebsd.rs`. No instruction is rewritten. If the hook needs to become
+"everything outside these ranges traps" to cover code the guest maps later, that is one
+generic kernel change reviewed like sysfil, not a Peregrinus feature.
+
+A guest page that is asked to be writable and executable is given one of the two at a
+time and flipped on faults.
+
+### 10.5 Plain FreeBSD apps
+
+- Command-line programs run in workspaces as they do today ([homes.md](homes.md) §5).
+- Graphical programs are **Wayland only**. Vaahana's Wayland-to-Fenestra shim runs as a
+  process in the app's jail and feeds `peregrinus-bridge`. **No X11 and no Xwayland**
+  (Shankar 2026-12-26: not unless there is a compelling reason).
+- The FreeBSD userland the app needs is a user-installed Opifex layer, never in base.
+- System V IPC, 32-bit compatibility and setuid stay off. Programs that need them do
+  not run.
+
+### 10.6 The VM lane
+
+- The monitor (`vaahana user`) is the bundle's entry program, in a jail named in
+  `[vmm]`, in capability mode after start. `allow.vmm_ppt` is never granted.
+- Devices: console, filesystem share, entropy. Network only when the manifest has it;
+  the monitor's user-mode network stack then runs inside the jail's own vnet, so the
+  app's pf rules apply unchanged.
+- Only descriptors that came from Scrinium or from picked workspaces
+  ([pons.md](pons.md)) are exported to the guest.
+- The guest's Wayland shim feeds `peregrinus-bridge`. Vaahana's own viewer is not used;
+  forum-wm draws the chrome.
+- One VM per app per persona. No warm pool across apps. Snapshots follow I5.
+- The guest kernel and userland are a user-installed image, fetched and verified by
+  Opifex on first use. Atrium never ships a Linux kernel.
+- Needed in Vaahana: the x86-64 bhyve backend for micro-VMs.
+
+### 10.7 Opening a foreign file
+
+Opening an `.exe`, an AppImage or a FreeBSD package from Files hands it to
+`peregrinus-wrap` (§7.4). It is never run in place. One consent sheet names the program,
+says it is a foreign app and offers the grants; the default is a window and the app's own
+storage, with no network, files or sound. The result is an ordinary installed app signed
+with the device's local key. Each step has a command-line form.
+
+### 10.8 Windows, 3D and secrets
+
+- Every foreign window carries a visible mark in the chrome forum-wm draws. Consent
+  sheets are always separate system windows.
+- Foreign 3D goes through Atrium's own Vulkan driver with the ordinary `gpu` grant, where
+  the client is already assumed hostile. No Mesa and no Venus in base. It starts when
+  the driver reports the features DXVK and Vaahana's Direct3D 12 layer need. This
+  replaces V4.
+- A foreign app's credential store (DPAPI, credential manager, Secret Service) lives in
+  its overlay for now. An Arca-backed per-app store is later work.
+
+### 10.9 Order of work
+
+| Step | Deliverable | Gate |
+| --- | --- | --- |
+| R1 | `rt/native/` and the Win32 shims on FreeBSD x86-64; pin moved; `libperegrinus.so.1` for amd64 | builds; Vaahana's Windows test programs pass on a FreeBSD amd64 guest |
+| R2 | The trap hook wired for guest code ranges (§10.4) | a test program's raw `syscall` gets `STATUS_NOT_IMPLEMENTED` with `sysfil.denied` unchanged |
+| R3 | Real programs in an enforcing jail: 7-Zip's `7z.exe`, then one window program (Notepad++ or SumatraPDF) | `scripts/peregrinus-vm-gate.sh` with those and one check per invariant I1 to I6 |
+| R4 | `lane` and `target = "freebsd"` in `peregrinus-manifest`; the Wayland shim in a jail | one FreeBSD Wayland program in a window |
+| R5 | The VM lane (§10.6) | one Linux graphical app in a micro-VM on bhyve |
+| R6 | The foreign mark, the open-a-file flow (§10.7) | end to end from Files |
+
+---
+
+### 10.10 As built so far (2026-12-26)
+
+- **R1 done.** Vaahana main e849cb6 (PRs 164 to 166): the Windows runtime and its C shims
+  build and run on FreeBSD 16 amd64. `libperegrinus.so.1` for amd64 and the pin move are
+  still open (the crates here pin 31d6c3b).
+- **R3, command-line half, done.** `scripts/peregrinus-7z-vm-check.sh`, 14 of 14: unmodified
+  7-Zip as a signed bundle through `portcullis launch`, on amd64 `kernel.atrium`, with the
+  unchanged `app` sysfil class enforcing ([gate-amd64](../../peregrinus/gate-amd64/README.md)).
+  Two things it showed: the `app` class has no fork, so one launch is one process and a
+  program that calls `CreateProcess` needs a class with fork (a consent item, as `terminal`
+  is); and the class has no extended attributes, which the runtime now does without.
+- **R2, the mechanism, done; not yet reachable from an app jail.** §10.4 planned to list the
+  guest's code ranges as trapped. Built the other way round, because guest code can appear
+  anywhere and the callers the runtime trusts are few: `hospes_trap.ko` has *allow tables*
+  ([hospes.md §13 R1](hospes.md)), and Vaahana's `rt/native/systrap.rs` (Vaahana PR 167)
+  registers the text of the runtime and its libraries and answers `SIGSYS` from anywhere
+  else with `STATUS_NOT_IMPLEMENTED`. In the guest, outside a jail: `winrawsys.exe` gets
+  `c0000002` with the module and the host's pid without it; threads, exceptions and 7-Zip
+  work with the trap armed. This is the same rule as Columen's trap page (§11).
+- **Was open before R2's gate could run in a jail (now §10.11):** the runtime finds the module's system call
+  with `modfind`/`modstat` and its number is assigned at load, and the `app` class allows
+  none of the three. A Windows-lane class needs `modfind`, `modstat` and "the call of module
+  `sys/hospes_trap`", which jaild would resolve to a number when it makes the jail; sysfil
+  profiles cannot name a module's call today. That is a jaild and policy change to design
+  and review, with the fork question above, as one class for the lane.
+
+### 10.11 The system call classes for the Windows lane (accepted by Shankar 2026-12-26, built)
+
+Why: the `app` class hides the trap module's call, so the runtime cannot seal its allow
+table in an app jail (§10.10), and it has no fork. Revised after the code review thread's
+reading of the first draft (2026-12-26).
+
+**P1. A fixed call number, in our kernel.** Today the module's call takes the first free
+loadable-module slot when it loads. A jail's filter is fixed at creation, so a filter that
+allowed "the slot hospes_trap had" would let through whatever module took that slot after
+an unload. Atrium owns the kernel: `hospes_trap` gets its own entry in freebsd-src's
+`syscalls.master`, which calls the module through a hook and answers `ENOSYS` when the
+module is not loaded. The number never changes and no other module can have it. A profile
+then names it like any other call, and jaild needs no change.
+
+**P2. Class `windows`** in `etc/jaild.policy.toml`: `include = ["app"]` plus
+`hospes_trap`. Nothing else: no `modfind` or `modstat` (they would let a hostile app list
+the loaded modules), since the runtime calls the fixed number directly.
+
+**P3. Any signed manifest may ask for it** with `[capabilities] syscalls = "windows"`; the
+wrap flow writes that line for a Windows bundle. No code in portcullisd looks at
+`peregrinus.toml` (I3 holds). No consent item and no restriction: the class adds one call
+that can only take system calls away from its caller, so a native app that asks for it
+gains nothing.
+
+**The I6 exception, stated plainly.** I6 says no kernel code is reachable only because an
+app is foreign, with `vmm.ko` as the one exception. This adds a second piece of kernel code
+that in practice only foreign apps will reach: `hospes_trap`'s call, five operations over a
+table of at most 16 ranges in the caller's own process, about 200 lines of bounds-checked
+Rust and the C around it, reviewed (hospes.md §13 R1). I6 would read: "...the exceptions
+are `vmm.ko`, for jails named in `[vmm]`, and the `hospes_trap` call, for jails of the
+`windows` classes."
+
+**P4. Fork is separate: class `windows-spawn`** = `windows` plus `fork`, `vfork`, `rfork`,
+`wait4`, `wait6`. It is a consent item like `terminal` ("Start other programs from its own
+folder"), for Windows programs that call `CreateProcess`. Children share the jail, the
+filter, the uid, the network and the rctl limits; the class requires a memory limit for
+the jail next to `maxproc`, since fork multiplies memory. A forked child keeps the sealed
+allow table; `execve` drops it, and the new program is the runtime again, which seals its
+own before any Windows code runs.
+
+**What this does not close**, stated so nobody relies on it: `execve` is in `base`, so
+foreign code that jumps into libc can start a program with no allow table. Whether it can
+run a native program it wrote itself depends on the app overlay being `noexec`; that is
+not checked yet and the gate measures it. Either way such a program is inside the same
+jail and filter, as a hostile native app would be: those are the boundary (I1), the trap
+is the correctness guard.
+
+**Gate for R2 with this in:** `winrawsys.exe` as a signed bundle through
+`portcullis launch` returns `c0000002`; an `app`-class bundle calling the number gets
+`ENOSYS`; with the module unloaded the call answers `ENOSYS` and the bundle still runs
+(untrapped, and it says so); loading another call module never lands on the number; the
+overlay `noexec` answer is recorded.
+
+**As built (2026-12-26).** `systrap(2)` is call 608 in atrium-os/freebsd-src (branch
+`claude/systrap-call`): the kernel holds a lock shared across the call and the module takes
+it exclusively to register and to unload, so no call is in flight when the module goes. The
+module, Hospes's own host library and the tests use the fixed number; nothing looks a
+number up any more. `windows` is in `etc/jaild.policy.toml`. `windows-spawn` is **not
+shipped yet**: its parts are built (the consent item "Start other programs from its own
+folder"; a profile's `include = [..., "need:memory_limit"]`, which makes jaild give the
+class only to a jail with a memory limit and makes a jaild that does not know the need
+refuse the class), but nothing has run it end to end, so the profile stays out of the
+policy and a manifest that names it fails to launch. A launcher sets
+`VAAHANA_SYSCALL_TRAP=require`, and the runtime then refuses to start when it cannot seal.
+Gate: `scripts/peregrinus-rawsys-vm-check.sh`, 11 of 11 in the cloud amd64 guest: in a
+`windows` jail the raw call returns `c0000002` and the program carries on; the same bundle
+in the `app` class refuses to start and the kernel logs the refused `systrap`; with the
+module unloaded the `windows` bundle refuses to start.
+
+Found by the gate: **the app overlay is not `noexec`**: a program an app writes into its
+own home runs. That is so for every app, not only foreign ones, and it is inside I1; it is
+recorded here because it is what makes "jump into libc's `execve`" an exit from the trap.
+
+Not built or not run: `windows-spawn` end to end. It needs three things first: portcullisd
+passes no memory ceiling for a foreground app today (`[resources]` are declarations unless
+the app is resident), so jaild would refuse every such jail; a run with the new jaild and
+portcullisd (refused without a limit, starts with one, the fork works, a raw call in the
+child traps); and Vaahana's `CreateProcess` checked in a jail. For later, from the review:
+a `need:` that mounts the overlay `noexec` for the Windows classes, which closes fork plus
+`execve` of a freshly written program. Also open: a Windows app that also needs the network (a
+manifest's class replaces `networked`, so the two do not combine yet); loading
+`hospes_trap.ko` at boot in the image; arm64.
+
+## 11. If Columen replaces FreeBSD
+
+Asked by Shankar 2026-12-26: scope now what changes if Columen
+([atrium-microkernel.md](atrium-microkernel.md), [atrium-microkernel-system.md](atrium-microkernel-system.md))
+becomes the kernel. Columen already names Peregrinus: the `jit` grant (kernel §3.5, system
+§4.6), trap dispatch (MK-D13, kernel §5.2) and the Linux and Windows personalities (system
+§5.9). This section checks those against revision 2 and against what Vaahana's runtime
+actually asks of a kernel.
+
+### 11.1 What does not change
+
+- The security rule and invariants I1 to I6 of §10.1. A jail becomes a cell; "what the
+  manifest granted" becomes "the capabilities the cell holds". I6 gets stronger: there is
+  no system-call surface to filter, so sysfil and its profiles disappear.
+- `peregrinus-bridge`, the wire format, the bundle layout, `peregrinus.toml`, the wrap
+  flow, the foreign mark. They speak Aqueduct and the SDK, which Columen keeps.
+- The Win32 runtime and the guest-facing half of the Linux layer. They are source that
+  uses POSIX through one host interface.
+- The 3D path: the `gpu` grant against a driver that assumes a hostile client.
+
+### 11.2 What changes, primitive by primitive
+
+Everything the runtime asks of the FreeBSD kernel today, and what it becomes.
+
+| The runtime uses (FreeBSD) | On Columen | Consequence |
+| --- | --- | --- |
+| Jail, sysfil, vnet, overlay volume | a cell and its capabilities; the persona's network stack cell; the store cell | simpler; the sysfil audit of §7.1 is void |
+| Hospes `procctl` hook for raw `syscall` (§10.4) | the trap page, with trap dispatch on for the cell | better: trapping from outside the trap page is the default, not an add-on. Every Peregrinus cell asks for dispatch in its manifest. The hook itself is FreeBSD-only work |
+| **Dual-mapped code cache** (one memory, a writable view and an executable view; §6 row 3, decision 4) | **forbidden.** A frame mapped executable anywhere is mapped writable nowhere. A JIT writes, unmaps, maps executable, and flips back to patch. The rule is per frame (up to 2 MiB), not per page: a flip takes the whole frame out of execution for every thread, and costs a call plus a shootdown on every core that ran the address space | the largest change. The translator patches code constantly (block chaining). On Columen it must batch emission and chain through writable *data* slots instead of patching instructions. Affects the translated (arm64) lane only |
+| Native lane: guest code mapped from the PE or ELF image; write-or-execute pages flipped on faults (§10.4) | the same, under the `jit` grant | the grant is needed even though nothing is translated: the guest's code is unverified code. Columen's text names "Vaahana's translator"; it must mean every Peregrinus cell |
+| Fault signals (`SIGSEGV`, `SIGBUS`) with register context, for Windows exceptions, guard pages, written-code detection and thread suspension | a fault message on the thread's fault endpoint (built: five words, instruction pointer, address, error, cause, count; the instruction re-runs after the reply); POSIX signals exist only as the personality library's emulation (system §5.4), which is slow | the runtime's fault path must not assume signals. On Columen it is a handler thread in the same cell reading fault messages. Exception-heavy programs make this a hot path: measure |
+| Large sparse reservations, commit on demand, many `mprotect` calls (`VirtualAlloc`, the 47-bit guest range) | requests to the memory manager cell; page faults go through a user-space pager | the performance risk Columen already names, concentrated here. Measure with a real program at Columen's M3 |
+| TEB pointer in the thread's GS base (`sysarch`, or `wrgsbase`) | `WRGSBASE` in the thread itself; FS and GS base are per-thread registers, saved and restored (built) | none |
+| Threads and `_umtx_op` | the personality library (system §5.5) | none |
+| `fork`, `execve` | spawn is native; `fork` is copy-on-write through the memory manager and slow (system §4.7) | Windows children are already guests inside one process. The Linux layer should prefer spawn |
+| Files, sockets, `kqueue` | the personality library over the store and network cells | the Linux layer today emulates `epoll` on `kqueue`; on Columen that would be an emulation on an emulation. It should sit on a shared POSIX core beside the FreeBSD personality |
+| Capsicum in the `[[workers]]` child | a second cell with fewer capabilities | simpler |
+| **`vmm.ko` and the VM lane (§10.6)** | **nothing in Columen v1.** Hosting VMs is v2 (kernel §15.3): VCPU objects, a VM is a cell | see §11.3 |
+
+### 11.3 The Linux decision turns over
+
+On FreeBSD the VM lane is the default for Linux apps (§10.2) because a real kernel is the
+cheap way to full compatibility. Columen v1 has no VM lane. So on Columen:
+
+- The in-cell Linux personality becomes the main way Linux apps run, and its depth
+  becomes a product question, as the 2026-12-21 personalities study said.
+- Apps that need a real Linux kernel (Chromium's own sandbox, so every Electron app,
+  Claude desktop and Pons among them) have no home until Columen v2, except Vaahana's
+  software machine (`x86-soft`), which needs only the `jit` grant and is several times
+  slower.
+- When v2 comes, the monitor needs a Columen backend beside its KVM, HVF and bhyve ones.
+  Vaahana's bhyve binding is about 1,300 lines, so this is small.
+
+### 11.4 What to do now so that both kernels stay open
+
+Rules for the design phase. Each is cheap today and expensive to retrofit.
+
+1. **One host interface.** Everything the runtime asks of the kernel goes through
+   Vaahana's host layer (`rt/sys.rs`, `rt/win/host.rs`), and the table in §11.2 is the
+   list. A new primitive is added to the table, with its Columen form, in the commit
+   that starts using it. Peregrinus's own crates use only Aqueduct and the SDK.
+2. **Executable memory has one model: write, then execute, flip to patch.** The native
+   lane is built that way from the start (§10.4 already says so). Dual mapping stays as
+   a FreeBSD-only optimisation of the translated lane, never something correctness or
+   the security argument depends on.
+3. **Faults behind an interface.** The port of `rt/native/` to FreeBSD (R1) keeps the
+   fault path as "a fault record arrives, a decision goes back", fed by a signal
+   handler on FreeBSD.
+4. **No `fork` in the jail lane.**
+5. **The bridge is the same in both lanes,** so a Linux app can move from the VM lane to
+   the in-cell personality with no service noticing. Nothing in base depends on the VM
+   lane (Pons is the accepted exception and says so).
+6. **Do not deepen FreeBSD-specific Linux emulation.** Until the POSIX core exists, the
+   in-jail Linux layer stays at "programs that pass".
+
+Asks put to the Columen design thread, with its answers of 2026-12-26 (x86-64 only is built):
+
+| # | Ask | Answer |
+| --- | --- | --- |
+| C1 | The `jit` grant covers every Peregrinus cell, native lane included, not only the translator. | Fits. The grant is bound to an address space, not to a translator; kernel §3.5's wording will be changed. |
+| C2 | A thread can set its own FS and GS base. | Covered and built: FSGSBASE is on, no kernel call. |
+| C3 | A cost model for a cell with hundreds of megabytes of executable frames. | Not one slot per page: frames go up to 2 MiB, so 300 MB of code is about 150 frames and 150 grant copies, mapped with `MapBatch`. The real costs are that a flip stops the whole frame for every thread and that an unmap waits for the other cores (it can answer Busy once). Code and writable data cannot share a frame, so the edges of PE sections need small frames. |
+| C4 | A fast path for a fault handled by another thread of the same cell. | Not there. It works today but changing the faulter's registers costs four kernel entries (fault, read registers, write registers, reply). A reply that carries registers is listed as open, to be decided on M3 numbers. |
+| C5 | Trap dispatch by manifest for Peregrinus cells. | As specified (kernel §5.2, off unless the manifest asks); not built yet. Without it a foreign trap is a fault message. |
+| C6 | Peregrinus's fault and memory paths among the M3 measurements. | Will be added. |
+
+What the answers add to the rules above:
+
+7. **Lay out guest code by how often it is patched.** On Columen the loader picks small
+   frames where code is patched or sits beside writable data (the edges of PE sections,
+   pages a guest rewrites) and large frames elsewhere. The runtime's region table
+   (`rt/win/mem.rs`) already records each region's kind; keep page protections flowing
+   through it so that this choice has one place to live.
+8. **Count faults that change registers.** Each costs four kernel entries on Columen
+   until C4 is settled. Windows exception dispatch and thread suspension are the two
+   users; neither should grow new fault-driven tricks in the native lane.

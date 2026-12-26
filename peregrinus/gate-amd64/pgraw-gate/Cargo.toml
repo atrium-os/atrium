@@ -1,0 +1,12 @@
+[package]
+name = "pgraw-gate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Entry program of the Peregrinus raw-system-call gate bundle: becomes the Windows runtime with the trap required"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+strip = true

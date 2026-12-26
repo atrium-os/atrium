@@ -1,0 +1,13 @@
+[app]
+id = "org.atrium.peregrinus.sevenzip"
+name = "7-Zip (Windows)"
+version = "24.9.0"
+entry = "bin/pg7z"
+commands = ["bin/vaahana-x86"]
+
+[capabilities]
+network = "none"
+
+[resources]
+memory = "1G"
+cpu = 100

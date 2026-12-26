@@ -197,6 +197,10 @@ struct Run {
     /// took the thread. `None` for time without an end, which no
     /// core counts.
     time: Option<(ObjId, u64, (u64, u64), u8)>,
+    /// The SchedContext the thread was bound to when the core took
+    /// it from its queue, with a budget or without. `None` where a
+    /// core was handed the thread (a world without queues).
+    sched: Option<(ObjId, u64)>,
 }
 
 /// A kernel call: an operation of the capability model.
@@ -2360,6 +2364,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             space_born: born(space).ok_or(JoinError::Internal)?,
             root,
             time: Self::counted(&self.caps, t),
+            sched: if self.queues {
+                self.caps.objs.get(usize::from(t.0)).and_then(|o| o.sched)
+            } else {
+                None
+            },
         };
         // A period of its budget starts, if none runs, and the core
         // counts from now.
@@ -3747,6 +3756,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             && caps.runs_in_time(r.thread)
             && caps.thread_space(r.thread) == Some(r.space)
             && Self::counted(caps, r.thread) == r.time
+            // And its time is the SchedContext the core took it
+            // with, budget or none (review finding C-B-9).
+            && r.sched.is_none_or(|s| {
+                caps.objs.get(usize::from(r.thread.0)).and_then(|o| o.sched) == Some(s)
+            })
     }
 
     /// Whether the root the core loaded for the thread is still the top

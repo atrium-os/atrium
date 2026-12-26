@@ -1968,6 +1968,11 @@ them written back over its own data. The kernel keeps clients apart:
 - `kenv hw.atrium_rdna2.inject=0x40` (`RDNA2_INJECT_NO_CACHE`, set at boot,
   root-only) drops all of this and withholds `FEAT_CACHE_ISOLATED`. It is
   the negative control for `tests/si_cache.c`.
+- `kenv hw.atrium_rdna2.inject=0x80` (`RDNA2_INJECT_VM_UC`, read at attach,
+  root-only) maps every client page MTYPE UC instead of NC, so GL2 keeps
+  none of them. It is a diagnostic, to tell a stale GL2 line from other
+  faults. UC made the depth test non-deterministic on gfx1036, so depth
+  results under it say nothing.
 
 `FEAT_CACHE_ISOLATED` means that the kernel does amdgpu's cache upkeep
 (the per-IB acquire, a write-back and invalidate before freed pages are
@@ -2168,3 +2173,86 @@ then one line saying the rest go unreported.
   depth fault. A jailed executor gets no environment from the broker, so
   the switch doesn't reach it there; if bisecting a shipped system needs
   that, it can become a broker option.
+
+### Vertex reuse (2026-12-26)
+
+With `VGT_REUSE_OFF` 0, gfx1036 indexed draws of a mesh with shared
+corners lose instances: some instances are drawn with another instance's
+attributes. The first case found was Ludus's crate, 8 corners and 36
+UINT32 indices drawn 10,000 times. It loses 1 to 57 of them a draw, mostly
+in runs of three, in places that move from run to run (run
+`igpu-20261226T123316Z-cube`).
+
+- The rows the GPU copies in the same submit match the host's, so the row
+  data reaches the GPU intact.
+- The loss is not depth, HTILE, HiZ, early Z, binning, tiling, the GL2
+  cache, direct map or FP16 exports: the example and Ludus fail with each
+  of those off (runs `-rows`, `-htile`).
+- Quads (4 shared corners), single triangles and 24-vertex meshes without
+  shared corners do not show it.
+- `VGT_REUSE_OFF` 1 fixes it, and so does `GE_CNTL.BREAK_WAVE_AT_EOI` for
+  the cube example. Ludus's 10,000-crate test needs reuse off.
+- One draw per instance still loses pixels with reuse on, so reuse also
+  misleads across draws, not only across instances.
+
+radv runs gfx1036 NGG with reuse on. Our GE_CNTL, VGT_GS_ONCHIP_CNTL,
+GE_MAX_OUTPUT_PER_SUBGROUP, PA_CL_NGG_CNTL and the shader's count handling
+match radv and ACO:
+
+- GS_ALLOC_REQ comes from wave 0 with gs_tg_info's totals;
+- the export guards come from merged_wave_info bits 7:0 and 15:8;
+- the primitive is exported from v0 unchanged.
+
+Run `igpu-20261226T125047Z-reuse` tried the two settings where we differ
+from radv. Neither fixes reuse:
+
+- `PRIMGEN_PASSTHRU_NO_MSG` with no GS_ALLOC_REQ (radv's way on Navi23
+  and later);
+- `VGT_VERTEX_REUSE_BLOCK_CNTL` at 0, at 30, or unwritten after
+  CLEAR_STATE. We write 14; radv leaves it at the clear-state value on
+  gfx10. We keep writing 14.
+
+The same run found:
+
+- one instance of a 33x33 grid (1,089 shared corners, 2,048 triangles) is
+  right with reuse on, so the fault is not count handling;
+- with reuse on, one draw per instance is still wrong. Reuse goes wrong
+  when the instance changes and the index does not, between instances in a
+  draw or between draws.
+
+So the RDNA2 command builder sets `VGT_REUSE_OFF` 1 for every pipeline.
+It costs about 1% on the grid, where reuse can help: medians of 325.2 to
+325.4 µs with reuse off, 321.9 to 324.0 with it on. With it off, Ludus's
+probe matches llvmpipe and Ludus's batch tests pass.
+
+Open: why reuse is wrong here, which no radv setting explains. The
+reviewer's guess is that reuse keys on the index and the GE's own
+instance id, and carries across a draw boundary or an instance step the GE
+does not see. Two arms for a later run, both with reuse on:
+
+1. `EVENT_WRITE VGT_FLUSH` between draws. If one draw per instance then
+   passes, reuse carries across draws.
+2. instanceCount = first + count, with the shader skipping instances
+   below first. If multi-instance draws then pass, the GE does not see
+   the instance step.
+
+`loader_graphics_instance_rows` with `INSTANCE_ROWS_LUDUS=1` is the test.
+It includes the grid pass, and `INSTANCE_ROWS_TIME=n` prints GPU times.
+
+#### Diagnostic switches (gfx1036 executor)
+
+All off by default. Each one is an environment variable of the unjailed
+executor.
+
+| Switch | Effect |
+|---|---|
+| `ATRIUM_RDNA2_REUSE_ON=1` | Vertex reuse back on (`VGT_REUSE_OFF` 0), to reproduce the fault |
+| `ATRIUM_RDNA2_GE_EOI=1` | `GE_CNTL.BREAK_WAVE_AT_EOI` |
+| `ATRIUM_RDNA2_VS_W32=1` | `VGT_SHADER_STAGES_EN.VS_W32_EN`, as radv sets it |
+| `ATRIUM_RDNA2_DB_OVERRIDE=<u32>` | `DB_RENDER_OVERRIDE` (0x2a forces HiZ and HiS off) |
+| `ATRIUM_RDNA2_LATE_Z=1` | Late Z: `DB_SHADER_CONTROL.Z_ORDER` 0 |
+| `ATRIUM_RDNA2_HTILE=0` | No HTILE on depth targets |
+| `ATRIUM_RDNA2_BINNING=0` | No primitive binning |
+| `ATRIUM_RDNA2_TILED_COLOR=0` | Linear colour targets |
+| `ATRIUM_RDNA2_FP16_EXPORT=0` | 32-bit colour exports |
+| Module `hw.atrium_rdna2.inject` 0x80 | Client pages mapped MTYPE UC (root only) |

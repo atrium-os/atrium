@@ -5320,11 +5320,72 @@ Review of 2de36fe (no High). Asked for and built:
     and it ends there 5 counts later. Three planted faults, each
     found by this test: no comparison of what was counted in
     `still_runs` (6 tests fail), none in the model's `runs` (6), no
-    `own_stops` at `expire` (11). Where neither time has a budget
-    there is nothing to count and the server keeps the core until it
-    leaves it, the rule for any thread whose time is put elsewhere
-    (C-S1-2); a thread with no budget is bounded by nothing on any
-    core, which is what handing out such time means.
+    `own_stops` at `expire` (11). Closed by the reviewer; what was
+    left, the stay where neither time has a budget, is C-B-9.
+  - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
+    the design note; built so that it cannot arise; not reviewed).**
+    Kernel spec §6.2d: word 252 of a server's message buffer is one
+    more for each caller the server took that leaves unanswered.
+    C-IPC-7, High if built wrong: a frame remembered at the meeting
+    may be revoked and retyped into another cell's memory before the
+    caller leaves, and the kernel would write there. Built: the
+    Reply object names the thread (address and birth stamp), and
+    `hint` finds the buffer through the thread's own slot when it
+    writes. Tests: lockstep
+    `a_caller_that_leaves_unanswered_counts_in_the_buffer_its_server_has_then`
+    (a deadline counts one; an answer none; with another buffer set
+    and the old frame deleted between meeting and departure, the new
+    buffer has the hint and the memory where the old was is as it
+    was); the harness follows the hint word of every buffer after
+    every step, and the walks with buffers must see more than 20
+    hints (69, 81 and 124 measured); the kernel's host test of the
+    reserve reads the word through the kernel after each of two
+    deadlines (1, then 2). Eight planted faults, all found: no
+    hint; a hint for an answered caller; no birth check (8 walks,
+    which destroy servers that hold callers); the name not cleared
+    at the departure; another word; the caller's buffer in place of
+    the taker's; no count in the model; a count for a receiver's
+    wait in the model. Not done: the reviewer's plant "write to the
+    frame of the meeting" has nothing to plant against, since no
+    frame is kept; a test that retypes the old frame's memory into
+    another object (the test deletes the frame and reads the raw
+    memory); a root image case. The reviewer's point that no
+    message reaches the word holds by the bound of a long message
+    (word 233) and is checked by the harness, which compares all 512
+    words of every followed buffer after every message.
+  - **C-B-9 (Low, the reviewer's; fixed, not reviewed).** With no
+    budget on the lent time nor on the reserve, a server that a
+    caller's deadline put back on its reserve kept the core it was
+    on, where its reserve is not, until it left it: only contexts
+    with a budget were compared (`Counted`), and the second server,
+    with the lent time back on that time's own core, waited behind
+    it. Time without an end comes from SchedControl only, hence Low.
+    Fix, as the reviewer proposed: a core's block names the
+    SchedContext its thread was bound to at the take (`RUN_SCHED`),
+    `still_runs` is false where the thread is bound to another now,
+    budget or none, and the joined model's `Run` has the same and
+    its `runs` compares it. C-S1-2 stays what it says: the same
+    context put elsewhere by its owner is no stop. What changes
+    beside the stay: a thread on its reserve that meets a lending
+    caller in its receive no longer runs on where it is with the
+    lender's deadline moved to it (C-L-14), it is taken by the core
+    the lent time is on, where that deadline is already; and a
+    server whose time changes waits its turn behind the threads in
+    that queue (on one core, behind the callers it sent away and its
+    timed-out caller). Three host tests of the kernel that read
+    statuses in the old order follow the new one. Tests: the
+    three-lender test's run with a reserve and no budget (the
+    server leaves core 1 at the deadline) and the C-L-14 test,
+    rewritten. Plants: no comparison in `still_runs`, and none in
+    the model's `runs`: 9 lockstep tests fail for each (those two
+    and seven walks), and one host test of the kernel for the
+    first. A third, `RUN_SCHED` not cleared at a stand down, changes
+    nothing: the words are read only while the block names a thread
+    and are written at every take. Said plainly: the follow at the
+    exit of `run_unsettled` now moves nothing in a world with queues
+    and is kept for worlds where a test hands a core its thread.
+    Gate, and the boot under Vaahana 218 of 218 (software machine;
+    kernel logic only, no processor behaviour).
   - **C-B-7 (Medium, the reviewer's, on its reading of
     6be9147a; reproduced and built 2026-12-26, not
     reviewed): the same at the end of a core's own call.**
