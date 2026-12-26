@@ -919,7 +919,11 @@ fn compute_image_footprint_for_target(
         // gfx1036 tiles a single-layer image's mips too (bloom chains,
         // mipped render targets), laid out as addrlib does; GFX12 tiles one
         // mip only.
-        let mips = if gfx10 && req.array_layers == 1 { 1 } else { req.mip_levels };
+        let chain_ok = |bpp: u32| aqueduct_gpu::tiling::gfx10_colour_mip_chain(bpp, req.width, req.height, req.mip_levels).is_some();
+        let mips = match kind {
+            DirectImageKind::Color { bpp, .. } if gfx10 && req.array_layers == 1 && chain_ok(bpp) => 1,
+            _ => req.mip_levels,
+        };
         if !is_3d
             && is_tiled_64kb_1x_color(
                 req.width,

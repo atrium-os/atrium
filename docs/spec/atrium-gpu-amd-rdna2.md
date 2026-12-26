@@ -1636,7 +1636,12 @@ and `CB_COLOR*_ATTRIB2.MAX_MIP`, as radv's `ac_init_gfx10_cb_surface` sets
 them. A whole-layer fill is only for a one-mip image, and
 `ClearColorImage` clears each mip of such an image through its own view.
 The driver's memory requirement is the larger of the chain and the linear
-levels, so the image fits whichever the executor picks.
+levels, so the image fits whichever the executor picks. The chain function
+takes only what was checked (4 and 8 bytes a texel, 1..4096 a side, up to
+13 mips, 2762 sizes against addrlib); anything else stays linear. Every
+gfx1036 pass sets the screen scissor to its extent (a mip's, for a pass
+into one), so an app scissor or viewport larger than the level can't reach
+the next mip of a chain (`loader_mip_render`'s wide cases check it).
 
 The swizzle is chosen once, in `compute_image_footprint`, and kept on the
 image (`ComputedImageFootprint::sw_mode`, `DirectTarget::sw_mode`). Every

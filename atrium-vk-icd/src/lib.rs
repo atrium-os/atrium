@@ -12468,14 +12468,15 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     if let Some(is_color_8bpp) = tiled_colour_candidate(&img, device_is_gfx1036(dev)) {
                         if img.mip_levels > 1 {
                             // The executor's chain (addrlib's), or the linear
-                            // levels if it keeps the image linear.
+                            // levels if it keeps the image linear (as it does
+                            // past the chain's checked range).
                             let chain = aqueduct_gpu::tiling::gfx10_colour_mip_chain(
                                 if is_color_8bpp { 8 } else { 4 },
                                 img.width,
                                 img.height,
                                 img.mip_levels,
                             )
-                            .map_or(u64::MAX, |c| c.bytes);
+                            .map_or(0, |c| c.bytes);
                             (chain.max(logical.next_multiple_of(4096)), 65_536u64)
                         } else {
                             let bx = (img.width as u64).div_ceil(128);

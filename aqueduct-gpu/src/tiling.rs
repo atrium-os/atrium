@@ -20,11 +20,11 @@ pub struct Gfx10ColourMipChain {
     pub offsets: Vec<u64>,
 }
 
-/// The chain of a `width` x `height` image of `bpp` bytes a texel (1, 2,
-/// 4, 8 or 16) with `mip_levels` levels (1..=15). `None` for anything else,
-/// or a chain past `u64`.
+/// The chain of a `width` x `height` image (each 1..=4096) of `bpp` bytes a
+/// texel (4 or 8) with `mip_levels` levels (1..=13): the range checked
+/// against addrlib. `None` for anything else.
 pub fn gfx10_colour_mip_chain(bpp: u32, width: u32, height: u32, mip_levels: u32) -> Option<Gfx10ColourMipChain> {
-    if !matches!(bpp, 1 | 2 | 4 | 8 | 16) || width == 0 || height == 0 || !(1..=15).contains(&mip_levels) {
+    if !matches!(bpp, 4 | 8) || !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || !(1..=13).contains(&mip_levels) {
         return None;
     }
     // A 64 KiB block holds 2^(16 - log2 bpp) texels, the width taking the
@@ -57,9 +57,9 @@ mod tests {
     use super::*;
 
     /// Values printed by mesa's addrlib for raphael_mendocino (gfx1036,
-    /// GB_ADDR_CONFIG 0x42), `ADDR_SW_64KB_R_X`, one slice. The model was
-    /// also checked against addrlib on 2394 sizes (4 and 8 bpp, 64..4096 a
-    /// side, 2..13 mips) with no difference.
+    /// GB_ADDR_CONFIG 0x42), `ADDR_SW_64KB_R_X`, one slice. The function
+    /// was also checked against addrlib on 2762 sizes (4 and 8 bpp, 1..4096
+    /// a side, 2..13 mips) with no difference.
     #[test]
     fn matches_addrlib_on_gfx1036() {
         let cases: &[(u32, u32, u32, u32, u64, u32, &[u64])] = &[
@@ -86,9 +86,12 @@ mod tests {
 
     #[test]
     fn refuses_what_it_does_not_lay_out() {
-        assert!(gfx10_colour_mip_chain(3, 64, 64, 2).is_none());
+        for bpp in [1, 2, 3, 16] {
+            assert!(gfx10_colour_mip_chain(bpp, 256, 256, 2).is_none(), "{bpp}");
+        }
         assert!(gfx10_colour_mip_chain(4, 0, 64, 2).is_none());
-        assert!(gfx10_colour_mip_chain(4, 64, 64, 16).is_none());
+        assert!(gfx10_colour_mip_chain(4, 4097, 64, 2).is_none());
+        assert!(gfx10_colour_mip_chain(4, 64, 64, 14).is_none());
         assert!(gfx10_colour_mip_chain(4, 64, 64, 0).is_none());
     }
 }

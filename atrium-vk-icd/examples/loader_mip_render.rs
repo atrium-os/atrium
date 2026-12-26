@@ -13,7 +13,9 @@
 //! render area one texel in from the left and top edges, and in half the
 //! cases a full-screen green triangle drawn after it. Every texel of every
 //! mip and layer is read back: the render area of the view's mip and layer
-//! holds green (drawn) or white, and everything else its own value. 48 cases,
+//! holds green (drawn) or white, and everything else its own value; 8 tiled
+//! draws use mip 0's viewport and scissor, and every other mip must be
+//! untouched. 56 cases,
 //! and one pass through views of two different mips, which must fail to
 //! record (one mip per pass) and leave the device up.
 use ash::vk;
@@ -109,6 +111,9 @@ struct Case {
     layer: u32,
     draw: bool,
     start: Start,
+    /// The draw's viewport and scissor are mip 0's, larger than the level:
+    /// nothing may land outside the level (in a tiled chain, another mip).
+    wide: bool,
 }
 
 fn memory_type(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> u32 {
@@ -180,7 +185,10 @@ fn main() -> std::process::ExitCode {
                     let mip = *mip;
                     for start in [Start::RenderPass, Start::Dynamic] {
                         for draw in [false, true] {
-                            cases.push(Case { w, h, layers, mip, layer, draw, start });
+                            cases.push(Case { w, h, layers, mip, layer, draw, start, wide: false });
+                            if tiled && draw {
+                                cases.push(Case { w, h, layers, mip, layer, draw, start, wide: true });
+                            }
                         }
                     }
                 }
@@ -334,8 +342,9 @@ fn main() -> std::process::ExitCode {
                     .vertex_binding_descriptions(&bind)
                     .vertex_attribute_descriptions(&attrs);
                 let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-                let vpt = [vk::Viewport { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32, min_depth: 0.0, max_depth: 1.0 }];
-                let sc = [area];
+                let (vw, vh) = if c.wide { (c.w, c.h) } else { (mw, mh) };
+                let vpt = [vk::Viewport { x: 0.0, y: 0.0, width: vw as f32, height: vh as f32, min_depth: 0.0, max_depth: 1.0 }];
+                let sc = [if c.wide { vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: c.w, height: c.h } } } else { area }];
                 let vps = vk::PipelineViewportStateCreateInfo::default().viewports(&vpt).scissors(&sc);
                 let rs = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
                 let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -479,7 +488,7 @@ fn main() -> std::process::ExitCode {
                 c.mip,
                 c.layer,
                 if matches!(c.start, Start::RenderPass) { "render pass" } else { "dynamic rendering" },
-                if c.draw { " and a draw" } else { "" },
+                if c.wide { " and a draw with mip 0's viewport and scissor" } else if c.draw { " and a draw" } else { "" },
             );
             if let Err(e) = dev.end_command_buffer(cb) {
                 println!("{name}: refused at record ({e:?})  WRONG");
@@ -497,6 +506,11 @@ fn main() -> std::process::ExitCode {
                         for y in 0..h {
                             for x in 0..w {
                                 let inside = m == c.mip && l == c.layer && x >= 1 && y >= 1;
+                                // Outside the render area but inside the
+                                // level, a draw's texels are undefined.
+                                if c.wide && m == c.mip && l == c.layer && !inside {
+                                    continue;
+                                }
                                 let want = if !inside {
                                     initial(m, l, x, y)
                                 } else if c.draw {
