@@ -741,8 +741,8 @@ fn build_passthrough_vs_d5() -> Vec<u8> {
 }
 
 /// `gl_Position = vec4(pos + extra, 1)`, `pos` at Location 0 and `extra`
-/// (a vec3) at Location 8.
-fn build_vs_pos_plus_location8() -> Vec<u8> {
+/// (a vec3) at Location `at`.
+fn build_vs_pos_plus_location(at: u32) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::spirv::{
         AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel,
@@ -770,7 +770,7 @@ fn build_vs_pos_plus_location8() -> Vec<u8> {
     let in_pos = b.variable(ptr_in_vec3, None, StorageClass::Input, None);
     b.decorate(in_pos, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(0)]);
     let in_extra = b.variable(ptr_in_vec3, None, StorageClass::Input, None);
-    b.decorate(in_extra, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(8)]);
+    b.decorate(in_extra, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(at)]);
     let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
     let c_zero = b.constant_bit32(i32_ty, 0u32);
     let c_one_f = b.constant_bit32(f32_ty, 1.0f32.to_bits());
@@ -800,6 +800,44 @@ fn build_vs_pos_plus_location8() -> Vec<u8> {
 /// vertex's record, memory the daemon never wrote).
 #[test]
 fn tier2_backend_an_input_without_an_attribute_reads_zeros() {
+    for at in [8, 15] {
+        let (asm, pixels, draws) = draw_pos_plus_location(at);
+        assert_eq!(draws, 1, "Location {at}: the draw was skipped");
+        let asm = asm.expect("vertices assembled");
+        assert_eq!((asm.stride, asm.attribute_offsets.clone()), (24, vec![0, 12, 24]),
+            "packed to the shader's inputs: vec3 at Location 0, vec3 at Location {at}");
+        // Three vertices and one zeroed record after the last.
+        assert_eq!(asm.bytes.len(), 4 * 24, "Location {at}: a guard record follows the last vertex");
+        for v in 0..3 {
+            assert!(asm.bytes[v * 24 + 12..v * 24 + 24].iter().all(|&b| b == 0),
+                "vertex {v}: Location {at} reads {:?}", &asm.bytes[v * 24 + 12..v * 24 + 24]);
+        }
+        assert!(asm.bytes[72..].iter().all(|&b| b == 0), "guard record");
+        // The triangle is where its positions alone put it.
+        let px = |x: usize, y: usize| { let i = (y * 8 + x) * 4; [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]] };
+        for (x, y) in [(2, 2), (4, 2), (3, 3), (4, 4)] {
+            assert_eq!(px(x, y), [255, 51, 51, 255], "Location {at}: inside ({x},{y})");
+        }
+        for (x, y) in [(0, 0), (7, 7), (4, 0)] {
+            assert_eq!(px(x, y), [0, 0, 0, 0], "Location {at}: outside ({x},{y})");
+        }
+    }
+}
+
+/// A vertex shader input at a Location past what the driver offers
+/// (`maxVertexInputAttributes` = 16) is refused: the draw is skipped and
+/// nothing is assembled for it.
+#[test]
+fn tier2_backend_an_input_past_the_last_location_refuses_the_draw() {
+    let (_, pixels, draws) = draw_pos_plus_location(16);
+    assert_eq!(draws, 0, "a draw with an input at Location 16 ran");
+    assert!(pixels.iter().all(|&b| b == 0), "the refused draw wrote pixels");
+}
+
+/// Draws the hello triangle with `build_vs_pos_plus_location(at)`, a
+/// pipeline giving Location 0 (position) and an unread vec2 at Location
+/// 1: what was assembled, the 8x8 pixels, and how many draws ran.
+fn draw_pos_plus_location(at: u32) -> (Option<aqueduct_gpu_host::tier2_backend::AssembledVertices>, Vec<u8>, u64) {
     use aqueduct_gpu::frame::{BindVertexBufCmd, DrawCmd, FrameBuilder, SetViewportCmd};
     use aqueduct_gpu::opcodes::FrameOp;
     use aqueduct_gpu::{
@@ -812,7 +850,7 @@ fn tier2_backend_an_input_without_an_attribute_reads_zeros() {
         abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
         compile_binary: locate_compile_binary(),
     }));
-    let vs_id = registry.register(&build_vs_pos_plus_location8()).expect("vs");
+    let vs_id = registry.register(&build_vs_pos_plus_location(at)).expect("vs");
     let fs_id = registry.register(&build_constant_color_spirv([1.0, 0.2, 0.2, 1.0]))
         .expect("fs");
     let backend = Tier2Backend::new(registry);
@@ -851,24 +889,7 @@ fn tier2_backend_an_input_without_an_attribute_reads_zeros() {
     fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
     fb.push(FrameOp::EndRenderPass, &[]).unwrap();
     backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF054), 1, fb.as_bytes());
-    assert_eq!(backend.draw_count(), 1);
-
-    let asm = backend.last_assembled_vertices().expect("vertices assembled");
-    assert_eq!((asm.stride, asm.attribute_offsets.clone()), (24, vec![0, 12, 24]),
-        "packed to the shader's inputs: vec3 at Location 0, vec3 at Location 8");
-    for v in 0..3 {
-        assert!(asm.bytes[v * 24 + 12..v * 24 + 24].iter().all(|&b| b == 0),
-            "vertex {v}: Location 8 reads {:?}", &asm.bytes[v * 24 + 12..v * 24 + 24]);
-    }
-    // The triangle is where its positions alone put it.
-    let pixels = backend.read_image_pixels(image_id).unwrap();
-    let px = |x: usize, y: usize| { let i = (y * 8 + x) * 4; [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]] };
-    for (x, y) in [(2, 2), (4, 2), (3, 3), (4, 4)] {
-        assert_eq!(px(x, y), [255, 51, 51, 255], "inside ({x},{y})");
-    }
-    for (x, y) in [(0, 0), (7, 7), (4, 0)] {
-        assert_eq!(px(x, y), [0, 0, 0, 0], "outside ({x},{y})");
-    }
+    (backend.last_assembled_vertices(), backend.read_image_pixels(image_id).unwrap(), backend.draw_count())
 }
 
 #[test]

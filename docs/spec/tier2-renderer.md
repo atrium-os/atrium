@@ -807,11 +807,17 @@ hands a fragment the same bits as the scalar path
 **Vertices are packed to the vertex shader's inputs.** The daemon reads
 where the vertex stage's compiled code reads each Location input from its
 SPIR-V (`Tier2Registry::vs_inputs`: location, offset, bytes, in Location
-order; a record past `MAX_VERTEX_RECORD_BYTES`, 1024, is refused as no
-layout) and packs every assembled vertex to exactly that record: an input
+order) and packs every assembled vertex to exactly that record: an input
 the pipeline gives no attribute is zeros, an attribute narrower than its
 input is followed by zeros, and an attribute the shader does not read is
-dropped. Packed by the pipeline's attributes alone, an input with no
+dropped. One zeroed record follows the last vertex. The layout is checked
+before it is used (`checked_vs_inputs`): each input a 32-bit scalar or
+vector of one to four components, at its own Location below
+`MAX_VERTEX_INPUT_LOCATIONS` (16, the driver's `maxVertexInputAttributes`),
+offsets packed in Location order; any other module, or one that does not
+translate, gets no layout and its draws are skipped. Vertices keep the
+attribute packing only with no vertex shader bound, where nothing reads
+them. Packed by the pipeline's attributes alone, an input with no
 attribute (Ludus's mesh normal at Location 8 in a pipeline for meshes
 without normals) read the next input's or the next vertex's bytes, and
 past the last vertex memory the daemon had not written, so a frame

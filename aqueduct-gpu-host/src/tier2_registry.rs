@@ -91,7 +91,7 @@ pub struct Tier2Registry {
     fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
     /// Per-VS input records (lazy, cached): see [`Self::vs_inputs`].
-    vs_inputs_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[VsInput]>>>,
+    vs_inputs_by_id: Mutex<HashMap<Tier2ShaderId, Option<Arc<[VsInput]>>>>,
     /// Per shader id: each graphics stage's uniform blocks in the order
     /// its code reads them (see [`Tier2Registry::uniform_blocks`]).
     uniform_blocks_by_id: Mutex<HashMap<Tier2ShaderId, Arc<StageUniformBlocks>>>,
@@ -418,29 +418,22 @@ impl Tier2Registry {
     /// inputs in one vertex's record, from its own SPIR-V, in Location
     /// order. Vertex assembly packs a vertex to exactly this layout, so
     /// an input the pipeline gives no attribute reads zeros, never the
-    /// next input's or the next vertex's bytes. Empty when the module
-    /// does not translate, has no vertex entry point, or its record
-    /// would pass `MAX_VERTEX_RECORD_BYTES`.
-    pub fn vs_inputs(&self, id: Tier2ShaderId) -> Arc<[VsInput]> {
+    /// next input's or the next vertex's bytes. `None`, and the draw is
+    /// refused, when the module does not translate, has no vertex entry
+    /// point, or its inputs are not what the driver offers (see
+    /// `checked_vs_inputs`). An empty layout is a vertex shader with no
+    /// Location inputs.
+    pub fn vs_inputs(&self, id: Tier2ShaderId) -> Option<Arc<[VsInput]>> {
         if let Some(l) = self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
-            return Arc::clone(l);
+            return l.clone();
         }
-        let inputs: Arc<[VsInput]> = self.get_spirv(id)
+        let inputs: Option<Arc<[VsInput]>> = self.get_spirv(id)
             .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
             .filter(|m| m.entry_points.iter()
                 .any(|e| e.stage == atrium_spv_ir::ShaderStage::Vertex))
-            .map(|m| {
-                let mut v: Vec<VsInput> = m.vertex_inputs.iter()
-                    .map(|i| VsInput { location: i.location, offset: i.offset, bytes: ir_type_bytes(&i.ty) })
-                    .collect();
-                v.sort_by_key(|i| i.location);
-                v
-            })
-            .filter(|v| v.iter().all(|i| i.offset.checked_add(i.bytes)
-                .is_some_and(|end| end <= MAX_VERTEX_RECORD_BYTES)))
-            .unwrap_or_default()
-            .into();
-        self.cache_if_held(&self.vs_inputs_by_id, id, Arc::clone(&inputs));
+            .and_then(|m| checked_vs_inputs(&m.vertex_inputs))
+            .map(Into::into);
+        self.cache_if_held(&self.vs_inputs_by_id, id, inputs.clone());
         inputs
     }
 
@@ -4676,9 +4669,46 @@ mod srgb_tests {
 }
 
 /// Bytes of a scalar, vector or matrix interface type (0 for others).
-/// The most bytes one vertex's input record may take (32 Locations of
-/// four 64-bit components).
-pub const MAX_VERTEX_RECORD_BYTES: u32 = 1024;
+/// Vertex shader input Locations the driver offers
+/// (`maxVertexInputAttributes`): Locations `0..MAX_VERTEX_INPUT_LOCATIONS`.
+pub const MAX_VERTEX_INPUT_LOCATIONS: u32 = 16;
+
+/// A vertex shader's Location inputs as `VsInput`s in Location order, or
+/// `None` unless each is a 32-bit scalar or vector of one to four
+/// components at its own Location below `MAX_VERTEX_INPUT_LOCATIONS`,
+/// and the offsets are those inputs packed in Location order (what the
+/// compiled code reads). The SPIR-V is the client's: anything else is
+/// refused, not repaired.
+fn checked_vs_inputs(inputs: &[atrium_spv_ir::VertexInput]) -> Option<Vec<VsInput>> {
+    use atrium_spv_ir::{Type, VecElement};
+    let word = |e: &VecElement| matches!(e, VecElement::F32 | VecElement::I32 | VecElement::U32);
+    let mut v = Vec::with_capacity(inputs.len());
+    for i in inputs {
+        let bytes = match &i.ty {
+            Type::I32 | Type::U32 | Type::F32 => 4,
+            Type::Vec2(e) if word(e) => 8,
+            Type::Vec3(e) if word(e) => 12,
+            Type::Vec4(e) if word(e) => 16,
+            _ => return None,
+        };
+        if i.location >= MAX_VERTEX_INPUT_LOCATIONS {
+            return None;
+        }
+        v.push(VsInput { location: i.location, offset: i.offset, bytes });
+    }
+    v.sort_by_key(|i| i.location);
+    let mut at = 0u32;
+    for (k, i) in v.iter().enumerate() {
+        if k > 0 && v[k - 1].location == i.location {
+            return None;
+        }
+        if i.offset != at {
+            return None;
+        }
+        at += i.bytes;
+    }
+    Some(v)
+}
 
 /// One Location input of a vertex shader: where its compiled code reads
 /// it in a vertex's record, and how many bytes it reads there.
@@ -4827,6 +4857,39 @@ mod interpolation_tests {
             assert_eq!(Some(bits), scalar.get(at), "fragment {at:?}");
             assert_eq!(bits[0], 0.5f32.to_bits(), "constant lane at {at:?}");
             assert_eq!(bits[3], 0x7fc0_0001, "flat lane at {at:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod vs_input_tests {
+    use super::*;
+    use atrium_spv_ir::{Type, VecElement, VertexInput};
+
+    fn input(location: u32, offset: u32, ty: Type) -> VertexInput {
+        VertexInput { location, offset, ty, flat: false, noperspective: false }
+    }
+
+    /// Only 32-bit scalars and vectors of one to four components, each at
+    /// its own Location below 16, packed in Location order, are taken.
+    #[test]
+    fn vertex_inputs_are_checked_before_any_vertex_is_packed() {
+        let vec3 = Type::Vec3(VecElement::F32);
+        let good = [input(8, 12, vec3.clone()), input(0, 0, vec3.clone())];
+        assert_eq!(checked_vs_inputs(&good), Some(vec![
+            VsInput { location: 0, offset: 0, bytes: 12 },
+            VsInput { location: 8, offset: 12, bytes: 12 },
+        ]));
+        assert_eq!(checked_vs_inputs(&[]), Some(vec![]), "no Location inputs");
+        let refused: [(&str, Vec<VertexInput>); 5] = [
+            ("Location 16", vec![input(16, 0, Type::F32)]),
+            ("the same Location twice", vec![input(1, 0, Type::F32), input(1, 4, Type::F32)]),
+            ("16-bit components", vec![input(0, 0, Type::Vec4(VecElement::F16))]),
+            ("64-bit components", vec![input(0, 0, Type::F64)]),
+            ("offsets that overlap", vec![input(0, 0, vec3.clone()), input(1, 8, Type::F32)]),
+        ];
+        for (what, inputs) in refused {
+            assert_eq!(checked_vs_inputs(&inputs), None, "{what}");
         }
     }
 }
