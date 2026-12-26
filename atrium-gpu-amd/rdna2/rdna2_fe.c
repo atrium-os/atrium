@@ -655,6 +655,134 @@ fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
 	mtx_unlock(&sc->hq_mtx);
 }
 
+/*
+ * --- virtual graphics queues (sc->gq_share) ---
+ *
+ * With sharing on, a client's graphics queue is a virtual queue on one
+ * kernel ring (sc->gq_ring, the graphics HQD rdna2_hq_create_gfx makes):
+ * made for the first client, stopped after the last. Each submission goes
+ * on the ring with its own fence, in the order clients submit; the queue's
+ * seq is the ring fence of its newest one, so each client's fences land
+ * in order. Whether a fence landed, or a reset dropped it, is the ring's.
+ * docs/design/rdna2-shared-gfx-queue.md, step 1: turns between clients,
+ * the switch sequence and the cleaner come after it.
+ */
+#define VQ_CLOSE_MS	1000	/* a closing client's work may finish */
+#define VQ_KILL_MS	200	/* after its waves are killed */
+
+static int
+fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	struct rdna2_hq *r = NULL;
+	int err = 0;
+
+	mtx_lock(&sc->hq_mtx);
+	while (sc->gq_making)
+		(void)mtx_sleep(&sc->gq_making, &sc->hq_mtx, 0, "rdna2vq", 0);
+	if (sc->gq_ring == NULL) {
+		sc->gq_making = true;
+		mtx_unlock(&sc->hq_mtx);
+		r = malloc(sizeof(*r), M_RDNA2FE, M_WAITOK | M_ZERO);
+		err = rdna2_hq_create_gfx(sc, r);
+		mtx_lock(&sc->hq_mtx);
+		sc->gq_making = false;
+		wakeup(&sc->gq_making);
+		if (err != 0) {
+			mtx_unlock(&sc->hq_mtx);
+			free(r, M_RDNA2FE);
+			return (err);
+		}
+		sc->gq_ring = r;	/* blame 0: a ring hang is not one client's */
+	}
+	if (!sc->gq_ring->live)
+		err = EIO;	/* lost to a GPU reset: made again after the last */
+	else {
+		sc->gq_users++;
+		q->ring = sc->gq_ring;
+		q->gfx = true;
+		q->live = true;
+		q->seq = q->ring->seq;	/* nothing of its own yet: done */
+	}
+	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
+/* Has the ring moved past `seq`, within `ms`? */
+static bool
+fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
+    u_int ms)
+{
+	return (rdna2_hq_wait(sc, q->ring, seq, ms) == 0);
+}
+
+/*
+ * Stop a virtual queue: its newest work lands (VQ_CLOSE_MS), else its
+ * VMID's waves are killed and the ring must move on (VQ_KILL_MS), else the
+ * ring is stuck and a GPU reset is owed. The last client stops the ring.
+ */
+static void
+fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	struct rdna2_hq *r = q->ring, *gone = NULL;
+	uint32_t seq;
+
+	mtx_lock(&sc->hq_mtx);
+	if (!q->live) {
+		mtx_unlock(&sc->hq_mtx);
+		return;
+	}
+	seq = q->seq;
+	mtx_unlock(&sc->hq_mtx);
+	if (r->live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
+		rdna2_hq_kill_vmid(sc, q->vmid);
+		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
+			device_printf(sc->dev, "fe: VMID %u closed with work "
+			    "the shared graphics ring will not finish\n",
+			    q->vmid);
+			(void)rdna2_hq_reset(sc, r);
+		}
+	}
+	mtx_lock(&sc->hq_mtx);
+	q->live = false;
+	if (--sc->gq_users == 0) {
+		gone = r;
+		sc->gq_ring = NULL;
+		sc->gq_making = true;	/* a new client waits for the stop */
+	}
+	mtx_unlock(&sc->hq_mtx);
+	if (gone != NULL) {
+		rdna2_hq_stop(sc, gone);
+		rdna2_hq_free(gone);
+		free(gone, M_RDNA2FE);
+		mtx_lock(&sc->hq_mtx);
+		sc->gq_making = false;
+		wakeup(&sc->gq_making);
+		mtx_unlock(&sc->hq_mtx);
+	}
+}
+
+/*
+ * A virtual queue's hang: its VMID's waves are killed. If the ring then
+ * moves past its work, only this client lost anything; else the ring is
+ * reset, and every client's work on it that had not landed fails (its dead
+ * range). Turns and charging the right client are step 4.
+ */
+static int
+fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint32_t seq;
+
+	mtx_lock(&sc->hq_mtx);
+	seq = q->seq;
+	mtx_unlock(&sc->hq_mtx);
+	if (!q->ring->live)
+		return (ENXIO);
+	rdna2_hq_kill_vmid(sc, q->vmid);
+	if (fe_vq_wait(sc, q, seq, VQ_KILL_MS))
+		return (0);
+	return (rdna2_hq_reset(sc, q->ring));
+}
+
 static void *
 fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
     int *err)
@@ -666,6 +794,8 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	if (gfx) {
 		if (!sc->gfx_offer)
 			*err = EINVAL;
+		else if (sc->gq_share)
+			*err = fe_vq_new(sc, q);
 		else
 			*err = rdna2_hq_create_gfx(sc, q);
 		if (*err != 0) {
@@ -703,7 +833,10 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 static void
 fe_q_stop(struct rdna2_softc *sc, void *q)
 {
-	rdna2_hq_stop(sc, q);
+	if (((struct rdna2_hq *)q)->ring != NULL)
+		fe_vq_stop(sc, q);
+	else
+		rdna2_hq_stop(sc, q);
 }
 
 static void
@@ -712,6 +845,11 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 	struct rdna2_hq *q = p;
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
 
+	if (q->ring != NULL) {
+		fe_vq_stop(sc, q);
+		free(q, M_RDNA2FE);
+		return;
+	}
 	rdna2_hq_stop(sc, q);
 	/* Stopped: the CP no longer reads its pages. */
 	rdna2_hq_free(q);
@@ -721,6 +859,27 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 		mtx_unlock(&sc->hq_mtx);
 	}
 	free(q, M_RDNA2FE);
+}
+
+/* A virtual queue's submission: on the ring, its fence the queue's seq. */
+static int
+fe_vq_submit(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *ib,
+    u_int n, uint32_t *seq)
+{
+	int err;
+
+	mtx_lock(&sc->hq_mtx);
+	if (!q->live) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EIO);
+	}
+	mtx_unlock(&sc->hq_mtx);
+	if ((err = rdna2_hq_submit(sc, q->ring, ib, n, seq)) != 0)
+		return (err);
+	mtx_lock(&sc->hq_mtx);
+	q->seq = *seq;
+	mtx_unlock(&sc->hq_mtx);
+	return (0);
 }
 
 /*
@@ -750,26 +909,39 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	mtx_lock(&sc->hq_mtx);
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
 	mtx_unlock(&sc->hq_mtx);
+	if (((struct rdna2_hq *)q)->ring != NULL)
+		return (fe_vq_submit(sc, q, ib, n, seq));
 	return (rdna2_hq_submit(sc, q, ib, n, seq));
 }
 
 static int
 fe_q_reset(struct rdna2_softc *sc, void *q)
 {
+	if (((struct rdna2_hq *)q)->ring != NULL)
+		return (fe_vq_reset(sc, q));
 	return (rdna2_hq_reset(sc, q));
+}
+
+/* The queue a fence, rptr or report is read from: a virtual queue's ring. */
+static struct rdna2_hq *
+fe_q_hw(void *q)
+{
+	struct rdna2_hq *h = q;
+
+	return (h->ring != NULL ? h->ring : h);
 }
 
 /* Did the CP stop moving on this queue? (rptr report, dwords) */
 uint32_t
 rdna2_fe_q_rptr(void *q)
 {
-	return (rdna2_hq_rptr(q));
+	return (rdna2_hq_rptr(fe_q_hw(q)));
 }
 
 static void
 fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 {
-	rdna2_hq_report(sc, q, why);
+	rdna2_hq_report(sc, fe_q_hw(q), why);
 }
 
 /*
@@ -1258,9 +1430,9 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	if (rdna2_hq_dead(sc, q, seq))
+	if (rdna2_hq_dead(sc, fe_q_hw(q), seq))
 		return (RDNA2_FE_CQ_DEAD);
-	return (rdna2_hq_done(q, seq) ? RDNA2_FE_CQ_DONE :
+	return (rdna2_hq_done(fe_q_hw(q), seq) ? RDNA2_FE_CQ_DONE :
 	    RDNA2_FE_CQ_PENDING);
 }
 

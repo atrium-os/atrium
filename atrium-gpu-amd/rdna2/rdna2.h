@@ -129,6 +129,16 @@ struct rdna2_softc {
 	void			*csb_page;
 	struct rdna2_hq		*gq_owner;
 	bool			gq_bad;
+	/*
+	 * Sharing (kenv hw.atrium_rdna2.gfx_share, sysctl gfx_share; off by
+	 * default): client graphics queues are virtual queues on one kernel
+	 * ring, gq_ring, made for the first and stopped after the last
+	 * (gq_users); gq_making while it is made. hq_mtx.
+	 */
+	bool			gq_share;
+	bool			gq_making;
+	struct rdna2_hq		*gq_ring;
+	u_int			gq_users;
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -257,6 +267,9 @@ struct rdna2_softc {
 	u_int			ih_overflows;
 	/* kenv hw.atrium_rdna2.inject: RDNA2_INJECT_* (positive controls). */
 	u_int			inject;
+	/* The cleaner (rdna2_clean.c): its code pages, and the runs that landed. */
+	void			*clean_page[2];
+	u_int			cleans;
 };
 
 #define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
@@ -279,6 +292,8 @@ struct rdna2_softc {
  * them: a diagnostic, to tell a stale GL2 line from other faults.
  */
 #define RDNA2_INJECT_VM_UC	0x80
+/* The cleaner is skipped at a handover: the control for si_leftover. */
+#define RDNA2_INJECT_NO_CLEAN	0x100
 /* Parked pages (gl2_parked) past which new BOs are refused: 256 MiB. */
 #define RDNA2_GL2_PARKED_MAX	65536ul
 
@@ -343,6 +358,12 @@ struct rdna2_hq {
 	u_int		ran_gen;
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
+	/*
+	 * A client's virtual graphics queue (sc->gq_share): the kernel ring
+	 * its work runs on, else NULL. Its seq is the ring fence of its newest
+	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
+	 */
+	struct rdna2_hq	*ring;
 	bool		kiq;
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;
@@ -368,6 +389,9 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
+void	rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid);
+int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_clean_free(struct rdna2_softc *sc);
 #define RDNA2_NO_UID	0xffffffffu
 /* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);

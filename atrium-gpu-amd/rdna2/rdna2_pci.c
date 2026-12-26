@@ -380,6 +380,31 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
  */
 #define PRIV_CANARY	0x0051		/* GC segment 0 */
 
+/*
+ * Sharing the graphics queue between clients (rdna2_fe.c, virtual
+ * queues), root only. Changes only while no client has a graphics queue:
+ * EBUSY otherwise.
+ */
+static int
+gfx_share_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v, err;
+
+	v = sc->gq_share;
+	if ((err = sysctl_handle_int(oidp, &v, 0, req)) != 0 ||
+	    req->newptr == NULL)
+		return (err);
+	mtx_lock(&sc->hq_mtx);
+	if ((v != 0) != sc->gq_share && (sc->gq_owner != NULL ||
+	    sc->gq_users != 0 || sc->gq_making))
+		err = EBUSY;
+	else
+		sc->gq_share = v != 0;
+	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
 static int
 priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -443,6 +468,7 @@ rdna2_detach(device_t dev)
 		rdna2_gmc_stop(sc);
 	rdna2_cp_free(sc);
 	rdna2_gq_free(sc);
+	rdna2_clean_free(sc);
 	rdna2_sdma_free(sc);
 	if (sc->regs != NULL)
 		rdna2_psp_stop(sc);
@@ -564,6 +590,17 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
+	{
+		int share = 0;
+
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.gfx_share", &share);
+		sc->gq_share = share != 0;
+	}
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfx_share", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    gfx_share_sysctl, "I", "1: client graphics queues share one "
+	    "kernel ring (off by default; changes only with none open)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
@@ -577,6 +614,10 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "cleans", CTLFLAG_RD, &sc->cleans, 0,
+	    "cleaner runs that landed (rdna2_clean.c)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets_ok", CTLFLAG_RD, &sc->gpu_resets_ok, 0,
