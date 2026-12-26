@@ -12,9 +12,10 @@
  * pass:
  *   lds-cu:  the writer fills 64 KiB of LDS with a marker in CU mode (the
  *            LDS a CU reaches); the reader copies 64 KiB out unwritten;
- *   lds-wgp: the same with 128 KiB in WGP mode (COMPUTE_PGM_RSRC1.WGP_MODE,
- *            which a client may set itself: the whole LDS of a WGP, shared
- *            by its two CUs);
+ *   lds-wgp: the same in WGP mode (COMPUTE_PGM_RSRC1.WGP_MODE, which a
+ *            client may set itself): a workgroup may then take its 64 KiB
+ *            (the most gfx10 gives one) anywhere in the WGP's 128 KiB,
+ *            shared by its two CUs;
  *   gpr:     the writer fills v1..v255 and s9..s105 with the marker; the
  *            reader stores v2..v255 and s9..s105 without writing them.
  * Every wave also stores its HW_ID1. A case counts only if both its
@@ -79,8 +80,8 @@ static const struct kind {
 	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 0), RSRC2(65536), 64,
 	    65536 },
 	{ "lds-wgp", left_lds_writer, left_lds_reader, sizeof(left_lds_writer),
-	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 1), RSRC2(131072), 128,
-	    131072 },
+	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 1), RSRC2(65536), 64,
+	    65536 },
 	{ "gpr", left_gpr_writer, left_gpr_reader, sizeof(left_gpr_writer),
 	    sizeof(left_gpr_reader), 512, 4096, RSRC1(32, 0), RSRC2(0), 0,
 	    351 * 256 },
@@ -189,6 +190,20 @@ cl_writer_ids(struct cl *c, struct cus *m)
 		return (-1);
 	cl_ids(ids, m);
 	return (0);
+}
+
+/* The CUs in `m`, as SE.SA.WGP.CU. */
+static void
+cus_print(const char *what, const struct cus *m)
+{
+	u_int key;
+
+	printf("  %s %s ran on:", K->name, what);
+	for (key = 0; key < 512; key++)
+		if (m->bit[key / 64] & 1ull << (key % 64))
+			printf(" %u.%u.%u.%u", key / 64, (key / 32) % 2,
+			    (key / 2) % 16, key % 2);
+	printf("\n");
 }
 
 /* Both passes covered every CU, or the case says INCONCLUSIVE. */
@@ -419,6 +434,8 @@ control(void)
 		inconclusive = 1;
 		return;
 	}
+	cus_print("1 control, the writer", &wm);
+	cus_print("1 control, the reader", &rm);
 	(void)covered("1 control", &wm, &rm);
 	printf("RESULT: %s 1 within one VMID the marker %s (%ld of %ld words, "
 	    "%ld not 0)\n", K->name, hits > 0 ? "stays" : "is gone", hits,
