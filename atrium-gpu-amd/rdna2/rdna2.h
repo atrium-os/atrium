@@ -320,7 +320,7 @@ struct rdna2_softc {
  * kenv hw.atrium_rdna2.inject bits. Every bit is reserved here, on main,
  * before any branch uses it, so two branches never take the same one:
  *   0x1 .. 0x4000     defined below (main)
- *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page; not for main)
+ *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page only, a diagnostic; reserved)
  *   0x10000           COPY_UNCHECKED    (rdna2-copy-bound)
  *   0x20000           SETTLE_SHORT      (rdna2-copy-bound)
  *   0x40000           SETTLE_NOHEAD     (rdna2-copy-bound)
@@ -370,10 +370,6 @@ struct rdna2_softc {
 /* sysctl dummy_plant works (EPERM without this bit, set at attach): the
  * handover check's positive control. (0x10000 to 0x40000: rdna2-copy-bound's.) */
 #define RDNA2_INJECT_DUMMY_PLANT 0x80000
-/* (0x2000: rdna2-ring-blame's.) Client contexts are made without the
- * *_FAULT_ENABLE_DEFAULT bits: a diagnostic, to see what a faulting access
- * does when the hubs do not send it to the dummy page. */
-#define RDNA2_INJECT_NO_FAULT_DEFAULT 0x8000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60

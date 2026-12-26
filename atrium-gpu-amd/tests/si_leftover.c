@@ -1439,6 +1439,8 @@ excl_only(const char *mode)
 		 * failing points at the first clean after attach; both, at the
 		 * test's own steps.
 		 */
+		/* DST_BYTES follows nwg: set it before any cl_open sizes dst. */
+		nwg = 16;
 		ap_control(&c, "first");
 		for (j = 0; j < nt; j++) {
 			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
@@ -1449,14 +1451,15 @@ excl_only(const char *mode)
 				at[0] = c.code_va;
 			ak = dar_kind(at[j]);
 			K = &ak;
-			nwg = 16;
 			nzs = hits = 0;
 			f0 = dev_sysctl("ih_faults");
 			if (cl_clear(&c) != 0) {
+				r = errno;
 				printf("RESULT: aperture: %s: the destination's "
-				    "clear failed (%s)\n", what[j],
-				    strerror(errno));
-				r = EIO;
+				    "clear failed (%s)\n", what[j], strerror(r));
+				check(0, "aperture: the destination's clear",
+				    "%s: %s", what[j], strerror(r));
+				gate("ap-clear", 0);
 			} else
 				r = cl_pass(&c, 0, (uint32_t)(at[j] >> 32), 1);
 			if ((w = malloc(4096)) != NULL &&
