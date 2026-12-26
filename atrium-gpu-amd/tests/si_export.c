@@ -28,6 +28,8 @@
 #include <sys/linker.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/jail.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -98,6 +100,36 @@ maps(int fd, int prot)
 		return (0);
 	munmap(p, BO_BYTES);
 	return (1);
+}
+
+/*
+ * In a child put in a fresh jail of its own, mmap `fd`: 0 when it maps,
+ * else the errno (-1 when the child could not make the jail).
+ */
+static int
+in_jail_maps(int fd)
+{
+	struct jail j;
+	pid_t pid;
+	int st;
+
+	pid = fork();
+	if (pid == 0) {
+		void *m;
+
+		memset(&j, 0, sizeof(j));
+		j.version = JAIL_API_VERSION;
+		j.path = "/";
+		j.hostname = "si-export";
+		j.jailname = NULL;
+		if (jail(&j) < 0)
+			_exit(255);
+		m = mmap(NULL, BO_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+		_exit(m == MAP_FAILED ? errno : 0);
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st))
+		return (-1);
+	return (WEXITSTATUS(st) == 255 ? -1 : WEXITSTATUS(st));
 }
 
 /* A minted client on jail `jail`, its bytes capped at `bytes`. */
@@ -313,6 +345,9 @@ main(void)
 		munmap(mapm, BO_BYTES);
 	}
 	check(!maps(map, PROT_READ | PROT_EXEC), "a map fd refuses PROT_EXEC");
+	check(in_jail_maps(bo) == EPERM,
+	    "a BO fd passed into another jail maps nothing there (EPERM)");
+	check(maps(bo, PROT_READ), "and still maps in the jail that made it");
 	memset(&q, 0, sizeof(q));
 	q.struct_size = sizeof(q);
 	check(fails(map, ATRIUM_GPU_IOC_BO_QUERY, &q) != 0,

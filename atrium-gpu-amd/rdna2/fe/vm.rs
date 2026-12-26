@@ -230,6 +230,9 @@ pub struct BoFile {
     /// read-only mmap, no export.
     readonly: bool,
     binds: SxLock<[Option<Binding>; MAX_BIND]>,
+    /// The jail of the process that made this fd: only a process in it may
+    /// mmap the fd, so a passed BO fd can't keep a mapping past that jail.
+    jail: i32,
     /// An exportable BO's pages as its map fds see them; emptied when this
     /// fd goes, so a map fd never keeps the pages longer than the BO's owner.
     lease: Option<Arc<MapLease>>,
@@ -351,6 +354,10 @@ unsafe extern "C" fn bo_mmap(
 ) -> c_int {
     // SAFETY: the file is a held BoFile, its f_data the boxed BoFile.
     let bf = unsafe { &*(*fp).f_data.cast::<BoFile>() };
+    // SAFETY: plain call on the current thread's credential.
+    if unsafe { sys::rdna2_fe_cur_jail() } != bf.jail {
+        return EPERM.as_c_type();
+    }
     let most = if bf.readonly { PROT_READ } else { PROT_READ | PROT_WRITE };
     // SAFETY: fo_mmap's own arguments, passed on.
     unsafe { mmap_pages(&bf.pages, map, addr, size, prot, cap_maxprot & most, flags, foff, td) }
@@ -492,11 +499,10 @@ unsafe extern "C" fn map_mmap(
             return EPERM.as_c_type();
         }
     }
-    let held = sx_xlock(&mf.lease.pages);
-    let Some(pages) = held.as_ref() else { return ENXIO.as_c_type() };
-    // SAFETY: fo_mmap's own arguments, passed on; the mapping takes its own
-    // reference to the pages before the lock is dropped.
-    unsafe { mmap_pages(pages, map, addr, size, prot, cap_maxprot & (PROT_READ | PROT_WRITE), flags, foff, td) }
+    // A clone, so no lock is held in the VM code below.
+    let Some(pages) = sx_xlock(&mf.lease.pages).clone() else { return ENXIO.as_c_type() };
+    // SAFETY: fo_mmap's own arguments, passed on.
+    unsafe { mmap_pages(&pages, map, addr, size, prot, cap_maxprot & (PROT_READ | PROT_WRITE), flags, foff, td) }
 }
 
 /// BO_IMPORT_SHARE: a read-only BO fd for a share fd's pages, charged one
@@ -514,6 +520,8 @@ pub fn import_share_fd(dev: Dev, acct: Option<&Arc<Account>>, share_fd: c_int) -
             size: share.size,
             readonly: true,
             binds: SxLock::new([const { None }; MAX_BIND]),
+            // SAFETY: plain call on the current thread's credential.
+            jail: unsafe { sys::rdna2_fe_cur_jail() },
             lease: None,
             _charge: charge,
         },
@@ -527,7 +535,9 @@ pub fn import_share_fd(dev: Dev, acct: Option<&Arc<Account>>, share_fd: c_int) -
 impl Drop for BoFile {
     fn drop(&mut self) {
         if let Some(l) = &self.lease {
-            sx_xlock(&l.pages).take();
+            // Dropped after the unlock: a last reference may wait on the GPU.
+            let pages = sx_xlock(&l.pages).take();
+            drop(pages);
         }
         let mut b = sx_xlock(&self.binds);
         for slot in b.iter_mut() {
@@ -720,6 +730,8 @@ pub fn bo_create_fd(dev: Dev, acct: Option<&Arc<Account>>, size: u64, flags: u32
             size: npages as u64 * PAGE_SIZE,
             readonly: false,
             binds: SxLock::new([const { None }; MAX_BIND]),
+            // SAFETY: plain call on the current thread's credential.
+            jail: unsafe { sys::rdna2_fe_cur_jail() },
             lease,
             _charge: Charge::none(),
         },
