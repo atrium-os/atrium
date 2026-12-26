@@ -219,6 +219,14 @@ pub struct Stats {
     pub shown: u64,
     /// Vertex, index and texel bytes the worker has sent to its device.
     pub device_bytes: u64,
+    /// Lights the last frame's picture lacks: a cell of the view lit by
+    /// more than `fresco_3d::MAX_CELL_LIGHTS` keeps its strongest, and
+    /// this counts the rest over all cells. Spread the lights out, or
+    /// shorten their ranges, until it is 0.
+    pub lights_left_out: u64,
+    /// Blended objects the last frame's picture lacks, as more than
+    /// `fresco_3d::MAX_BLENDED`.
+    pub blended_left_out: u64,
 }
 
 /// How long the worker's recent frames took, in microseconds.
@@ -677,8 +685,10 @@ impl Scene {
         let word = |at: usize| -> Option<u64> {
             Some(u64::from_le_bytes(reply.get(at..at + 8)?.try_into().ok()?))
         };
-        match (word(0), word(8), word(16)) {
-            (Some(frames), Some(shown), Some(device_bytes)) => Ok(Stats { frames, shown, device_bytes }),
+        match (word(0), word(8), word(16), word(24), word(32)) {
+            (Some(frames), Some(shown), Some(device_bytes), Some(lights_left_out), Some(blended_left_out)) => {
+                Ok(Stats { frames, shown, device_bytes, lights_left_out, blended_left_out })
+            }
             _ => Err(Error::Protocol("stats reply")),
         }
     }

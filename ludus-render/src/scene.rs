@@ -203,6 +203,32 @@ pub struct Frame {
     /// Vertex, index and texel bytes sent to the device for this frame. A
     /// frame that only moves things sends none for what it already holds.
     pub uploaded_bytes: u64,
+    /// Lights this frame's picture lacks: for each cell of the view with
+    /// more than `fresco_3d::MAX_CELL_LIGHTS`, those past its strongest.
+    pub lights_left_out: u64,
+    /// Blended objects this frame's picture lacks, as beyond
+    /// `fresco_3d::MAX_BLENDED`.
+    pub blended_left_out: u64,
+}
+
+/// The cells' lights on the device, and what they were sorted from.
+struct Cells {
+    texture: TextureId,
+    texels: Vec<u8>,
+    /// The camera and the lights these cells are of: a frame with both
+    /// unchanged is drawn with them unsorted again.
+    camera: [u32; 15],
+    lights: Vec<fresco_3d::LightParams>,
+}
+
+/// A camera's numbers by their bits, to tell one view from the next.
+fn camera_bits(camera: &fresco_3d::PhysicalCameraParams) -> [u32; 15] {
+    let parts = [camera.origin, camera.lower_left, camera.horizontal, camera.vertical];
+    let mut out = [0; 15];
+    for (slot, x) in out.iter_mut().zip(parts.iter().flatten()) {
+        *slot = x.to_bits();
+    }
+    out
 }
 
 /// A batch's rows, or a pose's joints, on the device.
@@ -317,7 +343,7 @@ pub struct Renderer<D: Device> {
     cut_shadows: Option<[PipelineId; 3]>,
     /// The texture of the cells' lights and the bytes it holds, kept
     /// while a frame's would be the same.
-    cells: Option<(TextureId, Vec<u8>)>,
+    cells: Option<Cells>,
     /// How many lights the last frame's crowded cells left out: said
     /// when it changes.
     lights_left_out: usize,
@@ -1759,7 +1785,9 @@ impl<D: Device> Renderer<D> {
             // frame they were blended into draws no such scene: a
             // surface is not left out of what a person sees.
             let mut blended = 0usize;
-            if !sheer.is_empty() {
+            if sheer.is_empty() {
+                self.blended_left_out = 0;
+            } else {
                 if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
                     return Err(Error::Unsupported("showing a frame with blended surfaces: sampling the colour target"));
                 }
@@ -1807,8 +1835,12 @@ impl<D: Device> Renderer<D> {
             draws.extend(sprayed);
             // The scene's lights, sorted into the cells of this view.
             let table = light_table(snapshot);
+            let camera = camera_bits(&snapshot.camera);
             let cells = if snapshot.lights.is_empty() {
+                self.lights_left_out = 0;
                 None
+            } else if let Some(held) = self.cells.as_ref().filter(|held| held.camera == camera && held.lights == snapshot.lights) {
+                Some(held.texture)
             } else {
                 let sorted = fresco_3d::clusters(snapshot);
                 if sorted.left_out != self.lights_left_out {
@@ -1822,16 +1854,21 @@ impl<D: Device> Renderer<D> {
                     }
                 }
                 let texels = cell_texels(&sorted);
-                match &self.cells {
-                    Some((texture, held)) if *held == texels => Some(*texture),
-                    _ => {
-                        if let Some((old, _)) = self.cells.take() {
-                            self.device.destroy_texture(old);
+                let lights = snapshot.lights.clone();
+                match self.cells.take() {
+                    Some(held) if held.texels == texels => {
+                        let texture = held.texture;
+                        self.cells = Some(Cells { camera, lights, ..held });
+                        Some(texture)
+                    }
+                    old => {
+                        if let Some(old) = old {
+                            self.device.destroy_texture(old.texture);
                         }
                         let rows = u32::try_from(sorted.cells.len()).map_err(|_| Error::Invalid("cells"))?;
                         uploaded += texels.len() as u64;
                         let texture = self.device.create_texture_plain(CELL_TEXELS, rows, &texels)?;
-                        self.cells = Some((texture, texels));
+                        self.cells = Some(Cells { texture, texels, camera, lights });
                         Some(texture)
                     }
                 }
@@ -1914,7 +1951,7 @@ impl<D: Device> Renderer<D> {
         if self.readback == Readback::Shown {
             let mut shown = Vec::new();
             self.device.read_shown(&mut shown)?;
-            return Ok(Frame { colour: Vec::new(), visibility: Vec::new(), shown, uploaded_bytes: uploaded });
+            return Ok(Frame { colour: Vec::new(), visibility: Vec::new(), shown, uploaded_bytes: uploaded, lights_left_out: self.lights_left_out as u64, blended_left_out: self.blended_left_out as u64 });
         }
         let colour = self.device.read_colour()?;
         let visibility = self
@@ -1923,7 +1960,7 @@ impl<D: Device> Renderer<D> {
             .into_iter()
             .map(|[id, distance]| id.checked_sub(1).map(|i| (i, f32::from_bits(distance))))
             .collect();
-        Ok(Frame { colour, visibility, shown: Vec::new(), uploaded_bytes: uploaded })
+        Ok(Frame { colour, visibility, shown: Vec::new(), uploaded_bytes: uploaded, lights_left_out: self.lights_left_out as u64, blended_left_out: self.blended_left_out as u64 })
     }
 }
 

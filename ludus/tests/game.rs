@@ -1142,7 +1142,24 @@ fn a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them() {
     let expected = seen.recv_timeout(Duration::from_secs(60)).unwrap();
 
     let (touched, wrong) = (differ(&lit, &dark), differ(&lit, &expected));
-    println!("a level's lights against the lights set by hand: {touched} px lit by them, {wrong} differ");
+    // More lights in one place than a cell keeps: the game can ask how
+    // many its picture lacks.
+    let (scene, seen) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    game.frame().unwrap();
+    let mut link = game.link_mut();
+    assert_eq!(link.scene().stats().unwrap().lights_left_out, 0);
+    for _ in 0..40 {
+        link.scene().light(&lamp).unwrap();
+    }
+    drop(link);
+    game.frame().unwrap();
+    let lacking = game.link_mut().scene().stats().unwrap().lights_left_out;
+    game.quit().unwrap();
+    seen.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(lacking >= 8, "forty lights in one place leave out {lacking}");
+
+    println!("a level's lights against the lights set by hand: {touched} px lit by them, {wrong} differ; forty in one place leave out {lacking}");
     assert!(touched > lit.len() / 20, "the lights reach {touched} px");
     assert_eq!(wrong, 0);
 }

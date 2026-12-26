@@ -139,6 +139,7 @@ ran "point lights and spots light plain and finished surfaces cell by cell, to t
     the_most_lights_each_reaching_every_cell_are_sorted_to_full_cells
     a_quad_is_lit_by_the_lights_before_it_as_worked_by_hand
     point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them
+    a_small_lamp_is_lit_where_it_is_after_the_view_steps_aside_and_draws_back
     a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"

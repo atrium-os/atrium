@@ -946,7 +946,15 @@ impl Cook<'_> {
                 // Ours is the power of a light as strong every way.
                 let watts = light.intensity() / LUMENS_PER_WATT * 4.0 * std::f32::consts::PI;
                 // The index holds no number over MAX_NUMBER, below the record's own limit.
-                let power = light.color().map(|c| (c * watts).clamp(0.0, ludus_scene::index::MAX_NUMBER));
+                let most = ludus_scene::index::MAX_NUMBER;
+                let asked = light.color().map(|c| c * watts);
+                if asked.iter().any(|x| !x.is_finite()) {
+                    return refuse(format!("{which}: its light's strength is not a number"));
+                }
+                if asked.iter().any(|x| *x > most) {
+                    self.note(format!("{which}: this light is stronger than a scene file holds; it is cooked at {most} W"));
+                }
+                let power = asked.map(|x| x.clamp(0.0, most));
                 // A light with no range reaches, in glTF, for ever: ours
                 // ends where the brightest channel would give a surface
                 // facing it LIGHT_FLOOR watts a square metre.

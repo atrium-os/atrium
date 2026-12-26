@@ -16,7 +16,9 @@ use crate::device::{Device, Error};
 use crate::{Frame, Renderer};
 
 /// Ask for this worker's counts: frames presented, the version of the last
-/// one, and the bytes sent to the device so far, as three `u64`s.
+/// one, the bytes sent to the device so far, and what the last frame's
+/// picture lacks (lights past a cell's most, blended objects past a
+/// scene's), as five `u64`s.
 pub const STATS: u16 = 8;
 
 /// Ask how long this worker's recent frames took: the count measured, then
@@ -106,6 +108,10 @@ struct Counts {
     frames: u64,
     version: u64,
     uploaded: u64,
+    /// What the last frame's picture lacks: lights past a cell's most,
+    /// and blended objects past a scene's.
+    lights_left_out: u64,
+    blended_left_out: u64,
     /// Frames the renderer would not draw, and why the last one.
     skipped: u64,
     skipped_for: &'static str,
@@ -155,6 +161,8 @@ fn present<D: Device>(
     counts.frames = counts.frames.saturating_add(1);
     counts.version = version;
     counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);
+    counts.lights_left_out = frame.lights_left_out;
+    counts.blended_left_out = frame.blended_left_out;
     on_frame(version, &frame)?;
     let whole = began.elapsed();
     counts.times.note(whole);
@@ -244,6 +252,8 @@ pub fn serve<D: Device>(
                     let mut payload = counts.frames.to_le_bytes().to_vec();
                     payload.extend_from_slice(&counts.version.to_le_bytes());
                     payload.extend_from_slice(&counts.uploaded.to_le_bytes());
+                    payload.extend_from_slice(&counts.lights_left_out.to_le_bytes());
+                    payload.extend_from_slice(&counts.blended_left_out.to_le_bytes());
                     Ok(payload)
                 }
                 TIMES if p.is_empty() => Ok([&counts.times, &counts.drawing, &counts.showing]

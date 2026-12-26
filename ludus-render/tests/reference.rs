@@ -2446,6 +2446,42 @@ fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone
 }
 
 #[test]
+fn a_small_lamp_is_lit_where_it_is_after_the_view_steps_aside_and_draws_back() {
+    let _alone = common::alone();
+    // A lamp that reaches few cells of the view: cells kept from the
+    // view before would light it in the wrong part of the picture.
+    let (_, plain) = scenes().remove(1);
+    let mut scene = rounded(&plain);
+    scene.lights = vec![lamp([-1.3, -0.4, 0.9], [20., 40., 160.], 0.9)];
+    let mut renderer = renderer();
+    let mut views = vec![take(&scene)];
+    for (aside, back) in [(0.45, 0.0), (0.45, 1.5), (-0.3, 3.0)] {
+        let mut next = take(&scene);
+        let c = &scene.camera;
+        // Away from the picture's middle, along the view.
+        let middle: [f32; 3] = std::array::from_fn(|k| c.lower_left[k] + (c.horizontal[k] + c.vertical[k]) / 2.0 - c.origin[k]);
+        let long = middle.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for k in 0..3 {
+            let step = c.horizontal[k] * aside - middle[k] / long * back;
+            next.camera.origin[k] += step;
+            next.camera.lower_left[k] += step;
+        }
+        views.push(next);
+    }
+    let cells: Vec<_> = views.iter().map(|view| fresco_3d::clusters(view).cells).collect();
+    assert!(cells.windows(2).all(|pair| pair[0] != pair[1]), "each view sorts the lamp into other cells");
+    for (number, view) in views.iter().enumerate() {
+        let frame = renderer.render(view).unwrap();
+        let (compared, wrong) = sheer_lighting(&frame, view, view);
+        let unlit = sheer_lighting(&frame, view, &Snapshot { lights: Vec::new(), ..take(view) }).1;
+        common::say(&format!("a small lamp, view {number}: {wrong} of {compared} px differ, {unlit} lit by it"));
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "view {number}: {wrong} of {compared} pixels differ");
+        assert!(unlit > 1_000, "view {number}: the lamp lights {unlit} pixels");
+    }
+    drop(renderer);
+}
+
+#[test]
 fn point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them() {
     let _alone = common::alone();
     // A warm lamp among the balls, a blue one low on the left, a spot
@@ -2473,7 +2509,30 @@ fn point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lig
         let frame = renderer.render(&scene).unwrap();
         // The same frame again holds its cells' texture: nothing is sent.
         let again = renderer.render(&scene).unwrap();
+        // The cells are kept only for the view and the lights they were
+        // sorted from: the same renderer draws the scene from a step to
+        // the side, and then with its first light across the room.
+        let mut stepped = take(&scene);
+        for k in 0..3 {
+            let side = stepped.camera.horizontal[k] * 0.35;
+            stepped.camera.origin[k] += side;
+            stepped.camera.lower_left[k] += side;
+        }
+        let from_the_side = renderer.render(&stepped).unwrap();
+        let mut carried = take(&stepped);
+        carried.lights[0].position[1] += 1.0;
+        let with_it_carried = renderer.render(&carried).unwrap();
         drop(renderer);
+        for (what, frame, drawn, before) in [("from a step to the side", &from_the_side, &stepped, &scene), ("with a light carried", &with_it_carried, &carried, &stepped)] {
+            let (compared, wrong) = sheer_lighting(frame, drawn, drawn);
+            // Against the lights of the frame before: the carried light
+            // is seen where it now is.
+            let stale = sheer_lighting(frame, drawn, &Snapshot { lights: before.lights.clone(), ..take(drawn) }).1;
+            common::say(&format!("lights, {name}, {what}: {wrong} of {compared} px differ, {stale} from the lights before"));
+            assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}, {what}: {wrong} of {compared} pixels differ");
+            assert!(stale == wrong || stale > 2_000, "{name}, {what}: {stale} pixels tell the lights moved");
+            assert_eq!(frame.lights_left_out, 0, "{name}, {what}");
+        }
         let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
         let unlike = sheer_lighting(&frame, &scene, &dark).1;
         // Each light alone is noticed: the frame against the reference
@@ -2527,6 +2586,8 @@ fn a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it() {
         let mut renderer = renderer();
         let began = Instant::now();
         let frame = renderer.render(&lit).unwrap();
+        // What the picture lacks is on the frame, for the game to ask.
+        assert_eq!(frame.lights_left_out, fresco_3d::clusters(&lit).left_out as u64, "{name}");
         let took = began.elapsed();
         drop(renderer);
         let (compared, wrong) = sheer_lighting(&frame, &lit, &lit);

@@ -2391,7 +2391,8 @@ than it receives makes light there.
 - **D13, how many lights reach a pixel.** (a) *Recommended:* clustered
   lights: the worker sorts the scene's lights into a coarse grid of the
   view each frame on the CPU (16 by 9 by 24 cells, at most 32 lights a
-  cell, cells and lists in two small buffers), and a pixel looks only
+  cell, cells and lists in two small buffers; as built the lists are a
+  small texture, §9.26, which replaces this), and a pixel looks only
   at its cell. It is what §5.2 planned, costs the same for a batch of
   10,000 as for one model, and is bounded whatever the scene says.
   (b) A list of up to eight lights per drawn object, chosen on the CPU:
@@ -2815,8 +2816,9 @@ backend or the iGPU. Lights cast no shadow until step 5.
 - **The record.** `LIGHT` (0x101b), `fresco_3d::LightParams`: a place,
   power in watts a colour channel (to 1e9), a range (to 10 km), and for
   a spot the way it points and its cone's two angles (the outer at most
-  a quarter turn). A scene holds at most 256 (`MAX_LIGHTS`); one more
-  refuses the commit ("capacity"), as a number out of range does.
+  a quarter turn). A scene holds at most 256 (`MAX_LIGHTS`): a cell
+  names a light by one byte. One more refuses the commit ("capacity"),
+  as a number out of range does.
 - **The formula** (`LightParams::reaching`). A surface facing the light
   at distance `d` receives `power / (4 pi d^2)` a channel, times the
   window `clamp(1 - (d / range)^4, 0, 1)^2` (nothing at the range or
@@ -2833,9 +2835,15 @@ backend or the iGPU. Lights cast no shadow until step 5.
   test places 60,000 points and finds each light that reaches one in
   that point's cell). A cell with more than 32 keeps the 32 strongest at
   its centre (summed power over squared distance; of equals, the
-  earlier) and the worker counts the rest (`lights_left_out`). The most
-  work, 256 lights each over all 3,456 cells, sorts in 9.1 to 9.9 ms
-  (three runs, a cloud core); a scene's usual lights cost microseconds.
+  earlier), so a big lamp never loses its place to a small one. The
+  rest are counted: the worker says the count when it changes, a
+  frame carries it (`Frame::lights_left_out`) and a game asks for it
+  (`Scene::stats`, with the blended objects left out beside it). The
+  most work, 256 lights each over all 3,456 cells, sorts in 9.1 to
+  9.9 ms (three runs, a cloud core); a scene's usual lights cost
+  microseconds, and the renderer keeps the cells while the camera and
+  the lights are as they were, so only a frame that moves one of them
+  sorts.
 - **The device.** A scene pass names its lights (`Pass::lights`): a
   table in a uniform block (three `vec4` a light, 12,288 bytes, set 0
   binding 2) and the cells' lists. **Departure from §9.22's "two small
@@ -2853,7 +2861,9 @@ backend or the iGPU. Lights cast no shadow until step 5.
 - **Files and the game.** The index's `FLAG_LIGHTS` (32) section holds
   1 to 256 lights of 52 bytes, each held to the record's limits and a
   spot's direction to length one; a file's numbers are at most 1e6, so
-  a cooked light's power is. The cooker reads `KHR_lights_punctual`
+  a cooked light's power is: the cooker holds a stronger one to 1e6 W
+  and says so in its report, so what it writes always loads. The cooker
+  reads `KHR_lights_punctual`
   point lights and spots: candela over 683 times 4 pi is our watts; a
   light with no range ends where it would give a facing surface
   0.002 W/m² (0.5 to 200 m), noted in the report; lights past 256 are

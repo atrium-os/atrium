@@ -282,9 +282,29 @@ fn point_lights_and_spots_cook_to_watts_a_range_and_a_cone_and_no_more_than_a_sc
         doc["nodes"][0]["extensions"] = json!({"KHR_lights_punctual": {"light": 0}});
     })
     .unwrap();
+    assert_eq!(report.notes, ["tri: this light is stronger than a scene file holds; it is cooked at 1000000 W"]);
     let held = &report.index.lights[0];
     assert_eq!((held.power, held.range), ([ludus_scene::index::MAX_NUMBER; 3], fresco_3d::MAX_LIGHT_RANGE));
     assert!(held.valid() && held.cone[1] <= std::f32::consts::FRAC_PI_2, "{held:?}");
+
+    // A watt over what a file holds is held too and said, and the game
+    // it cooks to opens; at the most itself nothing is said.
+    let watts = |watts: f32| {
+        let name = format!("at-{watts}");
+        let report = lit(&name, &|doc| {
+            doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+                {"type": "point", "intensity": f64::from(watts) * 683.0 / (4.0 * std::f64::consts::PI), "range": 5.0},
+            ]}});
+            doc["nodes"][0]["extensions"] = json!({"KHR_lights_punctual": {"light": 0}});
+        })
+        .unwrap();
+        let read = Index::decode(&std::fs::read(dir.0.join(&name).join("out/scene.ludus")).unwrap()).unwrap();
+        assert_eq!(read.lights, report.index.lights);
+        (read.lights[0].power[0], report.notes.len())
+    };
+    let (kept, notes) = watts(999_000.0);
+    assert!((kept - 999_000.0).abs() < 10.0 && notes == 0, "{kept} {notes}");
+    assert_eq!(watts(1_000_001.5), (1e6, 1));
 
     // One light more than a scene holds is left out by name.
     let report = lit("many", &|doc| {
