@@ -238,6 +238,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
                 texture: Some(texture.clone()),
                 batch: None,
                 pose: None,
+                stage: None,
             })
             .collect(),
         camera: camera(),

@@ -113,6 +113,7 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         texture: None,
         batch: None,
         pose: None,
+        stage: None,
     }
 }
 
@@ -297,6 +298,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
             texture: texture.cloned(),
             batch: None,
         pose: None,
+        stage: None,
         }
     };
     Snapshot {
@@ -780,6 +782,7 @@ fn crowd(side: u32) -> Snapshot {
                 [0., 0., size, 1.0 + 0.3 * (row as f32 * 0.61).sin()],
             ]),
             pose: None,
+            stage: None,
             texture: None,
             batch: Some(InBatch { node: 9, row, base, tint }),
         });

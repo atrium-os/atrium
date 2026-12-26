@@ -100,6 +100,26 @@ struct Module {
     functions: Vec<Function>,
 }
 
+/// An admitted stage: what a renderer makes a pipeline from.
+#[derive(Debug)]
+pub struct Stage {
+    /// The module, as a device takes it.
+    pub words: Vec<u32>,
+    /// The content hash it was loaded by.
+    pub asset: [u8; 32],
+}
+
+impl Stage {
+    /// The stage in `bytes`, loaded by `asset`, if [`admit`] takes it.
+    pub fn from_bytes(bytes: &[u8], asset: [u8; 32]) -> Result<Self, &'static str> {
+        Ok(Self { words: admit(bytes)?, asset })
+    }
+
+    pub(crate) fn charge(&self) -> usize {
+        128usize.saturating_add(self.words.len().saturating_mul(4))
+    }
+}
+
 /// The stage's words, if it is one a renderer may be given; else why not.
 pub fn admit(bytes: &[u8]) -> Result<Vec<u32>, &'static str> {
     if bytes.len() > MAX_STAGE_BYTES {
@@ -570,10 +590,10 @@ fn text(words: &[u32]) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn i(op: u32, operands: &[u32]) -> Vec<u32> {
+    pub(crate) fn i(op: u32, operands: &[u32]) -> Vec<u32> {
         let mut words = vec![((operands.len() as u32 + 1) << 16) | op];
         words.extend_from_slice(operands);
         words
@@ -593,7 +613,7 @@ mod tests {
     const UINT: u32 = 6;
     const COLOUR: u32 = 9;
     const MAIN: u32 = 12;
-    const ENTRY_BLOCK: u32 = 13;
+    pub(crate) const ENTRY_BLOCK: u32 = 13;
     const ONE: u32 = 14;
     const ZERO_U: u32 = 16;
     const GLSL: u32 = 18;
@@ -604,7 +624,7 @@ mod tests {
     /// A stage of the smallest kind with more put in: `heads` before the
     /// types, `globals` after them, `functions` before `main`, and `body`
     /// at the start of `main`.
-    fn stage(heads: &[Vec<u32>], globals: &[Vec<u32>], functions: &[Vec<u32>], body: &[Vec<u32>]) -> Vec<u8> {
+    pub(crate) fn stage(heads: &[Vec<u32>], globals: &[Vec<u32>], functions: &[Vec<u32>], body: &[Vec<u32>]) -> Vec<u8> {
         let mut entry = vec![4, MAIN];
         entry.extend(name("main"));
         let mut import = vec![GLSL];

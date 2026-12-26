@@ -50,17 +50,23 @@ struct Triangle {
 /// The reflectance of `tri` at the point `p` on it: its own, times its
 /// placement's texture there if it has one.
 fn reflectance(snapshot: &Snapshot, tri: &Triangle, p: V) -> V {
-    let texture = (tri.placement as usize)
-        .checked_sub(snapshot.surfaces.len())
-        .and_then(|i| snapshot.geometry.get(i))
-        .and_then(|placed| placed.texture.as_ref());
-    let Some(texture) = texture else { return tri.r };
+    base_at(snapshot, tri, p).0
+}
+
+/// The placement `tri` is of, if it is a geometry's.
+fn placed<'a>(snapshot: &'a Snapshot, tri: &Triangle) -> Option<&'a crate::GeometrySurface> {
+    (tri.placement as usize).checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i))
+}
+
+/// The reflectance of `tri` at `p`, and the texture coordinates there
+/// (zero for a triangle with none).
+fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
     let v = sub(p, tri.a);
     let (d00, d01, d11) = (dot(tri.e1, tri.e1), dot(tri.e1, tri.e2), dot(tri.e2, tri.e2));
     let (d20, d21) = (dot(v, tri.e1), dot(v, tri.e2));
     let denom = d00 * d11 - d01 * d01;
     if denom.abs() < 1e-30 {
-        return tri.r;
+        return (tri.r, [0.; 2]);
     }
     let (b1, b2) = ((d11 * d20 - d01 * d21) / denom, (d00 * d21 - d01 * d20) / denom);
     let [uv0, uv1, uv2] = tri.uv;
@@ -68,7 +74,24 @@ fn reflectance(snapshot: &Snapshot, tri: &Triangle, p: V) -> V {
         uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
         uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
     ];
-    mul(tri.r, texture.sample(uv))
+    match placed(snapshot, tri).and_then(|placed| placed.texture.as_ref()) {
+        Some(texture) => (mul(tri.r, texture.sample(uv)), uv),
+        None => (tri.r, uv),
+    }
+}
+
+/// What a surface stage is given where a ray meets a placement it draws
+/// (the `Surface` of `ludus-render/shaders/scene.frag`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceInputs {
+    /// The material's colour times its texture's there.
+    pub base: [f32; 3],
+    /// The triangle's normal, turned to face the eye, length one.
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// The light arriving: the environment's, and the sun's where it
+    /// reaches, over pi.
+    pub light: [f32; 3],
 }
 /// Möller–Trumbore distance along `d`, or `None` for a miss.
 fn hit_distance(t: &Triangle, o: V, d: V) -> Option<f32> {
@@ -280,10 +303,29 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V) -> V {
 /// the triangle's own normal, turned to face the eye. No light bounces.
 /// Then the scene's particles, each emitter's in the order they are drawn,
 /// where nothing opaque is nearer along the pixel's ray.
+///
+/// A placement drawn by a game's own stage is `unsupported` here: the
+/// reference cannot run the stage. [`shaded_as`] takes a stand-in for it.
 pub fn shaded_at(
     snapshot: &Snapshot,
     width: usize,
     height: usize,
+) -> Result<Vec<[f32; 4]>, &'static str> {
+    if snapshot.geometry.iter().any(|placed| placed.stage.is_some()) {
+        return Err("unsupported");
+    }
+    shaded_as(snapshot, width, height, &|_, given| mul(given.base, given.light))
+}
+
+/// [`shaded_at`] for a scene with placements drawn by stages: `surface`
+/// stands in for each stage, and is asked for the colour a placement
+/// sends to the eye from what its stage would be given there. A check
+/// writes its stage a second time for this, in Rust.
+pub fn shaded_as(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+    surface: &dyn Fn(&crate::Staged, &SurfaceInputs) -> [f32; 3],
 ) -> Result<Vec<[f32; 4]>, &'static str> {
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
@@ -313,7 +355,11 @@ pub fn shaded_at(
                     if let Some(sun) = &snapshot.sun {
                         light = add(light, sunlight(&accel, sun, o, n));
                     }
-                    mul(reflectance(snapshot, tri, at), light)
+                    let (base, uv) = base_at(snapshot, tri, at);
+                    match placed(snapshot, tri).and_then(|placed| placed.stage.as_ref()) {
+                        Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
+                        None => mul(base, light),
+                    }
                 }
             };
             // A particle's square lies across the eye's line of sight;
