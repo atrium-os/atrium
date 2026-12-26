@@ -49,13 +49,8 @@ cd "$WORK"
 # would check with whatever its default is, another compiler than the
 # one that builds the image (review finding C-K-1). Verus and Kani
 # bring compilers of their own and are run without this.
-PIN="$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
-[ -n "$PIN" ] || gate_abort "no toolchain is pinned in rust-toolchain.toml"
-export RUSTUP_TOOLCHAIN="$PIN"
-case "$(rustc --version 2>/dev/null)" in
-    *nightly*) ;;
-    *) gate_abort "the pinned toolchain $PIN is not installed with rustup" ;;
-esac
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+columen_toolchain || gate_abort "the pinned toolchain cannot be used"
 
 EXPECT=12
 [ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))

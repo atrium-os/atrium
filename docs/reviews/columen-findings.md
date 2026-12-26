@@ -5440,6 +5440,30 @@ Review of 2de36fe (no High). Asked for and built:
     overflow plant on a second core's call stack and on one of the
     fault stacks; a walk world that makes a large object and then
     several small ones, for C-Z-2's rule.
+    **Reviewed 2026-12-26 (of 9dec908b): C-K-1 closed.** Asked for
+    and built: the choice of compiler is in one file,
+    `scripts/lib/columen-toolchain.sh`, which the image build, the
+    gate and the smoke run source; the kernel image prints the
+    compiler that built it at boot (`columen: built by …`, from its
+    build script asking the compiler itself) and the smoke run
+    requires it to be the pinned one (220 checks). **T-1 on the
+    pinned compiler (Medium, asked):** the 2026-12-20 reproducer
+    still crashes (`roots` and `wait` end with signal 11) on
+    nightly-2026-11-14 without the shrink-wrap flag and runs with
+    it, so the flag is needed and not caution. There is no minimal
+    case, so no canary test in the tree: the reproducer (a copy of
+    two crates with a planted fault, 196 KB) is kept with its
+    recipe in the project files (`kernel/t1-reproducer.tar.gz`) and
+    is to be run again whenever the pin moves. A sample of planted
+    faults was run again on the pinned compiler: eight runners
+    (C-Z-2 and the lows, zeroing, the meeting number, the hint,
+    C-B-8, C-B-9, faults through an open endpoint, the kept flag),
+    45 faults, each found by the same tests as on the other
+    compiler where the earlier result was written down (C-B-9's
+    counts 9, 1, 9, 0 and its third plant that changes nothing; the
+    hint's "no birth check" by 8 walks), and one of C-B-8's that no
+    longer applies because the model's code changed since. No
+    difference, so no full rerun.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
