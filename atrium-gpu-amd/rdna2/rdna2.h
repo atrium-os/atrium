@@ -403,7 +403,7 @@ int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
-uint64_t rdna2_hub_ctx_end(struct rdna2_softc *sc, u_int vmid);
+uint64_t rdna2_hub_ctx_end(struct rdna2_softc *sc, bool gc, u_int vmid);
 int	rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc);
 void	rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo,
 	    uint64_t *hi);

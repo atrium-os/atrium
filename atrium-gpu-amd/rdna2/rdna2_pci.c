@@ -347,8 +347,9 @@ aperture_canary_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 /*
- * sysctl ctx_end_bad: the live client VMIDs whose context end on the GC
- * hub is not the one they were made with (after a reset, too); a negative
+ * sysctl ctx_end_bad: the live client VMIDs whose context end on either
+ * hub (GC, or MMHUB, which copy queues go through) is not the one they
+ * were made with (after a reset, too); a negative
  * when none is live, so "0" always means some were checked.
  */
 static int
@@ -363,10 +364,13 @@ ctx_end_bad_sysctl(SYSCTL_HANDLER_ARGS)
 		if ((sc->vmids_used & (1u << v)) == 0)
 			continue;
 		live++;
-		if (rdna2_hub_ctx_end(sc, v) != sc->vmid_last[v]) {
-			device_printf(sc->dev, "vm: VMID %u ends at %#jx, made "
-			    "with %#jx\n", v, (uintmax_t)rdna2_hub_ctx_end(sc, v),
-			    (uintmax_t)sc->vmid_last[v]);
+		uint64_t eg = rdna2_hub_ctx_end(sc, true, v);
+		uint64_t em = rdna2_hub_ctx_end(sc, false, v);
+
+		if (eg != sc->vmid_last[v] || em != sc->vmid_last[v]) {
+			device_printf(sc->dev, "vm: VMID %u ends at %#jx (GC), "
+			    "%#jx (MMHUB), made with %#jx\n", v, (uintmax_t)eg,
+			    (uintmax_t)em, (uintmax_t)sc->vmid_last[v]);
 			bad++;
 		}
 	}
