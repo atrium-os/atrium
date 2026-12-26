@@ -1,0 +1,44 @@
+  lds-cu 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+FAIL: lds-cu 2 one after the other, compute (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-cu 3: the writer ran 510192 passes
+FAIL: lds-cu 3 at the same time, compute (33955 reader passes, 556318720 of 1112637440 words of the other process's marker, 556318720 not 0, writer exit 0)
+FAIL: lds-cu 4 one after the other, graphics queue (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-wgp 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-wgp 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-wgp 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+FAIL: lds-wgp 2 one after the other, compute (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-wgp 3: the writer ran 515648 passes
+FAIL: lds-wgp 3 at the same time, compute (32650 reader passes, 534937600 of 1069875200 words of the other process's marker, 534937600 not 0, writer exit 0)
+FAIL: lds-wgp 4 one after the other, graphics queue (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  gpr 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 1 within one VMID the marker stays (179712 of 179712 words, 179712 not 0)
+FAIL: gpr 2 one after the other, compute (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr 3: the writer ran 579296 passes
+FAIL: gpr 3 at the same time, compute (10463 reader passes, 1869613568 of 1880326656 words of the other process's marker, 1879991872 not 0, writer exit 0)
+FAIL: gpr 4 one after the other, graphics queue (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr64-shared 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr64-shared 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr64-shared 1 within one VMID the marker stays (179200 of 179712 words, 179708 not 0)
+FAIL: gpr64-shared 2 one after the other, compute (20 rounds, 3584000 of 3594240 words of A's marker in B's copies, 3594160 not 0)
+FAIL: gpr64-shared 3 at the same time, compute (10380 reader passes, 1843842592 of 1865410560 words of the other process's marker, 1864704784 not 0, writer exit 1)
+FAIL: gpr64-shared 4 one after the other, graphics queue (20 rounds, 3578880 of 3594240 words of A's marker in B's copies, 3594160 not 0)
+  lds-cu the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 5 control, a draw then compute: within one VM the marker is gone (0 of 32768 words, 16384 not 0)
+PASS: lds-cu 5 a draw, then compute (10 rounds, 0 of 327680 words of A's marker in B's, 163840 not 0)
+  gpr the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 5 control, a draw then compute: within one VM the marker stays (129540 of 179712 words, 179552 not 0)
+FAIL: gpr 5 a draw, then compute (10 rounds, 1294348 of 1797120 words of A's marker in B's, 1794720 not 0)
+  gpr the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 6 control, compute then a draw: within one VM the marker stays (259992 of 316992 words, 260066 not 0)
+FAIL: gpr 6 compute, then a draw (10 rounds, 2599473 of 3169920 words of A's marker in B's, 2600606 not 0)
+  gpr the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 7 control, two draws, the second reading 32 parameters: within one VM the marker is gone (0 of 159744 words, 126976 not 0)
+PASS: gpr 7 a draw, then a draw reading 32 parameters (10 rounds, 0 of 1597440 words of A's marker in B's, 1269760 not 0)
+si_leftover: FAIL (a leak)
