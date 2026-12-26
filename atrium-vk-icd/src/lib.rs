@@ -1808,6 +1808,65 @@ enum HostMapping {
     Unmapped,
 }
 
+/// A host-visible allocation mapped straight from the executor's BO (its map
+/// fd, `OP_GPU_MEMORY_MAP_FD`, `ATRIUM_VK_DIRECT_MAP=1`): the app's pointer is
+/// into the BO itself, so nothing is pulled or pushed. Unmapped on drop.
+struct DirectMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain shared memory owned by this value until Drop;
+// the pointer is only handed to the app, never dereferenced across threads here.
+unsafe impl Send for DirectMap {}
+
+impl Drop for DirectMap {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` came from a successful mmap and are unmapped once.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+/// `ATRIUM_VK_DIRECT_MAP=1`: map host-visible memory from the executor's BO
+/// when it offers one. Off by default.
+fn direct_map_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATRIUM_VK_DIRECT_MAP").is_ok_and(|v| v == "1"))
+}
+
+/// The executor's map fd for `region`, mapped read and write (never exec),
+/// covering at least `size` bytes; `None` when it offers none or the map
+/// fails (the copy path stays; the first fallback is logged).
+unsafe fn direct_map_region(dev: &AtriumDevice, region: aqueduct_gpu::ids::ResourceId, size: u64) -> Option<DirectMap> {
+    use std::os::fd::AsRawFd;
+    static FELL_BACK: std::sync::Once = std::sync::Once::new();
+    let fallback = |why: String| {
+        FELL_BACK.call_once(|| eprintln!("atrium-vk-icd: direct map unavailable ({why}); host-visible memory uses the copy path"));
+        None
+    };
+    // SAFETY: a device borrows its instance until destruction.
+    let inst = unsafe { dev.instance.as_ref() }?;
+    let mut client = inst.client.as_ref()?.lock().ok()?;
+    let (fd, mapped) = match client.memory_map_fd(region) {
+        Ok(Some(v)) => v,
+        Ok(None) => return fallback("the executor offers no map fd".into()),
+        Err(e) => return fallback(format!("{e}")),
+    };
+    drop(client);
+    let Ok(len) = usize::try_from(mapped) else { return fallback("map size".into()) };
+    if mapped < size || len == 0 {
+        return fallback("the map fd is smaller than the memory".into());
+    }
+    // SAFETY: a fresh shared mapping of an fd we own; the kernel bounds it.
+    let ptr = unsafe {
+        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0)
+    };
+    if ptr == libc::MAP_FAILED {
+        return fallback(format!("mmap: {}", std::io::Error::last_os_error()));
+    }
+    Some(DirectMap { ptr: ptr.cast(), len })
+}
+
 /// ICD-side state for a `VkDeviceMemory`.
 struct AtriumDeviceMemory {
     /// Host-allocated storage for `HOST_VISIBLE` allocations; empty when
@@ -1826,6 +1885,9 @@ struct AtriumDeviceMemory {
     /// Daemon-side region_id from OP_GPU_MEMORY_CREATE. None if
     /// the instance had no live client at allocation time.
     region_id:         Option<aqueduct_gpu::ids::ResourceId>,
+    /// The executor's BO mapped directly; `storage` is then unused and every
+    /// copy path (pull, push, seed) skips this memory.
+    direct:            Option<DirectMap>,
 }
 
 /// ICD-side state behind a `VkQueue`. Same dispatchable-handle
@@ -10275,6 +10337,7 @@ pub unsafe extern "C" fn vkAllocateMemory(
                 host_visible,
                 region_id,
                 mapping: HostMapping::Fresh,
+                direct: None,
             },
         );
     } else {
@@ -10298,7 +10361,7 @@ pub unsafe extern "C" fn vkFreeMemory(
     let freed = dev.memories.lock().ok().and_then(|mut m| m.remove(&memory));
     if freed
         .as_ref()
-        .is_some_and(|m| !matches!(m.mapping, HostMapping::Fresh | HostMapping::Unmapped))
+        .is_some_and(|m| m.direct.is_none() && !matches!(m.mapping, HostMapping::Fresh | HostMapping::Unmapped))
     {
         dev.active_host_maps
             .fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -10370,6 +10433,30 @@ pub unsafe extern "C" fn vkMapMemory(
         if matches!(mem.mapping, HostMapping::Mapped(_)) { return VK_ERROR_INITIALIZATION_FAILED; }
         (end, matches!(mem.mapping, HostMapping::PendingUnmap(_)))
     };
+    // Direct: the app's pointer is into the executor's BO; nothing to pull.
+    let want_direct = {
+        let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
+        let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+        if mem.direct.is_none() && direct_map_enabled() && matches!(mem.mapping, HostMapping::Fresh) {
+            mem.region_id.map(|r| (r, mem.size))
+        } else {
+            None
+        }
+    };
+    let new_direct = want_direct.and_then(|(region, size)| unsafe { direct_map_region(dev, region, size) });
+    {
+        let Ok(mut mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
+        let Some(mem) = mems.get_mut(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+        if mem.direct.is_none() {
+            mem.direct = new_direct;
+        }
+        if let Some(d) = &mem.direct {
+            mem.mapping = HostMapping::Mapped(offset..end);
+            // SAFETY: `offset < end <= size <= d.len` was checked above.
+            *pp_data = unsafe { d.ptr.add(offset as usize) }.cast();
+            return VK_SUCCESS;
+        }
+    }
     // A void unmap may have encountered a transport error. Preserve those
     // bytes before the invalidate below can replace them with older data.
     if retry && !flush_host_buffers_to_daemon(dev, Some(memory)) { return VK_ERROR_DEVICE_LOST; }
@@ -10426,6 +10513,10 @@ pub unsafe extern "C" fn vkUnmapMemory(
         let Ok(mut mems) = dev.memories.lock() else { return };
         let Some(mem) = mems.get_mut(&memory) else { return };
         let HostMapping::Mapped(range) = &mem.mapping else { return };
+        if mem.direct.is_some() {
+            mem.mapping = HostMapping::Unmapped;
+            return;
+        }
         mem.mapping = HostMapping::PendingUnmap(range.clone());
     }
     // The next submit or map retries a failed upload.
@@ -10527,7 +10618,7 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
             let (Some(id), Some(handle)) = (buf.buffer_id, buf.memory) else { continue };
             if only_memory.is_some_and(|id| id != handle) { continue; }
             let Some(mem) = mems.get(&handle) else { continue };
-            if !mem.host_visible { continue; }
+            if !mem.host_visible || mem.direct.is_some() { continue; }
             let (HostMapping::Mapped(range) | HostMapping::PendingUnmap(range)) = &mem.mapping
                 else { continue };
             let start = range.start.max(buf.memory_offset);
@@ -10771,7 +10862,8 @@ pub unsafe extern "C" fn vkBindBufferMemory(
             else { return VK_ERROR_INITIALIZATION_FAILED };
         let _ = mem.memory_type_index;
         // A late-bound mirror must see host data written before it existed.
-        let seed = (mem.host_visible && mem.region_id.is_some() && !matches!(mem.mapping, HostMapping::Fresh))
+        let seed = (mem.host_visible && mem.region_id.is_some() && mem.direct.is_none()
+            && !matches!(mem.mapping, HostMapping::Fresh))
             .then(|| mem.storage[memory_offset as usize..end as usize].to_vec());
         (mem.region_id, seed)
     };
@@ -24741,7 +24833,7 @@ unsafe fn pull_mapped_ranges(
         if let Some(ranges) = explicit_ranges {
             for &(mem_handle, r_offset, r_size) in ranges {
                 let Some(mem) = mems.get(&mem_handle) else { continue };
-                if !mem.host_visible { continue; }
+                if !mem.host_visible || mem.direct.is_some() { continue; }
                 let mem_size = mem.storage.len() as u64;
                 // VK_WHOLE_SIZE handling.
                 let r_end = if r_size == !0u64 { mem_size } else {
@@ -24812,7 +24904,7 @@ unsafe fn pull_mapped_ranges(
                 let Some(mem_handle) = buf.memory else { continue };
                 let Some(daemon_id) = buf.buffer_id else { continue };
                 let Some(mem) = mems.get(&mem_handle) else { continue };
-                if !mem.host_visible { continue; }
+                if !mem.host_visible || mem.direct.is_some() { continue; }
                 let HostMapping::Mapped(map_range) = &mem.mapping else { continue };
                 let b_start = buf.memory_offset;
                 let b_end = b_start.saturating_add(buf.size);
@@ -24839,7 +24931,7 @@ unsafe fn pull_mapped_ranges(
                 let Some(mem_handle) = img.memory else { continue };
                 let Some(daemon_id) = img.image_id else { continue };
                 let Some(mem) = mems.get(&mem_handle) else { continue };
-                if !mem.host_visible { continue; }
+                if !mem.host_visible || mem.direct.is_some() { continue; }
                 let HostMapping::Mapped(map_range) = &mem.mapping else { continue };
                 let bpp = u64::from(bpp_for_vk_format(img.format).max(1));
                 let Some(img_bytes) = u64::from(img.width)

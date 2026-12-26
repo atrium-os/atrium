@@ -156,9 +156,31 @@ One export mechanism with two uses:
   once on stderr.
 - Images never share a region with buffers (the session refuses it), so the
   region's BO holds buffers only.
-- Not yet: the map fd to the client and the ICD's mapping of it (step 2).
-  Until then the ICD still pulls and pushes through the socket, now into the
-  region's BO.
+
+#### 3.2.2 As built, step 2 (branch `rdna2-direct-map`, for review): the map fd
+
+- `OP_GPU_MEMORY_MAP_FD` (0x0102) asks for a region's map fd. The session
+  answers `Result<MemoryMapFdResponse, String>`, an `Ok` carrying exactly one
+  fd (`send_message_with_fds`), and refuses:
+  - memory not in the session;
+  - a second request for one region (one fd per region per session);
+  - memory that holds an image;
+  - a backend with no BO of its own for the region (`Ok(None)` from
+    `memory_region_map_fd`), or a map smaller than the memory.
+- Once the fd is out, an image create on that memory is refused, so the
+  client's mapping always shows the buffers' own bytes.
+- The client (`GpuClient::memory_map_fd`) drops fds that came with earlier
+  messages, takes exactly one with an `Ok` for the region it asked about, and
+  otherwise reports "no direct mapping".
+- The ICD, with `ATRIUM_VK_DIRECT_MAP=1` too, asks on the first
+  `vkMapMemory` of a host-visible allocation (mapping state `Fresh` only: an
+  allocation already on the copy path stays there), mmaps the fd read and
+  write, and returns pointers into it from then on. Unmap only changes state;
+  free munmaps. The push on unmap and submit, the pull on map and invalidate,
+  and the seed of a late-bound buffer all skip such memory. Any refusal or
+  failure leaves the copy path, logged once per process.
+- `HOST_COHERENT` stays: `si_map_speed` found both directions clean with no
+  flush (run 2026-12-26 04:29Z).
 
 ### 3.3 Shared surface (use 2)
 

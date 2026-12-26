@@ -12274,6 +12274,17 @@ mod hw {
             Ok(())
         }
 
+        fn memory_region_map_fd(&self, region: ResourceId) -> Result<Option<(std::os::fd::OwnedFd, u64)>, String> {
+            let st = self.state()?;
+            let Some(&(key, _)) = st.direct_regions.get(&region) else { return Ok(None) };
+            let shared = st.shared_buffer_backings.get(&key).ok_or("direct-map memory backing missing")?;
+            let BufferBacking::Dedicated { bo, .. } = &shared.backing else {
+                return Err("direct-map memory is not a BO of its own".into());
+            };
+            let fd = bo.export_map().map_err(|e| format!("BO_EXPORT_MAP failed: {e}"))?;
+            Ok(Some((fd, bo.size())))
+        }
+
         fn memory_region_destroyed(&self, region: ResourceId) {
             if let Ok(mut st) = self.state() {
                 let Some((key, _)) = st.direct_regions.remove(&region) else { return };

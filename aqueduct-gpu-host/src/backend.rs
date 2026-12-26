@@ -195,6 +195,13 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// A CPU map fd of a region the backend gave storage of its own, and the
+    /// bytes it maps. `Ok(None)`: the region has none (the client uses the
+    /// copy path). Default: none.
+    fn memory_region_map_fd(&self, _region: ResourceId) -> Result<Option<(std::os::fd::OwnedFd, u64)>, String> {
+        Ok(None)
+    }
+
     /// A memory region was destroyed. Buffers still bound to it keep its
     /// storage until the last of them goes. Default no-op.
     fn memory_region_destroyed(&self, _region: ResourceId) {}

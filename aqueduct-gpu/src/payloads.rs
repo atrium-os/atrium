@@ -195,6 +195,24 @@ pub struct MemoryCreateResponse {
     pub atrium_gpu_token: [u8; 32],
 }
 
+/// Client → server: a map fd for a host-visible region (`OP_GPU_MEMORY_MAP_FD`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryMapFdPayload {
+    /// The region, created earlier on this connection.
+    pub region_id: ResourceId,
+}
+
+/// Server → client: the map fd travels with this message. It maps read and
+/// write (never exec), refuses every ioctl, and covers `size` bytes, at least
+/// the region's size.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryMapFdResponse {
+    /// Echoes the request.
+    pub region_id: ResourceId,
+    /// Bytes the fd maps (page-aligned).
+    pub size: u64,
+}
+
 /// What category of memory this region is for. Influences whether
 /// the host endpoint allocates from a GPU-visible heap, a CPU-coherent
 /// heap, etc.

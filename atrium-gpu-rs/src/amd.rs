@@ -1571,6 +1571,26 @@ impl<'a> Bo<'a> {
         Ok(unsafe { OwnedFd::from_raw_fd(ex.out_share_fd) })
     }
 
+    /// A map fd of this BO (`BO_EXPORT_MAP`, BOs allocated with
+    /// [`BO_EXPORTABLE`] only): it mmaps read and write (never exec), refuses
+    /// every ioctl, and its mappings keep the pages until their last unmap.
+    pub fn export_map(&self) -> io::Result<std::os::fd::OwnedFd> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct ExportMap {
+            struct_size: u32,
+            flags: u32,
+            out_map_fd: i32,
+            _pad: u32,
+        }
+        let mut a = ExportMap { struct_size: std::mem::size_of::<ExportMap>() as u32, ..Default::default() };
+        // SAFETY: `self.fd` is this BO's open fd and `a` matches the kernel's
+        // `struct atrium_gpu_bo_export_map`.
+        unsafe { call(self.fd, iowr(G, 96, std::mem::size_of::<ExportMap>()), &mut a)? };
+        // SAFETY: on success the kernel installed a fresh fd that we now own.
+        Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(a.out_map_fd) })
+    }
+
     /// Map this BO into CPU address space (System BOs, or `BO_VRAM | BO_CPU_ACCESS`).
     /// The returned `MappedBo` outlives `Bo` cleanly (kernel refcounts the backing).
     pub fn mmap(&self, writable: bool) -> io::Result<MappedBo> {
