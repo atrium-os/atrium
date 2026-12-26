@@ -72,6 +72,10 @@ pub enum Left {
     /// Its interrupt controller is not as set, or says another
     /// number than the firmware lists.
     Controller(apic::Refused),
+    /// Its time counter is not in step with the boot processor's:
+    /// by how many counts at least the boot processor's is ahead of
+    /// it, negative where it is behind ([`Apart`]).
+    Counter(i64),
 }
 
 impl Left {
@@ -84,7 +88,7 @@ impl Left {
             Left::Features(_) => left::FEATURES,
             Left::Control(_) => left::CONTROL,
             Left::Ranges(_) => left::RANGES,
-            Left::Unlike(_) => left::UNLIKE,
+            Left::Unlike(_) | Left::Counter(_) => left::UNLIKE,
             Left::NotGiven(_) => left::NOT_GIVEN,
             Left::Extended(_) | Left::OtherRegisters(_) => left::EXTENDED,
             Left::Calls(_) => left::CALLS,
@@ -92,6 +96,114 @@ impl Left {
         }
     }
 }
+
+/// How far the boot processor's time counter is from a started
+/// processor's, from readings made in turn: the started processor
+/// reads its counter, the boot processor then reads its own, and
+/// the started processor reads its again. Were the two in step, the
+/// boot processor's count would lie between the other two; what it
+/// lies outside by is a step no delay explains. Each exchange says
+/// that the boot processor's counter is ahead by no less than its
+/// count less the later reading and by no more than its count less
+/// the earlier; the exchanges together say the narrowest of that.
+///
+/// The kernel has one time, the highest count any core has told it,
+/// and each core's timer is set against its own counter: a core
+/// whose counter is ahead ends its waits early in real time by the
+/// step and pushes the time on for the others, one that is behind
+/// ends them late (review finding C-T-14). A processor out of step
+/// by more than a bound is therefore left out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Apart {
+    /// The boot processor's counter is ahead by this much at least.
+    least: i128,
+    /// And by this much at most.
+    most: i128,
+}
+
+impl Default for Apart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Apart {
+    /// Nothing known yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            least: i128::MIN,
+            most: i128::MAX,
+        }
+    }
+
+    /// One exchange: the started processor read `before`, then the
+    /// boot processor read `theirs`, then the started processor read
+    /// `after`.
+    pub fn exchange(&mut self, before: u64, theirs: u64, after: u64) {
+        let theirs = i128::from(theirs);
+        self.least = self.least.max(theirs.saturating_sub(i128::from(after)));
+        self.most = self.most.min(theirs.saturating_sub(i128::from(before)));
+    }
+
+    /// Whether any exchange was made.
+    #[must_use]
+    pub const fn known(&self) -> bool {
+        self.least != i128::MIN
+    }
+
+    /// By how many counts the boot processor's counter is ahead at
+    /// least, negative where it is behind at least that much, and
+    /// nought where the exchanges allow that the two are in step.
+    /// Exchanges that contradict each other (a counter that went
+    /// back or was written between them) are a step of what they
+    /// differ by.
+    #[must_use]
+    pub fn step(&self) -> i64 {
+        let step = if !self.known() {
+            0
+        } else if self.least > self.most {
+            self.least.saturating_sub(self.most)
+        } else if self.least > 0 {
+            self.least
+        } else if self.most < 0 {
+            self.most
+        } else {
+            0
+        };
+        i64::try_from(step).unwrap_or(if step < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// Within how many counts the exchanges place the difference: a
+    /// step smaller than this is not seen.
+    #[must_use]
+    pub fn within(&self) -> u64 {
+        if !self.known() {
+            return u64::MAX;
+        }
+        u64::try_from(self.most.saturating_sub(self.least)).unwrap_or(0)
+    }
+
+    /// Whether the processor is in step within `bound` counts.
+    ///
+    /// # Errors
+    /// [`Left::Counter`] with the step.
+    pub fn in_step(&self, bound: u64) -> Result<(), Left> {
+        let step = self.step();
+        if step.unsigned_abs() > bound {
+            return Err(Left::Counter(step));
+        }
+        Ok(())
+    }
+}
+
+/// The part of a second by which a started processor's time counter
+/// may be seen out of step with the boot processor's and the
+/// processor still run: a 65536th, 15 µs.
+pub const STEP_PART: u64 = 1 << 16;
+
+/// How many exchanges are made with a started processor.
+pub const STEP_EXCHANGES: u32 = 16;
 
 /// How a processor arrived.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

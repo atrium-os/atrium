@@ -9526,6 +9526,60 @@ fn a_processor_on_a_machine_slow_to_read_its_timer_is_not_left_out() {
     assert!(reads >= 18, "{reads}");
 }
 
+/// A started processor's time counter is set beside the boot
+/// processor's by readings made in turn. In step, however long an
+/// exchange takes, it is in step; ahead or behind by more than the
+/// exchanges took, the step is seen with its direction, and past
+/// the bound the processor is left out (review finding C-T-14).
+#[test]
+fn a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out() {
+    use columen_kernel::others::Apart;
+    // The boot processor's counter is `ahead` of the started one's;
+    // an exchange takes `to` there and `back` again.
+    let run = |ahead: i64, delays: &[(u64, u64)]| {
+        let mut apart = Apart::new();
+        let mut own = 1_000_000u64;
+        for (to, back) in delays {
+            let before = own;
+            let theirs = (own + to).checked_add_signed(ahead).unwrap();
+            own += to + back;
+            apart.exchange(before, theirs, own);
+            own += 500;
+        }
+        apart
+    };
+    assert!(!Apart::new().known());
+    assert_eq!(Apart::new().step(), 0);
+    assert_eq!(Apart::new().within(), u64::MAX);
+    // In step: nothing seen, whatever the delays, and the narrowest
+    // exchange says how small a step would have been missed.
+    let even = run(0, &[(300, 900), (40, 60), (5000, 20)]);
+    assert!(even.known());
+    assert_eq!(even.step(), 0);
+    assert_eq!(even.within(), 60);
+    assert_eq!(even.in_step(0), Ok(()));
+    // Out of step by less than an exchange takes: not seen, and
+    // `within` says so.
+    assert_eq!(run(30, &[(40, 60)]).step(), 0);
+    assert_eq!(run(-30, &[(40, 60)]).step(), 0);
+    // By more: seen, as at least what no delay explains.
+    let ahead = run(10_000, &[(300, 900), (40, 60)]);
+    assert_eq!(ahead.step(), 10_000 - 60);
+    let behind = run(-10_000, &[(300, 900), (40, 60)]);
+    assert_eq!(behind.step(), -(10_000 - 40));
+    assert_eq!(ahead.in_step(9_940), Ok(()));
+    assert_eq!(ahead.in_step(9_939), Err(Left::Counter(9_940)));
+    assert_eq!(behind.in_step(9_959), Err(Left::Counter(-9_960)));
+    assert_eq!(Left::Counter(1).code(), columen_abi::boot::left::UNLIKE);
+    // A counter written between two exchanges: each alone allows
+    // being in step with a wide delay, together they do not.
+    let mut jumped = Apart::new();
+    jumped.exchange(1_000, 1_050, 1_100);
+    jumped.exchange(2_000, 9_050, 2_100);
+    assert_eq!(jumped.step(), 6_950 - 50);
+    assert!(jumped.in_step(1_000).is_err());
+}
+
 /// A machine every reading of which is slow is measured over a tenth
 /// of a second and no longer: the wait that would make the readings
 /// an eighth of the tolerance is five times that here (review

@@ -5586,30 +5586,52 @@ Review of 2de36fe (no High). Asked for and built:
     `a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most`
     (fails with the bound planted away: the wait is five times
     that).
-    **C-T-14 (the reviewer's, Medium if true; answered: not the
-    cause of the early timers; a comparison of counters is owed).**
-    The question: deadlines are in one kernel time, each core's
-    timer is set against its own counter, and deadlines move
-    between cores; do counters that are out of step make a timer
-    early? No, as built. The kernel's time is the highest count
-    any core has told it (`Kernel::advance` takes the maximum),
-    and the interrupt path reads the firing core's own counter and
-    tells the kernel before `expire` judges "early". A timer set
-    by a count of the counter fires when that core's counter has
-    reached the count, so the time `expire` sees is at least the
-    count whatever the other cores' counters say. A core that is
-    behind ends a wait late by the step; a core that is ahead
-    pushes the time on for all. An early interrupt in that mode
-    is therefore the machine's: the timer fired before the core's
-    counter reached what was written. What is true in the
-    finding: nothing measures the step, and the hardware spec's
-    row Q-11 said `TSC_ADJUST` was read and said, which was never
-    built; the row is corrected. Owed: a comparison at a started
-    processor's arrival (the boot processor's count, the started
-    one's, the boot processor's again: a count that goes back is
-    a step of at least that much), printed in every boot, and a
-    bound past which the processor is left out; it needs a run
-    under KVM and, to test it, a Vaahana processor with an offset.
+    **C-T-14 (the reviewer's, Medium; built, not reviewed).**
+    Deadlines are in one kernel time, each core's timer is set
+    against its own counter, and deadlines move between cores. My
+    first answer was that counters out of step make a timer late
+    and never early, because the kernel's time is the highest
+    count any core told it and `expire` judges after the firing
+    core told its own. The reviewer: true in kernel time and not
+    in real time. A core whose counter is ahead by s fires a
+    deadline s early in real time and the early check is silent,
+    since the check reads the same counter; and it pushes the time
+    on for every other core by s at once. Medium, both ways.
+    Built: at its arrival a started processor sets its counter
+    beside the boot processor's (hardware spec §10zj,
+    `others::Apart`: its reading, the boot processor's, its
+    reading again, sixteen times), says the result in every boot,
+    and is left out past a 65536th of a second
+    (`Left::Counter`). No offset is kept and applied (the
+    reviewer's other way, and its second point, an early check
+    corrected by the offset): past the bound there is no such
+    core, within it the error is the bound at most, and the
+    exchanges say how small a step they would have missed. Tests:
+    `a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out`;
+    the smoke run, on a Vaahana machine with the third
+    processor's counter 2,000,000 counts ahead and then behind
+    (its `--tsc-offset`, made for this by the Vaahana thread, PR
+    173): the step is said with its direction, within an
+    exchange's length, the processor is left out and nothing else
+    fails; in every other boot both started processors say they
+    are in step as far as about a thousand counts say (a
+    microsecond on the software machine). The Vaahana thread ran
+    08de14f7, without the check, on that machine: four deadline
+    tests failed with the counter 50 ms ahead, none with it
+    behind. Not covered: a step that appears after the arrival.
+    Under KVM: not yet run.
+    **The row that claimed what was not built (Low, the kernel's
+    own slip, found by the reviewer's question; fixed).** The
+    hardware spec's row Q-11 said a started processor's
+    `TSC_ADJUST` "is read and said if it is not the boot
+    processor's". No code ever read it; the row was written with
+    the design and never set against the build. Corrected with
+    C-T-14. The check that would have caught it: the as-built
+    sections are compared with the code by the ABI test only for
+    names in backticks that are in the ABI; a quirk row's
+    "handled" column is prose. Each row of the quirks table now
+    owes a test name or the words "not built" when it is next
+    touched.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
