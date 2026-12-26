@@ -2882,6 +2882,53 @@ backend or the iGPU. Lights cast no shadow until step 5.
   lamp is the stage's picture (1 of 78,896 pixels) while the wall
   behind it is brighter in 182,115.
 
+### 9.27 M5.1, step 5 as built: spots that cast shadows
+
+On the branch; not yet read by the reviewer, nor run on our driver's CPU
+backend or the iGPU.
+
+- **The record.** `LightParams::shadow`: 1 for a spot whose light
+  reaches a surface only with nothing solid between them. Only a spot,
+  with a cone of at most 1.2 radians from its axis (`MAX_SHADOW_CONE`:
+  its whole cone goes into one square map), and at most four a scene
+  (`MAX_SHADOWED`); a fifth refuses the commit ("capacity"). A point
+  light casts none.
+- **The reference.** A ray from the lit point, stepped 0.2 mm off its
+  surface as for the sun, to the light: anything solid nearer than the
+  light hides it. A cut-out hides where it is there, a blended surface
+  nowhere, as under the sun.
+- **The device.** **Departure from §9.22's "in the shadow atlas":** each
+  such spot has a depth target of its own, 1,024 texels square
+  (`SPOT_SHADOW_SIDE`), made when first needed: a pass draws to a whole
+  target, and the sun's atlas comes with step 6. The spot's map is a
+  perspective view along its axis, to 1.05 times its outer angle and a
+  little more, from 5 cm to its range; the scene's shadow pipelines draw
+  it unchanged (plain, rows, skin, and the cut-out ones). A map is drawn
+  again only when the draws it would hold are not the ones it holds, as
+  the sun's. A scene pass samples the four at set 0 bindings 4 to 7
+  (`Lights::shadows`); the light table ends with each map's matrix from
+  eye-relative space, the number of its light and the width of its
+  texel a metre along the axis (12,576 bytes in all). `scene.frag`
+  steps the point a texel and a half of the map off its surface, turns
+  the sampled depth back into metres along the axis and compares with
+  as much again of bias. One sample, no filtering: a shadow's edge is a
+  texel's stair, as the sun's is.
+- **Files and the game.** A light in the index is 56 bytes, the last
+  four its shadow flag; a file with a fifth shadowed spot, or the flag
+  on anything but a narrow enough spot, is refused. The cooker takes
+  `{"ludus": {"shadow": true}}` in a spot's node extras (glTF has no
+  such field); a fifth is cooked casting none and named in the report;
+  a wide spot or a light that is no spot with the flag is refused.
+  `ludus_scene::Light::shadow`.
+- **As run (llvmpipe, 1280x720).**
+  `spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them`
+  (two spots that cast and a lamp that does not, over the finish
+  fixture): under the sun 1,128 of 921,530 pixels differ, with cut-out
+  and blended surfaces 1,463, without the sun 1,510 (0.16%, limit
+  0.5%), where 57,451 to 85,291 differ from the scene lit through
+  everything. The same frame again draws no map; one spot moved draws
+  one.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

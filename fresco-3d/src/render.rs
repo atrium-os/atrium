@@ -671,15 +671,24 @@ fn shaded(
                     }
                     // The lights of the cell the point is seen in, where
                     // they are before the side of the triangle the eye
-                    // sees: what arrives, and the way to each. None casts
-                    // a shadow.
+                    // sees: what arrives, and the way to each. A spot that
+                    // casts shadows reaches the point only with nothing
+                    // solid between them.
                     let lamps: Vec<(V, V)> = crate::cell_of(c, at)
                         .and_then(|cell| cells.cells.get(cell))
                         .into_iter()
                         .flatten()
                         .filter_map(|&number| snapshot.lights.get(usize::from(number)))
-                        .map(|lamp| lamp.reaching(at))
-                        .filter(|(arriving, to_light)| dot(facing, *to_light) > 0. && arriving.iter().any(|x| *x > 0.))
+                        .map(|lamp| (lamp, lamp.reaching(at)))
+                        .filter(|(_, (arriving, to_light))| dot(facing, *to_light) > 0. && arriving.iter().any(|x| *x > 0.))
+                        .filter(|(lamp, (_, to_light))| {
+                            lamp.shadow == 0 || {
+                                let away = sub(lamp.position, o);
+                                let far = dot(away, away).sqrt();
+                                accel.nearest(o, *to_light).is_none_or(|(_, t)| t >= far)
+                            }
+                        })
+                        .map(|(_, reached)| reached)
                         .collect();
                     // A game's own surface stage is given the environment's
                     // light and the sun's, and not these.
@@ -1104,7 +1113,7 @@ mod tests {
     }
 
     fn lamp(position: [f32; 3], watts: f32, range: f32) -> crate::LightParams {
-        crate::LightParams { position, power: [watts; 3], range, spot: 0, direction: [0.; 3], cone: [0.; 2] }
+        crate::LightParams { position, power: [watts; 3], range, spot: 0, direction: [0.; 3], cone: [0.; 2], shadow: 0 }
     }
 
     #[test]
@@ -1466,6 +1475,58 @@ mod tests {
         }
         assert_eq!(frame_at(&scene, 0, 8), Err("invalid"));
         assert_eq!(frame_at(&scene, 8, MAX_EXTENT + 1), Err("invalid"));
+    }
+
+    #[test]
+    fn a_spot_that_casts_shadows_is_kept_from_what_a_panel_hides_and_one_that_casts_none_is_not() {
+        const SIDE: usize = 200;
+        // A spot a metre and a half over the quad at (-1, 0), shining
+        // down, and a panel 0.6 m square a metre under it: from the
+        // light the panel hides the quad out to 0.45 m either way.
+        let spot = |shadow: u32| crate::LightParams {
+            spot: 1,
+            direction: [0., 0., -1.],
+            cone: [0.5, 0.6],
+            shadow,
+            ..lamp([-1., 0., 1.5], 60., 4.)
+        };
+        let panelled = |lights: Vec<crate::LightParams>| {
+            let mut scene = quad_scene();
+            scene.surfaces.push((
+                MeshParams {
+                    positions: vec![[-1.3, -0.3, 0.5], [-0.7, -0.3, 0.5], [-0.7, 0.3, 0.5], [-1.3, 0.3, 0.5]],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                },
+                PhysicalSurfaceParams { mesh: 2, reflectance: [0.5; 3] },
+            ));
+            scene.lights = lights;
+            scene
+        };
+        let scene = panelled(Vec::new());
+        let shade = |shadow: u32| shaded_at(&panelled(vec![spot(shadow)]), SIDE, SIDE).unwrap();
+        let (through, kept) = (shade(0), shade(1));
+        let seen = primary_at(&scene, SIDE, SIDE).unwrap();
+        let (mut hidden, mut open, mut lit) = (0, 0, 0);
+        for (pixel, _) in seen.iter().enumerate().filter(|(_, s)| matches!(s, Some((0, _)))) {
+            // The quad's point (x, y, 0) is at (x / 2, y / 2) of the picture.
+            let x = 4. * ((pixel % SIDE) as f32 + 0.5) / SIDE as f32 - 2.;
+            let y = 2. - 4. * ((pixel / SIDE) as f32 + 0.5) / SIDE as f32;
+            let reach = (x + 1.).abs().max(y.abs());
+            if reach < 0.44 {
+                hidden += 1;
+                // The environment alone, and the light where it casts none.
+                assert_eq!(kept[pixel][0], 0.5, "({x}, {y})");
+                assert!(through[pixel][0] > 0.6, "({x}, {y}): {:?}", through[pixel]);
+            } else if reach > 0.46 {
+                open += 1;
+                assert_eq!(kept[pixel], through[pixel], "({x}, {y})");
+                lit += usize::from(kept[pixel][0] > 0.6);
+            }
+        }
+        assert!(hidden > 100 && open > 5_000 && lit > 500, "{hidden} hidden, {open} open, {lit} lit");
+        // The panel's own top faces the light with nothing between.
+        let top: Vec<_> = seen.iter().enumerate().filter(|(_, s)| matches!(s, Some((1, _)))).map(|(pixel, _)| pixel).collect();
+        assert!(top.len() > 100 && top.iter().all(|&pixel| kept[pixel] == through[pixel] && kept[pixel][0] > 0.6));
     }
 
     #[test]

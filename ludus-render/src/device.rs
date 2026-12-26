@@ -71,7 +71,7 @@ pub const MAX_DRAW_CONSTANTS: usize = 128;
 /// The largest block of per-pass constants every backend takes.
 pub const MAX_FRAME_CONSTANTS: usize = 256;
 /// The most bytes of a scene pass's table of lights.
-pub const MAX_LIGHT_TABLE: usize = 12288;
+pub const MAX_LIGHT_TABLE: usize = 12288 + MAX_SPOT_SHADOWS * 64 + 32;
 
 /// A pipeline that draws indexed triangles of three-float positions, from
 /// both sides.
@@ -222,7 +222,14 @@ pub struct Lights<'a> {
     /// A texture made by [`Device::create_texture_plain`], sampled at
     /// binding 3 unfiltered, its bytes as plain numbers over 255.
     pub cells: TextureId,
+    /// The shadow targets of the spots that cast shadows, sampled as
+    /// depth at bindings 4 to 7; each must have been drawn into. A
+    /// place with `None` reads the pass's own shadow target.
+    pub shadows: [Option<TargetId>; MAX_SPOT_SHADOWS],
 }
+
+/// The most shadow targets a scene pass samples beside its own.
+pub const MAX_SPOT_SHADOWS: usize = 4;
 
 pub trait Device {
     /// The adapter, for evidence. A number means nothing without it.

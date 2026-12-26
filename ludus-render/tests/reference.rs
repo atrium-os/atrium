@@ -2450,12 +2450,64 @@ fn a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coo
 }
 
 fn lamp(position: [f32; 3], power: [f32; 3], range: f32) -> fresco_3d::LightParams {
-    fresco_3d::LightParams { position, power, range, spot: 0, direction: [0.; 3], cone: [0.; 2] }
+    fresco_3d::LightParams { position, power, range, spot: 0, direction: [0.; 3], cone: [0.; 2], shadow: 0 }
 }
 
 fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone: [f32; 2]) -> fresco_3d::LightParams {
     let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
     fresco_3d::LightParams { spot: 1, direction: towards.map(|x| x / long), cone, ..lamp(position, power, range) }
+}
+
+#[test]
+fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them() {
+    let _alone = common::alone();
+    // Two spots over the fixture from either side, wide enough to hold
+    // its balls, and a lamp that casts nothing.
+    let lights = |shadow: u32| {
+        vec![
+            fresco_3d::LightParams { shadow, ..spot([-1.6, 1.4, 1.8], [1.1, -1.1, -1.4], [260., 220., 160.], 9.0, [0.5, 0.8]) },
+            lamp([0.0, -0.2, 1.2], [20., 15., 10.], 3.0),
+            fresco_3d::LightParams { shadow, ..spot([1.5, 0.6, 1.6], [-1.0, -0.6, -1.2], [90., 140., 220.], 8.0, [0.3, 0.6]) },
+        ]
+    };
+    let (sheer, _) = sheer_scene();
+    let mut dim = finished_scene();
+    dim.sun = None;
+    let cases = [("finishes under the sun", finished_scene()), ("finishes, cut out and blended", sheer), ("finishes without the sun", dim)];
+    for (name, dark) in cases {
+        let mut scene = take(&dark);
+        scene.lights = lights(1);
+        let mut through = take(&dark);
+        through.lights = lights(0);
+        let mut renderer = renderer();
+        let frame = renderer.render(&scene).unwrap();
+        let passes = renderer.shadow_passes();
+        // The same frame again draws no map; a spot moved draws its own
+        // and leaves the other's.
+        let again = renderer.render(&scene).unwrap();
+        let kept = renderer.shadow_passes();
+        let mut moved = take(&scene);
+        moved.lights[2].position[0] -= 0.4;
+        let after = renderer.render(&moved).unwrap();
+        let redrawn = renderer.shadow_passes();
+        drop(renderer);
+        let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+        // The shadows are there: the frame is not the scene lit through
+        // everything, and what differs from the reference is far less.
+        let hidden = sheer_lighting(&frame, &scene, &through).1;
+        let (_, wrong_after) = sheer_lighting(&after, &moved, &moved);
+        common::say(&format!(
+            "spot shadows, {name}: {wrong} of {compared} px differ, {hidden} unlike the scene lit through everything; with a spot moved {wrong_after}; map passes {passes:?} then {kept:?} then {redrawn:?}"
+        ));
+        assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(wrong_after as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong_after} pixels differ with a spot moved");
+        assert!(hidden > 10 * wrong.max(1_000), "{name}: the shadows went unnoticed: {hidden}");
+        assert_eq!(again.uploaded_bytes, 0, "{name}");
+        let suns = u64::from(scene.sun.is_some());
+        assert_eq!((kept.0, kept.1 - passes.1), (passes.0, 2 + suns), "{name}: a frame like the last drew a map");
+        assert_eq!(redrawn.0 - kept.0, 1, "{name}: one spot moved, one map drawn");
+    }
 }
 
 #[test]

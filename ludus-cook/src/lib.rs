@@ -85,14 +85,20 @@ pub struct Report {
 }
 
 /// `{"ludus": {"body": "fixed" | "dynamic", "shape": "box" | "ball"}}` in a
-/// node's `extras`.
+/// node's `extras` gives its mesh a body, the two together; and
+/// `{"ludus": {"shadow": true}}` makes its spot light cast shadows.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Extras {
-    ludus: Option<Physics>,
+    ludus: Option<NodeExtras>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NodeExtras {
+    body: Option<String>,
+    shape: Option<String>,
+    shadow: Option<bool>,
+}
 struct Physics {
     body: String,
     shape: String,
@@ -828,12 +834,21 @@ impl Cook<'_> {
         let size = world.to_cols_array().iter().fold(1.0f32, |m, x| m.max(x.abs()));
         let sheared = !world.is_finite() || !rebuilt.abs_diff_eq(world, 1e-4 * size);
 
-        let physics = match node.extras() {
+        let extras = match node.extras() {
             Some(raw) => serde_json::from_str::<Extras>(raw.get())
                 .map_err(|e| Error(format!("{which}: extras: {e}")))?
                 .ludus,
             None => None,
         };
+        let casts = extras.as_ref().and_then(|extras| extras.shadow) == Some(true);
+        let physics = match extras.map(|extras| (extras.body, extras.shape)) {
+            Some((Some(body), Some(shape))) => Some(Physics { body, shape }),
+            Some((None, None)) | None => None,
+            Some(_) => return refuse(format!("{which}: extras: a body is a body and a shape together")),
+        };
+        if casts && !node.light().is_some_and(|light| matches!(light.kind(), Kind::Spot { .. })) {
+            return refuse(format!("{which}: only a spot light casts shadows"));
+        }
 
         if let Some(mesh) = node.mesh() {
             // A mesh with a skin is placed by its joints alone: glTF has its
@@ -975,6 +990,22 @@ impl Cook<'_> {
                     }
                     _ => (0, [0.0; 3], [0.0; 2]),
                 };
+                // A scene holds so many spots that cast shadows; one
+                // more shines through everything, and is named.
+                let held = self.index.lights.iter().filter(|light| light.shadow == 1).count();
+                let shadow = match casts {
+                    true if cone[1] > fresco_3d::MAX_SHADOW_CONE => {
+                        return refuse(format!(
+                            "{which}: a spot that casts shadows has a cone of at most {} radians from its axis",
+                            fresco_3d::MAX_SHADOW_CONE
+                        ));
+                    }
+                    true if held >= fresco_3d::MAX_SHADOWED => {
+                        self.note(format!("{which}: a scene holds {} spots that cast shadows; this one casts none", fresco_3d::MAX_SHADOWED));
+                        0
+                    }
+                    casts => u32::from(casts),
+                };
                 let cooked = fresco_3d::LightParams {
                     position: translation.into(),
                     power,
@@ -982,6 +1013,7 @@ impl Cook<'_> {
                     spot,
                     direction,
                     cone,
+                    shadow,
                 };
                 if !cooked.valid() {
                     return refuse(format!("{which}: its light is out of range"));

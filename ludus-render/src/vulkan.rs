@@ -8,7 +8,7 @@ use ash::vk;
 
 use crate::device::{Blend, JOINT_BYTES, MAX_JOINTS, OWN_BYTES, 
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
-    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, ROW_BYTES,
+    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, MAX_SPOT_SHADOWS, ROW_BYTES,
 };
 
 const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
@@ -669,6 +669,13 @@ impl Vulkan {
         self.shadow_pass = unsafe { self.device.create_render_pass(&info, None) }
             .map_err(failed("create shadow render pass"))?;
 
+        let spot_map = |binding: u32| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        };
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -691,12 +698,17 @@ impl Vulkan {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // The maps of the spots that cast shadows.
+            spot_map(4),
+            spot_map(5),
+            spot_map(6),
+            spot_map(7),
         ];
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 2 },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 2,
+                descriptor_count: 2 + MAX_SPOT_SHADOWS as u32,
             },
         ];
         // SAFETY: the device is live, each create-info and the arrays it
@@ -1210,17 +1222,33 @@ impl Vulkan {
                 image_view: cells,
                 image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             }];
+            // The spots' maps, each drawn into before it is read; a place
+            // without one reads the pass's own map.
+            let mut maps = [images; MAX_SPOT_SHADOWS];
+            for (map, named) in maps.iter_mut().zip(pass.lights.map_or([None; MAX_SPOT_SHADOWS], |lights| lights.shadows)) {
+                if let Some(named) = named {
+                    let spot = self.targets.get(&named.0).ok_or(Error::Invalid("a spot's shadow target"))?;
+                    if !spot.drawn {
+                        return Err(Error::Invalid("a spot's shadow target never drawn"));
+                    }
+                    map[0].image_view = spot.image.view;
+                }
+            }
+            let set = self.set;
+            fn sampled<'a>(set: vk::DescriptorSet, binding: u32, info: &'a [vk::DescriptorImageInfo; 1]) -> vk::WriteDescriptorSet<'a> {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info)
+            }
             let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&images),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(3)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&cells),
+                sampled(set, 1, &images),
+                sampled(set, 3, &cells),
+                sampled(set, 4, &maps[0]),
+                sampled(set, 5, &maps[1]),
+                sampled(set, 6, &maps[2]),
+                sampled(set, 7, &maps[3]),
             ];
             // SAFETY: no pass is outstanding, so the set is not in use; the
             // view and sampler are live and the image was left in the

@@ -36,13 +36,27 @@ layout(set = 0, binding = 1) uniform sampler2D shadow;
 // range; its power over four pi and the cosine of its cone's inner
 // angle; the way a spot points and the cosine of its cone's outer angle
 // (a point light's two cosines are under any real one).
+// Then the spots that cast shadows, at most four: from eye-relative
+// world space to each one's map (its depth the distance along the
+// spot's axis); the number of each one's light, or -1; and how wide one
+// texel of each map is a metre along the axis.
 layout(set = 0, binding = 2) uniform Lamps {
     vec4 rows[768];
+    mat4 map_from_rel[4];
+    vec4 shadowed;
+    vec4 texel;
 } lamps;
 // The lights of each cell of the view (`fresco_3d::clusters`): a row of
 // nine texels a cell, the first's red their count and then four of
 // their numbers a texel, each a byte.
 layout(set = 0, binding = 3) uniform sampler2D sorted;
+// The maps of the spots that cast shadows: depth from each, zero at
+// NEAR_A_SPOT along its axis and one at its range.
+layout(set = 0, binding = 4) uniform sampler2D map0;
+layout(set = 0, binding = 5) uniform sampler2D map1;
+layout(set = 0, binding = 6) uniform sampler2D map2;
+layout(set = 0, binding = 7) uniform sampler2D map3;
+const float NEAR_A_SPOT = 0.05;
 #endif
 // The placement's base colour texture, or white. Level zero only: the
 // reference blends the four nearest texels and knows no smaller levels.
@@ -172,6 +186,39 @@ bool lamp(int number, out vec3 arriving, out vec3 to) {
     arriving = power.rgb * (left * left * cone / squared);
     return true;
 }
+// Whether the spot of map `which` reaches this point past what its map
+// holds: the point, stepped off its surface by a texel and a half of
+// the map there, is no further along the spot's axis than the nearest
+// thing the map saw that way, give or take as much again.
+bool reached(int which, float range, vec3 facing) {
+    mat4 m = lamps.map_from_rel[which];
+    float wide = (which == 0 ? lamps.texel.x : which == 1 ? lamps.texel.y : which == 2 ? lamps.texel.z : lamps.texel.w);
+    float along = (m * vec4(rel, 1.0)).w;
+    float step_off = 1.5 * wide * max(along, NEAR_A_SPOT);
+    vec4 s = m * vec4(rel + facing * step_off, 1.0);
+    if (!(s.w > NEAR_A_SPOT)) {
+        return true;
+    }
+    vec2 at = s.xy / s.w * 0.5 + 0.5;
+    if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(1.0)))) {
+        return true;
+    }
+    float depth = which == 0 ? textureLod(map0, at, 0.0).r : which == 1 ? textureLod(map1, at, 0.0).r
+        : which == 2 ? textureLod(map2, at, 0.0).r : textureLod(map3, at, 0.0).r;
+    float nearest = NEAR_A_SPOT * range / (range - depth * (range - NEAR_A_SPOT));
+    return s.w - step_off - 0.002 <= nearest;
+}
+// The same for the light of that number, if it casts shadows.
+bool unhidden(int number, vec3 facing) {
+    float range = lamps.rows[3 * number].w;
+    for (int which = 0; which < 4; ++which) {
+        float held = which == 0 ? lamps.shadowed.x : which == 1 ? lamps.shadowed.y : which == 2 ? lamps.shadowed.z : lamps.shadowed.w;
+        if (held == float(number)) {
+            return reached(which, range, facing);
+        }
+    }
+    return true;
+}
 // The light of the lights of this pixel's cell: for a finish what the
 // surface sends on of each, for any other surface what arrives over pi.
 // Only a light before the side of the triangle the eye sees.
@@ -201,7 +248,7 @@ vec3 lamplight(vec3 n, vec3 facing) {
             int number = int(k == 0 ? four.x : k == 1 ? four.y : k == 2 ? four.z : four.w);
             vec3 arriving;
             vec3 to;
-            if (lamp(number, arriving, to) && dot(facing, to) > 0.0) {
+            if (lamp(number, arriving, to) && dot(facing, to) > 0.0 && unhidden(number, facing)) {
 #ifdef FINISH
                 sum += lit_by(base, metallic, roughness, n, to_eye, to) * arriving;
 #else

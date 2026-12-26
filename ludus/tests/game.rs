@@ -1101,6 +1101,7 @@ fn a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them() {
         spot: 0,
         direction: [0.0; 3],
         cone: [0.0; 2],
+        shadow: 0,
     };
     let torch = ludus_scene::Light {
         position: [-2.0, 3.0, 0.0],
@@ -1109,6 +1110,7 @@ fn a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them() {
         spot: 1,
         direction: [0.0, -1.0, 0.0],
         cone: [0.3, 0.6],
+        shadow: 1,
     };
     let play = |lights: Vec<ludus_scene::Light>| {
         let (scene, seen) = coloured(&store);

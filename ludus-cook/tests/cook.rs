@@ -306,6 +306,31 @@ fn point_lights_and_spots_cook_to_watts_a_range_and_a_cone_and_no_more_than_a_sc
     assert!((kept - 999_000.0).abs() < 10.0 && notes == 0, "{kept} {notes}");
     assert_eq!(watts(1_000_001.5), (1e6, 1));
 
+    // A spot named in its node's extras casts shadows: four of a scene,
+    // the fifth by name none; a wide one and a light that is no spot
+    // are refused.
+    let casting = |lights: Value, count: usize| {
+        lit(&format!("casting-{count}-{}", lights.to_string().len()), &|doc| {
+            doc["extensions"] = json!({"KHR_lights_punctual": {"lights": lights}});
+            let nodes: Vec<Value> = (0..count)
+                .map(|n| json!({"name": format!("s{n}"), "translation": [n, 2, 0], "extras": {"ludus": {"shadow": true}},
+                                "extensions": {"KHR_lights_punctual": {"light": 0}}}))
+                .collect();
+            doc["scenes"][0]["nodes"] = json!((0..=nodes.len()).collect::<Vec<_>>());
+            doc["nodes"].as_array_mut().unwrap().extend(nodes);
+        })
+    };
+    let narrow = json!([{"type": "spot", "intensity": 100.0, "range": 4.0, "spot": {"outerConeAngle": 0.7}}]);
+    let report = casting(narrow, 5).unwrap();
+    assert_eq!(report.index.lights.iter().map(|light| light.shadow).collect::<Vec<_>>(), [1, 1, 1, 1, 0]);
+    assert_eq!(report.notes, ["s4: a scene holds 4 spots that cast shadows; this one casts none"]);
+    let why = casting(json!([{"type": "spot", "intensity": 100.0, "range": 4.0, "spot": {"outerConeAngle": 1.3}}]), 1).unwrap_err().to_string();
+    assert!(why.contains("a cone of at most 1.2 radians"), "{why}");
+    let why = casting(json!([{"type": "point", "intensity": 100.0, "range": 4.0}]), 1).unwrap_err().to_string();
+    assert!(why.contains("only a spot light casts shadows"), "{why}");
+    let why = lit("half-a-body", &|doc| doc["nodes"][0]["extras"] = json!({"ludus": {"body": "fixed"}})).unwrap_err().to_string();
+    assert!(why.contains("a body and a shape together"), "{why}");
+
     // One light more than a scene holds is left out by name.
     let report = lit("many", &|doc| {
         doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [{"type": "point", "intensity": 100.0, "range": 2.0}]}});

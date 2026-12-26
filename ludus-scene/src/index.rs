@@ -75,7 +75,9 @@ const FLAG_ALPHAS: u32 = 16;
 /// After the alphas: `u32 lights` (1 to `fresco_3d::MAX_LIGHTS`), then
 /// each light's position 3×f32, power 3×f32 in watts, range f32, u32
 /// spot (0 or 1), the way a spot points 3×f32 at length one and its
-/// cone's two angles 2×f32: `fresco_3d::LightParams`, held to its
+/// cone's two angles 2×f32, and u32 shadow (1 for a spot that casts
+/// shadows, at most `fresco_3d::MAX_SHADOWED` of them):
+/// `fresco_3d::LightParams`, held to its
 /// limits and, as every number of an index, to [`MAX_NUMBER`]. A reader
 /// from before lights refuses the flag.
 const FLAG_LIGHTS: u32 = 32;
@@ -83,7 +85,7 @@ const FLAG_LIGHTS: u32 = 32;
 /// is at most this many watts.
 pub const MAX_NUMBER: f32 = 1e6;
 /// The bytes of one light.
-const LIGHT_BYTES: usize = 52;
+const LIGHT_BYTES: usize = 56;
 /// As `fresco_3d::MAX_NORMAL_SCALE`: the most a normal texture is scaled
 /// by, either way.
 pub const MAX_NORMAL_SCALE: f32 = 16.0;
@@ -595,10 +597,14 @@ impl Index {
                     spot: r.u32()?,
                     direction: r.floats()?,
                     cone: r.floats()?,
+                    shadow: r.u32()?,
                 };
                 // A spot's direction is held at length one, as the sun's.
                 if !light.valid() || (light.spot == 1 && !unit(&light.direction)) {
                     return Err("a light is out of range");
+                }
+                if light.shadow == 1 && out.lights.iter().filter(|held| held.shadow == 1).count() >= fresco_3d::MAX_SHADOWED {
+                    return Err("index holds more spots that cast shadows than a scene");
                 }
                 out.lights.push(light);
             }
@@ -757,6 +763,7 @@ impl Index {
                 out.extend_from_slice(&light.spot.to_le_bytes());
                 floats(&mut out, &light.direction);
                 floats(&mut out, &light.cone);
+                out.extend_from_slice(&light.shadow.to_le_bytes());
             }
         }
         Self::decode(&out)?;
@@ -1057,6 +1064,7 @@ mod tests {
             spot: 0,
             direction: [0.0; 3],
             cone: [0.0; 2],
+            shadow: 0,
         };
         let spot = LightParams { spot: 1, direction: [0.0, -1.0, 0.0], cone: [0.2, 0.5], ..point.clone() };
         let plain = sample().encode().unwrap();
@@ -1087,6 +1095,14 @@ mod tests {
         assert_eq!(patched(44, 0.6f32.to_le_bytes()), RANGE);
         assert_eq!(patched(48, 1.6f32.to_le_bytes()), RANGE);
         assert_eq!(patched(48, 0.0f32.to_le_bytes()), RANGE);
+        // Only 0 and 1 say whether it casts shadows, and a spot that
+        // does is no wider than its map.
+        assert_eq!(patched(52, 2u32.to_le_bytes()), RANGE);
+        let mut wide = bytes.clone();
+        wide[second + 44..second + 52].copy_from_slice(&[1.25f32.to_le_bytes(), 1.3f32.to_le_bytes()].concat());
+        assert_eq!(Index::decode(&wide).unwrap().lights[1].cone, [1.25, 1.3]);
+        wide[second + 52] = 1;
+        assert_eq!(Index::decode(&wide), Err(RANGE));
         assert_eq!(patched(24, f32::NAN.to_le_bytes()), NUMBER);
 
         // The count is held to a scene's and to the bytes that follow it.
@@ -1116,6 +1132,15 @@ mod tests {
         assert_eq!(refused(&|i| i.lights[0].range = -1.0), RANGE);
         assert_eq!(refused(&|i| i.lights[1].direction = [0.0, -3.0, 0.0]), RANGE);
         assert_eq!(refused(&|i| i.lights = vec![point.clone(); fresco_3d::MAX_LIGHTS + 1]), COUNT);
+        // Four spots cast shadows and no fifth; a point light none.
+        let casting = LightParams { shadow: 1, ..spot.clone() };
+        let mut four = sample();
+        four.lights = vec![casting.clone(); fresco_3d::MAX_SHADOWED];
+        four.lights.push(spot.clone());
+        assert_eq!(Index::decode(&four.encode().unwrap()).unwrap(), four);
+        four.lights.push(casting);
+        assert_eq!(four.encode(), Err("index holds more spots that cast shadows than a scene"));
+        assert_eq!(refused(&|i| i.lights[0].shadow = 1), RANGE);
         let mut full = sample();
         full.lights = vec![spot.clone(); fresco_3d::MAX_LIGHTS];
         assert_eq!(Index::decode(&full.encode().unwrap()).unwrap().lights.len(), fresco_3d::MAX_LIGHTS);

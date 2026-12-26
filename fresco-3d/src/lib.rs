@@ -389,6 +389,11 @@ pub const MAX_LIGHT_RANGE: f32 = 1e4;
 pub const MAX_LIGHT_POWER: f32 = 1e9;
 /// The most lights one cell of the view is lit by.
 pub const MAX_CELL_LIGHTS: usize = 32;
+/// The most spots of a scene that cast shadows.
+pub const MAX_SHADOWED: usize = 4;
+/// The widest cone, from its axis in radians, of a spot that casts
+/// shadows: its whole cone is drawn into one square map.
+pub const MAX_SHADOW_CONE: f32 = 1.2;
 /// The cells of the view lights are sorted into: across, down, and in
 /// depth.
 pub const CELLS: [usize; 3] = [16, 9, 24];
@@ -1599,6 +1604,11 @@ pub struct LightParams {
     /// most a quarter turn; the first is no more than the second. Zeros
     /// for a point light.
     pub cone: [f32; 2],
+    /// 1 for a spot that casts shadows: its light reaches a surface only
+    /// where nothing solid is between them. Such a spot's cone is at
+    /// most [`MAX_SHADOW_CONE`] from its axis, and a scene holds at most
+    /// [`MAX_SHADOWED`]. 0 for a light that shines through everything.
+    pub shadow: u32,
 }
 impl LightParams {
     fn length(&self) -> f32 {
@@ -1611,6 +1621,11 @@ impl LightParams {
             && self.range > 0.0
             && self.range <= MAX_LIGHT_RANGE;
         placed
+            && match self.shadow {
+                0 => true,
+                1 => self.spot == 1 && self.cone[1] <= MAX_SHADOW_CONE,
+                _ => false,
+            }
             && match self.spot {
                 0 => self.direction == [0.0; 3] && self.cone == [0.0; 2],
                 1 => {
@@ -2052,7 +2067,8 @@ impl Snapshot {
                     continue;
                 }
                 Node::Light(given) => {
-                    if lights.len() >= MAX_LIGHTS {
+                    let shadowed = lights.iter().filter(|light: &&LightParams| light.shadow == 1).count();
+                    if lights.len() >= MAX_LIGHTS || (given.shadow == 1 && shadowed >= MAX_SHADOWED) {
                         return Err("capacity");
                     }
                     let length = given.length();
@@ -3899,7 +3915,7 @@ mod geometry_tests {
     fn a_scene_takes_lights_within_their_limits_and_holds_a_spots_direction_at_length_one() {
         let mut s = Session::new(1 << 17).unwrap();
         view(&mut s);
-        let point = LightParams { position: [1., 2., 3.], power: [10., 20., 30.], range: 5., spot: 0, direction: [0.; 3], cone: [0.; 2] };
+        let point = LightParams { position: [1., 2., 3.], power: [10., 20., 30.], range: 5., spot: 0, direction: [0.; 3], cone: [0.; 2], shadow: 0 };
         let spot = LightParams { spot: 1, direction: [0., -3., 4.], cone: [0.2, 0.5], ..point.clone() };
         // Lights are held in the order of their nodes.
         set(&mut s, 61, LIGHT, spot.clone()).unwrap();
@@ -3934,6 +3950,10 @@ mod geometry_tests {
             LightParams { cone: [0.2, quarter + 0.01], ..spot.clone() },
             LightParams { cone: [f32::NAN, 0.5], ..spot.clone() },
             LightParams { cone: [0.2, f32::NAN], ..spot.clone() },
+            // Only a spot casts shadows, and one no wider than its map.
+            LightParams { shadow: 1, ..point.clone() },
+            LightParams { shadow: 2, ..spot.clone() },
+            LightParams { shadow: 1, cone: [0.2, MAX_SHADOW_CONE + 0.01], ..spot.clone() },
         ] {
             assert_eq!(set(&mut s, 62, LIGHT, bad.clone()), Err("invalid"), "{bad:?}");
             assert_eq!(s.commit(1, |_, _, _, _| panic!("a bad light drawn")), Err("invalid"));
@@ -3950,6 +3970,36 @@ mod geometry_tests {
         }), Ok(2));
         set(&mut s, 60 + MAX_LIGHTS as u32, LIGHT, point).unwrap();
         assert_eq!(s.commit(2, |_, _, _, _| panic!("too many lights drawn")), Err("capacity"));
+    }
+
+    #[test]
+    fn a_scene_takes_four_spots_that_cast_shadows_and_no_fifth() {
+        let mut s = Session::new(1 << 14).unwrap();
+        view(&mut s);
+        let spot = LightParams {
+            position: [1., 2., 3.],
+            power: [10., 20., 30.],
+            range: 5.,
+            spot: 1,
+            direction: [0., -1., 0.],
+            cone: [0.2, MAX_SHADOW_CONE],
+            shadow: 1,
+        };
+        for id in 0..MAX_SHADOWED as u32 {
+            set(&mut s, 60 + id, LIGHT, spot.clone()).unwrap();
+        }
+        // Spots that cast none are not counted.
+        set(&mut s, 70, LIGHT, LightParams { shadow: 0, ..spot.clone() }).unwrap();
+        assert_eq!(
+            s.commit(0, |_, snapshot, _, _| {
+                assert_eq!(snapshot.lights.iter().filter(|light| light.shadow == 1).count(), MAX_SHADOWED);
+                assert_eq!(snapshot.lights.len(), MAX_SHADOWED + 1);
+                Ok(())
+            }),
+            Ok(1)
+        );
+        set(&mut s, 71, LIGHT, spot).unwrap();
+        assert_eq!(s.commit(1, |_, _, _, _| panic!("a fifth shadow drawn")), Err("capacity"));
     }
 
     #[test]

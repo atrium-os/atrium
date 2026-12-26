@@ -297,6 +297,9 @@ pub struct Renderer<D: Device> {
     /// its one device and shadow target for life, so equal draws leave the
     /// same map.
     shadow_holds: Vec<ShadowRead>,
+    /// The maps of the spots that cast shadows, made when first needed
+    /// and kept: each one's target and the draws it holds, as the sun's.
+    spot_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
     /// How far from the eye shadows reach when everything placed is wider
@@ -794,7 +797,7 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, extent: (u32, u3
 /// floats each (`Lamps` in `shaders/scene.frag`), positions from the eye.
 fn light_table(snapshot: &Snapshot) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
-    let mut out = Vec::with_capacity(48 * snapshot.lights.len().min(fresco_3d::MAX_LIGHTS));
+    let mut out = Vec::with_capacity(crate::device::MAX_LIGHT_TABLE);
     for light in snapshot.lights.iter().take(fresco_3d::MAX_LIGHTS) {
         let from_eye: [f32; 3] = std::array::from_fn(|k| (f64::from(light.position[k]) - eye[k]) as f32);
         let share = 1.0 / (4.0 * std::f32::consts::PI);
@@ -807,7 +810,65 @@ fn light_table(snapshot: &Snapshot) -> Vec<u8> {
         ];
         out.extend(rows.iter().flatten().flat_map(|x| x.to_le_bytes()));
     }
+    // The spots that cast shadows, in the scene's order: each one's map
+    // from eye-relative space, its light's number, and its texel's width
+    // a metre along its axis.
+    let shadowed: Vec<(usize, &fresco_3d::LightParams)> = snapshot
+        .lights
+        .iter()
+        .take(fresco_3d::MAX_LIGHTS)
+        .enumerate()
+        .filter(|(_, light)| light.shadow == 1)
+        .take(crate::device::MAX_SPOT_SHADOWS)
+        .collect();
+    if !shadowed.is_empty() {
+        out.resize(48 * fresco_3d::MAX_LIGHTS, 0);
+        for slot in 0..crate::device::MAX_SPOT_SHADOWS {
+            match shadowed.get(slot) {
+                Some((_, light)) => matrix(&spot_clip(light, eye), &IDENTITY, &mut out),
+                None => out.extend([0u8; 64]),
+            }
+        }
+        let numbers: [f32; 4] = std::array::from_fn(|slot| shadowed.get(slot).map_or(-1.0, |(number, _)| *number as f32));
+        let texels: [f32; 4] =
+            std::array::from_fn(|slot| shadowed.get(slot).map_or(0.0, |(_, light)| (2.0 * spot_slope(light) / f64::from(SPOT_SHADOW_SIDE)) as f32));
+        out.extend(numbers.iter().chain(&texels).flat_map(|x| x.to_le_bytes()));
+    }
     out
+}
+
+/// The side in texels of the map of a spot that casts shadows.
+pub const SPOT_SHADOW_SIDE: u32 = 1024;
+/// Where a spot's map begins along its axis, in metres: `NEAR_A_SPOT` in
+/// `shaders/scene.frag`.
+const NEAR_A_SPOT: f64 = 0.05;
+
+/// How far a spot's map reaches to each side a metre along its axis: its
+/// cone and a little more, so that a lookup stepped off a surface at the
+/// cone's edge is still inside.
+fn spot_slope(light: &fresco_3d::LightParams) -> f64 {
+    (f64::from(light.cone[1]) * 1.05 + 0.02).min(1.4).tan()
+}
+
+/// The four rows from a position, given from `eye`, to the clip space of
+/// a spot's map: w the distance along its axis, depth zero at
+/// `NEAR_A_SPOT` and one at the spot's range.
+fn spot_clip(light: &fresco_3d::LightParams, eye: [f64; 3]) -> [[f64; 4]; 4] {
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: [f64; 3], q: [f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    let along = light.direction.map(f64::from);
+    let long = dot(along, along).sqrt();
+    let along = along.map(|x| x / long);
+    let axis = if along[0].abs() < 0.9 { [1., 0., 0.] } else { [0., 1., 0.] };
+    let side = cross(axis, along);
+    let long = dot(side, side).sqrt();
+    let side = side.map(|x| x / long);
+    let over = cross(along, side);
+    let at: [f64; 3] = std::array::from_fn(|k| f64::from(light.position[k]) - eye[k]);
+    let (slope, far) = (spot_slope(light), f64::from(light.range).max(2.0 * NEAR_A_SPOT));
+    let deep = far / (far - NEAR_A_SPOT);
+    let row = |basis: [f64; 3], by: f64, add: f64| [basis[0] * by, basis[1] * by, basis[2] * by, -dot(basis, at) * by + add];
+    [row(side, 1.0 / slope, 0.0), row(over, 1.0 / slope, 0.0), row(along, deep, -deep * NEAR_A_SPOT), row(along, 1.0, 0.0)]
 }
 
 /// The cells' lights as a texture's bytes: a row of nine texels a cell,
@@ -941,6 +1002,7 @@ impl<D: Device> Renderer<D> {
             shadow_side,
             shadow_drawn: false,
             shadow_holds: Vec::new(),
+            spot_maps: Vec::new(),
             shadow_passes: (0, 0),
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
@@ -1626,20 +1688,22 @@ impl<D: Device> Renderer<D> {
             }
             // Without a sun the map is never read, but a scene pass may only
             // name a target that has been drawn once.
-            if view.is_some() || !self.shadow_drawn {
-                let draws: Vec<Draw> = match &view {
-                    Some(view) => units
+            // What casts into a map whose clip space `clip` gives: every
+            // unit that is there and not blended, or those `casts` names.
+            let (shadow_rows_pipeline, shadow_skin_pipeline) = (self.shadow_rows_pipeline, self.shadow_skin_pipeline);
+            let casting = |clip: &[[f64; 4]; 4], casts: Option<&[bool]>| -> Vec<Draw> {
+                units
                         .iter()
-                        .zip(&view.casts)
+                        .enumerate()
                         .zip(&dressed)
                         // A blended surface casts no shadow, and one that
                         // is absent none.
-                        .filter(|((_, casts), (how, _))| **casts && !matches!(how, How::Sheer | How::Absent))
-                        .map(|((unit, _), (how, finished))| {
+                        .filter(|((number, _), (how, _))| casts.is_none_or(|casts| casts[*number]) && !matches!(how, How::Sheer | How::Absent))
+                        .map(|((_, unit), (how, finished))| {
                             let (vertices, indices, index_count, rows, _, _) = &placed[unit.first];
                             let mut constants = Vec::with_capacity(CUT_SHADOW_CONSTANTS as usize);
                             // A batch's rows place its mesh; the draw adds nothing.
-                            matrix(&view.rows, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
+                            matrix(clip, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
                             // A cut-out's shadow is cut as its colour is:
                             // by its base texture, the first of its group.
                             let cut = match (how, cut_shadows, finished) {
@@ -1662,8 +1726,8 @@ impl<D: Device> Renderer<D> {
                                 texture: cut.and_then(|(_, group)| group),
                                 pipeline: match (cut, which) {
                                     (Some((pipelines, _)), which) => Some(pipelines[which]),
-                                    (None, 1) => Some(self.shadow_rows_pipeline),
-                                    (None, 2) => Some(self.shadow_skin_pipeline),
+                                    (None, 1) => Some(shadow_rows_pipeline),
+                                    (None, 2) => Some(shadow_skin_pipeline),
                                     (None, _) => None,
                                 },
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
@@ -1671,22 +1735,59 @@ impl<D: Device> Renderer<D> {
                                 own: None,
                             }
                         })
-                        .collect(),
-                    None => Vec::new(),
-                };
-                // A draw's rows, with the version of what their buffer held.
-                let versions: HashMap<BufferId, (BufferId, u32, u64)> =
-                    units.iter().filter_map(|u| u.rows).map(|r| (r.0, r)).collect();
-                let poses: HashMap<BufferId, (BufferId, u64)> =
-                    units.iter().filter_map(|u| u.joints).map(|j| (j.0, j)).collect();
-                let reads: Vec<ShadowRead> = draws
+                        .collect()
+            };
+            // A draw's rows, with the version of what their buffer held.
+            let versions: HashMap<BufferId, (BufferId, u32, u64)> =
+                units.iter().filter_map(|u| u.rows).map(|r| (r.0, r)).collect();
+            let poses: HashMap<BufferId, (BufferId, u64)> =
+                units.iter().filter_map(|u| u.joints).map(|j| (j.0, j)).collect();
+            let read = |draws: &[Draw]| -> Vec<ShadowRead> {
+                draws
                     .iter()
                     .map(|d| {
                         let rows = d.rows.and_then(|r| versions.get(&r.buffer).copied());
                         let joints = d.joints.and_then(|j| poses.get(&j).copied());
                         (d.vertices, d.indices, d.index_count, d.constants.clone(), d.texture, d.pipeline, rows, joints)
                     })
-                    .collect();
+                    .collect()
+            };
+            // The spots that cast shadows, each into a map of its own:
+            // drawn when what it would hold is not what it holds.
+            let mut spot_shadows = [None; crate::device::MAX_SPOT_SHADOWS];
+            let shadowed = snapshot.lights.iter().filter(|light| light.shadow == 1).take(spot_shadows.len());
+            for (slot, light) in shadowed.enumerate() {
+                let draws = casting(&spot_clip(light, [0.0; 3]), None);
+                let reads = read(&draws);
+                if self.spot_maps.len() <= slot {
+                    self.spot_maps.push((self.device.create_shadow_target(SPOT_SHADOW_SIDE)?, Vec::new(), false));
+                }
+                let target = self.spot_maps[slot].0;
+                if self.spot_maps[slot].2 && self.spot_maps[slot].1 == reads {
+                    self.shadow_passes.1 += 1;
+                } else {
+                    self.spot_maps[slot].2 = false;
+                    self.device.render(&Pass {
+                        pipeline: self.shadow_pipeline,
+                        shadow: target,
+                        clear: [0.; 4],
+                        frame_constants: &[],
+                        draws: &draws,
+                        show: None,
+                        lights: None,
+                    })?;
+                    self.spot_maps[slot].1 = reads;
+                    self.spot_maps[slot].2 = true;
+                    self.shadow_passes.0 += 1;
+                }
+                spot_shadows[slot] = Some(target);
+            }
+            if view.is_some() || !self.shadow_drawn {
+                let draws: Vec<Draw> = match &view {
+                    Some(view) => casting(&view.rows, Some(&view.casts)),
+                    None => Vec::new(),
+                };
+                let reads = read(&draws);
                 if self.shadow_drawn && reads == self.shadow_holds {
                     self.shadow_passes.1 += 1;
                 } else {
@@ -1880,7 +1981,7 @@ impl<D: Device> Renderer<D> {
                 frame_constants: &frame_constants(snapshot, view.as_ref(), self.device.extent()),
                 draws: &draws,
                 show: show.as_ref(),
-                lights: cells.map(|cells| crate::device::Lights { table: &table, cells }),
+                lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),
             })
         })();
         for buffer in transient {
