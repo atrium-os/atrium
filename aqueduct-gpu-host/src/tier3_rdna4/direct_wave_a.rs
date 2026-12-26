@@ -176,6 +176,13 @@ pub(crate) fn rt_wave31_bvh_spill_enabled() -> bool {
 
 /// Env toggle for Wave 28 lazy large VRAM & staging sub-allocation slabs
 /// (`ATRIUM_RDNA4_WAVE28_SLAB_OPT`, default `1`).
+/// `ATRIUM_VK_DIRECT_MAP=1`: host-visible memory gets its own exportable BO
+/// that the app maps directly. Off by default.
+pub(crate) fn direct_map_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATRIUM_VK_DIRECT_MAP").is_ok_and(|v| v == "1"))
+}
+
 pub(crate) fn wave28_large_slab_opt_enabled() -> bool {
     parse_opt_env_flag(std::env::var("ATRIUM_RDNA4_WAVE28_SLAB_OPT").ok().as_deref())
 }

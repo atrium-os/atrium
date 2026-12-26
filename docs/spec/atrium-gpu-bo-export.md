@@ -138,6 +138,28 @@ One export mechanism with two uses:
   metadata to an image bound there. A tiled image's swizzle, or HTILE and DCC
   state, the executor must trust, is never in memory the app can write.
 
+#### 3.2.1 As built, step 1 (main): the memory object
+
+- With `ATRIUM_VK_DIRECT_MAP=1` in the executor's environment (off by
+  default), `OP_GPU_MEMORY_CREATE` of `MemoryUsage::Staging` memory (the
+  host-visible type) gives the region one exportable BO of its own
+  (`memory_region_created`): never a slab tier, so no query pool, ring or
+  descriptor ever shares a page with it.
+- The BO is a shared backing that the region holds one reference on. Every
+  buffer bound to the region aliases it at its offset (`BufferBacking::Shared`)
+  and adds one; `memory_region_destroyed` and each buffer's destroy drop one,
+  and the BO goes with the last.
+- These buffers start GPU-touched, so they never get a shadow, and
+  `CopyBuffer`'s and the fast AS build's shadow reads skip them.
+- No exportable BO without `FEAT_CACHE_ISOLATED`, and none when the module
+  refuses the flag: the memory then works as before, and the executor says so
+  once on stderr.
+- Images never share a region with buffers (the session refuses it), so the
+  region's BO holds buffers only.
+- Not yet: the map fd to the client and the ICD's mapping of it (step 2).
+  Until then the ICD still pulls and pushes through the socket, now into the
+  region's BO.
+
 ### 3.3 Shared surface (use 2)
 
 - The app's surface image is an exportable BO, and the surface message carries

@@ -1602,6 +1602,10 @@ impl<'a> Bo<'a> {
     }
 }
 
+/// `BoAlloc` flag: the BO may be exported (a share fd or a map fd). Fixed at
+/// allocation; memory an executor trusts is never allocated with it.
+pub const BO_EXPORTABLE: u32 = 0x8;
+
 /// RAII CPU mapping of a [`Bo`].
 pub struct MappedBo {
     ptr: *mut u8,

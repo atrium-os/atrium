@@ -570,6 +570,12 @@ impl Session {
             }
             return self.send_validation_err(m.op, Some(req.region_id), why);
         }
+        if let Err(why) = self.backend.memory_region_created(req.region_id, req.size, req.usage as u8) {
+            if checked {
+                return self.send_response(m.op, &Result::<MemoryCreateResponse, String>::Err(why));
+            }
+            return self.send_validation_err(m.op, Some(req.region_id), &why);
+        }
         let token = self.backend.allocate_memory(req.size, req.usage as u8);
         self.table.insert_memory(req.region_id, MemoryRecord {
             size: req.size, usage: req.usage as u8, atrium_gpu_token: token,
@@ -589,6 +595,9 @@ impl Session {
 
     fn handle_memory_destroy(&mut self, m: Message) -> Result<()> {
         let req: MemoryDestroyPayload = postcard::from_bytes(&m.payload)?;
+        if self.table.get_memory(req.region_id).is_some() {
+            self.backend.memory_region_destroyed(req.region_id);
+        }
         self.table.remove_memory(req.region_id);
         Ok(())
     }

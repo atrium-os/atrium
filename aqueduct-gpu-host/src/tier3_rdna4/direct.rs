@@ -800,7 +800,7 @@ mod hw {
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
-        vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled,
+        vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled, direct_map_enabled,
         wave29_opt_enabled, wave30_mdi_opt_enabled,
         AccelDescSource, BlasLookupInfo, BoundDescriptors, BufferSlabTier, DirectImageKind,
         mask_unused_depth_stencil, DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo,
@@ -1603,6 +1603,12 @@ mod hw {
         /// HTILE allocations reported so far (`HTILE_LOG_MAX`).
         htile_logged: u32,
         region_buffers: HashMap<ResourceId, Vec<(ResourceId, u64, u64)>>,
+        /// Direct-map memory (`ATRIUM_VK_DIRECT_MAP=1`): a host-visible
+        /// region's own exportable BO, as a shared backing (its key) that the
+        /// region holds one reference on, and the region's size. Every buffer
+        /// bound to the region aliases it; none is placed in a slab or gets a
+        /// shadow, since the app's CPU writes would bypass both.
+        direct_regions: HashMap<ResourceId, (u64, u64)>,
         targets: HashMap<ResourceId, DirectTarget>,
         shared_target_bos: HashMap<(ResourceId, u64), Weak<Mutex<TargetBoStorage>>>,
         image_views: HashMap<ResourceId, ImageViewRecord>,
@@ -1657,6 +1663,7 @@ mod hw {
             self.buffers.clear();
             self.shared_buffer_backings.clear();
             self.region_buffers.clear();
+            self.direct_regions.clear();
             self.targets.clear();
             self.shared_target_bos.clear();
             self.image_views.clear();
@@ -5136,6 +5143,7 @@ mod hw {
                 next_shared_backing_key: 1,
                 htile_logged: 0,
                 region_buffers: HashMap::new(),
+                direct_regions: HashMap::new(),
                 targets: HashMap::new(),
                 shared_target_bos: HashMap::new(),
                 image_views: HashMap::new(),
@@ -11871,6 +11879,45 @@ mod hw {
             let end = region_offset
                 .checked_add(size)
                 .ok_or("buffer region range overflow")?;
+            {
+                let mut st = self.state()?;
+                if let Some(&(key, region_size)) = st.direct_regions.get(&backing_region) {
+                    if size == 0
+                        || end > region_size
+                        || st.buffers.len() >= MAX_BUFFERS
+                        || st.buffers.contains_key(&id)
+                    {
+                        return Err("invalid native buffer id, size, or quota".into());
+                    }
+                    let shared = st
+                        .shared_buffer_backings
+                        .get_mut(&key)
+                        .ok_or("direct-map memory backing missing")?;
+                    let base_va = shared
+                        .base_va
+                        .checked_add(region_offset)
+                        .ok_or("direct-map buffer VA overflow")?;
+                    shared.refcount += 1;
+                    st.buffers.insert(
+                        id,
+                        DirectBuffer {
+                            backing: BufferBacking::Shared { key, rel_offset: region_offset },
+                            base_va,
+                            logical_size: size,
+                            is_vram: false,
+                            // The app writes this memory directly: never shadowed.
+                            gpu_touched: true,
+                            shadow: None,
+                            shadow_dirty_for_gpu: false,
+                        },
+                    );
+                    st.region_buffers
+                        .entry(backing_region)
+                        .or_default()
+                        .push((id, region_offset, size));
+                    return Ok(());
+                }
+            }
             let existing = {
                 let st = self.state()?;
                 if size == 0
@@ -12176,6 +12223,68 @@ mod hw {
                 },
             );
             Ok(())
+        }
+
+        fn memory_region_created(&self, region: ResourceId, size: u64, usage: u8) -> Result<(), String> {
+            if !direct_map_enabled()
+                || usage != aqueduct_gpu::payloads::MemoryUsage::Staging as u8
+            {
+                return Ok(());
+            }
+            if size == 0 || size > MAX_BUFFER_BYTES {
+                return Err("direct-map memory size out of range".into());
+            }
+            let mut st = self.state()?;
+            // Coherence without a flush rests on the kernel's GL2 upkeep.
+            if !st.vm.gpu().caps().is_ok_and(|c| c.features & atrium_gpu::amd::FEAT_CACHE_ISOLATED != 0) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("direct-map: the driver does not report FEAT_CACHE_ISOLATED; host-visible memory uses the copy path"));
+                return Ok(());
+            }
+            if st.direct_regions.contains_key(&region) || st.direct_regions.len() >= MAX_BUFFERS {
+                return Err("direct-map memory id or quota".into());
+            }
+            let alloc_size = align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("memory size overflow")?;
+            // Its own exportable BO, never a slab: executor data (query
+            // results, rings, descriptors) never shares a page with it.
+            let bo = match st.vm.alloc(alloc_size, atrium_gpu::amd::BO_EXPORTABLE) {
+                Ok(bo) => bo,
+                Err(e) => {
+                    // An older module, or no export: today's copy path.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| eprintln!("direct-map: an exportable BO was refused ({e}); host-visible memory uses the copy path"));
+                    return Ok(());
+                }
+            };
+            let base_va = bo.gpu_va();
+            let mapped = bo.mmap(true).ok();
+            // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+            let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+            let key = st.next_shared_backing_key;
+            st.next_shared_backing_key += 1;
+            st.shared_buffer_backings.insert(
+                key,
+                SharedBufferBacking {
+                    backing: BufferBacking::Dedicated { mapped, bo: bo_static },
+                    base_va,
+                    refcount: 1,
+                },
+            );
+            st.direct_regions.insert(region, (key, size));
+            Ok(())
+        }
+
+        fn memory_region_destroyed(&self, region: ResourceId) {
+            if let Ok(mut st) = self.state() {
+                let Some((key, _)) = st.direct_regions.remove(&region) else { return };
+                let release = st.shared_buffer_backings.get_mut(&key).is_some_and(|shared| {
+                    shared.refcount = shared.refcount.saturating_sub(1);
+                    shared.refcount == 0
+                });
+                if release {
+                    st.shared_buffer_backings.remove(&key);
+                }
+            }
         }
 
         fn buffer_destroyed(&self, id: ResourceId) {
