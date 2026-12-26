@@ -2331,6 +2331,106 @@ girivs-ubuntu.
   each play, about 69 ms, is its first.
 - Owed still: choosing a full scene of particles under 2 ms (§9.19).
 
+### 9.22 M5.1: renderer breadth, the design
+
+Chosen by Shankar as the next milestone on 2026-12-26. Proposed here;
+D12 to D14 are open until he accepts them. Nothing below is built.
+
+**Where it starts.** A surface today is one colour and one texture,
+shaded flat (the triangle's own normal) under a uniform environment and
+one sun with one shadow map fitted to 20 m around the eye. Cooked
+geometry already carries normals; no renderer reads them. The
+reference (`fresco_3d::shaded_at`) shades the same way, so §9.14's "the
+reference already traces the full material and any light" is not yet
+true: each step below adds the formula to the reference first and to
+the device second, as M5 did.
+
+**What a game gains.**
+
+- **Materials** (the glTF metallic-roughness model, §4.2): smooth
+  normals from the mesh, a normal map, metallic and roughness (numbers
+  and one texture), occlusion, emission, and the alpha modes opaque,
+  cut-out and blended; one-sided surfaces. Textures gain smaller levels
+  (made by the cooker) so that a detailed surface does not shimmer.
+- **Point and spot lights**, by emitted power in watts with a range
+  and, for a spot, a cone; up to 256 in a scene. Spots may cast
+  shadows (up to four at once); point lights do not in M5.1.
+- **Sun shadows to 200 m** in place of 20 m.
+
+**The surface formula** is the one every glTF viewer uses, so cooked
+art looks as its author saw it: a diffuse term and a GGX specular term
+with Schlick's Fresnel and Smith's height-correlated visibility, per
+light, plus the environment. It is written once in Rust in `fresco-3d`
+(the contract) and once in GLSL; fixtures compare the two within the
+published tolerance, per light kind and at grazing angles.
+
+**The three choices.**
+
+- **D12, the environment's part in a shiny surface.** With only a
+  uniform environment a metal has nothing to mirror and reads as flat
+  grey. (a) *Recommended:* keep the uniform environment in M5.1 and
+  give it the standard analytic term (the environment's colour times a
+  fitted function of roughness and angle), so metals look plausible
+  under a plain sky, and leave an environment image to a follow-up
+  with its own cooked format and limits. (b) An environment image now
+  (a cooked, pre-blurred cube): the best-looking, and about a third
+  more work in this milestone, with a new asset kind to bound and
+  check. (c) Nothing: metals stay dull until the image exists.
+- **D13, how many lights reach a pixel.** (a) *Recommended:* clustered
+  lights: the worker sorts the scene's lights into a coarse grid of the
+  view each frame on the CPU (16 by 9 by 24 cells, at most 32 lights a
+  cell, cells and lists in two small buffers), and a pixel looks only
+  at its cell. It is what §5.2 planned, costs the same for a batch of
+  10,000 as for one model, and is bounded whatever the scene says.
+  (b) A list of up to eight lights per drawn object, chosen on the CPU:
+  simpler, but a batch is one object, so a street of lamps over a
+  field of batched crates would light all or none of them.
+- **D14, long sun shadows.** (a) *Recommended:* three cascades of the
+  sun's map, each fitted to a slice of the view (to about 20, 60 and
+  200 m), in one 4096 by 4096 atlas of 2048 squares, blended across
+  their seams; the nearest slice keeps today's sharpness.
+  (b) One second, coarser map of everything beyond 20 m: half the
+  work, visibly blocky shadows at middle distance.
+
+**Order of work**, each step reviewed, run on llvmpipe, on our
+driver's CPU backend and on the iGPU, and put to Shankar for main:
+
+1. Smooth normals and tangents: the mesh's own normals reach the
+   shader; the cooker writes tangents; the reference interpolates
+   them. Flat shading stays for a mesh without normals.
+2. The material record grown (metallic, roughness, emission,
+   occlusion, their textures, the normal map), the formula under the
+   sun and the environment (D12), texture levels in the cooker.
+3. Alpha modes: cut-out in both passes; blended surfaces drawn after
+   the opaque ones, farthest first, casting no shadow.
+4. Point and spot lights: the `LIGHT` record, the clusters (D13).
+5. Spot shadows, in the shadow atlas.
+6. Sun cascades (D14).
+7. The closing run: the yard relit (a metal ball, a lamp over the
+   ramp, a spot through the fountain) in the jailed iGPU gate, frame
+   time in three boots beside M5's 24.9 ms at 1080p and beside M4's
+   game measured the same way (owed from §9.21).
+
+**Limits a hostile game meets:** every new number finite and in range
+(roughness and metallic in 0..=1, power and range bounded, a cone
+inside a half turn); lights a scene, lights a cell, shadowed spots and
+texture levels counted against negotiated ceilings; a light list is
+built by the worker and never taken from the game; a blended scene's
+sort is bounded as the particles' is.
+
+**Met when** every fixture (one per material term, per light kind, per
+alpha mode, per cascade seam) passes in the jailed iGPU gate within
+the published tolerance, and the relit yard plays there with its frame
+time measured in three boots.
+
+**Not in M5.1:** an environment image and mirror reflections (unless
+D12 b), point-light shadows, area lights, global illumination, fog,
+order-independent transparency, refraction, clear-coat and the other
+glTF extensions, anti-aliasing beyond what the device gives, tone
+mapping beyond today's clamp, lights or materials from a game's own
+stage (the surface stage of §9.20 keeps its interface; a second
+interface that hands it the new inputs is a follow-up).
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
@@ -2362,3 +2462,6 @@ D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 | D9 | Where animation is sampled | **In the game process**: the game sends a finished pose per character per frame; sampling in the worker (clip, time, weights) is a later crowd path and leaves pose records valid |
 | D10 | The animation code | **Our own sampler and blender** in `ludus` on `glam`; `bevy_animation` would bring Bevy's asset and reflection crates |
 | D11 | Order of M5 | Driver check, **batches**, skins and poses, animation, particles, the custom stage last |
+| D12 | M5.1: the environment's part in a shiny surface | *Proposed:* the uniform environment with the analytic specular term; an environment image is a follow-up (§9.22) |
+| D13 | M5.1: how many lights reach a pixel | *Proposed:* clustered lights, built by the worker on the CPU each frame (§9.22) |
+| D14 | M5.1: long sun shadows | *Proposed:* three cascades to 200 m in one atlas (§9.22) |
