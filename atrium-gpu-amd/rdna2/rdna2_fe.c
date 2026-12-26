@@ -680,6 +680,7 @@ fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
 static int
 fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = NULL;
 	int err = 0;
 
@@ -690,16 +691,24 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 		sc->gq_making = true;
 		mtx_unlock(&sc->hq_mtx);
 		r = malloc(sizeof(*r), M_RDNA2FE, M_WAITOK | M_ZERO);
+		own = malloc(RDNA2_HQ_OWN * sizeof(*own), M_RDNA2FE,
+		    M_WAITOK | M_ZERO);
 		err = rdna2_hq_create_gfx(sc, r);
 		mtx_lock(&sc->hq_mtx);
 		sc->gq_making = false;
 		wakeup(&sc->gq_making);
 		if (err != 0) {
 			mtx_unlock(&sc->hq_mtx);
+			free(own, M_RDNA2FE);
 			free(r, M_RDNA2FE);
 			return (err);
 		}
-		sc->gq_ring = r;	/* blame 0: a ring hang is not one client's */
+		/*
+		 * blame 0: the ring is no one client's; a hang is charged to the
+		 * owner of its oldest submission that did not land (r->own).
+		 */
+		r->own = own;
+		sc->gq_ring = r;
 	}
 	if (!sc->gq_ring->live)
 		err = EIO;	/* lost to a GPU reset: made again after the last */
@@ -760,6 +769,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (gone != NULL) {
 		rdna2_hq_stop(sc, gone);
 		rdna2_hq_free(gone);
+		free(gone->own, M_RDNA2FE);
 		free(gone, M_RDNA2FE);
 		mtx_lock(&sc->hq_mtx);
 		sc->gq_making = false;
@@ -772,7 +782,9 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
  * A virtual queue's hang: its VMID's waves are killed. If the ring then
  * moves past its work, only this client lost anything; else the ring is
  * reset, and every client's work on it that had not landed fails (its dead
- * range). Turns and charging the right client are step 4.
+ * range); a GPU reset it then needs is charged to the owner of the ring's
+ * oldest submission that did not land (rdna2_hq.c hq_mark_bad). Turns are
+ * step 4.
  */
 static int
 fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
@@ -1079,7 +1091,8 @@ fe_vq_submit(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *ib,
 		return (EIO);
 	}
 	mtx_unlock(&sc->hq_mtx);
-	if ((err = rdna2_hq_submit(sc, q->ring, ib, n, seq)) != 0)
+	if ((err = rdna2_hq_submit_own(sc, q->ring, ib, n, seq, q->blame,
+	    q->blame_uid)) != 0)
 		return (err);
 	mtx_lock(&sc->hq_mtx);
 	q->seq = *seq;

@@ -344,6 +344,9 @@ struct rdna2_softc {
  * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
  * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
 #define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
+/* The shared graphics ring's first reset fails: a GPU reset is owed, and
+ * whom it is charged to shows (si_leftover SI_LEFT_ONLY=blame). */
+#define RDNA2_INJECT_RING_STUCK	0x2000
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
@@ -396,6 +399,18 @@ int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
 
+/*
+ * Who each submission on the shared graphics ring belongs to, by fence
+ * number (seq % RDNA2_HQ_OWN): the ring runs them in order, so the owner
+ * of the oldest that did not land is whom its hang is charged to.
+ */
+#define RDNA2_HQ_OWN		128
+struct rdna2_hq_own {
+	uint32_t	seq;
+	int32_t		blame;
+	uint32_t	uid;
+};
+
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
@@ -414,6 +429,8 @@ struct rdna2_hq {
 	 * the client can write.
 	 */
 	u_int		ran_gen;
+	/* The shared graphics ring's (sc->gq_ring): its submissions' owners. */
+	struct rdna2_hq_own *own;
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
 	/*
@@ -453,6 +470,9 @@ void	rdna2_hq_free(struct rdna2_hq *q);
 void	rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
+int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame,
+	    uint32_t uid);
 bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);
