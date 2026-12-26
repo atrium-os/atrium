@@ -1033,7 +1033,14 @@ calls the latter: the ABI changes with the hardware step.
 everything a core does under the lock, as it leaves. A core that waits in a call
 counts when the call is over. What is charged is the context in the core's block,
 whatever the thread is bound to by then (C-B-2), and the words are cleared once the
-core has counted after it stopped running the thread. `take` reads the context,
+core has counted after it stopped running the thread. A core that stops running
+its thread while it waits in a call of its own does not wait for the call's end:
+`stop_for` counts there (`count_out`) and clears the words, so that the end of the
+call charges nothing (C-B-6). A count that finds the context out of time already
+leaves it where it is on the timer: a core that was asked to stop a thread ran it
+until it answered, and another core may have run the context out for another thread
+by then. A core counts before it takes, so a take finds no counts left out, and
+says `Corrupt` if it does. `take` reads the context,
 starts a period if none runs (`begins`) and sets the count. `set_timers` asks
 `Kernel::wants`: the earliest of the tree's and the end of the running thread's
 budget.

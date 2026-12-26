@@ -14031,6 +14031,143 @@ fn a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_
     }
 }
 
+/// A world with queues for the tests of C-B-6: the first thread on
+/// a budget of 5 in 30 on core 0 and run there, the second on core
+/// 1 and the third on core 2, each run there, and a fourth thread
+/// that is started and has no time. Returns the fourth thread's
+/// slot.
+fn budget_moves_world() -> (Box<World>, ObjId, ObjId, SlotRef) {
+    let (mut w, a, b, c, d) = run_world();
+    let free: Vec<SlotRef> = [b, c, d]
+        .into_iter()
+        .flat_map(|cnode| (0..8).map(move |i| slot(cnode, i)))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let fourth = free[0];
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Thread,
+        bits: 0,
+        dsts: vec![fourth],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    for op in [
+        Op::SetSpace(fourth, slot(a, 4)),
+        Op::SetRoot(fourth, slot(a, 5), 1000),
+        Op::Resume(fourth),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    w.keep_queues();
+    let control = S::sched_control_slot();
+    for (core, time) in [(1, slot(a, 3)), (2, slot(c, 4))] {
+        w.cored_mut().on = Some(core);
+        assert_eq!(w.apply(&Op::Configure(control, time, true)), Ok(true));
+    }
+    w.cored_mut().on = None;
+    let budget = Op::ConfigureBudget(control, slot(a, 2), 5, 30, 0);
+    assert_eq!(w.apply(&budget), Ok(true));
+    for core in 0..CORES {
+        w.take(core);
+    }
+    let runs = |core: usize| w.cored().joined.running(core);
+    assert_eq!(runs(0), Some(object(&w, slot(a, 0))));
+    assert_eq!(runs(1), Some(object(&w, slot(a, 1))));
+    assert_eq!(runs(2), Some(object(&w, slot(c, 3))));
+    (w, a, c, fourth)
+}
+
+/// A core that stops running its thread while it waits in a call of
+/// its own counts there and then (review finding C-B-6). Before, it
+/// counted when its call was over, by the SchedContext it had taken
+/// the thread with: the thread's budget was taken for the rest of a
+/// call that was no longer its own, and if the SchedContext had gone
+/// to another thread on another core meanwhile, that thread's budget
+/// was.
+#[test]
+fn a_core_in_its_own_call_counts_when_it_stops_running_its_thread() {
+    let (mut w, a, c, fourth) = budget_moves_world();
+    let (first, third, time) = (slot(a, 0), slot(c, 3), slot(a, 2));
+    let s = object(&w, time);
+    let control = S::sched_control_slot();
+    // The first thread runs for three counts, one of them not its
+    // own, and its call waits for core 2.
+    w.advance(1);
+    w.uncount(0, 1);
+    assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Waiting);
+    w.advance(2);
+    assert_eq!(w.model.left_of(s), Some(5));
+    // Stopped from core 1: core 0 answers in its call, runs the
+    // thread no longer, and has counted: two of the five are gone
+    // and nothing is left out.
+    assert_eq!(by(&mut w, 1, Op::Suspend(first)), JoinOutcome::Waiting);
+    assert!(w.serve(0));
+    assert_eq!(w.kernel.running(0).unwrap().thread, None);
+    assert_eq!(w.model.left_of(s), Some(3));
+    assert_eq!(w.kernel.uncounted(0), Ok(0));
+    assert!(w.serve(2));
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+    // The time goes to the fourth thread on core 1, which runs it
+    // out there.
+    for op in [
+        Op::UnbindSched(time),
+        Op::BindSched(fourth, time),
+        Op::ConfigureBudget(control, time, 5, 30, 1),
+    ] {
+        assert_eq!(by(&mut w, 1, op.clone()), JoinOutcome::Done, "{op:?}");
+    }
+    assert!(w.yield_core(1));
+    assert_eq!(w.cored().joined.running(1), Some(object(&w, fourth)));
+    w.advance(4);
+    assert!(w.yield_core(1));
+    assert_eq!(w.model.left_of(s), Some(1));
+    // Core 0's call is over, counts later: nothing more is taken.
+    w.advance(3);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(w.model.left_of(s), Some(1));
+    assert_eq!(w.model.filled_at(s), None);
+    w.settle();
+}
+
+/// A core that is asked to stop a thread runs it until it answers,
+/// and counts then. If the thread's SchedContext has gone to another
+/// thread on another core by then and that thread has run it out,
+/// the late count finds it out of time and leaves it where it is on
+/// the timer (kernel spec §8.2).
+#[test]
+fn a_late_count_leaves_a_context_another_core_ran_out_on_its_timer() {
+    let (mut w, a, _, fourth) = budget_moves_world();
+    let time = slot(a, 2);
+    let s = object(&w, time);
+    let control = S::sched_control_slot();
+    w.advance(1);
+    // Core 1 takes the time from the first thread: core 0 is asked
+    // and has not answered.
+    assert_eq!(by(&mut w, 1, Op::UnbindSched(time)), JoinOutcome::Waiting);
+    // Core 2 gives it to the fourth thread, on its own core, and
+    // runs it out.
+    for op in [
+        Op::BindSched(fourth, time),
+        Op::ConfigureBudget(control, time, 5, 30, 2),
+    ] {
+        assert_eq!(by(&mut w, 2, op.clone()), JoinOutcome::Done, "{op:?}");
+    }
+    assert!(w.yield_core(2));
+    assert_eq!(w.cored().joined.running(2), Some(object(&w, fourth)));
+    w.advance(6);
+    assert!(w.yield_core(2));
+    let out = w.model.filled_at(s);
+    assert!(out.is_some() && w.model.left_of(s) == Some(0));
+    // Core 0 answers and counts what the first thread ran.
+    w.advance(1);
+    assert!(w.serve(0));
+    assert_eq!(w.model.filled_at(s), out);
+    w.serve(2);
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+    assert_eq!(w.model.filled_at(s), out);
+    w.settle();
+}
+
 /// The other side of C-R-5: no thread object is freed while a core
 /// has its registers loaded, a core in a call of its own included.
 /// Such a core keeps the registers of a thread that still has a

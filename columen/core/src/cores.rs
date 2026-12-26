@@ -1300,6 +1300,14 @@ impl<M: Mem> Kernel<M> {
             {
                 self.set_run(mine, None)?;
                 hw.load_root(&self.mem, core, None);
+                // A core in a call of its own counts when it leaves:
+                // but what it counts then is no longer this thread's.
+                // It counts here, by the words it took the thread
+                // with, and has nothing to count until it takes a
+                // thread again (review finding C-B-6).
+                if self.has_record(mine)? {
+                    self.count_out(core, mine)?;
+                }
                 self.left_core(r.thread)?;
             }
         }

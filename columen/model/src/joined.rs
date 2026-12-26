@@ -2161,7 +2161,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // the core as by `Yield`. A touch of memory is no entry, and
         // a core that waits in a call counts when it leaves.
         let entered = !matches!(step, JoinStep::Touch { .. } | JoinStep::CachedTouch { .. });
-        if let Some(core) = core.filter(|c| entered && !self.is_waiting(*c)) {
+        // A core in a call of its own that stopped running its
+        // thread in this step counts here too: the rest of its call
+        // is no thread's time (review finding C-B-6).
+        let stood_down = |c: usize| {
+            ran.get(c).copied().flatten().is_some()
+                && self.running.get(c).copied().flatten().is_none()
+        };
+        if let Some(core) = core.filter(|c| entered && (!self.is_waiting(*c) || stood_down(*c))) {
             let counting = self.counting.get(core).copied().flatten();
             if let Some((sched, born)) = counting {
                 let now = self.caps.now();
