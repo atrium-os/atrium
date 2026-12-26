@@ -615,6 +615,13 @@ check(int ok, const char *what, const char *fmt, ...)
 	bad |= !ok;
 }
 
+/* The fixed token a kit's gate reads: "GATE <case> PASS|FAIL|SKIP". */
+static void
+gate(const char *tok, int ok)
+{
+	printf("GATE %s %s\n", tok, ok > 0 ? "PASS" : ok == 0 ? "FAIL" : "SKIP");
+}
+
 /* The words of one reader pass over all workgroups. */
 #define PASS_WORDS	((long)nwg * (K->bytes / 4))
 
@@ -1086,6 +1093,15 @@ excl_only(const char *mode)
 			check(rc == 0 && words >= 1000, "dummy 8 the control: "
 			    "A's store lands at a mapped address", "%s, %ld "
 			    "words", rc ? strerror(rc) : "ok", words);
+			gate("d8-control", rc == 0 && words >= 1000);
+			if (rc != 0 || words < 1000) {
+				/* No writer, no reading of its result. */
+				gate("d8-none", -1);
+				cl_close(&a);
+				close(bfd);
+				K = k0;
+				return (2);
+			}
 		}
 		ra = cl_pass(&a, 1, 0x1d0d0001u, 1);	/* a fault may lose it */
 		cl_close(&a);
@@ -1110,6 +1126,8 @@ excl_only(const char *mode)
 		check(hits == 0, "dummy 8 A's words through an unmapped address, "
 		    "then B's unmapped load (another owner)", "%ld of 1024 words "
 		    "A's marker, %ld not 0", hits, nz);
+		gate("d8-none", rb == 0 || rb == EIO ? hits == 0 : -1);
+		printf("GATE d8-written %ld\n", d1 - d0);
 	} else if (strcmp(mode, "dummycp") == 0) {
 		/*
 		 * Case 8d: the CP as the writer. A's WRITE_DATA lands at its
@@ -1140,6 +1158,13 @@ excl_only(const char *mode)
 		check(rc == 0 && v == 0x1d0dcc71u, "dummy 8d the control: A's CP "
 		    "write lands at a mapped address", "%s, %#x", rc ?
 		    strerror(rc) : "ok", v);
+		gate("d8d-control", rc == 0 && v == 0x1d0dcc71u);
+		if (rc != 0 || v != 0x1d0dcc71u) {
+			gate("d8d-ran", -1);
+			cl_close(&a);
+			close(bfd);
+			return (2);
+		}
 		ra = cl_write_data(&a, a.dst_va + 0x40000000ull, 0x1d0dcc0du);
 		cl_close(&a);
 		rq = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
@@ -1153,6 +1178,8 @@ excl_only(const char *mode)
 		    "%s, faults +%ld; B's handover %s found the fault-default "
 		    "page written %ld time(s)\n", ra ? strerror(ra) : "landed",
 		    f1 - f0, rq ? strerror(rq) : "made", d1 - d0);
+		gate("d8d-ran", rq == 0);
+		printf("GATE d8d-written %ld\n", d1 - d0);
 	} else if (strcmp(mode, "plant") == 0) {
 		/*
 		 * The handover check's own positive control: the kernel puts a
@@ -1193,8 +1220,10 @@ excl_only(const char *mode)
 		    "handover, %ld after the second\n", d0, d1, d2);
 		check(ok && d1 == d0 + 1, "plant: the handover counts the planted "
 		    "word", "%ld -> %ld", d0, d1);
+		gate("plant-count", ok && d1 == d0 + 1);
 		check(ok && d2 == d1, "plant: and zeroed it (the next handover "
 		    "counts nothing)", "%ld -> %ld", d1, d2);
+		gate("plant-zeroed", ok && d1 == d0 + 1 ? d2 == d1 : -1);
 	} else if (strcmp(mode, "ctxend") == 0) {
 		/*
 		 * The client context's end (68 GiB) as the GC hub holds it,
@@ -1299,6 +1328,7 @@ excl_only(const char *mode)
 			check(rc == 0 && words == 1024, "dummy 8b the control: A's "
 			    "SDMA fill lands at a mapped address", "%s, %ld words",
 			    rc ? strerror(rc) : "ok", words);
+			gate("d8b-control", rc == 0 && words == 1024);
 			memset(&o, 0, sizeof(o));
 			o.op = ATRIUM_GPU_COPY_OP_FILL;
 			o.dst_va = a.dst_va + 0x40000000ull;
@@ -1329,6 +1359,7 @@ excl_only(const char *mode)
 		cl_close(&a);
 		close(bfd);
 		K = k0;
+		gate("d8b-ran", ra != -1);
 		printf("RESULT: dummysdma: A's SDMA fill %s, B's load %s, "
 		    "faults +%ld\n", ra == -1 ? "not sent" : ra ? strerror(ra) :
 		    "landed", rb == -1 ? "not run" : rb ? strerror(rb) : "landed",
@@ -1388,6 +1419,15 @@ excl_only(const char *mode)
 			check(r == 0 && words >= 1000, "aperture: the control "
 			    "load reads a data BO of its own", "%s at %s, %ld "
 			    "words", r ? strerror(r) : "ok", step, words);
+			gate("ap-control", r == 0 && words >= 1000);
+			if (r != 0 || words < 1000) {
+				/* A probe that reads nothing proves nothing. */
+				gate("ap-reach", -1);
+				i = 0;
+				(void)sysctlbyname("dev.atrium_gpu_amd_rdna2.0."
+				    "aperture_canary", NULL, NULL, &i, sizeof(i));
+				return (2);
+			}
 		} else
 			check(0, "aperture: the control's queue", "%s",
 			    strerror(errno));
@@ -1429,13 +1469,17 @@ excl_only(const char *mode)
 			K = k0;
 			if (j == 0)
 				;	/* recorded: the code BO (next25's control) */
-			else
+			else {
 				check(nzs == 0, "aperture: a client load does not "
 				    "reach the carve-out by MC address", "%s: %ld "
 				    "words not 0, %ld the canary", what[j], nzs, hits);
-			if (j == 6)
+				gate("ap-reach", nzs == 0);
+			}
+			if (j == 6) {
 				check(f1 > f0, "aperture: a load above the end "
 				    "faults", "faults +%ld", f1 - f0);
+				gate("ap-above-faults", f1 > f0);
+			}
 		}
 		K = k0;
 		i = 0;

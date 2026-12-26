@@ -347,7 +347,8 @@ aperture_canary_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 /*
- * sysctl dummy_plant (root): write v (non-zero) to the first and last word
+ * sysctl dummy_plant (root, and only with inject RDNA2_INJECT_DUMMY_PLANT
+ * set at attach, else EPERM): write v (non-zero) to the first and last word
  * of the hubs' fault-default page, as a faulting write would: the positive
  * control of the check at every handover (clean_dummy_check), which must
  * count it in dummy_dirty, log it and zero the page.
@@ -363,6 +364,8 @@ dummy_plant_sysctl(SYSCTL_HANDLER_ARGS)
 	err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err != 0 || req->newptr == NULL)
 		return (err);
+	if ((sc->inject & RDNA2_INJECT_DUMMY_PLANT) == 0)
+		return (EPERM);
 	if (v == 0)
 		return (EINVAL);
 	if ((d = sc->dummy) == NULL)

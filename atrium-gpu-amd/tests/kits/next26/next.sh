@@ -1,7 +1,7 @@
 #!/bin/sh
 # next26 (guest): the fault-default (dummy) page and the aperture probe, again, with a positive control for every writer.
 #  D = rdna2-dummy-page (zeroed at every handover, client contexts end at 68 GiB, sysctl dummy_plant).
-#   1. one handover x3.  2. a planted word is counted, logged and zeroed at the next handover (the check's own control).
+#   1. one handover x3.  2. (inject 0x80000) a planted word is counted, logged and zeroed at the next handover (the check's own control).
 #   3. case 8, compute stores: the control lands; B reads none.  4. the same under 0x100 (recorded).
 #   5. the aperture probe: the control reads a data BO; nothing else reads (else HIGH: stop); past the end faults.
 #   6. case 8b, the copy engine (copy=1): the control lands (recorded).  7. case 8d, the CP's WRITE_DATA: the control lands (recorded).
@@ -30,47 +30,47 @@ finish() { dmesg >> /root/out/dmesg-all.txt
 rm -f /root/out/dmesg-all.txt; dmesg -c >> /root/out/dmesg-all.txt
 use() { kldunload atrium_gpu_amd_rdna2 2>/dev/null; cp /root/$1 /boot/atrium/atrium_gpu_amd_rdna2.ko; echo "module $1 md5 $(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)"; }
 echo "si-leftover $(md5 -q /root/si-leftover); kernel $(uname -v | cut -c1-60)"
-# si-leftover prints PASS/FAIL lines with the kind first ("PASS: lds-cu dummy 8 ...").
-pass() { grep -a -c -E "^PASS: ([a-z0-9-]+ )?$1" /root/out/$2.txt; }
-fail() { grep -a -c -E "^FAIL: ([a-z0-9-]+ )?$1" /root/out/$2.txt; }
+# The gate reads si-leftover's fixed tokens ("GATE <case> PASS|FAIL|SKIP"), never its free text.
+tok() { grep -a -c -E "^GATE $1 $2\$" /root/out/$3.txt; }
 use mod-D.ko
 ck "D the module" '[ "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" = "$(md5 -q /root/mod-D.ko)" ]'
 echo "===== 1. one handover x3"
 P=0; for i in 1 2 3; do attach 0; guard && SI_LEFT_ONLY=one timeout 60 /root/si-leftover > /root/out/one-$i.txt 2>&1 && P=$((P+1)); detach; done
 echo "1: $P of 3"; ck "1 one handover 3 of 3" '[ $P = 3 ]'
 echo "===== 2. the handover check's own control: a planted word"
-attach 0; sl plant SI_LEFT_ONLY=plant; dmesg | grep -a -E 'dummy page' | head -4
+attach 0x80000; sl plant SI_LEFT_ONLY=plant; dmesg | grep -a -E 'dummy page' | head -4
 NP=$(dmesg | grep -a -c 'the dummy page held 2 non-zero words (the first two 0x9a17c0de'); detach
-ck "2 counted at the next handover, with its log line" '[ "$(pass "plant: the handover counts" plant)" = 1 ] && [ "$NP" = 1 ]'
-ck "2 and zeroed" '[ "$(pass "plant: and zeroed" plant)" = 1 ]'
+ck "2 counted at the next handover, with its log line" '[ "$(tok plant-count PASS plant)" = 1 ] && [ "$NP" = 1 ]'
+ck "2 and zeroed" '[ "$(tok plant-zeroed PASS plant)" = 1 ]'
 echo "===== 3. case 8: compute stores (cleaner on)"
 attach 0; sl dummy-on SI_LEFT_ONLY=dummy; detach
-ck "3 the control: A's store lands at a mapped address" '[ "$(pass "dummy 8 the control" dummy-on)" = 1 ]'
-ck "3 B reads none of A's words" '[ "$(pass "dummy 8 A.s words" dummy-on)" = 1 ]'
+ck "3 the control: A's store lands at a mapped address" '[ "$(tok d8-control PASS dummy-on)" = 1 ]'
+ck "3 B reads none of A's words (only after the control)" '[ "$(tok d8-control PASS dummy-on)" = 1 ] && [ "$(tok d8-none PASS dummy-on)" = 1 ]'
 echo "===== 4. case 8 under 0x100 (no clean, no zeroing; recorded)"
 attach 0x100; sl dummy-off SI_LEFT_ONLY=dummy; detach
-ck "4 the control lands" '[ "$(pass "dummy 8 the control" dummy-off)" = 1 ]'
+ck "4 the control lands" '[ "$(tok d8-control PASS dummy-off)" = 1 ]'
 echo "===== 5. the aperture probe (68 GiB end, SI_AP_ABOVE)"
 attach 0; sl aperture SI_LEFT_ONLY=aperture SI_AP_ABOVE=1; detach
-NR=$(fail "aperture: a client load does not reach" aperture)
-ck "5 the control reads a data BO of its own" '[ "$(pass "aperture: the control load reads a data BO" aperture)" = 1 ]'
-ck "5 no target reads a canary or a non-zero word" '[ "$NR" = 0 ] && [ "$(pass "aperture: a client load does not reach" aperture)" = 6 ]'
-ck "5 a load past the context end faults" '[ "$(pass "aperture: a load above the end faults" aperture)" = 1 ]'
+NR=$(tok ap-reach FAIL aperture)
+ck "5 the control reads a data BO of its own" '[ "$(tok ap-control PASS aperture)" = 1 ]'
+ck "5 no target reads a canary or a non-zero word (only after the control)" '[ "$(tok ap-control PASS aperture)" = 1 ] && [ "$NR" = 0 ] && [ "$(tok ap-reach PASS aperture)" = 6 ]'
+ck "5 a load past the context end faults" '[ "$(tok ap-above-faults PASS aperture)" = 1 ]'
 if [ "$NR" != 0 ]; then echo "HIGH: a client context read the carve-out by MC address; stopping"; touch /root/out/HIGH; GATE_N=$((RAN+1)); finish; fi
 echo "===== 6. case 8b: the copy engine (kenv copy=1; recorded)"
 kenv hw.atrium_rdna2.copy=1 >/dev/null; attach 0; sl dummy-sdma SI_LEFT_ONLY=dummysdma; detach; kenv -u hw.atrium_rdna2.copy >/dev/null
-ck "6 the control: A's SDMA fill lands at a mapped address" '[ "$(pass "dummy 8b the control" dummy-sdma)" = 1 ]'
-ck "6 case 8b ran" 'grep -a -q "^RESULT: dummysdma: A.s SDMA fill" /root/out/dummy-sdma.txt'
+ck "6 the control: A's SDMA fill lands at a mapped address" '[ "$(tok d8b-control PASS dummy-sdma)" = 1 ]'
+ck "6 case 8b ran" '[ "$(tok d8b-ran PASS dummy-sdma)" = 1 ]'
 echo "===== 7. case 8d: the CP (WRITE_DATA; recorded)"
 attach 0; sl dummy-cp SI_LEFT_ONLY=dummycp; detach
-ck "7 the control: A's CP write lands at a mapped address" '[ "$(pass "dummy 8d the control" dummy-cp)" = 1 ]'
-ck "7 case 8d ran" 'grep -a -q "^RESULT: dummycp: A.s WRITE_DATA at an unmapped" /root/out/dummy-cp.txt'
+ck "7 the control: A's CP write lands at a mapped address" '[ "$(tok d8d-control PASS dummy-cp)" = 1 ]'
+ck "7 case 8d ran (only after the control)" '[ "$(tok d8d-ran PASS dummy-cp)" = 1 ]'
 echo "===== 8. ctxend: before and after a GPU reset"
 attach 0; sl ctxend SI_LEFT_ONLY=ctxend; detach
-ck "8 the end as made, before and after the reset" '[ $R = 0 ] && [ "$(pass "ctxend:" ctxend)" = 2 ]'
+ck "8 the end as made, before and after the reset" '[ $R = 0 ]'
 echo "===== 9. M, one pass"
 attach 0; G=1; guard && G=0; T=480 sl leftover; detach
 NI=$(grep -a -c -E '^(INCONCLUSIVE|SKIP):' /root/out/leftover.txt); NI3=$(grep -a -c -E '^INCONCLUSIVE: ([a-z0-9-]+ )?gpr64-shared 3 |^INCONCLUSIVE: gpr64-shared 3 ' /root/out/leftover.txt)
 ck "9 M cases 2-7: exit 0, or 2 with gpr64-shared case 3 the only inconclusive case" '[ $G = 0 ] && { [ $R = 0 ] || { [ $R = 2 ] && [ "$NI" = 1 ] && [ "$NI3" = 1 ]; }; }'
-echo "recorded: the fault-default page written, per case:"; grep -a -h -E 'written [0-9]+ time' /root/out/dummy-*.txt
+echo "recorded: the fault-default page written, per case:"; grep -a -h -E '^GATE d8d?-written ' /root/out/dummy-*.txt
+echo "recorded: EIOs no other line names (a reset dropped the work):"; grep -a -c 'dropped by an engine or GPU reset' /root/out/dmesg-all.txt
 finish

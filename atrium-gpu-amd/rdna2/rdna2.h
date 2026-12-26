@@ -354,6 +354,9 @@ struct rdna2_softc {
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
+/* sysctl dummy_plant works (EPERM without this bit, set at attach): the
+ * handover check's positive control. (0x10000 to 0x40000: rdna2-copy-bound's.) */
+#define RDNA2_INJECT_DUMMY_PLANT 0x80000
 /* (0x2000: rdna2-ring-blame's.) Client contexts are made without the
  * *_FAULT_ENABLE_DEFAULT bits: a diagnostic, to see what a faulting access
  * does when the hubs do not send it to the dummy page. */
