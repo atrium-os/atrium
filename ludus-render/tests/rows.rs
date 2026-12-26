@@ -115,6 +115,7 @@ impl Rig {
                     rows,
                     skin: None,
                     blend: None,
+                    own: false,
                     show: false,
                 })
                 .unwrap()
@@ -134,7 +135,7 @@ impl Rig {
     }
 
     fn draw(&self, constants: Vec<u8>, pipeline: Option<PipelineId>, rows: Option<Rows>) -> Draw {
-        Draw { vertices: self.vertices, indices: self.indices, index_count: 6, constants, texture: None, pipeline, rows, joints: None }
+        Draw { vertices: self.vertices, indices: self.indices, index_count: 6, constants, texture: None, pipeline, rows, joints: None, own: None }
     }
 
     /// Shadow pass then scene pass of `draws` (shadow, scene), and what the scene pass left.
@@ -282,6 +283,7 @@ fn rows_are_refused_where_they_do_not_fit() {
         pipeline,
         rows,
         joints: None,
+        own: None,
     };
     let range = |first, count| Some(Rows { buffer: rows, first, count });
     assert!(pass(draw(Some(rig.shadow_rows), range(0, count))).is_ok());

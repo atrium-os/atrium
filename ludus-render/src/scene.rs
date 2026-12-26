@@ -102,6 +102,8 @@ const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
 const SHADOW_CONSTANTS: u32 = 64;
 /// A particle draw's constants: see `Draw` in `shaders/particle.vert`.
+/// Surface stages a renderer keeps a pipeline for.
+const MAX_STAGE_PIPELINES: usize = 64;
 const PARTICLE_CONSTANTS: u32 = 80;
 
 /// What drawing particles needs of the device, made when a scene first
@@ -211,6 +213,14 @@ pub struct Renderer<D: Device> {
     poses: HashMap<u32, HeldRows>,
     /// The four stages particles are drawn and shown by.
     spray_stages: [Vec<u32>; 4],
+    /// The plain scene vertex stage, which every surface stage is drawn
+    /// with, and the pipeline of each surface stage drawn so far, by the
+    /// stage's content hash.
+    scene_vertex: Vec<u32>,
+    staged: HashMap<[u8; 32], PipelineId>,
+    /// The own numbers of each placement a stage draws, on the device, by
+    /// the placement's number.
+    owned: HashMap<u32, HeldRows>,
     sprays: Option<Sprays>,
     /// Particles on the device, a row each, by their emitter's node: as
     /// many rows as the emitter's ceiling, the live ones first.
@@ -656,6 +666,7 @@ impl<D: Device> Renderer<D> {
             rows: false,
             skin: None,
             blend: None,
+            own: false,
             show: false,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
@@ -667,6 +678,7 @@ impl<D: Device> Renderer<D> {
             rows: false,
             skin: None,
             blend: None,
+            own: false,
             show: false,
         })?;
         let rows_pipeline = device.create_pipeline(&PipelineDesc {
@@ -678,6 +690,7 @@ impl<D: Device> Renderer<D> {
             rows: true,
             skin: None,
             blend: None,
+            own: false,
             show: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
@@ -689,6 +702,7 @@ impl<D: Device> Renderer<D> {
             rows: true,
             skin: None,
             blend: None,
+            own: false,
             show: false,
         })?;
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -700,6 +714,7 @@ impl<D: Device> Renderer<D> {
             rows: false,
             skin: Some(VERTEX_STRIDE),
             blend: None,
+            own: false,
             show: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -711,6 +726,7 @@ impl<D: Device> Renderer<D> {
             rows: false,
             skin: Some(VERTEX_STRIDE),
             blend: None,
+            own: false,
             show: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
@@ -724,6 +740,9 @@ impl<D: Device> Renderer<D> {
             shadow_skin_pipeline,
             batches: HashMap::new(),
             poses: HashMap::new(),
+            scene_vertex: shaders.scene_vertex.to_vec(),
+            staged: HashMap::new(),
+            owned: HashMap::new(),
             spray_stages: [
                 shaders.particle_vertex.to_vec(),
                 shaders.particle_fragment.to_vec(),
@@ -809,6 +828,32 @@ impl<D: Device> Renderer<D> {
         self.unshown
     }
 
+    /// The pipeline that draws with a game's surface stage, made when the
+    /// stage is first drawn. A device that will not take the stage refuses
+    /// here, and the frame with it.
+    fn stage(&mut self, stage: &fresco_3d::Stage) -> Result<PipelineId> {
+        if let Some(pipeline) = self.staged.get(&stage.asset) {
+            return Ok(*pipeline);
+        }
+        if self.staged.len() >= MAX_STAGE_PIPELINES {
+            return Err(Error::Invalid("more surface stages than a renderer keeps"));
+        }
+        let pipeline = self.device.create_pipeline(&PipelineDesc {
+            vertex: &self.scene_vertex,
+            fragment: Some(&stage.words),
+            vertex_stride: VERTEX_STRIDE,
+            uv_offset: Some(12),
+            draw_constants: DRAW_CONSTANTS,
+            rows: false,
+            skin: None,
+            blend: None,
+            own: true,
+            show: false,
+        })?;
+        self.staged.insert(stage.asset, pipeline);
+        Ok(pipeline)
+    }
+
     /// The pipelines and meshes particles are drawn with, made once.
     fn sprays(&mut self) -> Result<&Sprays> {
         if self.sprays.is_none() {
@@ -824,6 +869,7 @@ impl<D: Device> Renderer<D> {
                     rows: true,
                     skin: None,
                     blend: Some(blend),
+                    own: false,
                     show: false,
                 })
             };
@@ -837,6 +883,7 @@ impl<D: Device> Renderer<D> {
                 rows: false,
                 skin: None,
                 blend: None,
+                own: false,
                 show: true,
             }) {
                 Ok(show) => Some(show),
@@ -931,6 +978,7 @@ impl<D: Device> Renderer<D> {
                 pipeline: Some(if emitter.params.blend == fresco_3d::BLEND_OVER { over } else { add }),
                 rows: Some(crate::device::Rows { buffer, first: 0, count }),
                 joints: None,
+                own: None,
             });
         }
         Ok(draws)
@@ -1180,6 +1228,7 @@ impl<D: Device> Renderer<D> {
                                 },
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
+                                own: None,
                             }
                         })
                         .collect(),
@@ -1223,6 +1272,24 @@ impl<D: Device> Renderer<D> {
                 // its first row's number and the device adds the row's.
                 let id = u32::try_from(unit.first + 1).map_err(|_| Error::Invalid("placements"))?;
                 let rows = if unit.rows.is_some() { &IDENTITY } else { rows };
+                // A placement a game's stage draws: the stage's pipeline,
+                // and the numbers it reads as its own.
+                let staged = unit
+                    .first
+                    .checked_sub(snapshot.surfaces.len())
+                    .and_then(|i| snapshot.geometry.get(i))
+                    .and_then(|placed| placed.stage.as_ref());
+                let staged = match staged {
+                    Some(staged) => {
+                        let pipeline = self.stage(&staged.stage)?;
+                        let bytes: Vec<u8> = staged.own.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let size = bytes.len();
+                        let (own, _) =
+                            hold(&mut self.device, &mut self.owned, BufferUse::Own, size, id, bytes, self.frame, &mut uploaded)?;
+                        Some((pipeline, own))
+                    }
+                    None => None,
+                };
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
@@ -1232,10 +1299,11 @@ impl<D: Device> Renderer<D> {
                     pipeline: match (unit.rows, unit.joints) {
                         (Some(_), _) => Some(self.rows_pipeline),
                         (None, Some(_)) => Some(self.skin_pipeline),
-                        (None, None) => None,
+                        (None, None) => staged.map(|(pipeline, _)| pipeline),
                     },
                     rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                     joints: unit.joints.map(|(buffer, _)| buffer),
+                    own: staged.map(|(_, own)| own),
                 });
             }
             // Particles after everything opaque. A frame they were blended
@@ -1254,6 +1322,7 @@ impl<D: Device> Renderer<D> {
                         pipeline: Some(pipeline),
                         rows: None,
                         joints: None,
+                        own: None,
                     })
                 }
                 _ => None,
@@ -1293,6 +1362,13 @@ impl<D: Device> Renderer<D> {
             let keep = rows.frame == frame;
             if !keep {
                 device.destroy_buffer(rows.buffer);
+            }
+            keep
+        });
+        self.owned.retain(|_, own| {
+            let keep = own.frame == frame;
+            if !keep {
+                device.destroy_buffer(own.buffer);
             }
             keep
         });

@@ -147,6 +147,7 @@ impl Rig {
                     rows: false,
                     skin: skin.then_some(20),
                     blend: None,
+                    own: false,
                     show: false,
                 })
                 .unwrap()
@@ -174,7 +175,7 @@ impl Rig {
 
     fn ground(&self, constants: Vec<u8>) -> Draw {
         let (vertices, indices) = self.ground;
-        Draw { vertices, indices, index_count: 6, constants, texture: None, pipeline: None, rows: None, joints: None }
+        Draw { vertices, indices, index_count: 6, constants, texture: None, pipeline: None, rows: None, joints: None, own: None }
     }
 
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> Picture {
@@ -207,6 +208,7 @@ impl Rig {
             pipeline: Some(pipeline),
             rows: None,
             joints: Some(pose),
+            own: None,
         };
         let shadow = [self.ground(mat4(&times(&SUN, &GROUND))), strip(mat4(&SUN), self.shadow_skin)];
         let scene = [
@@ -235,6 +237,7 @@ impl Rig {
             pipeline: None,
             rows: None,
             joints: None,
+            own: None,
         };
         let shadow = [self.ground(mat4(&times(&SUN, &GROUND))), strip(mat4(&SUN))];
         let scene = [
@@ -327,6 +330,7 @@ fn joints_are_refused_where_they_do_not_fit() {
             pipeline,
             rows: None,
             joints,
+            own: None,
         };
         rig.device.render(&Pass {
             pipeline: rig.shadow,
@@ -358,6 +362,7 @@ fn joints_are_refused_where_they_do_not_fit() {
         rows,
         skin,
         blend: None,
+        own: false,
         show: false,
     };
     assert!(rig.device.create_pipeline(&desc(true, Some(20))).is_err());

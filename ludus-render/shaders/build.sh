@@ -15,3 +15,9 @@ for src in *.vert *.frag; do
         "$glslang" --quiet -V --target-env vulkan1.0 -DSKIN -o "${src%.*}.skin.vert.spv" "$src" ;;
     esac
 done
+# A game's own surface stage, for the tests: the scene's fragment stage with
+# the cooker's toon ramp after it, as the cooker builds a title's.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cat scene.frag ../../ludus-cook/fixtures/toon.surface.glsl >"$stage/toon.frag"
+"$glslang" --quiet -V --target-env vulkan1.0 -DSURFACE -o toon.surface.spv "$stage/toon.frag"

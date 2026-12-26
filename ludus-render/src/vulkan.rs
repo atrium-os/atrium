@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use ash::vk;
 
-use crate::device::{Blend, JOINT_BYTES, MAX_JOINTS, 
+use crate::device::{Blend, JOINT_BYTES, MAX_JOINTS, OWN_BYTES, 
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
     TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, ROW_BYTES,
 };
@@ -35,6 +35,8 @@ const MAX_TEXTURE_SIDE: u32 = 4096;
 const MAX_TEXTURES: u32 = 1024;
 /// Joints buffers alive at once.
 const MAX_POSES: u32 = 256;
+/// Own-number buffers at once: a few materials a stage, a few stages.
+const MAX_OWNS: u32 = 64;
 /// What the vertex stage's block of joints spans: every joints buffer is
 /// this long on the device, zero past its joints.
 const JOINTS_BLOCK: u64 = (MAX_JOINTS * JOINT_BYTES) as u64;
@@ -73,6 +75,8 @@ struct Pipeline {
     skin: bool,
     /// Drawn after a scene pass, into the shown colour alone.
     show: bool,
+    /// Its fragment stage reads a draw's own numbers.
+    own: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +122,11 @@ pub struct Vulkan {
     joints_layout: vk::DescriptorSetLayout,
     joints_sets: vk::DescriptorPool,
     joints: HashMap<u32, (vk::DescriptorSet, u64)>,
+    /// The same for a surface stage's own numbers: one uniform block the
+    /// fragment stage reads, a set for each own buffer by its id.
+    own_layout: vk::DescriptorSetLayout,
+    own_sets: vk::DescriptorPool,
+    owns: HashMap<u32, vk::DescriptorSet>,
     /// One sampled colour image, for each texture's own set.
     texture_layout: vk::DescriptorSetLayout,
     texture_sets: vk::DescriptorPool,
@@ -227,6 +236,9 @@ impl Vulkan {
             joints_layout: vk::DescriptorSetLayout::null(),
             joints_sets: vk::DescriptorPool::null(),
             joints: HashMap::new(),
+            own_layout: vk::DescriptorSetLayout::null(),
+            own_sets: vk::DescriptorPool::null(),
+            owns: HashMap::new(),
             texture_layout: vk::DescriptorSetLayout::null(),
             texture_sets: vk::DescriptorPool::null(),
             texture_sampler: vk::Sampler::null(),
@@ -756,6 +768,29 @@ impl Vulkan {
                     None,
                 )
                 .map_err(failed("create joints pool"))?;
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: MAX_OWNS }];
+            self.own_layout = self
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .map_err(failed("create own set layout"))?;
+            self.own_sets = self
+                .device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(MAX_OWNS)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+                .map_err(failed("create own pool"))?;
         }
         self.white = self.texture(1, 1, &[255; 4])?;
         if self.show_pass != vk::RenderPass::null() {
@@ -1163,6 +1198,17 @@ impl Vulkan {
                         &[],
                     );
                 }
+                if pipeline.own {
+                    let Some(set) = draw.own.and_then(|own| self.owns.get(&own.0)) else { continue };
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline.layout,
+                        3,
+                        &[*set],
+                        &[],
+                    );
+                }
                 device.cmd_bind_vertex_buffers(commands, 0, &[vertices.buffer], &[0]);
                 device.cmd_bind_index_buffer(commands, indices.buffer, 0, vk::IndexType::UINT32);
                 device.cmd_push_constants(
@@ -1382,8 +1428,15 @@ impl Device for Vulkan {
             BufferUse::Vertex => vk::BufferUsageFlags::VERTEX_BUFFER,
             BufferUse::Index => vk::BufferUsageFlags::INDEX_BUFFER,
             BufferUse::Rows => vk::BufferUsageFlags::VERTEX_BUFFER,
-            BufferUse::Joints => vk::BufferUsageFlags::UNIFORM_BUFFER,
+            BufferUse::Joints | BufferUse::Own => vk::BufferUsageFlags::UNIFORM_BUFFER,
         };
+        let owns = usage == BufferUse::Own;
+        if owns && size != u64::from(OWN_BYTES) {
+            return Err(Error::Invalid("own buffer size"));
+        }
+        if owns && self.owns.len() >= MAX_OWNS as usize {
+            return Err(Error::Invalid("too many own buffers"));
+        }
         if usage == BufferUse::Rows && bytes.len() % ROW_BYTES as usize != 0 {
             return Err(Error::Invalid("rows buffer size"));
         }
@@ -1417,19 +1470,21 @@ impl Device for Vulkan {
                 }
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
                 self.device.unmap_memory(buffer.memory);
-                if skins {
-                    let layouts = [self.joints_layout];
+                if skins || owns {
+                    let (layout, pool, range) = if skins {
+                        (self.joints_layout, self.joints_sets, JOINTS_BLOCK)
+                    } else {
+                        (self.own_layout, self.own_sets, u64::from(OWN_BYTES))
+                    };
+                    let layouts = [layout];
                     let sets = self
                         .device
                         .allocate_descriptor_sets(
-                            &vk::DescriptorSetAllocateInfo::default()
-                                .descriptor_pool(self.joints_sets)
-                                .set_layouts(&layouts),
+                            &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts),
                         )
-                        .map_err(failed("allocate joints set"))?;
-                    set = sets.first().copied().ok_or(Error::Device("no joints set".into()))?;
-                    let buffers =
-                        [vk::DescriptorBufferInfo { buffer: buffer.buffer, offset: 0, range: JOINTS_BLOCK }];
+                        .map_err(failed("allocate a block's set"))?;
+                    set = sets.first().copied().ok_or(Error::Device("no set for a block".into()))?;
+                    let buffers = [vk::DescriptorBufferInfo { buffer: buffer.buffer, offset: 0, range }];
                     let writes = [vk::WriteDescriptorSet::default()
                         .dst_set(set)
                         .dst_binding(0)
@@ -1447,13 +1502,16 @@ impl Device for Vulkan {
         if skins {
             self.joints.insert(id, (set, size));
         }
+        if owns {
+            self.owns.insert(id, set);
+        }
         self.buffers.insert(id, (buffer, usage));
         Ok(BufferId(id))
     }
 
     fn write_buffer(&mut self, buffer: BufferId, offset: u64, bytes: &[u8]) -> Result<()> {
         let id = buffer.0;
-        let Some((buffer, BufferUse::Rows | BufferUse::Joints)) = self.buffers.get(&buffer.0) else {
+        let Some((buffer, BufferUse::Rows | BufferUse::Joints | BufferUse::Own)) = self.buffers.get(&buffer.0) else {
             return Err(Error::Invalid("not a buffer that is rewritten"));
         };
         let size = u64::try_from(bytes.len()).map_err(|_| Error::Invalid("write size"))?;
@@ -1482,6 +1540,10 @@ impl Device for Vulkan {
             // SAFETY: the set came from this pool, which frees single sets,
             // and no pass is outstanding to read it.
             let _ = unsafe { self.device.free_descriptor_sets(self.joints_sets, &[set]) };
+        }
+        if let Some(set) = self.owns.remove(&buffer.0) {
+            // SAFETY: as for a joints set, from the pool of own sets.
+            let _ = unsafe { self.device.free_descriptor_sets(self.own_sets, &[set]) };
         }
         if let Some((buffer, _)) = self.buffers.remove(&buffer.0) {
             self.release(buffer);
@@ -1517,10 +1579,13 @@ impl Device for Vulkan {
         if desc.show && (desc.rows || desc.skin.is_some() || desc.blend.is_some()) {
             return Err(Error::Invalid("a show pipeline takes no rows, skin or blend"));
         }
+        if desc.own && (desc.fragment.is_none() || desc.rows || desc.skin.is_some() || desc.blend.is_some() || desc.show) {
+            return Err(Error::Invalid("a surface stage's pipeline is a plain scene pipeline"));
+        }
         if desc.show && self.show_pass == vk::RenderPass::null() {
             return Err(Error::Unsupported("sampling the colour target"));
         }
-        let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout];
+        let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout, self.own_layout];
         let shadow = desc.fragment.is_none();
         let device = &self.device;
         // SAFETY: the device is live, each create-info and the arrays it
@@ -1713,6 +1778,7 @@ impl Device for Vulkan {
                         shadow,
                         rows: desc.rows,
                         skin: desc.skin.is_some(),
+                        own: desc.own,
                         show: desc.show,
                     },
                 );
@@ -1903,6 +1969,11 @@ impl Vulkan {
             (true, Some(joints)) if self.joints.contains_key(&joints.0) => {}
             _ => return Err(Error::Invalid("joints for a pipeline that skins none, or none for one that does")),
         }
+        match (pipeline.own, draw.own) {
+            (false, None) => {}
+            (true, Some(own)) if self.owns.contains_key(&own.0) => {}
+            _ => return Err(Error::Invalid("own numbers for a pipeline that reads none, or none for one that does")),
+        }
         self.check_buffers(draw, pipeline.constants)
     }
 
@@ -1955,6 +2026,8 @@ impl Drop for Vulkan {
             }
             self.device.destroy_descriptor_pool(self.joints_sets, None);
             self.device.destroy_descriptor_set_layout(self.joints_layout, None);
+            self.device.destroy_descriptor_pool(self.own_sets, None);
+            self.device.destroy_descriptor_set_layout(self.own_layout, None);
             self.device.destroy_sampler(self.texture_sampler, None);
             self.device.destroy_sampler(self.show_sampler, None);
             self.device.destroy_descriptor_pool(self.texture_sets, None);

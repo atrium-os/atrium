@@ -79,6 +79,7 @@ impl Rig {
                 skin: None,
                 blend,
                 show,
+                own: false,
             })
         };
         let scene = pipeline("scene.vert", Some("scene.frag"), 128, false, None, false).unwrap();
@@ -111,7 +112,7 @@ impl Rig {
     }
 
     fn draw(&self, mesh: (BufferId, BufferId), count: u32, constants: Vec<u8>, pipeline: Option<PipelineId>, rows: Option<Rows>) -> Draw {
-        Draw { vertices: mesh.0, indices: mesh.1, index_count: count, constants, texture: None, pipeline, rows, joints: None }
+        Draw { vertices: mesh.0, indices: mesh.1, index_count: count, constants, texture: None, pipeline, rows, joints: None, own: None }
     }
 
     /// The wall, a square of side 1 at height -0.5 over the middle, then

@@ -384,6 +384,7 @@ fn take(s: &Snapshot) -> Snapshot {
                 texture: g.texture.clone(),
                 batch: g.batch,
                 pose: g.pose.clone(),
+                stage: g.stage.clone(),
             })
             .collect(),
         camera: s.camera.clone(),
@@ -1308,4 +1309,90 @@ fn a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages() 
     let shown = renderer.render(snapshot).unwrap();
     let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
+}
+
+/// The cooker's toon ramp (`ludus-cook/fixtures/toon.surface.glsl`),
+/// written again: what the stage is checked against.
+fn toon(given: &fresco_3d::SurfaceInputs, own: &[f32; 16]) -> [f32; 3] {
+    let brightness = given.light[0] * 0.2126 + given.light[1] * 0.7152 + given.light[2] * 0.0722;
+    let steps = own[0].max(1.0);
+    let level = (brightness / own[1] * steps).floor().min(steps) / steps;
+    std::array::from_fn(|k| given.base[k] * (own[4 + k] * (1.0 - level) + own[1] * level))
+}
+
+fn toon_ball(own: [f32; 16]) -> Snapshot {
+    let bytes = std::fs::read(common::shaders().join("toon.surface.spv"))
+        .unwrap_or_else(|e| panic!("toon.surface.spv: {e}; run `sh ludus-render/shaders/build.sh`"));
+    let stage = Arc::new(fresco_3d::Stage::from_bytes(&bytes, [7; 32]).expect("the toon ramp is admitted"));
+    let (wall, ball) = (grid(8, |_, _| 0.0), sphere(24, 48));
+    let mut drawn = placed(&ball, 0.8, Some([[0.7, 0., 0., 0.2], [0., 0.7, 0., 0.], [0., 0., 0.7, 0.4]]));
+    drawn.stage = Some(fresco_3d::Staged { stage, own });
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![placed(&wall, 0.7, Some([[2.4, 0., 0., 0.], [0., 1.4, 0., 0.], [0., 0., 1., -1.]])), drawn],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
+        sun: Some(sun([0.5, 0.7, 0.6])),
+        emitters: Vec::new(),
+    }
+}
+
+#[test]
+fn a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again() {
+    let _alone = common::alone();
+    // Three steps up to a light of 1.2, from a dark violet.
+    let mut own = [0.0f32; 16];
+    own[..2].copy_from_slice(&[3.0, 1.2]);
+    own[4..7].copy_from_slice(&[0.15, 0.1, 0.3]);
+    let snapshot = toon_ball(own);
+    let mut renderer = renderer();
+    let frame = renderer.render(&snapshot).unwrap();
+    let differing = |frame: &Frame, snapshot: &Snapshot| {
+        let reference = fresco_3d::shaded_as(snapshot, WIDTH, HEIGHT, &|staged, given| toon(given, &staged.own)).unwrap();
+        let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+        let (mut ball, mut wrong, mut levels) = (0, 0, std::collections::BTreeSet::new());
+        for i in 0..reference.len() {
+            if seen[i].map(|s| s.0) != Some(1) || frame.visibility[i].map(|s| s.0) != Some(1) {
+                continue;
+            }
+            ball += 1;
+            levels.insert((reference[i][0] * 1000.0) as u32);
+            wrong += usize::from((0..3).any(|c| (frame.colour[i][c] - reference[i][c]).abs() > 0.02));
+        }
+        (ball, wrong, levels.len())
+    };
+    let (ball, wrong, levels) = differing(&frame, &snapshot);
+    common::say(&format!("toon ball: {ball} px of the ball compared, {levels} levels, {wrong} differ"));
+    // The ball is a real part of the picture in several flat steps, and
+    // the device ran the stage as it is written.
+    assert!(ball > 40_000 && (3..=4).contains(&levels), "{ball} px, {levels} levels");
+    assert!(wrong as f64 <= 0.002 * ball as f64, "{wrong} of {ball} pixels differ");
+    // It is not the ball the system's own stage draws: that one differs.
+    let plain = Snapshot {
+        geometry: take(&snapshot).geometry.into_iter().map(|g| GeometrySurface { stage: None, ..g }).collect(),
+        ..take(&snapshot)
+    };
+    let unstaged = renderer.render(&plain).unwrap();
+    assert!(differing(&unstaged, &snapshot).1 > ball / 2, "the stage made no difference");
+    // The wall behind is the system's still: with the ball's shadow on
+    // it, and the same to the last bit whichever stage draws the ball.
+    let (compared, wrong, shadowed) = lighting(&unstaged, &plain);
+    assert!(shadowed > 1000 && wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared}, {shadowed} shadowed");
+    let wall: Vec<usize> = (0..frame.colour.len()).filter(|&i| frame.visibility[i].map(|s| s.0) == Some(0)).collect();
+    assert!(wall.len() > 200_000, "{} px of wall", wall.len());
+    assert!(wall.iter().all(|&i| frame.colour[i] == unstaged.colour[i]), "the stage changed the wall");
+
+    // The same frame again sends nothing; other numbers send sixteen
+    // floats and no stage, and are the picture of those numbers.
+    renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.render(&snapshot).unwrap().uploaded_bytes, 0);
+    own[0] = 5.0;
+    own[4..7].copy_from_slice(&[0.4, 0.0, 0.0]);
+    let mut other = take(&snapshot);
+    other.geometry[1].stage.as_mut().unwrap().own = own;
+    let frame = renderer.render(&other).unwrap();
+    assert_eq!(frame.uploaded_bytes, 64);
+    let (ball, wrong, levels) = differing(&frame, &other);
+    assert!((5..=6).contains(&levels) && wrong as f64 <= 0.002 * ball as f64, "{levels} levels, {wrong} of {ball} differ");
+    assert!(differing(&frame, &snapshot).1 > ball / 4, "other numbers made no difference");
 }

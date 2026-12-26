@@ -48,7 +48,13 @@ pub enum BufferUse {
     /// that take a mesh position (p, 1) to where that joint puts it.
     /// Rewritten in place, as rows are.
     Joints,
+    /// A surface stage's own numbers for one material: [`OWN_BYTES`], read
+    /// by a pipeline made with [`PipelineDesc::own`]. Rewritten in place.
+    Own,
 }
+
+/// Sixteen floats.
+pub const OWN_BYTES: u32 = 64;
 
 pub const JOINT_BYTES: u32 = 48;
 /// The most joints one draw is skinned by.
@@ -114,6 +120,12 @@ pub struct PipelineDesc<'a> {
     /// one output is the bytes shown. It reads no frame constants, takes
     /// no rows, skin or blend, and a backend may not have one.
     pub show: bool,
+    /// A scene pipeline whose fragment stage is a game's own surface stage:
+    /// it reads the draw's own numbers as `vec4[4]` in the uniform block
+    /// at set 3, binding 0. Every draw with this pipeline names an own
+    /// buffer, and the pipeline takes no rows, skin or blend and shows
+    /// nothing.
+    pub own: bool,
 }
 
 /// How a blending pipeline's colour joins the colour already drawn.
@@ -153,6 +165,8 @@ pub struct Draw {
     /// for one that does not. A joint number past the buffer's joints
     /// reads zeros.
     pub joints: Option<BufferId>,
+    /// The own numbers a surface stage's pipeline reads for this draw.
+    pub own: Option<BufferId>,
 }
 
 pub struct Pass<'a> {
