@@ -758,8 +758,15 @@ impl RenderPassBuilder {
         self.g.reg(r::SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
         self.g.reg(
             r::DB_SHADER_CONTROL,
-            // Z_EXPORT_ENABLE, Z_ORDER, KILL_ENABLE.
-            u32::from(s.ps_writes_depth) | s.z_order() << 4 | u32::from(s.ps_uses_kill) << 6,
+            // Z_EXPORT_ENABLE, Z_ORDER, KILL_ENABLE; a shader that writes
+            // memory runs even where the hierarchical test fails or it
+            // exports nothing (EXEC_ON_HIER_FAIL, EXEC_ON_NOOP), as radv
+            // sets them: else a pixel shader with no colour target written
+            // and no depth export is never run.
+            u32::from(s.ps_writes_depth)
+                | s.z_order() << 4
+                | u32::from(s.ps_uses_kill) << 6
+                | u32::from(s.ps_writes_memory) * (1 << 9 | 1 << 10),
         );
 
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
@@ -1384,6 +1391,17 @@ mod tests {
         assert_eq!(m.z_order(), 1);
         // Z_EXPORT_ENABLE and LATE_Z: the test must see the shader's depth.
         assert_eq!(regs[&r::DB_SHADER_CONTROL] & 0x31, 0x01);
+        assert_eq!(regs[&r::DB_SHADER_CONTROL] & (3 << 9), 0, "no memory write: no EXEC_ON_*");
+        // A memory write: EXEC_ON_HIER_FAIL and EXEC_ON_NOOP.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&p).unwrap();
+        let mut mw = pipeline();
+        mw.ps_writes_memory = true;
+        b.set_pipeline(&mw).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::DB_SHADER_CONTROL] & (3 << 9 | 3 << 4), 3 << 9, "EXEC_ON_HIER_FAIL, EXEC_ON_NOOP, LATE_Z");
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true);
         b.begin_render_pass(&p).unwrap();
