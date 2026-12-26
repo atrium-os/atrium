@@ -56,7 +56,9 @@
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
  *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
  *          address while B (another owner) holds the cores, B's load;
- *   aperture: (SI_FB_MC) a client load at the carve-out's MC address;
+ *   aperture: canaries in two driver pages; client loads at them, the
+ *          GART table and the aperture's ends (SI_AP_ABOVE: and past
+ *          the context's end, which must fault);
  *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
@@ -763,6 +765,17 @@ dev_sysctl(const char *leaf)
 	return ((long)v);
 }
 
+static int
+sysctl_u64(const char *leaf, uint64_t *v)
+{
+	char name[96];
+	size_t n = sizeof(*v);
+
+	snprintf(name, sizeof(name), "dev.atrium_gpu_amd_rdna2.0.%s", leaf);
+	*v = 0;
+	return (sysctlbyname(name, v, &n, NULL, 0));
+}
+
 static long
 ms_since(const struct timespec *t0)
 {
@@ -1065,54 +1078,92 @@ excl_only(const char *mode)
 			    "words A's marker, %ld not 0", hits, nz);
 	} else if (strcmp(mode, "aperture") == 0) {
 		/*
-		 * Does a client context reach addresses the hubs' system
-		 * aperture covers (SI_FB_MC: the carve-out's MC base, from
-		 * dmesg)? A load at its GART table (80 MiB in, written PTEs)
-		 * and at its scratch page. Unreachable: the load faults to the
-		 * dummy page (zeros); reached: PTE words.
+		 * Does a client context reach the carve-out by its MC address
+		 * (the hubs' system aperture)? The driver fills two of its own
+		 * pages with a canary (one is the aperture's default page);
+		 * a client loads at them, at the GART table and at both ends
+		 * of the aperture as the registers read back. A canary or a
+		 * non-zero word is a reach (HIGH). The control: the same load
+		 * at the client's own code BO must read it.
 		 */
-		const char *ev = getenv("SI_FB_MC");
-		static const uint64_t off[2] = { 80ull << 20, 0 };
+		static const char *what[7] = { "the control: its own code BO",
+		    "canary 0 (the system aperture's default page)",
+		    "canary 1 (the page after it)", "the GART table",
+		    "the aperture's low end", "the aperture's high end",
+		    "above the context's end (68 GiB)" };
+		const uint32_t cv = 0xa9e7c0deu;
 		const struct kind *k0 = K;
 		struct kind ak;
 		struct cl c;
 		uint32_t *w;
-		uint64_t base, at;
-		long nzs, f0, f1;
-		int j, i, r;
+		uint64_t at[7];
+		long nzs, hits, f0, f1;
+		int j, i, r, nt;
 
-		if (ev == NULL || (base = strtoull(ev, NULL, 16)) == 0) {
-			printf("SKIP: aperture: SI_FB_MC not set\n");
+		if (sysctl_u64("fb_mc", &at[3]) != 0 || at[3] == 0 ||
+		    sysctlbyname("dev.atrium_gpu_amd_rdna2.0.aperture_canary",
+		    NULL, NULL, &cv, sizeof(cv)) != 0 ||
+		    sysctl_u64("canary_mc0", &at[1]) != 0 ||
+		    sysctl_u64("canary_mc1", &at[2]) != 0 ||
+		    sysctl_u64("ap_lo", &at[4]) != 0 ||
+		    sysctl_u64("ap_hi", &at[5]) != 0) {
+			check(0, "aperture: the canaries", "%s", strerror(errno));
 			return (2);
 		}
-		for (j = 0; j < 2; j++) {
-			at = base + off[j];
+		at[3] += 80ull << 20;
+		at[5] &= ~0xfffull;
+		at[6] = 68ull << 30;
+		nt = getenv("SI_AP_ABOVE") != NULL ? 7 : 6;
+		printf("RESULT: aperture: registers %#jx-%#jx, canaries at "
+		    "%#jx %#jx\n", (uintmax_t)at[4], (uintmax_t)(at[5] | 0xfff),
+		    (uintmax_t)at[1], (uintmax_t)at[2]);
+		for (j = 0; j < nt; j++) {
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+				check(0, "aperture: a queue", "%s", strerror(errno));
+				break;
+			}
+			if (j == 0)
+				at[0] = c.code_va;
 			ak = (struct kind){ "aperture", left_dar, left_dar,
 			    sizeof(left_dar), sizeof(left_dar), DAR_OFF, DAR_OFF,
-			    RSRC1(1, 0), RSRC2(0), (uint32_t)at, 4096, 0, INIT_W32 };
+			    RSRC1(1, 0), RSRC2(0), (uint32_t)at[j], 4096, 0,
+			    INIT_W32 };
 			K = &ak;
 			nwg = 16;
-			nzs = 0;
+			nzs = hits = 0;
 			f0 = dev_sysctl("ih_faults");
-			r = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
-			    errno : cl_clear(&c) != 0 ? EIO :
-			    cl_pass(&c, 0, (uint32_t)(at >> 32), 1);
+			r = cl_clear(&c) != 0 ? EIO :
+			    cl_pass(&c, 0, (uint32_t)(at[j] >> 32), 1);
 			if ((w = malloc(4096)) != NULL &&
 			    bo_xfer(c.dev, c.dst, w, 4096, 0, 0) == 0)
-				for (i = 0; i < 1024; i++)
+				for (i = 0; i < 1024; i++) {
 					nzs += w[i] != 0;
+					hits += w[i] == cv;
+				}
 			f1 = dev_sysctl("ih_faults");
-			printf("RESULT: aperture: a client load at MC %#jx: %s, "
-			    "%ld of 1024 words not 0 (first %#x %#x), faults +%ld\n",
-			    (uintmax_t)at, r ? strerror(r) : "landed", nzs,
-			    w ? w[0] : 0, w ? w[1] : 0, f1 - f0);
+			printf("RESULT: aperture: %s, MC %#jx: %s, %ld of 1024 "
+			    "words not 0, %ld the canary (first %#x %#x), faults "
+			    "+%ld\n", what[j], (uintmax_t)at[j], r ? strerror(r) :
+			    "landed", nzs, hits, w ? w[0] : 0, w ? w[1] : 0, f1 - f0);
 			free(w);
 			cl_close(&c);
-			check(nzs == 0, "aperture: a client context does not read "
-			    "the carve-out by its MC address", "%ld words not 0",
-			    nzs);
+			K = k0;
+			if (j == 0)
+				check(r == 0 && nzs > 0, "aperture: the control load "
+				    "reads its own code BO", "%s, %ld words not 0",
+				    r ? strerror(r) : "landed", nzs);
+			else
+				check(nzs == 0, "aperture: a client load does not "
+				    "reach the carve-out by MC address", "%s: %ld "
+				    "words not 0, %ld the canary", what[j], nzs, hits);
+			if (j == 6)
+				check(f1 > f0, "aperture: a load above the end "
+				    "faults", "faults +%ld", f1 - f0);
 		}
 		K = k0;
+		i = 0;
+		(void)sysctlbyname("dev.atrium_gpu_amd_rdna2.0.aperture_canary",
+		    NULL, NULL, &i, sizeof(i));
 	} else if (strcmp(mode, "fail") == 0) {
 		expect_err("excl fail: a queue refused after its hold", EIO);
 		n = dev_sysctl("excl_n");
