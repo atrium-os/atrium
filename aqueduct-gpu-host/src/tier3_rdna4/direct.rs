@@ -1448,6 +1448,13 @@ mod hw {
             self.htile.as_ref().map(|h| h.va)
         }
 
+        /// A layered gfx1036 tiled colour image (`SW_64KB_R_X`), whose views
+        /// name their layers. Depth (`SW_64KB_Z_X`) and GFX12 images keep a
+        /// layer as its own surface.
+        fn layers_named(&self) -> bool {
+            self.sw_mode == atrium_rdna4_cmd::descriptors::SW_MODE_GFX10_64KB_R_X && self.array_layers > 1
+        }
+
         /// How a descriptor or colour target reaches `layer` of this image:
         /// `(va, base_array_layer, array_layers, bytes)`. A layered tiled
         /// image is addressed from its base with the layer named, since the
@@ -1457,7 +1464,7 @@ mod hw {
             if layer >= self.array_layers.max(1) {
                 return Err(format!("layer {layer} is past the image's {} layers", self.array_layers));
             }
-            if self.tiled_64kb && self.array_layers > 1 {
+            if self.layers_named() {
                 return Ok((self.gpu_va(), layer, self.array_layers, self.layout.total_bytes));
             }
             let off = u64::from(layer)
@@ -4298,7 +4305,7 @@ mod hw {
                     kind,
                     DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
                 );
-                let (va, view_type, array_layers, base_array_layer, slice_bytes) = if t.tiled_64kb && t.array_layers > 1 {
+                let (va, view_type, array_layers, base_array_layer, slice_bytes) = if t.layers_named() {
                     // A layered tiled image: its base, the view's layers
                     // named (BASE_ARRAY to the last layer), as radv makes
                     // them; the swizzle XORs the slice into the address.
@@ -6142,7 +6149,7 @@ mod hw {
                     };
                     let layer = rp.layer()?;
                     let mip = rp.base_mip;
-                    let (att_va, att_w, att_h, mip_pitch) = if t.tiled_64kb && (t.mip_levels > 1 || t.array_layers > 1) {
+                    let (att_va, att_w, att_h, mip_pitch) = if t.tiled_64kb && (t.mip_levels > 1 || t.layers_named()) {
                         // A tiled image's mips and layers: the CB takes the
                         // image's address, mip 0's extent and the counts,
                         // and places the level and layer itself. SLICE_MAX is
@@ -6216,8 +6223,8 @@ mod hw {
                         dcc: t.dcc,
                         mip_level: if t.tiled_64kb { mip } else { 0 },
                         mip_levels: if t.tiled_64kb { t.mip_levels.max(1) } else { 1 },
-                        layer: if t.tiled_64kb && t.array_layers > 1 { layer } else { 0 },
-                        layers: if t.tiled_64kb { t.array_layers.max(1) } else { 1 },
+                        layer: if t.layers_named() { layer } else { 0 },
+                        layers: if t.layers_named() { t.array_layers } else { 1 },
                     });
                 }
                 let depth_att = if let Some(did) = rp.depth_id {
@@ -9413,7 +9420,9 @@ mod hw {
                             }
                             _ => None,
                         };
-                        if tiled_64kb && (mip_levels > 1 || array_layers > 1) {
+                        // (gfx1036 tiles colour SW_64KB_R_X only, so a
+                        // layered one there names its layers.)
+                        if tiled_64kb && (mip_levels > 1 || (array_layers > 1 && target::is_gfx10())) {
                             // A tiled image's mips and layers are placed by
                             // the hardware: each is cleared through its own
                             // view (a whole layer of one mip by a fill).
@@ -10660,7 +10669,7 @@ mod hw {
                                         .ok_or("ResolveImage dst mip bytes overflow")?;
                                     (mip_va, mip_w, mip_h, mip_pitch, 0u32, 0u32, 1u32, mip_bytes)
                                 } else {
-                                    if t.tiled_64kb && t.array_layers > 1 {
+                                    if t.layers_named() {
                                         return Err("ResolveImage into a layered tiled image is not implemented".into());
                                     }
                                     let layer_off = u64::from(dst_layer)
