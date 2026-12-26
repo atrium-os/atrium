@@ -31,6 +31,9 @@ fn shown_channel(linear: f32) -> f32 {
 }
 /// The longest side of a texture, matching the scene contract.
 const MAX_TEXTURE_SIDE: u32 = 4096;
+// `levelled` in `shaders/scene.frag` names no level past the twelfth,
+// the last of an image this long: a longer side needs that bound raised.
+const _: () = assert!(MAX_TEXTURE_SIDE == 1 << 12 && fresco_3d::MAX_TEXTURE_SIDE <= MAX_TEXTURE_SIDE);
 /// How many textures may exist at once.
 const MAX_TEXTURES: u32 = 1024;
 /// The most bytes of texels a device holds, every level of every texture
