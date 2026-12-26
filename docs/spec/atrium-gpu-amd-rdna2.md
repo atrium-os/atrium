@@ -1968,6 +1968,11 @@ them written back over its own data. The kernel keeps clients apart:
 - `kenv hw.atrium_rdna2.inject=0x40` (`RDNA2_INJECT_NO_CACHE`, set at boot,
   root-only) drops all of this and withholds `FEAT_CACHE_ISOLATED`. It is
   the negative control for `tests/si_cache.c`.
+- `kenv hw.atrium_rdna2.inject=0x80` (`RDNA2_INJECT_VM_UC`, read at attach,
+  root-only) maps every client page MTYPE UC instead of NC, so GL2 keeps
+  none of them. It is a diagnostic, to tell a stale GL2 line from other
+  faults. UC made the depth test non-deterministic on gfx1036, so depth
+  results under it say nothing.
 
 `FEAT_CACHE_ISOLATED` means that the kernel does amdgpu's cache upkeep
 (the per-IB acquire, a write-back and invalidate before freed pages are
