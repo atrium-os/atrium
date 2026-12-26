@@ -224,6 +224,12 @@ fn run() -> Result<(), String> {
         if !handed {
             args.extend(["--saves".into(), "home".into(), "--sound".into(), "system".into()]);
         }
+        // A bundle that carries `crates` drops that many beside the course.
+        match std::fs::read_to_string(bundle.join("crates")) {
+            Ok(text) => args.extend(["--crates".into(), text.trim().to_string()]),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("crates: {e}")),
+        }
         let autoplay = bundle.join("autoplay");
         if autoplay.exists() {
             let text = String::from_utf8(read(&autoplay)?).map_err(|_| "autoplay is not text".to_string())?;
