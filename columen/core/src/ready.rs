@@ -38,7 +38,7 @@ impl<M: Mem> Kernel<M> {
         self.cores.is_some()
     }
 
-    fn bit(core: u32) -> Result<u64, Fault> {
+    pub(crate) fn bit(core: u32) -> Result<u64, Fault> {
         1u64.checked_shl(core)
             .ok_or(Fault::BadAddress(u64::from(core)))
     }

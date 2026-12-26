@@ -192,6 +192,10 @@ impl<M: Mem> Kernel<M> {
         if !t.is_started(&self.mem)? {
             t.set_answer(&mut self.mem, None)?;
             t.set_message(&mut self.mem, None)?;
+            // Nor is it told, with a later answer, of what the
+            // program it was had yet to hear (review finding
+            // C-IPC-6).
+            t.set_kept(&mut self.mem, false)?;
         }
         Ok(())
     }
@@ -573,6 +577,14 @@ mod tests {
         w.k.suspend(thread).unwrap();
         w.k.read_registers(&mut Any, thread, &mut out).unwrap();
         assert_eq!(out, [1, 2]);
+        // What the program it was had yet to be told with its next
+        // answer goes with the owner's write: the program it is made
+        // into is told nothing of it (review finding C-IPC-6).
+        let t = w.object(THREAD);
+        w.k.say_kept(t, true).unwrap();
+        w.k.read_registers(&mut Any, thread, &mut out).unwrap();
+        assert!(w.k.kept_of(t).unwrap());
         w.k.write_registers(&mut Any, thread, &[3, 4]).unwrap();
+        assert!(!w.k.kept_of(t).unwrap());
     }
 }

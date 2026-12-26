@@ -1,0 +1,12 @@
+LUDUS_GATE big-play 1920x1080: exit 0, 28 lines
+LUDUS_GATE big-play scene 1798262800104298696 on atrium-vk-icd (amd:4150)
+LUDUS_GATE big-play frame-us 503 47626 50203 52754 91037
+LUDUS_GATE big-play draw-us 503 36357 38527 40499 66156
+LUDUS_GATE big-play show-us 503 11217 12253 13669 24880
+LUDUS_GATE big-play presented 503
+LUDUS_GATE big-play shown 601
+LUDUS_GATE big-play ludus-worker: hand-over-us frames 502 copy 1119 p10 1041 p90 1296 write 5092 p10 4765 p90 10324 wait 4912 p10 45 p90 5250
+LUDUS_GATE big-play ludus-worker: shadow-map side 4096 drawn 404 kept 99
+LUDUS_GATE big-play ludus-worker: shown-frame R8G8B8A8_UNORM (sRGB-encoded by the shader) 1920x1080, 8294400 bytes read a frame
+LUDUS_GATE big-play ludus-worker: parts-us shadow 404 median 1711 p10 1646 p90 1796 scene 503 median 4539 p10 4467 p90 4637 copy 503 median 2170 p10 2082 p90 2403 read 503 median 28055 p10 27149 p90 29276
+ludus-jails: 52 ok, 0 failed

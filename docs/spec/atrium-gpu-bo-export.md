@@ -138,6 +138,94 @@ One export mechanism with two uses:
   metadata to an image bound there. A tiled image's swizzle, or HTILE and DCC
   state, the executor must trust, is never in memory the app can write.
 
+#### 3.2.1 As built, step 1 (main): the memory object
+
+- With `ATRIUM_VK_DIRECT_MAP=1` in the executor's environment (off by
+  default), `OP_GPU_MEMORY_CREATE` of `MemoryUsage::Staging` memory (the
+  host-visible type) gives the region one exportable BO of its own
+  (`memory_region_created`): never a slab tier, so no query pool, ring or
+  descriptor ever shares a page with it.
+- The BO is a shared backing that the region holds one reference on. Every
+  buffer bound to the region aliases it at its offset (`BufferBacking::Shared`)
+  and adds one; `memory_region_destroyed` and each buffer's destroy drop one,
+  and the BO goes with the last.
+- These buffers start GPU-touched, so they never get a shadow, and
+  `CopyBuffer`'s and the fast AS build's shadow reads skip them.
+- No exportable BO without `FEAT_CACHE_ISOLATED`, and none when the module
+  refuses the flag: the memory then works as before, and the executor says so
+  once on stderr.
+- Images never share a region with buffers (the session refuses it), so the
+  region's BO holds buffers only.
+
+#### 3.2.2 As built, step 2 (branch `rdna2-direct-map`, for review): the map fd
+
+- `OP_GPU_MEMORY_MAP_FD` (0x0102) asks for a region's map fd. The session
+  answers `Result<MemoryMapFdResponse, String>`, an `Ok` carrying exactly one
+  fd (`send_message_with_fds`), and refuses:
+  - memory not in the session;
+  - a second request for one region (one fd per region per session);
+  - memory that holds an image;
+  - a backend with no BO of its own for the region (`Ok(None)` from
+    `memory_region_map_fd`), or a map smaller than the memory.
+- Once the fd is out, an image create on that memory is refused, so the
+  client's mapping always shows the buffers' own bytes.
+- The client (`GpuClient::memory_map_fd`) drops fds that came with earlier
+  messages, takes exactly one with an `Ok` for the region it asked about, and
+  otherwise reports "no direct mapping".
+- The ICD, with `ATRIUM_VK_DIRECT_MAP=1` too, asks on the first
+  `vkMapMemory` of a host-visible allocation (mapping state `Fresh` only: an
+  allocation already on the copy path stays there), mmaps the fd read and
+  write, and returns pointers into it from then on. Unmap only changes state;
+  free munmaps. The push on unmap and submit, the pull on map and invalidate,
+  and the seed of a late-bound buffer all skip such memory. Any refusal or
+  failure leaves the copy path, logged once per process.
+- `HOST_COHERENT` stays: `si_map_speed` found both directions clean with no
+  flush (run 2026-12-26 04:29Z).
+- A jailed process gets no environment, so its bundle switches the direct
+  map on by holding the file `direct-map` at its root (beside `bin/`): the
+  app's bundle for the driver, `org.atrium.aqueduct.gpu-direct` for the
+  executor. Both must; either alone keeps the copy path.
+  `ATRIUM_VK_DIRECT_MAP=0` turns it off even where the file is. The ludus
+  gate puts the file in both with `LUDUS_GATE_DIRECT_MAP=1`
+  (`LUDUS_DIRECT_MAP=1` from `cloud-vm.sh test ludus-igpu`). The
+  `gpu-client` system call class allows `BO_EXPORT_MAP` (0xc0104160), an
+  ioctl on the client's own buffer that hands a map fd of that buffer and
+  nothing else.
+- A map fd keeps no pages of its own, so passing one elsewhere pins nothing
+  past its owner (rdna2 module c14c7738):
+  - it reaches the pages through the BO fd's lease, which that fd empties when
+    it closes; a map fd mmapped after that gets `ENXIO`;
+  - only a process in the jail the BO is accounted to may mmap it (`EPERM`
+    elsewhere; a jail-less mint's map fd maps only outside every jail);
+  - a mapping keeps the pages and their charge until munmap, and dies with
+    its process, which dies before its jail.
+  - a BO fd maps only in the jail of the process that made it (`EPERM`
+    elsewhere), so a passed BO fd can't bring the pinning back either;
+  - no lock is held in the VM code or while the last reference to the pages
+    goes (that may wait on a GL2 flush).
+  `tests/si_export.c` checks the three refusals (the BO fd one from a child in a jail of its own). The app's root is its bundle under
+  a writable overlay, so an app can plant `direct-map` for itself; the
+  executor's one-shot jail has a fresh tmpfs upper that only the executor
+  writes, so its switch is its bundle's.
+- Both sides say once on stderr when the direct path is taken (the ICD:
+  "direct map on"; the executor: "a map fd went to a client"), and once when
+  they fall back, so a run with the switch on can prove it did not test the
+  copy path.
+- One map attempt at a time in a process: two threads racing to map one
+  memory end with one mapping and one map fd, and the loser is refused
+  (`tests/direct_map.rs`, which fails 7 runs in 10 without the lock).
+- **Gaps.**
+  - Mapping memory and then binding an image to it is refused
+    (`VK_ERROR_OUT_OF_DEVICE_MEMORY`, logged by name), though Vulkan allows
+    linear images in host-visible memory. Binding first and mapping after
+    falls back to the copy path cleanly.
+  - A BVH whose storage is in directly mapped memory can be changed by the app
+    after it is built. That is no worse than what buffer device address already
+    allows inside the client's own VM. The refit copies the BVH once and parses
+    the copy with every offset and range checked against the header's size,
+    and the header's size against the copy (`atrium-rdna4-rt`
+    `validate_header_for_refit`, `walk_and_refit_boxes`).
+
 ### 3.3 Shared surface (use 2)
 
 - The app's surface image is an exportable BO, and the surface message carries

@@ -800,7 +800,7 @@ mod hw {
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
-        vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled,
+        vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled, direct_map_enabled,
         wave29_opt_enabled, wave30_mdi_opt_enabled,
         AccelDescSource, BlasLookupInfo, BoundDescriptors, BufferSlabTier, DirectImageKind,
         mask_unused_depth_stencil, DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo,
@@ -1424,6 +1424,14 @@ mod hw {
     }
 
     impl DirectTarget {
+        /// The extent of `mip` (each side shifted down, at least 1).
+        fn mip_extent(&self, mip: u32) -> Result<(u32, u32), String> {
+            usize::try_from(mip)
+                .ok()
+                .and_then(|m| self.layout.mip_extents.get(m).copied())
+                .ok_or_else(|| format!("mip {mip} is past the image's {} mips", self.layout.mip_extents.len()))
+        }
+
         fn htile_va(&self) -> Option<u64> {
             self.htile.as_ref().map(|h| h.va)
         }
@@ -1603,6 +1611,12 @@ mod hw {
         /// HTILE allocations reported so far (`HTILE_LOG_MAX`).
         htile_logged: u32,
         region_buffers: HashMap<ResourceId, Vec<(ResourceId, u64, u64)>>,
+        /// Direct-map memory (`ATRIUM_VK_DIRECT_MAP=1`): a host-visible
+        /// region's own exportable BO, as a shared backing (its key) that the
+        /// region holds one reference on, and the region's size. Every buffer
+        /// bound to the region aliases it; none is placed in a slab or gets a
+        /// shadow, since the app's CPU writes would bypass both.
+        direct_regions: HashMap<ResourceId, (u64, u64)>,
         targets: HashMap<ResourceId, DirectTarget>,
         shared_target_bos: HashMap<(ResourceId, u64), Weak<Mutex<TargetBoStorage>>>,
         image_views: HashMap<ResourceId, ImageViewRecord>,
@@ -1657,6 +1671,7 @@ mod hw {
             self.buffers.clear();
             self.shared_buffer_backings.clear();
             self.region_buffers.clear();
+            self.direct_regions.clear();
             self.targets.clear();
             self.shared_target_bos.clear();
             self.image_views.clear();
@@ -1719,25 +1734,20 @@ mod hw {
 
     impl DirectState {
         /// An attachment id as the client sent it: an image, or a view of
-        /// one. A view gives its image, its base layer and its layer count; a view of a mip
-        /// other than 0, or of a type that can't be drawn into, is refused
-        /// by name (the executor draws only into mip 0).
-        fn attachment_view(&self, raw: u32, role: &str) -> Result<(ResourceId, u32, Option<u32>), String> {
+        /// one. A view gives its image, its base layer, its layer count and
+        /// its mip; a view of a type that can't be drawn into, or of a depth
+        /// mip other than 0, is refused by name. A colour view of a mip above
+        /// 0 is drawn into that mip of a linear image.
+        fn attachment_view(&self, raw: u32, role: &str) -> Result<(ResourceId, u32, Option<u32>, u32), String> {
             let id = ResourceId(raw);
             let Some(v) = self.image_views.get(&id) else {
-                return Ok((id, 0, None));
+                return Ok((id, 0, None, 0));
             };
             if !matches!(
                 v.view_type,
                 WireImageViewType::Tex2D | WireImageViewType::Tex2DArray | WireImageViewType::Cube
             ) {
                 return Err(format!("{role} attachment view {raw} is not a 2D, 2D-array or cube view"));
-            }
-            if v.base_mip_level != 0 {
-                return Err(format!(
-                    "{role} attachment view {raw} starts at mip {}: drawing into a mip other than 0 is not supported",
-                    v.base_mip_level
-                ));
             }
             let t = self
                 .targets
@@ -1746,7 +1756,28 @@ mod hw {
             if v.base_array_layer.checked_add(v.layer_count).is_none_or(|e| e > t.array_layers.max(1)) {
                 return Err(format!("{role} attachment view {raw} layers past its image's"));
             }
-            Ok((v.image_id, v.base_array_layer, Some(v.layer_count)))
+            let mip = v.base_mip_level;
+            if mip != 0 {
+                if role != "colour" {
+                    return Err(format!(
+                        "{role} attachment view {raw} starts at mip {mip}: drawing into a depth mip other than 0 is not supported"
+                    ));
+                }
+                if mip >= t.mip_levels.max(1) {
+                    return Err(format!("{role} attachment view {raw} starts at mip {mip}, past its image's"));
+                }
+                if t.tiled_64kb {
+                    return Err(format!(
+                        "{role} attachment view {raw} starts at mip {mip} of a tiled image: only a linear image's mips are drawn into"
+                    ));
+                }
+                if !target::is_gfx10() {
+                    return Err(format!(
+                        "{role} attachment view {raw} starts at mip {mip}: drawing into a mip above 0 is done on gfx1036 only"
+                    ));
+                }
+            }
+            Ok((v.image_id, v.base_array_layer, Some(v.layer_count), mip))
         }
 
         /// An HTILE for a `width` x `height` depth image, every word
@@ -5022,11 +5053,18 @@ mod hw {
         height: u32,
         view_index: u32,
         multiview: bool,
-        /// The image layer the attachments' views start at (every attachment
-        /// of a pass must start at the same one), and the pass's own layer
-        /// count when the client sent it.
+        /// The image layer the colour attachments' views start at (every
+        /// colour attachment of a pass must start at the same one), and the
+        /// pass's own layer count when the client sent it.
         base_layer: u32,
         base_layer_set: bool,
+        /// The layer the depth attachment's view starts at, when one is
+        /// bound: it may differ from the colour attachments' (a cube face
+        /// drawn with a one-layer depth buffer).
+        depth_base_layer: Option<u32>,
+        /// The mip the attachments' views start at (one per pass; 0 for a
+        /// whole image).
+        base_mip: u32,
         pass_layers: Option<u32>,
         /// The fewest layers any attachment's view has (None: every
         /// attachment is a whole image).
@@ -5056,10 +5094,40 @@ mod hw {
                 .ok_or_else(|| "attachment layer overflows".to_string())
         }
 
-        /// Every attachment of a pass starts at one layer; a second one
-        /// starting elsewhere is refused (the executor offsets all
-        /// attachments of a pass by one layer).
-        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>) -> Result<(), String> {
+        /// The depth image layer this pass draws into now: the depth view's
+        /// base layer plus the view index.
+        fn depth_layer(&self) -> Result<u32, String> {
+            self.depth_base()
+                .checked_add(self.view_index)
+                .ok_or_else(|| "depth attachment layer overflows".to_string())
+        }
+
+        /// The depth attachment view's base layer (the colour one's for a
+        /// pass begun before the depth was bound, as before views could
+        /// differ).
+        fn depth_base(&self) -> u32 {
+            self.depth_base_layer.unwrap_or(self.base_layer)
+        }
+
+        /// Every colour attachment of a pass starts at one layer; a second
+        /// one starting elsewhere is refused (the executor offsets all
+        /// colour attachments of a pass by one layer). The depth attachment
+        /// keeps its own base layer. Every attachment starts at one mip.
+        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>, mip: u32, depth: bool) -> Result<(), String> {
+            if (self.base_layer_set || self.depth_base_layer.is_some()) && self.base_mip != mip {
+                return Err(format!(
+                    "attachments start at mips {} and {mip}: one mip per pass is supported",
+                    self.base_mip
+                ));
+            }
+            self.base_mip = mip;
+            if let Some(n) = view_layers {
+                self.view_layers = Some(self.view_layers.map_or(n, |m| m.min(n)));
+            }
+            if depth {
+                self.depth_base_layer = Some(base);
+                return Ok(());
+            }
             if self.base_layer_set && self.base_layer != base {
                 return Err(format!(
                     "attachments start at layers {} and {base}: one base layer per pass is supported",
@@ -5068,9 +5136,6 @@ mod hw {
             }
             self.base_layer = base;
             self.base_layer_set = true;
-            if let Some(n) = view_layers {
-                self.view_layers = Some(self.view_layers.map_or(n, |m| m.min(n)));
-            }
             Ok(())
         }
 
@@ -5136,6 +5201,7 @@ mod hw {
                 next_shared_backing_key: 1,
                 htile_logged: 0,
                 region_buffers: HashMap::new(),
+                direct_regions: HashMap::new(),
                 targets: HashMap::new(),
                 shared_target_bos: HashMap::new(),
                 image_views: HashMap::new(),
@@ -5335,6 +5401,7 @@ mod hw {
         fn can_use_fast_rb_clear(st: &DirectState, rp: &ActiveRenderPass) -> bool {
             if !gfx_fast_clear_enabled()
                 || rp.preserve
+                || rp.base_mip != 0
                 || rp.color_ids.len() != 1
                 || rp.multiview
                 || rp.sample_count > 1
@@ -5448,6 +5515,7 @@ mod hw {
                 || rp.pending_fast_clear
                 || rp.pending_mrt_fast_clear.is_some()
                 || rp.multiview
+                || rp.base_mip != 0
                 || rp.sample_count > 1
                 || !(2..=4).contains(&rp.color_ids.len())
                 || st.fast_clear_slot >= FAST_CLEAR_PUSH_SLOTS
@@ -5645,6 +5713,7 @@ mod hw {
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
             let fills_whole = |t: &DirectTarget| {
                 is_full_rect
+                    && rp.base_mip == 0
                     && t.width == rp.width
                     && t.height == rp.height
                     && (t.array_layers > 1 || t.mip_levels <= 1)
@@ -5705,10 +5774,10 @@ mod hw {
                                 .expect("rp_builder initialized")
                                 .dma_fill(bo_va, logical_bytes, word)
                                 .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
-                        } else if is_layered {
+                        } else if is_layered || rp.base_mip != 0 {
                             st.fill_target_subresource_rect_bytes(
                                 cid,
-                                0,
+                                rp.base_mip,
                                 clear_layer,
                                 cx,
                                 cy,
@@ -5735,7 +5804,7 @@ mod hw {
                         .ok_or("bound depth attachment does not have a depth format")?;
                     (fmt, t.array_layers.max(1), t.stencil_gpu_va().is_some())
                 };
-                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, rp.base_layer, rp.pass_layers, rp.view_layers, d_layers, rp.single_layer_clear)? {
+                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, rp.depth_base(), rp.pass_layers, rp.view_layers, d_layers, rp.single_layer_clear)? {
                     let (z_va, z_bytes, z_dcc, s_va_bytes, whole) = {
                         let t = st
                             .targets
@@ -6014,14 +6083,45 @@ mod hw {
                         }
                     };
                     let layer = rp.layer()?;
-                    let att_va = if layer != 0 && t.array_layers > 1 {
+                    let mip = rp.base_mip;
+                    let (att_va, att_w, att_h, mip_pitch) = if mip != 0 {
+                        // A linear image's mip: its own rows, at its own
+                        // offset, the level's extent as laid out (each side
+                        // shifted down, rounded up). The gfx10 CB has no
+                        // pitch register and takes the pitch from that width,
+                        // which must then give the level's pitch; the GFX12
+                        // one takes any 256-byte multiple.
+                        if t.tiled_64kb {
+                            return Err(format!("colour attachment {} mip {mip} of a tiled image", cid.raw()));
+                        }
+                        let (sub_off, w, h, pitch) = super::super::direct_wave_a::gfx10_colour_mip_rows(
+                            &t.layout,
+                            t.width,
+                            t.height,
+                            mip,
+                            layer,
+                            t.array_layers.max(1),
+                            fmt.bytes_per_pixel(),
+                        )
+                        .map_err(|e| format!("colour attachment {} {e}", cid.raw()))?;
+                        let va = t.gpu_va().checked_add(sub_off).ok_or("colour mip attachment VA overflow")?;
+                        if va & 0xff != 0 {
+                            return Err(format!("colour attachment {} mip {mip} is not 256-byte aligned", cid.raw()));
+                        }
+                        (va, w, h, pitch)
+                    } else if layer != 0 && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
                             image_subresource_offset(&t.layout, 0, layer, t.array_layers)?;
-                        t.gpu_va()
-                            .checked_add(sub_off)
-                            .ok_or("multiview color attachment VA overflow")?
+                        (
+                            t.gpu_va()
+                                .checked_add(sub_off)
+                                .ok_or("multiview color attachment VA overflow")?,
+                            t.width,
+                            t.height,
+                            0,
+                        )
                     } else {
-                        t.gpu_va()
+                        (t.gpu_va(), t.width, t.height, 0)
                     };
                     // The gfx1036 CB writes a tiled colour target as
                     // SW_64KB_R_X: the image must have been allocated so.
@@ -6037,9 +6137,9 @@ mod hw {
                     }
                     color_atts.push(ColorAttachment {
                         va: att_va,
-                        width: t.width,
-                        height: t.height,
-                        pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
+                        width: att_w,
+                        height: att_h,
+                        pitch_bytes: if t.tiled_64kb { 0 } else if mip != 0 { mip_pitch } else { t.pitch_bytes },
                         format: fmt,
                         sample_count: t.samples,
                         tiled_64kb: t.tiled_64kb,
@@ -6069,7 +6169,7 @@ mod hw {
                             did.raw()
                         ));
                     }
-                    let layer = rp.layer()?;
+                    let layer = rp.depth_layer()?;
                     let z_va = if layer != 0 && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
                             image_subresource_offset(&t.layout, 0, layer, t.array_layers)?;
@@ -7510,10 +7610,12 @@ mod hw {
                         let parsed = parse_begin_render_pass(body)?;
                         let mut target_base = None;
                         let mut target_view_layers = None;
+                        let mut target_mip = 0;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
-                            let (tid, base, vl) = st.attachment_view(parsed.target_image_id, "colour")?;
+                            let (tid, base, vl, mip) = st.attachment_view(parsed.target_image_id, "colour")?;
                             target_base = Some(base);
                             target_view_layers = vl;
+                            target_mip = mip;
                             let t = st
                                 .targets
                                 .get(&tid)
@@ -7523,9 +7625,10 @@ mod hw {
                                     "BeginRenderPass target image is not a color attachment".into(),
                                 );
                             }
+                            let (tw, th) = t.mip_extent(mip)?;
                             if let Some((ax, ay, aw, ah)) = parsed.area {
-                                if ax.checked_add(aw).is_none_or(|e| e > t.width)
-                                    || ay.checked_add(ah).is_none_or(|e| e > t.height)
+                                if ax.checked_add(aw).is_none_or(|e| e > tw)
+                                    || ay.checked_add(ah).is_none_or(|e| e > th)
                                 {
                                     return Err(
                                         "BeginRenderPass renderArea exceeds target dimensions"
@@ -7533,7 +7636,7 @@ mod hw {
                                     );
                                 }
                             }
-                            (vec![Some(tid)], t.samples, t.width, t.height)
+                            (vec![Some(tid)], t.samples, tw, th)
                         } else if let Some(area) = parsed.area {
                             let (w, h) = super::extent_without_color(area)?;
                             (Vec::new(), 0, w, h)
@@ -7562,6 +7665,8 @@ mod hw {
                             multiview: false,
                             base_layer: target_base.unwrap_or(0),
                             base_layer_set: target_base.is_some(),
+                            depth_base_layer: None,
+                            base_mip: target_mip,
                             pass_layers: parsed.layer_count,
                             view_layers: target_view_layers,
                             rp_builder: None,
@@ -7599,8 +7704,8 @@ mod hw {
                                 rp.color_ids.push(None);
                                 continue;
                             }
-                            let (id, base, vl) = st.attachment_view(raw, "colour")?;
-                            rp.take_base_layer(base, vl)?;
+                            let (id, base, vl, mip) = st.attachment_view(raw, "colour")?;
+                            rp.take_base_layer(base, vl, mip, false)?;
                             let t = st
                                 .targets
                                 .get(&id)
@@ -7610,10 +7715,11 @@ mod hw {
                                     "color attachment {raw} does not have a color format"
                                 ));
                             }
-                            if !super::attachment_holds_extent((t.width, t.height), (rp.width, rp.height)) {
+                            let (tw, th) = t.mip_extent(mip)?;
+                            if !super::attachment_holds_extent((tw, th), (rp.width, rp.height)) {
                                 return Err(format!(
-                                    "color attachment {raw} ({}x{}) smaller than render pass ({}x{})",
-                                    t.width, t.height, rp.width, rp.height
+                                    "color attachment {raw} ({tw}x{th} at mip {mip}) smaller than render pass ({}x{})",
+                                    rp.width, rp.height
                                 ));
                             }
                             if rp.sample_count == 0 {
@@ -7636,8 +7742,8 @@ mod hw {
                         }
                         let cmd =
                             BindDepthAttachmentCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        let (did, base, vl) = st.attachment_view(cmd.image_id, "depth")?;
-                        rp.take_base_layer(base, vl)?;
+                        let (did, base, vl, mip) = st.attachment_view(cmd.image_id, "depth")?;
+                        rp.take_base_layer(base, vl, mip, true)?;
                         let t = st
                             .targets
                             .get(&did)
@@ -8076,7 +8182,7 @@ mod hw {
                                         if rp.multiview && array_layers > 1 {
                                             st.fill_target_subresource_rect_bytes(
                                                 cid,
-                                                0,
+                                                rp.base_mip,
                                                 rp.layer()?,
                                                 x0,
                                                 y0,
@@ -8084,6 +8190,12 @@ mod hw {
                                                 h,
                                                 &pix,
                                             )?;
+                                        } else if rp.base_mip != 0 {
+                                            for layer in rp.clear_rect_layers(r.base_array_layer, r.layer_count, array_layers) {
+                                                st.fill_target_subresource_rect_bytes(
+                                                    cid, rp.base_mip, layer, x0, y0, w, h, &pix,
+                                                )?;
+                                            }
                                         } else {
                                             for layer in rp.clear_rect_layers(r.base_array_layer, r.layer_count, array_layers) {
                                                 st.fill_target_layer_rect_bytes(
@@ -8108,7 +8220,7 @@ mod hw {
                                         };
                                         let (d_start_layer, d_end_layer) =
                                             if rp.multiview && d_array_layers > 1 {
-                                                let l = rp.layer()?;
+                                                let l = rp.depth_layer()?;
                                                 (l, l + 1)
                                             } else {
                                                 let lr = rp.clear_rect_layers(r.base_array_layer, r.layer_count, d_array_layers);
@@ -8688,7 +8800,7 @@ mod hw {
                                 .get(&did)
                                 .ok_or("SetViewIndex missing depth attachment")?;
                             validate_view_index_against_layers(
-                                rp.base_layer.saturating_add(cmd.view_index),
+                                rp.depth_base().saturating_add(cmd.view_index),
                                 t.array_layers,
                                 "depth",
                                 did,
@@ -11871,6 +11983,45 @@ mod hw {
             let end = region_offset
                 .checked_add(size)
                 .ok_or("buffer region range overflow")?;
+            {
+                let mut st = self.state()?;
+                if let Some(&(key, region_size)) = st.direct_regions.get(&backing_region) {
+                    if size == 0
+                        || end > region_size
+                        || st.buffers.len() >= MAX_BUFFERS
+                        || st.buffers.contains_key(&id)
+                    {
+                        return Err("invalid native buffer id, size, or quota".into());
+                    }
+                    let shared = st
+                        .shared_buffer_backings
+                        .get_mut(&key)
+                        .ok_or("direct-map memory backing missing")?;
+                    let base_va = shared
+                        .base_va
+                        .checked_add(region_offset)
+                        .ok_or("direct-map buffer VA overflow")?;
+                    shared.refcount += 1;
+                    st.buffers.insert(
+                        id,
+                        DirectBuffer {
+                            backing: BufferBacking::Shared { key, rel_offset: region_offset },
+                            base_va,
+                            logical_size: size,
+                            is_vram: false,
+                            // The app writes this memory directly: never shadowed.
+                            gpu_touched: true,
+                            shadow: None,
+                            shadow_dirty_for_gpu: false,
+                        },
+                    );
+                    st.region_buffers
+                        .entry(backing_region)
+                        .or_default()
+                        .push((id, region_offset, size));
+                    return Ok(());
+                }
+            }
             let existing = {
                 let st = self.state()?;
                 if size == 0
@@ -12176,6 +12327,79 @@ mod hw {
                 },
             );
             Ok(())
+        }
+
+        fn memory_region_created(&self, region: ResourceId, size: u64, usage: u8) -> Result<(), String> {
+            if !direct_map_enabled()
+                || usage != aqueduct_gpu::payloads::MemoryUsage::Staging as u8
+            {
+                return Ok(());
+            }
+            if size == 0 || size > MAX_BUFFER_BYTES {
+                return Err("direct-map memory size out of range".into());
+            }
+            let mut st = self.state()?;
+            // Coherence without a flush rests on the kernel's GL2 upkeep.
+            if !st.vm.gpu().caps().is_ok_and(|c| c.features & atrium_gpu::amd::FEAT_CACHE_ISOLATED != 0) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("direct-map: the driver does not report FEAT_CACHE_ISOLATED; host-visible memory uses the copy path"));
+                return Ok(());
+            }
+            if st.direct_regions.contains_key(&region) || st.direct_regions.len() >= MAX_BUFFERS {
+                return Err("direct-map memory id or quota".into());
+            }
+            let alloc_size = align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("memory size overflow")?;
+            // Its own exportable BO, never a slab: executor data (query
+            // results, rings, descriptors) never shares a page with it.
+            let bo = match st.vm.alloc(alloc_size, atrium_gpu::amd::BO_EXPORTABLE) {
+                Ok(bo) => bo,
+                Err(e) => {
+                    // An older module, or no export: today's copy path.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| eprintln!("direct-map: an exportable BO was refused ({e}); host-visible memory uses the copy path"));
+                    return Ok(());
+                }
+            };
+            let base_va = bo.gpu_va();
+            let mapped = bo.mmap(true).ok();
+            // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+            let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+            let key = st.next_shared_backing_key;
+            st.next_shared_backing_key += 1;
+            st.shared_buffer_backings.insert(
+                key,
+                SharedBufferBacking {
+                    backing: BufferBacking::Dedicated { mapped, bo: bo_static },
+                    base_va,
+                    refcount: 1,
+                },
+            );
+            st.direct_regions.insert(region, (key, size));
+            Ok(())
+        }
+
+        fn memory_region_map_fd(&self, region: ResourceId) -> Result<Option<(std::os::fd::OwnedFd, u64)>, String> {
+            let st = self.state()?;
+            let Some(&(key, _)) = st.direct_regions.get(&region) else { return Ok(None) };
+            let shared = st.shared_buffer_backings.get(&key).ok_or("direct-map memory backing missing")?;
+            let BufferBacking::Dedicated { bo, .. } = &shared.backing else {
+                return Err("direct-map memory is not a BO of its own".into());
+            };
+            let fd = bo.export_map().map_err(|e| format!("BO_EXPORT_MAP failed: {e}"))?;
+            Ok(Some((fd, bo.size())))
+        }
+
+        fn memory_region_destroyed(&self, region: ResourceId) {
+            if let Ok(mut st) = self.state() {
+                let Some((key, _)) = st.direct_regions.remove(&region) else { return };
+                let release = st.shared_buffer_backings.get_mut(&key).is_some_and(|shared| {
+                    shared.refcount = shared.refcount.saturating_sub(1);
+                    shared.refcount == 0
+                });
+                if release {
+                    st.shared_buffer_backings.remove(&key);
+                }
+            }
         }
 
         fn buffer_destroyed(&self, id: ResourceId) {

@@ -36,6 +36,12 @@ pub const OP_GPU_MEMORY_CREATE:   u16 = 0x0100;
 /// Destroy a memory region. Implicit on connection close for all
 /// of that connection's regions.
 pub const OP_GPU_MEMORY_DESTROY:  u16 = 0x0101;
+/// Ask for a CPU map fd of a host-visible region the executor backs with an
+/// exportable BO of its own (`ATRIUM_VK_DIRECT_MAP=1`). Request/response:
+/// `MemoryMapFdPayload` in, `Result<MemoryMapFdResponse, String>` out, with
+/// one fd attached to an `Ok`. `Ok` without an fd is never sent; `Err`
+/// means "use the copy path". At most one per region per session.
+pub const OP_GPU_MEMORY_MAP_FD:   u16 = 0x0102;
 
 /// Allocate an image with the given format, extent, usage. ID
 /// pre-assigned by the client.

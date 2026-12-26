@@ -1252,9 +1252,11 @@ fn answer<M: Mem, H: Enters>(
     };
     // The answer goes where the thread's registers are: on the
     // core still, whether or not the thread still runs, since the
-    // core has not looked at its queue yet. A call that had them
-    // saved or dropped has to say where its answer goes, and none
-    // does yet.
+    // core has not looked at its queue yet. A core in a call of its
+    // own keeps the registers of a thread that still exists, also
+    // when it is told to stop running it (review finding C-R-5): so
+    // they have left only for a thread that is being destroyed,
+    // which is owed no answer.
     let running = k.running(core)?.thread.is_some();
     match hw.registers_mut() {
         Some(r) => {

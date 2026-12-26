@@ -187,6 +187,25 @@ pub trait Backend: Send + Sync {
     /// Notify the backend a buffer was destroyed. Default no-op.
     fn buffer_destroyed(&self, _buffer_id: ResourceId) {}
 
+    /// A memory region was created (`OP_GPU_MEMORY_CREATE`, validated by the
+    /// session). A backend that gives a region storage of its own (the direct
+    /// RDNA backend's direct-map memory) allocates it here; an error refuses
+    /// the region. Default: nothing, buffers get storage of their own.
+    fn memory_region_created(&self, _region: ResourceId, _size: u64, _usage: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A CPU map fd of a region the backend gave storage of its own, and the
+    /// bytes it maps. `Ok(None)`: the region has none (the client uses the
+    /// copy path). Default: none.
+    fn memory_region_map_fd(&self, _region: ResourceId) -> Result<Option<(std::os::fd::OwnedFd, u64)>, String> {
+        Ok(None)
+    }
+
+    /// A memory region was destroyed. Buffers still bound to it keep its
+    /// storage until the last of them goes. Default no-op.
+    fn memory_region_destroyed(&self, _region: ResourceId) {}
+
     /// Notify the backend a sampler was created with the given
     /// state.  Tier-2 stores the `SamplerDesc`-equivalent so the
     /// per-dispatch uniforms-table builder can hand the runtime

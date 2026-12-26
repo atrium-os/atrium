@@ -1,0 +1,130 @@
+module md5 c14c773889d61f5c592ae2479007e193
+executor 217128a62435436cca6b96fdf3d9031d, driver 3811d43030a746485648f6502d600b0c
+===== loader_mip_render run 1
+64x48 1 layer(s), mip 1 of layer 0, render pass: ok
+64x48 1 layer(s), mip 1 of layer 0, render pass and a draw: ok
+64x48 1 layer(s), mip 1 of layer 0, dynamic rendering: ok
+64x48 1 layer(s), mip 1 of layer 0, dynamic rendering and a draw: ok
+64x48 1 layer(s), mip 2 of layer 0, render pass: ok
+64x48 1 layer(s), mip 2 of layer 0, render pass and a draw: ok
+64x48 1 layer(s), mip 2 of layer 0, dynamic rendering: ok
+64x48 1 layer(s), mip 2 of layer 0, dynamic rendering and a draw: ok
+64x48 2 layer(s), mip 1 of layer 1, render pass: ok
+64x48 2 layer(s), mip 1 of layer 1, render pass and a draw: ok
+64x48 2 layer(s), mip 1 of layer 1, dynamic rendering: ok
+64x48 2 layer(s), mip 1 of layer 1, dynamic rendering and a draw: ok
+64x48 2 layer(s), mip 2 of layer 1, render pass: ok
+64x48 2 layer(s), mip 2 of layer 1, render pass and a draw: ok
+64x48 2 layer(s), mip 2 of layer 1, dynamic rendering: ok
+64x48 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: ok
+101x61 1 layer(s), mip 1 of layer 0, render pass: ok
+101x61 1 layer(s), mip 1 of layer 0, render pass and a draw: ok
+101x61 1 layer(s), mip 1 of layer 0, dynamic rendering: ok
+101x61 1 layer(s), mip 1 of layer 0, dynamic rendering and a draw: ok
+101x61 1 layer(s), mip 2 of layer 0, render pass: ok
+101x61 1 layer(s), mip 2 of layer 0, render pass and a draw: ok
+101x61 1 layer(s), mip 2 of layer 0, dynamic rendering: ok
+101x61 1 layer(s), mip 2 of layer 0, dynamic rendering and a draw: ok
+101x61 2 layer(s), mip 1 of layer 1, render pass: ok
+101x61 2 layer(s), mip 1 of layer 1, render pass and a draw: ok
+101x61 2 layer(s), mip 1 of layer 1, dynamic rendering: ok
+101x61 2 layer(s), mip 1 of layer 1, dynamic rendering and a draw: ok
+101x61 2 layer(s), mip 2 of layer 1, render pass: ok
+101x61 2 layer(s), mip 2 of layer 1, render pass and a draw: ok
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering: ok
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: ok
+atrium-vk-icd: vkCmdBeginRendering: render pass attachments through views of mips 1 and 2: one mip per pass is supported yet
+one pass through mips 1 and 2: refused at record, device up: ok
+PASS: 32 passes into mips 1 and 2 land in that mip's render area only, and a pass through two mips is refused cleanly
+exit 0
+===== loader_mip_render run 2
+64x48 1 layer(s), mip 1 of layer 0, render pass: ok
+64x48 1 layer(s), mip 1 of layer 0, render pass and a draw: ok
+64x48 1 layer(s), mip 1 of layer 0, dynamic rendering: ok
+64x48 1 layer(s), mip 1 of layer 0, dynamic rendering and a draw: ok
+64x48 1 layer(s), mip 2 of layer 0, render pass: ok
+64x48 1 layer(s), mip 2 of layer 0, render pass and a draw: ok
+64x48 1 layer(s), mip 2 of layer 0, dynamic rendering: ok
+64x48 1 layer(s), mip 2 of layer 0, dynamic rendering and a draw: ok
+64x48 2 layer(s), mip 1 of layer 1, render pass: ok
+64x48 2 layer(s), mip 1 of layer 1, render pass and a draw: ok
+64x48 2 layer(s), mip 1 of layer 1, dynamic rendering: ok
+64x48 2 layer(s), mip 1 of layer 1, dynamic rendering and a draw: ok
+64x48 2 layer(s), mip 2 of layer 1, render pass: ok
+64x48 2 layer(s), mip 2 of layer 1, render pass and a draw: ok
+64x48 2 layer(s), mip 2 of layer 1, dynamic rendering: ok
+64x48 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: ok
+101x61 1 layer(s), mip 1 of layer 0, render pass: ok
+101x61 1 layer(s), mip 1 of layer 0, render pass and a draw: ok
+101x61 1 layer(s), mip 1 of layer 0, dynamic rendering: ok
+101x61 1 layer(s), mip 1 of layer 0, dynamic rendering and a draw: ok
+101x61 1 layer(s), mip 2 of layer 0, render pass: ok
+101x61 1 layer(s), mip 2 of layer 0, render pass and a draw: ok
+101x61 1 layer(s), mip 2 of layer 0, dynamic rendering: ok
+101x61 1 layer(s), mip 2 of layer 0, dynamic rendering and a draw: ok
+101x61 2 layer(s), mip 1 of layer 1, render pass: ok
+101x61 2 layer(s), mip 1 of layer 1, render pass and a draw: ok
+101x61 2 layer(s), mip 1 of layer 1, dynamic rendering: ok
+101x61 2 layer(s), mip 1 of layer 1, dynamic rendering and a draw: ok
+101x61 2 layer(s), mip 2 of layer 1, render pass: ok
+101x61 2 layer(s), mip 2 of layer 1, render pass and a draw: ok
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering: ok
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: ok
+atrium-vk-icd: vkCmdBeginRendering: render pass attachments through views of mips 1 and 2: one mip per pass is supported yet
+one pass through mips 1 and 2: refused at record, device up: ok
+PASS: 32 passes into mips 1 and 2 land in that mip's render area only, and a pass through two mips is refused cleanly
+exit 0
+===== loader_mip_render run 3
+64x48 1 layer(s), mip 1 of layer 0, render pass: ok
+64x48 1 layer(s), mip 1 of layer 0, render pass and a draw: ok
+64x48 1 layer(s), mip 1 of layer 0, dynamic rendering: ok
+64x48 1 layer(s), mip 1 of layer 0, dynamic rendering and a draw: ok
+64x48 1 layer(s), mip 2 of layer 0, render pass: ok
+64x48 1 layer(s), mip 2 of layer 0, render pass and a draw: ok
+64x48 1 layer(s), mip 2 of layer 0, dynamic rendering: ok
+64x48 1 layer(s), mip 2 of layer 0, dynamic rendering and a draw: ok
+64x48 2 layer(s), mip 1 of layer 1, render pass: ok
+64x48 2 layer(s), mip 1 of layer 1, render pass and a draw: ok
+64x48 2 layer(s), mip 1 of layer 1, dynamic rendering: ok
+64x48 2 layer(s), mip 1 of layer 1, dynamic rendering and a draw: ok
+64x48 2 layer(s), mip 2 of layer 1, render pass: ok
+64x48 2 layer(s), mip 2 of layer 1, render pass and a draw: ok
+64x48 2 layer(s), mip 2 of layer 1, dynamic rendering: ok
+64x48 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: ok
+101x61 1 layer(s), mip 1 of layer 0, render pass: ok
+101x61 1 layer(s), mip 1 of layer 0, render pass and a draw: ok
+101x61 1 layer(s), mip 1 of layer 0, dynamic rendering: ok
+101x61 1 layer(s), mip 1 of layer 0, dynamic rendering and a draw: ok
+101x61 1 layer(s), mip 2 of layer 0, render pass: ok
+101x61 1 layer(s), mip 2 of layer 0, render pass and a draw: ok
+101x61 1 layer(s), mip 2 of layer 0, dynamic rendering: ok
+101x61 1 layer(s), mip 2 of layer 0, dynamic rendering and a draw: ok
+101x61 2 layer(s), mip 1 of layer 1, render pass: ok
+101x61 2 layer(s), mip 1 of layer 1, render pass and a draw: ok
+101x61 2 layer(s), mip 1 of layer 1, dynamic rendering: ok
+101x61 2 layer(s), mip 1 of layer 1, dynamic rendering and a draw: ok
+101x61 2 layer(s), mip 2 of layer 1, render pass: ok
+101x61 2 layer(s), mip 2 of layer 1, render pass and a draw: ok
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering: ok
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: ok
+atrium-vk-icd: vkCmdBeginRendering: render pass attachments through views of mips 1 and 2: one mip per pass is supported yet
+one pass through mips 1 and 2: refused at record, device up: ok
+PASS: 32 passes into mips 1 and 2 land in that mip's render area only, and a pass through two mips is refused cleanly
+exit 0
+===== loader_layer_clear
+D32 2-mip, view of layers 2..2: refused at bind (ERROR_INITIALIZATION_FAILED)
+D32 2-mip, view of layers 2..2: refused at bind (ERROR_INITIALIZATION_FAILED)
+PASS: 26 load-op clears (and draws) through views of some layers land on those layers only; 2 multi-mip depth cases refused by the driver
+exit 0
+===== control: loader_mip_render on main's executor 4e9edc8993498416be615f19d42b79f7 and driver 4c9aa3013192a743cd9c8090617597b3
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering: refused at record (ERROR_INITIALIZATION_FAILED)  WRONG
+atrium-vk-icd: vkCmdBeginRendering: a render pass attachment through a view of mip 2: drawing into a mip other than 0 is not supported yet
+101x61 2 layer(s), mip 2 of layer 1, dynamic rendering and a draw: refused at record (ERROR_INITIALIZATION_FAILED)  WRONG
+atrium-vk-icd: vkCmdBeginRendering: a render pass attachment through a view of mip 1: drawing into a mip other than 0 is not supported yet
+one pass through mips 1 and 2: refused at record, device up: ok
+FAIL: 32 of 33 cases wrong
+exit 0
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000

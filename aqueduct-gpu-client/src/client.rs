@@ -139,6 +139,28 @@ impl GpuClient {
         }
     }
 
+    /// A CPU map fd of a host-visible region (`OP_GPU_MEMORY_MAP_FD`) and the
+    /// bytes it maps. `Ok(None)`: the host has no direct mapping for it (the
+    /// caller keeps the copy path); a transport error is an `Err`.
+    pub fn memory_map_fd(
+        &mut self,
+        region_id: ResourceId,
+    ) -> GpuClientResult<Option<(std::os::fd::OwnedFd, u64)>> {
+        // Fds that came with earlier messages are not this answer's.
+        while self.conn.take_fds(1).is_some() {}
+        let req = MemoryMapFdPayload { region_id };
+        self.send(OP_GPU_MEMORY_MAP_FD, flag::RESPONSE_EXPECTED, &req)?;
+        let resp: Result<MemoryMapFdResponse, String> = self.recv_response(OP_GPU_MEMORY_MAP_FD)?;
+        let fds = self.conn.take_fds(1);
+        while self.conn.take_fds(1).is_some() {}
+        match (resp, fds) {
+            (Ok(r), Some(mut fds)) if r.region_id == region_id && fds.len() == 1 => {
+                Ok(fds.pop().map(|fd| (fd, r.size)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Destroy a memory region. Fire-and-forget; failures surface
     /// via [`recv_event`](Self::recv_event) as `ValidationErr`.
     pub fn destroy_memory(&mut self, region_id: ResourceId) -> GpuClientResult<()> {

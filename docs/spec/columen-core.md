@@ -1235,7 +1235,18 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   take a thread that is not started or is in a fault's wait; the write drops
   the answer and the message of a thread that is not started (S-1f).
   `buffer_store` writes one word of a thread's buffer for an answer longer
-  than the registers. None of this is in the model.
+  than the registers. In the model and the lockstep walk since 2026-12-25.
+- **Registers on another core** (kernel spec §4.3b, 2026-12-25):
+  `bring_home` no longer answers `Busy` alone. It sets the core block's new
+  word `ASKED` (34; the entries start at 35) on the core that has the
+  registers and interrupts it, once; `serve_saying` clears the word and, if
+  the core runs no thread and has no record of its own open (C-R-3), unloads
+  the registers into their thread, then settles: the settle is what has a
+  core that stood down as many threads as one look may take its next thread
+  (C-R-4). `stop_for` (a core answering a record that names the thread
+  whose registers it has) unloads them unless the core has a record of its
+  own open and `thread_named` still finds the thread (C-R-5). `Kernel::asked` is for checkers. A write also clears the thread's
+  `KEPT` flag (C-IPC-6).
 
 ## 4k. A receiver bound to a notification (2026-12-25)
 
@@ -1307,8 +1318,10 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
   SchedContext.
 - **The lender's deadline.** `lend` leaves the lender's deadline on the core of
   the SchedContext; `lenders_follow`, called where a core takes a thread to
-  run (`take`, and the tests' `dispatch`; `run_thread` in the joined model),
-  moves the lenders' deadlines to that core. Not at `configure_sched_on`: a
+  run (`take`, and the tests' `dispatch`; `run_thread` in the joined model)
+  and at the exit of `run_unsettled` for a calling thread that still runs
+  (the joined model's `follow_here`; C-L-14), moves the lenders' deadlines to
+  that core. Not at `configure_sched_on`: a
   thread whose time is moved runs on where it is (C-S1-2), and a timer on the
   new core that ended a lender's call would take the time from a thread
   another core runs, with no record (C-L-5; the joined model's `RunsStopped`

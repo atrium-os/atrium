@@ -95,6 +95,10 @@ pub struct Session {
     /// and atrium-spv-frontend has no in-tree mem2reg yet, so
     /// without this pass those shaders fail compile.  Arc 144.
     spirv_opt_binary: Option<std::path::PathBuf>,
+    /// Regions whose map fd went to the client (`OP_GPU_MEMORY_MAP_FD`): at
+    /// most one fd each, and no image may bind them afterwards, since the
+    /// client's mapping shows the region's own BO, not an image's storage.
+    mapped_regions: std::collections::HashSet<aqueduct_gpu::ids::ResourceId>,
 }
 
 impl Session {
@@ -106,6 +110,7 @@ impl Session {
             backend,
             handshake_done: false,
             submit_lost: false,
+            mapped_regions: std::collections::HashSet::new(),
             last_timeline: 0,
             shader_cache: None,
             compiler_version: 0,
@@ -295,7 +300,7 @@ impl Session {
                 | OP_GPU_QUERY_POOL_RESET
                 | OP_GPU_QUERY_POOL_RESULTS
                     if caps & HandshakeResponse::CAPS_GPU_QUERIES != 0 => {}
-                OP_GPU_HANDSHAKE | OP_GPU_MEMORY_CREATE | OP_GPU_MEMORY_DESTROY |
+                OP_GPU_HANDSHAKE | OP_GPU_MEMORY_CREATE | OP_GPU_MEMORY_DESTROY | OP_GPU_MEMORY_MAP_FD |
                 OP_GPU_BUFFER_DESTROY | OP_GPU_BUFFER_READ | OP_GPU_SHADER_RESOLVE |
                 OP_GPU_SHADER_UPLOAD | OP_GPU_PIPELINE_DESTROY |
                 OP_GPU_FENCE_DESTROY | OP_GPU_WAIT_FENCE => {}
@@ -306,6 +311,7 @@ impl Session {
             OP_GPU_HANDSHAKE               => self.handle_handshake(m),
             OP_GPU_MEMORY_CREATE           => self.handle_memory_create(m),
             OP_GPU_MEMORY_DESTROY          => self.handle_memory_destroy(m),
+            OP_GPU_MEMORY_MAP_FD           => self.handle_memory_map_fd(m),
             OP_GPU_IMAGE_CREATE            => self.handle_image_create(m),
             OP_GPU_IMAGE_DESTROY           => self.handle_image_destroy(m),
             OP_GPU_IMAGE_VIEW_CREATE       => self.handle_image_view_create(m),
@@ -371,6 +377,10 @@ impl Session {
                 // the two never share one.
                 ensure!(self.table.get_image_view(req.image_id).is_none(), "id already used by an image view");
                 let mem = self.table.get_memory(req.backing_region).context("image backing memory not in session")?;
+                ensure!(
+                    !self.mapped_regions.contains(&req.backing_region),
+                    "an image cannot bind memory the client maps directly"
+                );
                 if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 {
                     ensure!(
                         matches!(req.samples, 0 | 1 | 4),
@@ -570,6 +580,12 @@ impl Session {
             }
             return self.send_validation_err(m.op, Some(req.region_id), why);
         }
+        if let Err(why) = self.backend.memory_region_created(req.region_id, req.size, req.usage as u8) {
+            if checked {
+                return self.send_response(m.op, &Result::<MemoryCreateResponse, String>::Err(why));
+            }
+            return self.send_validation_err(m.op, Some(req.region_id), &why);
+        }
         let token = self.backend.allocate_memory(req.size, req.usage as u8);
         self.table.insert_memory(req.region_id, MemoryRecord {
             size: req.size, usage: req.usage as u8, atrium_gpu_token: token,
@@ -589,14 +605,58 @@ impl Session {
 
     fn handle_memory_destroy(&mut self, m: Message) -> Result<()> {
         let req: MemoryDestroyPayload = postcard::from_bytes(&m.payload)?;
+        if self.table.get_memory(req.region_id).is_some() {
+            self.backend.memory_region_destroyed(req.region_id);
+        }
+        self.mapped_regions.remove(&req.region_id);
         self.table.remove_memory(req.region_id);
         Ok(())
+    }
+
+    fn handle_memory_map_fd(&mut self, m: Message) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let req: MemoryMapFdPayload = postcard::from_bytes(&m.payload)?;
+        let answer = match self.table.get_memory(req.region_id) {
+            None => Err("memory not in session".to_string()),
+            Some(_) if self.mapped_regions.contains(&req.region_id) => {
+                Err("this memory's map fd was handed out already".to_string())
+            }
+            Some(_) if self.table.image_in_region(req.region_id) => Err("the memory holds an image".to_string()),
+            Some(mem) => {
+                let size = mem.size;
+                match self.backend.memory_region_map_fd(req.region_id) {
+                    Ok(Some((fd, mapped))) if mapped >= size => Ok((fd, mapped)),
+                    Ok(Some(_)) => Err("the map fd covers less than the memory".to_string()),
+                    Ok(None) => Err("no direct mapping for this memory".to_string()),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match answer {
+            Ok((fd, size)) => {
+                let bytes = postcard::to_stdvec(&Result::<MemoryMapFdResponse, String>::Ok(MemoryMapFdResponse {
+                    region_id: req.region_id,
+                    size,
+                }))?;
+                self.conn.send_message_with_fds(CLASS_GPU, m.op, flag::IS_RESPONSE, &bytes, &[fd.as_raw_fd()])?;
+                self.mapped_regions.insert(req.region_id);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("direct-map: a map fd went to a client ({size} bytes)"));
+                Ok(())
+            }
+            Err(why) => self.send_response(m.op, &Result::<MemoryMapFdResponse, String>::Err(why)),
+        }
     }
 
     fn handle_image_create(&mut self, m: Message) -> Result<()> {
         let req: ImageCreatePayload = postcard::from_bytes(&m.payload)?;
         if let Err(why) = ResourceTable::validate_namespace(req.image_id) {
             self.send_validation_err(OP_GPU_IMAGE_CREATE, Some(req.image_id), why)?;
+            return Ok(());
+        }
+        if self.mapped_regions.contains(&req.backing_region) {
+            self.send_validation_err(OP_GPU_IMAGE_CREATE, Some(req.image_id),
+                "an image cannot bind memory the client maps directly")?;
             return Ok(());
         }
         self.table.insert_image(req.image_id, ImageRecord {
@@ -2005,6 +2065,60 @@ mod tests {
         fn submit_frame(&self, _fence_id: ResourceId, _timeline: u64, _frame_buf: &[u8]) -> bool {
             true
         }
+        fn memory_region_map_fd(&self, _region: ResourceId) -> Result<Option<(std::os::fd::OwnedFd, u64)>, String> {
+            // Any fd stands in for a BO's map fd here.
+            let (a, _b) = UnixStream::pair().map_err(|e| e.to_string())?;
+            Ok(Some((a.into(), 1 << 20)))
+        }
+    }
+
+    #[test]
+    fn a_map_fd_goes_once_per_memory_and_no_image_binds_that_memory_after() {
+        let state = Arc::new(FullGfxMockState::default());
+        let backend = Arc::new(FullGfxMockBackend { state });
+        let (app, worker) = UnixStream::pair().unwrap();
+        let s = Session::new(Connection::wrap(worker).unwrap(), backend);
+        let join = thread::spawn(move || s.run());
+        let mut conn = Connection::wrap(app).unwrap();
+        let hs = HandshakePayload { protocol_version: 1, client_kind: ClientKind::VulkanIcd };
+        conn.send_message(CLASS_GPU, OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&hs).unwrap()).unwrap();
+        let _ = conn.recv_message().unwrap();
+        let id = |n: u32| ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, n);
+        let mut create = |conn: &mut Connection, region: ResourceId, usage: MemoryUsage| {
+            let req = MemoryCreatePayload { region_id: region, size: 65536, usage };
+            conn.send_message(CLASS_GPU, OP_GPU_MEMORY_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&req).unwrap()).unwrap();
+            let r: Result<MemoryCreateResponse, String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+            assert!(r.is_ok());
+        };
+        let map_fd = |conn: &mut Connection, region: ResourceId| -> Result<MemoryMapFdResponse, String> {
+            let req = MemoryMapFdPayload { region_id: region };
+            conn.send_message(CLASS_GPU, OP_GPU_MEMORY_MAP_FD, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&req).unwrap()).unwrap();
+            postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap()
+        };
+        let image_in = |conn: &mut Connection, image: ResourceId, region: ResourceId| -> Result<(), String> {
+            let req = ImageCreatePayload {
+                image_id: image, backing_region: region, region_offset: 0, format: 37,
+                width: 16, height: 16, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x04, samples: 1,
+            };
+            conn.send_message(CLASS_GPU, OP_GPU_IMAGE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&req).unwrap()).unwrap();
+            postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap()
+        };
+
+        create(&mut conn, id(1), MemoryUsage::Staging);
+        let first = map_fd(&mut conn, id(1)).expect("a map fd for host-visible memory");
+        assert_eq!((first.region_id, first.size), (id(1), 1 << 20));
+        assert_eq!(conn.take_fds(1).map(|v| v.len()), Some(1), "the fd came with the answer");
+        assert!(map_fd(&mut conn, id(1)).is_err(), "a second map fd for one memory");
+        assert!(conn.take_fds(1).is_none(), "a refusal carries no fd");
+        assert!(image_in(&mut conn, id(2), id(1)).is_err(), "an image bound memory the client maps");
+        assert!(map_fd(&mut conn, id(9)).is_err(), "a map fd for memory not in the session");
+
+        create(&mut conn, id(3), MemoryUsage::Staging);
+        assert!(image_in(&mut conn, id(4), id(3)).is_ok());
+        assert!(map_fd(&mut conn, id(3)).is_err(), "a map fd for memory that holds an image");
+
+        drop(conn);
+        join.join().unwrap().ok();
     }
 
     #[test]

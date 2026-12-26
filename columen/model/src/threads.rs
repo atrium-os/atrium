@@ -335,6 +335,81 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// The thread named by the capability in `thread`, held with the
+    /// owner's right and `more`, if its saved registers are what it
+    /// runs with next: it has not been resumed, or it waits for its
+    /// fault to be answered, which no end of that wait gives an
+    /// answer (kernel spec §4.3b).
+    fn registers_of_stopped(&self, thread: SlotRef, more: Rights) -> Result<ObjId, Error> {
+        let cap = self.cap(thread)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::Thread {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(Rights::REVOKE.union(more)) {
+            return Err(Error::NoRights);
+        }
+        let t = self.obj(cap.obj)?;
+        let fault = matches!(
+            t.wait,
+            Some(
+                crate::Wait::Calling { fault: true, .. }
+                    | crate::Wait::Answering { fault: true, .. }
+            )
+        );
+        if t.started && !fault {
+            return Err(Error::NotReady);
+        }
+        Ok(cap.obj)
+    }
+
+    /// `Thread.ReadRegisters` (kernel spec §4.3b): the thread whose
+    /// registers the caller is given. Needs READ and the owner's
+    /// right, and a thread that does not run on what is read. The
+    /// model keeps no registers: what they are is the hardware
+    /// layer's.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`,
+    /// `NotReady`.
+    pub fn read_registers(&self, thread: SlotRef) -> Result<ObjId, Error> {
+        self.registers_of_stopped(thread, Rights::READ)
+    }
+
+    /// `Thread.WriteRegisters` (kernel spec §4.3b): the thread whose
+    /// registers are written. Needs WRITE and the owner's right. Of
+    /// a thread that has not been resumed, an answer it has yet to
+    /// take is dropped, with what it was to be told beside it: the
+    /// owner's write wins (rule S-1f, review finding C-IPC-6).
+    ///
+    /// # Errors
+    /// As [`State::read_registers`].
+    pub fn write_registers(&mut self, thread: SlotRef) -> Result<ObjId, Error> {
+        let id = self.registers_of_stopped(thread, Rights::WRITE)?;
+        let t = self.obj_mut(id)?;
+        if !t.started {
+            t.answer = None;
+            t.kept = false;
+        }
+        Ok(id)
+    }
+
+    /// `Thread.ReadFaults` (kernel spec §4.3a): where the thread
+    /// named by the capability reports its faults, and how many it
+    /// has had. Needs READ.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn read_faults(&self, thread: SlotRef) -> Result<(Option<crate::SlotAddr>, u32), Error> {
+        let cap = self.cap(thread)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::Thread {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        self.faults_of(cap.obj).ok_or(Error::Internal)
+    }
+
     /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
     /// while the thread waits to receive at an endpoint it also has
     /// the waiter's place at the notification this address from its

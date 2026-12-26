@@ -347,7 +347,11 @@ numbered! {
         ThreadBindNotification = 0x0407, "BindNotification";
         /// Let the thread run.
         ThreadResume = 0x0408, "Resume";
-        /// Stop the thread.
+        /// Stop the thread. A thread stopped in the middle of a call
+        /// it made has that call's true status when it runs again:
+        /// the call was made once and is not made again. Until that
+        /// call is over no core runs the thread, and its registers
+        /// are `Busy` to read or write.
         ThreadSuspend = 0x0409, "Suspend";
         /// Read the thread's registers (debug right).
         ThreadReadRegisters = 0x040a, "ReadRegisters";
@@ -1431,7 +1435,10 @@ pub mod x86_64 {
     /// [`crate::buffer::MESSAGE`] on. A value no thread may have (an
     /// address that is not a program's as the instruction, the stack
     /// or a base) is refused with `BadArgument`; of the flags only
-    /// those a program can set itself are kept.
+    /// those a program can set itself are kept. `Busy` means that
+    /// another core still has the thread's registers loaded and has
+    /// been asked to save them: try again. Each such answer costs
+    /// that core at most one interrupt.
     pub const REGISTER_IMAGE: u16 = 20;
     /// The error code reported for a page fault at an address above
     /// every program's ([`crate::fault::ERROR`]): a protection fault

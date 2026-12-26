@@ -1230,15 +1230,43 @@ A caller with no buffer is answered `NotConfigured`.
 - **Which threads.** One that is not started (never resumed, or suspended), or
   one that waits for its fault to be answered (§4.3a), queued or held. Any other
   is `NotReady`: its registers are on a processor, or an answer is on its way
-  into them. `Busy` while another core still has the registers loaded, which
-  lasts until that core next looks at its queue.
+  into them.
+- **`Busy`, never for good.** A core that ran the thread may still have its
+  registers loaded. The calling core saves its own at once. One on another
+  core is that core's to save: the call has it asked, by an interrupt and once
+  however many calls come, and answers `Busy`; the core saves them when it
+  serves that interrupt, if it runs no thread by then (a thread it runs has
+  them in use, and is no stopped thread) and is not in the middle of a call
+  of its own: such a call's answer goes where the registers are, so they stay
+  until it is over, and the caller that is `Busy` again asks again (review
+  finding C-R-3). So a caller that tries again after `Busy` is held up by one
+  interrupt's round trip, plus the records that core had to answer first or
+  the call it was in. Each `Busy` costs the other core at most one interrupt,
+  and the caller needs the owner's right on the stopped thread to cause it. With queues an idle core holds no registers, so this
+  is seldom met; the rule does not rest on that.
 - **What may be written.** An instruction address, a stack pointer or a base that
   is not a program's is `BadArgument` and nothing is kept. Of the flags only
   those a program could set itself are kept. The way out of the kernel checks
   again.
+- **A thread stopped in the middle of its own call** (review finding C-R-5).
+  A call that waits for other cores has done its work at entry; only its
+  status is still to come. If the thread is stopped meanwhile from another
+  core, its core stops running it and **keeps its registers until the call
+  is over**: the status is written to them and they are saved with it. No
+  core takes the thread while they are there, so a thread started again
+  cannot run past its trap with no status; a call for its registers is
+  `Busy` (and waits for nobody) until then. The call is never made again
+  and never answered `Preempted` in place of its status: it was made once.
+  A thread that is being destroyed is owed no status and gives its
+  registers up at once: no thread object is freed while a core has its
+  registers loaded (the joined model's check for a freed thread, run after
+  every step of the lockstep walks).
 - **The owner's write wins** (rule S-1f). A stopped thread that was owed an
   answer (it was suspended in a call, say, and is owed "cancelled") loses that
   answer when its registers are written: it runs with exactly what was written.
+  What it was to be told beside its next answer (that an answer of its own
+  went without its capabilities, §6.1.2) goes too: that was for the program
+  it was (review finding C-IPC-6).
   A thread in a fault's wait is owed none, and the message it waits with is the
   fault's, which stays for the handler.
 - **For a fault handler** this is the way to move a thread on: receive the fault,
@@ -1247,9 +1275,18 @@ A caller with no buffer is answered `NotConfigured`.
 Checked by the host test
 `a_threads_registers_are_read_and_written_through_the_callers_buffer` (9 planted
 faults, 9 found) and the boot test cases `fault-moved-past` on the same core and
-on another. **Not compared with the model:** the model has no registers, and the
-lockstep harness does not make these two calls; the dropped answer is seen only
-in that host test. Not built: reading a thread's count of faults by a call.
+on another. **Compared with the model since 2026-12-25:** the model says who
+may read and write, of which threads, in which order the refusals come, what a
+write drops, and when the answer is `Busy` and who is asked; the lockstep walk
+`the_registers_of_stopped_threads_are_read_and_written_among_cores` makes the
+calls from three cores, with and without queues, and a call answered `Busy`
+must go through once the cores that were asked have served. The model has no
+register values: what a write stored is compared by the harness with its own
+account of what a thread may keep of what was given (addresses below 2^47 in
+the instruction pointer, the stack pointer and the two bases, or the write is
+refused; the flags cut to those a program may set, with the two that are always
+set), and the write is made by the kernel's own function for a caller's write.
+`Thread.ReadFaults` is in the same walk.
 
 ## 5. Entering and leaving the kernel
 
@@ -2220,7 +2257,10 @@ are not to be used with app cells.
 - **Deadlines and cores.** A lender's deadline is kept on the timer of the core
   that runs the thread which has the lent time: it is put on the
   SchedContext's core at the lending, and moved (for at most eight lenders)
-  each time a core takes that thread to run. It does not move when
+  each time a core takes that thread to run, and at the end of a call after
+  which the calling thread runs on (review finding C-L-14: a thread on its
+  reserve that receives and meets a caller with time goes on at once on that
+  caller's time, and no core takes it). It does not move when
   `SchedControl.Configure` moves the SchedContext, because the thread runs on
   where it ran until it next leaves that core. So the timer that ends a
   lender's call fires on the core where the server runs on its time, and that

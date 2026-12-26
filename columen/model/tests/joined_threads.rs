@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use columen_model::{
-    Access, JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall as Call,
-    Kind, ObjId, Rights, SlotRef, State,
+    Access, Error, JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined,
+    KernelCall as Call, Kind, ObjId, Rights, SlotRef, State,
 };
 
 type S = State<14, 16>;
@@ -285,6 +285,71 @@ fn a_thread_is_not_freed_or_moved_while_a_core_holds_its_registers() {
     );
     assert_eq!(call(&mut moved, 0, delete(THREAD)), JoinOutcome::Done);
     moved.check().unwrap();
+}
+
+/// The registers of a stopped thread that a core still has loaded
+/// (kernel spec §4.3b): a call on another core that comes for them
+/// is `Busy` and has that core asked; when the core serves they are
+/// saved and the call is made. It is never `Busy` for good. The
+/// calling core's own are saved by the call. Words the machine
+/// refuses are refused before any of it.
+#[test]
+fn registers_on_another_core_come_home_when_it_serves() {
+    let mut m = run::<3>(JoinRules::SPEC);
+    let t = thread(m.caps());
+    let read = Call::ReadRegisters {
+        thread: root(THREAD),
+    };
+    let write = |ok| Call::WriteRegisters {
+        thread: root(THREAD),
+        ok,
+    };
+    let stop = Call::Suspend {
+        thread: root(THREAD),
+    };
+    assert_eq!(call(&mut m, 0, read), JoinOutcome::Refused(Error::NotReady));
+    assert_eq!(
+        m.step(JoinStep::Yield { core: 1 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert_eq!(call(&mut m, 0, stop), JoinOutcome::Done);
+    assert_eq!(m.registers(1), Some(t));
+    assert_eq!(
+        call(&mut m, 2, write(false)),
+        JoinOutcome::Refused(Error::BadArgument)
+    );
+    assert!(!m.is_asked(1));
+    assert_eq!(call(&mut m, 0, read), JoinOutcome::Busy);
+    assert_eq!(call(&mut m, 2, write(true)), JoinOutcome::Busy);
+    assert!(m.is_asked(1) && !m.is_asked(0) && !m.is_asked(2));
+    m.check().unwrap();
+    // The calling core's own: saved by the call, nobody asked.
+    let mut own = m.clone();
+    assert_eq!(call(&mut own, 1, read), JoinOutcome::Done);
+    assert_eq!(own.registers(1), None);
+    assert_eq!(
+        m.step(JoinStep::Serve { core: 1 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert!(!m.is_asked(1));
+    assert_eq!(m.registers(1), None);
+    assert_eq!(
+        m.step(JoinStep::Serve { core: 1 }),
+        Err(JoinError::NotEnabled)
+    );
+    assert_eq!(call(&mut m, 0, read), JoinOutcome::Done);
+    assert_eq!(call(&mut m, 2, write(true)), JoinOutcome::Done);
+    assert_eq!(
+        call(
+            &mut m,
+            2,
+            Call::ReadFaults {
+                thread: root(THREAD)
+            }
+        ),
+        JoinOutcome::Done
+    );
+    m.check().unwrap();
 }
 
 #[test]

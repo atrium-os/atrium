@@ -4444,7 +4444,8 @@ Review of 2de36fe (no High). Asked for and built:
     the server has none. Plants: the kernel leaves the
     deadline behind at the take, the model does, both do:
     all found (the third by the test's own assertions).
-    **Two lenders in a chain (not reviewed):**
+    **Two lenders in a chain (reviewed 2026-12-25 of
+    89f7677c: closed):**
     `a_server_two_calls_deep_takes_both_lenders_deadlines_along`.
     A client calls a passive server, which calls a second,
     with deadlines of 50 and 30; the time is put on core 1;
@@ -4805,7 +4806,265 @@ Review of 2de36fe (no High). Asked for and built:
     set and clear, which the reviewer asked for, is in
     `the_answer_of_a_call_that_waited_is_written_where_the_registers_are`
     (the plant that leaves the bit out fails it).
-    **Deadlines with capabilities (not reviewed).** The
+    **The registers' calls held to the model (2026-12-25;
+    reviewed of 5c4b29c5: both conditions closed, C-IPC-6
+    accepted; C-R-3 and C-R-4 below built the same day, not
+    reviewed).** **C-R-3 (Medium if true, the reviewer's):**
+    a serve unloaded asked-for registers whenever the core
+    ran nothing, also in the middle of the core's own call.
+    The trap layer writes a call's status only where the
+    registers still are (`answer` in `kernel/src/call.rs`
+    asks `registers_mut` and writes nothing when they have
+    left), so nothing was written to a core as if they were
+    loaded; but the status of that call would have been
+    lost. Now a core with a record of its own open keeps
+    what it has loaded; the ask is cleared and the caller
+    asks again. Model the same; in the walk an asked core
+    was in its own call 4 times; third part of the directed
+    lockstep test; plant "gives them up in its own call"
+    found. **C-R-4 (Low, the reviewer's):** the world for
+    the escaped plant is built:
+    `a_core_asked_for_registers_between_two_looks_takes_its_next_thread`
+    (queues; two threads with nowhere to run stood down in
+    one look, a ready thread behind them, the ask arrives;
+    the serve saves and takes the ready thread with no
+    interrupt or wake more). The plant is found by it: 13 of
+    13 now. C-R-3 and C-R-4 reviewed of 8cfde9d4: closed.
+    **C-R-5 (Medium, the reviewer's; design agreed, built
+    2026-12-25, not reviewed).** A record that named a
+    thread took its registers from a core waiting in that
+    thread's own call: the call's status was then written
+    nowhere, and the thread, started again, could be taken
+    by a core and run past its trap while the call was
+    still open. The reviewer's two remedies (answer
+    `Preempted`, or wind the instruction back) would make a
+    committed call twice. Built: a core with a record of
+    its own open keeps the registers of a thread that
+    still has a capability when it answers a record naming
+    it (`stop_for`; joined model `Serve`); it stops running
+    it as before. Of a thread with no capability left it
+    lets go at once. Tests:
+    `a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_again`
+    (direct and by trap: suspended mid-`ReplyRecv`, started
+    again and refused by dispatch, registers `Busy` with
+    the asking core not waiting, then the status `REPLIED`
+    with the receive's error in the registers the core
+    saves) and
+    `a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed`
+    (by Delete of the last capability and by Revoke of the
+    memory it came from). Plants, 6: gives up as before
+    (kernel; kernel and model); keeps a dying thread's
+    (kernel; both; model alone); both keep it with the
+    test's own look removed, which the joined model's
+    `FreedThread` check finds after the step that frees the
+    thread. All found. Reviewed of 32b2b708: closed, with
+    two Lows, both built 2026-12-25: the same test has a
+    third arm (Revoke of the memory of a CNode that holds
+    the thread's only capability, where the thread still
+    has a capability until the dying CNode's slot is
+    reached) and a fourth (the core's own call deletes the
+    thread whose registers it has: they go before the call
+    waits). The plants that keep a dying thread's
+    registers are found by the new arms too.
+    (What follows is the entry as first written.)
+     `Thread.ReadRegisters`,
+    `WriteRegisters` and `ReadFaults` are in the model
+    (`State::read_registers`, `write_registers`,
+    `read_faults`; joined calls of the same names) and in the
+    lockstep walk
+    `the_registers_of_stopped_threads_are_read_and_written_among_cores`
+    (three cores, handed threads and queues: 162 reads, 136
+    writes, 93 writes refused for their words, 71 reads of
+    faults, 23 calls answered `Busy`, all 23 made once the
+    asked cores had served). The reviewer's two conditions:
+    (1) `Busy` is never for good: the call sets a word in the
+    block of the core that has the registers and interrupts
+    it, once; that core's next serve saves them if it runs no
+    thread. The walk serves only cores the kernel says were
+    asked and fails if a `Busy` call names none or stays
+    `Busy` after four rounds. (2) What a write stored is
+    compared with the harness's own account of the cleaned
+    registers, and the write goes through
+    `columen_kernel::first::write_registers`. Directed tests:
+    `registers_loaded_on_another_core_come_home_when_that_core_serves`
+    (lockstep), `registers_on_another_core_come_home_when_it_serves`
+    and
+    `registers_are_the_owners_and_only_of_a_thread_that_does_not_run`
+    (model). **C-IPC-6 (Low, the author's, fixed):** a
+    write to a stopped thread dropped its answer and left the
+    flag that has `CAPS_KEPT` said with the next answer, so
+    the program the thread was made into would have been
+    told of an answer it never made; the write clears it, in
+    the model too. Plants, 12: no tell; asked and not
+    interrupted; interrupted every time; no cleaning;
+    refused words written; a serve that saves nothing; a
+    serve that stays asked; a serve that takes a running
+    thread's registers; the flag left; a running thread's
+    registers read; the calling core's own not saved: 11
+    found. **One escaped:** a served ask that does not
+    settle. It differs from the model only when the asked
+    core runs nothing, has not set its idle word and has
+    registers loaded with no record to answer, which with
+    queues is a core that stood down as many threads as one
+    look may; no world reaches that. Owed. A thread in a
+    fault's wait whose registers are on another core
+    (built 2026-12-25, test only, not reviewed): the walk
+    with faults reads and writes the registers of threads
+    that wait with a report
+    (`the_registers_of_threads_that_wait_with_a_fault_are_read_and_written_among_cores`).
+    Its cores keep queues, and a core that finds nothing to
+    run holds no thread's registers, so no such call is
+    `Busy` there; that case is the directed test
+    `the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted_on`
+    (free dispatch: `Busy` and the faulting core asked and
+    interrupted, the asking core not waiting, then read and
+    written after it served, the thread waiting still).
+    Plants, 5 of 5: the kernel refuses a thread in a fault's
+    wait (directed; walk), kernel and model refuse it
+    (directed; the walk by its count), the kernel does not
+    bring a started thread's registers home.
+    Reviewed of 77d57be3: closed. The reviewer's question
+    after it, whether with queues a fault's own entry can
+    wait for other cores with the thread's registers
+    loaded: no. A fault makes its thread wait as a caller
+    and may wake a receiver; it stops no thread that runs
+    on another core and removes no mapping, so it opens no
+    record. Asserted in every walk with faults (the call
+    is never `Waiting` and the core does not wait after
+    it). Positive control (the reviewer's ask, 2026-12-26):
+    a plant in kernel and model alike has a fault stop the
+    third thread as Suspend would. It ESCAPED every walk
+    with faults at first, and that showed a gap of the
+    walks, not of the assertion: their three threads' time
+    is on core 0 from the world's making, so two cores
+    hardly ever run threads at once there and no call of
+    those walks waits for another core. The walk with
+    registers now puts each thread's time on a core of its
+    own (two or three cores ran threads at 91 of 409 faults
+    that met a running core in the last run), and there the
+    plant is found by the assertion.
+    **C-W-1 (Medium, the reviewer's number for the gap
+    above; built 2026-12-26, not reviewed).** The walks
+    whose cores keep queues ran nearly everything on core
+    0, so what they showed of cases among cores was thinner
+    than stated. Built: (1) in half the worlds of every
+    deadline and fault walk (17 tests) each thread's time
+    is on a core of its own; the other half stays on core 0
+    so that threads still meet on one core (signals from
+    the receiver's own core and the like went to nothing
+    with every world spread). (2) Every walk with queues
+    counts the steps after which two cores or more ran
+    threads and asserts a floor (`ran_together`, per
+    thousand): deadline and fault walks 25 (seen 38 to 64;
+    with the spread switched off 0 to 12, so all 17 fail
+    the floor: its positive control); every call among
+    three cores 25 (52); budgets 20 (40); queues that
+    answer first 20 (44); queues 15 (31); time 8 (18);
+    interrupts 4 (10). The last six were not respread:
+    their generator moves time between cores itself.
+    Restated floor: long messages copied, more than half
+    the worlds (was more than the worlds). (3) the plant
+    "a fault stops the third thread" stays in the runner
+    (`faultopen`). The plants of the closed findings run
+    again against the respread walks (2026-12-26, at
+    b26c40f9; not reviewed): every plant of the runners
+    that are still on this machine and whose tests include
+    a walk with queues, 166 in all. Lending, reserves,
+    receive and answer, the Reply object (four runners, 98
+    plants, against every lockstep test named "alike in
+    both"): 85 found, 3 have no place in today's code, 10
+    escape the lockstep and are found by the test that
+    first found them (model tests of depth and waits, the
+    kernel crate's host tests: plants in the model alone,
+    in the kernel crate or in the ABI, which the lockstep
+    cannot see). Faults, traps, kept capabilities,
+    deadlines with capabilities, faults on lent time,
+    chains (runners as they were, 66 plants): 60 found, 4
+    have no place in today's code, 1 ("a report met at once
+    lends nothing") escapes the plain fault walk and the
+    directed test and is found by both walks with lent
+    time, 1 escapes everything, below. The two plants of
+    C-L-1 (no follow at the take; kernel alone, both): 11
+    and 19 lockstep tests fail. No closed finding reopens.
+    Not rerun: the plants of C-T, C-S1 and C-B-3, whose
+    runners test the model's clock tests and the walks with
+    time, budgets and interrupts; those walks were not
+    respread (their share of steps with two cores running
+    is 1 to 4 in a hundred, as it was when the findings
+    closed), so a rerun would repeat the closure.
+    **Open, Low, mine (2026-12-26): an answer to a fault
+    report with more words than registers.** The plant "the
+    kernel copies an answer's buffered words to a thread
+    that waits with a fault report" escapes every test:
+    core, kernel crate and lockstep. The rule (the answer's
+    label and words are ignored, kernel spec §4.3a) is kept
+    by one condition in the kernel's reply that nothing
+    exercises, since no walk with faults has long messages
+    and no directed test answers a report with one. Owed: a
+    directed test (handler and faulter with buffers, a long
+    answer, the faulter's buffer as it was).
+    **C-L-14 (High, agreed by the reviewer; first written
+    here as C-L-13, a number already taken: a thread runs on with no
+    time and nobody is told; mine, found by the spread;
+    built 2026-12-26, not reviewed).** The lenders'
+    deadlines were brought to the core of the thread that
+    has their time only where a core takes a thread. A
+    thread on its reserve that receives and meets a queued
+    caller goes on at once on the caller's time: no core
+    takes it, the caller's deadline stayed on the caller's
+    core, fired there, took the time back, and the server
+    ran on on another core with no SchedContext and no
+    record or interrupt to stop it, until its next entry.
+    Kernel and model had the same hole; the joined model's
+    check (a core runs a thread that cannot run) found it
+    in the first respread run of the walks with reserves,
+    and the count "a fault while the lender's deadline is
+    armed on another core", asserted never, came to 3.
+    Fix: at the exit of a call after which the calling
+    thread runs on, the lenders' deadlines of its time
+    follow to that core (kernel `run_unsettled`; joined
+    model `follow_here`). Plants, 2 of 2 in the walk with
+    reserves: the kernel alone without it (the earliest
+    deadline differs after a receive), both without it
+    (the joined model's check). Both ESCAPE the walk with
+    passive servers and no reserves: there a server that
+    receives does not run. After the reviewer's attack
+    (2026-12-26; built, not reviewed): the rule is an
+    invariant of the joined model, checked after every step
+    of the lockstep: no core runs a thread on lent time
+    while a caller that lent it, at any depth, has its
+    deadline on another core (`LenderElsewhere`). It holds
+    in all 122 lockstep tests. The reviewer's four cases:
+    (1) an answer in a chain and (3) a timer that ends a
+    call in a chain make the next thread ready, and a core
+    takes it; (2) a Call to a passive server likewise.
+    There is no direct switch: a core comes to run a thread
+    in two places only (the take, and the tests' dispatch),
+    and both follow. (4) a caller that already has lenders:
+    the follow walks the whole chain, tested. Directed test
+    `a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_core`,
+    plain and two deep (the receiver meets a server that
+    waits on a client's time: both deadlines come to its
+    core; the deadline then ends the call there and the
+    receiver is on its reserve again). Plants, 7 of 7: no
+    follow at the exit, kernel alone and both, in the walk
+    and in the directed test; only the nearest lender
+    followed, kernel alone and both, in the directed test,
+    and both in the whole lockstep. The invariant finds the
+    plants that are in kernel and model alike at the very
+    step. The count "a fault while the lender's deadline is
+    armed on another core" stays, as a sample.
+    Reviewed of c2692da9: closed. The reviewer's question
+    after it: the check as first written let a core that
+    has been told to stop the thread off the rule; what
+    does a deadline do that fires in that window? There is
+    no such window: with the exception taken out the check
+    holds in all 122 lockstep tests, so it is unconditional
+    now (2026-12-26, not reviewed). A lender's deadline is
+    on the core that runs the thread from the step that
+    core comes to run it, told or not.
+    **Deadlines with capabilities (reviewed 2026-12-25 of
+    359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and
     the walk gives one to three in eight of the calls and
     receives that carry or take capabilities: soon, or

@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (34 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (35 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -181,6 +181,11 @@ enum Op {
     Configure(SlotRef, SlotRef, bool),
     Resume(SlotRef),
     Suspend(SlotRef),
+    /// `Thread.ReadRegisters`, `Thread.WriteRegisters` with the words
+    /// given, and `Thread.ReadFaults`: among cores only.
+    ReadRegisters(SlotRef),
+    WriteRegisters(SlotRef, [u64; 20]),
+    ReadFaults(SlotRef),
     /// Not a call: the kernel stops a thread that has no address space.
     Fault(ObjId),
     /// A revoke as the call of this thread.
@@ -526,6 +531,8 @@ struct World {
     devices: HashMap<u16, (u16, u64, u8)>,
     /// Whether the generator makes calls that wait.
     ipc: bool,
+    /// Whether the generator reads and writes threads' registers.
+    registers: bool,
     /// The words each thread carries, as the harness has it from who
     /// met whom: the model has no words. And how many messages were
     /// made, which every message says of itself.
@@ -950,6 +957,7 @@ impl World {
             sched,
             devices: HashMap::new(),
             ipc: false,
+            registers: false,
             queues: HashMap::new(),
             carried: HashMap::new(),
             messages: 0,
@@ -2007,6 +2015,9 @@ impl World {
             | Op::SetFaultEndpoint(..)
             | Op::BindNotification(..)
             | Op::Faulted
+            | Op::ReadRegisters(..)
+            | Op::WriteRegisters(..)
+            | Op::ReadFaults(..)
             | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
@@ -3748,6 +3759,9 @@ struct Hw {
     /// The threads handed an answer that says what an answer of
     /// their own carried was kept, since the last trap.
     told_kept: Vec<u64>,
+    /// What the registers a core last saved for a thread that came
+    /// by a trap had where a call's status goes.
+    status_saved: Option<u64>,
     forgets: u64,
     forgets_that_dropped: u64,
     space_forgets: u64,
@@ -4263,6 +4277,11 @@ impl Hardware for Hw {
                     let (stores, did): (Vec<Did>, Vec<Did>) =
                         did.into_iter().partition(|d| matches!(d, Did::Store(..)));
                     assert!(stores.is_empty() || stores.len() == 20, "core {core}");
+                    // The first of them is where a call's status is.
+                    self.status_saved = match stores.first() {
+                        Some(Did::Store(at, status)) if *at == kept => Some(*status),
+                        _ => None,
+                    };
                     for d in stores {
                         assert!(
                             matches!(d, Did::Store(at, _) if (kept..kept + 160).contains(&at)),
@@ -4733,6 +4752,82 @@ impl World {
                 (
                     KernelCall::Suspend { thread },
                     Box::new(move |k: &mut K, _: &mut Hw| done(k.suspend(t))),
+                    Note::Nothing,
+                )
+            }
+            Op::ReadRegisters(thread) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::ReadRegisters { thread },
+                    Box::new(move |k: &mut K, hw: &mut Hw| {
+                        let mut words = [0u64; 20];
+                        k.read_registers(hw, t, &mut words)?;
+                        registers_seen(0);
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
+            // As a caller's write is made: by the kernel's own code
+            // for it, which makes the registers a thread's first. What
+            // it must refuse, and what must be stored of the rest, the
+            // harness says by itself: an address that is no user's in
+            // the instruction pointer, the stack pointer or a base is
+            // refused; of the flags a thread keeps those it may set,
+            // and has the two that are always set.
+            Op::WriteRegisters(thread, words) => {
+                use columen_hal::registers as r;
+                let t = self.name(thread);
+                let given = r::from_words(&words).unwrap();
+                let user = |n: usize| words[n] < 1 << 47;
+                let ok = user(16) && user(r::STACK) && user(18) && user(19);
+                let mut want = words;
+                want[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                let stopped = self.model.cap(thread).ok().flatten().map(|c| c.obj);
+                let home = stopped.and_then(|o| self.headers.get(&o.0)).copied();
+                (
+                    KernelCall::WriteRegisters { thread, ok },
+                    Box::new(move |k: &mut K, hw: &mut Hw| {
+                        match columen_kernel::first::write_registers(k, hw, t, &given)? {
+                            Ok(()) => assert!(ok, "{words:x?} were written"),
+                            Err(refused) => {
+                                assert!(!ok, "{words:x?} were refused: {refused:?}");
+                                registers_seen(2);
+                                return Err(columen_abi::Error::BadArgument.into());
+                            }
+                        }
+                        // What the thread keeps now is what it was
+                        // given, made a thread's: not what was given.
+                        let area = k.registers_at(home.unwrap()).unwrap();
+                        let stored: Vec<u64> = (0..20)
+                            .map(|n| k.mem().load(area.word(n).unwrap()).unwrap())
+                            .collect();
+                        assert_eq!(stored, want, "what a write of registers stored");
+                        registers_seen(1);
+                        registers_seen(if want == words { 7 } else { 6 });
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::ReadFaults(thread) => {
+                let t = self.name(thread);
+                let want = self
+                    .model
+                    .cap(thread)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| self.model.faults_of(c.obj));
+                (
+                    KernelCall::ReadFaults { thread },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let (at, count) = k.read_faults(t)?;
+                        let want = want.unwrap();
+                        assert_eq!(at, want.0.map(addr), "where a thread reports faults");
+                        assert_eq!(count, want.1, "the faults a thread has had");
+                        registers_seen(5);
+                        Ok(CP::Done)
+                    }),
                     Note::Nothing,
                 )
             }
@@ -5528,6 +5623,79 @@ impl World {
         self.went(core, went, (thread, base))
     }
 
+    /// [`World::call_on`], and for a call that reads or writes a
+    /// thread's registers and is answered `Busy`: it is never so for
+    /// good. Another core has them loaded and has been asked for
+    /// them, by an interrupt; when the cores that were asked have
+    /// served, the call is made again, and within as many rounds as
+    /// a core can have records to answer first it is `Busy` no more.
+    fn call_for_registers(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
+        let of_registers = matches!(op, Op::ReadRegisters(..) | Op::WriteRegisters(..));
+        let asked = |w: &World| -> Vec<usize> {
+            (0..CORES)
+                .filter(|k| w.kernel.asked(*k as u32).unwrap())
+                .collect()
+        };
+        let with_fault = match op {
+            Op::ReadRegisters(t) | Op::WriteRegisters(t, _) => self
+                .model
+                .slot_view(*t)
+                .ok()
+                .and_then(|v| v.cap)
+                .is_some_and(|c| {
+                    matches!(
+                        self.model.wait_of(c.obj),
+                        Some(
+                            Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. }
+                        )
+                    )
+                }),
+            _ => false,
+        };
+        let mut before = (asked(self), self.cored().hw.interrupts);
+        let mut answer = self.call_on(core, op);
+        if !of_registers {
+            return answer;
+        }
+        for _ in 0..=CORES {
+            if answer != Some(JoinOutcome::Busy) {
+                if with_fault && answer == Some(JoinOutcome::Done) {
+                    registers_seen(9);
+                }
+                return answer;
+            }
+            let now = asked(self);
+            assert!(
+                now.iter().any(|k| *k != core),
+                "{op:?} by core {core} is Busy and no core was asked"
+            );
+            // A core newly asked was interrupted for it.
+            if now.iter().any(|k| !before.0.contains(k)) {
+                assert!(self.cored().hw.interrupts > before.1, "asked and not told");
+            }
+            registers_seen(3);
+            let mut in_a_call = false;
+            for k in now {
+                in_a_call |= self.cored().joined.is_waiting(k);
+                assert!(self.serve(k), "core {k} was asked and had nothing to serve");
+                assert!(!self.kernel.asked(k as u32).unwrap());
+            }
+            // A core that waits in a call of its own keeps what it
+            // has loaded until that call is over: everyone answers,
+            // and it is asked again.
+            if in_a_call {
+                registers_seen(8);
+                self.settle();
+            }
+            before = (asked(self), self.cored().hw.interrupts);
+            answer = self.call_on(core, op);
+            if answer != Some(JoinOutcome::Busy) && answer.is_some() {
+                registers_seen(4);
+            }
+        }
+        panic!("{op:?} by core {core} stays Busy");
+    }
+
     fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
         // A core that waits makes no call, and neither does one that
         // has set its idle word.
@@ -5826,6 +5994,7 @@ impl World {
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
                     Op::IssueDevice(..) => "IssueDevice",
                     Op::IssueHandler { .. } => "IssueHandler",
+                    Op::ReadRegisters(..) | Op::WriteRegisters(..) => "registers",
                     other => panic!("Busy from {other:?}"),
                 };
                 *cored.seen.busy.entry(kind).or_default() += 1;
@@ -5834,7 +6003,12 @@ impl World {
         }
         // A refused call changed nothing, but for what a core does at
         // every exit: registers of a thread that is gone are dropped.
-        if m_answer.is_err() && cored.joined.registers(core) == registers_before && !cored.ready {
+        // And a call for registers that another core has loaded
+        // wrote that it asked for them.
+        let asks =
+            m == JoinOutcome::Busy && matches!(op, Op::ReadRegisters(..) | Op::WriteRegisters(..));
+        let same = cored.joined.registers(core) == registers_before;
+        if m_answer.is_err() && same && !cored.ready && !asks {
             assert!(
                 self.kernel == kernel_before,
                 "the kernel's memory changed on a refused {op:?}"
@@ -5897,6 +6071,13 @@ impl World {
 
     /// The checks after every step of a world with cores.
     fn after_step(&mut self, what: &str) {
+        {
+            let at_once = (0..CORES)
+                .filter(|k| self.cored().joined.running(*k).is_some())
+                .count();
+            let (steps, two) = TOGETHER.get();
+            TOGETHER.set((steps + 1, two + u64::from(at_once >= 2)));
+        }
         // Every answer handed over came with the words of whoever
         // the thread met or was answered by, and of nobody else; an
         // error came with none.
@@ -6113,6 +6294,11 @@ impl World {
                 "idle: {ctx}"
             );
             assert_eq!(hw.told[core], j.is_told(core), "told: {ctx}");
+            assert_eq!(
+                self.kernel.asked(core as u32).unwrap(),
+                j.is_asked(core),
+                "asked for its registers: {ctx}"
+            );
             // The timers: where each stands, what it is set for as
             // the kernel keeps it and as the hardware was told, and
             // who has been told to set it again.
@@ -7354,6 +7540,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SendAt(..)
             | Op::SignalAt(..)
             | Op::ReplyAsks(..)
+            | Op::ReadRegisters(..)
+            | Op::WriteRegisters(..)
+            | Op::ReadFaults(..)
             | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
@@ -7433,6 +7622,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::ReplyRecv(..)
         | Op::SendAt(..)
         | Op::SignalAt(..)
+        | Op::ReadRegisters(..)
+        | Op::WriteRegisters(..)
+        | Op::ReadFaults(..)
         | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
@@ -7662,6 +7854,50 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
         }
         .unwrap_or(S::ROOT_CNODE)
     };
+    // The registers of threads, where the walk is of them: read,
+    // written (now and then with an address no thread may have), and
+    // the count of faults read.
+    if w.registers && rng.chance(30) {
+        // Mostly of a thread that does not run, and so that there are
+        // such threads, one that may is stopped now and then.
+        let started = |c: columen_model::Cap| w.model.obj_view(c.obj).is_ok_and(|o| o.started);
+        let of = |on: bool| {
+            w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Thread && started(c) == on))
+        };
+        if rng.chance(20) {
+            if let Some(runs) = rng.pick(&of(true)) {
+                return Op::Suspend(runs);
+            }
+        }
+        let t = match rng.pick(&of(false)) {
+            Some(stopped) if rng.chance(75) => stopped,
+            _ => thread(rng),
+        };
+        return match rng.below(10) {
+            0..=3 => Op::ReadRegisters(t),
+            4..=8 => {
+                let mut words = [0u64; 20];
+                for word in &mut words {
+                    *word = rng.next() >> 17;
+                }
+                words[17] = rng.next();
+                // Flags that are a thread's as they are given.
+                if rng.chance(20) {
+                    words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                }
+                if rng.chance(25) {
+                    let which = [16, columen_hal::registers::STACK, 18, 19][rng.below(4)];
+                    words[which] = if rng.chance(30) {
+                        1 << 47
+                    } else {
+                        rng.next() | 1 << 47
+                    };
+                }
+                Op::WriteRegisters(t, words)
+            }
+            _ => Op::ReadFaults(t),
+        };
+    }
     match rng.below(100) {
         0..=11 => {
             let kind = [
@@ -10626,6 +10862,135 @@ fn a_server_two_calls_deep_takes_both_lenders_deadlines_along() {
     }
 }
 
+/// A thread on its reserve that receives and meets a queued caller
+/// goes on at once on the caller's time, and no core takes it: the
+/// caller's deadline is on its core from the end of that receive
+/// (review finding C-L-14), and ends the call there. And with a
+/// caller that itself runs on lent time: both lenders' deadlines.
+#[test]
+fn a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_core() {
+    for deep in [false, true] {
+        let (mut w, a, b, c, _) = run_world();
+        let (first, second, last) = (slot(a, 0), slot(a, 1), slot(c, 3));
+        let (t1, t2, t3) = (object(&w, first), object(&w, second), object(&w, last));
+        let far: Vec<SlotRef> = (0..8)
+            .map(|i| slot(c, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect();
+        for (kind, dst) in [(Kind::Endpoint, far[0]), (Kind::SchedContext, far[1])] {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        let (inner, spare) = (through(3, far[0].index), far[1]);
+        let reserve = object(&w, spare);
+        let control = S::sched_control_slot();
+        let time_of = |w: &World, t: ObjId| {
+            let time = w.model.sched_of(t).expect("a thread with time");
+            let holds = |s: &SlotRef| {
+                w.model
+                    .cap(*s)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.obj == time)
+            };
+            let all = [a, b, c]
+                .into_iter()
+                .flat_map(|n| (0..8).map(move |i| slot(n, i)));
+            all.into_iter().find(holds).expect("its capability")
+        };
+        let (time2, time3) = (time_of(&w, t2), time_of(&w, t3));
+        let lent = w.model.sched_of(t1).unwrap();
+        let put = |w: &mut World, time: SlotRef, on: u8| {
+            w.cored_mut().on = Some(on);
+            assert_eq!(
+                by(w, 0, Op::Configure(control, time, true)),
+                JoinOutcome::Done
+            );
+            w.cored_mut().on = None;
+        };
+        let timers = |w: &World| (w.model.timer_core(t1), w.model.timer_core(t2));
+        let forever = u64::MAX;
+        w.keep_queues();
+        // Who receives on its reserve, and on which core.
+        let (server, its_time, its, core) = if deep {
+            (last, time3, t3, 2)
+        } else {
+            (second, time2, t2, 1)
+        };
+        if deep {
+            // The first server waits to receive, with no time.
+            put(&mut w, time2, 1);
+            assert!(w.take(1));
+            assert_eq!(
+                by(&mut w, 1, Op::RecvUntil(here(0), here(1), forever)),
+                JoinOutcome::Done
+            );
+            assert_eq!(by(&mut w, 0, Op::UnbindSched(time2)), JoinOutcome::Done);
+        }
+        put(&mut w, spare, u8::try_from(core).unwrap());
+        for op in [
+            Op::SetReserve(server, Some(spare)),
+            Op::UnbindSched(its_time),
+        ] {
+            assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        }
+        assert!(w.take(core));
+        assert_eq!(w.cored().joined.running(core), Some(its));
+        assert_eq!(w.model.sched_of(its), Some(reserve));
+        // The call that waits where nobody receives, with a deadline
+        // on core 0, where its time is.
+        let now = w.model.now();
+        let (long, short) = (now + 50, now + 30);
+        let (at, reply) = if deep {
+            assert_eq!(
+                by(&mut w, 0, Op::CallUntil(here(0), long)),
+                JoinOutcome::Done
+            );
+            assert_eq!(
+                by(&mut w, 0, Op::CallUntil(inner, short)),
+                JoinOutcome::Done
+            );
+            assert_eq!(timers(&w), (Some(0), Some(0)));
+            (inner, here(2))
+        } else {
+            assert_eq!(
+                by(&mut w, 0, Op::CallUntil(here(0), short)),
+                JoinOutcome::Done
+            );
+            assert_eq!(w.model.timer_core(t1), Some(0));
+            (here(0), here(1))
+        };
+        // The receive meets it: the thread runs on, on that time, and
+        // every lender's deadline is where it runs.
+        assert_eq!(
+            by(&mut w, core, Op::RecvUntil(at, reply, forever)),
+            JoinOutcome::Done
+        );
+        assert_eq!(w.cored().joined.running(core), Some(its));
+        assert_eq!(w.model.sched_of(its), Some(lent));
+        let here_now = u8::try_from(core).ok();
+        if deep {
+            assert_eq!(timers(&w), (here_now, here_now));
+        } else {
+            assert_eq!(w.model.timer_core(t1), here_now);
+        }
+        // The deadline comes, on that core: the time goes back and
+        // the thread is on its reserve again.
+        w.advance(30);
+        let timed_out = w.cored().seen.timed_out;
+        assert!(w.expire(core));
+        assert_eq!(w.cored().seen.timed_out, timed_out + 1);
+        assert_eq!(w.model.sched_of(its), Some(reserve));
+        assert!(w.model.sched_of(if deep { t2 } else { t1 }) == Some(lent));
+        w.settle();
+    }
+}
+
 /// An endpoint with threads waiting, whose last capability lies in a
 /// CNode made from other memory. Destroying that CNode does not wake
 /// the threads, which would have whoever destroys the CNode pay for
@@ -11645,7 +12010,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
                 w.call_on(core, &op);
             } else {
                 let op = core_op(w, rng);
-                w.call_on(core, &op);
+                w.call_for_registers(core, &op);
             }
         }
         50..=64 => {
@@ -12941,11 +13306,13 @@ fn three_cores_run_threads_alike_in_both() {
 #[test]
 fn three_cores_take_threads_from_their_queues_alike_in_both() {
     threads_on_cores(false, true);
+    ran_together(15);
 }
 
 #[test]
 fn three_cores_that_answer_first_take_threads_from_their_queues_alike_in_both() {
     threads_on_cores(true, true);
+    ran_together(20);
 }
 
 /// The same with cores that answer every record that waits for them
@@ -13129,6 +13496,41 @@ fn threads_go_between_their_queue_and_what_they_wait_in() {
 }
 
 fn threads_on_cores(serve_first: bool, ready: bool) {
+    threads_and_registers_on_cores(serve_first, ready, false);
+}
+
+/// The registers of threads that do not run, read and written from
+/// any core (kernel spec §4.3b): the model says who may, of which
+/// threads, and that a call which finds them loaded on another core
+/// is `Busy` until that core, asked by an interrupt, has served. What
+/// a write stored is compared with what the harness says a thread may
+/// keep of what was given.
+#[test]
+fn the_registers_of_stopped_threads_are_read_and_written_among_cores() {
+    for ready in [false, true] {
+        threads_and_registers_on_cores(false, ready, true);
+    }
+    let seen = REGISTERS_SEEN.get();
+    eprintln!("registers: {seen:?}");
+    assert!(seen.iter().take(9).all(|n| *n > 0), "{seen:?}");
+}
+
+/// The registers of a thread that waits with a fault report are its
+/// owner's to read and write though the thread is started (kernel
+/// spec §4.3b): in the walk with faults. The cores there keep
+/// queues, and a core that finds nothing to run holds no thread's
+/// registers, so no call is `Busy` here: that is in the test
+/// `the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted_on`.
+#[test]
+fn the_registers_of_threads_that_wait_with_a_fault_are_read_and_written_among_cores() {
+    REGISTERS_TOO.set(true);
+    deadline_walk(false, true, false, (false, false));
+    let seen = REGISTERS_SEEN.get();
+    eprintln!("registers: {seen:?}");
+    assert!([0, 1, 9].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: bool) {
     const PER_WORLD: u64 = 400;
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
@@ -13149,6 +13551,7 @@ fn threads_on_cores(serve_first: bool, ready: bool) {
         // in the page.
         let mut w = trap_world((seed % 3 != 0).then_some(seed % 3 == 2)).0;
         w.cored.as_deref_mut().unwrap().serve_first = serve_first;
+        w.registers = registers;
         if ready {
             w.keep_queues();
         }
@@ -13228,6 +13631,203 @@ fn threads_on_cores(serve_first: bool, ready: bool) {
         assert!(total.trap_calls > 0 && total.trap_dispatches > 0);
         assert!(total.trap_faults > 0 && total.trap_no_page > 0);
     }
+}
+
+/// The registers of a thread that does not run, where a core that
+/// ran it still has them loaded (kernel spec §4.3b). A call on
+/// another core that comes for them is `Busy`, and never for good:
+/// it has that core asked, by an interrupt and once, and when the
+/// core serves they go home and the call is made. The calling core's
+/// own it saves there and then. What a write stores is the registers
+/// made a thread's, and words no thread may have are refused.
+#[test]
+fn registers_loaded_on_another_core_come_home_when_that_core_serves() {
+    let (mut w, a, ..) = run_world();
+    let t = slot(a, 0);
+    let header = w.headers[&object(&w, t).0].at().raw();
+    let mut words = [0u64; 20];
+    for (n, word) in (1u64..).zip(&mut words) {
+        *word = n << 12;
+    }
+    // Every flag: a thread keeps few of them.
+    words[17] = u64::MAX;
+    let interrupts = |w: &World| w.cored().hw.interrupts;
+    let registers = |w: &World, core: u32| w.kernel.running(core).unwrap().registers;
+    assert!(w.dispatch(1, t));
+    assert!(w.yield_core(1));
+    assert_eq!(registers(&w, 1), Some(header));
+    // Running, it has its registers: there are none to read.
+    assert_eq!(
+        by(&mut w, 0, Op::ReadRegisters(t)),
+        JoinOutcome::Refused(Error::NotReady)
+    );
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Done);
+    let told = interrupts(&w);
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert!(w.kernel.asked(1).unwrap());
+    assert_eq!(interrupts(&w), told + 1);
+    // Asked once: a second call, from any core, is `Busy` and sends
+    // nothing more.
+    assert_eq!(
+        by(&mut w, 2, Op::WriteRegisters(t, words)),
+        JoinOutcome::Busy
+    );
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert_eq!(interrupts(&w), told + 1);
+    // Words no thread may have are refused before that is looked at.
+    let mut bad = words;
+    bad[16] = 1 << 47;
+    assert_eq!(
+        by(&mut w, 2, Op::WriteRegisters(t, bad)),
+        JoinOutcome::Refused(Error::BadArgument)
+    );
+    let saved = w.cored().hw.saved;
+    assert!(w.serve(1));
+    assert_eq!(registers(&w, 1), None);
+    assert!(!w.kernel.asked(1).unwrap());
+    assert_eq!(w.cored().hw.saved, saved + 1);
+    // Nothing more to serve there.
+    assert!(!w.serve(1));
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Done);
+    // (The harness compares what was stored with the registers made
+    // a thread's.)
+    assert_eq!(
+        by(&mut w, 2, Op::WriteRegisters(t, words)),
+        JoinOutcome::Done
+    );
+    assert_eq!(interrupts(&w), told + 1);
+    assert_eq!(by(&mut w, 0, Op::ReadFaults(t)), JoinOutcome::Done);
+
+    // The calling core's own: saved by the call, with nobody asked.
+    assert_eq!(by(&mut w, 0, Op::Resume(t)), JoinOutcome::Done);
+    assert!(w.dispatch(2, t));
+    assert!(w.yield_core(2));
+    assert_eq!(by(&mut w, 2, Op::Suspend(t)), JoinOutcome::Done);
+    assert_eq!(registers(&w, 2), Some(header));
+    let saved = w.cored().hw.saved;
+    assert_eq!(by(&mut w, 2, Op::ReadRegisters(t)), JoinOutcome::Done);
+    assert_eq!(registers(&w, 2), None);
+    assert_eq!(w.cored().hw.saved, saved + 1);
+    assert_eq!(interrupts(&w), told + 1);
+    assert!((0..3).all(|core| !w.kernel.asked(core).unwrap()));
+
+    // A core that runs another thread by now is asked all the same,
+    // and has nothing of the stopped thread's: it only says so.
+    let (mut w, a, ..) = run_world();
+    let (t, other) = (slot(a, 0), slot(a, 1));
+    assert!(w.dispatch(1, t));
+    assert!(w.yield_core(1));
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    // Dispatching the other thread takes the registers off the core.
+    assert!(w.dispatch(1, other));
+    assert_eq!(by(&mut w, 0, Op::ReadRegisters(t)), JoinOutcome::Done);
+    assert!(w.kernel.asked(1).unwrap());
+    assert!(w.serve(1));
+    assert!(!w.kernel.asked(1).unwrap());
+    let other = w.headers[&object(&w, other).0].at().raw();
+    assert_eq!(registers(&w, 1), Some(other));
+
+    // Review finding C-R-3. A core that waits in a call of its own
+    // keeps what it has loaded until the call is over: asked then, it
+    // only says so, and is asked again.
+    let (mut w, a, ..) = run_world();
+    let (t, other) = (slot(a, 0), slot(a, 1));
+    let header = w.headers[&object(&w, t).0].at().raw();
+    assert!(w.dispatch(0, t));
+    assert!(w.yield_core(0));
+    assert!(w.dispatch(2, other));
+    // Core 0's call stops what core 2 runs, and waits for it.
+    assert_eq!(by(&mut w, 0, Op::Suspend(other)), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 1, Op::Suspend(t)), JoinOutcome::Done);
+    let told = interrupts(&w);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert!(w.serve(0));
+    assert!(!w.kernel.asked(0).unwrap());
+    assert_eq!(registers(&w, 0), Some(header));
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert_eq!(interrupts(&w), told + 2);
+    assert!(w.serve(2) && w.serve(1));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(registers(&w, 0), Some(header));
+    assert!(!w.serve(0));
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Busy);
+    assert!(w.serve(0));
+    assert_eq!(registers(&w, 0), None);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(t)), JoinOutcome::Done);
+    assert_eq!(interrupts(&w), told + 3);
+}
+
+/// Review finding C-R-4. With queues, a core that has stood down as
+/// many threads as one look may stays as it is: it runs nothing, has
+/// not set its idle word and still has the registers of the thread
+/// it ran last, with a ready thread at the head of its queue. Asked
+/// for those registers there, it saves them and looks at its queue
+/// in the same serve: the ready thread runs with no interrupt more.
+#[test]
+fn a_core_asked_for_registers_between_two_looks_takes_its_next_thread() {
+    let (mut w, a, b, c, d) = run_world();
+    let control = S::sched_control_slot();
+    // Two threads with time and nowhere to run.
+    let (lost, time) = ([slot(d, 4), slot(d, 5)], [slot(d, 6), slot(b, 6)]);
+    for (kind, dsts) in [(Kind::Thread, lost), (Kind::SchedContext, time)] {
+        let op = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: dsts.to_vec(),
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    for (thread, sched) in lost.into_iter().zip(time) {
+        for op in [
+            Op::BindSched(thread, sched),
+            Op::Configure(control, sched, true),
+            Op::Resume(thread),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+    }
+    let header = |w: &World, s: SlotRef| w.headers[&object(w, s).0].at().raw();
+    let runs = |w: &World, core: u32| w.kernel.running(core).unwrap().thread;
+    let (first, second, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    w.keep_queues();
+    assert_eq!(runs(&w, 0), Some(header(&w, first)));
+    // The third thread's time goes to core 1, which takes it.
+    w.cored_mut().on = Some(1);
+    assert_eq!(
+        by(&mut w, 0, Op::Configure(control, slot(c, 4), true)),
+        JoinOutcome::Done
+    );
+    assert!(w.take(1) || (w.halt(1) && w.serve(1)));
+    assert_eq!(runs(&w, 1), Some(header(&w, third)));
+    // The first gives up the core to the second; the second gives it
+    // up, and the look stands the two down and stops there, with the
+    // first at the head of the queue.
+    assert!(w.yield_core(0));
+    assert_eq!(runs(&w, 0), Some(header(&w, second)));
+    assert!(w.yield_core(0));
+    let on = w.kernel.running(0).unwrap();
+    assert_eq!((on.thread, on.registers), (None, Some(header(&w, second))));
+    assert!(!w.kernel.is_idle(0).unwrap());
+    assert_eq!(
+        w.kernel.ready_head(0).unwrap().map(|t| t.at().raw()),
+        Some(header(&w, first))
+    );
+    // The second is stopped from core 1 and its registers asked for.
+    assert_eq!(by(&mut w, 1, Op::Suspend(second)), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(second)), JoinOutcome::Busy);
+    assert!(w.kernel.asked(0).unwrap());
+    let (interrupts, wakes) = (w.cored().hw.interrupts, w.cored().hw.wakes);
+    assert!(w.serve(0));
+    let on = w.kernel.running(0).unwrap();
+    let first = Some(header(&w, first));
+    assert_eq!((on.thread, on.registers), (first, first));
+    assert_eq!(
+        (w.cored().hw.interrupts, w.cored().hw.wakes),
+        (interrupts, wakes)
+    );
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(second)), JoinOutcome::Done);
 }
 
 /// Review finding C41-1. A thread stopped by a call on another core
@@ -13352,6 +13952,243 @@ fn answer_from_elsewhere() {
     assert_eq!(w.retire(2), Some(JoinOutcome::Done));
     assert_eq!(w.cored().hw.late, late + 1);
     assert!(w.kernel.running(1).unwrap().thread.is_none());
+}
+
+/// Review finding C-R-5. A thread that is stopped from another core
+/// in the middle of a call of its own that waits: its core stops
+/// running it and keeps its registers until that call is over. So no
+/// core runs the thread past its trap before the call has its status
+/// (started again, it is refused everywhere), a call for its
+/// registers is `Busy` and waits for nobody, and when the call is
+/// over the status is in the registers the core then saves. Directly
+/// and with the call as a trap, where the saved image is read.
+#[test]
+fn a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_again() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        let (mut w, reply, ep, third, ..) = lent_elsewhere();
+        let header = w.headers[&object(&w, third).0];
+        let at = Some(header.at().raw());
+        assert!(w.dispatch(2, third));
+        // Its call stops the server on core 1, and waits for it.
+        assert_eq!(
+            by(&mut w, 2, Op::ReplyRecv(reply, ep, 0, None)),
+            JoinOutcome::Waiting
+        );
+        // Stopped from core 0 meanwhile: core 2 answers that, runs it
+        // no longer and has its registers still.
+        assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Waiting);
+        assert!(w.serve(2));
+        let on = w.kernel.running(2).unwrap();
+        assert_eq!((on.thread, on.registers), (None, at));
+        assert!(w.serve(1));
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        // Started again, no core takes it: its call is not over.
+        assert_eq!(by(&mut w, 0, Op::Resume(third)), JoinOutcome::Done);
+        assert!(!w.dispatch(0, third));
+        assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Done);
+        // Its registers are asked for: `Busy` at once, the core that
+        // asks waits for nobody, and core 2 keeps them.
+        assert_eq!(by(&mut w, 0, Op::ReadRegisters(third)), JoinOutcome::Busy);
+        assert!(!w.cored().joined.is_waiting(0));
+        assert!(w.serve(2));
+        assert_eq!(w.kernel.running(2).unwrap().registers, at);
+        // The call is over: its status goes to the registers, which
+        // are on the core still, and the core saves them.
+        assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+        assert_eq!(w.kernel.running(2).unwrap().registers, at);
+        w.cored_mut().hw.status_saved = None;
+        assert!(w.save_registers(2));
+        if traps {
+            // The trap's number is register 0: the image's first word.
+            assert_eq!(columen_abi::x86_64::TRAP.raw(), 0);
+            let want = columen_abi::REPLIED | u64::from(columen_abi::Error::NotReady.raw());
+            assert_eq!(
+                w.cored().hw.status_saved,
+                Some(want),
+                "the status of a call it was stopped in"
+            );
+        }
+        assert_eq!(by(&mut w, 0, Op::ReadRegisters(third)), JoinOutcome::Done);
+        assert_eq!(by(&mut w, 0, Op::Resume(third)), JoinOutcome::Done);
+        assert!(w.dispatch(0, third));
+    }
+}
+
+/// The other side of C-R-5: no thread object is freed while a core
+/// has its registers loaded, a core in a call of its own included.
+/// Such a core keeps the registers of a thread that still has a
+/// capability; of one that is being destroyed (here by a revoke of
+/// the memory it was made from, and by the deletion of its last
+/// capability) it lets go when it answers the record that names it,
+/// though its own call is not over.
+#[test]
+fn a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed() {
+    // By Delete of its last capability, by Revoke of the memory it
+    // was made from, by Revoke of the memory of a CNode that holds
+    // its only capability (the thread has a capability until the
+    // dying CNode's slot is reached); and by the core's own call.
+    for (end, own) in [(0, false), (1, false), (2, false), (0, true)] {
+        let (mut w, a, b, c, d) = run_world();
+        let free: Vec<SlotRef> = [b, c, d]
+            .into_iter()
+            .flat_map(|cnode| (0..8).map(move |i| slot(cnode, i)))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect();
+        let (thread, time, memory) = (free[0], free[1], free[2]);
+        let (other, table) = (free[3], free[4]);
+        for dst in [memory, other] {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind: Kind::Untyped,
+                bits: 14,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        for (kind, dst) in [(Kind::Thread, thread), (Kind::SchedContext, time)] {
+            let make = Op::Retype {
+                untyped: memory,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        for op in [
+            Op::SetSpace(thread, slot(a, 4)),
+            Op::SetRoot(thread, slot(a, 5), 1000),
+            Op::BindSched(thread, time),
+            Op::Configure(S::sched_control_slot(), time, true),
+            Op::Resume(thread),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        let id = object(&w, thread);
+        let at = Some(w.headers[&id.0].at().raw());
+        let thread = if end == 2 {
+            let make = Op::Retype {
+                untyped: other,
+                kind: Kind::CNode,
+                bits: 0,
+                dsts: vec![table],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+            let inside = slot(object(&w, table), 0);
+            assert_eq!(w.apply(&Op::Move(thread, inside)), Ok(true));
+            inside
+        } else {
+            thread
+        };
+        // Core 0 ran it and has its registers; then it is in a call
+        // of its own that waits for core 2.
+        assert!(w.dispatch(0, thread));
+        assert!(w.yield_core(0));
+        if own {
+            // The core's own call destroys it: the registers go
+            // before the call waits for anybody.
+            let dropped = w.cored().hw.dropped;
+            let how = by(&mut w, 0, Op::Delete(thread, 1000));
+            assert_eq!(w.kernel.running(0).unwrap().registers, None);
+            assert_eq!(w.cored().hw.dropped, dropped + 1);
+            if how == JoinOutcome::Waiting {
+                w.serve(1);
+                w.serve(2);
+                assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+            } else {
+                assert_eq!(how, JoinOutcome::Done);
+            }
+            assert_eq!(w.model.object_kind(id), None);
+            w.settle();
+            continue;
+        }
+        assert!(w.dispatch(2, slot(a, 1)));
+        assert_eq!(by(&mut w, 0, Op::Suspend(slot(a, 1))), JoinOutcome::Waiting);
+        assert_eq!(w.kernel.running(0).unwrap().registers, at);
+        // The thread is destroyed from core 1: the call names it for
+        // core 0 and waits.
+        let end = match end {
+            0 => Op::Delete(thread, 1000),
+            1 => Op::Revoke(memory, 1000),
+            _ => Op::Revoke(other, 1000),
+        };
+        assert_eq!(by(&mut w, 1, end), JoinOutcome::Waiting);
+        assert_eq!(w.model.object_kind(id), Some(Kind::Thread));
+        let dropped = w.cored().hw.dropped;
+        assert!(w.serve(0));
+        assert!(w.cored().joined.is_waiting(0));
+        assert_eq!(w.kernel.running(0).unwrap().registers, None);
+        assert_eq!(w.cored().hw.dropped, dropped + 1);
+        assert!(w.serve(2));
+        assert!(matches!(
+            w.retire(1),
+            Some(JoinOutcome::Done | JoinOutcome::Preempted)
+        ));
+        assert_eq!(w.model.object_kind(id), None);
+        w.serve(1);
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        w.settle();
+    }
+}
+
+/// A thread that waits with a fault report is started, and its
+/// registers are still its owner's (kernel spec §4.3b): while the
+/// core it faulted on has them loaded the call is `Busy` and that
+/// core is asked; when it has served, they are read and written.
+#[test]
+fn the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted_on() {
+    let (mut w, a, _, c, _) = run_world();
+    let far = (0..8)
+        .map(|i| slot(c, i))
+        .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .unwrap();
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Endpoint,
+        bits: 0,
+        dsts: vec![far],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let ep = A {
+        via: Some(3),
+        index: far.index,
+    };
+    let faulter = slot(a, 0);
+    assert_eq!(w.apply(&Op::SetFaultEndpoint(faulter, Some(ep))), Ok(true));
+    let id = object(&w, faulter);
+    let at = Some(w.headers[&id.0].at().raw());
+    assert!(w.dispatch(0, faulter));
+    assert_eq!(by(&mut w, 0, Op::Faulted), JoinOutcome::Done);
+    assert!(matches!(
+        w.model.wait_of(id),
+        Some(Wait::Calling { fault: true, .. })
+    ));
+    // It waits and is started; the core it ran on has its registers.
+    assert!(w.model.obj_view(id).unwrap().started);
+    assert_eq!(w.kernel.running(0).unwrap().registers, at);
+    assert!(w.dispatch(1, slot(a, 1)));
+    let interrupts = w.cored().hw.interrupts;
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(faulter)), JoinOutcome::Busy);
+    assert!(w.kernel.asked(0).unwrap());
+    assert!(!w.cored().joined.is_waiting(1));
+    assert_eq!(w.cored().hw.interrupts, interrupts + 1);
+    let saved = w.cored().hw.saved;
+    assert!(w.serve(0));
+    assert_eq!(w.cored().hw.saved, saved + 1);
+    assert_eq!(w.kernel.running(0).unwrap().registers, None);
+    assert_eq!(by(&mut w, 1, Op::ReadRegisters(faulter)), JoinOutcome::Done);
+    let mut words = [7u64; 20];
+    words[17] = 0b10_0000_0010;
+    assert_eq!(
+        by(&mut w, 1, Op::WriteRegisters(faulter, words)),
+        JoinOutcome::Done
+    );
+    // It waits still: a write is no answer to its report.
+    assert!(matches!(
+        w.model.wait_of(id),
+        Some(Wait::Calling { fault: true, .. })
+    ));
+    w.settle();
 }
 
 /// A fault report that waits in the queue is received by a handler
@@ -15022,6 +15859,7 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
             assert!(total.arrived_woke > 0, "{total:?}");
         }
     }
+    ran_together(4);
 }
 
 /// What a thread, or whoever holds its capabilities, does about time:
@@ -15266,6 +16104,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
     }
+    ran_together(8);
 }
 
 /// Calls and receives with deadlines beside time and threads that
@@ -15523,6 +16362,27 @@ thread_local! {
     static CAPS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// What the calls for threads' registers came to: read, written
+    /// (and what was stored compared), refused for the words, `Busy`
+    /// with a core asked, made after that core served, the faults
+    /// read, written with flags that had to be cut, with flags that
+    /// had not, and an asked core that was in a call of its own; and
+    /// of a thread that waits with a fault report, a call made.
+    static REGISTERS_SEEN: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+    /// Whether the walk with faults also reads and writes the
+    /// registers of threads that wait with a fault report.
+    static REGISTERS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn registers_seen(which: usize) {
+    REGISTERS_SEEN.with(|seen| {
+        let mut all = seen.get();
+        all[which] += 1;
+        seen.set(all);
+    });
+}
+
 fn trap_seen(which: usize) {
     TRAPS_SEEN.with(|seen| {
         let mut all = seen.get();
@@ -15725,6 +16585,18 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         }
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
+        // In half the worlds each thread's time is on a core of its
+        // own, so that three cores run threads at once (review
+        // finding C-W-1); in the rest all time is on core 0 as the
+        // world is made, and threads meet on one core.
+        if (seed / 2) % 2 == 0 {
+            for (k, time) in [slot(a, 2), slot(a, 3), slot(c, 4)].into_iter().enumerate() {
+                w.cored_mut().on = u8::try_from(k).ok();
+                let op = Op::Configure(S::sched_control_slot(), time, true);
+                assert_eq!(w.apply(&op), Ok(true));
+            }
+            w.cored_mut().on = None;
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -15800,7 +16672,32 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 (true, false) => 10,
                 _ => 25,
             };
-            if faults && rng.chance(fault_chance) && !w.cored().joined.is_waiting(core) {
+            let reported: Vec<SlotRef> = threads
+                .iter()
+                .copied()
+                .filter(|s| {
+                    let t = w.model.slot_view(*s).ok().and_then(|v| v.cap);
+                    t.is_some_and(|c| fault_waits(&w, c.obj))
+                })
+                .collect();
+            if REGISTERS_TOO.get()
+                && !reported.is_empty()
+                && !w.cored().joined.is_waiting(core)
+                && rng.chance(12)
+            {
+                let t = reported[rng.below(reported.len())];
+                let op = if rng.chance(50) {
+                    Op::ReadRegisters(t)
+                } else {
+                    let mut words = [0u64; 20];
+                    for word in &mut words {
+                        *word = rng.next() >> 17;
+                    }
+                    words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                    Op::WriteRegisters(t, words)
+                };
+                w.call_for_registers(core, &op);
+            } else if faults && rng.chance(fault_chance) && !w.cored().joined.is_waiting(core) {
                 let op = match rng.below(40) {
                     _ if passive && on_lent && rng.chance(80) => Op::Faulted,
                     // A revoke of all the memory, a step at a time:
@@ -15841,7 +16738,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     fault_lent[3] += u64::from(timers.iter().any(|k| *k != core));
                     fault_lent[4] += u64::from(timers.contains(&core));
                 }
-                w.call_on(core, &op);
+                let went = w.call_on(core, &op);
+                // A fault's entry waits for no other core: so there
+                // is no time in which the faulting core, with queues,
+                // has the thread's registers and is not in the
+                // kernel under the lock.
+                if matches!(op, Op::Faulted) {
+                    assert_ne!(went, Some(JoinOutcome::Waiting), "a fault waits");
+                    assert!(!w.cored().joined.is_waiting(core), "a fault waits");
+                }
                 forgot += u64::from(had && named(&w).is_none());
             } else if passive && rng.chance(4) {
                 // Anything else a core may do, mappings made and
@@ -16353,6 +17258,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
     println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
+    // The walk is among cores (review finding C-W-1).
+    if only.is_none() {
+        ran_together(25);
+    }
     if only.is_none() && passive && !reserves {
         assert!(
             lent.0 > 0
@@ -16393,7 +17302,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     }
     // (With capabilities the walk spends its steps on those.)
     if only.is_none() && longs && !CAPS_TOO.get() {
-        assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
+        assert!(2 * long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
     }
@@ -16557,6 +17466,7 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         // Counts were left out of a budget's charge.
         assert!(total.uncounted > worlds / 10, "{total:?}");
     }
+    ran_together(20);
 }
 
 /// The walk of every call among three cores with queues, and time in
@@ -16591,6 +17501,7 @@ fn every_call_among_three_cores_meets_deadlines_alike_in_both() {
     }
     println!("{total:?}");
     assert!(total.timed_out > 0 && total.expired > 0, "{total:?}");
+    ran_together(25);
 }
 
 /// A Device taken back with a handler on every vector of every core:
@@ -17162,4 +18073,18 @@ fn long_messages_go_from_buffer_to_buffer_alike_in_both() {
             assert!(refused.contains_key(name), "never refused with {name}");
         }
     }
+}
+
+thread_local! {
+    /// Steps of this test's worlds with cores, and those after which
+    /// two cores or more ran threads (review finding C-W-1).
+    static TOGETHER: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The walk was among cores: after more than `floor` in a thousand
+/// of its steps two cores or more ran threads.
+fn ran_together(floor: u64) {
+    let (steps, two) = TOGETHER.get();
+    println!("steps after which two cores or more ran threads: {two} of {steps}");
+    assert!(two * 1000 > steps * floor, "{two} of {steps}");
 }
