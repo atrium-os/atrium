@@ -2539,7 +2539,7 @@ where the normal map that needs them arrives.
 ### 9.24 M5.1, step 2 as built so far: a material with a finish
 
 Not on main; in review. What is built is the contract, the reference
-and the device renderer; the game API, the cooker and texture levels
+the device renderer, the cooker and the game API; texture levels
 follow.
 
 - **The record.** `FINISH` (`0x101a`, `FinishParams`) is a material of
@@ -2601,6 +2601,23 @@ follow.
   the normal texture, the measures, the occlusion or the glow, with
   half the roughness or the metal swapped differs in 87,000 to 265,000
   pixels. Not yet run on our driver's CPU backend or the iGPU.
+- **From a glTF file to a game.** The cooker gives **every material a
+  finish, by glTF's own defaults** where the file says nothing (all
+  metal, all rough), except a material a surface stage draws. This is
+  a choice: a file that left metal unsaid was drawn matt before and is
+  now drawn as glTF says, as its author's tools show it. The file is
+  not trusted to keep glTF's ranges: a number that is not finite or a
+  normal scale past 16 is refused, the others are brought into range,
+  a texture on a second set of coordinates is refused, and a mesh with
+  any texture of a finish needs coordinates. One cooked image serves
+  as colour or as plain numbers, whichever a finish reads it as. The
+  scene index carries finishes after the looks under a flag of their
+  own (48 bytes each; a reader from before refuses the flag), bounded
+  on reading as the rest is; `Scene::finish` makes one by hand, and a
+  level's loader makes each material with its finish. A game's check:
+  a level whose ball is polished metal plays the same picture as the
+  finish set by hand (0 pixels differ) and not the plain material's
+  (484 differ).
 - **Not held to the formula:** the path tracer (`frame_at`, the picture
   of a worker without a device) traces a finish as the plain surface of
   its base colour.

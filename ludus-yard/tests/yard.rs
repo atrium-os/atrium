@@ -161,6 +161,20 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         let blob = blob(hash);
         device += word(&blob, 12) * word(&blob, 16) * 4;
     }
+    // A finish's numbers are sixty-four bytes, held once however many
+    // materials have the same ones.
+    let mut numbers: Vec<[u32; 8]> = index
+        .finishes
+        .iter()
+        .map(|f| {
+            [f.metallic, f.roughness, f.normal_scale, f.occlusion_strength, f.emissive[0], f.emissive[1], f.emissive[2], if f.normal.is_some() { 1.0 } else { 0.0 }]
+                .map(f32::to_bits)
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert!(!numbers.is_empty(), "the yard's materials have no finish");
+    device += 64 * numbers.len() as u64;
 
     let still = play(&dir.0, &bundle, "still", "");
     let pushed = play(&dir.0, &bundle, "pushed", "60 press right\n150 release right\n");
@@ -174,7 +188,8 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         // The channel carried placements and commits and nothing else: 64
         // bytes a placement, 42 a commit, after the commit that opened.
         assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
-        assert!(count("level-bytes") < 1024, "{tag}: eight models are named in {} bytes", count("level-bytes"));
+        // Each material's finish is 44 bytes more than a plain material's.
+        assert!(count("level-bytes") < 1280, "{tag}: eight models and their finishes are named in {} bytes", count("level-bytes"));
         // The last commit was drawn, and frames in which nothing moved
         // were not committed. A worker that falls behind may skip to the
         // newest version, but never more than one at a time.

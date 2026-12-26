@@ -25,6 +25,7 @@ pub use fresco_3d::MAX_BATCH_ROWS;
 pub use fresco_3d::{Joint, MAX_POSE_JOINTS};
 pub use fresco_3d::{EmitterParams, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES};
 use fresco_3d::EMITTER;
+use fresco_3d::{FinishParams, FINISH};
 use fresco_3d::{StageAssetParams, StagedParams, STAGED, STAGE_ASSET};
 pub use fresco_3d::STAGE_INTERFACE;
 use fresco_3d::{PoseParams, SkinnedParams, POSE, POSE_JOINT_BYTES, SKINNED};
@@ -77,6 +78,27 @@ pub struct Geometry(u32);
 pub struct Texture(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Material(u32);
+/// The finish of a surface of the metallic-roughness model
+/// ([`Scene::finish`]): metal from 0 to 1, roughness from 0 (a mirror) to
+/// 1 (chalk), and its textures, each read at the mesh's one set of
+/// coordinates. `measures` multiplies roughness by its green and metal by
+/// its blue; `normal` leans the surface's normal, scaled by
+/// `normal_scale`; `occlusion`'s red dims the environment's light by
+/// `occlusion_strength`; `emissive` is light the surface sends of
+/// itself, times `emissive_texture`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finish {
+    pub metallic: f32,
+    pub roughness: f32,
+    pub measures: Option<Texture>,
+    pub normal: Option<Texture>,
+    pub normal_scale: f32,
+    pub occlusion: Option<Texture>,
+    pub occlusion_strength: f32,
+    pub emissive: [f32; 3],
+    pub emissive_texture: Option<Texture>,
+}
+
 /// A game's own surface stage, from the title's assets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stage(u32);
@@ -335,6 +357,29 @@ impl Scene {
         let node = self.node()?;
         let params = MaterialParams { base_colour, base_colour_texture: texture.map_or(0, |t| t.0) };
         self.set(node, MATERIAL, &params)?;
+        Ok(Material(node))
+    }
+
+    /// A surface of the metallic-roughness model: what [`Scene::material`]
+    /// takes, and its finish. A model, a batch and a skinned model are
+    /// drawn with it as with any material.
+    pub fn finish(&mut self, base_colour: [f32; 3], texture: Option<Texture>, finish: &Finish) -> Result<Material> {
+        let node = self.node()?;
+        let named = |texture: Option<Texture>| texture.map_or(0, |t| t.0);
+        let params = FinishParams {
+            base_colour,
+            base_colour_texture: named(texture),
+            metallic: finish.metallic,
+            roughness: finish.roughness,
+            metallic_roughness_texture: named(finish.measures),
+            normal_texture: named(finish.normal),
+            normal_scale: finish.normal_scale,
+            occlusion_texture: named(finish.occlusion),
+            occlusion_strength: finish.occlusion_strength,
+            emissive: finish.emissive,
+            emissive_texture: named(finish.emissive_texture),
+        };
+        self.set(node, FINISH, &params)?;
         Ok(Material(node))
     }
 

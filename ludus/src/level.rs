@@ -43,7 +43,29 @@ impl Level {
                 Some(at) => Some(*at_index(&textures, at).ok_or(ludus_scene::Error::Protocol(LACKS))?),
                 None => None,
             };
-            materials.push((scene.material(material.base_colour, texture)?, None));
+            let finish = (0u32..).zip(&index.finishes).find(|(_, f)| at_index(&index.materials, f.material).is_some_and(|m| std::ptr::eq(m, material)));
+            let made = match finish {
+                Some((_, finish)) => {
+                    let named = |at: Option<u32>| match at {
+                        Some(at) => at_index(&textures, at).copied().map(Some).ok_or(ludus_scene::Error::Protocol(LACKS)),
+                        None => Ok(None),
+                    };
+                    let finish = ludus_scene::Finish {
+                        metallic: finish.metallic,
+                        roughness: finish.roughness,
+                        measures: named(finish.measures)?,
+                        normal: named(finish.normal)?,
+                        normal_scale: finish.normal_scale,
+                        occlusion: named(finish.occlusion)?,
+                        occlusion_strength: finish.occlusion_strength,
+                        emissive: finish.emissive,
+                        emissive_texture: named(finish.emissive_texture)?,
+                    };
+                    scene.finish(material.base_colour, texture, &finish)?
+                }
+                None => scene.material(material.base_colour, texture)?,
+            };
+            materials.push((made, None));
         }
         let mut stages: Vec<([u8; 32], ludus_scene::Stage)> = Vec::new();
         for look in &index.looks {
