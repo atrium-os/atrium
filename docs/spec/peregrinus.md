@@ -488,11 +488,11 @@ Everything the runtime asks of the FreeBSD kernel today, and what it becomes.
 | --- | --- | --- |
 | Jail, sysfil, vnet, overlay volume | a cell and its capabilities; the persona's network stack cell; the store cell | simpler; the sysfil audit of §7.1 is void |
 | Hospes `procctl` hook for raw `syscall` (§10.4) | the trap page, with trap dispatch on for the cell | better: trapping from outside the trap page is the default, not an add-on. Every Peregrinus cell asks for dispatch in its manifest. The hook itself is FreeBSD-only work |
-| **Dual-mapped code cache** (one memory, a writable view and an executable view; §6 row 3, decision 4) | **forbidden.** A frame mapped executable anywhere is mapped writable nowhere. A JIT writes, unmaps, maps executable, and flips back to patch; each flip is a call and a TLB flush | the largest change. The translator patches code constantly (block chaining). On Columen it must batch emission and chain through writable *data* slots instead of patching instructions. Affects the translated (arm64) lane only |
+| **Dual-mapped code cache** (one memory, a writable view and an executable view; §6 row 3, decision 4) | **forbidden.** A frame mapped executable anywhere is mapped writable nowhere. A JIT writes, unmaps, maps executable, and flips back to patch. The rule is per frame (up to 2 MiB), not per page: a flip takes the whole frame out of execution for every thread, and costs a call plus a shootdown on every core that ran the address space | the largest change. The translator patches code constantly (block chaining). On Columen it must batch emission and chain through writable *data* slots instead of patching instructions. Affects the translated (arm64) lane only |
 | Native lane: guest code mapped from the PE or ELF image; write-or-execute pages flipped on faults (§10.4) | the same, under the `jit` grant | the grant is needed even though nothing is translated: the guest's code is unverified code. Columen's text names "Vaahana's translator"; it must mean every Peregrinus cell |
-| Fault signals (`SIGSEGV`, `SIGBUS`) with register context, for Windows exceptions, guard pages, written-code detection and thread suspension | a fault message on the thread's fault endpoint; POSIX signals exist only as the personality library's emulation (system §5.4), which is slow | the runtime's fault path must not assume signals. On Columen it is a handler thread in the same cell reading fault messages. Exception-heavy programs make this a hot path: measure |
+| Fault signals (`SIGSEGV`, `SIGBUS`) with register context, for Windows exceptions, guard pages, written-code detection and thread suspension | a fault message on the thread's fault endpoint (built: five words, instruction pointer, address, error, cause, count; the instruction re-runs after the reply); POSIX signals exist only as the personality library's emulation (system §5.4), which is slow | the runtime's fault path must not assume signals. On Columen it is a handler thread in the same cell reading fault messages. Exception-heavy programs make this a hot path: measure |
 | Large sparse reservations, commit on demand, many `mprotect` calls (`VirtualAlloc`, the 47-bit guest range) | requests to the memory manager cell; page faults go through a user-space pager | the performance risk Columen already names, concentrated here. Measure with a real program at Columen's M3 |
-| TEB pointer in the thread's GS base (`sysarch`, or `wrgsbase`) | must be settable by the thread itself | not stated in the kernel spec today: an ask (§11.4) |
+| TEB pointer in the thread's GS base (`sysarch`, or `wrgsbase`) | `WRGSBASE` in the thread itself; FS and GS base are per-thread registers, saved and restored (built) | none |
 | Threads and `_umtx_op` | the personality library (system §5.5) | none |
 | `fork`, `execve` | spawn is native; `fork` is copy-on-write through the memory manager and slow (system §4.7) | Windows children are already guests inside one process. The Linux layer should prefer spawn |
 | Files, sockets, `kqueue` | the personality library over the store and network cells | the Linux layer today emulates `epoll` on `kqueue`; on Columen that would be an emulation on an emulation. It should sit on a shared POSIX core beside the FreeBSD personality |
@@ -535,14 +535,24 @@ Rules for the design phase. Each is cheap today and expensive to retrofit.
 6. **Do not deepen FreeBSD-specific Linux emulation.** Until the POSIX core exists, the
    in-jail Linux layer stays at "programs that pass".
 
-Asks for the Columen specs (theirs to decide; listed here so they are not lost):
+Asks put to the Columen design thread, with its answers of 2026-12-26 (x86-64 only is built):
 
-| # | Ask |
-| --- | --- |
-| C1 | The `jit` grant covers every Peregrinus cell, native lane included, not only the translator. |
-| C2 | A thread can set its own FS and GS base. |
-| C3 | A cost model for a cell with hundreds of megabytes of executable frames (a game): one frame and one grant slot per piece of code does not scale to that as written. |
-| C4 | A fast path for a fault handled by another thread of the same cell. |
-| C5 | Trap dispatch is on for Peregrinus cells by manifest, and the spec's caution about it (injected code reaches the library) is accepted there, since all code in such a cell is already hostile. |
-| C6 | Peregrinus's fault and memory paths are among the M3 measurements. |
+| # | Ask | Answer |
+| --- | --- | --- |
+| C1 | The `jit` grant covers every Peregrinus cell, native lane included, not only the translator. | Fits. The grant is bound to an address space, not to a translator; kernel §3.5's wording will be changed. |
+| C2 | A thread can set its own FS and GS base. | Covered and built: FSGSBASE is on, no kernel call. |
+| C3 | A cost model for a cell with hundreds of megabytes of executable frames. | Not one slot per page: frames go up to 2 MiB, so 300 MB of code is about 150 frames and 150 grant copies, mapped with `MapBatch`. The real costs are that a flip stops the whole frame for every thread and that an unmap waits for the other cores (it can answer Busy once). Code and writable data cannot share a frame, so the edges of PE sections need small frames. |
+| C4 | A fast path for a fault handled by another thread of the same cell. | Not there. It works today but changing the faulter's registers costs four kernel entries (fault, read registers, write registers, reply). A reply that carries registers is listed as open, to be decided on M3 numbers. |
+| C5 | Trap dispatch by manifest for Peregrinus cells. | As specified (kernel §5.2, off unless the manifest asks); not built yet. Without it a foreign trap is a fault message. |
+| C6 | Peregrinus's fault and memory paths among the M3 measurements. | Will be added. |
 
+What the answers add to the rules above:
+
+7. **Lay out guest code by how often it is patched.** On Columen the loader picks small
+   frames where code is patched or sits beside writable data (the edges of PE sections,
+   pages a guest rewrites) and large frames elsewhere. The runtime's region table
+   (`rt/win/mem.rs`) already records each region's kind; keep page protections flowing
+   through it so that this choice has one place to live.
+8. **Count faults that change registers.** Each costs four kernel entries on Columen
+   until C4 is settled. Windows exception dispatch and thread suspension are the two
+   users; neither should grow new fault-driven tricks in the native lane.
