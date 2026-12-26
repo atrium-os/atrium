@@ -852,6 +852,17 @@ queues already had for an engine reset, and the front-end fails those with
 EIO (`rdna2_fe_q_state`, `QState::landed`). The queues take new work at
 once. A queue whose HQD will not take after the reset is the only one lost.
 
+A dropped submission reads as failed from then on, never as done, whatever
+the fence says later. Each hardware queue keeps up to `RDNA2_HQ_DEAD_N` (4)
+dead ranges, one per reset that dropped work (`rdna2_hq_dead_add`): a GPU
+reset, a shared GFX ring reset, and a compute queue reset
+(`rdna2_hq_reset`, which moves the fence past the dropped work only after
+recording it). A range that touches the newest one joins it; otherwise it
+is a range of its own, so work that landed between two resets stays done.
+When the ranges run out, the two oldest merge, so the work between them
+reads failed (the safe side). A copy queue's single range is widened by a
+second engine reset, never replaced.
+
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway
 through a register sequence while GC goes down. The reset runs on the

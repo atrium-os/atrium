@@ -411,6 +411,13 @@ struct rdna2_hq_own {
 	uint32_t	uid;
 };
 
+/*
+ * Dead ranges a hardware queue keeps: one per reset that dropped work, so
+ * work that landed between two resets is not marked failed. When they run
+ * out the two oldest merge, widening (failed, never done).
+ */
+#define RDNA2_HQ_DEAD_N	4
+
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
@@ -443,11 +450,17 @@ struct rdna2_hq {
 	uint64_t	owner;
 	bool		held;
 	bool		kiq;
-	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
-	bool		dead;
-	uint32_t	dead_lo, dead_hi;
+	/*
+	 * Submissions a reset dropped, oldest first: each [lo, hi] reads as
+	 * failed, never done, whatever the fence says. hq_mtx.
+	 */
+	u_int		ndead;
+	struct {
+		uint32_t lo, hi;
+	}		dead[RDNA2_HQ_DEAD_N];
 };
 void	rdna2_mec_enable(struct rdna2_softc *sc);
+void	rdna2_hq_dead_add(struct rdna2_hq *q, uint32_t lo, uint32_t hi);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
 void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);
