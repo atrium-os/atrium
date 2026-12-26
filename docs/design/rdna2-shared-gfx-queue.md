@@ -1,10 +1,43 @@
 # Sharing the iGPU's graphics queue between apps (design note)
 
-Status: proposal for review, 2026-12-26. Nothing here is built yet.
+Status: approach agreed by the reviewer (one kernel ring), 2026-12-26,
+with the changes of its first read folded in. Nothing here is built yet.
 Spec: [atrium-gpu-amd-rdna2.md](../spec/atrium-gpu-amd-rdna2.md),
 §5 "Stage 9a-9b" (the graphics queue for clients), "Copy queues for
 clients" (the shared-ring pattern this follows), "A reset an app causes is
 charged to it".
+
+## 0. First: the compute leak, and the leak that exists today
+
+**Compute queues of different clients run side by side** on the MEC, and
+frescod composites on compute. A jailed app's shader may therefore read
+LDS that the compositor left, which can hold pixels of other apps'
+windows. A cleaner between jobs doesn't help when queues run at the same
+time, and zeroing added by our compiler doesn't stop raw ISA.
+
+- `tests/si_leftover.c` proves or disproves it:
+  1. a positive control (one client reads its own writer's LDS);
+  2. compute, one client after another;
+  3. compute at the same time (a second process stands in for frescod);
+  4. the graphics queue, one owner after the next, as today.
+- Each client has its own VM, so its own VMID, which is all the hardware
+  tells clients apart by. A client in another jail differs only in its
+  account, so the test needs no jails. The broker-minted variant rides
+  in boot B.
+- If case 3 leaks, that fix comes before sharing. The two real options:
+  - CU masks (`COMPUTE_STATIC_THREAD_MGMT_SE*` in the HQD/MQD) that keep
+    frescod's compute on CUs no app uses. That costs frescod or apps
+    CUs; gfx1036 has only 2 CUs (1 WGP), so it means one CU each.
+  - Running compute from different accounts one after another, with the
+    cleaner between. That costs concurrency.
+  Which one is a choice about what users get (compositor smoothness
+  against app throughput). It goes to Shankar with the test's result.
+- The R9700 (GFX12, MES) needs the same test: its compute queues of
+  different processes also run side by side.
+- **Case 4 is a leak that exists today** if it fires: a second app gets
+  the graphics HQD after the first, with no cleaner. The switch sequence
+  and the cleaner (§3) fix that now, so they can land switched on for
+  that case without waiting for sharing.
 
 ## 1. Where it stands
 
@@ -73,11 +106,39 @@ job's client differs from the last one's, the kernel writes, in VMID 0:
    registers.
 3. The cleaner (below).
 
-What `CLEAR_STATE` doesn't reset (SH and uconfig registers) is set by our
-executor's preamble and per-draw state. A step audits that, and a test
-proves it (§6 step 2). A hostile previous client can then neither break
-the next one's draws nor leave values for it to read. Writing to
-privileged registers stays refused (`si_privreg`).
+What `CLEAR_STATE` doesn't reset is audited, registers and CP packet
+state both, and each item is either set by the kernel at the switch or
+always set by our executor before use:
+
+- SH and uconfig registers: set by the executor's preamble and per-draw
+  state.
+- `SET_PREDICATION`: the kernel ends any predication at the switch.
+  Negative test: A ends its IB with predication on, and B must still
+  draw.
+- Streamout: not offered to clients; the kernel writes the streamout
+  enables off at the switch.
+- GDS, GWS and OA: clients get none (`GDS_VMID*_SIZE` 0 and an empty OA
+  mask for client VMIDs). The audit checks the module sets them so.
+- Active queries (occlusion, pipeline statistics): the kernel stops them
+  at the switch.
+- `SET_BASE` (index buffer and draw-indirect base): the executor sets
+  both before every indexed or indirect draw. The kernel resets them to
+  0 at the switch too.
+
+A hostile previous client can then neither break the next one's draws
+nor leave values for it to read. Writing to privileged registers stays
+refused (`si_privreg`).
+
+**The constant engine (CE RAM), HIGH.** On gfx10, CE RAM survives from one
+IB to the next. The kernel doesn't parse client IBs, so it can't refuse
+`INDIRECT_BUFFER_CONST`, `WRITE_CONST_RAM` or `DUMP_CONST_RAM` by
+reading them. Two ways, checked in this order:
+1. Check whether the CE runs at all in our bring-up. If its microcode is
+   halted or the ring has no CE stream, a client's CE packet can't run.
+   The test then shows that it doesn't.
+2. Otherwise, clear CE RAM at the switch: a kernel CE IB that writes it
+   with zeros. Test it like the cleaner: A writes CE RAM, B dumps it and
+   must see zeros, with an inject-off control.
 
 **Leftover LDS and registers (the LeftoverLocals class of leak).**
 - A wave can read LDS and VGPRs that a previous wave, possibly from
@@ -89,10 +150,8 @@ privileged registers stays refused (`si_privreg`).
   the graphics ring in VMID 0 at each switch. It fills every CU with
   workgroups that zero all their LDS and all their VGPRs and SGPRs.
   Cost to be measured (expected tens of µs).
-- The same leak exists today between compute queues of different clients,
-  which run side by side on the MEC. That is out of scope here, but I've
-  noted it for a row of its own: it would need the cleaner between jobs
-  on the MEC too, or keeping clients off shared CUs.
+- The same leak may exist between compute queues of different clients,
+  which run side by side; §0 tests it first.
 
 **Per-jail limits.**
 - A virtual graphics queue counts against the fd's existing queue quota
@@ -100,24 +159,28 @@ privileged registers stays refused (`si_privreg`).
 - One per device, per jail account (`FEAT_ACCOUNT_PER_JAIL`), so a jail
   can't buy more turns by opening more queues.
 - At most 16 virtual graphics queues on the device. The 17th gets `EBUSY`.
+- The cleaner runs between jail accounts only. Two queues of one jail
+  trust each other.
 
 ## 4. Fair turns
 
 - The scheduler takes turns **per jail account, not per queue**, round
   robin among accounts that have work waiting.
-- A turn is one job, or a client's jobs up to a 2 ms budget estimated
-  from that client's recent job times. Then the next account goes. A
-  frame of an app is usually one job, so two games alternate frame by
-  frame.
+- A turn is one job. A frame of an app is usually one job, so two games
+  alternate frame by frame.
+- Each account carries its GPU time, decayed (a half-life of about a
+  second). When several accounts wait, the heaviest goes last.
+- A job running over 1 s while others wait earns its account a logged
+  strike: a kernel log line and a per-account counter that the GPU status
+  CLI shows. The job isn't killed.
 - Only one client's jobs are in the ring at a time. The next client's
   jobs are written after the switch sequence, so they can't start
   before the previous client's jobs end.
 - **A long job still blocks the others until it ends.** Without
-  preemption, the bound is the hang check: 4 s, as today. A shorter limit
-  while others wait (for example, a job running 1 s with others queued is
-  stopped and charged as a hang) would change what users get: long
-  legitimate work would fail. I'd leave it at 4 s and ask Shankar before
-  shortening it.
+  preemption, the bound is the hang check: 4 s, as today. That is
+  acceptable for now, not for what ships. Changing the limit, or using
+  MCBP, is a later decision for Shankar (recorded in HANDOFF); the
+  strikes above give the data for it.
 - **The compositor's frame deadline.**
   - frescod composites on a *compute* queue on the MEC, which runs
     beside the graphics ring and isn't behind games' draws. Raising that
@@ -174,54 +237,51 @@ one client has work running when anything goes wrong.
 
 ## 7. Steps, each with its test
 
-Each kernel step needs a boot (Shankar's yes for each). Host work comes
-first: kernel unit tests where they exist, cross builds, and the review.
+Host work comes first for each boot: cross builds, unit tests where they
+exist, and the review. Each boot needs Shankar's yes.
 
-1. **Virtual graphics queues on one kernel ring** (`rdna2_gq.c` grows the
-   scheduler; `fe_q_new`, submit, wait and close move to virtual queues).
-   - *Test* (new si-client-test case): two and three clients drawing
-     interleaved triangles, 50 submits each. Every one is pixel-exact,
-     and each client's fences come in order. The existing 32 cases still
-     pass.
-   - **Boot.**
-2. **The switch sequence** (wait, `CONTEXT_CONTROL`, `CLEAR_STATE`) and
-   the register audit.
-   - *Test:* client A's IB sets the context, SH and uconfig registers the
-     executor uses to garbage. Client B's draw must stay exact.
-   - *Negative control:* the switch sequence off (an inject bit) shows the
-     test can fail.
-   - **Boot.**
-3. **The cleaner shader.**
-   - *Test:* client A writes a pattern to all of LDS and its VGPRs.
-     Client B reads LDS and VGPRs without writing them and must see zeros.
-   - *Negative control:* with the cleaner off (inject bit), B sees A's
-     pattern.
-   - Measure the cleaner's cost per switch, 3 runs.
-   - **Boot.**
-4. **Close, kill and hang** (§5).
-   - *Tests:*
-     - A closes with a long job running and finishes within 1 s.
-     - A's job never ends (inject: `WAIT_REG_MEM` on memory that never
-       changes): B's waiting jobs land, A gets `EIO`, the reset is
-       charged to A.
-     - The minted-through-the-broker kill of the HIGH row.
-     - A full GFX reset happens only when the unmap is injected to fail.
-   - **Boot.**
-5. **Two apps through Vulkan.**
-   - *Test:* the two-drawer case: Ludus drawing while a second client
-     (`loader_graphics_instance_rows`) starts after Ludus's first frame.
-     Both stay exact, and Ludus's frame time is recorded with and without
-     the second app, 3 runs each.
-   - Then the `loader_*` sweep and Ludus's jailed gate.
-   - **Boot.**
-6. **Later:** compositor priority on the MEC queue, and MCBP
-   investigation for a hard deadline.
+- **Before boot A:** `si_leftover` (§0), which can share a boot with
+  other checks. If case 3 leaks, its fix comes next and goes to Shankar
+  as a choice.
+- **Boot A: steps 1 to 3.** Sharing sits behind a module feature bit, off
+  by default. Each isolation test runs with its inject-off control.
+  1. Virtual graphics queues on one kernel ring (`rdna2_gq.c` grows the
+     scheduler; `fe_q_new`, submit, wait and close move to virtual
+     queues). *Test* (new si-client-test case): two and three clients
+     draw interleaved triangles, 50 submits each. Every one is
+     pixel-exact, and each client's fences come in order. The existing 32
+     cases still pass with sharing off and on.
+  2. The switch sequence and the audit of §3. *Tests:* A sets the
+     context, SH and uconfig registers the executor uses to garbage, and
+     B's draw stays exact; A ends with predication on, and B still
+     draws; the CE RAM test. *Control:* the switch sequence off (inject
+     bit) shows each test can fail.
+  3. The cleaner shader. *Test:* `si_leftover` case 4 and the sharing
+     version of it (A and B on virtual queues): B sees zeros. *Control:*
+     the cleaner off, B sees A's marker. Its cost per switch, 3 runs.
+  Step 1 may reach main only with sharing off, and it stays off until
+  steps 2 and 3 pass. Steps 2 and 3 go on for the one-owner-after-another
+  case at once (§0).
+- **Boot B: step 4, close, kill and hang (§5).** *Tests:*
+  - A closes with a long job running and finishes within 1 s.
+  - A's job never ends (inject: `WAIT_REG_MEM` on memory that never
+    changes): B's waiting jobs land, A gets `EIO`, the reset is charged
+    to A.
+  - The HIGH row's kill, with a client minted through the broker: charged
+    to its jail, counts toward the ban, no full GFX reset.
+  - A full GFX reset happens only when the unmap is injected to fail.
+  - Strikes are counted for a 2 s job while another client waits.
+- **Boot C: step 5, two apps through Vulkan, and the sweep.** *Test:* the
+  two-drawer case: Ludus drawing while a second client
+  (`loader_graphics_instance_rows`) starts after Ludus's first frame.
+  Both stay exact, and Ludus's frame time is recorded with and without
+  the second app, 3 runs each. Then the `loader_*` sweep and Ludus's
+  jailed gate.
+- **Later:** compositor priority on the MEC queue, and MCBP
+  investigation for a hard deadline.
 
-## 8. Open questions for the reviewer
+## 8. Decided in review
 
-- Is per-account round robin with a 2 ms turn budget the right default,
-  or one job per turn?
-- Should the cleaner run on every client switch, or only between
-  different jail accounts (cheaper; two queues of one jail trust each
-  other)? I lean to between accounts.
-- Should the compute-queue LeftoverLocals gap get its own row now?
+- One job per turn (no 2 ms budget for now).
+- The cleaner runs between jail accounts only.
+- The compute leak has its own HANDOFF row.
