@@ -488,51 +488,56 @@ with the device's local key. Each step has a command-line form.
 
 ### 10.11 Proposal: a system call class for the Windows lane (not accepted, not built)
 
-Why: the `app` class hides `modfind`, `modstat` and the trap module's call, so the runtime
-cannot seal its allow table in an app jail (§10.10), and it has no fork.
+Why: the `app` class hides the trap module's call, so the runtime cannot seal its allow
+table in an app jail (§10.10), and it has no fork. Revised after the code review thread's
+reading of the first draft (2026-12-26).
 
-**P1. Class `windows`** in `etc/jaild.policy.toml`: `include = ["app"]`, plus `modfind` and
-`modstat` (read-only module queries, as `networked` already has), plus
-`module_calls = ["sys/hospes_trap"]`. Nothing else. What it adds to what an app can reach:
-two read-only queries that show which modules are loaded, and one module call whose only
-effect is on the caller's own process (a table that takes system calls away from it).
-No consent item: it widens nothing a person would recognise.
+**P1. A fixed call number, in our kernel.** Today the module's call takes the first free
+loadable-module slot when it loads. A jail's filter is fixed at creation, so a filter that
+allowed "the slot hospes_trap had" would let through whatever module took that slot after
+an unload. Atrium owns the kernel: `hospes_trap` gets its own entry in freebsd-src's
+`syscalls.master`, which calls the module through a hook and answers `ENOSYS` when the
+module is not loaded. The number never changes and no other module can have it. A profile
+then names it like any other call, and jaild needs no change.
 
-**P2. `module_calls` in a profile (jaild).** A list of module names, each a validated token
-(`sys/` then lowercase letters, digits, `_`). When jaild makes a jail of that class it asks
-the kernel for the module (`modfind`, `modstat`), takes the call number the module was
-given at load, and adds that number to the jail's `sysfil.syscalls`. Rules:
+**P2. Class `windows`** in `etc/jaild.policy.toml`: `include = ["app"]` plus
+`hospes_trap`. Nothing else: no `modfind` or `modstat` (they would let a hostile app list
+the loaded modules), since the runtime calls the fixed number directly.
 
-- The module must be loaded and answer with a call number, or the jail is not made (the
-  class means "trapped"; a Windows app does not start untrapped by accident). jaild loads
-  `hospes_trap.ko` itself for the first such jail, as it loads `vmm.ko` for `allow_vmm`.
-- Only policy names modules; a manifest or a request cannot.
-- A jail's filter is fixed at creation, so the number must stay the module's while such a
-  jail lives. jaild never unloads the module; an unload by hand is already refused while
-  any process holds a table, and after an unload and reload jaild refuses new jails of the
-  class if the number changed while old ones are alive.
+**P3. Any signed manifest may ask for it** with `[capabilities] syscalls = "windows"`; the
+wrap flow writes that line for a Windows bundle. No code in portcullisd looks at
+`peregrinus.toml` (I3 holds). No consent item and no restriction: the class adds one call
+that can only take system calls away from its caller, so a native app that asks for it
+gains nothing.
 
-**P3. Who gets the class.** Portcullis decides, not the app: a bundle whose
-`peregrinus.toml` says `target = "windows"` gets `windows`; no other bundle may name it
-(`Capabilities::restricted()`), so a native app cannot pick it to reach the module call.
+**The I6 exception, stated plainly.** I6 says no kernel code is reachable only because an
+app is foreign, with `vmm.ko` as the one exception. This adds a second piece of kernel code
+that in practice only foreign apps will reach: `hospes_trap`'s call, five operations over a
+table of at most 16 ranges in the caller's own process, about 200 lines of bounds-checked
+Rust and the C around it, reviewed (hospes.md §13 R1). I6 would read: "...the exceptions
+are `vmm.ko`, for jails named in `[vmm]`, and the `hospes_trap` call, for jails of the
+`windows` classes."
 
 **P4. Fork is separate: class `windows-spawn`** = `windows` plus `fork`, `vfork`, `rfork`,
 `wait4`, `wait6`. It is a consent item like `terminal` ("Start other programs from its own
-folder"), asked at install or first launch, for Windows programs that call
-`CreateProcess`. What a child can run is what the parent can: files in the jail root (the
-signed bundle and the app's own overlay), under the same filter, uid, network and rctl
-`maxproc`. A forked child keeps the sealed allow table; `execve` drops it, and the new
-program is the runtime again, which seals its own before any Windows code runs.
+folder"), for Windows programs that call `CreateProcess`. Children share the jail, the
+filter, the uid, the network and the rctl limits; the class requires a memory limit for
+the jail next to `maxproc`, since fork multiplies memory. A forked child keeps the sealed
+allow table; `execve` drops it, and the new program is the runtime again, which seals its
+own before any Windows code runs.
 
 **What this does not close**, stated so nobody relies on it: `execve` is in `base`, so
-foreign code that jumps into libc can start a program from the overlay with no allow
-table. That program is still inside the same jail and filter, which are the boundary
-(§10.1); the trap is the correctness guard.
+foreign code that jumps into libc can start a program with no allow table. Whether it can
+run a native program it wrote itself depends on the app overlay being `noexec`; that is
+not checked yet and the gate measures it. Either way such a program is inside the same
+jail and filter, as a hostile native app would be: those are the boundary (I1), the trap
+is the correctness guard.
 
 **Gate for R2 with this in:** `winrawsys.exe` as a signed bundle through
-`portcullis launch` returns `c0000002`; `jls` shows the module's number in the jail's
-`sysfil.syscalls`; an `app`-class bundle calling the module's number gets `ENOSYS`; a jail
-of the class is refused when the module is not loadable.
+`portcullis launch` returns `c0000002`; an `app`-class bundle calling the number gets
+`ENOSYS`; with the module unloaded the call answers `ENOSYS` and the bundle still runs
+(untrapped, and it says so); loading another call module never lands on the number; the
+overlay `noexec` answer is recorded.
 
 ## 11. If Columen replaces FreeBSD
 
