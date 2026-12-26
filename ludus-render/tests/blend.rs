@@ -23,10 +23,14 @@ fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values.into_iter().flat_map(f32::to_le_bytes).collect()
 }
 
-/// A `mat4`, column by column, that keeps x and y and maps height z in
-/// [-1, 1] to depth: nearer the viewer (higher) is larger.
+/// A particle draw's constants: a `mat4`, column by column, that keeps x
+/// and y and maps height z in [-1, 1] to depth, nearer the viewer (higher)
+/// being larger; then its shape.
 fn view() -> Vec<u8> {
-    floats([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.5, 0., 0., 0., 0.5, 1.])
+    let mut out = floats([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.5, 0., 0., 0., 0.5, 1.]);
+    // Squares, not discs.
+    out.extend(floats([0.0; 4]));
+    out
 }
 
 /// The environment's light on every surface, and no sun.
@@ -76,8 +80,8 @@ impl Rig {
         };
         let scene = pipeline("scene.vert", Some("scene.frag"), 128, false, None, false).unwrap();
         let shadow = pipeline("shadow.vert", None, 64, false, None, false).unwrap();
-        let add = pipeline("particle.vert", Some("particle.frag"), 64, true, Some(Blend::Add), false).unwrap();
-        let over = pipeline("particle.vert", Some("particle.frag"), 64, true, Some(Blend::Over), false).unwrap();
+        let add = pipeline("particle.vert", Some("particle.frag"), 80, true, Some(Blend::Add), false).unwrap();
+        let over = pipeline("particle.vert", Some("particle.frag"), 80, true, Some(Blend::Over), false).unwrap();
         let show = pipeline("show.vert", Some("show.frag"), 0, false, None, true).unwrap();
         // What a pipeline cannot be at once.
         assert!(pipeline("shadow.vert", None, 64, false, Some(Blend::Add), false).is_err());

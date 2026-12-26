@@ -243,6 +243,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
         camera: camera(),
         environment,
         sun: Some(SunParams { direction: sun.direction.map(|x| x / 0.98f32.sqrt()), ..sun }),
+        emitters: Vec::new(),
     };
     let seen = primary_at(&expected, WIDTH, HEIGHT).unwrap();
     let lit = shaded_at(&expected, WIDTH, HEIGHT).unwrap();

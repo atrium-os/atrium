@@ -4,6 +4,8 @@
 // particle's colour and how much of it there is.
 layout(push_constant) uniform Draw {
     mat4 clip_from_rows;
+    // x: one for particles that fade towards their edge, zero for squares.
+    vec4 shape;
 } d;
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec2 uv;

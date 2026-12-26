@@ -9,7 +9,11 @@ use fresco_protocol::mesh::{MeshParams, MAX_TRIANGLES, MAX_VERTICES};
 use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
+mod emitter;
 mod render;
+pub use emitter::{
+    facing, EmitterParams, Particle, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES, MAX_SCENE_PARTICLES,
+};
 pub use render::{frame_at, primary_at, shaded_at, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
@@ -349,6 +353,12 @@ pub const MAX_POSE_JOINTS: u32 = 256;
 /// joint times where the joint puts it; then the rows place it in the
 /// world.
 pub const SKINNED: u32 = 0x1016;
+/// A source of particles: squares that face the eye, each where a closed
+/// formula of the record's numbers puts it ([`EmitterParams::live`]). They
+/// are drawn after everything else, hidden by what is nearer, hiding
+/// nothing, unlit and without shadows; emitters in the order of their node
+/// ids. Setting the record again with a later age moves them.
+pub const EMITTER: u32 = 0x1017;
 /// A geometry loaded by content hash from the title's asset store.
 pub const GEOMETRY_ASSET: u32 = 0x100f;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
@@ -1162,12 +1172,27 @@ pub struct Snapshot {
     /// file: the captured graph carries it.
     #[serde(skip)]
     pub sun: Option<SunParams>,
+    /// The emitters, in the order they are drawn. Not part of the captured
+    /// scene file: the captured graph carries them.
+    #[serde(skip)]
+    pub emitters: Vec<Emitter>,
+}
+
+/// An emitter of a resolved scene.
+#[derive(Clone, Debug)]
+pub struct Emitter {
+    /// Its node, which tells a renderer one emitter from another.
+    pub node: u32,
+    pub params: EmitterParams,
+    pub texture: Option<Arc<Texture>>,
 }
 
 impl Snapshot {
     fn resolve(nodes: &Nodes) -> Result<Self, &'static str> {
         let (mut camera, mut environment) = (None, None);
         let mut sun = None;
+        let mut emitters = Vec::new();
+        let mut particles = 0u32;
         let mut surfaces = Vec::new();
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
@@ -1239,6 +1264,21 @@ impl Snapshot {
                     if !pose.complete() {
                         return Err("invalid");
                     }
+                    continue;
+                }
+                Node::Emitter(params) => {
+                    let texture = match params.texture {
+                        0 => None,
+                        id => match nodes.get(&id) {
+                            Some(Node::Texture(t)) => Some(t.clone()),
+                            _ => return Err("invalid"),
+                        },
+                    };
+                    particles = particles.saturating_add(params.ceiling);
+                    if particles > MAX_SCENE_PARTICLES {
+                        return Err("capacity");
+                    }
+                    emitters.push(Emitter { node: id, params: params.clone(), texture });
                     continue;
                 }
                 Node::Batch(batch) => {
@@ -1340,6 +1380,7 @@ impl Snapshot {
             camera: camera.ok_or("invalid")?,
             environment: environment.ok_or("invalid")?,
             sun,
+            emitters,
         })
     }
 }
@@ -1420,6 +1461,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         camera,
         environment,
         sun: None,
+        emitters: Vec::new(),
     })
 }
 
@@ -1489,6 +1531,7 @@ enum Node {
     Batch(Arc<Batch>),
     Pose(Arc<Pose>),
     Skinned(SkinnedParams),
+    Emitter(EmitterParams),
     Camera(PhysicalCameraParams),
 }
 impl Node {
@@ -1500,6 +1543,8 @@ impl Node {
             Self::Texture(t) => t.charge(),
             Self::Batch(b) => b.charge().unwrap_or(usize::MAX),
             Self::Pose(p) => p.charge().unwrap_or(usize::MAX),
+            // What a renderer holds for its particles: a row each.
+            Self::Emitter(e) => 128usize.saturating_add((e.ceiling as usize).saturating_mul(BATCH_ROW_BYTES)),
             _ => 128,
         }
     }
@@ -1588,6 +1633,13 @@ impl Node {
                 }
                 Self::Batch(Arc::new(Batch { declared, rows: Vec::new() }))
             }
+            EMITTER => {
+                let e: EmitterParams = decode_exact(&p.params)?;
+                if !e.valid() {
+                    return Err("invalid");
+                }
+                Self::Emitter(e)
+            }
             SUN => {
                 let sun: SunParams = decode_exact(&p.params)?;
                 if !sun.valid() {
@@ -1631,6 +1683,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             Node::Batch(b) => (BATCH, fresco_protocol::encode(&b.declared)),
             Node::Pose(p) => (POSE, fresco_protocol::encode(&p.declared)),
             Node::Skinned(m) => (SKINNED, fresco_protocol::encode(m)),
+            Node::Emitter(e) => (EMITTER, fresco_protocol::encode(e)),
         };
         let payload = fresco_protocol::encode(&SceneNodeSetPayload {
             node_id: id,
@@ -3080,6 +3133,83 @@ mod geometry_tests {
             assert!(snapshot.sun.is_none());
             Ok(())
         }), Ok(2));
+    }
+
+    #[test]
+    fn an_emitter_is_taken_charged_for_its_ceiling_and_moved_by_setting_it_again() {
+        let fountain = |age: f32, ceiling: u32| EmitterParams {
+            origin: [0., 1., 0.],
+            age,
+            rate: 10.0,
+            lifetime: 2.0,
+            direction: [0., 1., 0.],
+            spread: 0.3,
+            speed: [1.0, 2.0],
+            gravity: [0., -9.8, 0.],
+            size: [0.1, 0.3],
+            colour: [[1.0, 0.8, 0.2, 1.0], [1.0, 0.1, 0.0, 0.0]],
+            texture: 0,
+            blend: BLEND_ADD,
+            soft: true,
+            seed: 3,
+            ceiling,
+        };
+        let mut s = Session::new(1 << 20).unwrap();
+        view(&mut s);
+        let version = s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        let before = s.used();
+        set(&mut s, 60, EMITTER, fountain(0.55, 20)).unwrap();
+        let mut graph = Vec::new();
+        let version = s
+            .commit(version, |_, snapshot, bytes, _| {
+                assert_eq!(snapshot.emitters.len(), 1);
+                assert_eq!(snapshot.emitters[0].node, 60);
+                // Born at 0, 0.1 .. 0.5.
+                assert_eq!(snapshot.emitters[0].params.live().len(), 6);
+                graph = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        // Charged for every particle it may have, whatever its age.
+        assert_eq!(s.used() - before, 128 + 20 * BATCH_ROW_BYTES);
+        let sent = fresco_protocol::encode(&fountain(0.55, 20)).unwrap();
+        assert!(graph.windows(sent.len()).any(|w| w == sent), "the capture carries the record as sent");
+        // Set again, later: the same node, the same charge, more particles.
+        set(&mut s, 60, EMITTER, fountain(5.0, 20)).unwrap();
+        let version = s
+            .commit(version, |_, snapshot, _, _| {
+                assert_eq!(snapshot.emitters[0].params.live().len(), 20);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s.used() - before, 128 + 20 * BATCH_ROW_BYTES);
+
+        // Refused: a ceiling too small for the rate, a number out of
+        // range, a texture that is not one, and more than a scene may hold.
+        assert_eq!(set(&mut s, 61, EMITTER, fountain(0.0, 19)), Err("invalid"));
+        s.rollback();
+        assert_eq!(set(&mut s, 61, EMITTER, EmitterParams { rate: f32::NAN, ..fountain(0.0, 20) }), Err("invalid"));
+        s.rollback();
+        set(&mut s, 61, EMITTER, EmitterParams { texture: 60, ..fountain(0.0, 20) }).unwrap();
+        assert_eq!(s.commit(version, |_, _, _, _| panic!("an emitter drawn with no texture")), Err("invalid"));
+        s.rollback();
+        let mut big = Session::new(MAX_SCENE_BYTES).unwrap();
+        view(&mut big);
+        for id in 0..=MAX_SCENE_PARTICLES / MAX_EMITTER_PARTICLES {
+            set(&mut big, 100 + id, EMITTER, fountain(0.0, MAX_EMITTER_PARTICLES)).unwrap();
+        }
+        assert_eq!(big.commit(0, |_, _, _, _| panic!("too many particles drawn")), Err("capacity"));
+        // Without one of them the rest fit. Everything staged was rolled
+        // back, so it is set again.
+        big.rollback();
+        view(&mut big);
+        for id in 1..=MAX_SCENE_PARTICLES / MAX_EMITTER_PARTICLES {
+            set(&mut big, 100 + id, EMITTER, fountain(0.0, MAX_EMITTER_PARTICLES)).unwrap();
+        }
+        assert!(big.commit(0, |_, snapshot, _, _| {
+            assert_eq!(snapshot.emitters.len(), 16);
+            Ok(())
+        }).is_ok());
     }
 
     #[test]

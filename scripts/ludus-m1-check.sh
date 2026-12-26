@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 19
+gate_begin ludus-m1 20
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -90,6 +90,14 @@ ran "a jointed arm is seen, lit and shadowed as the reference poses it, folded b
 ran "a blending pipeline adds to what is drawn, is hidden by what is nearer and hides nothing, and the show pass shows the finished colour" "
     a_blending_pipeline_adds_to_what_is_drawn_and_hides_nothing
     the_show_pass_shows_the_finished_colour"
+ran "a fountain and its smoke are where the formula puts them, and seen as the reference sees them at three ages" "
+    a_jet_is_where_the_formula_worked_by_hand_puts_it
+    a_spray_stays_in_its_cone_at_its_speeds_and_is_the_same_every_time
+    covering_particles_are_drawn_from_the_farthest
+    an_emitter_out_of_range_is_refused_and_has_no_particles
+    an_emitter_is_taken_charged_for_its_ceiling_and_moved_by_setting_it_again
+    particles_join_the_colour_behind_them_where_nothing_is_nearer
+    a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

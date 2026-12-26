@@ -278,6 +278,8 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V) -> V {
 /// of each pixel: the surface's reflectance times the environment with
 /// nothing in the way, plus the sun with its exact shadow. Flat shading from
 /// the triangle's own normal, turned to face the eye. No light bounces.
+/// Then the scene's particles, each emitter's in the order they are drawn,
+/// where nothing opaque is nearer along the pixel's ray.
 pub fn shaded_at(
     snapshot: &Snapshot,
     width: usize,
@@ -289,6 +291,8 @@ pub fn shaded_at(
     let accel = Accel::new(triangles(snapshot)?);
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
+    let (right, up, forward) = crate::facing(c);
+    let sprays: Vec<_> = snapshot.emitters.iter().map(|e| (e, e.params.drawn(c))).collect();
     Ok((0..width * height)
         .map(|pixel| {
             let u = ((pixel % width) as f32 + 0.5) / width as f32;
@@ -297,18 +301,49 @@ pub fn shaded_at(
                 add(sub(c.lower_left, c.origin), scale(c.horizontal, u)),
                 scale(c.vertical, v),
             ));
-            let Some((tri, t)) = accel.nearest(c.origin, dir) else {
-                return [env[0], env[1], env[2], 1.];
+            let hit = accel.nearest(c.origin, dir);
+            let mut colour = match hit {
+                None => env,
+                Some((tri, t)) => {
+                    let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
+                    let at = add(c.origin, scale(dir, t));
+                    let o = add(at, scale(n, 0.0002));
+                    let mut light = env;
+                    if let Some(sun) = &snapshot.sun {
+                        light = add(light, sunlight(&accel, sun, o, n));
+                    }
+                    mul(reflectance(snapshot, tri, at), light)
+                }
             };
-            let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
-            let at = add(c.origin, scale(dir, t));
-            let o = add(at, scale(n, 0.0002));
-            let mut light = env;
-            if let Some(sun) = &snapshot.sun {
-                light = add(light, sunlight(&accel, sun, o, n));
+            // A particle's square lies across the eye's line of sight;
+            // the ray meets its plane where it has gone as far forward as
+            // the particle's centre is.
+            let along = dot(dir, forward);
+            for (emitter, particles) in &sprays {
+                for p in particles {
+                    let from_eye = sub(p.centre, c.origin);
+                    let t = dot(from_eye, forward) / along;
+                    if !(along > 0. && t > 0. && hit.map_or(true, |(_, opaque)| t < opaque) && p.size > 0.) {
+                        continue;
+                    }
+                    let on = sub(scale(dir, t), from_eye);
+                    let (x, y) = (dot(on, right) / p.size, dot(on, up) / p.size);
+                    if !(x.abs() < 0.5 && y.abs() < 0.5) {
+                        continue;
+                    }
+                    let uv = [x + 0.5, 0.5 - y];
+                    let amount = p.amount(emitter.params.soft, uv);
+                    let mut rgb = [0, 1, 2].map(|k| f32::from(p.tint[k]) / 255.0 * amount);
+                    if let Some(texture) = &emitter.texture {
+                        rgb = mul(rgb, texture.sample(uv));
+                    }
+                    colour = match emitter.params.blend {
+                        crate::BLEND_OVER => add(rgb, scale(colour, 1. - amount)),
+                        _ => add(rgb, colour),
+                    };
+                }
             }
-            let [r, g, b] = mul(reflectance(snapshot, tri, at), light);
-            [r, g, b, 1.]
+            [colour[0], colour[1], colour[2], 1.]
         })
         .collect())
 }
@@ -543,6 +578,7 @@ mod tests {
                 PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] },
             )],
             geometry: Vec::new(),
+            emitters: Vec::new(),
             camera: PhysicalCameraParams {
                 origin: [0., 0., 2.],
                 lower_left: [-1., -1., 1.],
@@ -552,6 +588,80 @@ mod tests {
             environment: PhysicalEnvironmentParams { radiance: [1.; 3] },
             sun: None,
         }
+    }
+
+    /// One particle of side one that stays where it is born, its colour
+    /// (0.2, 0, 0) and its alpha 0.4.
+    fn still(origin: [f32; 3], blend: u8, soft: bool) -> crate::Emitter {
+        crate::Emitter {
+            node: 9,
+            params: crate::EmitterParams {
+                origin,
+                age: 0.5,
+                rate: 1.0,
+                lifetime: 1.0,
+                direction: [0., 1., 0.],
+                spread: 0.0,
+                speed: [0.0; 2],
+                gravity: [0.0; 3],
+                size: [1.0; 2],
+                colour: [[0.2, 0.0, 0.0, 0.4]; 2],
+                texture: 0,
+                blend,
+                soft,
+                seed: 1,
+                ceiling: 1,
+            },
+            texture: None,
+        }
+    }
+
+    #[test]
+    fn particles_join_the_colour_behind_them_where_nothing_is_nearer() {
+        // The quad fills the left half of the picture with 0.5 under an
+        // environment of one. A particle half a metre in front of it at
+        // x = -1 is 1.5 m from the eye, so on the picture it is the
+        // square from -1 to -1/3 across and a third either side of the
+        // middle line.
+        const SIDE: usize = 300;
+        let at = |image: &[[f32; 4]], x: f32, y: f32| {
+            let (column, line) = (((x + 1.) * 0.5 * SIDE as f32) as usize, ((1. - y) * 0.5 * SIDE as f32) as usize);
+            image[line * SIDE + column]
+        };
+        let close = |got: [f32; 4], want: [f32; 3], what: &str| {
+            assert!((0..3).all(|k| (got[k] - want[k]).abs() < 2e-3), "{what}: {got:?}, not {want:?}");
+        };
+        let shade = |emitters: Vec<crate::Emitter>| {
+            shaded_at(&Snapshot { emitters, ..quad_scene() }, SIDE, SIDE).unwrap()
+        };
+        let image = shade(vec![
+            still([-1., 0., 0.5], crate::BLEND_ADD, false),
+            // Behind the quad, and the same square of the picture's other half.
+            still([-1.5, 1.5, -0.5], crate::BLEND_ADD, false),
+            still([1., 0., 0.5], crate::BLEND_ADD, false),
+        ]);
+        close(at(&image, -0.6, 0.0), [0.5 + 0.2 * 0.4, 0.5, 0.5], "added to the quad");
+        close(at(&image, -0.6, 0.5), [0.5; 3], "the quad beside the particle");
+        close(at(&image, -0.2, 0.0), [0.5; 3], "the quad past the particle's edge");
+        close(at(&image, -0.6, 0.6), [0.5; 3], "a particle behind the quad is hidden");
+        close(at(&image, 0.6, 0.0), [1.0 + 0.2 * 0.4, 1.0, 1.0], "added to the environment");
+        let image = shade(vec![still([-1., 0., 0.5], crate::BLEND_OVER, false)]);
+        close(at(&image, -0.6, 0.0), [0.2 * 0.4 + 0.5 * 0.6, 0.3, 0.3], "over the quad");
+        // Two that cover, the nearer listed first: the farther is drawn
+        // first within an emitter, but these are two emitters, drawn in
+        // the order they are listed.
+        let image = shade(vec![
+            still([-1., 0., 0.5], crate::BLEND_OVER, false),
+            still([-1., 0., 0.25], crate::BLEND_OVER, false),
+        ]);
+        let once = 0.08 + 0.5 * 0.6;
+        close(at(&image, -0.6, 0.0), [0.08 + once * 0.6, 0.3 * 0.6, 0.3 * 0.6], "over, twice");
+        // A soft one is all there at its centre and nearly gone at its edge.
+        let image = shade(vec![still([-1., 0., 0.5], crate::BLEND_ADD, true)]);
+        let (middle, edge) = (at(&image, -0.667, 0.0)[0] - 0.5, at(&image, -0.36, 0.0)[0] - 0.5);
+        assert!((middle - 0.08).abs() < 1e-3, "a soft particle's middle adds {middle}");
+        // 0.92 of the way out: 1 - 0.92^2 of it is left.
+        assert!((edge - 0.08 * (1.0 - 0.92f32 * 0.92)).abs() < 3e-3, "a soft particle's edge adds {edge}");
     }
 
     #[test]

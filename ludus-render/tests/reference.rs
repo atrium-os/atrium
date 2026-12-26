@@ -131,6 +131,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 camera: camera(),
                 environment: environment(),
                 sun: None,
+                emitters: Vec::new(),
             },
         ),
         (
@@ -147,6 +148,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 camera: camera(),
                 environment: environment(),
                 sun: None,
+                emitters: Vec::new(),
             },
         ),
         (
@@ -157,6 +159,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 camera: camera(),
                 environment: environment(),
                 sun: None,
+                emitters: Vec::new(),
             },
         ),
     ]
@@ -305,6 +308,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.9, 0.6, 0.3])),
+        emitters: Vec::new(),
     }
 }
 
@@ -378,6 +382,7 @@ fn take(s: &Snapshot) -> Snapshot {
         camera: s.camera.clone(),
         environment: s.environment.clone(),
         sun: s.sun.clone(),
+        emitters: s.emitters.clone(),
     }
 }
 
@@ -773,6 +778,7 @@ fn crowd(side: u32) -> Snapshot {
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.3, 1.0])),
+        emitters: Vec::new(),
     }
 }
 
@@ -987,6 +993,7 @@ fn arms(arm: &Arc<Geometry>, wall: &Arc<Geometry>, joints: [Rows; 3]) -> Snapsho
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.7, 0.6])),
+        emitters: Vec::new(),
     }
 }
 
@@ -1070,4 +1077,148 @@ fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
     let lifted = arms(&arm, &wall, [away, after(&away, &fore), after(&away, &fore)]);
     let frame = renderer.render(&lifted).unwrap();
     compare("an arm carried off by its pose", &frame, &lifted);
+}
+
+/// A fountain in front of a wall, partly behind a card, and a column of
+/// smoke beside it: the first adds, soft; the second covers, textured.
+fn fountain(age: f32, texture: &Arc<Texture>) -> Snapshot {
+    use fresco_3d::{Emitter, EmitterParams, BLEND_ADD, BLEND_OVER};
+    let (wall, card) = (grid(8, |_, _| 0.0), card());
+    let water = EmitterParams {
+        origin: [0.0, -0.9, 0.5],
+        age,
+        rate: 150.0,
+        lifetime: 1.2,
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.3,
+        speed: [2.0, 3.0],
+        gravity: [0.0, -4.0, 0.0],
+        size: [0.05, 0.14],
+        colour: [[0.4, 0.6, 1.0, 0.9], [0.1, 0.2, 0.6, 0.0]],
+        texture: 0,
+        blend: BLEND_ADD,
+        soft: true,
+        seed: 11,
+        // 150 a second for 1.2 s is 180, and a little more as floats.
+        ceiling: 181,
+    };
+    let smoke = EmitterParams {
+        origin: [-1.2, -0.8, 0.2],
+        rate: 12.0,
+        lifetime: 2.5,
+        spread: 0.15,
+        speed: [0.5, 0.7],
+        gravity: [0.05, 0.0, 0.0],
+        size: [0.2, 0.5],
+        colour: [[0.8, 0.8, 0.8, 0.6], [0.5, 0.5, 0.5, 0.1]],
+        blend: BLEND_OVER,
+        soft: false,
+        seed: 5,
+        ceiling: 30,
+        ..water.clone()
+    };
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            placed(&wall, 0.7, Some([[2.4, 0., 0., 0.], [0., 1.4, 0., 0.], [0., 0., 1., -1.]])),
+            // Nearer the eye than the fountain, over part of its spray.
+            placed(&card, 0.3, Some([[0.15, 0., 0., 0.3], [0., 0.3, 0., -0.2], [0., 0., 1., 1.8]])),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
+        sun: Some(sun([0.5, 0.7, 0.6])),
+        emitters: vec![
+            Emitter { node: 40, params: water, texture: None },
+            Emitter { node: 41, params: smoke, texture: Some(texture.clone()) },
+        ],
+    }
+}
+
+/// Pixels compared (those where frame and reference see the same thing),
+/// how many of them differ in colour, and how many a particle touches.
+fn sprayed(frame: &Frame, snapshot: &Snapshot) -> (usize, usize, usize) {
+    let reference = shaded_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let bare = shaded_at(&Snapshot { emitters: Vec::new(), ..take(snapshot) }, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let (mut compared, mut wrong, mut touched) = (0, 0, 0);
+    for i in 0..reference.len() {
+        if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        compared += 1;
+        touched += usize::from(reference[i] != bare[i]);
+        let error = (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max);
+        wrong += usize::from(error > 0.02);
+    }
+    (compared, wrong, touched)
+}
+
+#[test]
+fn a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages() {
+    use ludus_render::device::Readback;
+    let mut renderer = renderer();
+    let texture = painted(64, [1.0, 0.9, 0.8]);
+    let mut frames = Vec::new();
+    for age in [0.3f32, 1.0, 5.0] {
+        let snapshot = fountain(age, &texture);
+        let live: Vec<usize> = snapshot.emitters.iter().map(|e| e.params.live().len()).collect();
+        let frame = renderer.render(&snapshot).unwrap();
+        let (compared, wrong, touched) = sprayed(&frame, &snapshot);
+        println!(
+            "fountain aged {age} s: {} and {} particles, {compared} px compared, {touched} touched by a particle, {wrong} differ ({:.3}%)",
+            live[0], live[1], 100.0 * wrong as f64 / compared as f64
+        );
+        // Nearly every pixel is compared, particles cover a real part of
+        // the picture, and the two agree but at a few edges.
+        assert!(compared > WIDTH * HEIGHT * 99 / 100, "aged {age}: only {compared} pixels compared");
+        assert!(touched > 3000, "aged {age}: particles touch {touched} pixels");
+        assert!(wrong as f64 <= 0.002 * compared as f64, "aged {age}: {wrong} of {compared} pixels differ");
+        // What is seen is the scene without particles: they are no placement.
+        let bare = renderer.render(&Snapshot { emitters: Vec::new(), ..take(&snapshot) }).unwrap();
+        assert_eq!(bare.visibility, frame.visibility, "aged {age}: particles changed what is seen");
+        // The comparison notices particles that are missing, and ones a
+        // twentieth of a second late.
+        let (compared, wrong, _) = sprayed(&bare, &snapshot);
+        assert!(compared > 0 && wrong > touched / 2, "aged {age}: missing particles went unnoticed ({wrong} of {touched})");
+        let late = renderer.render(&fountain(age + 0.05, &texture)).unwrap();
+        let (compared, wrong, _) = sprayed(&late, &snapshot);
+        assert!(compared > 0 && wrong > touched / 10, "aged {age}: late particles went unnoticed ({wrong} of {touched})");
+        frames.push((snapshot, frame));
+    }
+    // The spray grows until it is full: 45 particles, then 150, then 180.
+    let counts: Vec<usize> = frames.iter().map(|(s, _)| s.emitters[0].params.live().len()).collect();
+    assert_eq!(counts, [46, 151, 180]);
+
+    // Some of the spray is behind the card, where the reference hides it:
+    // the card's pixels are its own colour there and nowhere brighter.
+    let (snapshot, frame) = &frames[2];
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let card: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].map(|s| s.0) == Some(1)).collect();
+    let without_card = Snapshot { geometry: take(snapshot).geometry.into_iter().take(1).collect(), ..take(snapshot) };
+    let open = shaded_at(&without_card, WIDTH, HEIGHT).unwrap();
+    let bare = shaded_at(&Snapshot { emitters: Vec::new(), ..take(&without_card) }, WIDTH, HEIGHT).unwrap();
+    let hidden = card.iter().filter(|&&i| open[i] != bare[i]).count();
+    assert!(hidden > 500, "only {hidden} of the card's pixels have spray behind them");
+    let first = frame.colour[card[0]];
+    assert!(card.iter().all(|&i| (0..3).all(|c| (frame.colour[i][c] - first[c]).abs() < 1e-3)), "spray shows through the card");
+
+    // The same frame sent again uploads nothing; a later one sends rows only.
+    let (snapshot, _) = &frames[1];
+    renderer.render(snapshot).unwrap();
+    assert_eq!(renderer.render(snapshot).unwrap().uploaded_bytes, 0);
+    let mut aged = take(snapshot);
+    for emitter in &mut aged.emitters {
+        emitter.params.age = 1.01;
+    }
+    let later = renderer.render(&aged).unwrap().uploaded_bytes;
+    assert!(later > 0 && later <= (181 + 30) * 52, "a later age uploaded {later} bytes");
+
+    // Shown: the bytes are the frame with its particles, encoded.
+    let drawn = renderer.render(snapshot).unwrap();
+    let mut expected = Vec::new();
+    ludus_render::display::encode(&drawn.colour, &mut expected).unwrap();
+    renderer.set_readback(Readback::Shown);
+    let shown = renderer.render(snapshot).unwrap();
+    let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
 }
