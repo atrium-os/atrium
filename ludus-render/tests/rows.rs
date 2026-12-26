@@ -104,14 +104,15 @@ impl Rig {
         common::adapter(&device.name());
         eprintln!("adapter: {}", device.name());
         let mut pipeline = |vertex: &str, fragment: Option<&str>, rows| {
+            let vertex_name = vertex;
             let (vertex, fragment) = (spirv(vertex), fragment.map(spirv));
             device
                 .create_pipeline(&PipelineDesc {
                     vertex: &vertex,
                     fragment: fragment.as_deref(),
-                    vertex_stride: 20,
+                    vertex_stride: 32,
                     uv_offset: fragment.is_some().then_some(12),
-                    normal_offset: None,
+                    normal_offset: (fragment.is_some() && vertex_name.starts_with("scene")).then_some(20),
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows,
                     skin: None,
@@ -128,7 +129,7 @@ impl Rig {
         let target = device.create_shadow_target(1024).unwrap();
         // A unit square in the plane of constant height, with its corners' texture coordinates.
         let corners = [[-0.5f32, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
-        let vertices = floats(corners.iter().flat_map(|c| [c[0], c[1], 0.0, c[0] + 0.5, c[1] + 0.5]));
+        let vertices = floats(corners.iter().flat_map(|c| [c[0], c[1], 0.0, c[0] + 0.5, c[1] + 0.5, 0.0, 0.0, 0.0]));
         let vertices = device.create_buffer(BufferUse::Vertex, &vertices).unwrap();
         let indices: Vec<u8> = [0u32, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
         let indices = device.create_buffer(BufferUse::Index, &indices).unwrap();
