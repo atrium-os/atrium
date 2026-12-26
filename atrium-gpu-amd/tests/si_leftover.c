@@ -17,7 +17,8 @@
  *            (the most gfx10 gives one) anywhere in the WGP's 128 KiB,
  *            shared by its two CUs;
  *   gpr:     the writer fills v1..v255 and s9..s105 with the marker; the
- *            reader stores v2..v255 and s9..s105 without writing them.
+ *            reader stores v2..v255 and s9..s105 without writing them;
+ *   gpr64-shared: the same in wave64 with SHARED_VGPR_CNT at its most.
  * Every wave also stores its HW_ID1. A case counts only if both its
  * writer and its reader passes ran on every CU (SI_LEFT_CUS, 2 on
  * gfx1036); otherwise it says INCONCLUSIVE.
@@ -64,6 +65,12 @@
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
 #define IB_DIM_X_DW	45u
+#define IB_RSRC3_DW	18u
+#define IB_INIT_DW	48u
+/* COMPUTE_DISPATCH_INITIATOR: SHADER_EN, FORCE_START_AT_000, ORDER_MODE;
+ * CS_W32_EN for wave32. */
+#define INIT_W64	0x45u
+#define INIT_W32	(INIT_W64 | 0x8000u)
 /* RSRC1: FLOAT_MODE 0xc0, MEM_ORDERED; VGPRS (8-register granules). */
 #define RSRC1(vgpr_granules, wgp) \
 	(0x400c0000u | ((vgpr_granules) - 1u) | (uint32_t)(wgp) << 29)
@@ -75,16 +82,24 @@ static const struct kind {
 	const uint32_t *w, *r;
 	size_t wlen, rlen;
 	uint32_t woff, roff, rsrc1, rsrc2, iters, bytes;
+	uint32_t rsrc3, init;	/* SHARED_VGPR_CNT; the dispatch initiator */
 } kinds[] = {
 	{ "lds-cu", left_lds_writer, left_lds_reader, sizeof(left_lds_writer),
 	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 0), RSRC2(65536), 64,
-	    65536 },
+	    65536, 0, INIT_W32 },
 	{ "lds-wgp", left_lds_writer, left_lds_reader, sizeof(left_lds_writer),
 	    sizeof(left_lds_reader), 0, 256, RSRC1(2, 1), RSRC2(65536), 64,
-	    65536 },
+	    65536, 0, INIT_W32 },
 	{ "gpr", left_gpr_writer, left_gpr_reader, sizeof(left_gpr_writer),
 	    sizeof(left_gpr_reader), 512, 4096, RSRC1(32, 0), RSRC2(0), 0,
-	    351 * 256 },
+	    351 * 256, 0, INIT_W32 },
+	/*
+	 * Wave64, one wave a workgroup, 256 VGPRs (granules of 4) of which
+	 * SHARED_VGPR_CNT 15 (120) shared: what a client may set itself.
+	 */
+	{ "gpr64-shared", left_gpr_writer, left_gpr_reader,
+	    sizeof(left_gpr_writer), sizeof(left_gpr_reader), 512, 4096,
+	    0x400c0000u | 63u, RSRC2(0), 0, 351 * 256, 15, INIT_W64 },
 };
 
 static int fd, bad, nwg, ncus, inconclusive;
@@ -323,6 +338,8 @@ cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
 		    siops10_patch[i].shift);
 	ib[IB_RSRC1_DW] = k->rsrc1;
 	ib[IB_RSRC2_DW] = k->rsrc2;
+	ib[IB_RSRC3_DW] = k->rsrc3;
+	ib[IB_INIT_DW] = k->init;
 	ib[IB_DIM_X_DW] = (uint32_t)nwg;
 	if (bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
 		return (errno);

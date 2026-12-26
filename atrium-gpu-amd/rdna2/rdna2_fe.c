@@ -783,6 +783,32 @@ fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	return (rdna2_hq_reset(sc, q->ring));
 }
 
+/*
+ * A new client queue with no other client queue live: whoever had the
+ * device last has stopped every queue, and the cleaner (rdna2_clean.c)
+ * clears what their shaders left before this queue runs anything. With
+ * another client's queue live there is no handover, and the cleaner could
+ * not hold every slot; one account at a time on the device is what keeps
+ * those apart. EIO if the clean did not land.
+ */
+static int
+fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	u_int others;
+
+	mtx_lock(&sc->hq_mtx);
+	others = bitcount32(sc->hq_slots) - (q->gfx ? 0 : 1);
+	if (q->ring != NULL)
+		others += sc->gq_users - 1;
+	else if (!q->gfx)
+		others += sc->gq_owner != NULL ? 1 : 0;
+	mtx_unlock(&sc->hq_mtx);
+	if (others != 0)
+		return (0);
+	return (rdna2_clean_run(sc, q->ring != NULL ? q->ring : q) != 0 ?
+	    EIO : 0);
+}
+
 static void *
 fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
     int *err)
@@ -803,6 +829,10 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			return (NULL);
 		}
 		fe_q_blame(sc, q, blame, uid);
+		if ((*err = fe_q_clean(sc, q)) != 0) {
+			fe_q_free(sc, q);
+			return (NULL);
+		}
 		return (q);
 	}
 	mtx_lock(&sc->hq_mtx);
@@ -826,6 +856,10 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 		return (NULL);
 	}
 	fe_q_blame(sc, q, blame, uid);
+	if ((*err = fe_q_clean(sc, q)) != 0) {
+		fe_q_free(sc, q);
+		return (NULL);
+	}
 	return (q);
 }
 

@@ -1,19 +1,35 @@
 /*
  * The cleaner's gfx1036 shaders (rdna2_clean.c), assembled with llvm-mc-19
- * -mcpu=gfx1036 -filetype=obj, then the .text bytes. Wave32.
+ * -mcpu=gfx1036 -filetype=obj, then the .text bytes. Wave32. User SGPRs:
+ * s[0:1] the dispatch's counter (VMID 0), s2 the waves it must reach, s3
+ * how many times a wave looks before it goes on regardless.
  *
- * clean_vgpr_lds, 256 threads a workgroup, WGP mode, 64 KiB of LDS, 256
- * VGPRs: v1 = lane * 16; v2..v5 = 0; 16 times ds_write_b128 v1, v[2:5],
- * v1 += 4096 (the workgroup's 64 KiB); s_waitcnt lgkmcnt(0); then
- * v_mov_b32 v0..v255, 0; s_mov_b32 s0..s105, 0; s_mov_b64 vcc, 0;
- * s_mov_b32 m0, 0; s_endpgm.
- * clean_sgpr, 1024 threads a workgroup, 8 VGPRs: s_mov_b32 s0..s105, 0;
- * s_mov_b64 vcc, 0; v_mov_b32 v0, 0; s_endpgm (many small waves, so the
- * SGPRs of every wave slot are reached).
+ * Both begin by making every wave resident at once:
+ *	v_mov_b32 v2, 0
+ *	s_mov_b32 s4, exec_lo; s_mov_b32 exec_lo, 1
+ *	v_mov_b32 v1, 1; global_atomic_add v2, v1, s[0:1]   (one per wave)
+ *	s_mov_b32 exec_lo, s4; s_mov_b32 s5, s3
+ * W:	global_load_dword v3, v2, s[0:1] glc dlc; s_waitcnt vmcnt(0)
+ *	v_readfirstlane_b32 s6, v3; s_cmp_ge_u32 s6, s2; s_cbranch_scc1 GO
+ *	s_sleep 1; s_sub_u32 s5, s5, 1; s_cmp_lg_u32 s5, 0; s_cbranch_scc1 W
+ * GO:
+ * A wave waits until all have counted themselves, so none ends and gives
+ * its slot to a later one: together they hold every slot. The kernel reads
+ * the counter afterwards; short of s2, they did not all fit (EIO).
+ *
+ * clean_vgpr_lds then: v1 = lane * 16; v2..v5 = 0; 16 times ds_write_b128
+ * v1, v[2:5], v1 += 4096 (64 KiB); s_waitcnt lgkmcnt(0); v_mov_b32
+ * v0..v255, 0; s_mov_b32 s0..s105, 0; s_mov_b64 vcc, 0; s_mov_b32 m0, 0;
+ * s_endpgm.
+ * clean_sgpr then: s_mov_b32 s0..s105, 0; s_mov_b64 vcc, 0; s_mov_b32 m0,
+ * 0; v_mov_b32 v0..v7, 0; s_endpgm.
  */
-static const uint32_t clean_vgpr_lds[379] = {
-	0x34020084, 0x7e040280, 0x7e060280, 0x7e080280, 0x7e0a0280, 0xbe800390,
-	0xdb7c0000, 0x00000201, 0x4a0202ff, 0x00001000, 0x80808100, 0xbf078000,
+static const uint32_t clean_vgpr_lds[397] = {
+	0x7e040280, 0xbe84037e, 0xbefe0381, 0x7e020281, 0xdcc88000, 0x00000102,
+	0xbefe0304, 0xbe850303, 0xdc319000, 0x03000002, 0xbf8c3f70, 0x7e0c0503,
+	0xbf090206, 0xbf850004, 0xbf8e0001, 0x80858105, 0xbf078005, 0xbf85fff6,
+	0x34020084, 0x7e040280, 0x7e060280, 0x7e080280, 0x7e0a0280, 0xbe870390,
+	0xdb7c0000, 0x00000201, 0x4a0202ff, 0x00001000, 0x80878107, 0xbf078007,
 	0xbf85fff9, 0xbf8cc07f, 0x7e000280, 0x7e020280, 0x7e040280, 0x7e060280,
 	0x7e080280, 0x7e0a0280, 0x7e0c0280, 0x7e0e0280, 0x7e100280, 0x7e120280,
 	0x7e140280, 0x7e160280, 0x7e180280, 0x7e1a0280, 0x7e1c0280, 0x7e1e0280,
@@ -77,7 +93,10 @@ static const uint32_t clean_vgpr_lds[379] = {
 	0xbee60380, 0xbee70380, 0xbee80380, 0xbee90380, 0xbeea0480, 0xbefc0380,
 	0xbf810000,
 };
-static const uint32_t clean_sgpr[109] = {
+static const uint32_t clean_sgpr[135] = {
+	0x7e040280, 0xbe84037e, 0xbefe0381, 0x7e020281, 0xdcc88000, 0x00000102,
+	0xbefe0304, 0xbe850303, 0xdc319000, 0x03000002, 0xbf8c3f70, 0x7e0c0503,
+	0xbf090206, 0xbf850004, 0xbf8e0001, 0x80858105, 0xbf078005, 0xbf85fff6,
 	0xbe800380, 0xbe810380, 0xbe820380, 0xbe830380, 0xbe840380, 0xbe850380,
 	0xbe860380, 0xbe870380, 0xbe880380, 0xbe890380, 0xbe8a0380, 0xbe8b0380,
 	0xbe8c0380, 0xbe8d0380, 0xbe8e0380, 0xbe8f0380, 0xbe900380, 0xbe910380,
@@ -95,6 +114,7 @@ static const uint32_t clean_sgpr[109] = {
 	0xbed40380, 0xbed50380, 0xbed60380, 0xbed70380, 0xbed80380, 0xbed90380,
 	0xbeda0380, 0xbedb0380, 0xbedc0380, 0xbedd0380, 0xbede0380, 0xbedf0380,
 	0xbee00380, 0xbee10380, 0xbee20380, 0xbee30380, 0xbee40380, 0xbee50380,
-	0xbee60380, 0xbee70380, 0xbee80380, 0xbee90380, 0xbeea0480, 0x7e000280,
-	0xbf810000,
+	0xbee60380, 0xbee70380, 0xbee80380, 0xbee90380, 0xbeea0480, 0xbefc0380,
+	0x7e000280, 0x7e020280, 0x7e040280, 0x7e060280, 0x7e080280, 0x7e0a0280,
+	0x7e0c0280, 0x7e0e0280, 0xbf810000,
 };

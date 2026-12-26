@@ -1245,12 +1245,6 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		goto fail;
 	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)
 		goto fail;
-	/* What the last owner's shaders left on the cores goes first. */
-	if ((err = rdna2_clean_run(sc, q)) != 0) {
-		rdna2_hq_stop(sc, q);
-		rdna2_hq_free(q);
-		return (EIO);
-	}
 	return (0);
 fail:
 	mtx_lock(&sc->hq_mtx);

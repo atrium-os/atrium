@@ -268,7 +268,7 @@ struct rdna2_softc {
 	/* kenv hw.atrium_rdna2.inject: RDNA2_INJECT_* (positive controls). */
 	u_int			inject;
 	/* The cleaner (rdna2_clean.c): its code pages, and the runs that landed. */
-	void			*clean_page[2];
+	void			*clean_page[3];
 	u_int			cleans;
 };
 

@@ -5,20 +5,28 @@
  * kernel dispatch on it clears what shaders leave behind on the shader
  * cores, which nothing else clears between VMIDs on gfx1036 (si_leftover;
  * docs/design/rdna2-shared-gfx-queue.md §0, §3): all LDS of the WGP, every
- * VGPR and every SGPR. Two dispatches, VMID 0, code in a GART page
- * (rdna2_clean_gfx1036.h):
+ * VGPR and every SGPR. Two dispatches, VMID 0, code and counters in GART
+ * pages (rdna2_clean_gfx1036.h), each sized to fill the shader cores
+ * exactly, with every wave resident at once (each waits on its dispatch's
+ * counter until all are in), so they hold every slot together:
  *
- *   1. CLEAN_LDS_WG workgroups of 256 threads in WGP mode, each with 64
- *      KiB of LDS (the most one may have) and 256 VGPRs, so two at a time
- *      fill a WGP's 128 KiB and its four SIMDs' VGPRs; each zeroes its LDS,
- *      its VGPRs and its SGPRs.
- *   2. CLEAN_SGPR_WG workgroups of 1024 threads with 8 VGPRs, each wave
- *      zeroing s0..s105, so every wave slot's SGPRs are reached.
+ *   1. CLEAN_WG workgroups of 256 threads (8 waves) in WGP mode, each with
+ *      64 KiB of LDS (the most one may have) and 256 VGPRs: on gfx1036's
+ *      one WGP (4 SIMD32 of 1024 VGPRs, 128 KiB of LDS), 4 waves a SIMD,
+ *      the whole VGPR file and LDS. Each zeroes its LDS, VGPRs and SGPRs.
+ *   2. After a CS_PARTIAL_FLUSH, CLEAN_WG workgroups of 1024 threads (32
+ *      waves) with 8 VGPRs: 16 waves a SIMD, every wave slot, each zeroing
+ *      s0..s105, VCC and M0.
  *
- * The fence after them is an end-of-pipe RELEASE_MEM (rdna2_hq.c hq_put):
- * when it lands, the waves are done. Whether this covers every physical
- * register and every byte of LDS is si_leftover's to show (the cleaner on,
- * and RDNA2_INJECT_NO_CLEAN as its control).
+ * The fence after them is an end-of-pipe RELEASE_MEM (rdna2_hq.c hq_put).
+ * A counter short of its waves means they did not all fit at once (the
+ * device is not the shape above, or another client's waves held slots):
+ * the clean fails, EIO. It runs only when no other client queue is live
+ * (rdna2_fe.c), after the last owner's queues stopped. Whether it covers
+ * every physical register and byte of LDS is si_leftover's to show (the
+ * cleaner on, and RDNA2_INJECT_NO_CLEAN as its control). Shared VGPRs
+ * (SHARED_VGPR_CNT) come from the same file; si_leftover's wave64 reader
+ * checks them.
  */
 #include "rdna2.h"
 #include "rdna2_gc.h"
@@ -27,10 +35,13 @@
 #include <vm/vm.h>
 #include <vm/pmap.h>
 
-#define CLEAN_CODE_GART		0x00620000ull	/* two pages, 256-byte aligned */
+#define CLEAN_CODE_GART		0x00620000ull	/* code, code, counters */
 #define CLEAN_SGPR_OFF		0x1000u
-#define CLEAN_LDS_WG		8
-#define CLEAN_SGPR_WG		16
+#define CLEAN_DATA_OFF		0x2000u
+#define CLEAN_WG		2		/* workgroups a dispatch */
+#define CLEAN_WAVES_A		(CLEAN_WG * 256 / 32)
+#define CLEAN_WAVES_B		(CLEAN_WG * 1024 / 32)
+#define CLEAN_SPINS		20000		/* a wave's looks, about 20 ms */
 #define CLEAN_MS		100
 
 CTASSERT(sizeof(clean_vgpr_lds) <= CLEAN_SGPR_OFF);
@@ -44,12 +55,15 @@ CTASSERT(sizeof(clean_sgpr) <= PAGE_SIZE);
 #define COMPUTE_STATIC_THREAD_MGMT_SE0 0x1bb6
 #define COMPUTE_TMPRING_SIZE	0x1bb8
 #define COMPUTE_PGM_RSRC3	0x1bc8
+#define COMPUTE_USER_DATA_0	0x1be0
+#define PACKET3_EVENT_WRITE	0x46
+#define CS_PARTIAL_FLUSH	7
 /* RSRC1: VGPRS (8-register granules), FLOAT_MODE 0xc0, WGP_MODE, MEM_ORDERED. */
 #define CLEAN_RSRC1(granules, wgp) \
 	(((granules) - 1u) | (0xc0u << 12) | ((uint32_t)(wgp) << 29) | \
 	 0x40000000u)
-/* RSRC2: no user SGPRs, TIDIG X only; LDS_SIZE in 512-byte units. */
-#define CLEAN_RSRC2(lds)	(((lds) / 512u) << 15)
+/* RSRC2: 4 user SGPRs, TIDIG X only; LDS_SIZE in 512-byte units. */
+#define CLEAN_RSRC2(lds)	(4u << 1 | ((lds) / 512u) << 15)
 /* COMPUTE_DISPATCH_INITIATOR: SHADER_EN, FORCE_START_AT_000, ORDER_MODE,
  * CS_W32_EN. */
 #define CLEAN_INITIATOR		(0x1u | 0x4u | 0x40u | 0x8000u)
@@ -69,8 +83,11 @@ clean_sh(struct rdna2_softc *sc, uint32_t *p, uint32_t reg, const uint32_t *v,
 
 static u_int
 clean_dispatch(struct rdna2_softc *sc, uint32_t *p, uint64_t code,
-    uint32_t rsrc1, uint32_t rsrc2, uint32_t threads, uint32_t groups)
+    uint32_t rsrc1, uint32_t rsrc2, uint32_t threads, uint32_t groups,
+    uint64_t counter, uint32_t waves)
 {
+	const uint32_t ud[4] = { (uint32_t)counter, (uint32_t)(counter >> 32),
+	    waves, CLEAN_SPINS };
 	const uint32_t pgm[2] = { (uint32_t)(code >> 8),
 	    (uint32_t)(code >> 40) };
 	const uint32_t rsrc[2] = { rsrc1, rsrc2 };
@@ -85,6 +102,7 @@ clean_dispatch(struct rdna2_softc *sc, uint32_t *p, uint64_t code,
 	n += clean_sh(sc, p + n, COMPUTE_STATIC_THREAD_MGMT_SE0, all2, 2);
 	n += clean_sh(sc, p + n, COMPUTE_TMPRING_SIZE, zero1, 1);
 	n += clean_sh(sc, p + n, COMPUTE_START_X, start, 6);
+	n += clean_sh(sc, p + n, COMPUTE_USER_DATA_0, ud, 4);
 	p[n++] = PACKET3(PACKET3_DISPATCH_DIRECT, 3) | PACKET3_SHADER_COMPUTE;
 	p[n++] = groups;
 	p[n++] = 1;
@@ -101,7 +119,7 @@ clean_code(struct rdna2_softc *sc)
 
 	if (sc->clean_page[0] != NULL)
 		return (0);
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < 3; i++) {
 		sc->clean_page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF,
 		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
 		if ((err = rdna2_gart_map(sc, CLEAN_CODE_GART + i * PAGE_SIZE,
@@ -122,7 +140,8 @@ clean_code(struct rdna2_softc *sc)
 int
 rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
-	uint32_t ib[2 * 32], seq;
+	volatile uint32_t *cnt;
+	uint32_t ib[ACQUIRE_MEM_DW + 2 * 36 + 2], seq;
 	u_int n = 0;
 	int err;
 
@@ -130,16 +149,34 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		return (0);
 	if ((err = clean_code(sc)) != 0)
 		return (err);
+	cnt = sc->clean_page[2];
+	cnt[0] = 0;
+	cnt[1] = 0;
+	wmb();
+	rdna2_pkt_acquire_all(ib);	/* no cached line of the counters */
+	n += ACQUIRE_MEM_DW;
 	n += clean_dispatch(sc, ib + n, CLEAN_CODE_GART, CLEAN_RSRC1(32, 1),
-	    CLEAN_RSRC2(65536), 256, CLEAN_LDS_WG);
+	    CLEAN_RSRC2(65536), 256, CLEAN_WG, CLEAN_CODE_GART +
+	    CLEAN_DATA_OFF, CLEAN_WAVES_A);
+	/* The first dispatch's waves end before the second's start. */
+	ib[n++] = PACKET3(PACKET3_EVENT_WRITE, 0);
+	ib[n++] = CS_PARTIAL_FLUSH | (4u << 8);
 	n += clean_dispatch(sc, ib + n, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
-	    CLEAN_RSRC1(1, 0), CLEAN_RSRC2(0), 1024, CLEAN_SGPR_WG);
+	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
+	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B);
 	KASSERT(n <= nitems(ib), ("rdna2_clean_run: %u dwords", n));
 	if ((err = rdna2_hq_submit(sc, q, ib, n, &seq)) != 0 ||
 	    (err = rdna2_hq_wait(sc, q, seq, CLEAN_MS)) != 0) {
 		device_printf(sc->dev, "clean: the cleaner did not land (%d); "
 		    "the queue is not handed over\n", err);
 		return (err);
+	}
+	rmb();
+	if (cnt[0] != CLEAN_WAVES_A || cnt[1] != CLEAN_WAVES_B) {
+		device_printf(sc->dev, "clean: waves resident at once %u of %u "
+		    "and %u of %u: the queue is not handed over\n", cnt[0],
+		    CLEAN_WAVES_A, cnt[1], CLEAN_WAVES_B);
+		return (EIO);
 	}
 	sc->cleans++;
 	return (0);
@@ -150,7 +187,7 @@ rdna2_clean_free(struct rdna2_softc *sc)
 {
 	int i;
 
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < 3; i++)
 		if (sc->clean_page[i] != NULL) {
 			contigfree(sc->clean_page[i], PAGE_SIZE, M_DEVBUF);
 			sc->clean_page[i] = NULL;
