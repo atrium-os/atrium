@@ -1781,8 +1781,12 @@ pub fn read_response_bounded<R: Read>(r: &mut R, max: usize) -> io::Result<Respo
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {
-        if r.read(&mut b)? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed"));
+        match r.read(&mut b) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed")),
+            Ok(_) => {}
+            // A signal that arrived during the read took nothing off the stream.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
         if b[0] == b'\n' {
             break;
@@ -1824,6 +1828,29 @@ use std::io::Read;
 mod tests {
     use super::*;
     use portcullis_toml::NetworkCap;
+
+    #[test]
+    fn an_interrupted_read_does_not_end_an_unbuffered_answer() {
+        /// Gives its bytes one at a time, each after an interrupted read.
+        struct Halting(Vec<u8>, bool);
+        impl Read for Halting {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                out[0] = self.0.remove(0);
+                Ok(1)
+            }
+        }
+        let mut line = serde_json::to_vec(&Response::ReadyForFds).unwrap();
+        line.push(b'\n');
+        let got = read_response_bounded(&mut Halting(line, false), 512).unwrap();
+        assert!(matches!(got, Response::ReadyForFds), "{got:?}");
+    }
 
     #[test]
     fn pending_workbook_starting_is_optional_on_the_wire() {
