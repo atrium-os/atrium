@@ -641,7 +641,7 @@ fn main() -> std::process::ExitCode {
         instance.destroy_instance(None);
         if failed == 0 {
             println!(
-                "PASS: {} passes into mips 1 and 2 land in that mip's render area only, and a pass through two mips is refused cleanly",
+                "PASS: {} passes into mips 1 to 3 (linear and tiled) land in that mip's render area only, and a pass through two mips is refused cleanly",
                 cases.len()
             );
             0.into()
