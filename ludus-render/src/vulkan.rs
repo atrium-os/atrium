@@ -95,6 +95,12 @@ struct ShadowTarget {
 }
 
 pub struct Vulkan {
+    /// For the probe test of `tests/reference.rs` only, and set by nothing
+    /// else: a batch is drawn as one draw an instance, each with its own
+    /// first instance, and not as one draw of them all. The picture is
+    /// the same and the cost is not, so no game or worker may set it.
+    #[doc(hidden)]
+    pub one_instance_a_draw: bool,
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
@@ -213,6 +219,7 @@ impl Vulkan {
         // From here every handle lives in `this`, whose drop releases
         // whatever was created before a failure; null handles are skipped.
         let mut this = Self {
+            one_instance_a_draw: false,
             _entry: entry,
             instance,
             device,
@@ -1218,7 +1225,13 @@ impl Vulkan {
                     0,
                     &draw.constants,
                 );
-                device.cmd_draw_indexed(commands, draw.index_count, instances.1, 0, 0, instances.0);
+                if self.one_instance_a_draw && instances.1 > 1 {
+                    for instance in instances.0..instances.0.saturating_add(instances.1) {
+                        device.cmd_draw_indexed(commands, draw.index_count, 1, 0, 0, instance);
+                    }
+                } else {
+                    device.cmd_draw_indexed(commands, draw.index_count, instances.1, 0, 0, instances.0);
+                }
             }
             device.cmd_end_render_pass(commands);
             let shown_by = pass.show.and_then(|draw| {

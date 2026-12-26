@@ -2106,23 +2106,25 @@ Limits of this step, on purpose:
   about 3 ms of the host's 4.7 is the formula itself run for every live
   particle. The follow-up is to leave out particles outside the view
   before any are ranked, and to rank only as far as the budget reaches.
-- **Open from that run: batches on the iGPU.** The one failed check is
-  the `reference` file, 14 of 16: the two batch tests. In the frame of
-  10,000 crates 885 pixels show the wall where a crate should be, in
-  281 groups of about 15 pixels: whole crates missing, scattered. In
-  the batch of 576 the first frame had 102 wrong pixels (1,118 in the
-  run before: it varies), and after one row is rewritten in place 540
-  pixels still show the old row. llvmpipe and our driver's CPU backend
-  show 35 and about 104 for the same frames. Rows written to the rows
-  buffer do not all reach the GPU before the draw. It is not the directly
-  mapped memory, primitive binning or tiled colour: the GPU driver
-  thread ran the two tests with each off and they failed alike (102 to
-  660 and 1,035 to 1,664 wrong pixels;
-  `docs/igpu-runs/igpu-20261226T104735Z-gqheld`). Its best fit, not
-  proven, is a cache invalidate missing in the executor between a host
-  write to the rows buffer and the vertex fetch. The fault is the GPU
-  driver work's to fix, and the tests stay as they are, red there. The
-  yard's 500 crates draw in the play, where no check compares pixels.
+- **Found by that run, and fixed in the driver: batches on the iGPU.**
+  The one failed check was the `reference` file, 14 of 16: the two batch
+  tests, with whole crates missing in scattered groups (885 pixels of
+  the 10,000 crates, 102 to 1,118 of the 576) where llvmpipe and our
+  driver's CPU backend show about 104 and 35. It was not the directly
+  mapped memory, primitive binning, tiled colour or depth: the GPU
+  driver thread ran each off and the tests failed alike. The cause was
+  the GPU reusing shared vertices across the boundary between two
+  instances of one draw; a crate is 8 corners under 36 indices, so
+  nearly every vertex is shared. The executor now draws with vertex
+  reuse off (main `4b4797904`, about 1% on a mesh that shares heavily).
+  The test `a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it`
+  is what narrowed it and stays: by `LUDUS_PROBE_*` in the environment
+  it draws the first N rows only, without the sun, without the wall, one
+  draw an instance or each row as a model of its own, and counts apart
+  the pixels that are only an outline's edge rule ("wrong off
+  outlines": 0 on a correct device up to 1,024 rows, 1 at 4,096 and 2 at
+  10,000 of the far crates, on llvmpipe and on the fixed iGPU alike).
+  The tests were not changed to pass.
 - Run igpu-31 before it failed for a reason of the tests' own: one
   opened a second device with its first still open, and the iGPU gives
   its one graphics queue to one client at a time (the second waited out
@@ -2286,6 +2288,48 @@ the same play as the plain yard with the same bytes a step.
   of 78,896 pixels, and the yard cooked with `--toon` played its 600
   steps at 1080p with every frame shown (check "the yard's ball is
   drawn by the yard's own surface stage on the GPU").
+
+### 9.21 M5 met: the closing run
+
+M5's "met when" (§9.13) was run on 2026-12-26 at `4c987529` on the
+iGPU, module md5 `3f6e8532cbe55ecd62d3d156ab052241` as read in the
+guest (main `1969434d9`, with the batch fix of §9.19), executor and
+driver built by the gate from the same tree, the hardened default path,
+direct host mapping on. Evidence is
+`~/atrium-vm/evidence/ludus-2026-12-26/igpu-33`, `-34` and `-35` on
+girivs-ubuntu.
+
+- **Every fixture passes in the jailed gate** (igpu-33, with
+  `LUDUS_FIXTURES=1`): 13 host and 60 guest checks, none failed. The
+  `reference` file passes 17 of 17 on `atrium-vk-icd (amd:4150)`, and
+  `blend`, `rows` and `skin` 2 of 2 each. The batch of 576 differs from
+  the reference in 35 pixels and the 10,000 crates in 102, the numbers
+  llvmpipe gives; the toon ball in 1 of 78,896; the fountain at its
+  three ages and the cloud of oversized particles in 0 of 921,600.
+  Choosing what 64,000 particles draw took 2.64, 2.47 and 2.42 ms.
+- **The yard plays there** at 1920 by 1080 with 500 crates in one
+  batch, the animated figure, the fountain and the ball under the
+  yard's own surface stage (`looks 1`), every frame shown.
+- **Frame time, three boots** (igpu-33, -34, -35; the same play, about
+  475 frames each; microseconds):
+
+  | Run | whole: median, 95th, 99th, longest | drawing (median) | showing (median) |
+  |---|---|---|---|
+  | igpu-33 | 24 858, 26 778, 28 707, 69 143 | 13 370 | 11 445 |
+  | igpu-34 | 24 941, 27 348, 30 529, 69 938 | 13 408 | 11 518 |
+  | igpu-35 | 24 796, 26 905, 28 776, 68 688 | 13 305 | 11 491 |
+
+  Beside M4's, exactly: these are three boots of M5's play against
+  M4's small-window plays, medians of 13.1 to 13.9 ms (§9.12), and one
+  earlier 1080p run before particles and the surface stage (crates and
+  figure, igpu-30) at 23.0 ms. It is not three 1080p runs on each side:
+  M4's own game was not timed at 1080p three times, and that is owed
+  (HANDOFF) before the two are compared as measurements. M5's content
+  at 1080p costs about 25 ms a frame on this GPU, of which showing
+  (the frame read back and handed to the compositor) is 11.5 ms that
+  the shared surface of the GPU work removes, and the longest frame of
+  each play, about 69 ms, is its first.
+- Owed still: choosing a full scene of particles under 2 ms (§9.19).
 
 ## 10. Where it will not work
 

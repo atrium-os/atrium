@@ -1029,6 +1029,11 @@ impl<D: Device> Renderer<D> {
     pub fn device(&self) -> &D {
         &self.device
     }
+    /// For the probe test of `tests/reference.rs` only.
+    #[doc(hidden)]
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
         let Some(block) = self.compare.as_ref().map(|(block, _)| *block) else {
