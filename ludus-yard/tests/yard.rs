@@ -155,7 +155,7 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
     let mut device = 0;
     for hash in &index.geometries {
         let blob = blob(hash);
-        device += word(&blob, 12) * 20 + word(&blob, 16) * 12;
+        device += word(&blob, 12) * 32 + word(&blob, 16) * 12;
     }
     for hash in &index.textures {
         let blob = blob(hash);

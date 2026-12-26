@@ -111,6 +111,7 @@ impl Rig {
                     fragment: fragment.as_deref(),
                     vertex_stride: 20,
                     uv_offset: fragment.is_some().then_some(12),
+                    normal_offset: None,
                     draw_constants: if fragment.is_some() { 128 } else { 64 },
                     rows,
                     skin: None,

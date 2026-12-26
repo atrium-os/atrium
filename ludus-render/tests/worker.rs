@@ -118,7 +118,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
         }
     }
     let image = store.put(&cook_texture(64, 64, &texels).unwrap());
-    let once = (4 * 20 + 2 * 12 + 64 * 64 * 4) as u64;
+    let once = (4 * 32 + 2 * 12 + 64 * 64 * 4) as u64;
 
     let token = [0x4c; 16];
     let (mut app, worker) = UnixStream::pair().unwrap();

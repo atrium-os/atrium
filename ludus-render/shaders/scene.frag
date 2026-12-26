@@ -25,6 +25,9 @@ layout(set = 0, binding = 1) uniform sampler2D shadow;
 layout(set = 1, binding = 0) uniform sampler2D base;
 layout(location = 0) in vec3 rel;
 layout(location = 1) in vec2 st;
+// The mesh's normal in world space at the triangle's corners, blended;
+// zeros for a mesh that gives none.
+layout(location = 4) in vec3 lit;
 #ifdef ROWS
 // An instance's tint, and its number among the rows drawn: `d.id` is then
 // the placement number of row zero.
@@ -38,7 +41,9 @@ layout(location = 3) flat in uint instance;
 struct Surface {
     // The material's colour times its texture's here.
     vec3 base;
-    // The surface's normal, turned to face the eye, length one.
+    // The normal the surface is lit by, length one: the mesh's own,
+    // blended, on the eye's side of the triangle; the triangle's where
+    // the mesh gives none.
     vec3 normal;
     vec2 uv;
     // The light arriving here: the environment's, and the sun's where it
@@ -59,15 +64,25 @@ layout(location = 2) out uvec2 visibility;
 layout(location = 1) out vec4 shown;
 void main() {
     // The triangle's own normal, turned to face the eye: surfaces have two
-    // sides and are shaded flat, as the reference shades them.
-    vec3 n = normalize(cross(dFdx(rel), dFdy(rel)));
-    if (dot(n, rel) > 0.0) {
-        n = -n;
+    // sides.
+    vec3 facing = normalize(cross(dFdx(rel), dFdy(rel)));
+    if (dot(facing, rel) > 0.0) {
+        facing = -facing;
+    }
+    // What the surface is lit by: the mesh's normal on that side, or the
+    // triangle's own for a mesh without (`lit_normal` in the reference).
+    float len = length(lit);
+    vec3 n = facing;
+    if (len > 0.5) {
+        n = lit / len;
+        if (dot(n, facing) < 0.0) {
+            n = -n;
+        }
     }
     vec3 light = f.environment.rgb;
     float cosine = dot(n, f.sun_direction.xyz);
-    if (f.sun_direction.w > 0.0 && cosine > 0.0) {
-        vec4 s = f.shadow_from_rel * vec4(rel + n * f.shadow_bias.x, 1.0);
+    if (f.sun_direction.w > 0.0 && cosine > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
+        vec4 s = f.shadow_from_rel * vec4(rel + facing * f.shadow_bias.x, 1.0);
         float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
         // A map fitted near the eye reaches only so far: over the last of
         // that distance its shadows fade out (z: one over the fade's

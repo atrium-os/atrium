@@ -927,6 +927,29 @@ impl Geometry {
         Some(out)
     }
 
+    /// Where a pose turns the normal of vertex `i` of this skinned mesh:
+    /// the same sum as [`posed`](Self::posed), each joint's rows moving
+    /// the normal as [`render::moved_normal`] has it. Not of length one.
+    /// `None` as for `posed`, or for a mesh without normals.
+    pub fn posed_normal(&self, i: usize, pose: &[Joint]) -> Option<[f32; 3]> {
+        let n = *self.normals.get(i)?;
+        let skin = self.skin.get(i)?;
+        let mut out = [0f32; 3];
+        for k in 0..4 {
+            let weight = f32::from(skin[4 + k]) / 255.0;
+            let rows = match pose.get(usize::from(skin[k])) {
+                Some(rows) => rows,
+                None if skin[4 + k] == 0 => continue,
+                None => return None,
+            };
+            let moved = render::moved_normal(rows, n);
+            for (sum, part) in out.iter_mut().zip(moved) {
+                *sum += weight * part;
+            }
+        }
+        Some(out)
+    }
+
     fn declare(declared: GeometryParams) -> Result<Self, &'static str> {
         if declared.vertices < 3
             || declared.triangles == 0

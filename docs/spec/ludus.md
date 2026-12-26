@@ -2455,6 +2455,48 @@ mapping beyond today's clamp, lights or materials from a game's own
 stage (the surface stage of §9.20 keeps its interface; a second
 interface that hands it the new inputs is a follow-up).
 
+### 9.23 M5.1, step 1 as built: a mesh's own normals
+
+A surface is lit by its mesh's normals, blended across each triangle,
+and no longer by the triangle's own alone. Tangents moved to step 2,
+where the normal map that needs them arrives.
+
+- **The rule** (`fresco_3d::render`, and the same in
+  `ludus-render/shaders/scene.vert` and `scene.frag`):
+  - A normal is moved by a placement's rows, a batch row or a joint's
+    rows by the cofactors of their turning and scaling part
+    (`moved_normal`), so it stays square to the surface under any
+    stretch. A skinned vertex's normal is the weighted sum of its
+    joints' moved normals (`Geometry::posed_normal`), then moved by the
+    placement. In world space it is brought to length one at each
+    corner, and blended between the corners.
+  - At a pixel the blended normal is brought to length one again and
+    turned to the side the triangle faces the eye from. Where the mesh
+    gives no normals (all zeros in the vertex), or the blend is shorter
+    than a half, the triangle's own normal is used: flat, as before.
+  - The sun reaches a point only where it is in front of the triangle
+    itself as well as of that normal, and the shadow lookup steps off
+    the surface along the triangle's normal. So a rounded mesh has no
+    light leaking round its dark side, and both renderers agree where.
+- **On the wire and in the device:** nothing new on the wire; cooked
+  geometry already carried normals (`HAS_NORMALS`). A vertex is now 32
+  bytes (position, texture coordinate, normal) and 40 with a skin;
+  `PipelineDesc::normal_offset` names the normal for the scene
+  pipelines (location 8); shadow pipelines do not read it.
+- **A game's surface stage** is given that normal (`Surface.normal`),
+  and the stage's interface has one more input, so `STAGE_INTERFACE`
+  is 2: a stage cooked for 1 is refused by name and must be cooked
+  again.
+- **Checked** by `meshes_with_normals_are_lit_by_them_blended_as_the_reference_lights_them`
+  (five coarse balls under stretching and shearing rows, a batch of 36
+  blocks, two bent arms under a pose): lighting within the published
+  tolerance of the reference (164, 305 and 109 pixels of 247,050,
+  921,587 and 749,516 on llvmpipe), and tens of thousands of pixels
+  unlike the same meshes without normals. With the placement's rows
+  applied to the normal as to a direction, the plant, 36,174 pixels of
+  the balls differ and the test fails.
+- **Not yet run** on our driver's CPU backend or on the iGPU.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

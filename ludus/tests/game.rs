@@ -126,9 +126,9 @@ fn play(tag: &str, hold: Option<Button>) -> (Vec3, Vec<(u64, u64)>, u64) {
     assert!(game.named("nobody").is_none());
 
     // Opening sent the level and committed it once. The one geometry is on
-    // the device, once: 8 positions with UVs at 20 bytes, 36 indices.
+    // the device, once: 8 vertices at 32 bytes, 36 indices.
     let after_open = game.link_mut().scene().stats().unwrap();
-    assert_eq!(after_open.device_bytes, 8 * 20 + 36 * 4);
+    assert_eq!(after_open.device_bytes, 8 * 32 + 36 * 4);
     assert_eq!(game.link().commits, 1);
     let opened_bytes = game.link().sent_bytes();
     assert!(opened_bytes < 2048, "a level of three models is named in {opened_bytes} bytes");
@@ -386,7 +386,7 @@ mod through_limend {
 
         let mut game = Game::open(granted.scene, &level(geometry), Clock::Stepped).unwrap();
         // The geometry came from the directory the game passed.
-        assert_eq!(game.link_mut().scene().stats().unwrap().device_bytes, 8 * 20 + 36 * 4);
+        assert_eq!(game.link_mut().scene().stats().unwrap().device_bytes, 8 * 32 + 36 * 4);
         for _ in 0..20 {
             game.frame().unwrap();
         }
