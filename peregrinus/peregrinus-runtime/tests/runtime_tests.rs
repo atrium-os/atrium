@@ -526,3 +526,41 @@ fn bridge_server_treats_a_guest_that_left_before_its_ack_as_gone() {
     assert_eq!(served, Ok(2), "both records handled, and the closed socket is not an error");
     let _ = frescod.join().unwrap();
 }
+
+/// The other side of the same rule: only the guest's socket closing counts as the program
+/// going away. If frescod's connection is gone when a frame is presented, that is a failure
+/// and the launcher must say so, whatever the guest's socket is doing.
+#[test]
+fn bridge_server_still_fails_when_frescod_is_gone() {
+    let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+    fc_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+    // frescod is gone before the first frame.
+    drop(fc_server);
+
+    let (mut guest, server_stream) = StdUnixStream::pair().unwrap();
+    GuestMessage::Begin(FrameBegin { window: 1, epoch: 1, base: 0, version: 1, width: 2, height: 2, features: 0 })
+        .write_to(&mut guest)
+        .unwrap();
+    GuestMessage::End { version: 1 }.write_to(&mut guest).unwrap();
+    guest.flush().unwrap();
+
+    // Both ways the guest's socket can be at that moment: still open, and already closed.
+    let stop = AtomicBool::new(false);
+    let served = serve_stream(server_stream, fresco, None, FrescoBridgeConfig::default(), &stop);
+    assert!(served.is_err(), "frescod gone must be an error, got {served:?}");
+    drop(guest);
+
+    let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+    let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+    drop(fc_server);
+    let (mut guest, server_stream) = StdUnixStream::pair().unwrap();
+    GuestMessage::Begin(FrameBegin { window: 1, epoch: 1, base: 0, version: 1, width: 2, height: 2, features: 0 })
+        .write_to(&mut guest)
+        .unwrap();
+    GuestMessage::End { version: 1 }.write_to(&mut guest).unwrap();
+    guest.flush().unwrap();
+    drop(guest);
+    let served = serve_stream(server_stream, fresco, None, FrescoBridgeConfig::default(), &stop);
+    assert!(served.is_err(), "frescod gone and the guest gone must still be an error, got {served:?}");
+}

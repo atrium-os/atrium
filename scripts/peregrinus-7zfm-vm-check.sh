@@ -24,7 +24,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-7zfm 14
+gate_begin peregrinus-7zfm 15
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${SEVENZIP_FM:?directory with 7zFM.exe and 7z.dll}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -153,7 +153,7 @@ atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 
 shot empty 1
 "$V" "cd $P; rm -f fm.out fm.jail; (timeout 240 portcullis launch --no-prompt $ID > fm.out 2>&1 < /dev/null; echo \"rc=\$?\" >> fm.out) >/dev/null 2>&1 &
-  sleep 12; for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep peregrinus_fm > fm.jail" >/dev/null 2>&1
+  sleep 12; mount | grep 'peregrinus.fm.*/usr/share/fonts/atrium' > fm.mount; for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep peregrinus_fm > fm.jail" >/dev/null 2>&1
 shot open 1
 
 # The window, as frescod composed it: the toolbar's Add (green) and Delete (red) pictures, and
@@ -163,6 +163,9 @@ check "the File Manager's window is on the screen (toolbar pictures; none before
     "$(atleast "$ADD" 100) $(atleast "$DEL" 80) $(pixels empty 18 26 22 22 0 255 0) $(pixels empty 298 26 22 22 255 0 0)"
 check "it draws text with the system font library (menu bar and folder names)" "1 1" \
     "$(atleast "$(pixels open 4 2 248 14 0 0 0)" 60) $(atleast "$(pixels open 22 146 82 14 0 0 0)" 80)"
+FM=$(got "cat $P/fm.mount")
+check "the font library is in the jail read-only, noexec and nosuid, and holds no symbolic link" "1 1 1 1 0" \
+    "$(has "$FM" 'nullfs') $(has "$FM" 'read-only') $(has "$FM" 'noexec') $(has "$FM" 'nosuid') $(got 'find /usr/share/fonts/atrium -type l | wc -l' | tr -d ' ')"
 check "the jail ran with the filter enforcing (sysfil.mode 2)" 1 "$(got "grep -c '^mode=2 ' $P/fm.jail")"
 
 # Open Documents with a double click, press F7 (Create Folder): its dialog is a second window.

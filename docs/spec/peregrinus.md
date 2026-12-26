@@ -613,7 +613,7 @@ the second engine dependency (2026-12-26).
 
 ### 10.13 A real application: 7-Zip File Manager (as built 2026-12-26)
 
-`scripts/peregrinus-7zfm-vm-check.sh` (14 checks; RUNBOOK-style header in the script) runs
+`scripts/peregrinus-7zfm-vm-check.sh` (15 checks; RUNBOOK-style header in the script) runs
 7-Zip 24.09's File Manager, `7zFM.exe` with its `7z.dll`, unmodified from the official 64-bit
 installer, as a signed app that opifexd installs from a catalog with the shared runtime, in an
 enforcing `windows` jail. It checks, from the pictures frescod composed and from the guest's
@@ -638,7 +638,8 @@ What it took, beyond §10.12:
   `[capabilities.fonts] mode = "read-only" paths = ["/usr/share/fonts/atrium"]`, and
   `etc/jaild.policy.toml` lists that folder as a read-only mount source (it listed only
   `/usr/local/share/fonts`, which nothing installs the library into). The engine finds the
-  library under `/usr/share/fonts`. It is opt-in so that bundles packed without it, and the
+  library under `/usr/share/fonts`. The mount is read-only, `noexec` (`apply_fonts`) and
+  `nosuid`, and the check finds no symbolic link in the folder. It is opt-in so that bundles packed without it, and the
   arm64 gate, are unchanged; a real GUI program should be packed with it.
 - **No refused call.** Two calls the `app` class leaves out were made and logged
   (`sysfil: ... denied syscall`), harmlessly but on every launch: `symlink`, for the
@@ -652,7 +653,7 @@ What it took, beyond §10.12:
   a bridge error and the launcher returned 1 in place of the program's 0. A closed guest
   socket during a reply now ends the stream like end-of-file (`guest_gone`; test
   `bridge_server_treats_a_guest_that_left_before_its_ack_as_gone`). frescod's side is
-  unchanged: an error there is still an error.
+  unchanged: an error there is still an error (`bridge_server_still_fails_when_frescod_is_gone`).
 
 Found and not changed:
 
