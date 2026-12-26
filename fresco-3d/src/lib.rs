@@ -2837,7 +2837,7 @@ mod geometry_tests {
             GeometryParams { vertices: 2, triangles: 1, streams: 0 },
             GeometryParams { vertices: 3, triangles: 0, streams: 0 },
             GeometryParams { vertices: 3, triangles: MAX_GEOMETRY_TRIANGLES + 1, streams: 0 },
-            GeometryParams { vertices: 3, triangles: 1, streams: 4 },
+            GeometryParams { vertices: 3, triangles: 1, streams: 8 },
         ] {
             let mut s = Session::new(MAX_SCENE_BYTES).unwrap();
             assert_eq!(set(&mut s, 1, GEOMETRY, bad), Err("invalid"));
