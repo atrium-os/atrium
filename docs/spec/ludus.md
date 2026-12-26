@@ -2046,6 +2046,14 @@ Checks (llvmpipe; `ludus-m1-check.sh` 20 items, `ludus-m2-check.sh` 19):
   thousand such particles in the fountain's scene: 104 of 1,164 drawn,
   the widest 1.33 m, 195,537 pixels touched, 0 of 921,600 differ from
   the reference.
+- What choosing costs: for the most a scene may hold (sixteen emitters
+  at their ceiling, 64,000 particles alive, all far too large), 5.2,
+  4.5 and 4.8 ms in a cloud container with other work running, of which
+  about 3.1 ms is the formula itself and 0.6 ms the shrinking; only the
+  nearest particles the budget can take are sorted. That is over the
+  2 ms the reviewer asked for, and the formula is the floor: fewer
+  particles a scene, or the formula in a vertex stage, would lower it.
+  The fountain's 210 are a few microseconds by the same rate.
 - A device that cannot sample its colour target (a stand-in): read for
   a check the emitter is drawn; read as shown the pass has no particle
   draw and no show draw, and the frame is counted.

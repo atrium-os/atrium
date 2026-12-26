@@ -214,26 +214,48 @@ pub fn sprayed<'a>(
 ) -> Vec<Vec<Particle>> {
     let mut lists: Vec<Vec<Particle>> = emitters.into_iter().map(|e| e.drawn(camera)).collect();
     let Some(view) = View::of(camera) else { return lists };
-    let fill = |lists: &[Vec<Particle>]| -> f64 { lists.iter().flatten().map(|p| view.cover(p)).sum() };
-    if fill(&lists) <= MAX_SCENE_FILL {
+    // Each particle's depth and cover, once.
+    let mut order: Vec<(f32, u32, u32, f64)> = Vec::with_capacity(lists.iter().map(Vec::len).sum());
+    let mut fill = 0.0;
+    for (e, list) in lists.iter().enumerate() {
+        for (i, p) in list.iter().enumerate() {
+            let cover = view.cover(p);
+            fill += cover;
+            // A scene has at most 65,536 particles: the indices fit.
+            order.push((view.depth(p), e as u32, i as u32, cover));
+        }
+    }
+    if fill <= MAX_SCENE_FILL {
         return lists;
     }
     // Nearest first; particles at one depth in the order they are drawn.
-    let mut order: Vec<(f32, usize, usize)> = lists
-        .iter()
-        .enumerate()
-        .flat_map(|(e, list)| list.iter().enumerate().map(move |(i, p)| (p, e, i)))
-        .map(|(p, e, i)| (view.depth(p), e, i))
-        .collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut kept: Vec<Vec<bool>> = lists.iter().map(|list| vec![false; list.len()]).collect();
-    let mut total = 0.0;
-    for (_, e, i) in order {
-        total += view.cover(&lists[e][i]);
-        if total > MAX_SCENE_FILL {
-            break;
+    // Only the nearest are wanted, so only they are sorted: the nearest
+    // `some` are parted from the rest and put in order, and four times
+    // as many if those do not use the budget up.
+    let nearer = |a: &(f32, u32, u32, f64), b: &(f32, u32, u32, f64)| {
+        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+    };
+    let mut some = 256;
+    let within = loop {
+        let sorted = some.min(order.len());
+        if sorted < order.len() {
+            order.select_nth_unstable_by(sorted, nearer);
         }
-        kept[e][i] = true;
+        order[..sorted].sort_unstable_by(nearer);
+        let mut total = 0.0;
+        let within = order[..sorted].iter().take_while(|p| {
+            total += p.3;
+            total <= MAX_SCENE_FILL
+        });
+        let within = within.count();
+        if within < sorted || sorted == order.len() {
+            break within;
+        }
+        some *= 4;
+    };
+    let mut kept: Vec<Vec<bool>> = lists.iter().map(|list| vec![false; list.len()]).collect();
+    for &(_, e, i, _) in &order[..within] {
+        kept[e as usize][i as usize] = true;
     }
     for (list, kept) in lists.iter_mut().zip(kept) {
         let mut kept = kept.into_iter();
@@ -464,6 +486,18 @@ mod tests {
         // Everything nearer than the farthest one drawn is drawn.
         let nearer = |p: &&Particle| view.depth(p) < farthest;
         let offered: Vec<Particle> = scene.iter().flat_map(|e| e.drawn(&camera)).collect();
+        assert_eq!(all.iter().filter(|p| nearer(p)).count(), offered.iter().filter(nearer).count());
+        // The same with particles a tenth of a metre across, which no
+        // clamp touches: about two thousand of the nearest fill the bound.
+        let fine: Vec<EmitterParams> = scene.iter().map(|e| EmitterParams { size: [0.1, 0.1], ..e.clone() }).collect();
+        let lists = sprayed(&fine, &camera);
+        let all: Vec<&Particle> = lists.iter().flatten().collect();
+        let fill: f64 = all.iter().map(|p| view.cover(p)).sum();
+        assert!(fill <= MAX_SCENE_FILL && fill > MAX_SCENE_FILL - 0.01, "{fill}");
+        assert!((1900..2200).contains(&all.len()), "{}", all.len());
+        let farthest = all.iter().map(|p| view.depth(p)).fold(0.0, f32::max);
+        let nearer = |p: &&Particle| view.depth(p) < farthest;
+        let offered: Vec<Particle> = fine.iter().flat_map(|e| e.drawn(&camera)).collect();
         assert_eq!(all.iter().filter(|p| nearer(p)).count(), offered.iter().filter(nearer).count());
         // Under the bound nothing is left out, and each list is its
         // emitter's own.
