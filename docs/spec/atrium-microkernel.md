@@ -2967,8 +2967,16 @@ other entry of the boot test below it. Every core's calls and interrupts, and so
 every deadline, can be late by that much on top of the 19 to 47 µs a deadline is
 late on an idle core. It is a hypervisor's number; the bare machine's is owed
 (hardware layer spec §5d). **Since 2026-12-26 a `Retype` zeroes a step of 64 KiB
-a call (§3.4a)**, so this is no longer the worst hold; the new one is owed a
-run under KVM and is written here when it has been made.
+a call (§3.4a)**, so this is no longer the worst hold. Measured 2026-12-26 at
+130e8db2 (3 runs of the boot test under KVM, 15 boots, host load 1.1 to 2.7):
+the longest hold was 551,144 to 655,732 counts, 0.125 to 0.149 ms, in 14 of the
+15 boots, and no entry zeroed more than 65,728 bytes (one step, a header and a
+slot). That longest entry is not a zeroing step: it is the same call in all 14
+(trap 0, message header 0x30100, 4,288 bytes zeroed), and which part of it
+takes the time is not yet known; it is the next thing to cut. The fifteenth
+boot showed 1,198,824 counts (0.27 ms) on another entry that zeroed 128 bytes,
+while the host's load rose to 4.8: taken as the host running something else,
+not as the kernel's, and not confirmed.
 
 ### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer; the rate page built 2026-12-24)
 

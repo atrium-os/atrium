@@ -5403,6 +5403,22 @@ Review of 2de36fe (no High). Asked for and built:
     their arrays out of the frame of every call: 448 bytes less
     here (7,208). Why the two machines' builds differ with one
     compiler is not known.
+    **The KVM run of 130e8db2 (2026-12-26): 219 of 219 in 3 runs.**
+    The box's build passes the stack check with 7,800 bytes. Longest
+    hold of the lock 0.125 to 0.149 ms in 14 of 15 boots (was 0.20
+    to 0.25 ms with 2 MiB zeroed in one call); no entry zeroed more
+    than 65,728 bytes. The longest entry is now one call that
+    zeroes 4,288 bytes (header 0x30100), not a zeroing step: owed,
+    which call and why. One boot showed 0.27 ms on another entry
+    under host load 4.8, taken as the host's and not confirmed.
+    Logs `~/atrium-vm/columen-h4/committed-130e8db2/` on the box.
+    **C-K-1 (the reviewer's, Medium, open): the kernel's stack use
+    depends on the machine that built it.** Asked: find the cause
+    and pin the build's inputs; a budget the check enforces with
+    more headroom than today's half of 16 KiB; an unmapped guard
+    page below every kernel stack, with a planted deep frame that
+    must fault. Also a Low: a walk world that makes a large object
+    and then several small ones, for C-Z-2's rule.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
