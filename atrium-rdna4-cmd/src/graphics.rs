@@ -817,6 +817,13 @@ pub struct ColorAttachment {
     /// Enable GFX12 inline DCC compression (`CB_COLOR*_FDCC_CONTROL` MAX_COMPRESSED_BLOCK_SIZE=256B;
     /// requires `SW_MODE_64KB_2D` tiled target backed by an `ATRIUM_GPU_BO_DCC` allocation).
     pub dcc: bool,
+    /// The mip drawn into, of a tiled target (gfx1036 only): `width` and
+    /// `height` are then mip 0's and `va` the image's, and the CB finds the
+    /// level itself. `0` for a linear target, whose mip is its own surface.
+    pub mip_level: u32,
+    /// The tiled target's mip count (`1..=15`), which places every level;
+    /// `1` for a linear target.
+    pub mip_levels: u32,
 }
 
 impl Default for ColorAttachment {
@@ -830,6 +837,8 @@ impl Default for ColorAttachment {
             sample_count: 1,
             tiled_64kb: false,
             dcc: false,
+            mip_level: 0,
+            mip_levels: 1,
         }
     }
 }
@@ -2220,6 +2229,9 @@ impl RenderPassBuilder {
             if att.format == ColorFormat::Unused {
                 self.g.reg(r_info, 0);
                 continue;
+            }
+            if att.mip_level != 0 || att.mip_levels != 1 {
+                return Err("GFX12 colour attachments are one mip of their own");
             }
             let (num_fragments, mip0_width, color_sw_mode) = if att.sample_count == 4 {
                 (2u32, att.width - 1, DB_SW_MODE_64KB_2D)
@@ -4125,6 +4137,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -4158,6 +4172,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: false,
                     dcc: false,
+                    mip_level: 0,
+                    mip_levels: 1,
                 },
                 ColorAttachment {
                     va: 0x2_0000_0000,
@@ -4168,6 +4184,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: false,
                     dcc: false,
+                    mip_level: 0,
+                    mip_levels: 1,
                 },
                 ColorAttachment {
                     va: 0x3_0000_0000,
@@ -4178,6 +4196,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: false,
                     dcc: false,
+                    mip_level: 0,
+                    mip_levels: 1,
                 },
                 ColorAttachment {
                     va: 0x4_0000_0000,
@@ -4188,6 +4208,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: false,
                     dcc: false,
+                    mip_level: 0,
+                    mip_levels: 1,
                 },
             ],
             depth_stencil: None,
@@ -4425,6 +4447,8 @@ mod tests {
                         sample_count: 1,
                         tiled_64kb: false,
                         dcc: false,
+                        mip_level: 0,
+                        mip_levels: 1,
                     };
                     5
                 ],
@@ -4645,6 +4669,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             },
             ColorAttachment {
                 va: 0x2000_0000,
@@ -4655,6 +4681,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             },
             ColorAttachment {
                 va: 0x3000_0000,
@@ -4665,6 +4693,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             },
             ColorAttachment {
                 va: 0x4000_0000,
@@ -4675,6 +4705,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             },
         ];
         desc.depth_stencil = Some(DepthStencilAttachment {
@@ -4981,6 +5013,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5411,6 +5445,8 @@ mod tests {
                 sample_count: 4,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5939,6 +5975,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             },
             ColorAttachment {
                 va: 0x2100_0000,
@@ -5949,6 +5987,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             },
         ];
         let mut pipe = base_pipeline();
@@ -6033,6 +6073,8 @@ mod tests {
             sample_count: 1,
             tiled_64kb: false,
             dcc: false,
+            mip_level: 0,
+            mip_levels: 1,
         });
         let mut rp_mrt = RenderPassBuilder::new();
         rp_mrt
@@ -6099,6 +6141,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: true,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -6795,6 +6839,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: false,
                     dcc: false,
+                    mip_level: 0,
+                    mip_levels: 1,
                 },
                 ColorAttachment {
                     va: 0,
@@ -6875,6 +6921,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -6993,6 +7041,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -7129,6 +7179,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: true,
                     dcc: false,
+                    mip_level: 0,
+                    mip_levels: 1,
                 }],
                 depth_stencil: None,
                 sample_count: 1,
@@ -7158,6 +7210,8 @@ mod tests {
                     sample_count: 1,
                     tiled_64kb: true,
                     dcc: true,
+                    mip_level: 0,
+                    mip_levels: 1,
                 }],
                 depth_stencil: None,
                 sample_count: 1,
@@ -7187,6 +7241,8 @@ mod tests {
                     sample_count: 4,
                     tiled_64kb: true,
                     dcc: true,
+                    mip_level: 0,
+                    mip_levels: 1,
                 }],
                 depth_stencil: None,
                 sample_count: 4,
@@ -7218,6 +7274,8 @@ mod tests {
                 sample_count: 1,
                 tiled_64kb: false,
                 dcc: true,
+                mip_level: 0,
+                mip_levels: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
