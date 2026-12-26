@@ -140,6 +140,7 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 	uint32_t uid = q->blame_uid;
 	bool ran = q->ran_gen == sc->gpu_resets + 1;
 
+	mtx_assert(&sc->hq_mtx, MA_OWNED);	/* q->own's lifetime */
 	/*
 	 * The shared ring is no one client's: its oldest submission that did
 	 * not land is what stuck it, and that one's owner owes the reset.

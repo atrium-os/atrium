@@ -739,6 +739,7 @@ fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 static void
 fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = q->ring, *gone = NULL;
 	uint32_t seq;
 
@@ -769,7 +770,12 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (gone != NULL) {
 		rdna2_hq_stop(sc, gone);
 		rdna2_hq_free(gone);
-		free(gone->own, M_RDNA2FE);
+		/* hq_mark_bad reads ->own under hq_mtx: unhook it there first. */
+		mtx_lock(&sc->hq_mtx);
+		own = gone->own;
+		gone->own = NULL;
+		mtx_unlock(&sc->hq_mtx);
+		free(own, M_RDNA2FE);
 		free(gone, M_RDNA2FE);
 		mtx_lock(&sc->hq_mtx);
 		sc->gq_making = false;
