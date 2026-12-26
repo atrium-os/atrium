@@ -543,9 +543,12 @@ overlay `noexec` answer is recorded.
 `claude/systrap-call`): the kernel holds a lock shared across the call and the module takes
 it exclusively to register and to unload, so no call is in flight when the module goes. The
 module, Hospes's own host library and the tests use the fixed number; nothing looks a
-number up any more. `windows` and `windows-spawn` are in `etc/jaild.policy.toml`;
-`windows-spawn` is a consent item ("Start other programs from its own folder") and jaild
-refuses a jail of it without a memory limit (`[sysfil_class_needs]`). A launcher sets
+number up any more. `windows` is in `etc/jaild.policy.toml`. `windows-spawn` is **not
+shipped yet**: its parts are built (the consent item "Start other programs from its own
+folder"; a profile's `include = [..., "need:memory_limit"]`, which makes jaild give the
+class only to a jail with a memory limit and makes a jaild that does not know the need
+refuse the class), but nothing has run it end to end, so the profile stays out of the
+policy and a manifest that names it fails to launch. A launcher sets
 `VAAHANA_SYSCALL_TRAP=require`, and the runtime then refuses to start when it cannot seal.
 Gate: `scripts/peregrinus-rawsys-vm-check.sh`, 11 of 11 in the cloud amd64 guest: in a
 `windows` jail the raw call returns `c0000002` and the program carries on; the same bundle
@@ -556,9 +559,13 @@ Found by the gate: **the app overlay is not `noexec`**: a program an app writes 
 own home runs. That is so for every app, not only foreign ones, and it is inside I1; it is
 recorded here because it is what makes "jump into libc's `execve`" an exit from the trap.
 
-Not built or not run: `windows-spawn` end to end (no test program forks yet; the consent
-item and the memory rule have unit tests only, and the guest ran the old portcullisd and
-jaild binaries with the new policy file); a Windows app that also needs the network (a
+Not built or not run: `windows-spawn` end to end. It needs three things first: portcullisd
+passes no memory ceiling for a foreground app today (`[resources]` are declarations unless
+the app is resident), so jaild would refuse every such jail; a run with the new jaild and
+portcullisd (refused without a limit, starts with one, the fork works, a raw call in the
+child traps); and Vaahana's `CreateProcess` checked in a jail. For later, from the review:
+a `need:` that mounts the overlay `noexec` for the Windows classes, which closes fork plus
+`execve` of a freshly written program. Also open: a Windows app that also needs the network (a
 manifest's class replaces `networked`, so the two do not combine yet); loading
 `hospes_trap.ko` at boot in the image; arm64.
 

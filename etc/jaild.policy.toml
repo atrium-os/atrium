@@ -1430,18 +1430,11 @@ sockopts = [
 # so that a system call instruction in the program's own code traps
 # (hospes.md §13 R1). The call can only take system calls away from its
 # caller, so any signed manifest may ask for the class and no consent is
-# needed. No fork: one launch is one process.
+# needed. No fork: one launch is one process (a class that forks is
+# peregrinus.md §10.11, not shipped yet).
 [sysfil.profiles.windows]
 include  = ["app"]
 syscalls = ["systrap"]
-
-# The same for a Windows program that starts others (CreateProcess). A consent
-# item, as `terminal` is; a jail of this class must have a memory limit
-# ([sysfil_class_needs]). A forked child keeps the sealed allow table; execve
-# drops it, and the new program is the runtime, which seals its own.
-[sysfil.profiles.windows-spawn]
-include  = ["windows"]
-syscalls = ["fork", "vfork", "rfork", "wait4", "wait6"]
 
 # The shell and what it runs. rfork: posix_spawn(3) is rfork(RFSPAWN)
 # (cc runs its compiler and linker that way; M0 gate).
@@ -1508,12 +1501,3 @@ share-server = 2
 terminal = 2
 usb-driver = 2
 windows = 2
-windows-spawn = 2
-
-# ---------------------------------------------------------------
-# What a jail must have to be given a class. A top-level table, like
-# [sysfil_class_modes], so that an older jaild ignores it.
-# ---------------------------------------------------------------
-[sysfil_class_needs]
-# Classes that may fork: maxproc bounds how many, a memory limit what they cost.
-memory_limit = ["windows-spawn"]

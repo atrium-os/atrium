@@ -105,7 +105,9 @@ pub fn resolve_sysfil(
             })
         }
         Some(name)
-            if policy.sysfil_class_needs.memory_limit.iter().any(|c| c == name)
+            if policy.sysfil.needs(name).map_err(|detail| {
+                    JaildError::PolicyViolation { rule: "sysfil.profile", detail }
+                })?.contains(&jaild_policy::SysfilNeed::MemoryLimit)
                 && req.rctl.as_ref().and_then(|r| r.memoryuse_mb).is_none() =>
         {
             Err(JaildError::PolicyViolation {
