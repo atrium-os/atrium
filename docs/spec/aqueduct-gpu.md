@@ -583,13 +583,35 @@ image's remaining layers when every attachment is a whole image); a pass
 count or a view index past the views' layers, or a range past the image, is
 refused.
 
-Two cases are legal Vulkan the driver does not do yet: drawing into a mip
-other than 0 (bloom chains, mip generation by rendering), and attachments of
-one pass whose views start at different layers (colour at layer N, depth at
-layer 0, as in cube captures). The ICD refuses both at begin: the command
-buffer fails to record (`vkEndCommandBuffer` returns an error) with a named
-message on stderr, and the device stays up. The executor refuses them too,
-and a view that is not 2D, 2D-array or cube, as a backstop. ClearAttachments rects still name image layers:
+A colour view of a mip above 0 (bloom chains, mip generation by rendering)
+draws into that mip: an image with more than one mip is linear, and the
+executor points the colour target at the level's own offset with the level's
+extent as laid out (each side shifted down, rounded up, so the gfx10 CB, which
+takes the row pitch from the width, gets the level's 256-byte-aligned pitch;
+GFX12 takes the pitch as given). The load-op clear and ClearAttachments write
+that level of the view's layers; the fast clears stay off for it. One mip per
+pass: attachments of one pass through views of different mips are refused.
+Depth stays at mip 0 (a multi-mip depth attachment image is refused, and the ICD and the executor refuse a depth view of a mip above 0),
+so a pass into a colour mip above 0 has no depth attachment. Only linear
+images have mips above 0 to draw into: a colour image is tiled only when it
+has one mip, so bloom and mip chains render linear for now (tiled mips are
+the follow-up that counts for speed). The gfx10 CB takes each level's rows
+as the layout pads them (256 bytes; a unit test checks RGBA8, RGBA16F, R8
+and RG16F at every width 1..=4096); GFX12 pads levels past 0 to 128, which
+its CB does not take, so the ICD refuses a mip above 0 there at begin, by
+name, until that is done.
+`loader_mip_render` checks it (and that a pass through two mips fails to
+record with the device up): 32 passes into mips 1 and 2 of 64x48 and
+101x61 four-mip images of one and two layers, by render pass and by dynamic
+rendering, with and without a draw, every texel of every subresource read
+back.
+
+Attachments of one pass whose views start at different layers (colour at
+layer N, depth at layer 0, as in cube captures) or mips are legal Vulkan the
+driver does not do yet. The ICD refuses them at begin: the command buffer
+fails to record (`vkEndCommandBuffer` returns an error) with a named message
+on stderr, and the device stays up. The executor refuses them too, and a view
+that is not 2D, 2D-array or cube, as a backstop. ClearAttachments rects still name image layers:
 the ICD adds the view's base. An executor without views refuses a view id
 (unknown target) and a 48-byte body (bad length); a new executor reads an old
 ICD's image ids and 8/12/44-byte bodies as before. `loader_layer_clear`
