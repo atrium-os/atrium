@@ -740,6 +740,137 @@ fn build_passthrough_vs_d5() -> Vec<u8> {
     bytes
 }
 
+/// `gl_Position = vec4(pos + extra, 1)`, `pos` at Location 0 and `extra`
+/// (a vec3) at Location 8.
+fn build_vs_pos_plus_location8() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let i32_ty = b.type_int(32, 1);
+    let vec3 = b.type_vector(f32_ty, 3);
+    let vec4 = b.type_vector(f32_ty, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let per_vertex = b.type_struct(vec![vec4]);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn,
+        vec![rspirv::dr::Operand::BuiltIn(BuiltIn::Position)]);
+    b.member_decorate(per_vertex, 0, Decoration::Offset,
+        vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(per_vertex, Decoration::Block, vec![]);
+    let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
+    let ptr_out_vec4 = b.type_pointer(None, StorageClass::Output, vec4);
+    let ptr_in_vec3 = b.type_pointer(None, StorageClass::Input, vec3);
+    let in_pos = b.variable(ptr_in_vec3, None, StorageClass::Input, None);
+    b.decorate(in_pos, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+    let in_extra = b.variable(ptr_in_vec3, None, StorageClass::Input, None);
+    b.decorate(in_extra, Decoration::Location, vec![rspirv::dr::Operand::LiteralBit32(8)]);
+    let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
+    let c_zero = b.constant_bit32(i32_ty, 0u32);
+    let c_one_f = b.constant_bit32(f32_ty, 1.0f32.to_bits());
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let pos = b.load(vec3, None, in_pos, None, vec![]).unwrap();
+    let extra = b.load(vec3, None, in_extra, None, vec![]).unwrap();
+    let sum = b.f_add(vec3, None, pos, extra).unwrap();
+    let x = b.composite_extract(f32_ty, None, sum, vec![0]).unwrap();
+    let y = b.composite_extract(f32_ty, None, sum, vec![1]).unwrap();
+    let z = b.composite_extract(f32_ty, None, sum, vec![2]).unwrap();
+    let pos4 = b.composite_construct(vec4, None, vec![x, y, z, c_one_f]).unwrap();
+    let dst = b.access_chain(ptr_out_vec4, None, pv_var, vec![c_zero]).unwrap();
+    b.store(dst, pos4, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_pos, in_extra, pv_var]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A vertex shader input the pipeline gives no attribute reads zeros,
+/// and an attribute the shader does not read is dropped: vertices are
+/// packed to the shader's own input layout. Packed by the pipeline's
+/// attributes instead, the shader's Location 8 would read the unread
+/// Location 1 attribute and the next vertex's bytes (past the last
+/// vertex's record, memory the daemon never wrote).
+#[test]
+fn tier2_backend_an_input_without_an_attribute_reads_zeros() {
+    use aqueduct_gpu::frame::{BindVertexBufCmd, DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+    use aqueduct_gpu::{
+        VertexAttributeDesc, VertexBindingDesc, VertexFormat, VertexInputState,
+    };
+
+    let cache_dir = TempDir::new().unwrap();
+    let registry = Arc::new(Tier2Registry::new(LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: locate_compile_binary(),
+    }));
+    let vs_id = registry.register(&build_vs_pos_plus_location8()).expect("vs");
+    let fs_id = registry.register(&build_constant_color_spirv([1.0, 0.2, 0.2, 1.0]))
+        .expect("fs");
+    let backend = Tier2Backend::new(registry);
+
+    let image_id    = ResourceId::new(IdNamespace::IcdRuntime, 0xF051);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF052);
+    let vbuf_id     = ResourceId::new(IdNamespace::IcdRuntime, 0xF053);
+    backend.image_created(image_id, 8, 8);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    // Position at Location 0 and a vec2 at Location 1 the shader does not
+    // read; nothing at Location 8.
+    backend.bind_layout(pipeline_id, VertexInputState {
+        bindings: vec![VertexBindingDesc { binding: 0, stride: 20, per_instance: false }],
+        attributes: vec![
+            VertexAttributeDesc { location: 0, binding: 0, format: VertexFormat::R32g32b32Sfloat, offset: 0 },
+            VertexAttributeDesc { location: 1, binding: 0, format: VertexFormat::R32g32Sfloat, offset: 12 },
+        ],
+    });
+    let mut src = Vec::<u8>::new();
+    for v in [[-0.5_f32, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]] {
+        for f in v.into_iter().chain([5.0, 5.0]) { src.extend_from_slice(&f.to_le_bytes()); }
+    }
+    backend.buffer_created(vbuf_id, src.len() as u64);
+    backend.buffer_write_bytes(vbuf_id, 0, &src).unwrap();
+
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_bind_vertex_buf(BindVertexBufCmd { binding: 0, buffer_id: vbuf_id.raw(), offset: 0 }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF054), 1, fb.as_bytes());
+    assert_eq!(backend.draw_count(), 1);
+
+    let asm = backend.last_assembled_vertices().expect("vertices assembled");
+    assert_eq!((asm.stride, asm.attribute_offsets.clone()), (24, vec![0, 12, 24]),
+        "packed to the shader's inputs: vec3 at Location 0, vec3 at Location 8");
+    for v in 0..3 {
+        assert!(asm.bytes[v * 24 + 12..v * 24 + 24].iter().all(|&b| b == 0),
+            "vertex {v}: Location 8 reads {:?}", &asm.bytes[v * 24 + 12..v * 24 + 24]);
+    }
+    // The triangle is where its positions alone put it.
+    let pixels = backend.read_image_pixels(image_id).unwrap();
+    let px = |x: usize, y: usize| { let i = (y * 8 + x) * 4; [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]] };
+    for (x, y) in [(2, 2), (4, 2), (3, 3), (4, 4)] {
+        assert_eq!(px(x, y), [255, 51, 51, 255], "inside ({x},{y})");
+    }
+    for (x, y) in [(0, 0), (7, 7), (4, 0)] {
+        assert_eq!(px(x, y), [0, 0, 0, 0], "outside ({x},{y})");
+    }
+}
+
 #[test]
 fn tier2_backend_d5_hello_triangle_through_wire() {
     use aqueduct_gpu::frame::{BindVertexBufCmd, DrawCmd, FrameBuilder, SetViewportCmd};

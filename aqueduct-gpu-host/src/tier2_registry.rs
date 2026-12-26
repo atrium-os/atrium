@@ -90,6 +90,8 @@ pub struct Tier2Registry {
     /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
     fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
+    /// Per-VS input records (lazy, cached): see [`Self::vs_inputs`].
+    vs_inputs_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[VsInput]>>>,
     /// Per shader id: each graphics stage's uniform blocks in the order
     /// its code reads them (see [`Tier2Registry::uniform_blocks`]).
     uniform_blocks_by_id: Mutex<HashMap<Tier2ShaderId, Arc<StageUniformBlocks>>>,
@@ -186,6 +188,7 @@ impl Tier2Registry {
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            vs_inputs_by_id: Mutex::new(HashMap::new()),
             uniform_blocks_by_id: Mutex::new(HashMap::new()),
             fs_input_bytes_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
@@ -411,6 +414,36 @@ impl Tier2Registry {
         lanes
     }
 
+    /// Where a vertex shader's compiled code reads each of its Location
+    /// inputs in one vertex's record, from its own SPIR-V, in Location
+    /// order. Vertex assembly packs a vertex to exactly this layout, so
+    /// an input the pipeline gives no attribute reads zeros, never the
+    /// next input's or the next vertex's bytes. Empty when the module
+    /// does not translate, has no vertex entry point, or its record
+    /// would pass `MAX_VERTEX_RECORD_BYTES`.
+    pub fn vs_inputs(&self, id: Tier2ShaderId) -> Arc<[VsInput]> {
+        if let Some(l) = self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return Arc::clone(l);
+        }
+        let inputs: Arc<[VsInput]> = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .filter(|m| m.entry_points.iter()
+                .any(|e| e.stage == atrium_spv_ir::ShaderStage::Vertex))
+            .map(|m| {
+                let mut v: Vec<VsInput> = m.vertex_inputs.iter()
+                    .map(|i| VsInput { location: i.location, offset: i.offset, bytes: ir_type_bytes(&i.ty) })
+                    .collect();
+                v.sort_by_key(|i| i.location);
+                v
+            })
+            .filter(|v| v.iter().all(|i| i.offset.checked_add(i.bytes)
+                .is_some_and(|end| end <= MAX_VERTEX_RECORD_BYTES)))
+            .unwrap_or_default()
+            .into();
+        self.cache_if_held(&self.vs_inputs_by_id, id, Arc::clone(&inputs));
+        inputs
+    }
+
     /// Classify an FS as a pure texture BLIT (lazy, cached): output ==
     /// the result of exactly one `ImageSample` of the sole input UV
     /// varying (at byte offset 0), with NO modulation — only descriptor
@@ -486,6 +519,7 @@ impl Tier2Registry {
             self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         }
@@ -501,6 +535,7 @@ impl Tier2Registry {
             + self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
@@ -4641,6 +4676,22 @@ mod srgb_tests {
 }
 
 /// Bytes of a scalar, vector or matrix interface type (0 for others).
+/// The most bytes one vertex's input record may take (32 Locations of
+/// four 64-bit components).
+pub const MAX_VERTEX_RECORD_BYTES: u32 = 1024;
+
+/// One Location input of a vertex shader: where its compiled code reads
+/// it in a vertex's record, and how many bytes it reads there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsInput {
+    /// The input's Location.
+    pub location: u32,
+    /// Byte offset of the input in one vertex's record.
+    pub offset: u32,
+    /// Bytes the compiled code reads there.
+    pub bytes: u32,
+}
+
 fn ir_type_bytes(ty: &atrium_spv_ir::Type) -> u32 {
     use atrium_spv_ir::{Type, VecElement};
     let elem = |e: &VecElement| -> u32 { match e {
@@ -4669,6 +4720,113 @@ fn write_flat_lanes(flat: &[(usize, u32)], buf: &mut [u8]) {
     for &(k, bits) in flat {
         if let Some(lane) = buf.get_mut(k * 4..k * 4 + 4) {
             lane.copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Varyings each fragment was handed, by window pixel.
+    static SEEN: Mutex<Option<HashMap<(u32, u32), [u32; 4]>>> = Mutex::new(None);
+
+    /// A fragment stage that records its four varying lanes.
+    unsafe extern "C" fn record(
+        v: *const u8, _u: *const u8, _p: *const u8,
+        x: f32, y: f32, _z: f32, _w: f32, _mask: u32,
+        _out: *mut f32, _depth: *mut f32, _front: u32, _prim: u32,
+    ) {
+        // SAFETY: the rasterizer passes `setup.n` (here 4) f32 lanes at `v`.
+        let lanes = unsafe { std::slice::from_raw_parts(v, 16) };
+        let mut bits = [0u32; 4];
+        for (k, b) in bits.iter_mut().enumerate() {
+            *b = u32::from_le_bytes([lanes[4 * k], lanes[4 * k + 1], lanes[4 * k + 2], lanes[4 * k + 3]]);
+        }
+        let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.get_or_insert_with(HashMap::new).insert((x as u32, y as u32), bits);
+    }
+
+    fn rasterize(simd: bool, setup: &TriangleSetup, draw: &DrawTriangle<'_>) -> HashMap<(u32, u32), [u32; 4]> {
+        *SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HashMap::new());
+        let width = setup.width as usize;
+        let mut pixels = vec![0u8; TILE_SIZE as usize * width * 4];
+        for stripe in 0..2 {
+            let mut task = StripeWork {
+                stripe_y: stripe,
+                pixels: &mut pixels,
+                depth: None,
+                stencil: None,
+                extra_color: Vec::new(),
+                kinds: [TargetKind::Unorm8; MAX_TARGETS],
+                wide: false,
+            };
+            if simd {
+                rasterize_stripe_simd(&mut task, setup, draw, record);
+            } else {
+                // Derivatives keep a draw on the scalar path.
+                let scalar = DrawTriangle { uses_derivatives: true, ..*draw };
+                rasterize_stripe(&mut task, setup, &scalar, record, None);
+            }
+        }
+        SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default()
+    }
+
+    /// The eight-lane path hands every fragment the same varying bits as
+    /// the scalar path, for a triangle under perspective with a constant
+    /// lane and a `Flat` one, so the two cannot drift apart; the constant
+    /// is exact and the flat lane is the provoking vertex's bits.
+    #[test]
+    fn simd_and_scalar_interpolate_the_same_bits() {
+        let (a, b, c) = ((1.0, 1.0), (15.0, 2.0), (3.0, 15.0));
+        let total_edge = edge_fn(a, b, c);
+        let setup = TriangleSetup {
+            a, b, c,
+            inv_w: [1.0 / 1.3, 1.0 / 2.7, 1.0 / 0.9],
+            varying_plane: [
+                vec![0.5, 0.1, -3.0, 7.0],
+                vec![0.0, 0.8, 1.5, -0.25],
+                vec![0.0, -0.3, 2.25, 0.125],
+            ],
+            // Lane 3 is `Flat`: the provoking vertex's bits (a NaN's here)
+            // at every pixel, never interpolated.
+            flat: vec![(3, 0x7fc0_0001)],
+            ndc: [[0.0; 3]; 3],
+            n: 4,
+            varying_bytes: 16,
+            total_edge,
+            top_left: [true; 3],
+            front_facing: true,
+            primitive_id: 0,
+            min_x: 0,
+            max_x: 15,
+            min_y: 0,
+            max_y: 15,
+            tile_min_x: 0,
+            tile_max_x: 1,
+            width: 16,
+            depth_compare_op: CompareOp::Always,
+            depth_write: false,
+            depth_bounds: None,
+            depth_bias_offset: 0.0,
+            depth_min: 0.0,
+            depth_max: 1.0,
+            stencil_face: None,
+            fs_writes_depth: false,
+            draw_idx: 0,
+            rect: None,
+            rect_uv: None,
+        };
+        let draw = DrawTriangle { color_slots: 1, ..Default::default() };
+        let simd = rasterize(true, &setup, &draw);
+        let scalar = rasterize(false, &setup, &draw);
+        assert!(simd.len() > 60, "only {} fragments", simd.len());
+        for (at, bits) in &simd {
+            assert_eq!(Some(bits), scalar.get(at), "fragment {at:?}");
+            assert_eq!(bits[0], 0.5f32.to_bits(), "constant lane at {at:?}");
+            assert_eq!(bits[3], 0x7fc0_0001, "flat lane at {at:?}");
         }
     }
 }
