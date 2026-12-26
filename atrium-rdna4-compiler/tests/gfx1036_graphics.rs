@@ -126,3 +126,62 @@ fn fp16_colour_exports_are_compressed_on_gfx1036() {
         assert!(text.lines().any(|l| l.contains("exp mrt0") && l.contains("compr")), "{text}");
     }
 }
+
+/// A straight-line smooth pixel shader (W3's) compiles wave64 for gfx1036:
+/// `S_WQM_B64` on EXEC, `V_INTERP_P1/P2`, and every word decodes. A shader
+/// with control flow falls back to wave32, and vertex shaders stay wave32.
+#[test]
+fn smooth_pixel_shader_runs_wave64_on_gfx1036() {
+    use atrium_gir::{Function, Input, Inst, Interp, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
+    let mut f = Function {
+        name: "smooth_col_fs".into(),
+        stage: Stage::Fragment,
+        inputs: vec![Input { location: 0, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth }],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let col = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+    let o = Options { target: Target::Gfx1036, ps_wave64: true, ..Default::default() };
+    let b = atrium_rdna4_compiler::compile_with(&f, &o).unwrap();
+    assert!(b.wave64_safe, "a straight-line smooth PS is wave64 on gfx1036");
+    let ops = decode("smooth wave64", &b.code);
+    assert!(ops.iter().any(|o| *o == "S_WQM_B64"), "{ops:?}");
+    assert!(!ops.iter().any(|o| *o == "S_WQM_B32"), "{ops:?}");
+    assert_eq!(ops.iter().filter(|o| **o == "V_INTERP_P1_F32").count(), 4, "{ops:?}");
+    if let Some(text) = llvm_mc(&b.code) {
+        assert!(!text.contains("warning") && !text.contains("invalid"), "llvm-mc rejects\n{text}");
+    }
+    // Without the option it stays wave32.
+    let w32 = atrium_rdna4_compiler::compile_with(&f, &Options { target: Target::Gfx1036, ..Default::default() }).unwrap();
+    assert!(!w32.wave64_safe);
+    assert!(decode("smooth wave32", &w32.code).iter().any(|o| *o == "S_WQM_B32"));
+    // Ludus's scene shader: wave64 only if it is straight-line; either way
+    // it compiles and decodes.
+    if let Some(g) = gir("scene.frag") {
+        let b = atrium_rdna4_compiler::compile_with(&g, &o).unwrap();
+        let ops = decode("scene.frag wave64", &b.code);
+        println!("scene.frag wave64: {}", b.wave64_safe);
+        assert_eq!(b.wave64_safe, ops.iter().any(|o| *o == "S_WQM_B64"), "{ops:?}");
+    }
+    // A vertex shader is never wave64 here.
+    if let Some(g) = gir("shadow.vert") {
+        let b = vertex_fetch::compile_with(&g, &[attr(0, R32G32B32_SFLOAT, 0, 12)], &o).unwrap();
+        assert!(!b.wave64_safe);
+    }
+}

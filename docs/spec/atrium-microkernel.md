@@ -2991,7 +2991,12 @@ way).
    model, where an entry takes no time. In the kernel this is where the time in the
    kernel for another's interrupt is left out (point 2): a step of the model
    since review finding C-B-4 (`JoinStep::Uncount`), bounded by the time since the
-   core last counted.
+   core last counted. A core that waits in a call of its own counts when the call
+   is over, with one exception (review finding C-B-6): if it stops running its
+   thread while it waits (the thread is suspended or loses its time from another
+   core), it counts there and then and counts for nothing afterwards. The rest of
+   its call is no thread's time, and the SchedContext may belong to another thread
+   by the time the call is over.
 2. *Time without an end is kept* (`Configure` with only "time: yes", as before
    budgets): such a context is never counted and its thread is never taken off its
    core. It is what every test before budgets uses. Whether the ABI keeps it (all

@@ -730,7 +730,10 @@ impl<M: Mem> Kernel<M> {
         if left != 0 {
             return Ok(false);
         }
-        // Out of time already: another core ran it out.
+        // Out of time already: another core ran it out. (A core that
+        // is asked to stop a thread runs it until it answers; the
+        // context may have gone to another thread on another core
+        // by then, and that one may have run it out.)
         if self.sched_flag(s, thread::TIMED)? {
             return Ok(true);
         }
@@ -879,6 +882,31 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::UNCOUNTED)
     }
 
+    /// What the core's thread has run since the core last counted,
+    /// less what was left out, is taken from the budget the core
+    /// took the thread with. `None` if the core counts for nothing;
+    /// else whether that budget has ended.
+    fn charge_core(&mut self, core: u32, block: Phys) -> Result<Option<bool>, Fault> {
+        let Some(c) = self.count_of(core, block)? else {
+            return Ok(None);
+        };
+        let since = self.block_word(block, cb::SINCE)?;
+        let spent = self.block_word(block, cb::UNCOUNTED)?;
+        let used = self.time.saturating_sub(since).saturating_sub(spent);
+        self.set_block_word(block, cb::SINCE, self.time)?;
+        self.set_block_word(block, cb::UNCOUNTED, 0)?;
+        self.charge(c.sched, used).map(Some)
+    }
+
+    /// A core that stops running its thread while it waits in a call
+    /// of its own counts there and then, and counts for nothing from
+    /// then on: the rest of its call is no thread's time (review
+    /// finding C-B-6).
+    pub(crate) fn count_out(&mut self, core: u32, block: Phys) -> Result<(), Fault> {
+        self.charge_core(core, block)?;
+        self.set_count(block, None)
+    }
+
     /// The first thing a core does at the end of everything it does
     /// under the lock: what the thread it ran has run since the core
     /// last counted is taken from the budget the core took it with,
@@ -890,15 +918,9 @@ impl<M: Mem> Kernel<M> {
         if self.has_record(block)? {
             return Ok(());
         }
-        let Some(c) = self.count_of(core, block)? else {
+        let Some(ended) = self.charge_core(core, block)? else {
             return Ok(());
         };
-        let since = self.block_word(block, cb::SINCE)?;
-        let spent = self.block_word(block, cb::UNCOUNTED)?;
-        let used = self.time.saturating_sub(since).saturating_sub(spent);
-        self.set_block_word(block, cb::SINCE, self.time)?;
-        self.set_block_word(block, cb::UNCOUNTED, 0)?;
-        let ended = self.charge(c.sched, used)?;
         match self.run_of(block)? {
             Some(r) if ended => {
                 self.set_run(block, None)?;

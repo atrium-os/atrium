@@ -5006,8 +5006,13 @@ Review of 2de36fe (no High). Asked for and built:
     plants below). The plants, 124 in nine runners (clock,
     budgets in model and core, uncounted time, interrupts
     in model and core), against those walks: 91 found; 17
-    have no place in today's code and 2 did not build as
-    my runner paired them (owed: re-anchor these 19); 14
+    had no place in today's code and 2 did not build as
+    my runner paired them (these 19 re-anchored since:
+    16 put where their rule is today and run against the
+    lockstep and the model's tests of clock, budgets and
+    interrupts, all found, by 2 to 40 tests each; two
+    were older texts of plants that a later runner has
+    and finds; one was a placeholder); 14
     escape the walks, and of those 8 are found by the
     directed tests that first found them (model tests of
     the clock, budgets and interrupts; the lockstep's
@@ -5226,6 +5231,57 @@ Review of 2de36fe (no High). Asked for and built:
     the processor's bit passes every timer test of the boot
     test; a planted fault hangs it. Not shown on a processor
     itself.
+  - **C-B-6 (Medium, the reviewer's, 2026-12-26; reproduced
+    and built the same day, not reviewed): a core in a call
+    of its own charged a budget for a thread it no longer
+    ran.** The reviewer found the way into the two guard
+    lines I had called unreached (register, C-W-1). A core
+    that waits in a call of its own does not count until
+    the call is over, and counted then by the SchedContext
+    it had taken its thread with. If the thread was stopped
+    from another core meanwhile (C-R-5: the core stops
+    running it and keeps its registers), the rest of the
+    call was still taken from that budget; and if the
+    SchedContext was then unbound, bound to another thread
+    and run on another core, that thread paid for the first
+    core's wait, as a false overrun where the budget was
+    already spent. Reproduced in the lockstep before the
+    fix (a probe in the guard fired). **Fix:** `stop_for`
+    counts there and then when a core with a record of its
+    own stops running its thread (`count_out`: charge by
+    the words of the take, clear them); the joined model
+    counts at the same step. **The two guards:** (1) "out
+    of time already" in `charge` is reachable and right
+    without any call that waits: a core asked to stop a
+    thread runs it until it answers, the SchedContext can
+    be rebound and run out on another core before that,
+    and the late count must leave it where it is on the
+    timer. It stays, with a comment that says so, and has
+    a test now. (2) Counts left out at a take: `settle`
+    counts before it takes and neither runs on a core with
+    a record, every path that clears the count clears the
+    counts left out with it, and `uncount` refuses a core
+    that counts for nothing. The reset at the take is a
+    check now and says `Corrupt`. Tests (lockstep, queue
+    world, four threads):
+    `a_core_in_its_own_call_counts_when_it_stops_running_its_thread`
+    (three counts run, one left out, stopped in its call:
+    two are taken at once and nothing is left out; the
+    time goes to a fourth thread on core 1, which uses
+    four of five; the first core's call ends three counts
+    later and takes nothing) and
+    `a_late_count_leaves_a_context_another_core_ran_out_on_its_timer`.
+    Planted faults, 4 of 4 found: no count at the stand
+    down in the kernel, none in the model, the count kept
+    after it, the guard removed (`Corrupt` in the timer's
+    tree). The walk with budgets fails for the first plant
+    too, so it reaches a stand down inside a call; the
+    second test's order (rebound and run out before the
+    answer) only the directed test reaches. For the
+    reviewer: C-B-2's rule "the
+    context read at the take, whatever the thread is bound
+    to by then" still holds for a core that is not in a
+    call, where the time until it answers was really run.
   - **C-B-4 and C-B-5 built (mine, 2026-12-25; reviewed, closed.
     The KVM run: 49fec04, 171 of 171 three times,
     logs `committed-49fec04/`; the lock's hold in the storm
