@@ -895,3 +895,39 @@ rdna2_gmc_stop(struct rdna2_softc *sc)
 		contigfree(sc->dummy, PAGE_SIZE, M_DEVBUF);
 	sc->dummy = NULL;
 }
+
+/*
+ * The aperture probe's canaries (sysctl aperture_canary, root): `v` in
+ * every word of two carve-out pages only the driver uses, the system
+ * aperture's default page (SCRATCH_OFF) and the page after it; 0 puts
+ * the zeros back. mc[0..1] are their MC addresses, which a client load
+ * must not reach.
+ */
+int
+rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc)
+{
+	if (sc->vram == NULL || sc->fb_mc == 0 ||
+	    rman_get_size(sc->vram) < GMC_LAYOUT_END + PAGE_SIZE)
+		return (ENXIO);
+	bus_set_region_4(sc->vram, SCRATCH_OFF, v, PAGE_SIZE / 4);
+	bus_set_region_4(sc->vram, GMC_LAYOUT_END, v, PAGE_SIZE / 4);
+	bus_barrier(sc->vram, SCRATCH_OFF, 2 * PAGE_SIZE,
+	    BUS_SPACE_BARRIER_WRITE);
+	rdna2_hdp_flush(sc);
+	mc[0] = sc->fb_mc + SCRATCH_OFF;
+	mc[1] = sc->fb_mc + GMC_LAYOUT_END;
+	return (0);
+}
+
+/* The GC hub's system aperture as the registers hold it (MC bytes). */
+void
+rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo, uint64_t *hi)
+{
+	struct hub h;
+
+	*lo = *hi = 0;
+	if (!hub_open(sc, true, &h))
+		return;
+	*lo = (uint64_t)hr(&h, h.g->sys_low) << 18;
+	*hi = (uint64_t)hr(&h, h.g->sys_high) << 18 | 0x3ffff;
+}

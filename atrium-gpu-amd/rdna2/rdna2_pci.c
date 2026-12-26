@@ -325,6 +325,27 @@ copy_detect(struct rdna2_softc *sc)
 	    copy == -1 ? "" : ", set by hw.atrium_rdna2.copy");
 }
 
+/*
+ * sysctl aperture_canary (root): write v, every word of the aperture
+ * probe's two carve-out pages is v (0: zeros again); canary_mc0/1 name
+ * them and ap_lo/ap_hi read the GC hub's system aperture back.
+ */
+static int
+aperture_canary_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if (!sc->gmc_on)
+		return (ENXIO);
+	rdna2_gmc_aperture(sc, &sc->ap_lo, &sc->ap_hi);
+	return (rdna2_gmc_canary(sc, v, sc->canary_mc));
+}
+
 /* sysctl dev.atrium_gpu_amd_rdna2.N.power_sample: write 1, one sample. */
 static int
 power_sample_sysctl(SYSCTL_HANDLER_ARGS)
@@ -554,6 +575,31 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "power_sample", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    power_sample_sysctl, "I", "write 1: one SMU metrics sample");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "aperture_canary", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc,
+	    0, aperture_canary_sysctl, "IU",
+	    "write v: the aperture probe's two carve-out pages are v (0: zero)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "canary_mc0", CTLFLAG_RD, &sc->canary_mc[0], 0,
+	    "MC address of the system aperture's default page (a canary)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "canary_mc1", CTLFLAG_RD, &sc->canary_mc[1], 0,
+	    "MC address of the page after it (a canary)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ap_lo", CTLFLAG_RD, &sc->ap_lo, 0,
+	    "the GC hub's system aperture, low MC byte (read back)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ap_hi", CTLFLAG_RD, &sc->ap_hi, 0,
+	    "the GC hub's system aperture, high MC byte (read back)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "fb_mc", CTLFLAG_RD, &sc->fb_mc, 0,
+	    "MC address of carve-out byte 0");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,

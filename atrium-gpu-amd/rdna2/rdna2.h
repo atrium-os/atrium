@@ -173,6 +173,8 @@ struct rdna2_softc {
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
 	u_int			dummy_dirty;	/* handovers that found it non-zero */
+	uint64_t		canary_mc[2];	/* the aperture probe's pages */
+	uint64_t		ap_lo, ap_hi;	/* its read-back, at the last write */
 	u_int			clean_hangs;	/* inject 0x800: hung so far */
 	uint32_t		excl_kind;
 	uint64_t		excl_owner;
@@ -397,6 +399,9 @@ int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
+int	rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc);
+void	rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo,
+	    uint64_t *hi);
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
