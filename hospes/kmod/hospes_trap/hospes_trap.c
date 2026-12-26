@@ -68,7 +68,8 @@ uint32_t hospes_trap_count(const struct hospes_trap_table *t);
 int	hospes_trap_allow_add(const struct hospes_trap_table *t, uintptr_t start,
 	    size_t len, uintptr_t user_max);
 int	hospes_trap_allow_only(const struct hospes_trap_table *t,
-	    uintptr_t caller_pc);
+	    uintptr_t caller_pc, uintptr_t tramp, size_t tramp_len,
+	    uintptr_t user_max);
 bool	hospes_trap_is_allow_only(const struct hospes_trap_table *t);
 void	hospes_trap_copy(const struct hospes_trap_table *to,
 	    const struct hospes_trap_table *from);
@@ -262,12 +263,11 @@ sys_hospes_trap(struct thread *td, void *uap_)
 		/*
 		 * The kernel's own signal trampoline returns from a handler
 		 * with a system call instruction: it is allowed in every allow
-		 * table, added here because its address is the kernel's to
-		 * know (the shared page moves under ASLR).  A forked child's
-		 * copy has it too, at the same address.  Sealing again finds
-		 * the table locked and adds nothing.
+		 * table, added by the seal because its address is the kernel's
+		 * to know (the shared page moves under ASLR).  A forked child's
+		 * copy has it too, at the same address.
 		 */
-		if (error == 0 && !hospes_trap_is_allow_only(t)) {
+		if (error == 0) {
 			sv = p->p_sysent;
 			if (PROC_HAS_SHP(p)) {
 				tramp = PROC_SIGCODE(p);
@@ -278,12 +278,10 @@ sys_hospes_trap(struct thread *td, void *uap_)
 				tramp_len = *sv->sv_szsigcode;
 				tramp = PROC_PS_STRINGS(p) - tramp_len;
 			}
-			error = hospes_trap_allow_add(t, tramp, tramp_len,
+			error = hospes_trap_allow_only(t,
+			    TRAPF_PC(td->td_frame), tramp, tramp_len,
 			    VM_MAXUSER_ADDRESS);
 		}
-		if (error == 0)
-			error = hospes_trap_allow_only(t,
-			    TRAPF_PC(td->td_frame));
 		PROC_UNLOCK(p);
 		return (error);
 	case HOSPES_TRAP_COUNT:

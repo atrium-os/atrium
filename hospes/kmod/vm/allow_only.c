@@ -58,14 +58,17 @@ on_sigsys(int sig, siginfo_t *si, void *ucv)
 }
 
 /*
- * A child tries getpid through `int $0x80` or `sysenter`. Good outcomes: a
- * signal kills it (SIGSYS from the hook, or the fault a 64-bit process gets
- * for an entry the kernel does not have), or the instruction returns without
- * the pid. Bad: it got the pid, so a call ran.
+ * A child tries getpid through `int $0x80` or `sysenter`. What must hold: the
+ * call has no effect, i.e. the child's pid does not come back. Which way it
+ * was stopped is printed, so a kernel change shows: SIGSYS is the hook; any
+ * other signal is the fault a 64-bit process gets for an entry this kernel
+ * does not have (no COMPAT_FREEBSD32); "returned" means the instruction ran
+ * and the kernel answered something other than the pid.
  */
 static int
 other_entry(int sysenter)
 {
+	const char *name = sysenter ? "sysenter" : "int $0x80";
 	int status;
 	long r = 0;
 	pid_t pid;
@@ -80,11 +83,21 @@ other_entry(int sysenter)
 			__asm__ volatile("sysenter" : "=a"(r) : "a"(20L) : "rcx", "rdx", "r11", "memory");
 		else
 			__asm__ volatile("int $0x80" : "=a"(r) : "a"(20L) : "rcx", "r11", "memory");
-		_exit(r == me ? 1 : 0);
+		_exit(r == me ? 1 : 2);
 	}
 	if (pid < 0 || waitpid(pid, &status, 0) != pid)
 		return (0);
-	return (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) == 0));
+	if (WIFSIGNALED(status)) {
+		printf("note %s: stopped by signal %d (%s)\n", name, WTERMSIG(status),
+		    WTERMSIG(status) == SIGSYS ? "SIGSYS, the hook" : "a fault, not the hook");
+		return (1);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 2) {
+		printf("note %s: returned without the pid\n", name);
+		return (1);
+	}
+	printf("note %s: the call ran (status %#x)\n", name, status);
+	return (0);
 }
 
 static int

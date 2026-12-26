@@ -116,9 +116,12 @@ impl Table {
     /// Seal an allow table: from now on its ranges are the only callers
     /// allowed, and it takes no more. `caller_pc` is where this very call
     /// returns to: it must be inside a range, or the process could never
-    /// call again (not even to exit). Sealing twice is not an error. The
-    /// caller holds the process lock. 0 or an errno.
-    pub fn allow_only(&self, caller_pc: usize) -> i32 {
+    /// call again (not even to exit). `[tramp, tramp + tramp_len)` is the
+    /// kernel's signal trampoline, added here as the last range (skipped
+    /// when `tramp_len` is 0). A seal that fails changes nothing; sealing
+    /// twice is not an error. The caller holds the process lock. 0 or an
+    /// errno.
+    pub fn allow_only(&self, caller_pc: usize, tramp: usize, tramp_len: usize, user_max: usize) -> i32 {
         match self.allow_only.load(Ordering::Relaxed) {
             ALLOW_SEALED => return 0,
             ALLOW_BUILDING => {}
@@ -126,6 +129,12 @@ impl Table {
         }
         if !self.whole_inside(caller_pc) {
             return EINVAL;
+        }
+        if tramp_len != 0 {
+            let e = self.push(tramp, tramp_len, user_max);
+            if e != 0 {
+                return e;
+            }
         }
         self.locked.store(1, Ordering::Relaxed);
         self.allow_only.store(ALLOW_SEALED, Ordering::Release);
@@ -224,8 +233,8 @@ mod ffi {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn hospes_trap_allow_only(t: &Table, caller_pc: usize) -> i32 {
-        t.allow_only(caller_pc)
+    pub extern "C" fn hospes_trap_allow_only(t: &Table, caller_pc: usize, tramp: usize, tramp_len: usize, user_max: usize) -> i32 {
+        t.allow_only(caller_pc, tramp, tramp_len, user_max)
     }
 
     #[unsafe(no_mangle)]
@@ -291,10 +300,10 @@ mod tests {
         assert!(!t.hit(0x5000));
         assert_eq!(t.allow_add(0x8000, 0x100, 1 << 47), 0);
         // The call that seals must itself come from an allowed range.
-        assert_eq!(t.allow_only(0x5000), EINVAL);
+        assert_eq!(t.allow_only(0x5000, 0, 0, 1 << 47), EINVAL);
         assert!(!t.is_allow_only());
         assert!(!t.hit(0x5000));
-        assert_eq!(t.allow_only(0x1010), 0);
+        assert_eq!(t.allow_only(0x1010, 0, 0, 1 << 47), 0);
         assert!(t.is_allow_only());
         // Inside the ranges: runs. Anywhere else, the null page included: traps.
         assert!(!t.hit(0x1000 + INSN_LEN));
@@ -306,7 +315,7 @@ mod tests {
         // Sealed: no more ranges of either kind, and sealing again changes nothing.
         assert_eq!(t.allow_add(0x5000, 0x10, 1 << 47), EPERM);
         assert_eq!(t.add(0x5000, 0x10, 1 << 47), EPERM);
-        assert_eq!(t.allow_only(0x5000), 0);
+        assert_eq!(t.allow_only(0x5000, 0, 0, 1 << 47), 0);
         assert!(t.hit(0x5000));
     }
 
@@ -314,7 +323,7 @@ mod tests {
     fn an_allow_table_wants_the_whole_instruction_inside() {
         let t = empty();
         assert_eq!(t.allow_add(0x1000, 0x100, 1 << 47), 0);
-        assert_eq!(t.allow_only(0x1010), 0);
+        assert_eq!(t.allow_only(0x1010, 0, 0, 1 << 47), 0);
         // First whole instruction of the range, and the last one.
         assert!(!t.hit(0x1000 + INSN_LEN));
         assert!(!t.hit(0x1100));
@@ -332,8 +341,36 @@ mod tests {
         // The seal itself is held to the same test.
         let u = empty();
         assert_eq!(u.allow_add(0x1000, 0x100, 1 << 47), 0);
-        assert_eq!(u.allow_only(0x1001), EINVAL);
-        assert_eq!(u.allow_only(0x1101), EINVAL);
+        assert_eq!(u.allow_only(0x1001, 0, 0, 1 << 47), EINVAL);
+        assert_eq!(u.allow_only(0x1101, 0, 0, 1 << 47), EINVAL);
+    }
+
+    #[test]
+    fn a_failed_seal_changes_nothing() {
+        let t = empty();
+        assert_eq!(t.allow_add(0x1000, 0x100, 1 << 47), 0);
+        // The caller is outside: refused twice, and the trampoline is not left behind.
+        assert_eq!(t.allow_only(0x5000, 0x7000, 0x40, 1 << 47), EINVAL);
+        assert_eq!(t.allow_only(0x5000, 0x7000, 0x40, 1 << 47), EINVAL);
+        assert_eq!(t.count(), 1);
+        assert!(!t.is_allow_only());
+        // A trampoline that cannot be a range fails the seal and adds nothing.
+        assert_eq!(t.allow_only(0x1010, 1 << 47, 0x40, 1 << 47), EINVAL);
+        assert_eq!(t.count(), 1);
+        assert!(!t.hit(0x5000));
+        // A full table cannot take the trampoline either.
+        let full = empty();
+        for i in 0..MAX_RANGES {
+            assert_eq!(full.allow_add(0x1000 * (i + 1), 0x100, 1 << 47), 0);
+        }
+        assert_eq!(full.allow_only(0x1010, 0x70_0000, 0x40, 1 << 47), ENOSPC);
+        assert!(!full.is_allow_only());
+        // The good seal adds it once, and it is then a caller like the rest.
+        assert_eq!(t.allow_only(0x1010, 0x7000, 0x40, 1 << 47), 0);
+        assert_eq!(t.count(), 2);
+        assert!(!t.hit(0x7000 + INSN_LEN));
+        assert_eq!(t.allow_only(0x1010, 0x7000, 0x40, 1 << 47), 0);
+        assert_eq!(t.count(), 2);
     }
 
     #[test]
@@ -341,7 +378,7 @@ mod tests {
         let trap = empty();
         assert_eq!(trap.add(0x1000, 0x100, 1 << 47), 0);
         assert_eq!(trap.allow_add(0x2000, 0x100, 1 << 47), EPERM);
-        assert_eq!(trap.allow_only(0x1010), EPERM);
+        assert_eq!(trap.allow_only(0x1010, 0, 0, 1 << 47), EPERM);
         assert!(trap.hit(0x1010));
         assert!(!trap.is_allow_only());
 
@@ -354,14 +391,14 @@ mod tests {
         locked.lock();
         assert_eq!(locked.allow_add(0x1000, 0x100, 1 << 47), EPERM);
         // An empty table cannot be sealed: nothing could call afterwards.
-        assert_eq!(empty().allow_only(0x1010), EPERM);
+        assert_eq!(empty().allow_only(0x1010, 0, 0, 1 << 47), EPERM);
     }
 
     #[test]
     fn a_copy_traps_as_its_source() {
         let t = empty();
         assert_eq!(t.allow_add(0x1000, 0x100, 1 << 47), 0);
-        assert_eq!(t.allow_only(0x1010), 0);
+        assert_eq!(t.allow_only(0x1010, 0, 0, 1 << 47), 0);
         let c = empty();
         c.copy_from(&t);
         assert!(c.is_allow_only());
