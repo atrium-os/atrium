@@ -722,8 +722,8 @@ things follow from the policy, never from the class's name:
 `peregrinus-pack app --native-lane --start-programs <MiB>` writes such a manifest (class
 `windows-spawn`, `[resources] memory`); `--arg` gives the entry fixed arguments.
 
-The class is `windows` plus `fork`, `vfork`, `rfork`, `wait4`, `wait6` and `shm_unlink`.
-The last was found by the File Manager: two processes share a Windows named object (a file
+The class is `windows` plus `fork`, `vfork`, `rfork`, `wait4` and `wait6`; `shm_unlink`,
+first added here, is in `windows` itself since §10.15. It was found by the File Manager: two processes share a Windows named object (a file
 mapping, an event) through a named shared memory object, and the last to close it removes
 the name. The kernel keeps such names under the jail's own path, so the call reaches no
 other jail's. Without it every name stayed until reboot, since `base` can make them
@@ -806,6 +806,51 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
 Not done: a `noexec` home for the class (§10.11); a hard memory wall; a child started
 through a path outside the two folders (refused, no use case yet); `ShellExecute` of a
 document (it would need Monstrator, not a child process).
+
+### 10.15 A second real application: AkelPad (as built 2026-12-26)
+
+AkelPad 4.9.8 (x64, unmodified, BSD licence; the test subject is fetched by whoever runs
+the check, not shipped) is a text editor: a multi-line edit control of its own, menus,
+accelerators, the common file dialogs with the program's hook, settings in the registry.
+It runs as an installed app in the plain `windows` class: one process, no memory limit,
+no consent item beyond the launch.
+
+`scripts/peregrinus-akelpad-vm-check.sh`, 14 of 14 in the cloud amd64 guest, twice in a
+row: published in a signed catalog and installed by opifexd with the program unchanged;
+its window and menu bar on frescod's screen; typed keys appear as text; Ctrl+S brings up
+the engine's Save dialog, a bare name typed there lands as `Documents/note.txt` in the
+app's own data with the typed text, and nowhere else; nothing is written into the
+installed program; File > Exit ends it with exit code 0; after a relaunch Ctrl+O and the
+file's Windows path show the text again; Esc (the editor's key for Exit) ends that run
+with 0; no call refused by the filter in either run. Pictures: project files
+`peregrinus/akelpad/`.
+
+What it took:
+
+- **`shm_unlink` moved from `windows-spawn` to `windows`.** One program alone makes and
+  removes a named shared memory object (AkelPad at start, through a Windows named
+  object); the plain class refused the removal and the name stayed. The reasoning of
+  §10.14 holds unchanged (names are per jail; `peregrinus-spawn-vm-check.sh` asserts it),
+  and `windows-spawn` includes `windows`.
+- **Vaahana PR 171 (open), two faults in its file dialogs.** A dialog for which the
+  program names no folder started in the current one, which for a bundle is the program's
+  own read-only folder: Save there made AkelPad ask for "Administrator permission". It
+  now starts in Documents (else the home) when the current folder cannot be written. And
+  the dialog's Up button had the id Windows gives the places bar (0x4A0); AkelPad's hook
+  stretches that control to the dialog's height, so the button covered Save and Cancel.
+
+Found and not changed:
+
+- **The person sees the home's name.** The Save dialog reads `C:\nonexistent\Documents`:
+  the engine shows the jail's path behind `C:`. The folder is right (§10.13); the name is
+  every app's home, and only a foreign app shows it to a person.
+- AkelPad names its own folder as the start of its Open dialog, so after a relaunch the
+  person has to walk to Documents. That is the program's choice (it would remember the
+  last folder if its settings said so), not the engine's.
+- Alt+F4 did not close the editor in one hand test (not traced: frescod's injector, the
+  bridge's key translation or the engine's system-key handling). Esc and the menu do.
+- frescod's headless picture can lag a second or two behind a burst of keys: the check
+  waits 5 s before the picture of the typed text.
 
 ## 11. If Columen replaces FreeBSD
 
