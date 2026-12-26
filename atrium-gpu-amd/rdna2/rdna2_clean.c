@@ -91,7 +91,8 @@ clean_sh(struct rdna2_softc *sc, struct clean_ib *ib, uint32_t reg,
 {
 	u_int i;
 
-	ib_put(ib, PACKET3(PACKET3_SET_SH_REG, n));
+	/* The shader-type bit: the ME (a graphics ring) takes these as CS. */
+	ib_put(ib, PACKET3(PACKET3_SET_SH_REG, n) | PACKET3_SHADER_COMPUTE);
 	ib_put(ib, sc->ip.gc.base[0] + reg - SET_SH_REG_START);
 	for (i = 0; i < n; i++)
 		ib_put(ib, v[i]);
@@ -202,7 +203,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	    CLEAN_RSRC2(65536), 256, CLEAN_WG, CLEAN_CODE_GART +
 	    CLEAN_DATA_OFF, CLEAN_WAVES_A);
 	/* The first dispatch's waves end before the second's start. */
-	ib_put(&ib, PACKET3(PACKET3_EVENT_WRITE, 0));
+	ib_put(&ib, PACKET3(PACKET3_EVENT_WRITE, 0) | PACKET3_SHADER_COMPUTE);
 	ib_put(&ib, CS_PARTIAL_FLUSH | (4u << 8));
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,

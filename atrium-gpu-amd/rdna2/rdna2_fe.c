@@ -97,6 +97,13 @@ rdna2_fe_caller_opened_rw(void)
 	    fp->f_cred->cr_ruid == curthread->td_ucred->cr_ruid);
 }
 
+/* The current thread's real uid. */
+uint32_t
+rdna2_fe_cur_ruid(void)
+{
+	return (curthread->td_ucred->cr_ruid);
+}
+
 /* The id of the current thread's jail; 0 outside every jail. */
 int32_t
 rdna2_fe_cur_jail(void)
@@ -939,7 +946,21 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	    slot % RDNA2_HQ_PIPES, slot / RDNA2_HQ_PIPES);
 	fe_q_rehold(sc, q, kind, owner);
 	if (*err != 0) {
-		fe_q_free(sc, q);
+		/*
+		 * Refused before it named its slot (the inject, or a check
+		 * before hq_create clears it): q still reads pipe 0 queue 0,
+		 * the KIQ's, which fe_q_free would stop. Nothing was
+		 * programmed, so give back the slot and the hold only.
+		 */
+		if (q->pipe != slot % RDNA2_HQ_PIPES ||
+		    q->queue != slot / RDNA2_HQ_PIPES) {
+			fe_q_release(sc, q);
+			mtx_lock(&sc->hq_mtx);
+			sc->hq_slots &= ~(1u << slot);
+			mtx_unlock(&sc->hq_mtx);
+			free(q, M_RDNA2FE);
+		} else
+			fe_q_free(sc, q);
 		return (NULL);
 	}
 	fe_q_blame(sc, q, blame, uid);

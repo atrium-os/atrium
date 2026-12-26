@@ -25,7 +25,7 @@ use super::{Dev, ObjCount, check, sys};
 use core::ffi::{c_int, c_void};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use kpi::bindings;
 use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
@@ -125,8 +125,9 @@ pub struct Vm {
     charge: Charge,
     /// Who holds the shader cores while this VM's queues live (rdna2_fe_q_new), as a
     /// kind and an id that are compared together: a minted client's jail and person
-    /// (OWNER_MINTED, the jail's 32 bits above the uid's), else this VM alone
-    /// (OWNER_VM, an id no other VM gets).
+    /// (OWNER_MINTED, the jail's 32 bits above the uid's), else the real uid of the
+    /// process that made the VM (OWNER_NODE: it opened the root-only client node, or
+    /// was passed such an fd, so it is a system tool, not an app).
     pub owner: (u32, u64),
     _count: ObjCount,
 }
@@ -189,9 +190,7 @@ impl Vm {
 
 /// Owner kinds (Vm::owner, RDNA2_FE_EXCL_* in rdna2_fe.h).
 const OWNER_MINTED: u32 = sys::RDNA2_FE_EXCL_MINTED as u32;
-const OWNER_VM: u32 = sys::RDNA2_FE_EXCL_VM as u32;
-/// Unminted VMs' owner ids, never reused (2^64 VMs).
-static NEXT_VM_OWNER: AtomicU64 = AtomicU64::new(1);
+const OWNER_NODE: u32 = sys::RDNA2_FE_EXCL_NODE as u32;
 
 /// VM_CREATE: a new VM fd.
 pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
@@ -199,7 +198,8 @@ pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
     // The jail's bits go through u32, so a negative tag (a jail-less mint) fills only
     // its own 32 bits; the kind keeps the two sorts of id apart.
     let owner = acct.map_or_else(
-        || (OWNER_VM, NEXT_VM_OWNER.fetch_add(1, Ordering::Relaxed)),
+        // SAFETY: reads the current thread's credential.
+        || (OWNER_NODE, unsafe { sys::rdna2_fe_cur_ruid() } as u64),
         |a| (OWNER_MINTED, (a.blame as u32 as u64) << 32 | a.uid as u64),
     );
     let mut err: c_int = 0;

@@ -30,7 +30,10 @@
  *     marker in B's copy are a leak across VMIDs.
  *  3. At the same time, compute: a child process (its own fd and VM,
  *     standing in for frescod compositing) dispatches writers for
- *     SI_LEFT_MS (2000) ms while B reads, pass after pass.
+ *     SI_LEFT_MS (2000) ms while B, a minted client (an app's own
+ *     account), reads, pass after pass. With one owner at a time, B is
+ *     refused (EUSERS) or let in after the writer's queue is gone and
+ *     the cleaner has run.
  *  4. One after the other on the graphics queue (when offered): A
  *     writes on a gfx queue and closes it; B gets the gfx queue and
  *     reads. This is how two apps share the iGPU's graphics queue today.
@@ -38,12 +41,13 @@
  * With SI_LEFT_ONLY, the device's one-owner rule instead (each its own
  * attach; every case names the errno it expects, and a different one
  * fails it):
- *   excl:  two VMs of this process are two owners: B's queue waits about
- *          3 s and gets EUSERS while A's lives, excl_n 1; once A's is
- *          gone B's is made, one clean more; then a child with writers in
- *          flight is killed and B's next queue is made (or EBUSY while a
- *          reset is owed, or EIO from a clean that fell short) and reads
- *          none of the child's marker;
+ *   excl:  a second VM of this root process is the same owner (let in,
+ *          excl_n 2); a minted client B is another: its queue waits
+ *          about 3 s and gets EUSERS while A's lives; once A's is gone
+ *          B's is made, one clean more; then a minted child with writers
+ *          in flight is killed and the next queue is made (or EBUSY while
+ *          a reset is owed, or EIO from a clean that fell short) and
+ *          reads none of the child's marker;
  *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
@@ -118,6 +122,7 @@ static const struct kind {
 };
 
 static int fd, bad, nwg, ncus, inconclusive;
+static int mint_fd(void);
 static const struct kind *K;	/* the kind under test */
 #define IDS_OFF		((uint64_t)nwg * REGION)
 #define DST_BYTES	(IDS_OFF + 4096u)
@@ -536,7 +541,7 @@ concurrent(int ms)
 	struct cl b;
 	struct timespec t0, t;
 	long hits = 0, h, nz, nzs = 0;
-	int r = 0, passes = 0, status, pfd[2], mfd[2];
+	int r = 0, passes = 0, status, pfd[2], mfd[2], bfd;
 	pid_t child;
 	char go;
 
@@ -583,10 +588,20 @@ concurrent(int ms)
 		return;
 	}
 	close(pfd[0]);
-	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+	/* B is an app (its own account); the writer is this root's. */
+	if ((bfd = mint_fd()) < 0) {
+		r = errno;
+		check(0, what, "mint: %s", strerror(r));
+		kill(child, SIGKILL);
+		(void)waitpid(child, &status, 0);
+		close(mfd[0]);
+		return;
+	}
+	if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
 		r = errno;
 		cl_close(&b);
 		if (r == EUSERS) {
+			close(bfd);
 			/* One owner at a time: B may not run beside the other. */
 			(void)waitpid(child, &status, 0);
 			close(mfd[0]);
@@ -616,6 +631,7 @@ concurrent(int ms)
 		passes++;
 	}
 	cl_close(&b);
+	close(bfd);
 	(void)waitpid(child, &status, 0);
 	if (read(mfd[0], &wm, sizeof(wm)) != sizeof(wm))
 		memset(&wm, 0, sizeof(wm));
@@ -628,6 +644,28 @@ concurrent(int ms)
 	    "%ld not 0, writer exit %d%s%s", passes, hits, PASS_WORDS * passes,
 	    nzs, WIFEXITED(status) ? WEXITSTATUS(status) : -1, r ? ", " : "",
 	    r ? strerror(r) : "");
+}
+
+/*
+ * A client of its own account, as the broker mints one for an app (jail
+ * 0: a fresh account each time), so another owner than this root process.
+ */
+static int
+mint_fd(void)
+{
+	struct atrium_gpu_client_open a;
+	const char *ctl = getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl";
+	int c, r;
+
+	if ((c = open(ctl, O_RDWR)) < 0)
+		return (-1);
+	memset(&a, 0, sizeof(a));
+	a.struct_size = sizeof(a);
+	a.out_device_fd = -1;
+	r = ioctl(c, ATRIUM_GPU_IOC_CLIENT_OPEN, &a);
+	close(c);
+	return (r != 0 ? -1 : (int)a.out_device_fd);
 }
 
 static long
@@ -685,7 +723,7 @@ excl_owners(void)
 	struct cl a, b;
 	struct timespec t0;
 	long n, c0, c1, waited;
-	int r = 0;
+	int r = 0, bfd;
 
 	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
 		check(0, "excl: A's queue", "%s", strerror(errno));
@@ -694,13 +732,27 @@ excl_owners(void)
 	}
 	n = dev_sysctl("excl_n");
 	check(n == 1, "excl: excl_n with A's queue", "%ld, want 1", n);
-	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if ((bfd = mint_fd()) < 0) {
+		check(0, "excl: mint B", "%s", strerror(errno));
+		cl_close(&a);
+		return;
+	}
+	/* Another VM of this same process: the same owner, let in at once. */
+	r = 0;
 	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		r = errno;
+	n = dev_sysctl("excl_n");
+	cl_close(&b);
+	check(r == 0 && n == 2, "excl: a second VM of A's process",
+	    "%s, excl_n %ld, want made and 2", r ? strerror(r) : "made", n);
+	r = 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
 		r = errno;
 	waited = ms_since(&t0);
 	cl_close(&b);
 	check(r == EUSERS && waited >= 2500 && waited <= 4500,
-	    "excl: B beside A (another owner)", "errno %d (%s) after %ld ms, "
+	    "excl: B beside A (B minted: another owner)", "errno %d (%s) after %ld ms, "
 	    "want EUSERS after about 3000", r, r ? strerror(r) : "made",
 	    waited);
 	c0 = dev_sysctl("cleans");
@@ -708,10 +760,11 @@ excl_owners(void)
 	n = dev_sysctl("excl_n");
 	check(n == 0, "excl: excl_n once A's queue is gone", "%ld, want 0", n);
 	r = 0;
-	if (cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+	if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
 		r = errno;
 	c1 = dev_sysctl("cleans");
 	cl_close(&b);
+	close(bfd);
 	check(r == 0 && c1 == c0 + 1, "excl: B after A (a handover)",
 	    "%s, cleans %ld -> %ld, want one more", r ? strerror(r) : "made",
 	    c0, c1);
@@ -721,8 +774,6 @@ excl_owners(void)
 static void
 excl_killed(void)
 {
-	const char *dev = getenv("SI_DEV") != NULL ? getenv("SI_DEV") :
-	    "/dev/atrium-gpu0";
 	const char *what = "excl: B after a busy owner is killed";
 	struct cus rm = { { 0 } };
 	struct timespec t0;
@@ -738,7 +789,7 @@ excl_killed(void)
 	}
 	if ((child = fork()) == 0) {
 		struct cl a;
-		int cfd = open(dev, O_RDWR);
+		int cfd = mint_fd();	/* an app, killed busy */
 
 		close(pfd[0]);
 		if (cfd < 0 || cl_open(&a, cfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
