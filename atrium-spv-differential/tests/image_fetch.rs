@@ -157,6 +157,7 @@ fn image_fetch_const_offset_at_one_zero() {
             mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Nearest as u32,
         min_filter: FilterMode::Nearest as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
@@ -230,6 +231,7 @@ fn image_fetch_at_one_zero() {
             mip_count: 0, mip_descs: std::ptr::null(),
     };
     let samp_desc = SamplerDesc {
+        mip_linear: 0,
         mag_filter: FilterMode::Nearest as u32,
         min_filter: FilterMode::Nearest as u32,
         wrap_s: WrapMode::ClampToEdge as u32,
