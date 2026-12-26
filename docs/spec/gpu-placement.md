@@ -291,7 +291,39 @@ person may quit the app themselves. A reservation may carry a deadline
 after which the person is asked again, never one after which the app is
 stopped.
 
-## 7. Open questions
+## 7. Compiling at install time
+
+Shaders are compiled for a GPU model by a compiler version; neither changes
+often on one machine, and Atrium ships the compiler with the OS. So Opifex
+compiles an app's pipelines before it first runs, the way Android compiles
+an app at install:
+
+- **When:** an app is installed or updated, the OS's shader compiler
+  changes, or a GPU model appears that the machine has not had before.
+- **What:** the app's SPIR-V for each proven GPU model on the machine. A
+  bundle may ship the list of pipeline states it uses (formats, blend,
+  vertex layouts; recorded by playing it, as Steam's Fossilize caches are)
+  so the compile covers whole pipelines, not shaders alone.
+- **Where it goes:** the same on-disk cache the executor uses (§6.3), keyed
+  by GPU model, compiler version and pipeline. It is derived data in the
+  app's own volume, so removing the app removes it.
+- **How:** in the background, on Laminar's background class, never on
+  battery or under `powersave`; the app's first run does not wait for it.
+
+**A new GPU.** When the broker sees a GPU model that is not in the cache
+(the card was swapped, or a second one added), it tells Opifex, which
+starts the same background compile for every installed app for that model.
+Until it reaches an app, that app compiles on first use as it does today,
+and fills the cache as it goes; nothing is wrong, only slower for that run.
+The old model's entries stay until the cache needs room, so putting the old
+card back costs nothing.
+
+**A shader-compiler change** (an OS update with better optimisation) makes
+every cached entry stale. The executor never runs a stale entry: the key
+includes the compiler version. Opifex recompiles in the background; until
+an app's turn, its first run compiles as today.
+
+## 8. Open questions
 
 - The hysteresis times in §3.3, and whether a person may pin an app to a
   GPU so it never moves.
