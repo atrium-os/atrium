@@ -5021,6 +5021,15 @@ Review of 2de36fe (no High). Asked for and built:
     plants that are in kernel and model alike at the very
     step. The count "a fault while the lender's deadline is
     armed on another core" stays, as a sample.
+    Reviewed of c2692da9: closed. The reviewer's question
+    after it: the check as first written let a core that
+    has been told to stop the thread off the rule; what
+    does a deadline do that fires in that window? There is
+    no such window: with the exception taken out the check
+    holds in all 122 lockstep tests, so it is unconditional
+    now (2026-12-26, not reviewed). A lender's deadline is
+    on the core that runs the thread from the step that
+    core comes to run it, told or not.
     **Deadlines with capabilities (reviewed 2026-12-25 of
     359e10d6: closed).** The
     joined model's `Call` and `Recv` take a deadline, and

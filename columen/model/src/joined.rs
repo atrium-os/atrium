@@ -4101,7 +4101,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Err(JoinBroken::RunsStopped);
             }
             if let (Some(sched), Ok(on)) = (self.caps.sched_of(r.thread), u8::try_from(core)) {
-                if !told && self.caps.lender_elsewhere(sched, on) {
+                if self.caps.lender_elsewhere(sched, on) {
                     return Err(JoinBroken::LenderElsewhere);
                 }
             }
