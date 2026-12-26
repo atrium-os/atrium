@@ -2722,8 +2722,12 @@ impl Tier2Backend {
         // interpolate.  0 = the VS only emits BuiltIn outputs
         // (gl_Position-only); rasterizer takes the null-
         // varyings fast path.
+        // At least what the FS reads (lanes past the VS's outputs are
+        // zero) and never past the per-vertex capture.
         let varying_f32_count = (self.pipeline_vs_varying_bytes.lock().unwrap()
-            .get(&pipeline_raw).copied().unwrap_or(0) as usize) / 4;
+            .get(&pipeline_raw).copied().unwrap_or(0)
+            .max(self.registry.fs_input_bytes(fs_shader_id))
+            .min(crate::tier2_registry::MAX_VARYING_BYTES) as usize).div_ceil(4);
         let fs_implicit_lod = self.pipeline_fs_implicit_lod.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
         let sample_count = self.pipeline_sample_count.lock().unwrap()
@@ -4360,8 +4364,12 @@ impl Tier2Backend {
         // decorated varyings would crash the FS via null
         // in_varyings_ptr (see Rung H's commit for the long
         // version).
+        // At least what the FS reads (lanes past the VS's outputs are
+        // zero) and never past the per-vertex capture.
         let varying_f32_count = (self.pipeline_vs_varying_bytes.lock().unwrap()
-            .get(&pipeline_raw).copied().unwrap_or(0) as usize) / 4;
+            .get(&pipeline_raw).copied().unwrap_or(0)
+            .max(self.registry.fs_input_bytes(fs_shader_id))
+            .min(crate::tier2_registry::MAX_VARYING_BYTES) as usize).div_ceil(4);
         let fs_implicit_lod = self.pipeline_fs_implicit_lod.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
         let sample_count = self.pipeline_sample_count.lock().unwrap()

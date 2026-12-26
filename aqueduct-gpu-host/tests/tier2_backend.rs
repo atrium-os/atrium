@@ -3204,3 +3204,87 @@ fn tier2_backend_flat_inputs_take_the_provoking_vertex_unchanged() {
         }
     }
 }
+
+/// A shader with `n` vec4 Location varyings: a vertex shader writing them
+/// (with gl_Position), or a fragment shader reading them all into its one
+/// output.
+fn build_vec4_varyings(fragment: bool, n: u32) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let ones = b.constant_composite(v4, vec![one, one, one, one]);
+    let class = if fragment { StorageClass::Input } else { StorageClass::Output };
+    let ptr = b.type_pointer(None, class, v4);
+    let vars: Vec<_> = (0..n).map(|loc| {
+        let v = b.variable(ptr, None, class, None);
+        b.decorate(v, Decoration::Location, vec![Operand::LiteralBit32(loc)]);
+        v
+    }).collect();
+    let mut iface = vars.clone();
+    let out_ptr = b.type_pointer(None, StorageClass::Output, v4);
+    let extra = b.variable(out_ptr, None, StorageClass::Output, None);
+    if fragment {
+        b.decorate(extra, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    } else {
+        b.decorate(extra, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+    }
+    iface.push(extra);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    if fragment {
+        let mut acc = ones;
+        for v in &vars {
+            let x = b.load(v4, None, *v, None, vec![]).unwrap();
+            acc = b.f_add(v4, None, acc, x).unwrap();
+        }
+        b.store(extra, acc, None, vec![]).unwrap();
+    } else {
+        for v in &vars { b.store(*v, ones, None, vec![]).unwrap(); }
+        b.store(extra, ones, None, vec![]).unwrap();
+    }
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    let model = if fragment { ExecutionModel::Fragment } else { ExecutionModel::Vertex };
+    b.entry_point(model, main, "main", iface);
+    if fragment { b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]); }
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Varyings past the driver's 64 components (256 bytes) are refused when
+/// the shader is registered, in either stage; 64 components register.
+#[test]
+fn tier2_registry_refuses_varyings_past_their_limit() {
+    let (_cache, registry) = tier2_registry();
+    for fragment in [false, true] {
+        assert!(registry.register(&build_vec4_varyings(fragment, 16)).is_ok(),
+            "16 vec4s (fragment {fragment}) are within the limit");
+        let err = registry.register(&build_vec4_varyings(fragment, 17))
+            .expect_err("17 vec4s must be refused");
+        assert!(err.to_string().contains("at most 256"), "refused for the wrong reason: {err}");
+    }
+}
+
+/// A fragment shader reading more varyings than the vertex shader writes
+/// reads zeros past them, not past the end of the block (with 16 inputs
+/// and a VS writing none, white plus zeros is white).
+#[test]
+fn tier2_backend_fragment_inputs_past_the_vertex_outputs_read_zero() {
+    let fs = build_vec4_varyings(true, 16);
+    let px = draw_into_targets(&fs, &[R32G32B32A32_SFLOAT], [0; 4], None);
+    let got: Vec<f32> = px[0][80..96].chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got, vec![1.0; 4]);
+}

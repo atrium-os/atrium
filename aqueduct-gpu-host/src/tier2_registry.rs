@@ -88,9 +88,28 @@ pub struct Tier2Registry {
     /// cached): bit L for an output at Location L.
     fs_color_slots_by_id: Mutex<HashMap<Tier2ShaderId, u8>>,
     /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
+    fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
     /// Monotonic id allocator.
     next_id: Mutex<u64>,
+}
+
+/// Most bytes of Location varyings between the stages: a vertex shader's
+/// outputs and the reach of a fragment shader's inputs (the driver's
+/// `maxVertexOutputComponents` and `maxFragmentInputComponents`, 64 each).
+/// The rasterizer's per-vertex capture holds this much.
+pub const MAX_VARYING_BYTES: u32 = 256;
+
+/// Bytes a fragment shader's Location inputs reach (offset + size of the
+/// furthest), from its module; 0 for a module with no fragment entry.
+fn fs_input_reach(m: &atrium_spv_ir::Module) -> u32 {
+    if !m.entry_points.iter().any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment) {
+        return 0;
+    }
+    m.vertex_inputs.iter()
+        .map(|v| v.offset.saturating_add(ir_type_bytes(&v.ty)))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Most descriptor-table slots (highest image binding + 1) a fragment
@@ -151,6 +170,7 @@ impl Tier2Registry {
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            fs_input_bytes_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
         }
     }
@@ -187,6 +207,22 @@ impl Tier2Registry {
             return Err(LoadError::Unsupported(format!(
                 "fragment shader reads image binding {} (at most {} slots)",
                 u.slots - 1, FS_TABLE_MAX_SLOTS)));
+        }
+        // The varyings must fit the rasterizer's per-vertex capture and the
+        // block it hands the fragment shader.
+        if let Ok(m) = atrium_spv_frontend::translate(spirv) {
+            let out = m.functions.first().map_or(0, |f| f.varying_output_bytes);
+            let fragment = m.entry_points.iter()
+                .any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment);
+            if !fragment && out > MAX_VARYING_BYTES {
+                return Err(LoadError::Unsupported(format!(
+                    "vertex outputs of {out} bytes (at most {MAX_VARYING_BYTES})")));
+            }
+            let reach = fs_input_reach(&m);
+            if reach > MAX_VARYING_BYTES {
+                return Err(LoadError::Unsupported(format!(
+                    "fragment inputs reaching {reach} bytes (at most {MAX_VARYING_BYTES})")));
+            }
         }
         let loaded = self.cache
             .load_or_compile_with_spec_overrides(spirv, overrides)?;
@@ -298,6 +334,22 @@ impl Tier2Registry {
                 .fold(0u8, |acc, v| acc | (1 << v.location)));
         self.fs_color_slots_by_id.lock().unwrap().insert(id, mask);
         mask
+    }
+
+    /// Bytes of interpolated varyings this FS reads: the reach of its
+    /// Location inputs, from its own SPIR-V (at most [`MAX_VARYING_BYTES`],
+    /// refused at registration otherwise). The daemon hands the shader at
+    /// least this many, zero past what the vertex shader wrote.
+    pub fn fs_input_bytes(&self, id: Tier2ShaderId) -> u32 {
+        if let Some(&b) = self.fs_input_bytes_by_id.lock().unwrap().get(&id) {
+            return b;
+        }
+        let bytes = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .map_or(0, |m| fs_input_reach(&m))
+            .min(MAX_VARYING_BYTES);
+        self.fs_input_bytes_by_id.lock().unwrap().insert(id, bytes);
+        bytes
     }
 
     /// The 4-byte varying lanes this FS reads through `Flat` inputs, from

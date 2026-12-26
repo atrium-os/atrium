@@ -758,6 +758,14 @@ it sits in the reordered triple as `DrawTriangle::provoking_vertex`), and
 the first vertex of a line. `NoPerspective` is still interpolated with
 perspective.
 
+**Varyings are bounded.** A vertex shader's Location outputs and the
+reach of a fragment shader's Location inputs are each at most
+`MAX_VARYING_BYTES` (256, the driver's 64 components); a module past
+either is refused when it is registered. A draw hands the fragment shader
+as many lanes as it reads, zero past what the vertex shader wrote, so a
+fragment shader reading more than its vertex shader wrote no longer reads
+past the block (or through a null pointer).
+
 ### 8.2 Performance budget
 
 Aspirational, not blocking on first iteration:
