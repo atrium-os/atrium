@@ -5053,11 +5053,15 @@ mod hw {
         height: u32,
         view_index: u32,
         multiview: bool,
-        /// The image layer the attachments' views start at (every attachment
-        /// of a pass must start at the same one), and the pass's own layer
-        /// count when the client sent it.
+        /// The image layer the colour attachments' views start at (every
+        /// colour attachment of a pass must start at the same one), and the
+        /// pass's own layer count when the client sent it.
         base_layer: u32,
         base_layer_set: bool,
+        /// The layer the depth attachment's view starts at, when one is
+        /// bound: it may differ from the colour attachments' (a cube face
+        /// drawn with a one-layer depth buffer).
+        depth_base_layer: Option<u32>,
         /// The mip the attachments' views start at (one per pass; 0 for a
         /// whole image).
         base_mip: u32,
@@ -5090,17 +5094,40 @@ mod hw {
                 .ok_or_else(|| "attachment layer overflows".to_string())
         }
 
-        /// Every attachment of a pass starts at one layer; a second one
-        /// starting elsewhere is refused (the executor offsets all
-        /// attachments of a pass by one layer).
-        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>, mip: u32) -> Result<(), String> {
-            if self.base_layer_set && self.base_mip != mip {
+        /// The depth image layer this pass draws into now: the depth view's
+        /// base layer plus the view index.
+        fn depth_layer(&self) -> Result<u32, String> {
+            self.depth_base()
+                .checked_add(self.view_index)
+                .ok_or_else(|| "depth attachment layer overflows".to_string())
+        }
+
+        /// The depth attachment view's base layer (the colour one's for a
+        /// pass begun before the depth was bound, as before views could
+        /// differ).
+        fn depth_base(&self) -> u32 {
+            self.depth_base_layer.unwrap_or(self.base_layer)
+        }
+
+        /// Every colour attachment of a pass starts at one layer; a second
+        /// one starting elsewhere is refused (the executor offsets all
+        /// colour attachments of a pass by one layer). The depth attachment
+        /// keeps its own base layer. Every attachment starts at one mip.
+        fn take_base_layer(&mut self, base: u32, view_layers: Option<u32>, mip: u32, depth: bool) -> Result<(), String> {
+            if (self.base_layer_set || self.depth_base_layer.is_some()) && self.base_mip != mip {
                 return Err(format!(
                     "attachments start at mips {} and {mip}: one mip per pass is supported",
                     self.base_mip
                 ));
             }
             self.base_mip = mip;
+            if let Some(n) = view_layers {
+                self.view_layers = Some(self.view_layers.map_or(n, |m| m.min(n)));
+            }
+            if depth {
+                self.depth_base_layer = Some(base);
+                return Ok(());
+            }
             if self.base_layer_set && self.base_layer != base {
                 return Err(format!(
                     "attachments start at layers {} and {base}: one base layer per pass is supported",
@@ -5109,9 +5136,6 @@ mod hw {
             }
             self.base_layer = base;
             self.base_layer_set = true;
-            if let Some(n) = view_layers {
-                self.view_layers = Some(self.view_layers.map_or(n, |m| m.min(n)));
-            }
             Ok(())
         }
 
@@ -5780,7 +5804,7 @@ mod hw {
                         .ok_or("bound depth attachment does not have a depth format")?;
                     (fmt, t.array_layers.max(1), t.stencil_gpu_va().is_some())
                 };
-                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, rp.base_layer, rp.pass_layers, rp.view_layers, d_layers, rp.single_layer_clear)? {
+                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, rp.depth_base(), rp.pass_layers, rp.view_layers, d_layers, rp.single_layer_clear)? {
                     let (z_va, z_bytes, z_dcc, s_va_bytes, whole) = {
                         let t = st
                             .targets
@@ -6145,7 +6169,7 @@ mod hw {
                             did.raw()
                         ));
                     }
-                    let layer = rp.layer()?;
+                    let layer = rp.depth_layer()?;
                     let z_va = if layer != 0 && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
                             image_subresource_offset(&t.layout, 0, layer, t.array_layers)?;
@@ -7641,6 +7665,7 @@ mod hw {
                             multiview: false,
                             base_layer: target_base.unwrap_or(0),
                             base_layer_set: target_base.is_some(),
+                            depth_base_layer: None,
                             base_mip: target_mip,
                             pass_layers: parsed.layer_count,
                             view_layers: target_view_layers,
@@ -7680,7 +7705,7 @@ mod hw {
                                 continue;
                             }
                             let (id, base, vl, mip) = st.attachment_view(raw, "colour")?;
-                            rp.take_base_layer(base, vl, mip)?;
+                            rp.take_base_layer(base, vl, mip, false)?;
                             let t = st
                                 .targets
                                 .get(&id)
@@ -7718,7 +7743,7 @@ mod hw {
                         let cmd =
                             BindDepthAttachmentCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let (did, base, vl, mip) = st.attachment_view(cmd.image_id, "depth")?;
-                        rp.take_base_layer(base, vl, mip)?;
+                        rp.take_base_layer(base, vl, mip, true)?;
                         let t = st
                             .targets
                             .get(&did)
@@ -8195,7 +8220,7 @@ mod hw {
                                         };
                                         let (d_start_layer, d_end_layer) =
                                             if rp.multiview && d_array_layers > 1 {
-                                                let l = rp.layer()?;
+                                                let l = rp.depth_layer()?;
                                                 (l, l + 1)
                                             } else {
                                                 let lr = rp.clear_rect_layers(r.base_array_layer, r.layer_count, d_array_layers);
@@ -8775,7 +8800,7 @@ mod hw {
                                 .get(&did)
                                 .ok_or("SetViewIndex missing depth attachment")?;
                             validate_view_index_against_layers(
-                                rp.base_layer.saturating_add(cmd.view_index),
+                                rp.depth_base().saturating_add(cmd.view_index),
                                 t.array_layers,
                                 "depth",
                                 did,

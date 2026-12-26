@@ -1575,46 +1575,23 @@ impl AtriumImageView {
 }
 
 /// Why a pass through these attachment views can't be recorded, if it
-/// can't: the executor offsets every attachment of a pass by one base layer
-/// and one mip. Attachments at different layers or mips are legal Vulkan the
-/// driver doesn't do yet, so the command buffer fails to record rather than
-/// the device.
+/// can't: the executor offsets every colour attachment of a pass by one base
+/// layer, the depth attachment by its own, and every attachment by one mip.
+/// Colour attachments at different layers, or attachments at different
+/// mips, are legal Vulkan the driver doesn't do yet, so the command buffer
+/// fails to record rather than the device.
 fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String> {
-    let Ok(map) = dev.image_views.lock() else {
-        return Some("the image view table is poisoned".into());
-    };
-    let mut base: Option<u32> = None;
-    let mut mip: Option<u32> = None;
-    let mut mip_images = Vec::new();
-    for v in views.iter().filter(|&&v| v != 0) {
-        let Some(iv) = map.get(v) else {
-            return Some(format!("a render pass attachment names view {v:#x}, which this device does not have"));
+    let mut seen = Vec::new();
+    {
+        let Ok(map) = dev.image_views.lock() else {
+            return Some("the image view table is poisoned".into());
         };
-        if iv.base_mip_level != 0 {
-            mip_images.push((iv.image, iv.base_mip_level));
+        for v in views.iter().filter(|&&v| v != 0) {
+            let Some(iv) = map.get(v) else {
+                return Some(format!("a render pass attachment names view {v:#x}, which this device does not have"));
+            };
+            seen.push((iv.image, iv.base_array_layer, iv.base_mip_level));
         }
-        match mip {
-            Some(m) if m != iv.base_mip_level => {
-                return Some(format!(
-                    "render pass attachments through views of mips {m} and {}: one mip per pass is supported yet",
-                    iv.base_mip_level
-                ))
-            }
-            _ => mip = Some(iv.base_mip_level),
-        }
-        match base {
-            Some(b) if b != iv.base_array_layer => {
-                return Some(format!(
-                    "render pass attachments through views at layers {b} and {}: one base layer per pass is supported yet",
-                    iv.base_array_layer
-                ))
-            }
-            _ => base = Some(iv.base_array_layer),
-        }
-    }
-    drop(map);
-    if mip_images.is_empty() {
-        return None;
     }
     // The executor draws into a mip above 0 only of a linear colour image on
     // gfx1036, whose CB takes each level's rows as the layout pads them
@@ -1624,13 +1601,36 @@ fn attachment_views_refusal(dev: &AtriumDevice, views: &[u64]) -> Option<String>
     let Ok(images) = dev.images.lock() else {
         return Some("the image table is poisoned".into());
     };
-    for (image, m) in mip_images {
+    let mut colour_base: Option<u32> = None;
+    let mut mip: Option<u32> = None;
+    for (image, base, m) in seen {
         let depth = images.get(&image).is_some_and(|i| (124..=130).contains(&i.format));
-        if depth {
-            return Some(format!("a depth attachment through a view of mip {m}: depth is drawn into at mip 0 only yet"));
+        match mip {
+            Some(prev) if prev != m => {
+                return Some(format!(
+                    "render pass attachments through views of mips {prev} and {m}: one mip per pass is supported yet"
+                ))
+            }
+            _ => mip = Some(m),
         }
-        if !gfx1036 {
-            return Some(format!("a colour attachment through a view of mip {m}: drawing into a mip above 0 is done on gfx1036 only yet"));
+        if m != 0 {
+            if depth {
+                return Some(format!("a depth attachment through a view of mip {m}: depth is drawn into at mip 0 only yet"));
+            }
+            if !gfx1036 {
+                return Some(format!("a colour attachment through a view of mip {m}: drawing into a mip above 0 is done on gfx1036 only yet"));
+            }
+        }
+        if depth {
+            continue;
+        }
+        match colour_base {
+            Some(b) if b != base => {
+                return Some(format!(
+                    "colour attachments through views at layers {b} and {base}: one base layer for the colour attachments of a pass is supported yet"
+                ))
+            }
+            _ => colour_base = Some(base),
         }
     }
     None

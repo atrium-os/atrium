@@ -606,9 +606,20 @@ record with the device up): 32 passes into mips 1 and 2 of 64x48 and
 rendering, with and without a draw, every texel of every subresource read
 back.
 
-Attachments of one pass whose views start at different layers (colour at
-layer N, depth at layer 0, as in cube captures) or mips are legal Vulkan the
-driver does not do yet. The ICD refuses them at begin: the command buffer
+The depth attachment keeps its own base layer: a pass may draw colour at
+layer N through a view of one layer and depth at layer M, or into a
+one-layer depth image (a cube face captured with one depth buffer, a shadow
+cascade at another layer of a depth array). The executor takes the colour
+attachments' base from their views and the depth attachment's from its own,
+and draws, clears, loads and tests each at its own base plus the view index.
+`loader_cube_capture` checks it: 16 passes, colour and depth at different
+layers of 4-layer images and face 4 of a cube with a one-layer depth image,
+depth cleared (the draw lands at both layers) and depth loaded (a value only
+the right depth layer holds rejects the draw), by render pass and dynamic
+rendering, every layer of both images read back.
+
+Colour attachments of one pass whose views start at different layers, and
+attachments at different mips, are legal Vulkan the driver does not do yet. The ICD refuses them at begin: the command buffer
 fails to record (`vkEndCommandBuffer` returns an error) with a named message
 on stderr, and the device stays up. The executor refuses them too, and a view
 that is not 2D, 2D-array or cube, as a backstop. ClearAttachments rects still name image layers:
