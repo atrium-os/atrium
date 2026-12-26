@@ -158,8 +158,17 @@ atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 
 shot empty 1
 "$V" "cd $P; rm -f fm.out fm.jail; (timeout 600 portcullis launch --no-prompt $ID > fm.out 2>&1 < /dev/null; echo \"rc=\$?\" >> fm.out) >/dev/null 2>&1 &
-  sleep 12; mount | grep 'peregrinus.fm.*/usr/share/fonts/atrium' > fm.mount; for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep peregrinus_fm > fm.jail" >/dev/null 2>&1
-shot open 1
+  sleep 8; mount | grep 'peregrinus.fm.*/usr/share/fonts/atrium' > fm.mount; for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep peregrinus_fm > fm.jail" >/dev/null 2>&1
+# Wait for the window (the toolbar's green Add picture and the folder list's text), up to 60 s:
+# how long the start takes depends on the machine, and the time is printed, not judged.
+t0=$(date +%s); i=0
+while [ $i -lt 20 ]; do
+    shot open 1
+    [ "$(pixels open 18 26 22 22 0 255 0)" -ge 100 ] 2>/dev/null && [ "$(pixels open 22 146 82 14 0 0 0)" -ge 80 ] 2>/dev/null && break
+    i=$((i+1)); sleep 2
+done
+echo "    window complete about $(( $(date +%s) - t0 + 8 )) s after the launch (emulated guest; not a product number)"
+shot open 2
 
 # The window, as frescod composed it: the toolbar's Add (green) and Delete (red) pictures, and
 # text in the menu bar and the folder list. The empty screen before the launch has neither.

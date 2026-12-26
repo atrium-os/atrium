@@ -731,7 +731,7 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
 
 **Checks** (cloud amd64 guest, enforcing):
 
-- `scripts/peregrinus-spawn-vm-check.sh`, 18 of 18, with Vaahana's test programs
+- `scripts/peregrinus-spawn-vm-check.sh`, 19 of 19 (the last check is in §10.15), with Vaahana's test programs
   `winspawn.exe` and `winrawsys.exe`: before the person allows it the launch is refused
   and names "Start other programs from its own folder"; a person who is not root cannot
   skip that question with `--no-prompt`; a shared memory name made in one app's jail can
@@ -849,9 +849,24 @@ Two follow-ups (Vaahana branch `claude/home-shown-as`, PR 172):
   home. The files do not move, the jail's home does not change, and no native app is
   touched. The name is the same for every app and person, so it tells the program nothing
   it did not know (it never saw the person's account name, and still does not). The real
-  path still works if a program has it stored. The check opens the saved file as
+  path still works if a program has it stored. The name matches whole folder names only
+  (`C:\Users\userX` is another folder), a path too long to rewrite is refused and not cut,
+  and a real `/Users/user` in a jail would be hidden behind it (no bundle jail has one). A
+  program the app starts is a new launcher process and gets the same name. The check opens the saved file as
   `c:\users\user\documents\note.txt` and the 7-Zip File Manager check passes unchanged
   (19 of 19).
+- **A Windows program had an empty environment.** Found by the check above for a started
+  program: `USERPROFILE` came back empty. The engine's C code read `environ` directly, and
+  in `libperegrinus.so` that is the library's private copy that nothing sets (the cross-link
+  fault in §10.14), so `GetEnvironmentVariable`, `GetEnvironmentStrings` and the C runtime's
+  own table had nothing: no `USERPROFILE`, `APPDATA` or `TEMP` for any Windows program on
+  Atrium, started or not. Programs fell back to their own folder or to nothing. The engine
+  now asks the dynamic linker for the program's `environ` on every read. The spawn check
+  (19 checks) runs Vaahana's `winhomeas.exe` as a started program and expects its profile
+  folder to read `C:\Users\user` and its file to be in the app's own data. With the
+  variables present the 7-Zip File Manager's start varied more in the emulated guest (once
+  over the check's fixed 12 s), so that check now waits for the window, up to 60 s, and
+  prints the time.
 - **Alt+F4 closes the window.** With the keyboard in a control of the program's own (the
   editor's text area) the engine's default window procedure asked that control to close,
   and nothing happened. It now asks the top-level window. The check ends its third run
