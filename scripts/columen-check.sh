@@ -45,6 +45,17 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-enable-shrink-wrap=false"
 # 8 MiB is what a main thread has.
 export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 cd "$WORK"
+# Outside the tree its toolchain file does not apply, and each machine
+# would check with whatever its default is, another compiler than the
+# one that builds the image (review finding C-K-1). Verus and Kani
+# bring compilers of their own and are run without this.
+PIN="$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
+[ -n "$PIN" ] || gate_abort "no toolchain is pinned in rust-toolchain.toml"
+export RUSTUP_TOOLCHAIN="$PIN"
+case "$(rustc --version 2>/dev/null)" in
+    *nightly*) ;;
+    *) gate_abort "the pinned toolchain $PIN is not installed with rustup" ;;
+esac
 
 EXPECT=12
 [ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))
@@ -98,7 +109,7 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 878 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 895 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"
@@ -255,7 +266,7 @@ if [ "$VERUS_ON" = 1 ]; then
         proofs=0
         for f in "$ROOT"/columen/proofs/*.rs; do
             proofs=$((proofs + 1))
-            "$VERUS" "$f" >"$WORK/verus.log" 2>&1 || fail=1
+            env -u RUSTUP_TOOLCHAIN "$VERUS" "$f" >"$WORK/verus.log" 2>&1 || fail=1
             # Verus must say it verified something and found no errors.
             grep -Eq 'verification results:: [1-9][0-9]* verified, 0 errors' "$WORK/verus.log" || fail=1
             [ "$fail" = 0 ] || tail -20 "$WORK/verus.log"
@@ -267,14 +278,14 @@ if [ "$VERUS_ON" = 1 ]; then
 fi
 
 if [ "$KANI" = 1 ]; then
-    if cargo kani --version >/dev/null 2>&1; then
+    if env -u RUSTUP_TOOLCHAIN cargo kani --version >/dev/null 2>&1; then
         # Run from outside the tree (its toolchain file and build-std break
         # cargo kani inside it), with a cap on memory and on time for each
         # harness, so a proof that blows up fails the gate and does not take
         # the machine down with it.
         if (
             ulimit -v "${COLUMEN_KANI_MEM_KB:-12000000}"
-            CARGO_TARGET_DIR="$CARGO_TARGET_DIR/kani" cargo kani \
+            CARGO_TARGET_DIR="$CARGO_TARGET_DIR/kani" env -u RUSTUP_TOOLCHAIN cargo kani \
                 --manifest-path "$MANIFEST" -p columen-model \
                 -Z unstable-options --harness-timeout "${COLUMEN_KANI_TIMEOUT:-20m}"
         ) >"$WORK/kani.log" 2>&1 \

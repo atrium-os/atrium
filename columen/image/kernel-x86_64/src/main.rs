@@ -240,6 +240,11 @@ struct Local {
     /// of a short one was not the kernel's.
     #[cfg(feature = "test")]
     held_work: (u64, u32),
+    /// The most words the kernel zeroed for any one entry from the
+    /// program, whichever hold was the longest: a `Retype` zeroes a
+    /// step a call (kernel spec §3.4a).
+    #[cfg(feature = "test")]
+    most_zeroed: u64,
     /// The entries from the program that it made with its flag for
     /// reaching program memory set: calls, faults, interrupts.
     #[cfg(feature = "test")]
@@ -696,6 +701,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     held_by: (0, 0),
                     #[cfg(feature = "test")]
                     held_work: (0, 0),
+                    #[cfg(feature = "test")]
+                    most_zeroed: 0,
                     #[cfg(feature = "test")]
                     open: [0; 3],
                     #[cfg(feature = "test")]
@@ -1348,6 +1355,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_work: (0, 0),
                 #[cfg(feature = "test")]
+                most_zeroed: 0,
+                #[cfg(feature = "test")]
                 open: [0; 3],
                 #[cfg(feature = "test")]
                 expected: None,
@@ -1724,6 +1733,10 @@ fn user(
         let now = local.hw.cpu().time();
         #[cfg(feature = "test")]
         test::say(&mut local.said, serial);
+        #[cfg(feature = "test")]
+        {
+            local.most_zeroed = local.most_zeroed.max(zeroed);
+        }
         if now.wrapping_sub(since) > local.held {
             local.held = now.wrapping_sub(since);
             local.held_by = entered_by;
@@ -1884,6 +1897,10 @@ fn user(
         local.facts.time.map(|(hz, _)| hz),
         serial,
     );
+    #[cfg(feature = "test")]
+    {
+        local.most_zeroed = local.most_zeroed.max(zeroed);
+    }
     if held > local.held {
         local.held = held;
         local.held_by = entered_by;
@@ -2007,6 +2024,9 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes and looked for other cores' answers ");
         serial.decimal(u64::from(local.held_work.1));
         serial.text(" times\n");
+        serial.text("columen: TEST no entry from the program had the kernel zero more than ");
+        serial.decimal(local.most_zeroed.saturating_mul(8));
+        serial.text(" bytes\n");
         serial.text("columen: TEST the program had its flag for reaching its memory set at ");
         for (n, what) in local
             .open

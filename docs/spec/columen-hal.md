@@ -853,9 +853,13 @@ reading. The wait for room is bounded (`COMMAND_SPINS` looks, each a
 register read) and ends in the machine's loud stop `CommandsFull`,
 never in a write over a command not yet read; how long those looks
 take on a real unit is not known, and the bound is to be set from
-that. The zeroing of a 2 MiB frame with the lock held (0.20 to 0.25
-ms under KVM, kernel spec §8): the bare machine's time, and whether
-`rep stosb` or stores that pass the cache change it. A count-down timer's
+that. The zeroing of one step of 64 KiB with the lock held (kernel
+spec §3.4a; a whole 2 MiB frame took 0.20 to 0.25 ms under KVM before
+the steps): the bare machine's time, and whether `rep stosb` or stores
+that pass the cache change it. For arm64, when there is one: memory
+the kernel zeroed is to be cleaned to the point of coherency before a
+device can be given it as a target, since a device's write does not
+pass the processor's cache. A count-down timer's
 lateness on a processor's own controller (KVM's is 80 µs late).
 
 **One emulator, since 2026-12-23.** The boot test ran under QEMU as well

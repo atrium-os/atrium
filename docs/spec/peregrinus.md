@@ -465,7 +465,7 @@ with the device's local key. Each step has a command-line form.
 - **R1 done.** Vaahana main e849cb6 (PRs 164 to 166): the Windows runtime and its C shims
   build and run on FreeBSD 16 amd64. `libperegrinus.so.1` for amd64 and the pin move are
   still open (the crates here pin 31d6c3b).
-- **R3, command-line half, done.** `scripts/peregrinus-7z-vm-check.sh`, 14 of 14: unmodified
+- **R3, command-line half, done.** `scripts/peregrinus-7z-vm-check.sh`, 16 of 16: unmodified
   7-Zip as a signed bundle through `portcullis launch`, on amd64 `kernel.atrium`, with the
   unchanged `app` sysfil class enforcing ([gate-amd64](../../peregrinus/gate-amd64/README.md)).
   Two things it showed: the `app` class has no fork, so one launch is one process and a
@@ -568,6 +568,118 @@ a `need:` that mounts the overlay `noexec` for the Windows classes, which closes
 `execve` of a freshly written program. Also open: a Windows app that also needs the network (a
 manifest's class replaces `networked`, so the two do not combine yet); loading
 `hospes_trap.ko` at boot in the image; arm64.
+
+### 10.12 The window program on x86-64 (as built 2026-12-26; R3's second half)
+
+An unmodified Windows program with a window runs as a signed app in an enforcing jail of the
+`windows` class on the amd64 kernel.atrium, with the engine as the shared runtime
+`libperegrinus.so.1`: it paints through frescod and receives a key press. Gate:
+`scripts/peregrinus-window-vm-check.sh`, 16 of 16 in the cloud amd64 guest. With R2 (§10.11)
+and the 7-Zip half (§10.10) that is R3 for the Windows lane.
+
+- **Delivered the real way.** The gate publishes the runtime and two apps in a signed catalog
+  (throwaway keys), opifexd syncs it, fetches the archives and links the one runtime file
+  into each app; `portcullis launch` starts them. opifexd refuses the app until the new shared
+  runtime is consented to (checked); the gate then approves as the administrator, standing in
+  for the install sheet, after checking that the same approval from another uid is refused.
+  The gate runs only in a guest marked disposable and takes its throwaway publisher key out
+  of the guest's trust list when it ends. No Peregrinus gate did this before on either
+  architecture.
+- **One engine model for both architectures** (Shankar, 2026-12-26). On x86-64 the engine
+  enters the program with every register the program's own; it used to reach its per-thread
+  state through local-exec thread-local storage, which a shared object cannot hold, so
+  `libperegrinus.so` did not link. Vaahana PR 168 moved that state to a fixed offset from
+  `%gs`, in the thread block the engine makes for the Windows program. (A first version of
+  this step linked the engine into each app's launcher instead; that is gone.)
+- **Two engine revisions for now.** `peregrinus-runtime` takes Vaahana ff0dd51 on x86-64 and
+  stays on 31d6c3b elsewhere, as two dependencies exclusive by architecture, until the arm64
+  gate has been rerun on a newer Vaahana. The x86-64 one was built with `win-rt` only (no C
+  shims) at this step; §10.13 turns the shims on.
+- **The runtime requires the trap** on x86-64 (`vaahana_x86_user::require_syscall_trap()`
+  before the program runs), so with `hospes_trap.ko` unloaded, or in a class without
+  `systrap`, nothing starts (checked). `peregrinus-pack app --native-lane` writes
+  `syscalls = "windows"`.
+- The bridge and frescod are unchanged: the engine speaks to the in-process bridge over
+  `VAAHANA_FENESTRA_SOCK` exactly as on arm64, and the app needs only `graphics = "fresco"`.
+
+Not checked here: frescod ran headless with the compute renderer, started by the script, not
+as the session's display server; the consent was the administrator's request, not a press on
+the install sheet; the fetcher was `opifex-fetch --dir`, not the jailed network fetcher;
+clipboard (tabulad), audio, the worker isolation mode and `peregrinus-wrap` were not run on
+x86-64; the test program is the gate's own small one, not a shipped application.
+
+Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-runtime` passes with
+the second engine dependency (2026-12-26).
+
+### 10.13 A real application: 7-Zip File Manager (as built 2026-12-26)
+
+`scripts/peregrinus-7zfm-vm-check.sh` (15 checks; RUNBOOK-style header in the script) runs
+7-Zip 24.09's File Manager, `7zFM.exe` with its `7z.dll`, unmodified from the official 64-bit
+installer, as a signed app that opifexd installs from a catalog with the shared runtime, in an
+enforcing `windows` jail. It checks, from the pictures frescod composed and from the guest's
+file system: the window with its toolbar pictures; text in the menu bar and the folder list;
+`sysfil.mode` 2; a double click that opens Documents; F7 and the Create Folder dialog as a
+second window; a typed name and Enter; the new folder in the app's own data and nowhere else
+in the guest; File, Exit and exit code 0; no "unimplemented API" from the engine; no refused
+system call in the kernel log. 7-Zip is LGPL: it is the program under test, fetched by whoever
+runs the check, never in the tree or an image.
+
+What it took, beyond §10.12:
+
+- **The C shims.** A real program needs Vaahana's C shims (`win-shims`): without them
+  `7zFM.exe` stops at its first `GetStartupInfoA`. The x86-64 engine dependency now has
+  `win-rt` and `win-shims`. Vaahana linked the shims into its own program only, so the first
+  `libperegrinus.so` with them failed to load (`__vaahana_GlobalFree` undefined); Vaahana PR
+  169 builds them into an archive the library links whole on FreeBSD. The gate scripts set
+  `CC_x86_64_unknown_freebsd`/`CFLAGS_x86_64_unknown_freebsd` (`--sysroot`, `-fPIC`) for it.
+- **Fonts.** An app jail's root is its bundle: it has no fonts, and the engine carries none
+  (§5.3), so the first window had pictures and no text. The answer is the existing `fonts`
+  capability (fonts.md §2): `peregrinus-pack app --system-fonts` (gui bundles only) adds
+  `[capabilities.fonts] mode = "read-only" paths = ["/usr/share/fonts/atrium"]`, and
+  `etc/jaild.policy.toml` lists that folder as a read-only mount source (it listed only
+  `/usr/local/share/fonts`, which nothing installs the library into). The engine finds the
+  library under `/usr/share/fonts`. The mount is read-only, `noexec` (`apply_fonts`) and
+  `nosuid`, and the check finds no symbolic link in the folder. It is opt-in so that bundles packed without it, and the
+  arm64 gate, are unchanged; a real GUI program should be packed with it.
+- **No refused call.** Two calls the `app` class leaves out were made and logged
+  (`sysfil: ... denied syscall`), harmlessly but on every launch: `symlink`, for the
+  registry's `HKEY_USERS\<SID>` link, and `extattr_get_file`, for the hidden and system
+  attributes. Vaahana PR 169 makes the link only when a program first opens HKEY_USERS, and
+  adds `VAAHANA_NO_FILE_XATTR`, which the runtime sets on x86-64 (`run_vaahana_target`):
+  those two attributes are then kept only as far as the file flag `UF_HIDDEN` goes. The
+  class is unchanged.
+- **Exit.** A program that exits right after its last frame closes its socket before the
+  bridge has acknowledged the frame. `bridge_server::serve_stream` took the failed write for
+  a bridge error and the launcher returned 1 in place of the program's 0. A closed guest
+  socket during a reply now ends the stream like end-of-file (`guest_gone`; test
+  `bridge_server_treats_a_guest_that_left_before_its_ack_as_gone`). frescod's side is
+  unchanged: an error there is still an error (`bridge_server_still_fails_when_frescod_is_gone`).
+
+Found and not changed:
+
+- **The app's home is `/nonexistent`.** Launched by `portcullis launch` the program has no
+  `HOME`, the engine falls back to the account's home, and the registry, Documents and the
+  rest land under `<overlay>/nonexistent/`. They are inside the app's own data, so nothing
+  leaks, but the path is wrong. The launcher should give a Windows program a home in its
+  overlay.
+- **An app's overlay cannot be removed with `rm -r` after the app deleted files in it**
+  through the union mount: the whiteouts are hidden from readdir and the directory is "not
+  empty" (the runtime's own socket folder under `.peregrinus` is enough). Whatever removes
+  an app's data on uninstall has to handle that; `vm-console-check.sh` met the same. The
+  check uses a new app id each run for this reason.
+- The window is larger than the 1280x720 headless screen and is placed at the origin, and
+  the dialog over it: there was no window manager in this run.
+- The Create Folder dialog's text is not selected when it opens in the engine as it is on
+  Windows (not checked which is right after a click; the folder is "New Foldermade").
+- `tests/runtime_tests.rs` of `peregrinus-runtime` does not build on a Linux host
+  (`arc4random_buf`); the new test was built for FreeBSD and run in the guest (8 of 8).
+
+Not checked here, in addition to §10.12's list: 7-Zip's own archive commands from the File
+Manager (Add and Extract start `7zG.exe`, which needs `windows-spawn`); drag and drop; the
+clipboard; opening a file picked by the person (the app has no file grant).
+
+Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-runtime` passes with
+`win-shims` on (108 crate versions).
 
 ## 11. If Columen replaces FreeBSD
 

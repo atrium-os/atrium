@@ -37,6 +37,9 @@ ro_paths = [
     "/usr/local/share/atrium",
     "/usr/local/etc/fonts",
     "/usr/local/share/fonts",
+    # The system font library (fonts.md §2): root-owned, read-only, the
+    # same files for everyone. An app gets it with the `fonts` capability.
+    "/usr/share/fonts/atrium",
 
     # Installed Atrium service/app binaries — every jailed service
     # ro-mounts this so its exec target (atrium-memoryd / atrium-memfed

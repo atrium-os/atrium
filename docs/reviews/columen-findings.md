@@ -5322,6 +5322,124 @@ Review of 2de36fe (no High). Asked for and built:
     `still_runs` (6 tests fail), none in the model's `runs` (6), no
     `own_stops` at `expire` (11). Closed by the reviewer; what was
     left, the stay where neither time has a budget, is C-B-9.
+  - **Zeroing a step a call, and C-Z-1 (the reviewer's, on the
+    design note: would be High if built wrong; built so that it
+    does not arise; the build not reviewed).** Kernel spec §3.4a,
+    core spec §4p; closes what C-T-11 and C18-3 left owed. An
+    untyped object keeps how far beyond its watermark its memory is
+    zero; a `Retype` zeroes at most 64 KiB a call and answers
+    `Preempted` until that covers what it would place; nothing is
+    born before. C-Z-1: a smaller untyped object is not zeroed, so
+    it is born with nothing clean, never with its size; the written
+    lockstep test fills a frame with ones, deletes it, makes the
+    same memory a smaller untyped object (the ones still there) and
+    a frame from that, read zero in every word. The reviewer's
+    other points, each built: device memory never zeroed and never
+    `Preempted` (model test, and the lockstep holds a device
+    range's clean to its watermark); clean is state of the model,
+    compared after every step, and every word from the watermark to
+    clean is read in the kernel's memory; the joined enumeration
+    counts a `Preempted` `Retype` that left no more zeroed
+    (`zero_idle`, none in 1,000 and more such steps with a step of
+    a quarter page); the reset writes both numbers as one word, and
+    a smaller untyped object's reset leaves its parent's alone.
+    Planted faults, 13 of 13 found (`zero.py`): the reset leaves
+    clean standing (in the kernel; in both); a step that zeroes
+    nothing; one that leaves its last word; born a step early
+    (kernel; both); a smaller untyped object born clean (both);
+    `Preempted` with nothing zeroed (kernel; model, where the
+    joined enumeration's count finds it); the gap skipped (kernel;
+    both, found by the walk among three cores and the model's
+    test, and since by a written test of the gap); device memory
+    zeroed; zeroing before the destinations are checked. Root
+    image: `retype-largest-frame` repeats the call and holds the
+    answers to 31 to 63; the test image says the most one entry
+    zeroed, 65,728 bytes, held by the smoke test to a step and a
+    kilobyte. Not done: the measurement under KVM of the new
+    longest hold; the Verus proof says nothing of clean (the
+    placement it proves is unchanged); `MakeDomain` and
+    `IssueHandler` in the model with a smaller step than the
+    kernel's repeat inside one step, which only a test's step can
+    show.
+    **Reviewed 2026-12-26 (of 276951eb): C-Z-1 and the step closed,
+    three Lows, each done.** (1) The 23-bit field: a compile-time
+    assertion ties the two fields to `MAX_UNTYPED_BITS` and
+    `MAX_RETYPE_BYTES`; the store already refused what does not fit
+    (`Corrupt`, nothing written), now with a unit test of pairs one
+    beyond the field, far beyond, below the watermark and beyond
+    any object, and of the most that fits read back. (2) A written
+    lockstep test resets an untyped object with clean standing over
+    400 times, all its memory filled with ones before and after.
+    (3) `columen/proofs/clean.rs`: the encoding round trip both
+    ways, and `watermark <= clean`, clean below the headers and
+    under 4 MiB ahead kept by the step, the making and the reset;
+    six mutations rejected.
+    **C-Z-2 (mine, found writing that proof; Medium; fixed, not
+    reviewed): clean could stand where new headers are written.**
+    Memory zeroed ahead for a larger object can reach up to where
+    the next headers go; a call that then makes more small objects
+    than that one would have takes its headers from there, and
+    clean was left as it was: the model's invariant `clean +
+    headers <= size` broken, and in the kernel header words inside
+    memory called clean. No byte of anyone's was readable by it,
+    since objects end below the headers whatever clean says; a
+    later change that trusted clean alone would have been wrong.
+    Now clean is cut back to where the headers begin when objects
+    are made. Tests: the model's and the lockstep run's
+    `clean_memory_gives_way_to_the_headers…` (the first failed the
+    invariant before the fix); the harness lets clean fall only to
+    `(0, 0)` or to exactly the headers' floor. No walk had met it:
+    it needs zeroing to within a header of the far end.
+    Planted faults: 4 of 4 found (clean left standing at the
+    commit, in the kernel and in both; a store of the marks that
+    cuts what does not fit; a reset that leaves clean standing).
+    **The stack check stopped the KVM run of 276951eb.** On the
+    Ubuntu box the same commit builds with larger frames than in
+    the cloud (an entry from a program could take 8,264 bytes of a
+    core's stack, limit 8,192; here 7,656), so no guest booted and
+    the timing is still owed. `Untyped.Retype`,
+    `Thread.ReadRegisters` and `Thread.WriteRegisters` are now
+    functions of their own in `kernel/src/call.rs`, which takes
+    their arrays out of the frame of every call: 448 bytes less
+    here (7,208). Why the two machines' builds differ with one
+    compiler is not known.
+    **The KVM run of 130e8db2 (2026-12-26): 219 of 219 in 3 runs.**
+    The box's build passes the stack check with 7,800 bytes. Longest
+    hold of the lock 0.125 to 0.149 ms in 14 of 15 boots (was 0.20
+    to 0.25 ms with 2 MiB zeroed in one call); no entry zeroed more
+    than 65,728 bytes. The longest entry is now one call that
+    zeroes 4,288 bytes (header 0x30100), not a zeroing step: owed,
+    which call and why. One boot showed 0.27 ms on another entry
+    under host load 4.8, taken as the host's and not confirmed.
+    Logs `~/atrium-vm/columen-h4/committed-130e8db2/` on the box.
+    **C-K-1 (the reviewer's, Medium; cause found and fixed, not
+    reviewed): the kernel's stack use depended on the machine that
+    built it.** Cause: `scripts/columen-image.sh` and
+    `scripts/columen-check.sh` run Cargo from a clean directory
+    outside the tree, where `rust-toolchain.toml` does not apply,
+    so each machine used its default compiler: the Ubuntu box the
+    pinned nightly (rustc 1.102, LLVM 23), the cloud sessions
+    stable 1.97 (LLVM 22). Every gate run and every image booted
+    in the cloud until now was built by the second, and every KVM
+    run on the box by the first; all else was equal (flags, lock
+    files, library sources: compared). Fixed: both scripts read the
+    channel from `rust-toolchain.toml`, set `RUSTUP_TOOLCHAIN` and
+    stop if it is not installed (Verus and Kani keep their own).
+    With it the cloud's image has the box's frames exactly (913
+    functions, 7,800 and 9,696 bytes). The pinned compiler's lints
+    found three things the other did not (two small rewrites in the
+    hardware layer; large frames of unoptimised test harnesses,
+    allowed there by name). What the reviewer also asked: the check
+    fails the image build on every machine (it did: that stopped
+    the box); every kernel stack has an unmapped page below it and
+    the double fault a stack of its own, checked by the smoke run's
+    overflow image (C48-3, H3-1; its C-K-2 on this was raised on a
+    wrong note of mine and withdrawn). The budget is half of the
+    16 KiB call stack, so 7,800 leaves 392 bytes before the build
+    refuses and 8,584 before the page below. Owed (Low): the
+    overflow plant on a second core's call stack and on one of the
+    fault stacks; a walk world that makes a large object and then
+    several small ones, for C-Z-2's rule.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
@@ -5536,7 +5654,9 @@ Review of 2de36fe (no High). Asked for and built:
     by default; it does not scale with the wait as a wrong rate
     would): to be tested with the slack set to 1 on Vaahana's
     processor threads, then written as a quirk.
-  - **C-T-11 (Medium, the reviewer's, open): one entry from a
+  - **C-T-11 (Medium, the reviewer's, then Low; what it asked for is
+    built 2026-12-26, see "Zeroing a step a call"; the new longest
+    hold is not yet measured under KVM): one entry from a
     program held the one lock for about 10 ms under KVM** (41 to 45
     million counts in the image with the IOMMU, five of five runs
     at 6f5d6e1). Every core's calls and interrupts wait behind such

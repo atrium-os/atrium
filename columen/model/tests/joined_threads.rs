@@ -3,6 +3,9 @@
 //! where another core is running it does not return until that core has
 //! stopped running it, and the thread's memory stays until then.
 #![allow(
+    // The model's states are large and these tests hold several by
+    // value; the gate gives test threads the stack for it.
+    clippy::large_unopt_stack_frames,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,

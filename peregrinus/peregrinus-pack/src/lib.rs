@@ -196,11 +196,53 @@ pub fn pack_runtime(spec: &RuntimePackSpec) -> Result<RuntimeInfo, PackError> {
     Ok(info)
 }
 
+/// How the bundle's `bin/launch` gets the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeLink {
+    /// `bin/launch` loads `libperegrinus.so.1` from the shared runtime bundle.
+    Shared,
+    /// As `Shared`, for a host whose engine runs the program natively (x86-64): the app asks
+    /// for the `windows` system call class, with which the engine traps the program's own
+    /// system calls (peregrinus.md §10.11). Windows targets only.
+    SharedNative,
+}
+
+/// Where Atrium's font library is, in the host and (with the `fonts` capability) in the jail
+/// (fonts.md §2). The engine looks for fonts under `/usr/share/fonts`.
+pub const SYSTEM_FONTS_DIR: &str = "/usr/share/fonts/atrium";
+
+/// What a bundle's manifest asks for beyond the least every Peregrinus app gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extras {
+    pub link: RuntimeLink,
+    /// Read Atrium's font library. A program that draws text needs it: an app jail has no
+    /// fonts of its own, and the engine carries none.
+    pub system_fonts: bool,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Extras { link: RuntimeLink::Shared, system_fonts: false }
+    }
+}
+
 /// Render least-privilege `atrium.toml` text delegating `org.atrium.runtime.peregrinus`.
 ///
 /// - CLI mode requests only `syscalls = "app"` (no graphics, no network, no audio, no files).
 /// - GUI mode adds `graphics = "fresco"` (no network, no audio, no files).
 pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
+    render_app_atrium_toml_with(spec, &Extras::default())
+}
+
+/// [`render_app_atrium_toml`] with what else the bundle asks for.
+pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Result<String, PackError> {
+    let link = extras.link;
+    if extras.system_fonts && spec.mode != Mode::Gui {
+        return Err(PackError::Manifest("system fonts are for gui bundles only".into()));
+    }
+    if link == RuntimeLink::SharedNative && spec.target != Target::WindowsX86_64 {
+        return Err(PackError::Manifest("the native lane is for windows-x86_64 bundles only".into()));
+    }
     if !is_valid_app_id(&spec.app_id) || spec.app_id.len() > 128 {
         return Err(PackError::Manifest(format!(
             "invalid app_id {:?}",
@@ -237,6 +279,18 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
              isolation = \"jail\"\n"
         }
     };
+    let (class, runtime_section) = match link {
+        RuntimeLink::Shared | RuntimeLink::SharedNative => (
+            if link == RuntimeLink::Shared { "app" } else { "windows" },
+            format!(
+            "\n[[shared-runtime]]\nid = \"{RUNTIME_ID}\"\ncatalog = \"atrium\"\npublisher = \"platform\"\nabi = \"{}\"\n",
+            spec.runtime_abi)),
+    };
+    let fonts_section = if extras.system_fonts {
+        format!("\n[capabilities.fonts]\nmode = \"read-only\"\npaths = [\"{SYSTEM_FONTS_DIR}\"]\n")
+    } else {
+        String::new()
+    };
     let toml_text = format!(
         "[app]\n\
          id = \"{id}\"\n\
@@ -245,20 +299,14 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
          entry = \"bin/launch\"\n\
          \n\
          [capabilities]\n\
-         syscalls = \"app\"\n\
+         syscalls = \"{class}\"\n\
          {graphics_line}\
-         \n\
-         [[shared-runtime]]\n\
-         id = \"{rt_id}\"\n\
-         catalog = \"atrium\"\n\
-         publisher = \"platform\"\n\
-         abi = \"{abi}\"\n\
+         {fonts_section}\
+         {runtime_section}\
          {worker_section}",
         id = spec.app_id,
         name = spec.app_name,
         ver = spec.app_version,
-        rt_id = RUNTIME_ID,
-        abi = spec.runtime_abi,
     );
 
     let parsed = portcullis_toml::Manifest::from_str(&toml_text)
@@ -316,6 +364,11 @@ pub fn render_peregrinus_toml(spec: &AppPackSpec) -> Result<String, PackError> {
 /// `peregrinus.toml`, `bin/launch`, `guest/`, `content.index`, optional `atrium.sig`,
 /// optional `.insula` archive).
 pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackError> {
+    pack_app_with(spec, &Extras::default())
+}
+
+/// [`pack_app`] for either way of getting the engine.
+pub fn pack_app_with(spec: &AppPackSpec, extras: &Extras) -> Result<portcullis_toml::Manifest, PackError> {
     if !spec.launch_bin.is_file() {
         return Err(PackError::Manifest(format!(
             "launch binary {} does not exist",
@@ -335,7 +388,7 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
             )));
         }
     }
-    let atrium_toml = render_app_atrium_toml(spec)?;
+    let atrium_toml = render_app_atrium_toml_with(spec, extras)?;
     let peregrinus_toml = render_peregrinus_toml(spec)?;
 
     if spec.out_dir.exists() {

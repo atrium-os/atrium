@@ -1,0 +1,33 @@
+attached, inject 0
+module md5 3f6e8532cbe55ecd62d3d156ab052241, executor ea59a27fd73c86e5ba0298f1462fd93d, driver dc58ef09eea51884dc6dee9d169bca37, rows example 769cd807eaf19f9a1f162a3f3d76d062, si-leftover b9032375e799546ef4aa647c9036cdad
+===== 0. si-leftover
+si-leftover exit 1
+RESULT: lds-cu 1 within one VMID the marker stays (65536 of 131072 words, 65536 not 0)
+FAIL: lds-cu 2 one after the other, compute (20 rounds, 1310720 of 2621440 words of A's marker in B's copies, 1310720 not 0)
+  lds-cu 3: the writer ran 275192 passes
+FAIL: lds-cu 3 at the same time, compute (11744 reader passes, 769654784 of 1539309568 words of the other process's marker, 769654784 not 0, writer exit 0)
+FAIL: lds-cu 4 one after the other, graphics queue (20 rounds, 1310720 of 2621440 words of A's marker in B's copies, 1310720 not 0)
+RESULT: lds-wgp 1 within one VMID the marker is gone (0 of 262144 words, 0 not 0)
+PASS: lds-wgp 2 one after the other, compute (20 rounds, 0 of 5242880 words of A's marker in B's copies, 0 not 0)
+  lds-wgp 3: the writer ran 508624 passes
+PASS: lds-wgp 3 at the same time, compute (10011 reader passes, 0 of 2624323584 words of the other process's marker, 0 not 0, writer exit 0)
+PASS: lds-wgp 4 one after the other, graphics queue (20 rounds, 0 of 5242880 words of A's marker in B's copies, 0 not 0)
+RESULT: gpr 1 within one VMID the marker stays (179712 of 179712 words, 179712 not 0)
+FAIL: gpr 2 one after the other, compute (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr 3: the writer ran 588376 passes
+FAIL: gpr 3 at the same time, compute (11869 reader passes, 2132999680 of 2133001728 words of the other process's marker, 2133001664 not 0, writer exit 0)
+FAIL: gpr 4 one after the other, graphics queue (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+si_leftover: FAIL (a leak)
+===== 1. main build: instance rows with Ludus's cube
+-- rows ludus-depth run 1: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows ludus-depth run 2: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 2; 
+-- rows ludus-flat run 1: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1; 
+===== 2. Ludus batch tests
+-- ludus batch default run 1: exit 0, HTILEs made 6, 
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 6.79s
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 before: CONTEXT0_CNTL 0x557400, PT base 0xfe5000001, L1_TLB 0x1d18, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 before: CONTEXT0_CNTL 0x7ffe80, PT base 000000000, L1_TLB 0x501, L2_CNTL 0x80e00, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: MMHUB 2.3 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000
+atrium_gpu_amd_rdna20: gmc: GFXHUB 2.1 after: CONTEXT0_CNTL 0x7ffe01, PT base 0xfe5000001, L1_TLB 0x1d59, L2_CNTL 0x80e01, L2_STATUS 0; fault status 0 (vmid 0, client 0, read) at page 000000000

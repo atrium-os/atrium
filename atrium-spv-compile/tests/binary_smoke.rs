@@ -356,3 +356,69 @@ fn binary_rejects_path_like_hash() {
         .status().unwrap();
     assert_eq!(st.code(), Some(2));
 }
+
+/// A fragment shader that calls a `vec4 twice(vec4)` four times (Ludus's
+/// skinned vertex stage has this shape): each inlined call leaves blocks
+/// that hold only moves the register allocator drops and a jump to the
+/// block after them, so two labels fall on one spot with no instruction
+/// between them. The x86-64 bespoke backend compiles it itself, without
+/// falling back to Cranelift.
+#[test]
+fn bespoke_x86_compiles_blocks_that_emit_nothing() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let vec4_f32 = b.type_vector(f32_ty, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let twice_fn = b.type_function(vec4_f32, vec![vec4_f32]);
+    let ptr_out_vec4 = b.type_pointer(None, StorageClass::Output, vec4_f32);
+    let ptr_in_vec4 = b.type_pointer(None, StorageClass::Input, vec4_f32);
+    let two = b.constant_bit32(f32_ty, 2.0f32.to_bits());
+    let out = b.variable(ptr_out_vec4, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let coord = b.variable(ptr_in_vec4, None, StorageClass::Input, None);
+    b.decorate(coord, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
+
+    let twice = b.begin_function(vec4_f32, None, FunctionControl::NONE, twice_fn).unwrap();
+    let a = b.function_parameter(vec4_f32).unwrap();
+    b.begin_block(None).unwrap();
+    let r = b.vector_times_scalar(vec4_f32, None, a, two).unwrap();
+    b.ret_value(r).unwrap();
+    b.end_function().unwrap();
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let mut v = b.load(vec4_f32, None, coord, None, vec![]).unwrap();
+    for _ in 0..4 {
+        v = b.function_call(vec4_f32, None, twice, vec![v]).unwrap();
+    }
+    b.store(out, v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![out, coord]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let spirv: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let dir = TempDir::new().unwrap();
+    let input_path = dir.path().join("in.spv");
+    std::fs::write(&input_path, &spirv).unwrap();
+    let output = Command::new(binary_path())
+        .arg("--input").arg(&input_path)
+        .arg("--output-dir").arg(dir.path().join("cache"))
+        .arg("--target").arg("x86_64-unknown-linux-gnu")
+        .output()
+        .expect("spawn atrium-spv-compile");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "compile failed: {stderr}");
+    assert!(stderr.contains("\"backend\":\"bespoke\""), "not compiled by bespoke: {stderr}");
+}

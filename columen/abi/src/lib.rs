@@ -27,6 +27,13 @@ pub const ABI_VERSION: u32 = 0;
 /// never touches the IPC buffer.
 pub const REGISTER_WORDS: u8 = 6;
 
+/// The most bytes one `Untyped.Retype` zeroes with the kernel's lock
+/// held. A call that needs more zeroed answers `Preempted` after one
+/// step; the caller makes the same call again, and each such answer
+/// has zeroed this much more of the untyped object, which stays zeroed
+/// for whoever calls next (kernel spec §3.4a).
+pub const ZERO_STEP: u64 = 1 << 16;
+
 /// The most message words a message can have after the header; those
 /// past [`REGISTER_WORDS`] are in the thread's IPC buffer, one 4 KiB
 /// frame. Sized by `MapBatch` ([`MAX_BATCH_ENTRIES`] of two words); provisional
@@ -687,7 +694,10 @@ numbered! {
         /// Usually the step budget ran out; `Thread.SetRoot` also
         /// answers this from the call that finishes destroying the
         /// thread's earlier root CNode, and sets the new root in the
-        /// next.
+        /// next. `Untyped.Retype` answers this when it has zeroed one
+        /// step ([`ZERO_STEP`]) of the untyped object's memory and
+        /// more is to be zeroed before the objects can be made:
+        /// nothing is made yet, and the same call made again goes on.
         Preempted = 17, "Preempted";
         /// `Send` found no receiver waiting. `ReadRegisters` or
         /// `WriteRegisters` on a thread that may run: suspend it first.

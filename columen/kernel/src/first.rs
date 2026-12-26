@@ -217,11 +217,18 @@ impl<M: Mem> Building<'_, M> {
     /// A new object in a new slot.
     fn make(&mut self, kind: ObjectType, bits: u8) -> Result<SlotName, Refused> {
         let slot = self.slot()?;
-        call(
-            Step::Retype(kind),
-            self.k.retype(self.untyped, kind, bits, &[slot]),
-        )?;
-        Ok(slot)
+        // The kernel zeroes a step a call, here as for anyone. Each
+        // call that is to be made again zeroed a whole step more of the
+        // memory, so this ends.
+        loop {
+            let made = call(
+                Step::Retype(kind),
+                self.k.retype(self.untyped, kind, bits, &[slot]),
+            )?;
+            if made == Progress::Done {
+                return Ok(slot);
+            }
+        }
     }
 
     /// The tables down to the one that pages at `vaddr` go into,

@@ -449,6 +449,56 @@ fn rasterizer_r2_perspective_correct_varies_with_w() {
          far outweigh blue; got {pmid:?}");
 }
 
+/// A varying equal at all three vertices is that value at every
+/// pixel, whatever the vertices' `w`: a constant has no gradient, so
+/// its derivatives are zero.  0.5 sits exactly on the boundary
+/// between UNORM8 127 and 128 (0.5 * 255 + 0.5 = 128), so a value a
+/// rounding below 0.5 shows as 127.
+#[test]
+fn rasterizer_r2_constant_varying_stays_exact_under_perspective() {
+    let vs_spirv = build_vec4_position_vs();
+    let fs_spirv = build_passthrough_color_fs();
+    let cache_dir = TempDir::new().unwrap();
+    let config = LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: locate_compile_binary(),
+    };
+    let registry = Tier2Registry::new(config);
+    let vs_id = registry.register(&vs_spirv).unwrap();
+    let fs_id = registry.register(&fs_spirv).unwrap();
+
+    // Three different w, so that the perspective weights are not
+    // simple fractions.
+    let (w0, w1, w2) = (1.3f32, 2.7f32, 0.9f32);
+    let v0 = pack_vec4([-0.9 * w0, -0.9 * w0, 0.0, w0]);
+    let v1 = pack_vec4([ 0.9 * w1, -0.8 * w1, 0.0, w1]);
+    let v2 = pack_vec4([-0.1 * w2,  0.95 * w2, 0.0, w2]);
+    let half = pack_vec4([0.5, 0.5, 0.5, 1.0]);
+
+    const N: usize = 64;
+    let mut pixels = vec![0u8; N * N * 4];
+    let draw = DrawTriangle {
+        vertex_attrs: [&v0, &v1, &v2],
+        varyings_per_vertex: [&half, &half, &half],
+        varying_f32_count: 4,
+        ..Default::default()
+    };
+    registry.fill_image_triangle(
+        vs_id, fs_id, &draw, N as u32, N as u32, &mut pixels, None, None, &mut [],
+    ).expect("rasterise constant varying");
+
+    let mut covered = 0;
+    let mut off = Vec::new();
+    for (i, px) in pixels.chunks_exact(4).enumerate() {
+        if px[3] == 0 { continue; }
+        covered += 1;
+        if px[..3] != [128, 128, 128] { off.push((i % N, i / N, [px[0], px[1], px[2]])); }
+    }
+    assert!(covered > N * N / 4, "only {covered} pixels covered");
+    assert!(off.is_empty(), "{} of {covered} pixels moved off 0.5, first {:?}", off.len(), &off[..off.len().min(4)]);
+}
+
 /// R.3 acceptance: depth-test ordering.  Two overlapping
 /// triangles, the *closer* one drawn FIRST.  With the LESS
 /// depth test, the second (further) triangle must be

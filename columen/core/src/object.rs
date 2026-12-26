@@ -99,12 +99,42 @@ impl Header {
     /// `Corrupt` if the object is not untyped; `NoMemory`.
     pub fn watermark<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         self.expect(m, ObjectType::Untyped)?;
-        get(m, self, header::WATERMARK)
+        Ok(header::HANDED_OUT.get(get(m, self, header::WATERMARK)?))
     }
 
-    pub(crate) fn set_watermark<M: Mem>(self, m: &mut M, bytes: u64) -> Result<(), Fault> {
+    /// Untyped: how far up from its start its memory is known to be
+    /// zero. Every byte from the watermark to here is zero, and this is
+    /// never below the watermark.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not untyped; `NoMemory`.
+    pub fn clean<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         self.expect(m, ObjectType::Untyped)?;
-        put(m, self, header::WATERMARK, bytes)
+        let word = get(m, self, header::WATERMARK)?;
+        header::HANDED_OUT
+            .get(word)
+            .checked_add(header::CLEAN_AHEAD.get(word))
+            .ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// Untyped: the watermark and the end of the zeroed memory, written
+    /// together. `(0, 0)` is the reset, when the last object made from
+    /// it is gone: what was handed out held objects, so none of it is
+    /// clean, and there is no way to move one number back without the
+    /// other.
+    pub(crate) fn set_marks<M: Mem>(
+        self,
+        m: &mut M,
+        (watermark, clean): (u64, u64),
+    ) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        let corrupt = Fault::Corrupt(self.at());
+        let ahead = clean.checked_sub(watermark).ok_or(corrupt)?;
+        let word = header::HANDED_OUT
+            .set(0, watermark)
+            .and_then(|w| header::CLEAN_AHEAD.set(w, ahead))
+            .ok_or(corrupt)?;
+        put(m, self, header::WATERMARK, word)
     }
 
     /// Untyped: bytes taken from its end for the headers of what was

@@ -9,6 +9,9 @@
 //! takes seconds, and reaches further. It is a test and not a proof, but it
 //! is complete within its bounds, which are stated here and asserted below.
 #![allow(
+    // The model's states are large and these tests hold several by
+    // value; the gate gives test threads the stack for it.
+    clippy::large_unopt_stack_frames,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,

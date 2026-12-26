@@ -263,9 +263,11 @@ pub fn serve_stream(
 
     if let Some(msg) = first_msg {
         records = records.saturating_add(1);
-        bridge
-            .handle_guest_message(msg, &mem, Some(&mut writer), Instant::now())
-            .map_err(|e| format!("handle FEN1 guest message: {e}"))?;
+        match bridge.handle_guest_message(msg, &mem, Some(&mut writer), Instant::now()) {
+            Ok(_) => {}
+            Err(e) if guest_gone(&e) => return Ok(records),
+            Err(e) => return Err(format!("handle FEN1 guest message: {e}")),
+        }
         let _ = bridge.poll_fresco_events(&mut writer, Instant::now());
     }
 
@@ -286,13 +288,25 @@ pub fn serve_stream(
             Err(e) => return Err(format!("read FEN1 guest message: {e}")),
         };
         records = records.saturating_add(1);
-        bridge
-            .handle_guest_message(msg, &mem, Some(&mut writer), Instant::now())
-            .map_err(|e| format!("handle FEN1 guest message: {e}"))?;
+        match bridge.handle_guest_message(msg, &mem, Some(&mut writer), Instant::now()) {
+            Ok(_) => {}
+            Err(e) if guest_gone(&e) => break,
+            Err(e) => return Err(format!("handle FEN1 guest message: {e}")),
+        }
         let _ = bridge.poll_fresco_events(&mut writer, Instant::now());
     }
 
     Ok(records)
+}
+
+/// The reply to a guest record met a socket the guest had already closed: the program exited
+/// with its last frame unacknowledged. That ends the stream as end-of-file does; it is not a
+/// failure of the bridge. Only the FEN1 side counts: `Wire` errors come from the guest's
+/// socket, while frescod's connection fails as `BridgeError::Io` and stays an error.
+fn guest_gone(e: &peregrinus_bridge::BridgeError) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    matches!(e, peregrinus_bridge::BridgeError::Wire(peregrinus_wire::WireError::Io(io))
+        if matches!(io.kind(), BrokenPipe | ConnectionReset))
 }
 
 fn serve_listener(

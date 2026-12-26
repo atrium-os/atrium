@@ -14,6 +14,9 @@
 //! taken, so a change to the generator cannot quietly stop covering
 //! one.
 #![allow(
+    // The harness holds the model's states by value, and they are
+    // large; the gate gives test threads the stack for it.
+    clippy::large_unopt_stack_frames,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
@@ -496,6 +499,16 @@ struct Seen {
     /// Frames made from device memory, and how many of those began at
     /// the start of it once it had all come back.
     device_frames: u64,
+    /// Calls of `Retype` that zeroed a step and made nothing.
+    zero_steps: u64,
+    /// Words of clean memory read and found zero, over all the steps.
+    clean_words: u64,
+    /// Steps after which an untyped object had less clean memory than
+    /// before, counted from its start: its reset, with some standing.
+    clean_lost: u64,
+    /// Steps after which clean memory ended where new headers begin,
+    /// lower than it was.
+    clean_to_headers: u64,
     device_memory_again: u64,
     device_frames_gone: u64,
     /// Checks made while a device frame was mapped, and while a revoke
@@ -546,6 +559,9 @@ struct World {
     longs: bool,
     sender: Option<ObjId>,
     shadow: HashMap<u16, Vec<u64>>,
+    /// Each untyped object's watermark and clean memory after the last
+    /// step, by where its header is.
+    cleans: HashMap<u64, (u64, u64)>,
     /// For each of those frames, how many hints the model had
     /// counted there when the harness last looked (kernel spec
     /// §6.2d), and how many it has seen counted in all.
@@ -969,6 +985,7 @@ impl World {
             longs: false,
             sender: None,
             shadow: HashMap::new(),
+            cleans: HashMap::new(),
             hinted: HashMap::new(),
             hints: 0,
             actor: None,
@@ -1326,6 +1343,16 @@ impl World {
     /// Retype put a new object's capability in `d`: remember the
     /// kernel's header for the model's object, or, for a frame of
     /// device memory, which has none, where the kernel says it is.
+    /// Both zero `bytes` a call from here on, so that memory as small
+    /// as a test's takes several calls to zero.
+    fn zero_in_steps_of(&mut self, bytes: u64) {
+        self.model = self.model.clone().with_zero_step(bytes).unwrap();
+        self.kernel.zero_in_steps_of(bytes).unwrap();
+        if let Some(c) = self.cored.as_mut() {
+            c.joined.zero_in_steps_of(bytes).unwrap();
+        }
+    }
+
     fn note_made(&mut self, d: SlotRef) {
         let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
         let k = self.kernel.cap(self.slot_at(d)).unwrap().unwrap();
@@ -1345,6 +1372,22 @@ impl World {
             return;
         }
         let h = k.object;
+        // Born zero, every word, whatever the memory held before. (A
+        // handler is seen here only after the call that made it has
+        // put the device's capability in it.)
+        if !matches!(k.kind, ObjectType::Untyped | ObjectType::IrqHandler) {
+            let mem = self.kernel.mem();
+            let body = h.body(mem).unwrap();
+            for word in 0..(1u64 << h.bits(mem).unwrap()) / 8 {
+                let at = body.word(word).unwrap();
+                assert_eq!(
+                    columen_core::Mem::load(mem, at),
+                    Ok(0),
+                    "word {word} of a new {:?}",
+                    k.kind
+                );
+            }
+        }
         if self.old_headers.remove(&h.at().raw()) {
             self.seen.reused_headers += 1;
         }
@@ -1433,16 +1476,21 @@ impl World {
                     Kind::CNode => (*bits, 0),
                     _ => (*bits, *bits),
                 };
-                let m = self.model.retype(*untyped, *kind, model_bits, dsts);
+                // One call each: both zero a step, or both make.
+                let m = self.model.retype_step(*untyped, *kind, model_bits, dsts);
                 let k =
                     self.kernel
                         .retype(self.name(*untyped), kind_of(*kind), kernel_bits, &names);
-                if m.is_ok() && k.is_ok() {
+                if m == Ok(Progress::Done) && k == Ok(columen_core::Progress::Done) {
                     for d in dsts {
                         self.note_made(*d);
                     }
                 }
-                (from_model(m, |()| true), from_kernel(k, |()| true))
+                self.seen.zero_steps += u64::from(k == Ok(columen_core::Progress::Preempted));
+                (
+                    from_model(m, |p| p == Progress::Done),
+                    from_kernel(k, |p| p == columen_core::Progress::Done),
+                )
             }
             Op::Copy(s, d, mask) => (
                 from_model(self.model.copy(*s, *d, *mask), |()| true),
@@ -1758,7 +1806,9 @@ impl World {
                             _ => (*bits, *bits),
                         };
                         let kdsts: Vec<_> = dsts.iter().map(|d| addr(*d)).collect();
-                        let m = self.model.retype_at(r, *untyped, *kind, model_bits, dsts);
+                        let m = self
+                            .model
+                            .retype_at_step(r, *untyped, *kind, model_bits, dsts);
                         let k = self.kernel.retype_at(
                             h,
                             addr(*untyped),
@@ -1766,7 +1816,7 @@ impl World {
                             kernel_bits,
                             &kdsts,
                         );
-                        if m.is_ok() && k.is_ok() {
+                        if m == Ok(Progress::Done) && k == Ok(columen_core::Progress::Done) {
                             for d in dsts {
                                 let d = self
                                     .model
@@ -1775,7 +1825,12 @@ impl World {
                                 self.note_made(d);
                             }
                         }
-                        (from_model(m, |()| true), from_kernel(k, |()| true))
+                        self.seen.zero_steps +=
+                            u64::from(k == Ok(columen_core::Progress::Preempted));
+                        (
+                            from_model(m, |p| p == Progress::Done),
+                            from_kernel(k, |p| p == columen_core::Progress::Done),
+                        )
                     }
                     AtOp::Copy(s, d, mask) => (
                         from_model(self.model.copy_at(r, *s, *d, *mask), |()| true),
@@ -2707,6 +2762,38 @@ impl World {
             match kind {
                 Kind::Untyped => {
                     assert_eq!(h.watermark(mem).unwrap(), o.watermark, "watermark: {ctx}");
+                    // What is clean: the same in both, and zero in
+                    // the kernel's memory, every word of it. Device
+                    // memory has none.
+                    let clean = h.clean(mem).unwrap();
+                    if o.device {
+                        assert_eq!((o.clean, clean), (0, o.watermark), "clean: {ctx}");
+                    } else {
+                        assert_eq!(clean, o.clean, "clean: {ctx}");
+                        let body = h.body(mem).unwrap();
+                        for word in o.watermark / 8..clean / 8 {
+                            let at = body.word(word).unwrap();
+                            assert_eq!(
+                                columen_core::Mem::load(mem, at),
+                                Ok(0),
+                                "word {word} of the clean memory: {ctx}"
+                            );
+                        }
+                        self.seen.clean_words += (clean - o.watermark) / 8;
+                        // Nothing takes clean memory back but the
+                        // object's own reset, which takes all of it,
+                        // and new headers, which take what they cover.
+                        let was = self.cleans.insert(h.at().raw(), (o.watermark, clean));
+                        if let Some((mark, had)) = was.filter(|(_, had)| clean < *had) {
+                            let floor = (1u64 << o.bits) - o.headers;
+                            if clean == floor && o.watermark > 0 {
+                                self.seen.clean_to_headers += 1;
+                            } else {
+                                assert_eq!((o.watermark, clean), (0, 0), "clean fell: {ctx}");
+                                self.seen.clean_lost += u64::from(had > mark);
+                            }
+                        }
+                    }
                     assert_eq!(h.header_bytes(mem).unwrap(), o.headers, "headers: {ctx}");
                     assert!(o.zombie_slot.is_none() && o.head.is_none() && o.husk.is_none());
                     if o.caps == 0 && o.children > 0 {
@@ -4648,7 +4735,7 @@ impl World {
                         dst,
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
-                        done(k.retype(u, kind_of(kind), kernel_bits, &[d]))
+                        k.retype(u, kind_of(kind), kernel_bits, &[d])
                     }),
                     Note::Made(dst),
                 )
@@ -6100,6 +6187,8 @@ impl World {
         }
         cored.seen.stopped_at_entry += u64::from(m == JoinOutcome::Fault);
         self.model = self.cored().joined.caps().clone();
+        self.seen.zero_steps +=
+            u64::from(matches!(op, Op::Retype { .. }) && m == JoinOutcome::Preempted);
         self.carry(op, &model_before, tag);
         // A call that only makes something waits too, when it finds a
         // thread on another core that can no longer run there: what it
@@ -8387,8 +8476,22 @@ fn steps() -> u64 {
 
 #[test]
 fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
+    random_calls(None);
+}
+
+/// The same calls where a `Retype` zeroes eight words a call:
+/// most are made again and again, with whatever the walk does to the
+/// memory between (another `Retype` of another size, a revoke, the
+/// last object's end), and after every step the memory said to be
+/// clean is read and is zero (kernel spec §3.4a).
+#[test]
+fn random_calls_with_zeroing_in_small_steps_leave_only_zeros_where_clean() {
+    random_calls(Some(64));
+}
+
+fn random_calls(zero_step: Option<u64>) {
     const PER_WORLD: u64 = 250;
-    let worlds = steps() / PER_WORLD;
+    let worlds = steps() / PER_WORLD / if zero_step.is_some() { 4 } else { 1 };
     let mut total = Seen::default();
     for seed in 1..=worlds {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -8398,6 +8501,10 @@ fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
         } else {
             World::boot()
         };
+        if let Some(bytes) = zero_step {
+            w.zero_in_steps_of(bytes);
+        }
+        let mut again: Option<Op> = None;
         for _ in 0..PER_WORLD {
             let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
             if !w.cnodes().iter().any(live) {
@@ -8405,8 +8512,18 @@ fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
                 total.emptied += 1;
                 break;
             }
-            let op = any_op(&w, &mut rng);
+            // A call that only zeroed is most often made again, as a
+            // caller would, and sometimes not, so that the next call on
+            // that memory is another's.
+            let op = match again.take() {
+                Some(op) if rng.chance(70) => op,
+                _ => any_op(&w, &mut rng),
+            };
+            let zeroed = w.seen.zero_steps;
             let _ = w.apply(&op);
+            if w.seen.zero_steps > zeroed {
+                again = Some(op);
+            }
             w.note_depths();
         }
         let s = std::mem::take(&mut w.seen);
@@ -8425,11 +8542,24 @@ fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
         total.by_address_no_rights += s.by_address_no_rights;
         total.through_a_cnode += s.through_a_cnode;
         total.deepest = total.deepest.max(s.deepest);
+        total.zero_steps += s.zero_steps;
+        total.clean_words += s.clean_words;
+        total.clean_lost += s.clean_lost;
         for (name, n) in s.refused {
             *total.refused.entry(name).or_default() += n;
         }
     }
     println!("{total:?}");
+    if zero_step.is_some() {
+        // Calls that only zeroed; objects made all the same, and memory
+        // that came back and was made into objects again; clean memory
+        // standing between steps, read; and a reset that found some.
+        assert!(total.zero_steps > worlds, "{}", total.zero_steps);
+        assert!(total.done > worlds * 10 && total.freed > 0 && total.reused_headers > 0);
+        assert!(total.clean_words > worlds && total.clean_lost > 0);
+        return;
+    }
+    assert_eq!(total.zero_steps, 0);
     // Every path the comparison is there for was taken.
     assert!(total.done > worlds * 20 && total.preempted > 0);
     for name in [
@@ -8641,20 +8771,294 @@ fn index_zero_names_no_slot_in_any_call() {
     assert_eq!(w.kernel.delete(zero, 10).map(|_| ()), refused);
     assert_eq!(w.kernel.revoke(zero, 10).map(|_| ()), refused);
     assert_eq!(
-        w.kernel.retype(zero, ObjectType::CNode, 3, &[free]),
-        refused
-    );
-    assert_eq!(
-        w.kernel.retype(untyped, ObjectType::CNode, 3, &[zero]),
+        w.kernel
+            .retype(zero, ObjectType::CNode, 3, &[free])
+            .map(|_| ()),
         refused
     );
     assert_eq!(
         w.kernel
-            .retype(untyped, ObjectType::CNode, 3, &[free, zero]),
+            .retype(untyped, ObjectType::CNode, 3, &[zero])
+            .map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        w.kernel
+            .retype(untyped, ObjectType::CNode, 3, &[free, zero])
+            .map(|_| ()),
         refused
     );
     assert!(w.kernel == before);
     w.compare("calls on index 0");
+}
+
+/// Memory that held data is zero again in whatever is made there next,
+/// by whatever way it comes back: as a frame from the same untyped
+/// object after its reset, or through a smaller untyped object, which
+/// is not zeroed and so starts with nothing clean (kernel spec §3.4a,
+/// review finding C-Z-1). Zeroing goes a quarter of a page a call.
+#[test]
+fn memory_that_held_data_is_zeroed_again_step_by_step_in_what_is_made_there() {
+    let mut w = World::boot();
+    w.zero_in_steps_of(1024);
+    let u = S::BOOT_UNTYPED_SLOT;
+    let retype = |untyped, kind, bits, dst| Op::Retype {
+        untyped,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    // The call made until it makes: how often it only zeroed.
+    let until_made = |w: &mut World, op: &Op| {
+        let mut again = 0;
+        while w.apply(op) == Ok(false) {
+            again += 1;
+            assert!(again < 100);
+        }
+        again
+    };
+    let marks = |w: &World, slot: SlotRef| {
+        let h = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        (h.watermark(mem).unwrap(), h.clean(mem).unwrap())
+    };
+    // Every word from `from` on of the memory the capability's untyped
+    // object has, up to its headers, set to ones: what was there.
+    let scribble = |w: &mut World, slot: SlotRef, from: u64| {
+        let h = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        let (body, bits) = (h.body(mem).unwrap(), h.bits(mem).unwrap());
+        let end = (1u64 << bits) - h.header_bytes(mem).unwrap() - 8 * HEADER_BYTES;
+        for word in from / 8..end / 8 {
+            columen_core::Mem::store(w.kernel.mem_mut(), body.word(word).unwrap(), u64::MAX)
+                .unwrap();
+        }
+    };
+    scribble(&mut w, u, 0);
+    let frame = retype(u, Kind::Frame, 0, root(2));
+    assert_eq!(until_made(&mut w, &frame), 3);
+    assert_eq!(marks(&w, u), (4096, 4096));
+    // The frame's owner writes it full, and some zeroing is done ahead
+    // for a frame that is never made.
+    scribble(&mut w, u, 0);
+    assert_eq!(w.apply(&retype(u, Kind::Frame, 0, root(3))), Ok(false));
+    assert_eq!(marks(&w, u), (4096, 5120));
+    w.compare("zeroed ahead");
+
+    // The frame goes, and all of it is the untyped object's again,
+    // none of it clean.
+    assert_eq!(w.apply(&Op::Delete(root(2), 1000)), Ok(true));
+    assert_eq!(marks(&w, u), (0, 0));
+    // As a smaller untyped object: made at once, not zeroed, nothing
+    // clean in it, and the frame's data still there.
+    assert_eq!(
+        until_made(&mut w, &retype(u, Kind::Untyped, 13, root(3))),
+        0
+    );
+    assert_eq!(marks(&w, root(3)), (0, 0));
+    assert_eq!(marks(&w, u), (8192, 8192));
+    let child = w.kernel.cap(w.slot_at(root(3))).unwrap().unwrap().object;
+    let first = child.body(w.kernel.mem()).unwrap().word(0).unwrap();
+    assert_eq!(columen_core::Mem::load(w.kernel.mem(), first), Ok(u64::MAX));
+    // A frame from it is zeroed in full, a step a call.
+    let inner = retype(root(3), Kind::Frame, 0, root(4));
+    assert_eq!(until_made(&mut w, &inner), 3);
+    let made = w.kernel.cap(w.slot_at(root(4))).unwrap().unwrap().object;
+    let body = made.body(w.kernel.mem()).unwrap();
+    assert_eq!(body, child.body(w.kernel.mem()).unwrap());
+    for word in 0..512 {
+        let at = body.word(word).unwrap();
+        assert_eq!(columen_core::Mem::load(w.kernel.mem(), at), Ok(0));
+    }
+    assert_eq!(marks(&w, root(3)), (4096, 4096));
+
+    // The parent zeroes ahead; the child's last object goes. Only the
+    // child's numbers return.
+    assert_eq!(w.apply(&retype(u, Kind::Frame, 0, root(5))), Ok(false));
+    assert_eq!(marks(&w, u), (8192, 9216));
+    assert_eq!(w.apply(&Op::Delete(root(4), 1000)), Ok(true));
+    assert_eq!(marks(&w, root(3)), (0, 0));
+    assert_eq!(marks(&w, u), (8192, 9216));
+    // Another caller's object of another size takes what is clean and
+    // the first goes on from where the memory is.
+    assert_eq!(
+        until_made(&mut w, &retype(u, Kind::Endpoint, 0, root(6))),
+        0
+    );
+    assert_eq!(marks(&w, u).1, 9216);
+    // The frame now starts at the next page, 12,288, and ends at
+    // 16,384, which the headers do not leave room for.
+    assert_eq!(
+        w.apply(&retype(u, Kind::Frame, 0, root(5))),
+        Err("NoMemory")
+    );
+    assert_eq!(marks(&w, u).1, 9216);
+    w.compare("the end");
+    assert!(w.seen.zero_steps == 8 && w.seen.clean_words > 0);
+}
+
+/// The gap before an object that must start at a multiple of its size
+/// is zeroed like the object, and before it: nothing is said to be
+/// clean that has not been zeroed, at any step on the way.
+#[test]
+fn the_gap_before_an_aligned_object_is_zeroed_before_the_object() {
+    let mut w = World::boot();
+    w.zero_in_steps_of(1024);
+    let u = S::BOOT_UNTYPED_SLOT;
+    let retype = |kind, dst| Op::Retype {
+        untyped: u,
+        kind,
+        bits: 0,
+        dsts: vec![dst],
+    };
+    let marks = |w: &World| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        (h.watermark(mem).unwrap(), h.clean(mem).unwrap())
+    };
+    // All of the memory holds something.
+    let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+    let body = h.body(w.kernel.mem()).unwrap();
+    for word in 0..(1u64 << UNTYPED_BITS) / 8 - 64 {
+        columen_core::Mem::store(w.kernel.mem_mut(), body.word(word).unwrap(), u64::MAX).unwrap();
+    }
+    assert_eq!(w.apply(&retype(Kind::Endpoint, root(2))), Ok(true));
+    let (small, _) = marks(&w);
+    assert!(small > 0 && small < 1024);
+    // A frame starts at the next page. Its first call zeroes from the
+    // watermark, not from the frame.
+    let frame = retype(Kind::Frame, root(3));
+    assert_eq!(w.apply(&frame), Ok(false));
+    assert_eq!(marks(&w), (small, small + 1024));
+    w.compare("one step into the gap");
+    let mut again = 1;
+    while w.apply(&frame) == Ok(false) {
+        again += 1;
+        assert_eq!(marks(&w), (small, small + again * 1024));
+    }
+    // 8,192 bytes less the endpoint, a kilobyte a call.
+    assert_eq!(again, (8192 - small).div_ceil(1024) - 1);
+    assert_eq!(marks(&w), (8192, 8192));
+    w.compare("the frame made");
+}
+
+/// Headers come from the far end, and memory zeroed ahead for a larger
+/// object can reach up to where the next ones go. A call that makes
+/// more objects than the one the zeroing was for writes its headers
+/// there: clean gives way to where they begin, in both, and what is
+/// still called clean is still zero.
+#[test]
+fn clean_memory_gives_way_to_the_headers_of_what_is_made_below_it() {
+    let mut w = World::boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let retype = |kind, dsts: &[u16]| Op::Retype {
+        untyped: u,
+        kind,
+        bits: 0,
+        dsts: dsts.iter().map(|i| root(*i)).collect(),
+    };
+    let marks = |w: &World| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        (
+            h.watermark(mem).unwrap(),
+            h.clean(mem).unwrap(),
+            h.header_bytes(mem).unwrap(),
+        )
+    };
+    // An endpoint that stays, and small objects made and deleted until
+    // a frame at 8,192 fits with not a byte to spare.
+    assert_eq!(w.apply(&retype(Kind::Endpoint, &[2])), Ok(true));
+    while marks(&w).2 < 4032 {
+        assert_eq!(w.apply(&retype(Kind::Reply, &[3])), Ok(true));
+        assert_eq!(w.apply(&Op::Delete(root(3), 1000)), Ok(true));
+    }
+    let (mark, _, taken) = marks(&w);
+    assert!(mark > 4096 && mark <= 8192 && taken == 4032);
+    // One call zeroes all of the frame but its last word.
+    w.zero_in_steps_of(12288 - mark - 8);
+    let frame = retype(Kind::Frame, &[3]);
+    assert_eq!(w.apply(&frame), Ok(false));
+    assert_eq!(marks(&w), (mark, 12280, taken));
+    w.compare("zeroed to the frame's last word");
+    // Two small objects below: one header more than the frame would
+    // have had, where the frame's end would have been.
+    assert_eq!(w.apply(&retype(Kind::Reply, &[4, 5])), Ok(true));
+    assert_eq!(marks(&w), (mark + 128, 12288 - 64, taken + 128));
+    w.compare("headers where clean memory was");
+    // The frame no longer fits.
+    assert_eq!(w.apply(&frame), Err("NoMemory"));
+    assert_eq!(marks(&w).1, 12288 - 64);
+}
+
+/// The one way clean memory is taken back whole, met on purpose and
+/// often (the walks meet it a few times a run): an untyped object's
+/// last child goes while zeroing done ahead for an object never made
+/// still stands. Each time all the memory is filled with ones, and
+/// whatever is made next is read zero at its birth.
+#[test]
+fn memory_is_reset_with_clean_memory_standing_time_and_again() {
+    let u = S::BOOT_UNTYPED_SLOT;
+    let retype = |kind, dst: u16| Op::Retype {
+        untyped: u,
+        kind,
+        bits: 0,
+        dsts: vec![root(dst)],
+    };
+    let marks = |w: &World| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let mem = w.kernel.mem();
+        (
+            h.watermark(mem).unwrap(),
+            h.clean(mem).unwrap(),
+            h.header_bytes(mem).unwrap(),
+        )
+    };
+    // Ones from `from` up to where the headers begin.
+    let fill = |w: &mut World, from: u64| {
+        let h = w.kernel.cap(w.slot_at(u)).unwrap().unwrap().object;
+        let body = h.body(w.kernel.mem()).unwrap();
+        let end = (1u64 << UNTYPED_BITS) - marks(w).2;
+        for word in from / 8..end / 8 {
+            columen_core::Mem::store(w.kernel.mem_mut(), body.word(word).unwrap(), u64::MAX)
+                .unwrap();
+        }
+    };
+    let (mut lost, mut steps) = (0, 0);
+    for seed in 1..=60u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut w = World::boot();
+        w.zero_in_steps_of([64, 256, 1024][rng.below(3)]);
+        fill(&mut w, 0);
+        for _ in 0..10 {
+            // One or two objects, made however many calls it takes.
+            let kinds = [Kind::Frame, Kind::Endpoint, Kind::Reply, Kind::Notification];
+            for dst in [2, 3].into_iter().take(1 + rng.below(2)) {
+                let op = retype(kinds[rng.below(4)], dst);
+                while w.apply(&op) == Ok(false) {}
+            }
+            // Some zeroing ahead for a frame, most often never made.
+            let ahead = retype(Kind::Frame, 4);
+            for _ in 0..1 + rng.below(6) {
+                if w.apply(&ahead) != Ok(false) {
+                    break;
+                }
+            }
+            let (mark, clean, _) = marks(&w);
+            lost += u64::from(clean > mark);
+            // What is neither an object nor clean holds anything.
+            fill(&mut w, clean);
+            w.compare("filled beyond what is clean");
+            for slot in [2, 3, 4] {
+                let _ = w.apply(&Op::Delete(root(slot), 1000));
+            }
+            assert_eq!(marks(&w), (0, 0, 0));
+            fill(&mut w, 0);
+        }
+        assert_eq!(w.seen.clean_lost, lost - steps);
+        steps = lost;
+    }
+    assert!(lost > 400, "{lost}");
 }
 
 /// What `Retype` makes is zeroed, whatever the memory held, and a move
@@ -12354,8 +12758,22 @@ fn core_step(w: &mut World, rng: &mut Rng) {
 /// records, the holds and every answer are the model's at each step.
 #[test]
 fn three_cores_remove_wait_and_answer_alike_in_both() {
+    three_cores_remove(None);
+}
+
+/// The same among three cores where a `Retype` zeroes an eighth of a
+/// page a call: between one core's calls on some memory the others
+/// make theirs, take mappings away and answer, and after every step
+/// what is said to be clean is read and is zero (kernel spec §3.4a).
+#[test]
+fn three_cores_zeroing_in_small_steps_leave_only_zeros_where_clean() {
+    three_cores_remove(Some(512));
+}
+
+fn three_cores_remove(zero_step: Option<u64>) {
     const PER_WORLD: u64 = 300;
-    let worlds = steps() / 8 / PER_WORLD;
+    let worlds = steps() / 8 / PER_WORLD / if zero_step.is_some() { 2 } else { 1 };
+    let (mut zero_steps, mut clean_words, mut clean_lost) = (0, 0, 0);
     let mut total = CoreSeen::default();
     let (mut interrupts, mut forgets, mut dropped, mut spaces, mut devices) = (0, 0, 0, 0, 0);
     #[derive(Default, Debug)]
@@ -12386,6 +12804,9 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
             }
             _ => device_world_in(Box::new(World::boot_cores(true))).0,
         };
+        if let Some(bytes) = zero_step {
+            w.zero_in_steps_of(bytes);
+        }
         let ranges: Vec<ObjId> = [0, 1]
             .into_iter()
             .filter_map(|n| w.model.slot_view(S::device_untyped_slot_of(n)).unwrap().cap)
@@ -12428,6 +12849,9 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         for id in 0..OBJS as u16 {
             assert_eq!(w.model.obj_view(ObjId(id)).unwrap().held, 0);
         }
+        zero_steps += w.seen.zero_steps;
+        clean_words += w.seen.clean_words;
+        clean_lost += w.seen.clean_lost;
         let c = w.cored();
         let s = &c.seen;
         total.calls += s.calls;
@@ -12463,6 +12887,18 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
     println!(
         "{total:?} interrupts {interrupts} forgets {forgets} (dropped {dropped}) spaces {spaces} devices {devices}"
     );
+    println!("zero steps {zero_steps}, clean words read {clean_words}, clean lost {clean_lost}");
+    if zero_step.is_some() {
+        // Calls that only zeroed, clean memory standing while other
+        // cores' steps went by, and a reset that found some; and the
+        // removing calls still waited and were answered.
+        assert!(zero_steps > worlds && clean_words > worlds);
+        // Rare: a few in the default run.
+        assert!(clean_lost > 0 || steps() < 400_000);
+        assert!(total.waited > worlds && total.retired > worlds);
+        return;
+    }
+    assert_eq!(zero_steps, 0);
     assert!(total.waited > worlds && total.retired > worlds);
     assert!(total.retired_preempted > 0 && total.still_waiting > 0);
     assert!(total.loaded > worlds && total.loaded_by_pointer > 0 && total.device_loaded > 0);

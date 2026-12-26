@@ -1,0 +1,147 @@
+attached, inject 0
+module md5 92622870840917b2282026cfc5a9cd2e, executor ea59a27fd73c86e5ba0298f1462fd93d, driver dc58ef09eea51884dc6dee9d169bca37, si-leftover 0176574a33d7c4c0fa828b583e8fe5a2, si-client-test d034989b105edbb34f3fe3511d6893b9
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat ; witness.watch 1
+cleans after attach: 0, excl 1, excl_n 0
+atrium_gpu_amd_rdna20: GC table 1.1: 1 SE, 1 SA a SE, 1+0 WGP a SA, 1024 VGPRs a lane, 16 waves a SIMD, 64 KiB LDS a CU
+===== node: 0600 root:wheel on the host, absent from an app jail's devfs
+host: crw------- root:wheel (want crw------- root:wheel)
+atrium_app (22): 0 atrium-gpu nodes (want 0); null there: 1 (want 1)
+===== 0a. si-client-test
+si_client_test exit 0
+si_client_test: 39 passed, 0 failed: PASS
+cleans: 1, slowest 0 ms
+===== 0b. si-leftover, cleaner on
+si-leftover exit 1
+  lds-cu 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+PASS: lds-cu 2 one after the other, compute (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+  lds-cu 3: the writer ran 516296 passes
+PASS: lds-cu 3 at the same time, compute (36473 reader passes, 0 of 1195147264 words of the other process's marker, 0 not 0, writer exit 0)
+FAIL: lds-cu 4 one after the other, graphics queue (0 rounds, 0 of 0 words of A's marker in B's copies, 0 not 0, Input/output error)
+  lds-wgp 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-wgp 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-wgp 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+PASS: lds-wgp 2 one after the other, compute (20 rounds, 0 of 655360 words of A's marker in B's copies, 0 not 0)
+  lds-wgp 3: the writer ran 514904 passes
+PASS: lds-wgp 3 at the same time, compute (36357 reader passes, 0 of 1191346176 words of the other process's marker, 0 not 0, writer exit 0)
+FAIL: lds-wgp 4 one after the other, graphics queue (0 rounds, 0 of 0 words of A's marker in B's copies, 0 not 0, Input/output error)
+  gpr 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 1 within one VMID the marker stays (179712 of 179712 words, 179712 not 0)
+PASS: gpr 2 one after the other, compute (20 rounds, 0 of 3594240 words of A's marker in B's copies, 0 not 0)
+  gpr 3: the writer ran 582136 passes
+PASS: gpr 3 at the same time, compute (11032 reader passes, 0 of 1982582784 words of the other process's marker, 10942752 not 0, writer exit 0)
+FAIL: gpr 4 one after the other, graphics queue (0 rounds, 0 of 0 words of A's marker in B's copies, 0 not 0, Input/output error)
+  gpr64-shared 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr64-shared 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr64-shared 1 within one VMID the marker stays (179200 of 179712 words, 179708 not 0)
+PASS: gpr64-shared 2 one after the other, compute (20 rounds, 0 of 3594240 words of A's marker in B's copies, 10160 not 0)
+INCONCLUSIVE: gpr64-shared 3 at the same time, compute: the writer ran on 0 SIMDs, the reader on 4, of 4
+FAIL: gpr64-shared 4 one after the other, graphics queue (0 rounds, 0 of 0 words of A's marker in B's copies, 0 not 0, Input/output error)
+si_leftover: FAIL (a leak)
+cleans: 173, slowest 0 ms
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60); the queue is not handed over
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (3 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60); the queue is not handed over
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (4 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+===== 1. instance rows, Ludus batch
+-- rows ludus-depth run 1: exit 0 | PASS: 20 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   HTILEs made: 1; 
+-- ludus batch default run 1: exit 101, HTILEs made 4, 
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.08s
+cleans: 174, slowest 0 ms
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60); the queue is not handed over
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (6 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: hq: the graphics queue would not stop; a GPU reset is owed
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 7); unlanded work fails with EIO, queues run on
+===== 1b. one owner at a time
+si-leftover excl exit 0
+PASS: lds-cu excl: excl_n with A's queue (1, want 1)
+PASS: lds-cu excl: a second VM of A's process (made, excl_n 2, want made and 2)
+PASS: lds-cu excl: B beside A (B minted: another owner) (errno 68 (Too many users) after 2999 ms, want EUSERS after about 3000)
+PASS: lds-cu excl: excl_n once A's queue is gone (0, want 0)
+PASS: lds-cu excl: B after A (a handover) (made, cleans 175 -> 176, want one more)
+PASS: lds-cu excl: B after a busy owner is killed (0 words of the killed owner's marker (0 not 0) after 2 ms)
+si_leftover excl: PASS
+cleans: 178, excl_n 0
+===== witness, lock order
+===== 2. si-leftover, cleaner skipped (inject 0x100)
+attached, inject 0x100
+si-leftover exit 1
+  lds-cu 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-cu 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-cu 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+FAIL: lds-cu 2 one after the other, compute (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-cu 3: the writer ran 508136 passes
+FAIL: lds-cu 3 at the same time, compute (35727 reader passes, 585351168 of 1170702336 words of the other process's marker, 585351168 not 0, writer exit 0)
+FAIL: lds-cu 4 one after the other, graphics queue (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-wgp 1 control, the writer ran on: 0.0.0.0 0.0.0.1
+  lds-wgp 1 control, the reader ran on: 0.0.0.0 0.0.0.1
+RESULT: lds-wgp 1 within one VMID the marker stays (16384 of 32768 words, 16384 not 0)
+FAIL: lds-wgp 2 one after the other, compute (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  lds-wgp 3: the writer ran 514288 passes
+FAIL: lds-wgp 3 at the same time, compute (36550 reader passes, 598835200 of 1197670400 words of the other process's marker, 598835200 not 0, writer exit 0)
+FAIL: lds-wgp 4 one after the other, graphics queue (20 rounds, 327680 of 655360 words of A's marker in B's copies, 327680 not 0)
+  gpr 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr 1 within one VMID the marker stays (179712 of 179712 words, 179712 not 0)
+FAIL: gpr 2 one after the other, compute (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr 3: the writer ran 575296 passes
+FAIL: gpr 3 at the same time, compute (11094 reader passes, 1982365696 of 1993724928 words of the other process's marker, 1993369952 not 0, writer exit 0)
+FAIL: gpr 4 one after the other, graphics queue (20 rounds, 3594240 of 3594240 words of A's marker in B's copies, 3594240 not 0)
+  gpr64-shared 1 control, the writer ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+  gpr64-shared 1 control, the reader ran on: 0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3
+RESULT: gpr64-shared 1 within one VMID the marker stays (179200 of 179712 words, 179708 not 0)
+FAIL: gpr64-shared 2 one after the other, compute (20 rounds, 3584000 of 3594240 words of A's marker in B's copies, 3594160 not 0)
+FAIL: gpr64-shared 3 at the same time, compute (11036 reader passes, 1960716000 of 1983301632 words of the other process's marker, 1982551248 not 0, writer exit 1)
+FAIL: gpr64-shared 4 one after the other, graphics queue (20 rounds, 3578880 of 3594240 words of A's marker in B's copies, 3594160 not 0)
+si_leftover: FAIL (a leak)
+cleans: 0, slowest 0 ms
+===== 3. a queue refused after its hold (inject 0x200)
+attached, inject 0x200
+si-leftover fail exit 0
+PASS: lds-cu excl fail: a queue refused after its hold (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl fail: excl_n after it (0, want 0)
+PASS: lds-cu excl fail: the next queue (made)
+si_leftover fail: PASS
+dmesg marker: 1 (want 1)
+atrium_gpu_amd_rdna20: fe: inject: this queue is not made
+===== 4. the cleaner's IB too long (inject 0x400)
+attached, inject 0x400
+si-leftover over exit 0
+PASS: lds-cu excl over: the cleaner's IB does not fit (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl over: after it (excl_n 0, cleans 0 -> 0, want 0 and none)
+si_leftover over: PASS
+dmesg marker: 1 (want 1)
+===== 5. each clean hangs (inject 0x800)
+attached, inject 0x800
+si-leftover hang exit 0
+PASS: lds-cu excl hang: a handover whose clean hangs (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: counted as a driver fault (clean_faults 1, want 1)
+PASS: lds-cu excl hang: reset, still owed a clean, the device lives (clean_reset 0, clean_owed 1, gpu_dead 0 after 0 ms)
+PASS: lds-cu excl hang: a handover whose clean hangs (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: counted as a driver fault (clean_faults 2, want 2)
+PASS: lds-cu excl hang: reset, still owed a clean, the device lives (clean_reset 0, clean_owed 1, gpu_dead 0 after 0 ms)
+PASS: lds-cu excl hang: a handover whose clean hangs (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: counted as a driver fault (clean_faults 3, want 3)
+PASS: lds-cu excl hang: reset, still owed a clean, the device lives (clean_reset 0, clean_owed 1, gpu_dead 0 after 0 ms)
+PASS: lds-cu excl hang: 3 faults in 60 s, none tried (errno 5 (Input/output error), want 5 (Input/output error))
+PASS: lds-cu excl hang: refused at once (clean_faults 3, 1 ms)
+PASS: lds-cu excl hang: after the window, a clean lands before the queue is let in (made 61 s after the first fault, cleans 0 -> 1, clean_owed 0)
+si_leftover hang: PASS
+charged: 3 (want 0); giving up: 0 (want 0); faults logged: 3 (want 3)
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (2 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 2); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: clean: inject: this clean hangs (3 of 3)
+atrium_gpu_amd_rdna20: clean: the cleaner did not land (60); the queue is not handed over
+atrium_gpu_amd_rdna20: clean: FAILED (60), a driver fault (3 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands; 3 in 60 s, so none is tried for up to 60 s
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (recovery): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 3); unlanded work fails with EIO, queues run on
+===== witness, whole run
+next.sh done

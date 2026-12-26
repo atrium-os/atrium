@@ -3,6 +3,9 @@
 //! interleaving of issuing, binding, answering, the capabilities
 //! going, a device raising its interrupt and a core taking it.
 #![allow(
+    // The model's states are large and these tests hold several by
+    // value; the gate gives test threads the stack for it.
+    clippy::large_unopt_stack_frames,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,

@@ -338,11 +338,44 @@ pub struct PresentedFrame {
     pub damage: Option<[u32; 4]>,
 }
 
+/// Repacks vertices assembled in attribute order (`locations[i]` at
+/// `offsets[i]..offsets[i + 1]` of each `offsets.last()`-byte record) to
+/// the vertex shader's own input layout `vs`. An input with no attribute
+/// is zeros; of an attribute wider than its input, the input's bytes; of
+/// one narrower, its bytes and zeros after them. Attributes the shader
+/// does not read are dropped. One zeroed record follows the last vertex,
+/// so a read one record too far finds zeros, not the daemon's heap.
+fn fit_to_vertex_shader(
+    locations: &[u32],
+    offsets: &[u32],
+    bytes: &[u8],
+    vertex_count: u32,
+    vs: &[crate::tier2_registry::VsInput],
+) -> AssembledVertices {
+    let in_stride = offsets.last().copied().unwrap_or(0) as usize;
+    let stride = vs.iter().map(|i| i.offset + i.bytes).max().unwrap_or(0);
+    let mut out = vec![0u8; (vertex_count as usize + 1) * stride as usize];
+    for v in 0..vertex_count as usize {
+        let (src, dst) = (v * in_stride, v * stride as usize);
+        for input in vs {
+            let Some(ai) = locations.iter().position(|&l| l == input.location) else { continue };
+            let width = ((offsets[ai + 1] - offsets[ai]).min(input.bytes)) as usize;
+            let from = src + offsets[ai] as usize;
+            let to = dst + input.offset as usize;
+            out[to..to + width].copy_from_slice(&bytes[from..from + width]);
+        }
+    }
+    let mut attribute_offsets: Vec<u32> = vs.iter().map(|i| i.offset).collect();
+    attribute_offsets.push(stride);
+    AssembledVertices { vertex_count, stride, attribute_offsets, bytes: out }
+}
+
 /// Output of [`Tier2Backend::assemble_vertices`]: per-vertex
 /// attribute bytes laid out by (location, format). Lengths:
 /// `attribute_offsets.len() == layout.attributes.len() + 1`,
 /// `bytes.len() == vertex_count * stride_per_vertex` where the
-/// total stride is `attribute_offsets.last()`.
+/// total stride is `attribute_offsets.last()`; packed to a vertex
+/// shader's inputs (`fit_to_vertex_shader`), one zeroed record more.
 #[derive(Debug, Clone)]
 pub struct AssembledVertices {
     /// Number of vertices packed.
@@ -2558,9 +2591,20 @@ impl Tier2Backend {
         // assembly is shared across all instances (the hot path).
         let any_per_instance = layout.bindings.iter().any(|b| b.per_instance);
 
+        // Vertices are packed to the bound vertex shader's own input
+        // layout (zeros for an input with no attribute); a vertex shader
+        // whose layout can't be read draws nothing.
+        let vs_inputs = match state.tier2_vs_shader.map(|id| self.registry.vs_inputs(id)) {
+            None => None,
+            Some(Some(l)) => Some(l),
+            Some(None) => {
+                log::warn!("Draw on target {target_id}: vertex shader inputs refused; draw skipped");
+                return;
+            }
+        };
         let assembled = match self.assemble_vertices(
             &layout, &state.vertex_buffers, cmd.first_vertex, cmd.vertex_count,
-            cmd.first_instance,
+            cmd.first_instance, vs_inputs.as_deref(),
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -2862,6 +2906,7 @@ impl Tier2Backend {
                     inst_assembled = match self.assemble_vertices(
                         &layout, &state.vertex_buffers,
                         cmd.first_vertex, cmd.vertex_count, instance_index,
+                        vs_inputs.as_deref(),
                     ) {
                         Ok(a) => a,
                         Err(e) => {
@@ -3112,10 +3157,11 @@ impl Tier2Backend {
         first_vertex: u32,
         vertex_count: u32,
         instance: u32,
+        vs: Option<&[crate::tier2_registry::VsInput]>,
     ) -> Result<AssembledVertices, String> {
         let indices: Vec<u32> = (0..vertex_count)
             .map(|v| first_vertex + v).collect();
-        self.assemble_vertices_by_index(layout, vertex_buffers, &indices, instance)
+        self.assemble_vertices_by_index(layout, vertex_buffers, &indices, instance, vs)
     }
 
     /// Same as `assemble_vertices` but gathers vertices by an
@@ -3128,6 +3174,7 @@ impl Tier2Backend {
         vertex_buffers: &HashMap<u32, BoundVertexBuffer>,
         indices: &[u32],
         instance: u32,
+        vs: Option<&[crate::tier2_registry::VsInput]>,
     ) -> Result<AssembledVertices, String> {
         // Order attributes by shader location so the packed
         // record is shader-input-order (varying-friendly).
@@ -3325,10 +3372,17 @@ impl Tier2Backend {
             }
         }
 
-        Ok(AssembledVertices {
-            vertex_count, stride: out_stride,
-            attribute_offsets: out_offsets, bytes,
-        })
+        // With no vertex shader bound nothing reads the vertices (the
+        // draw stops before shading); they stay in attribute order for
+        // `last_assembled_vertices`.
+        let Some(vs) = vs else {
+            return Ok(AssembledVertices {
+                vertex_count, stride: out_stride,
+                attribute_offsets: out_offsets, bytes,
+            });
+        };
+        Ok(fit_to_vertex_shader(&attrs.iter().map(|a| a.location).collect::<Vec<_>>(),
+            &out_offsets, &bytes, vertex_count, vs))
     }
 
     /// Read `count` indices from the bound index buffer at
@@ -4273,8 +4327,20 @@ impl Tier2Backend {
 
         let any_per_instance = layout.bindings.iter().any(|b| b.per_instance);
 
+        // Vertices are packed to the bound vertex shader's own input
+        // layout (zeros for an input with no attribute); a vertex shader
+        // whose layout can't be read draws nothing.
+        let vs_inputs = match state.tier2_vs_shader.map(|id| self.registry.vs_inputs(id)) {
+            None => None,
+            Some(Some(l)) => Some(l),
+            Some(None) => {
+                log::warn!("DrawIndexed target={target_id}: vertex shader inputs refused; draw skipped");
+                return;
+            }
+        };
         let assembled = match self.assemble_vertices_by_index(
             &layout, &state.vertex_buffers, &indices, cmd.first_instance,
+            vs_inputs.as_deref(),
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -4516,6 +4582,7 @@ impl Tier2Backend {
                 if any_per_instance && inst > 0 {
                     inst_assembled = match self.assemble_vertices_by_index(
                         &layout, &state.vertex_buffers, &indices, instance_index,
+                        vs_inputs.as_deref(),
                     ) {
                         Ok(a) => a,
                         Err(e) => {

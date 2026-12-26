@@ -516,3 +516,74 @@ fn pack_app_hardens_guest_dir_copy_against_symlinks_hardlinks_and_special_modes(
     .is_err());
 }
 
+
+#[test]
+fn a_native_lane_bundle_asks_for_the_windows_class_and_keeps_the_shared_runtime() {
+    use peregrinus_pack::{render_app_atrium_toml_with, Extras, RuntimeLink};
+    let dir = tempfile::tempdir().unwrap();
+    let spec = |target, isolation| AppPackSpec {
+        app_id: "org.example.linked".into(),
+        app_name: "Linked".into(),
+        app_version: "1".into(),
+        target,
+        mode: Mode::Gui,
+        isolation,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: dir.path().join("x"),
+        worker_bin: None,
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("x"),
+        archive_out: None,
+        signing_key_pem: None,
+    };
+    let win = spec(Target::WindowsX86_64, IsolationMode::InProcess);
+    // The shared form is what it was.
+    let shared = render_app_atrium_toml_with(&win, &Extras::default()).unwrap();
+    assert!(shared.contains("syscalls = \"app\"") && shared.contains("[[shared-runtime]]"));
+    assert_eq!(shared, peregrinus_pack::render_app_atrium_toml(&win).unwrap());
+    // The native lane: the windows class, and the shared runtime as usual.
+    let native = render_app_atrium_toml_with(&win, &Extras { link: RuntimeLink::SharedNative, system_fonts: false }).unwrap();
+    assert!(native.contains("syscalls = \"windows\"") && native.contains("[[shared-runtime]]"), "{native}");
+    assert_eq!(native.replace("syscalls = \"windows\"", "syscalls = \"app\""), shared);
+    assert!(render_app_atrium_toml_with(&spec(Target::LinuxX86_64, IsolationMode::InProcess), &Extras { link: RuntimeLink::SharedNative, system_fonts: false }).is_err());
+}
+
+#[test]
+fn system_fonts_adds_the_read_only_font_library_and_nothing_else() {
+    use peregrinus_pack::{render_app_atrium_toml_with, Extras, RuntimeLink, SYSTEM_FONTS_DIR};
+    let dir = tempfile::tempdir().unwrap();
+    let spec = |mode| AppPackSpec {
+        app_id: "org.example.text".into(),
+        app_name: "Text".into(),
+        app_version: "1".into(),
+        target: Target::WindowsX86_64,
+        mode,
+        isolation: IsolationMode::InProcess,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: dir.path().join("x"),
+        worker_bin: None,
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("x"),
+        archive_out: None,
+        signing_key_pem: None,
+    };
+    let plain = Extras { link: RuntimeLink::SharedNative, system_fonts: false };
+    let fonts = Extras { system_fonts: true, ..plain };
+    let without = render_app_atrium_toml_with(&spec(Mode::Gui), &plain).unwrap();
+    let with = render_app_atrium_toml_with(&spec(Mode::Gui), &fonts).unwrap();
+    assert!(!without.contains("fonts"), "{without}");
+    // The manifest parses to exactly one read-only path, the font library.
+    let m = portcullis_toml::Manifest::from_str(&with).unwrap();
+    let f = m.capabilities.fonts.as_ref().expect("a fonts capability");
+    assert_eq!((f.mode.as_str(), f.paths.as_slice()), ("read-only", &[SYSTEM_FONTS_DIR.to_string()][..]));
+    assert!(m.capabilities.filesystem.is_none() && m.capabilities.network.is_none());
+    // Taking the section out gives the manifest without it: nothing else changed.
+    let section = format!("\n[capabilities.fonts]\nmode = \"read-only\"\npaths = [\"{SYSTEM_FONTS_DIR}\"]\n");
+    assert_eq!(with.replace(&section, ""), without);
+    // A program with no window draws no text.
+    assert!(render_app_atrium_toml_with(&spec(Mode::Cli), &fonts).is_err());
+}

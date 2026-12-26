@@ -1449,6 +1449,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.told.get(core).copied().unwrap_or(false)
     }
 
+    /// From here on one `Retype` zeroes at most `bytes`, as
+    /// [`State::with_zero_step`] has it for a state alone.
+    ///
+    /// # Errors
+    /// `BadArgument` for 0.
+    pub fn zero_in_steps_of(&mut self, bytes: u64) -> Result<(), Error> {
+        if bytes == 0 {
+            return Err(Error::BadArgument);
+        }
+        self.caps.zero_step = bytes;
+        Ok(())
+    }
+
     /// The capability state.
     #[must_use]
     pub const fn caps(&self) -> &State<O, CN> {
@@ -1799,7 +1812,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 kind,
                 size_bits,
                 dst,
-            } => done(caps.retype(untyped, kind, size_bits, &[dst])),
+            } => caps.retype_step(untyped, kind, size_bits, &[dst]),
             KernelCall::Copy { src, dst, mask } => done(caps.copy(src, dst, mask)),
             KernelCall::CopyOwner { src, dst, mask } => done(caps.copy_owner(src, dst, mask)),
             KernelCall::MakeDomain {

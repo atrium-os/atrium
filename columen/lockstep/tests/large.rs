@@ -142,7 +142,8 @@ impl World {
         let u = w.name(BOOT_UNTYPED_INDEX);
         let make = |w: &mut World, kind, bits, slots: &[u32]| {
             let dsts: Vec<SlotName> = slots.iter().map(|s| w.name(*s)).collect();
-            w.k.retype(u, kind, bits, &dsts).unwrap();
+            // A large frame is zeroed a step a call.
+            while w.k.retype(u, kind, bits, &dsts).unwrap() == columen_core::Progress::Preempted {}
         };
         make(&mut w, ObjectType::Frame, 21, &[LARGE]);
         make(&mut w, ObjectType::Frame, 0, &[SMALL]);
@@ -328,6 +329,7 @@ fn a_devices_tables_are_in_the_iommus_format_and_range() {
     // Not from memory alone, and not by any other capability.
     w.refused(Error::WrongKind, |w| {
         w.k.retype(u, ObjectType::DmaDomain, 0, &[w.name(DOMAIN)])
+            .map(|_| ())
     });
     w.refused(Error::WrongKind, |w| {
         w.k.make_dma_domain(u, w.name(SPACE), w.name(DOMAIN))

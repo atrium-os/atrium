@@ -7,6 +7,10 @@ pub mod bridge_server;
 pub mod rootfs;
 pub mod worker;
 
+// One name for the engine on every host (see Cargo.toml for why there are two dependencies).
+#[cfg(all(feature = "vaahana-engine", target_arch = "x86_64"))]
+extern crate vaahana_x86_user_native as vaahana_x86_user;
+
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read};
@@ -112,8 +116,18 @@ pub(crate) fn run_vaahana_target(
     match target {
         Target::LinuxX86_64 => vaahana_x86_user::run_linux_elf(entry, args, env)
             .map_err(|e| format!("vaahana run_linux_elf: {e}")),
-        Target::WindowsX86_64 => vaahana_x86_user::run_windows_pe(entry, args, env)
-            .map_err(|e| format!("vaahana run_windows_pe: {e}")),
+        Target::WindowsX86_64 => {
+            // The native lane runs the program's own instructions: no trap, no program
+            // (peregrinus.md §10.11). Elsewhere the engine translates and this does nothing.
+            #[cfg(target_arch = "x86_64")]
+            vaahana_x86_user::require_syscall_trap();
+            // An app jail's system call class has no extended attributes, and each refused
+            // call is logged: the engine keeps no hidden or system bit and asks for none.
+            #[cfg(target_arch = "x86_64")]
+            let env = &[env, &[("VAAHANA_NO_FILE_XATTR".to_owned(), "1".to_owned())]].concat();
+            vaahana_x86_user::run_windows_pe(entry, args, env)
+                .map_err(|e| format!("vaahana run_windows_pe: {e}"))
+        }
     }
 }
 
