@@ -3097,6 +3097,19 @@ fn draw_flat(
     clip: bool,
     indexed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    let identity = indexed.then(|| (0..count).collect::<Vec<u32>>());
+    draw_flat_with(topology, count, clip, identity)
+}
+
+/// [`draw_flat`] through the given 32-bit indices (with primitive restart
+/// on), or by `vkCmdDraw` of `count` vertices when there are none.
+fn draw_flat_with(
+    topology: aqueduct_gpu::Tier2PrimitiveTopology,
+    count: u32,
+    clip: bool,
+    indices: Option<Vec<u32>>,
+) -> (Vec<u8>, Vec<u8>) {
+    let indexed = indices.is_some();
     use aqueduct_gpu::frame::{
         BindIndexBufCmd, ClearAttachment, ClearAttachmentsCmd, ClearRect, DrawCmd,
         DrawIndexedCmd, FrameBuilder, IndexType, SetViewportCmd,
@@ -3119,10 +3132,11 @@ fn draw_flat(
     backend.bind_pipeline_vs(pipeline_id, vs_id);
     backend.bind_pipeline(pipeline_id, fs_id);
     backend.bind_pipeline_raster_state(pipeline_id, None, None, &[], None,
-        topology, None, false);
+        topology, None, indexed);
     let ibuf = ResourceId::new(IdNamespace::IcdRuntime, 0xF530);
-    if indexed {
-        let idx: Vec<u8> = (0..count).flat_map(|i| i.to_le_bytes()).collect();
+    let index_count = indices.as_ref().map_or(0, |v| v.len() as u32);
+    if let Some(indices) = &indices {
+        let idx: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         backend.buffer_created(ibuf, idx.len() as u64);
         backend.buffer_write_bytes(ibuf, 0, &idx).unwrap();
     }
@@ -3150,7 +3164,7 @@ fn draw_flat(
             buffer_id: ibuf.raw(), index_type: IndexType::Uint32, offset: 0,
         }).unwrap();
         fb.push_draw_indexed(DrawIndexedCmd {
-            index_count: count, instance_count: 1, first_index: 0,
+            index_count, instance_count: 1, first_index: 0,
             vertex_offset: 0, first_instance: 0,
         }).unwrap();
     } else {
@@ -3202,6 +3216,30 @@ fn tier2_backend_flat_inputs_take_the_provoking_vertex_unchanged() {
             assert_eq!(seen.len(), provoking.len(),
                 "{what}: only vertices {seen:?} of {provoking:?} were seen");
         }
+    }
+    // A restart starts a strip and a fan afresh: the fan takes a new origin
+    // (an old one would show vertex 4). A strip's provoking vertex is the
+    // first of its window whatever the parity, so the strip case checks
+    // only that the window restarts.
+    const R: u32 = u32::MAX;
+    let restarts: [(&str, T, Vec<u32>, Vec<u32>); 2] = [
+        ("strip with a restart", T::TriangleStrip, vec![0, 1, 2, R, 2, 3, 4, 5], vec![0, 2, 3]),
+        ("fan with a restart", T::TriangleFan, vec![0, 1, 3, R, 4, 5, 3, 2], vec![1, 3, 5]),
+    ];
+    for (what, topology, indices, provoking) in restarts {
+        let (ids, tints) = draw_flat_with(topology, 0, false, Some(indices));
+        let mut seen = std::collections::BTreeSet::new();
+        for p in 0..64 {
+            let id = u32::from_le_bytes(ids[p * 8..p * 8 + 4].try_into().unwrap());
+            if id == 0 { continue; }
+            let v = (0..6).find(|&v| id_of(v) == id)
+                .unwrap_or_else(|| panic!("{what}: pixel {p} has id {id:#x}"));
+            let got = f32::from_le_bytes(tints[p * 16..p * 16 + 4].try_into().unwrap());
+            assert_eq!(got.to_bits(), tint_of(v).to_bits(), "{what}: pixel {p}");
+            seen.insert(v);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), provoking,
+            "{what}: the provoking vertices seen");
     }
 }
 
@@ -3287,4 +3325,88 @@ fn tier2_backend_fragment_inputs_past_the_vertex_outputs_read_zero() {
     let got: Vec<f32> = px[0][80..96].chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got, vec![1.0; 4]);
+}
+
+/// A varying array (`out float x[8]` / `in float x[8]`) indexed at 1000 +
+/// a builtin can't reach past the varying block: the block's layout has no
+/// size for an array, so the module is refused.
+#[test]
+fn tier2_backend_a_varying_array_indexed_past_its_end_stays_in_bounds() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let build = |fragment: bool| -> Vec<u8> {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 0);
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let f32t = b.type_float(32, None);
+        let i32t = b.type_int(32, 1);
+        let u32t = b.type_int(32, 0);
+        let v4 = b.type_vector(f32t, 4);
+        let eight = b.constant_bit32(u32t, 8);
+        let arr = b.type_array(f32t, eight);
+        let void_fn = b.type_function(void, vec![]);
+        let class = if fragment { StorageClass::Input } else { StorageClass::Output };
+        let arr_ptr = b.type_pointer(None, class, arr);
+        let elem_ptr = b.type_pointer(None, class, f32t);
+        let x = b.variable(arr_ptr, None, class, None);
+        b.decorate(x, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+        let thousand = b.constant_bit32(i32t, 1000);
+        let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+        // The index is dynamic: 1000 + gl_VertexIndex, or 1000 + FragCoord.x.
+        let (seed, seed_ty) = if fragment {
+            let p = b.type_pointer(None, StorageClass::Input, v4);
+            let v = b.variable(p, None, StorageClass::Input, None);
+            b.decorate(v, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
+            (v, v4)
+        } else {
+            let p = b.type_pointer(None, StorageClass::Input, i32t);
+            let v = b.variable(p, None, StorageClass::Input, None);
+            b.decorate(v, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
+            (v, i32t)
+        };
+        let ones = b.constant_composite(v4, vec![one, one, one, one]);
+        let out_ptr = b.type_pointer(None, StorageClass::Output, v4);
+        let out = b.variable(out_ptr, None, StorageClass::Output, None);
+        if fragment {
+            b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+        } else {
+            b.decorate(out, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+        }
+        let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+        b.begin_block(None).unwrap();
+        let loaded = b.load(seed_ty, None, seed, None, vec![]).unwrap();
+        let base = if fragment {
+            let fx = b.composite_extract(f32t, None, loaded, vec![0]).unwrap();
+            b.convert_f_to_s(i32t, None, fx).unwrap()
+        } else { loaded };
+        let far = b.i_add(i32t, None, base, thousand).unwrap();
+        let p = b.access_chain(elem_ptr, None, x, vec![far]).unwrap();
+        if fragment {
+            let v = b.load(f32t, None, p, None, vec![]).unwrap();
+            let c = b.composite_construct(v4, None, vec![v, one, one, one]).unwrap();
+            b.store(out, c, None, vec![]).unwrap();
+        } else {
+            b.store(p, one, None, vec![]).unwrap();
+            b.store(out, ones, None, vec![]).unwrap();
+        }
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        let model = if fragment { ExecutionModel::Fragment } else { ExecutionModel::Vertex };
+        b.entry_point(model, main, "main", vec![x, out, seed]);
+        if fragment { b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]); }
+        b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+    let (_cache, registry) = tier2_registry();
+    for fragment in [false, true] {
+        let err = registry.register(&build(fragment))
+            .expect_err("a varying array must be refused");
+        assert!(err.to_string().contains("no varying layout"),
+            "fragment {fragment}: refused for the wrong reason: {err}");
+    }
 }

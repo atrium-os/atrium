@@ -764,7 +764,11 @@ reach of a fragment shader's Location inputs are each at most
 either is refused when it is registered. A draw hands the fragment shader
 as many lanes as it reads, zero past what the vertex shader wrote, so a
 fragment shader reading more than its vertex shader wrote no longer reads
-past the block (or through a null pointer).
+past the block (or through a null pointer). A module the registry can't
+translate is refused too, since its bounds can't be read. A Location
+input or output whose type has no varying layout (an array or a struct)
+is refused by the frontend, so no index into one can reach past the
+block.
 
 ### 8.2 Performance budget
 

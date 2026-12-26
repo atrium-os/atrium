@@ -20,7 +20,7 @@
 //! a Tier-2-compiled shader" are finalised.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use atrium_spv_loader::{LoadError, LoaderConfig, LoadedShader, ShaderCache};
 use atrium_spv_runtime::{TexDesc, UNIFORMS_DESC_BASE};
@@ -197,7 +197,7 @@ impl Tier2Registry {
         overrides: &[(u32, u32)],
     ) -> Result<Tier2ShaderId, LoadError> {
         let hash = ShaderCache::hash_with_spec_overrides(spirv, overrides);
-        if let Some(id) = self.by_hash.lock().unwrap().get(&hash).copied() {
+        if let Some(id) = self.by_hash.lock().unwrap_or_else(PoisonError::into_inner).get(&hash).copied() {
             return Ok(id);
         }
         // The daemon builds a descriptor table of this many slots for each
@@ -210,7 +210,11 @@ impl Tier2Registry {
         }
         // The varyings must fit the rasterizer's per-vertex capture and the
         // block it hands the fragment shader.
-        if let Ok(m) = atrium_spv_frontend::translate(spirv) {
+        // A module these checks can't read is refused: an unread bound is
+        // not a met one.
+        {
+            let m = atrium_spv_frontend::translate(spirv).map_err(|e|
+                LoadError::Unsupported(format!("shader not readable: {e}")))?;
             let out = m.functions.first().map_or(0, |f| f.varying_output_bytes);
             let fragment = m.entry_points.iter()
                 .any(|e| e.stage == atrium_spv_ir::ShaderStage::Fragment);
@@ -227,16 +231,16 @@ impl Tier2Registry {
         let loaded = self.cache
             .load_or_compile_with_spec_overrides(spirv, overrides)?;
         let id = {
-            let mut n = self.next_id.lock().unwrap();
+            let mut n = self.next_id.lock().unwrap_or_else(PoisonError::into_inner);
             let id = Tier2ShaderId(*n);
             *n += 1;
             id
         };
-        self.by_hash.lock().unwrap().insert(hash, id);
-        self.by_id.lock().unwrap().insert(id, loaded);
-        self.spirv_by_id.lock().unwrap()
+        self.by_hash.lock().unwrap_or_else(PoisonError::into_inner).insert(hash, id);
+        self.by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, loaded);
+        self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::new(spirv.to_vec()));
-        self.fs_table_by_id.lock().unwrap().insert(id, table);
+        self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, table);
         Ok(id)
     }
 
@@ -246,7 +250,7 @@ impl Tier2Registry {
     /// shader against host-supplied spec-constant overrides
     /// without the ICD re-sending the module.
     pub fn get_spirv(&self, id: Tier2ShaderId) -> Option<Arc<Vec<u8>>> {
-        self.spirv_by_id.lock().unwrap().get(&id).cloned()
+        self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
     }
 
     /// The total bytes of Location-decorated `Output` varyings this shader
@@ -257,7 +261,7 @@ impl Tier2Registry {
     /// lazily and cached. `None` if the id was never registered or its SPIR-V
     /// no longer fails to translate.
     pub fn vs_varying_bytes(&self, id: Tier2ShaderId) -> Option<u32> {
-        if let Some(&b) = self.varying_bytes_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return Some(b);
         }
         let spirv = self.get_spirv(id)?;
@@ -270,7 +274,7 @@ impl Tier2Registry {
             .and_then(|m| m.functions.into_iter().next())
             .map(|f| f.varying_output_bytes)
             .unwrap_or(0);
-        self.varying_bytes_by_id.lock().unwrap().insert(id, bytes);
+        self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, bytes);
         Some(bytes)
     }
 
@@ -281,7 +285,7 @@ impl Tier2Registry {
     /// (`LoadBuiltin` — FragCoord etc.), or a derivative. Lazy + cached.
     /// Conservatively `false` if the SPIR-V can't be re-translated.
     pub fn fs_pixel_invariant(&self, id: Tier2ShaderId) -> bool {
-        if let Some(&b) = self.pixel_invariant_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return b;
         }
         let invariant = self.get_spirv(id)
@@ -295,7 +299,7 @@ impl Tier2Registry {
                         | atrium_spv_ir::Op::Fwidth(_))))
             }))
             .unwrap_or(false);
-        self.pixel_invariant_by_id.lock().unwrap().insert(id, invariant);
+        self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, invariant);
         invariant
     }
 
@@ -306,14 +310,14 @@ impl Tier2Registry {
     /// longer translates counts as taking derivatives with no slots, which
     /// still gets it a table of valid helper pointers.
     pub fn fs_table_use(&self, id: Tier2ShaderId) -> Option<FsTableUse> {
-        if let Some(&u) = self.fs_table_by_id.lock().unwrap().get(&id) {
+        if let Some(&u) = self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return u;
         }
         let usage = match self.get_spirv(id) {
             Some(spirv) => fs_table_use_of(&spirv),
             None => Some(FsTableUse { derivatives: true, slots: 0 }),
         };
-        self.fs_table_by_id.lock().unwrap().insert(id, usage);
+        self.fs_table_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, usage);
         usage
     }
 
@@ -322,7 +326,7 @@ impl Tier2Registry {
     /// keeps what it held. All bits when the module does not translate
     /// or has no fragment entry point.
     pub fn fs_color_slots(&self, id: Tier2ShaderId) -> u8 {
-        if let Some(&m) = self.fs_color_slots_by_id.lock().unwrap().get(&id) {
+        if let Some(&m) = self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return m;
         }
         let mask = self.get_spirv(id)
@@ -332,7 +336,7 @@ impl Tier2Registry {
             .map_or(u8::MAX, |m| m.varyings.iter()
                 .filter(|v| v.location < 8)
                 .fold(0u8, |acc, v| acc | (1 << v.location)));
-        self.fs_color_slots_by_id.lock().unwrap().insert(id, mask);
+        self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, mask);
         mask
     }
 
@@ -341,14 +345,14 @@ impl Tier2Registry {
     /// refused at registration otherwise). The daemon hands the shader at
     /// least this many, zero past what the vertex shader wrote.
     pub fn fs_input_bytes(&self, id: Tier2ShaderId) -> u32 {
-        if let Some(&b) = self.fs_input_bytes_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return b;
         }
         let bytes = self.get_spirv(id)
             .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
             .map_or(0, |m| fs_input_reach(&m))
             .min(MAX_VARYING_BYTES);
-        self.fs_input_bytes_by_id.lock().unwrap().insert(id, bytes);
+        self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, bytes);
         bytes
     }
 
@@ -357,7 +361,7 @@ impl Tier2Registry {
     /// provoking vertex's bits, never interpolated. Empty when the module
     /// does not translate or has no fragment entry point.
     pub fn fs_flat_lanes(&self, id: Tier2ShaderId) -> Arc<[usize]> {
-        if let Some(l) = self.fs_flat_lanes_by_id.lock().unwrap().get(&id) {
+        if let Some(l) = self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return Arc::clone(l);
         }
         let lanes: Arc<[usize]> = self.get_spirv(id)
@@ -379,7 +383,7 @@ impl Tier2Registry {
             })
             .unwrap_or_default()
             .into();
-        self.fs_flat_lanes_by_id.lock().unwrap().insert(id, Arc::clone(&lanes));
+        self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Arc::clone(&lanes));
         lanes
     }
 
@@ -393,11 +397,11 @@ impl Tier2Registry {
     /// The texture *binding* isn't taken from here — the caller uses the
     /// draw's single bound texture.
     pub fn fs_texblit(&self, id: Tier2ShaderId) -> bool {
-        if let Some(&b) = self.texblit_by_id.lock().unwrap().get(&id) {
+        if let Some(&b) = self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return b;
         }
         let result = self.compute_texblit(id);
-        self.texblit_by_id.lock().unwrap().insert(id, result);
+        self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).insert(id, result);
         result
     }
 
@@ -438,7 +442,7 @@ impl Tier2Registry {
     /// Look up a registered shader. `None` if the id has
     /// never been issued (or was forgotten).
     pub fn get(&self, id: Tier2ShaderId) -> Option<Arc<LoadedShader>> {
-        self.by_id.lock().unwrap().get(&id).cloned()
+        self.by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned()
     }
 
     /// Forget a registered shader. The dlopened library
@@ -446,14 +450,14 @@ impl Tier2Registry {
     /// Subsequent `register` of the same bytes will
     /// re-issue a fresh id.
     pub fn forget(&self, id: Tier2ShaderId) {
-        if let Some(_loaded) = self.by_id.lock().unwrap().remove(&id) {
+        if let Some(_loaded) = self.by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id) {
             // Drop the by_hash mapping too (linear search
             // because we don't index the other direction).
-            let mut by_hash = self.by_hash.lock().unwrap();
+            let mut by_hash = self.by_hash.lock().unwrap_or_else(PoisonError::into_inner);
             by_hash.retain(|_h, v| *v != id);
-            self.spirv_by_id.lock().unwrap().remove(&id);
-            self.varying_bytes_by_id.lock().unwrap().remove(&id);
-            self.pixel_invariant_by_id.lock().unwrap().remove(&id);
+            self.spirv_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.varying_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.pixel_invariant_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         }
     }
 
