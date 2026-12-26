@@ -25,7 +25,7 @@ use super::{Dev, ObjCount, check, sys};
 use core::ffi::{c_int, c_void};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use kpi::bindings;
 use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
@@ -124,7 +124,8 @@ pub struct Vm {
     /// On the minting client's account, if any; queues made on this VM charge it too.
     charge: Charge,
     /// Who holds the shader cores while this VM's queues live (rdna2_fe_q_new): a
-    /// minted client's jail and person, else the process that made the VM.
+    /// minted client's jail and person (OWNER_MINTED), else this VM alone (OWNER_VM
+    /// and an id no other VM gets).
     pub owner: u64,
     _count: ObjCount,
 }
@@ -185,13 +186,19 @@ impl Vm {
     }
 }
 
+/// Owner tags (Vm::owner): the two kinds never compare equal.
+const OWNER_MINTED: u64 = 1 << 63;
+const OWNER_VM: u64 = 1 << 62;
+/// Unminted VMs' owner ids, never reused before 2^62 VMs.
+static NEXT_VM_OWNER: AtomicU64 = AtomicU64::new(1);
+
 /// VM_CREATE: a new VM fd.
 pub fn create_fd(dev: Dev, acct: Option<&Arc<Account>>) -> Result<c_int> {
     let charge = Charge::take(acct, Cost { bytes: 0, queues: 0, vms: 1, objs: 1 })?;
-    // SAFETY: reads the current process's id.
-    let owner = acct.map_or(unsafe { sys::rdna2_fe_cur_pid() } as u64, |a| {
-        1u64 << 63 | (a.blame as u32 as u64) << 32 | a.uid as u64
-    });
+    let owner = acct.map_or_else(
+        || OWNER_VM | NEXT_VM_OWNER.fetch_add(1, Ordering::Relaxed) & !(OWNER_MINTED | OWNER_VM),
+        |a| OWNER_MINTED | (a.blame as u32 as u64) << 32 | a.uid as u64,
+    );
     let mut err: c_int = 0;
     // SAFETY: plain call; NULL with err set on failure.
     let hw = NonNull::new(unsafe { sys::rdna2_fe_vm_new(dev.raw(), &mut err) })

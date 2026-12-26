@@ -29,7 +29,6 @@ int	rdna2_fe_priv_driver(void);	/* priv_check(curthread, PRIV_DRIVER) */
  * real uid: devfs checked that uid against the node's owner and mode then. */
 int	rdna2_fe_caller_opened_rw(void);
 int32_t	rdna2_fe_cur_jail(void);
-int32_t	rdna2_fe_cur_pid(void);
 void	*rdna2_fe_state(struct rdna2_softc *sc);
 /* Client objects, counted by kind (rdna2_fe_obj). */
 #define RDNA2_FE_VM	0u

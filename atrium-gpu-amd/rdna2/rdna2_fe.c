@@ -97,13 +97,6 @@ rdna2_fe_caller_opened_rw(void)
 	    fp->f_cred->cr_ruid == curthread->td_ucred->cr_ruid);
 }
 
-/* The current process's id. */
-int32_t
-rdna2_fe_cur_pid(void)
-{
-	return (curthread->td_proc->p_pid);
-}
-
 /* The id of the current thread's jail; 0 outside every jail. */
 int32_t
 rdna2_fe_cur_jail(void)
@@ -805,7 +798,17 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner,
 {
 	int waited;
 
+	mtx_assert(&sc->hq_mtx, MA_NOTOWNED);
 	mtx_lock(&sc->hq_mtx);
+	/*
+	 * A queue that would not stop left a GPU reset owed (hq_bad, gq_bad):
+	 * its waves may still run, so no owner gets a queue until the reset
+	 * is done and the cleaner can hold every slot.
+	 */
+	if (sc->hq_bad != 0 || sc->gq_bad) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EBUSY);
+	}
 	for (waited = 0; sc->excl && sc->excl_n != 0 && sc->excl_owner !=
 	    owner && waited < RDNA2_EXCL_WAIT_MS; waited += 20)
 		(void)mtx_sleep(&sc->excl_n, &sc->hq_mtx, 0, "rdna2ex",
@@ -821,6 +824,21 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t owner,
 	q->held = true;
 	mtx_unlock(&sc->hq_mtx);
 	return (0);
+}
+
+/* RDNA2_INJECT_QNEW_FAIL: the next queue's HQD is not made (one shot). */
+static bool
+fe_q_inject_fail(struct rdna2_softc *sc)
+{
+	bool fail;
+
+	mtx_lock(&sc->hq_mtx);
+	fail = (sc->inject & RDNA2_INJECT_QNEW_FAIL) != 0;
+	sc->inject &= ~RDNA2_INJECT_QNEW_FAIL;
+	mtx_unlock(&sc->hq_mtx);
+	if (fail)
+		device_printf(sc->dev, "fe: inject: this queue is not made\n");
+	return (fail);
 }
 
 /* Making the HQD clears the struct: the hold goes back on it. */
@@ -903,8 +921,8 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	sc->hq_slots |= 1u << slot;
 	mtx_unlock(&sc->hq_mtx);
 	/* Spread over the pipes: slot k is pipe k % 4, queue k / 4. */
-	*err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
-	    slot / RDNA2_HQ_PIPES);
+	*err = fe_q_inject_fail(sc) ? EIO : rdna2_hq_create(sc, q,
+	    slot % RDNA2_HQ_PIPES, slot / RDNA2_HQ_PIPES);
 	fe_q_rehold(sc, q, owner);
 	if (*err != 0) {
 		fe_q_free(sc, q);

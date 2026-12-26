@@ -68,21 +68,37 @@ CTASSERT(sizeof(clean_sgpr) <= PAGE_SIZE);
  * CS_W32_EN. */
 #define CLEAN_INITIATOR		(0x1u | 0x4u | 0x40u | 0x8000u)
 
-static u_int
-clean_sh(struct rdna2_softc *sc, uint32_t *p, uint32_t reg, const uint32_t *v,
-    u_int n)
+/* The cleaner's IB, written through ib_put, which never passes `cap`. */
+#define CLEAN_IB_DW		128
+struct clean_ib {
+	uint32_t	w[CLEAN_IB_DW];
+	u_int		n;
+	bool		over;	/* a write did not fit: the IB is not run */
+};
+
+static void
+ib_put(struct clean_ib *ib, uint32_t v)
+{
+	if (ib->n < nitems(ib->w))
+		ib->w[ib->n++] = v;
+	else
+		ib->over = true;
+}
+
+static void
+clean_sh(struct rdna2_softc *sc, struct clean_ib *ib, uint32_t reg,
+    const uint32_t *v, u_int n)
 {
 	u_int i;
 
-	p[0] = PACKET3(PACKET3_SET_SH_REG, n);
-	p[1] = sc->ip.gc.base[0] + reg - SET_SH_REG_START;
+	ib_put(ib, PACKET3(PACKET3_SET_SH_REG, n));
+	ib_put(ib, sc->ip.gc.base[0] + reg - SET_SH_REG_START);
 	for (i = 0; i < n; i++)
-		p[2 + i] = v[i];
-	return (2 + n);
+		ib_put(ib, v[i]);
 }
 
-static u_int
-clean_dispatch(struct rdna2_softc *sc, uint32_t *p, uint64_t code,
+static void
+clean_dispatch(struct rdna2_softc *sc, struct clean_ib *ib, uint64_t code,
     uint32_t rsrc1, uint32_t rsrc2, uint32_t threads, uint32_t groups,
     uint64_t counter, uint32_t waves)
 {
@@ -93,22 +109,20 @@ clean_dispatch(struct rdna2_softc *sc, uint32_t *p, uint64_t code,
 	const uint32_t rsrc[2] = { rsrc1, rsrc2 };
 	const uint32_t zero1[1] = { 0 }, all2[2] = { ~0u, ~0u };
 	const uint32_t start[6] = { 0, 0, 0, threads, 1, 1 };
-	u_int n = 0;
 
-	n += clean_sh(sc, p + n, COMPUTE_PGM_LO, pgm, 2);
-	n += clean_sh(sc, p + n, COMPUTE_PGM_RSRC1, rsrc, 2);
-	n += clean_sh(sc, p + n, COMPUTE_PGM_RSRC3, zero1, 1);
-	n += clean_sh(sc, p + n, COMPUTE_RESOURCE_LIMITS, zero1, 1);
-	n += clean_sh(sc, p + n, COMPUTE_STATIC_THREAD_MGMT_SE0, all2, 2);
-	n += clean_sh(sc, p + n, COMPUTE_TMPRING_SIZE, zero1, 1);
-	n += clean_sh(sc, p + n, COMPUTE_START_X, start, 6);
-	n += clean_sh(sc, p + n, COMPUTE_USER_DATA_0, ud, 4);
-	p[n++] = PACKET3(PACKET3_DISPATCH_DIRECT, 3) | PACKET3_SHADER_COMPUTE;
-	p[n++] = groups;
-	p[n++] = 1;
-	p[n++] = 1;
-	p[n++] = CLEAN_INITIATOR;
-	return (n);
+	clean_sh(sc, ib, COMPUTE_PGM_LO, pgm, 2);
+	clean_sh(sc, ib, COMPUTE_PGM_RSRC1, rsrc, 2);
+	clean_sh(sc, ib, COMPUTE_PGM_RSRC3, zero1, 1);
+	clean_sh(sc, ib, COMPUTE_RESOURCE_LIMITS, zero1, 1);
+	clean_sh(sc, ib, COMPUTE_STATIC_THREAD_MGMT_SE0, all2, 2);
+	clean_sh(sc, ib, COMPUTE_TMPRING_SIZE, zero1, 1);
+	clean_sh(sc, ib, COMPUTE_START_X, start, 6);
+	clean_sh(sc, ib, COMPUTE_USER_DATA_0, ud, 4);
+	ib_put(ib, PACKET3(PACKET3_DISPATCH_DIRECT, 3) | PACKET3_SHADER_COMPUTE);
+	ib_put(ib, groups);
+	ib_put(ib, 1);
+	ib_put(ib, 1);
+	ib_put(ib, CLEAN_INITIATOR);
 }
 
 /*
@@ -166,9 +180,9 @@ clean_code(struct rdna2_softc *sc)
 int
 rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	struct clean_ib ib;		/* 520 bytes of stack */
 	volatile uint32_t *cnt;
-	uint32_t ib[ACQUIRE_MEM_DW + 2 * 36 + 2], seq;
-	u_int n = 0;
+	uint32_t seq;
 	int err;
 
 	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) != 0)
@@ -177,23 +191,28 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		return (err);
 	if ((err = clean_code(sc)) != 0)
 		return (err);
+	memset(&ib, 0, sizeof(ib));
 	cnt = sc->clean_page[2];
 	cnt[0] = 0;
 	cnt[1] = 0;
 	wmb();
-	rdna2_pkt_acquire_all(ib);	/* no cached line of the counters */
-	n += ACQUIRE_MEM_DW;
-	n += clean_dispatch(sc, ib + n, CLEAN_CODE_GART, CLEAN_RSRC1(32, 1),
+	ib.n = ACQUIRE_MEM_DW;
+	rdna2_pkt_acquire_all(ib.w);	/* no cached line of the counters */
+	clean_dispatch(sc, &ib, CLEAN_CODE_GART, CLEAN_RSRC1(32, 1),
 	    CLEAN_RSRC2(65536), 256, CLEAN_WG, CLEAN_CODE_GART +
 	    CLEAN_DATA_OFF, CLEAN_WAVES_A);
 	/* The first dispatch's waves end before the second's start. */
-	ib[n++] = PACKET3(PACKET3_EVENT_WRITE, 0);
-	ib[n++] = CS_PARTIAL_FLUSH | (4u << 8);
-	n += clean_dispatch(sc, ib + n, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
+	ib_put(&ib, PACKET3(PACKET3_EVENT_WRITE, 0));
+	ib_put(&ib, CS_PARTIAL_FLUSH | (4u << 8));
+	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
 	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B);
-	KASSERT(n <= nitems(ib), ("rdna2_clean_run: %u dwords", n));
-	if ((err = rdna2_hq_submit(sc, q, ib, n, &seq)) != 0 ||
+	if (ib.over) {
+		device_printf(sc->dev, "clean: the IB does not fit %zu dwords\n",
+		    nitems(ib.w));
+		return (EIO);
+	}
+	if ((err = rdna2_hq_submit(sc, q, ib.w, ib.n, &seq)) != 0 ||
 	    (err = rdna2_hq_wait(sc, q, seq, CLEAN_MS)) != 0) {
 		device_printf(sc->dev, "clean: the cleaner did not land (%d); "
 		    "the queue is not handed over\n", err);

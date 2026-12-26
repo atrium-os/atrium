@@ -615,9 +615,14 @@ rdna2_attach(device_t dev)
 	}
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "excl", CTLFLAG_RW | CTLFLAG_MPSAFE, &sc->excl, 0,
-	    "1 (the default): one owner's shader queues at a time, the cleaner "
-	    "between owners; 0 lets owners share, and leftovers may cross");
+	    "excl", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->excl, 0,
+	    "1 (the default; kenv hw.atrium_rdna2.excl at attach): one owner's "
+	    "shader queues at a time, the cleaner between owners; 0 lets owners "
+	    "share, and leftovers may cross");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
+	    "live client shader queues of the owner holding the device");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfx_share", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
