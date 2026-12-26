@@ -44,9 +44,14 @@
 #            has tables of its own. Each must stop and say where.
 #
 # Not part of the regular Atrium build. Needs the Rust targets
-# x86_64-unknown-none and x86_64-unknown-uefi for the toolchain that
-# is the default outside the tree (rustup target add ...). Runs Cargo
-# from a clean directory, like columen-check.sh.
+# x86_64-unknown-none and x86_64-unknown-uefi for the toolchain the
+# tree pins in rust-toolchain.toml (rustup target add --toolchain ...).
+# Runs Cargo from a clean directory, like columen-check.sh, so that the
+# tree's Cargo configuration does not apply; the tree's toolchain file
+# does not apply there either, so the toolchain is named here. Every
+# machine then builds the image with one compiler: with whatever was
+# the default, two machines built kernels whose stack frames differed
+# (review finding C-K-1).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -92,6 +97,13 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/columen-image.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 export CARGO_TARGET_DIR="${COLUMEN_IMAGE_DIR:-${TMPDIR:-/tmp}/columen-image}"
 cd "$WORK"
+PIN="$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
+[ -n "$PIN" ] || { echo "columen-image: no toolchain is pinned in rust-toolchain.toml" >&2; exit 1; }
+export RUSTUP_TOOLCHAIN="$PIN"
+case "$(rustc --version 2>/dev/null)" in
+    *nightly*) ;;
+    *) echo "columen-image: the pinned toolchain $PIN is not installed with rustup" >&2; exit 1 ;;
+esac
 
 # The first program, which the loader carries beside the kernel and
 # the kernel builds the first cell from. A test or smoke kernel gets

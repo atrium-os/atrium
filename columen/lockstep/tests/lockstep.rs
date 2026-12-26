@@ -14,6 +14,9 @@
 //! taken, so a change to the generator cannot quietly stop covering
 //! one.
 #![allow(
+    // The harness holds the model's states by value, and they are
+    // large; the gate gives test threads the stack for it.
+    clippy::large_unopt_stack_frames,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,

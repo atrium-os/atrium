@@ -5412,13 +5412,34 @@ Review of 2de36fe (no High). Asked for and built:
     which call and why. One boot showed 0.27 ms on another entry
     under host load 4.8, taken as the host's and not confirmed.
     Logs `~/atrium-vm/columen-h4/committed-130e8db2/` on the box.
-    **C-K-1 (the reviewer's, Medium, open): the kernel's stack use
-    depends on the machine that built it.** Asked: find the cause
-    and pin the build's inputs; a budget the check enforces with
-    more headroom than today's half of 16 KiB; an unmapped guard
-    page below every kernel stack, with a planted deep frame that
-    must fault. Also a Low: a walk world that makes a large object
-    and then several small ones, for C-Z-2's rule.
+    **C-K-1 (the reviewer's, Medium; cause found and fixed, not
+    reviewed): the kernel's stack use depended on the machine that
+    built it.** Cause: `scripts/columen-image.sh` and
+    `scripts/columen-check.sh` run Cargo from a clean directory
+    outside the tree, where `rust-toolchain.toml` does not apply,
+    so each machine used its default compiler: the Ubuntu box the
+    pinned nightly (rustc 1.102, LLVM 23), the cloud sessions
+    stable 1.97 (LLVM 22). Every gate run and every image booted
+    in the cloud until now was built by the second, and every KVM
+    run on the box by the first; all else was equal (flags, lock
+    files, library sources: compared). Fixed: both scripts read the
+    channel from `rust-toolchain.toml`, set `RUSTUP_TOOLCHAIN` and
+    stop if it is not installed (Verus and Kani keep their own).
+    With it the cloud's image has the box's frames exactly (913
+    functions, 7,800 and 9,696 bytes). The pinned compiler's lints
+    found three things the other did not (two small rewrites in the
+    hardware layer; large frames of unoptimised test harnesses,
+    allowed there by name). What the reviewer also asked: the check
+    fails the image build on every machine (it did: that stopped
+    the box); every kernel stack has an unmapped page below it and
+    the double fault a stack of its own, checked by the smoke run's
+    overflow image (C48-3, H3-1; its C-K-2 on this was raised on a
+    wrong note of mine and withdrawn). The budget is half of the
+    16 KiB call stack, so 7,800 leaves 392 bytes before the build
+    refuses and 8,584 before the page below. Owed (Low): the
+    overflow plant on a second core's call stack and on one of the
+    fault stacks; a walk world that makes a large object and then
+    several small ones, for C-Z-2's rule.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one
