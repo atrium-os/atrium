@@ -421,8 +421,9 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
 /// The disagreements that are not a matter of which side of an outline a
 /// pixel's centre fell: a pixel that sees an object the reference sees in
 /// none of the eight pixels around it either, or the same object at a
-/// depth the reference sees it at in none of them. A correct rasteriser
-/// has none, whatever its edge rule.
+/// depth the reference sees it at in none of them, give or take that
+/// face's change of depth over a pixel there. A correct rasteriser has
+/// none, whatever its edge rule.
 /// A fault that moves an object by one pixel is not counted here: the
 /// count of all disagreements and the tolerance asserted on it see that.
 fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
@@ -439,14 +440,26 @@ fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
         // at two depths, as through a hole cut in its own front: there
         // the depth must be a neighbour's too.
         let (seen, same_object) = seen;
-        let alike = |other: Option<(u32, f32)>| match (seen, other) {
-            (None, None) => true,
-            (Some((a, da)), Some((b, db))) => a == b && (!same_object || (da - db).abs() <= 1e-3 * db.max(1.0)),
-            _ => false,
+        let id_at = |x: i64, y: i64| -> Option<Option<(u32, f32)>> {
+            ((0..wide).contains(&x) && (0..high).contains(&y)).then(|| reference[(y * wide + x) as usize])
+        };
+        let around = |x: i64, y: i64| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (x + dx, y + dy)));
+        // How much the reference's depth of one face changes from a
+        // pixel to the next, about the pixel (nx, ny): a face seen
+        // aslant is not at its neighbour's depth, but within that.
+        let slope = |nx: i64, ny: i64, id: u32, depth: f32| {
+            around(nx, ny)
+                .filter_map(|(mx, my)| id_at(mx, my).flatten())
+                .filter(|(other, further)| *other == id && (further - depth).abs() < 0.05 * depth)
+                .fold(0.0f32, |most, (_, further)| most.max((further - depth).abs()))
         };
         let (x, y) = (at as i64 % wide, at as i64 / wide);
-        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).any(|(nx, ny)| {
-            (0..wide).contains(&nx) && (0..high).contains(&ny) && alike(reference[(ny * wide + nx) as usize])
+        let near = around(x, y).any(|(nx, ny)| match (seen, id_at(nx, ny)) {
+            (None, Some(None)) => true,
+            (Some((a, da)), Some(Some((b, db)))) => {
+                a == b && (!same_object || (da - db).abs() <= 1e-3 * db.max(1.0) + 1.5 * slope(nx, ny, b, db))
+            }
+            _ => false,
         });
         if !near {
             count += 1;
