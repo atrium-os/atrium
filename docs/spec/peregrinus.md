@@ -605,15 +605,23 @@ Licence audit: `python3 scripts/licence-audit.py peregrinus/peregrinus-launch-st
 file is the runtime's plus `ash`; `peregrinus-pack/tests/engine_manifests_in_step.rs` keeps
 the two dependency lists and lock files in step.
 
-**Open: where the engine lives.** One engine per bundle is safe (the engine is on the app's
-side of the jail, I1) but a fix reaches an app only by repacking. Opifex's shared runtime
-bundles carry shared libraries only (names `lib*.so*`, placed in `usr/lib`, delivered by a
-catalog), so the engine as one shared executable needs that format extended. The other way
-is in Vaahana: keep the engine's per-thread state where a shared object can reach it without
-a relocation (a fixed offset from `%gs`, which the engine already points at the thread block
-it makes for the Windows program; about 30 uses in `rt/native/enter.rs`), after which
-x86-64 uses `libperegrinus.so.1` exactly as arm64 does. Until one is chosen: record the
-engine's revision and hash in each bundle so stale bundles can be listed and repacked.
+**Where the engine lives: decided (Shankar, 2026-12-26): change Vaahana, one model for both
+architectures.** One engine per bundle was safe (the engine is on the app's side of the jail,
+I1) but a fix reached an app only by repacking, and Opifex's shared runtime bundles carry
+shared libraries only, so the engine as a shared executable would have meant extending that
+signed format. Vaahana PR 168 moves the engine's per-thread entry state to a fixed offset from
+`%gs` in the thread block it makes for the Windows program, after which `libperegrinus.so`
+links for x86-64 and `peregrinus-launch` is used unchanged. Checked by hand in the amd64
+guest with that branch (library placed in `/usr/lib` as the arm64 gate does): the window
+program paints and takes a key, the raw call is refused, and without the module nothing
+starts. The same PR adds `vaahana_x86_user::require_syscall_trap()`.
+
+To do once PR 168 is merged: build the x86-64 runtime against it (keep arm64 on 31d6c3b
+until its gate is rerun: a second, renamed dependency for `target_arch = "x86_64"`), call
+`require_syscall_trap()` in the runtime on x86-64, pack with `syscalls = "windows"` and the
+shared runtime, remove `peregrinus-launch-static` and `--linked-engine`, and move the two
+gates over. The gates then need the runtime delivered the real way, through a catalog in the
+test guest (opifexd), which no Peregrinus gate does yet on either architecture.
 
 ## 11. If Columen replaces FreeBSD
 
