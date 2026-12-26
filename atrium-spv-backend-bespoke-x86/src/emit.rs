@@ -88,6 +88,9 @@ struct Emit<'a> {
     /// Constant pool: 16-byte entries (the value in all four lanes, so
     /// packed ops can read them too), placed after the code.
     pool: Vec<(u32, CodeLabel)>,
+    /// How many instructions had been emitted when the last label was
+    /// bound (see [`Emit::bind`]).
+    bound_at: Option<usize>,
 }
 
 /// Emit a function. Returns code and `(code offset, spirv offset)` marks.
@@ -130,6 +133,7 @@ pub(crate) fn emit(vc: &VCode, alloc: &Allocation) -> Result<(Vec<u8>, Vec<(u32,
         saved,
         labels: HashMap::new(),
         pool: Vec::new(),
+        bound_at: None,
     };
     for i in 0..vc.num_labels {
         let l = e.a.create_label();
@@ -199,7 +203,7 @@ pub(crate) fn emit(vc: &VCode, alloc: &Allocation) -> Result<(Vec<u8>, Vec<(u32,
     // need alignment, so the entries aren't aligned.
     let code_insts = e.a.instructions().len();
     for (bits, mut l) in std::mem::take(&mut e.pool) {
-        e.a.set_label(&mut l).map_err(enc)?;
+        e.bind(&mut l)?;
         e.a.dd(&[bits; 4]).map_err(enc)?;
     }
     let result = e
@@ -463,6 +467,19 @@ impl<'a> Emit<'a> {
         }
     }
 
+    /// Binds `l` to the next instruction emitted. iced allows one label per
+    /// instruction, so when the last label bound has had no instruction
+    /// since (an empty block, or an op whose code ends at an internal label
+    /// and emits nothing more), a NOP goes between the two.
+    fn bind(&mut self, l: &mut CodeLabel) -> Result<(), BackendError> {
+        if self.bound_at == Some(self.a.instructions().len()) {
+            self.a.nop().map_err(enc)?;
+        }
+        self.a.set_label(l).map_err(enc)?;
+        self.bound_at = Some(self.a.instructions().len());
+        Ok(())
+    }
+
     // ── instructions ──────────────────────────────────────────────────
 
     fn inst(&mut self, inst: &MInst, next: Option<Label>) -> Result<(), BackendError> {
@@ -471,7 +488,7 @@ impl<'a> Emit<'a> {
             M::Mark(_) => {}
             M::Label(l) => {
                 let mut lab = self.label(*l);
-                self.a.set_label(&mut lab).map_err(enc)?;
+                self.bind(&mut lab)?;
                 self.labels.insert(*l, lab);
             }
             M::Entry { .. } => {
@@ -541,7 +558,7 @@ impl<'a> Emit<'a> {
                     self.g_fin(d, eax)?;
                 }
                 self.a.jmp(done).map_err(enc)?;
-                self.a.set_label(&mut fallback).map_err(enc)?;
+                self.bind(&mut fallback)?;
                 for &d in dst.iter() {
                     match self.loc(d) {
                         Loc::Reg(PReg::G(r)) => self.a.mov(G32[r as usize], 1).map_err(enc)?,
@@ -551,7 +568,7 @@ impl<'a> Emit<'a> {
                         }
                     }
                 }
-                self.a.set_label(&mut done).map_err(enc)?;
+                self.bind(&mut done)?;
                 self.a.nop().map_err(enc)?;
             }
             M::AtomicStore { addr, s } => {
@@ -1223,7 +1240,7 @@ impl<'a> Emit<'a> {
                 let t32 = G32[t as usize];
                 let mut retry = self.a.create_label();
                 self.a.mov(eax, m).map_err(enc)?;
-                self.a.set_label(&mut retry).map_err(enc)?;
+                self.bind(&mut retry)?;
                 match op {
                     AtomicOp::And | AtomicOp::Or | AtomicOp::Xor => {
                         self.a.mov(t32, eax).map_err(enc)?;
@@ -1568,16 +1585,16 @@ impl<'a> Emit<'a> {
             self.a.vandps(t, t, ra).map_err(enc)?;
         }
         self.a.jmp(done).map_err(enc)?;
-        self.a.set_label(&mut nan).map_err(enc)?;
+        self.bind(&mut nan)?;
         self.a.vaddss(t, t, ra).map_err(enc)?;
         self.a.jmp(done).map_err(enc)?;
-        self.a.set_label(&mut mm).map_err(enc)?;
+        self.bind(&mut mm)?;
         if is_min {
             self.a.vminss(t, t, ra).map_err(enc)?;
         } else {
             self.a.vmaxss(t, t, ra).map_err(enc)?;
         }
-        self.a.set_label(&mut done).map_err(enc)?;
+        self.bind(&mut done)?;
         self.x_fin(d, t)
     }
 
@@ -1739,7 +1756,7 @@ impl<'a> Emit<'a> {
             }
             self.a.jmp(done).map_err(enc)?;
         }
-        self.a.set_label(&mut go).map_err(enc)?;
+        self.bind(&mut go)?;
         if signed {
             self.a.cdq().map_err(enc)?;
             match gb {
@@ -1767,13 +1784,13 @@ impl<'a> Emit<'a> {
             g2!(self.a, add, eax, gb)?;
         }
         self.a.jmp(done).map_err(enc)?;
-        self.a.set_label(&mut zero).map_err(enc)?;
+        self.bind(&mut zero)?;
         if !rem {
             self.a.xor(eax, eax).map_err(enc)?;
         } else {
             self.a.nop().map_err(enc)?; // remainder by zero: eax already = a
         }
-        self.a.set_label(&mut done).map_err(enc)?;
+        self.bind(&mut done)?;
         self.a.mov(rdx, r11).map_err(enc)?;
         self.g_fin(d, eax)
     }
