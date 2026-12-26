@@ -1586,6 +1586,45 @@ radv's time at every point, 64² with 16384 triangles included (2013 vs
 Each half alone gains nothing: RB+ needs both a 16-bit export and a
 tiled target, and with them the SX's blend bypass is worth another 1.5x.
 What remains is about binning (radv's own `nobinning` costs 8%).
+Primitive batch binning is on by default (branch `rdna2-binning`;
+`ATRIUM_RDNA2_BINNING=0` turns it off): `PA_SC_BINNER_CNTL_0` 0x19fc00a0,
+radv's word in its gfx1036 capture (binning allowed, 128x64 bins, one
+context and one persistent state a bin, so no batch breaks on state
+changes), and `PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT` 84 with `MAX_PRIM_PER_BATCH` 1023.
+The CNTL_1 word is Mesa's formula, not the capture (it is preamble state
+the capture does not hold): `ac_gpu_info.c` gives 256 parameter-cache
+lines for `CHIP_RAPHAEL_MENDOCINO` and `pbb_max_alloc_count` = lines / 3
+= 85 on GFX10+, and `ac_cmdbuf.c` writes that less one below GFX11. radv's `radv_gfx10_compute_bin_size` gives 128x64 for
+every single-sample target on gfx1036 (one RB: its tag budgets stay under
+that floor), so the word does not depend on the attachments. A 4x pass would
+take the disabled word (4x passes are refused on gfx1036 for now, and
+radv's table picks smaller bins there, unchecked). A pipeline barrier
+inside a pass (a subpass self-dependency) emits `BREAK_BATCH`,
+`PS_PARTIAL_FLUSH` and an L0/L1 invalidate on gfx1036, so a draw that
+reads what an earlier draw's pixel shader stored sees it in every bin
+(`loader_graphics_pass_barrier`). When the barrier's source stages hold
+the fragment tests or the colour output, the DB (and its HTILE lines) and
+the CB are written back first (`DB_CACHE_FLUSH_AND_INV`,
+`FLUSH_AND_INV_DB_META`, `CACHE_FLUSH_AND_INV_EVENT`) and the acquire is
+`acquire_all`, as at the end of a pass; no example reads an attachment
+inside its own pass yet (no input-attachment example exists). The
+write-back is enough for every attachment gfx1036 has today, so nothing is
+expanded or refused there: colour has no DCC or CMASK, and its clears (the
+fast RB clear's triangle, the DMA fill, the rect fill) write real texels;
+a depth image with HTILE is TC-compatible, and the only descriptor that can
+read it is a sampled one carrying `COMPRESSION_EN` and the HTILE address
+(the descriptor builder refuses any other use, and such an image has no
+storage or transfer usage), so the texture unit reads compressed and
+fast-cleared tiles as depth. That mid-pass depth read is argued, not
+run: `htile_sample` proves only a read after the pass ends, and a
+mid-pass sampled-depth case is to come with an example that can do it.
+A broad barrier (`ALL_COMMANDS`,
+`MEMORY_READ`) that reads no attachment only costs the extra write-back. Indirect
+draws are refused on gfx1036, so no indirect argument can follow a
+fragment store there; when they come, the in-pass acquire has to reach
+the PFP. Before this the in-pass barrier emitted nothing on either
+generation; GFX12 still emits nothing there, which needs its own change
+and an R9700 run.
 Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
 `V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
 them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and
@@ -1654,6 +1693,11 @@ footprint whose swizzle does not fit its kind and generation, replacing the
 old "tiled means depth" refusal. A tiled image cannot be shared
 (`share_surface_token` refuses it by name), and gfx1036 colour images get no
 DCC. `ATRIUM_RDNA2_TILED_COLOR=0` keeps every colour image linear, for A/B.
+When colour DCC or CMASK lands on gfx1036, `FLUSH_AND_INV_CB_META` joins
+the in-pass barrier's attachment write-back (see binning, below) and the
+end of a pass, and a fast clear that lives only in that metadata has to be
+expanded, or the read refused, before a later draw reads the image in the
+same pass.
 
 Checked on the iGPU (`igpu-20261225T140056Z`): `loader_graphics_tiled_colour`
 uploads a distinct value into every texel of 300x200 R32_UINT and
@@ -1969,7 +2013,12 @@ then one line saying the rest go unreported.
   one sample, one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
   attachment, plus at most sampled, transient and input attachment, so no
   transfer, storage or host access ever reads or writes the texels behind
-  the DB's back.
+  the DB's back. That mask also leaves out
+  `ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` (0x80000; the ICD sends the full
+  usage word), as radv does: a draw that samples the depth it is writing
+  races inside the draw, which no barrier can fix. The ICD offers
+  `VK_EXT_attachment_feedback_loop_layout`, so the mask must keep leaving
+  that bit out.
 - **Where it lives.** The HTILE is in its own BO (`DirectTarget::htile`), so
   an image aliasing the memory can only leave it stale, which Vulkan already
   calls undefined. It starts with every word expanded (`0xfffc000f`), so the

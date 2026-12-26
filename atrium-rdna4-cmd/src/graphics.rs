@@ -1699,6 +1699,8 @@ pub struct RenderPassBuilder {
     last_z_clamp_viewport: bool,
     last_depth_clamp_zero_one: bool,
     gfx10: bool,
+    /// GFX10.3 primitive batch binning (`set_gfx10_binning`).
+    gfx10_binning: bool,
     /// GFX10.3 packs each face's reference, compare mask and write mask
     /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
     /// dynamic update of one field rewrites the others unchanged.
@@ -1774,6 +1776,7 @@ impl RenderPassBuilder {
             last_z_clamp_viewport: true,
             last_depth_clamp_zero_one: false,
             gfx10: false,
+            gfx10_binning: false,
             gfx10_stencil: [[0; 3]; 2],
             next_depth_htile: None,
             depth_htile_bound: false,
