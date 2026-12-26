@@ -21,8 +21,16 @@ attach() { kenv hw.atrium_rdna2.psp=4 >/dev/null; kenv hw.atrium_rdna2.gmc=${2:-
 detach() { devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; sleep 1; kldunload atrium_gpu_amd_rdna2 2>/dev/null
   dmesg -c >> /root/out/dmesg-all.txt; }
 mkdir -p /root/out; rm -f /root/out/dmesg-all.txt; dmesg -c >> /root/out/dmesg-all.txt
-GATE_N=22 RAN=0 FAILS=0
+GATE_N=24 RAN=0 FAILS=0
 ck() { RAN=$((RAN+1)); if eval "$2"; then echo "gate ok: $1"; else echo "gate FAIL: $1"; FAILS=$((FAILS+1)); fi; }
+# A root-only counter: root on the host reads it; an ordinary user and a jailed root are refused.
+# (Each refusal has its control: the same user, and the same jail, read kern.ostype.)
+rootonly() { sysctl -n dev.atrium_gpu_amd_rdna2.0.$1 >/dev/null 2>&1 || return 1
+  su -m nobody -c "sysctl -n kern.ostype" >/dev/null 2>&1 || return 1
+  jail -c path=/ name=rootonly-c-$1 command=/sbin/sysctl -n kern.ostype >/dev/null 2>&1 || return 1
+  su -m nobody -c "sysctl -n dev.atrium_gpu_amd_rdna2.0.$1" >/dev/null 2>&1 && return 1
+  jail -c path=/ name=rootonly-$1 command=/sbin/sysctl -n dev.atrium_gpu_amd_rdna2.0.$1 >/dev/null 2>&1 && return 1
+  return 0; }
 SKIP=10,11,12,17,18,19,20,21,22,23,24,25,26,27,28
 ct() { n=$1; shift; env SI_SKIP=$SKIP SI_SKIPHANG=1 "$@" timeout ${T:-300} /root/si-client-test > /root/out/$n.txt 2>&1; R=$?
   echo "-- $n: exit $R"; grep -a -E '^(PASS|FAIL|SKIP|INCONCLUSIVE): 9' /root/out/$n.txt; }
@@ -39,7 +47,9 @@ P=0; for i in 1 2 3; do attach 0; ct c9-$i; detach
 ck "1 9c: no case-9 FAIL, the read-only refusal and the EBUSY unbind pass, 3 of 3" '[ $P = 3 ]'
 ck "1 9c ran its copies (the 64 KiB fill and 9 MiB copy)" '[ "$(np "9c copy: a 64 KiB fill and a 9 MiB copy" c9-1)" = 1 ]'
 echo "===== 2. 9d and 9c hang, inject 0x10"
-attach 0x10; ct c9d SI_COPY_BEHIND=1 SI_COPY_HANG=1; CH=$(sysctl -n dev.atrium_gpu_amd_rdna2.0.copy_charges 2>/dev/null); detach
+attach 0x10; ct c9d SI_COPY_BEHIND=1 SI_COPY_HANG=1; CH=$(sysctl -n dev.atrium_gpu_amd_rdna2.0.copy_charges 2>/dev/null)
+RO=0; for n in copy_charges copy_charge_uid copy_uncharged; do rootonly $n && RO=$((RO+1)); done; detach
+ck "2 copy_charges, copy_charge_uid, copy_uncharged: root reads them, nobody and a jailed root are refused (3 of 3)" '[ $RO = 3 ]'
 ck "2 no case-9 FAIL" '[ "$(nf c9d)" = 0 ]'
 ck "2 9d ran (B behind A's hung copy)" '[ "$(np "9d copy behind" c9d)" -ge 1 ]'
 ck "2 9c hang: the hung queue is lost" '[ "$(np "9c copy hang: the hung queue is lost" c9d)" = 1 ]'
@@ -73,7 +83,9 @@ tok() { grep -a -c -E "^GATE $1 $2\$" /root/out/$3.txt; }
 sl() { n=$1; shift; env "$@" timeout 90 /root/si-leftover > /root/out/$n.txt 2>&1; echo "-- $n: exit $?"; grep -a -E '^(FAIL|RESULT|GATE)' /root/out/$n.txt; }
 attach 0x80000 1 1; sl m-plant SI_LEFT_ONLY=plant; detach
 ck "7 the plant is counted, then zeroed" '[ "$(tok plant-count PASS m-plant)" = 1 ] && [ "$(tok plant-zeroed PASS m-plant)" = 1 ]'
-attach 0 1 1; sl m-dummy SI_LEFT_ONLY=dummy; detach
+attach 0 1 1; sl m-dummy SI_LEFT_ONLY=dummy
+RO=0; for n in ih_faults dummy_dirty; do rootonly $n && RO=$((RO+1)); done; detach
+ck "7 ih_faults, dummy_dirty: root reads them, nobody and a jailed root are refused (2 of 2)" '[ $RO = 2 ]'
 ck "7 case 8: the control lands, then B reads none" '[ "$(tok d8-control PASS m-dummy)" = 1 ] && [ "$(tok d8-none PASS m-dummy)" = 1 ]'
 attach 0 1 1; sl m-aperture SI_LEFT_ONLY=aperture SI_AP_ABOVE=1; detach
 ck "7 aperture: both controls, and no target reached" '[ "$(tok ap-control-first PASS m-aperture)" = 1 ] && [ "$(tok ap-control-second PASS m-aperture)" = 1 ] && [ "$(tok ap-reach FAIL m-aperture)" = 0 ] && [ "$(tok ap-reach PASS m-aperture)" = 6 ]'
