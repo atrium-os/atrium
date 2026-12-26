@@ -2768,6 +2768,12 @@ pub fn validate_function_blocks(
 /// this many bytes (zero past the bound buffer).
 pub const UNIFORM_BLOCK_RANGE: u32 = 16384;
 
+/// Uniform blocks one vertex or fragment stage may read on the CPU tiers.
+/// Each takes [`UNIFORM_BLOCK_RANGE`] bytes of the stage's `uniforms`
+/// argument ([`Function::uniform_block_offset`]), and the arm64 backend's
+/// load offsets reach 64 KiB past the argument.
+pub const MAX_STAGE_UNIFORM_BLOCKS: u32 = 3;
+
 /// Bytes of the push-constant block a shader may reach (Vulkan's
 /// `maxPushConstantsSize`, as the ICD advertises it); bounded the same way
 /// as [`UNIFORM_BLOCK_RANGE`].
@@ -2811,6 +2817,31 @@ impl Function {
                     Op::ImageHandle { .. } | Op::ImageHandleIndexed { .. } | Op::Derivative { .. }
                 )
             })
+    }
+
+    /// The uniform blocks a CPU-tier stage reads, as `(set, binding)` in
+    /// ascending order: block `k` of a stage is at
+    /// [`Function::uniform_block_offset`] in that stage's `uniforms`
+    /// argument, and the host lays the bound buffers out in this order.
+    pub fn uniform_block_order(&self) -> Vec<(u32, u32)> {
+        let mut order: Vec<(u32, u32)> = self.ubo_bindings.values().copied().collect();
+        order.sort_unstable();
+        order.dedup();
+        order
+    }
+
+    /// Byte offset, in the stage's `uniforms` argument on the CPU tiers, of
+    /// the uniform block that variable `id` names: the block's place in
+    /// [`Function::uniform_block_order`] times [`UNIFORM_BLOCK_RANGE`], past
+    /// [`FS_UNIFORMS_UBO_BASE`] when that argument is the descriptor table.
+    /// `None` for an id that is not a uniform block variable.
+    pub fn uniform_block_offset(&self, id: u32) -> Option<u32> {
+        let key = self.ubo_bindings.get(&id)?;
+        let slot = self.uniform_block_order().iter().position(|b| b == key)?;
+        let base = if self.fs_uniforms_is_descriptor_table() { FS_UNIFORMS_UBO_BASE } else { 0 };
+        u32::try_from(slot).ok()?
+            .checked_mul(UNIFORM_BLOCK_RANGE)?
+            .checked_add(base)
     }
 
     /// Validate structural, CFG, SSA def-use, and type/lane-bounds invariants.

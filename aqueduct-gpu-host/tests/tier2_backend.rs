@@ -3436,3 +3436,224 @@ fn tier2_registry_caches_only_what_it_holds() {
         assert_eq!(registry.cached_answer_count(), 0, "forget left answers behind");
     }
 }
+
+/// `uniform U { vec4 head; vec4 tail; }` with `tail` at byte 64: the type
+/// of every block in the two-set test.
+fn declare_two_vec4_block(b: &mut rspirv::dr::Builder, v4: u32) -> u32 {
+    use rspirv::dr::Operand;
+    use rspirv::spirv::Decoration;
+    let block = b.type_struct(vec![v4, v4]);
+    b.member_decorate(block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.member_decorate(block, 1, Decoration::Offset, vec![Operand::LiteralBit32(64)]);
+    b.decorate(block, Decoration::Block, vec![]);
+    block
+}
+
+/// A uniform block variable at `(set, binding)`.
+fn uniform_block_var(b: &mut rspirv::dr::Builder, block: u32, set: u32, binding: u32) -> u32 {
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{Decoration, StorageClass};
+    let ptr = b.type_pointer(None, StorageClass::Uniform, block);
+    let var = b.variable(ptr, None, StorageClass::Uniform, None);
+    b.decorate(var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(set)]);
+    b.decorate(var, Decoration::Binding, vec![Operand::LiteralBit32(binding)]);
+    var
+}
+
+/// Vertex shader of the two-set test: a full-screen triangle passing the
+/// flat `vec4(frame.tail.x, joints.tail.y, 0, 0)`, with `frame` at set 0
+/// binding 0 and `joints` at set 2 binding 0.
+fn build_two_set_vs() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let per_vertex = b.type_struct(vec![v4]);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::Position)]);
+    b.member_decorate(per_vertex, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    b.decorate(per_vertex, Decoration::Block, vec![]);
+    let block = declare_two_vec4_block(&mut b, v4);
+    let frame = uniform_block_var(&mut b, block, 0, 0);
+    let joints = uniform_block_var(&mut b, block, 2, 0);
+    let ptr_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_uni_f32 = b.type_pointer(None, StorageClass::Uniform, f32t);
+    let ptr_in_i32 = b.type_pointer(None, StorageClass::Input, i32t);
+    let in_idx = b.variable(ptr_in_i32, None, StorageClass::Input, None);
+    b.decorate(in_idx, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
+    let out = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(out, Decoration::Flat, vec![]);
+    let c0i = b.constant_bit32(i32t, 0);
+    let c1i = b.constant_bit32(i32t, 1);
+    let c2i = b.constant_bit32(i32t, 2);
+    let c4f = b.constant_bit32(f32t, 4.0f32.to_bits());
+    let c1f = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let c0f = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    // Vertex i at (4 (i & 1) - 1, 2 (i & 2) - 1): covers the viewport.
+    let idx = b.load(i32t, None, in_idx, None, vec![]).unwrap();
+    let xi = b.bitwise_and(i32t, None, idx, c1i).unwrap();
+    let yi = b.bitwise_and(i32t, None, idx, c2i).unwrap();
+    let xf = b.convert_s_to_f(f32t, None, xi).unwrap();
+    let yf = b.convert_s_to_f(f32t, None, yi).unwrap();
+    let xs = b.f_mul(f32t, None, xf, c4f).unwrap();
+    let ys = b.f_add(f32t, None, yf, yf).unwrap();
+    let x = b.f_sub(f32t, None, xs, c1f).unwrap();
+    let y = b.f_sub(f32t, None, ys, c1f).unwrap();
+    let pos = b.composite_construct(v4, None, vec![x, y, c0f, c1f]).unwrap();
+    let dst = b.access_chain(ptr_out_v4, None, pv_var, vec![c0i]).unwrap();
+    b.store(dst, pos, None, vec![]).unwrap();
+    let px = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c0i]).unwrap();
+    let fx = b.load(f32t, None, px, None, vec![]).unwrap();
+    let py = b.access_chain(ptr_uni_f32, None, joints, vec![c1i, c1i]).unwrap();
+    let jy = b.load(f32t, None, py, None, vec![]).unwrap();
+    let v = b.composite_construct(v4, None, vec![fx, jy, c0f, c0f]).unwrap();
+    b.store(out, v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_idx, pv_var, out]);
+    b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Fragment shader of the two-set test: `vec4(v.x, v.y, frame.tail.z,
+/// frame.tail.w)` with `frame` at set 0 binding 0; with `table`, it also
+/// adds `dFdx(v.x)` (zero: `v` is flat) to `w`, so its uniforms argument
+/// is the descriptor table.
+fn build_two_set_fs(table: bool) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let block = declare_two_vec4_block(&mut b, v4);
+    let frame = uniform_block_var(&mut b, block, 0, 0);
+    let ptr_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_uni_f32 = b.type_pointer(None, StorageClass::Uniform, f32t);
+    let input = b.variable(ptr_in_v4, None, StorageClass::Input, None);
+    b.decorate(input, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(input, Decoration::Flat, vec![]);
+    let out = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let c1i = b.constant_bit32(i32t, 1);
+    let c2i = b.constant_bit32(i32t, 2);
+    let c3i = b.constant_bit32(i32t, 3);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let v = b.load(v4, None, input, None, vec![]).unwrap();
+    let vx = b.composite_extract(f32t, None, v, vec![0]).unwrap();
+    let vy = b.composite_extract(f32t, None, v, vec![1]).unwrap();
+    let pz = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c2i]).unwrap();
+    let fz = b.load(f32t, None, pz, None, vec![]).unwrap();
+    let pw = b.access_chain(ptr_uni_f32, None, frame, vec![c1i, c3i]).unwrap();
+    let mut fw = b.load(f32t, None, pw, None, vec![]).unwrap();
+    if table {
+        let d = b.d_pdx(f32t, None, vx).unwrap();
+        fw = b.f_add(f32t, None, fw, d).unwrap();
+    }
+    let colour = b.composite_construct(v4, None, vec![vx, vy, fz, fw]).unwrap();
+    b.store(out, colour, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![input, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Uniform blocks are told apart by set as well as binding: a vertex
+/// shader reading set 0 binding 0 and set 2 binding 0 sees each block's
+/// own bytes, and so does a fragment shader reading set 0 binding 0
+/// whether or not its uniforms argument is the descriptor table. Set 2's
+/// buffer is bound at an offset of 256 bytes, which the block starts at.
+#[test]
+fn tier2_backend_uniform_blocks_are_told_apart_by_set() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let tail = |v: [f32; 4]| -> Vec<u8> {
+        let mut bytes = vec![0u8; 80];
+        for (k, f) in v.iter().enumerate() {
+            bytes[64 + k * 4..68 + k * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        bytes
+    };
+    for table in [false, true] {
+        let (_cache, registry) = tier2_registry();
+        let vs_id = registry.register(&build_two_set_vs()).expect("vs");
+        let fs_id = registry.register(&build_two_set_fs(table)).expect("fs");
+        let backend = Tier2Backend::new(registry);
+        let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF601);
+        let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF602);
+        let frame_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF603);
+        let joints_buf = ResourceId::new(IdNamespace::IcdRuntime, 0xF604);
+        backend.image_created(image_id, 8, 8);
+        backend.set_image_format(image_id, R32G32B32A32_SFLOAT);
+        backend.bind_pipeline_vs(pipeline_id, vs_id);
+        backend.bind_pipeline(pipeline_id, fs_id);
+        let frame = tail([1.5, 2.5, 3.5, 4.5]);
+        backend.buffer_created(frame_buf, frame.len() as u64);
+        backend.buffer_write_bytes(frame_buf, 0, &frame).unwrap();
+        let mut joints = vec![0u8; 256];
+        joints.extend_from_slice(&tail([10.0, 20.0, 30.0, 40.0]));
+        backend.buffer_created(joints_buf, joints.len() as u64);
+        backend.buffer_write_bytes(joints_buf, 0, &joints).unwrap();
+
+        // One BindDescriptors a set: {set, 1 write: binding 0,
+        // UNIFORM_BUFFER (6), buffer, image 0, sampler 0, offset, range}.
+        let bind = |set: u32, buf: ResourceId, offset: u64| {
+            let mut d = Vec::new();
+            for w in [set, 1, 0, 6, buf.raw(), 0, 0] {
+                d.extend_from_slice(&w.to_le_bytes());
+            }
+            d.extend_from_slice(&offset.to_le_bytes());
+            d.extend_from_slice(&u64::MAX.to_le_bytes());
+            d
+        };
+        let mut fb = FrameBuilder::new(4096);
+        let mut begin = [0u8; 12];
+        begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+        fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+        fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+        fb.push(FrameOp::BindDescriptors, &bind(0, frame_buf, 0)).unwrap();
+        fb.push(FrameOp::BindDescriptors, &bind(2, joints_buf, 256)).unwrap();
+        fb.push_set_viewport(SetViewportCmd {
+            x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+        }).unwrap();
+        fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+        backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF605), 1, fb.as_bytes());
+
+        assert_eq!(backend.draw_count(), 1, "table {table}: the draw was skipped");
+        let px = backend.read_image_pixels(image_id).unwrap();
+        let want: Vec<u32> = [1.5f32, 20.0, 3.5, 4.5].iter().map(|f| f.to_bits()).collect();
+        for (x, y) in [(0, 0), (5, 3), (7, 7)] {
+            let got: Vec<f32> = texel_words(&px, 16, 8, x, y).into_iter().map(f32::from_bits).collect();
+            assert_eq!(texel_words(&px, 16, 8, x, y), want,
+                "table {table}: colour at ({x},{y}) is {got:?}, want (1.5, 20, 3.5, 4.5)");
+        }
+    }
+}

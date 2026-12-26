@@ -90,6 +90,9 @@ pub struct Tier2Registry {
     /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
     fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
+    /// Per shader id: each graphics stage's uniform blocks in the order
+    /// its code reads them (see [`Tier2Registry::uniform_blocks`]).
+    uniform_blocks_by_id: Mutex<HashMap<Tier2ShaderId, Arc<StageUniformBlocks>>>,
     /// Monotonic id allocator.
     next_id: Mutex<u64>,
 }
@@ -99,6 +102,19 @@ pub struct Tier2Registry {
 /// `maxVertexOutputComponents` and `maxFragmentInputComponents`, 64 each).
 /// The rasterizer's per-vertex capture holds this much.
 pub const MAX_VARYING_BYTES: u32 = 256;
+
+/// Each graphics stage's uniform blocks, in the order its code reads them.
+#[derive(Debug, Default)]
+pub struct StageUniformBlocks(Vec<(atrium_spv_ir::ShaderStage, Vec<(u32, u32)>)>);
+
+fn stage_uniform_blocks(m: &atrium_spv_ir::Module) -> StageUniformBlocks {
+    StageUniformBlocks(m.entry_points.iter()
+        .filter(|e| matches!(e.stage,
+            atrium_spv_ir::ShaderStage::Vertex | atrium_spv_ir::ShaderStage::Fragment))
+        .filter_map(|e| m.functions.get(e.function_index)
+            .map(|f| (e.stage, f.uniform_block_order())))
+        .collect())
+}
 
 /// Bytes a fragment shader's Location inputs reach (offset + size of the
 /// furthest), from its module; 0 for a module with no fragment entry.
@@ -170,6 +186,7 @@ impl Tier2Registry {
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            uniform_blocks_by_id: Mutex::new(HashMap::new()),
             fs_input_bytes_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
         }
@@ -221,6 +238,13 @@ impl Tier2Registry {
             if !fragment && out > MAX_VARYING_BYTES {
                 return Err(LoadError::Unsupported(format!(
                     "vertex outputs of {out} bytes (at most {MAX_VARYING_BYTES})")));
+            }
+            for (stage, blocks) in stage_uniform_blocks(&m).0 {
+                if blocks.len() > atrium_spv_ir::MAX_STAGE_UNIFORM_BLOCKS as usize {
+                    return Err(LoadError::Unsupported(format!(
+                        "{stage:?} stage reads {} uniform blocks (at most {})",
+                        blocks.len(), atrium_spv_ir::MAX_STAGE_UNIFORM_BLOCKS)));
+                }
             }
             let reach = fs_input_reach(&m);
             if reach > MAX_VARYING_BYTES {
@@ -463,6 +487,7 @@ impl Tier2Registry {
             self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         }
     }
 
@@ -477,6 +502,30 @@ impl Tier2Registry {
             + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// The uniform blocks `stage` of shader `id` reads, as `(set, binding)`
+    /// in the order its compiled code places them (block `k` at `k` times
+    /// `UNIFORM_BLOCK_RANGE` in its `uniforms` argument, past the
+    /// descriptor table when it has one), from its own SPIR-V. Empty for an
+    /// unknown id or a stage the module doesn't have.
+    pub fn uniform_blocks(&self, id: Tier2ShaderId, stage: atrium_spv_ir::ShaderStage)
+        -> Vec<(u32, u32)>
+    {
+        let cached = self.uniform_blocks_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        let blocks = match cached {
+            Some(b) => b,
+            None => {
+                let b = Arc::new(self.get_spirv(id)
+                    .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+                    .map(|m| stage_uniform_blocks(&m))
+                    .unwrap_or_default());
+                self.cache_if_held(&self.uniform_blocks_by_id, id, Arc::clone(&b));
+                b
+            }
+        };
+        blocks.0.iter().find(|(s, _)| *s == stage).map(|(_, b)| b.clone()).unwrap_or_default()
     }
 
     /// Caches an answer about `id` only while the registry holds `id`, so

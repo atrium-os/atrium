@@ -711,6 +711,23 @@ block stays at offset 0. A table with more than 64 slots and a uniform
 block bound skips the draw (a warning); a fragment shader reading an image
 binding at or past 1,024 is refused when it is registered.
 
+**Several uniform blocks, told apart by set and binding.** A vertex or
+fragment stage may read up to `MAX_STAGE_UNIFORM_BLOCKS` (3) blocks. Its
+blocks, sorted by `(set, binding)` (`Function::uniform_block_order`), sit
+one `UNIFORM_BLOCK_RANGE` (16 KiB) apart in its `uniforms` argument, from
+offset 0 or from `FS_UNIFORMS_UBO_BASE` beside the table
+(`Function::uniform_block_offset`); all three backends address them there.
+The daemon keeps bound uniform descriptors by `(set, binding)` (binding a
+set replaces only that set's), reads each stage's list from that shader's
+own SPIR-V (`Tier2Registry::uniform_blocks`), and copies each block from
+its descriptor's offset, at most its range and 16 KiB, zeros past that or
+where nothing is bound (a warning). Each stage gets only its own blocks: a
+block only the vertex stage reads is not seen by the fragment stage. A
+module reading more than three blocks in one stage is refused when it is
+registered; the arm64 backend's load offsets reach 64 KiB, so it refuses a
+load past that (three blocks beside the table) by name. Compute shaders
+still read one block at offset 0.
+
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,
 for every access chain into one, the largest byte it can reach (constant
@@ -721,7 +738,7 @@ access chains) and refuses the module if that passes
 indexes an unsized array. The host always passes that many bytes: the
 bound uniform buffer is padded with zeros (or cut) to 16 KiB for vertex
 and fragment shaders alike, the fragment table runs 16 KiB past the
-base, and a pass's push constants are padded to 128 bytes from its
+base for each block, and a pass's push constants are padded to 128 bytes from its
 start.
 
 ## 8. The rasterizer
@@ -768,7 +785,8 @@ past the block (or through a null pointer). A module the registry can't
 translate is refused too, since its bounds can't be read. A Location
 input or output whose type has no varying layout (an array or a struct)
 is refused by the frontend, so no index into one can reach past the
-block.
+block. Open: interface blocks with a Location (`out VsOut { ... } o;`)
+should be flattened into one varying per member rather than refused.
 
 ### 8.2 Performance budget
 
