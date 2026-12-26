@@ -4,8 +4,9 @@
 //!
 //! An RGBA8 image of 4 mips (64x48, and 101x61, whose levels round down and
 //! whose rows the GPU lays out rounded up) with 1 or 2 layers, and on
-//! gfx1036 a tiled one (300x200 and 256x256, one layer: its mips are
-//! SW_64KB_R_X, the smallest in the mip tail, placed by the hardware). Every
+//! gfx1036 a tiled one (300x200 and 256x256, with 1 or 3 layers: its mips
+//! and layers are SW_64KB_R_X, the smallest mips in the mip tail, placed by
+//! the hardware, which XORs the layer into the address). Every
 //! texel of every mip and layer starts with its own value (a buffer copy),
 //! so a texel copied or drawn to the wrong place shows. Then one
 //! pass through a 2D view of mip 1 or 2 of one layer, begun with a render
@@ -13,9 +14,9 @@
 //! render area one texel in from the left and top edges, and in half the
 //! cases a full-screen green triangle drawn after it. Every texel of every
 //! mip and layer is read back: the render area of the view's mip and layer
-//! holds green (drawn) or white, and everything else its own value; 8 tiled
+//! holds green (drawn) or white, and everything else its own value; 16 tiled
 //! draws use mip 0's viewport and scissor, and every other mip must be
-//! untouched. 56 cases,
+//! untouched. 80 cases,
 //! and one pass through views of two different mips, which must fail to
 //! record (one mip per pass) and leave the device up.
 use ash::vk;
@@ -178,7 +179,7 @@ fn main() -> std::process::ExitCode {
 
         let mut cases = Vec::new();
         for (w, h, tiled) in [(64, 48, false), (101, 61, false), (300, 200, true), (256, 256, true)] {
-            for (layers, layer) in if tiled { &[(1, 0)][..] } else { &[(1, 0), (2, 1)][..] } {
+            for (layers, layer) in if tiled { &[(1, 0), (3, 2)][..] } else { &[(1, 0), (2, 1)][..] } {
                 let (layers, layer) = (*layers, *layer);
                 // A tiled image's mip 3 is in the mip tail.
                 for mip in if tiled { &[1, 3][..] } else { &[1, 2][..] } {

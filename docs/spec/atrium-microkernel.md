@@ -469,6 +469,108 @@ away from another. Only the memory manager can reclaim a shared page, and it doe
 through the paging protocol (system spec §4). Cells hold untyped only in a small, fixed
 allowance for their own kernel objects (threads, page tables, reply objects).
 
+### 3.4a Zeroing in bounded steps: a design note (2026-12-26; not reviewed, not built)
+
+Today one `Retype` zeroes everything it makes with the lock held, up to 2 MiB,
+which is the longest hold a program can cause: 0.20 to 0.25 ms under KVM (§8,
+review finding C-T-11). This note replaces that with steps of a fixed size. It
+changes one thing a caller sees: **`Retype` may answer `Preempted`, and the
+caller repeats the same call.**
+
+**The rule.** An untyped object keeps one more number beside its watermark:
+**clean**, with `watermark <= clean`, and every byte from the watermark up to
+clean is zero. It belongs to the untyped object, never to a caller or a thread.
+A `Retype` first makes every check it makes today (rights, the slots, the
+depth, room for the objects and their headers) and refuses as today. Then, with
+`end` the end of the objects it would place:
+
+1. If clean is below `end`, it zeroes from clean upward, at most **one step**
+   (`ZERO_STEP` bytes, proposed 64 KiB) and moves clean.
+2. If clean has reached `end`, it finishes in the same call as it does today:
+   headers written (at most 512 bytes, zeroed there), watermark moved to `end`,
+   capabilities placed.
+3. Otherwise it answers `Preempted`. Nothing else has changed: no object, no
+   header, no capability, no watermark move, no memory tied to anyone.
+
+So a call holds the lock for one step of zeroing plus what a small `Retype`
+costs today, whatever is asked for.
+
+**What the reviewer said it would attack, answered.**
+
+- *Every `Preempted` leaves progress that cannot be undone (CS23).* Each one
+  has moved clean up by a whole step, and nothing moves clean down but the
+  untyped object's own reset (below). The measure is `limit - clean`: it falls
+  by a step with each `Preempted`, so the calls on one untyped object that can
+  answer `Preempted` between two resets are at most its size divided by the
+  step, whoever makes them and in whatever order.
+- *No capability to a partly zeroed object ever exists.* The object is born
+  only when the last byte is zero, in the call that finds it so. Until then
+  there is no object at all, only a number in the untyped object; the model's
+  "was zeroed" mark and its invariant stay as they are.
+- *A `Revoke` or `Delete` of the untyped object in the middle.* There is
+  nothing to join, end or come back to, because the zeroing is no one's: it
+  made no object and holds no thread. A revoke finds what it finds today. A
+  `Retype` on memory under a revoke is refused `RevokeInProgress` at entry, as
+  today, before it zeroes anything (CS27: no call waits for a zeroing).
+- *Two callers on one untyped object.* The clean memory is the untyped
+  object's. Whoever calls next continues from clean, and whoever's call first
+  finds enough takes it; one caller's steps can end up in another's object.
+  Both hold the right to write and the right to revoke on the same memory, so either could have used
+  it all anyway, and a holder that wants its own gives each party a smaller
+  untyped object. No caller can move clean down, so none can make another's
+  zeroing start again; a caller that keeps taking the clean memory in small
+  objects is using the memory up, and the other ends with `NoMemory` after a
+  bounded number of calls.
+- *Bytes per locked step, and DMA.* One step, `ZERO_STEP`, a constant of the
+  ABI; from the measured 2 MiB it should be 6 to 8 microseconds at 64 KiB,
+  and it is measured under KVM before the step closes, with the bare machine's
+  owed as before. Memory between the watermark and the untyped object's end is
+  in no object, so no frame names it, and only a frame can be mapped, for a
+  processor or for a device. Memory comes back below the watermark only by
+  the reset, which already waits until every record of a mapping made from
+  that memory is answered, the IOMMU's included (`held_within`). So nothing
+  can write clean memory but the kernel's own zeroing, from the moment it is
+  zeroed to the moment an object is born there.
+
+**The reset.** When an untyped object's last child goes and its watermark
+returns to zero, clean returns to zero in the same step, by the same function:
+that memory held objects. This is the one place the rule can leak another
+cell's data, a clean left standing over memory that was used, so it is an
+invariant of the model (`watermark <= clean <= the headers' floor`, and a reset
+sets both) and the first planted fault of the tests.
+
+**The gap.** A new object is placed at the next multiple of its size, so there
+can be a gap between the watermark and its start. This note zeroes the gap too,
+because then clean is one number that every request can use and nothing ever
+discards it. The cost is at most the size of the object again (a 2 MiB frame
+after a small object: up to 4 MiB of zeroing, in steps). The other design, a
+clean range that starts at the object, zeroes less but must throw the range
+away when a request of another size comes, and that is exactly the reset by
+another caller the reviewer asked to rule out.
+
+**What is not zeroed stays so.** A smaller untyped object is not zeroed and
+starts with clean equal to its own watermark, zero; the parent's clean is
+moved up to its new watermark if it was below. Device memory is never zeroed
+and has no clean.
+
+**How it is checked.** Model: `clean` on the untyped object, `Retype`
+answering `Preempted`, the invariant above, the measure falling on every
+`Preempted` in the joined model's enumeration. Lockstep: clean compared after
+every step, and the harness reads the kernel's memory: every byte from the
+watermark to clean of every untyped object is zero after every step, and every
+new object's body is zero at birth; walks with two callers on one untyped
+object, with a revoke and with a last child's delete between the steps.
+Planted faults: clean left standing at the reset; a step that moves clean
+without zeroing; an object born one step early; clean moved down by a request
+of another size. Kernel: the root image's library repeats `Retype` on
+`Preempted`, and the test image counts the answers for a 2 MiB frame (32, or
+more with a gap) and measures the longest hold again.
+
+**Open questions for the review.** (1) The gap zeroed, or two numbers. (2)
+`Preempted` to the caller for every step, 32 traps for a 2 MiB frame, or
+several steps in one entry with the lock let go between them (more machinery
+in the lock model; not proposed). (3) 64 KiB.
+
 ### 3.5 Executable memory
 
 - **There is one ExecGrant object**, made at boot. Every right to make memory
@@ -2313,6 +2415,15 @@ both, and it needs no message.
   lends, where the reserve comes off first and the caller's time is lent as
   in step 1. A thread that makes a call of its own while on its reserve keeps
   it through that wait.
+- **A change of time is a new turn.** Whenever the time a thread runs on
+  becomes another SchedContext, the reserve in place of lent time or lent
+  time in place of the reserve, the core that runs it stops running it at
+  once, counts the old time up to that moment, and the thread waits its turn
+  in the queue of the core the new time is on. That holds with a budget and
+  without (review finding C-B-9). So a server that falls back to its reserve
+  runs behind the threads already waiting there, its timed-out caller among
+  them on a single core, and a reserve never keeps a core that only lent
+  time put its thread on.
 - **Never lent.** A reserve is not lent and is not counted as time a receiver
   has when lending is decided. A `Call` by a thread that runs on its reserve,
   meeting a receiver with no time at all, is refused at the meeting with the
@@ -2464,6 +2575,67 @@ rate.
 - **C-L-4** is closed as a kernel finding (reviewed 2026-12-25, of
   2a9e94b7), and C-L-7 with it. What is left is the rule for the server in
   §6.2b, and the cost for a server that does not ask.
+
+#### 6.2d A hint that says "ask now" (as built 2026-12-26; reviewed)
+
+§6.2c left a server to ask at its give-up points, one trap a question. A
+server that asks often pays for it on every request, and one that asks
+seldom works on for callers that have gone. The hint makes "nothing has
+changed" free, so that the question is asked only when it can say something
+new.
+
+- **What it is.** One word of the server thread's message buffer, word 252
+  (the first after those the layout of §6.1.3 names). The kernel adds one
+  to it whenever a Reply object lets a caller go without an answer and the
+  thread that took that caller in its receive is this thread. It wraps. The
+  server reads the word as plain memory, with no trap; when it is not what
+  it was at the last look, the server asks `Reply.Meeting` for the requests
+  it has in hand. The word says "ask now" and nothing more: which request,
+  and whether one has gone at all, is the question's to say.
+- **What the kernel must remember.** A Reply object that holds a caller
+  names the thread that received with it, by object and birth stamp, from
+  the meeting until it lets the caller go. A thread that is gone, or has no
+  message buffer by then, gets no hint.
+- **A write the thread did not ask for.** Until now the kernel writes a
+  thread's buffer only in that thread's own receive or answer. This write
+  comes when a deadline, a cancellation or the caller's end comes, on any
+  core, while the server may be running on another. It is one word, stored
+  under the kernel's lock in a fixed number of steps. The buffer's frame is
+  already counted as written by the kernel for as long as it is a buffer
+  (it cannot be sealed or run), so no rule of §3.5 is touched.
+- **Why it cannot mislead.** Only the kernel and whoever can write the
+  server's own buffer frame can change the word. A wrong value costs the
+  server a needless question or a missed hint, which leaves it where §6.2c
+  alone would: the answer of `Reply.Meeting` stays the authority.
+- **What it tells whom.** The word counts departures of the server's own
+  callers, which `Reply.Lost` already tells it. A server that maps its
+  buffer's frame into another cell shows that cell the count as well; that
+  is the server's choice, as with every word of its buffer.
+- **What it does not do.** It wakes nobody. A server that waits in a call
+  of its own does not look at memory, and hears of a caller's departure
+  only when that call returns; ending such a call early needs the timeout
+  message of §6.2 or a cancellation by the kernel, and is not in this step.
+- **Bound.** C-L-4's bound, "per call cut short, at most the longest stretch
+  of work between two questions", becomes "between two looks at one word",
+  and a look costs a memory read.
+- **Settled in review.** A count, of 64 bits, and the server compares with
+  the value it last saw. A hint for every server, with lent time or its own:
+  the Reply object alone decides. The write goes to a buffer whose thread
+  runs on another core without telling that core; it is one aligned store,
+  so a read is never torn, and the server may see it late: the answer of
+  `Reply.Meeting` is the authority and no ordering is owed.
+- **The buffer is found when the kernel writes** (review finding C-IPC-7).
+  The Reply object remembers the thread, never a frame. A frame remembered
+  from the meeting could be revoked and be another cell's memory by the time
+  the caller leaves. If the thread has another buffer by then the hint goes
+  to that one; with none, or with the thread gone, nothing is written.
+- **The word is the kernel's alone.** No message reaches word 252 and none
+  carries it: a long message ends at word 233.
+- **As built.** In the model, in the kernel proper and in the lockstep
+  harness, which follows the word of every message buffer after every step.
+  No new call and no change in the traps. Tests and planted faults are in
+  the findings register (C-IPC-7). Not built: a root image case; the word is
+  kernel logic with no processor behaviour of its own.
 
 ### 6.3 Notifications
 
@@ -2991,7 +3163,13 @@ way).
    model, where an entry takes no time. In the kernel this is where the time in the
    kernel for another's interrupt is left out (point 2): a step of the model
    since review finding C-B-4 (`JoinStep::Uncount`), bounded by the time since the
-   core last counted.
+   core last counted. A core that waits in a call of its own counts when the call
+   is over, with one exception (review finding C-B-6): if it stops running its
+   thread while it waits (the thread is suspended or loses its time from another
+   core), or if the call itself leaves the thread waiting or stopped with other
+   cores still to answer (C-B-7), it counts there and then and counts for nothing afterwards. The rest of
+   its call is no thread's time, and the SchedContext may belong to another thread
+   by the time the call is over.
 2. *Time without an end is kept* (`Configure` with only "time: yes", as before
    budgets): such a context is never counted and its thread is never taken off its
    core. It is what every test before budgets uses. Whether the ABI keeps it (all

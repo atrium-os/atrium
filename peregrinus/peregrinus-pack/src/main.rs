@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use peregrinus_manifest::{IsolationMode, Mode, Target};
 use peregrinus_pack::{
-    pack_app, pack_runtime, AppPackSpec, RuntimePackSpec, DEFAULT_RUNTIME_ABI,
+    pack_app_linked, pack_runtime, AppPackSpec, RuntimeLink, RuntimePackSpec, DEFAULT_RUNTIME_ABI,
     DEFAULT_RUNTIME_VERSION,
 };
 
@@ -16,7 +16,7 @@ fn usage() {
     eprintln!(
         "Usage:\n  \
          peregrinus-pack runtime --lib <libperegrinus.so.1> --out <dir> [--arch aarch64|amd64] [--version 0.1.0] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]\n  \
-         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]"
+         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--native-lane] [--archive <out.insula>] [--sign <key.pem>]"
     );
 }
 
@@ -94,6 +94,7 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
     let mut guest_source = None;
     let mut guest_image = None;
     let mut runtime_abi = DEFAULT_RUNTIME_ABI.to_owned();
+    let mut link = RuntimeLink::Shared;
     let mut out_dir = None;
     let mut archive_out = None;
     let mut sign_path = None;
@@ -131,6 +132,7 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
             "--guest" => guest_source = it.next().map(PathBuf::from),
             "--guest-image" => guest_image = it.next().cloned(),
             "--abi" => runtime_abi = it.next().ok_or("--abi requires value")?.clone(),
+            "--native-lane" => link = RuntimeLink::SharedNative,
             "--out" => out_dir = it.next().map(PathBuf::from),
             "--archive" => archive_out = it.next().map(PathBuf::from),
             "--sign" => sign_path = it.next().cloned(),
@@ -155,7 +157,7 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
         archive_out,
         signing_key_pem: read_key(sign_path)?,
     };
-    let m = pack_app(&spec).map_err(|e| e.to_string())?;
+    let m = pack_app_linked(&spec, link).map_err(|e| e.to_string())?;
     println!(
         "peregrinus-pack: app {} {}",
         m.app.id,

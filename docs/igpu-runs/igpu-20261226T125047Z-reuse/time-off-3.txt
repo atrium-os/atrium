@@ -1,0 +1,20 @@
+mesh: Ludus's cube (8 shared corners, stride 20, 36 UINT32 indices), the id fetched as R8G8B8A8_UNORM
+depth: D32, cleared to 0.0, GREATER, a wall at 0.0005 drawn first
+ok: fresh buffer 0: 10000 instances of 6 vertices in one draw
+time: 10000 instances of the cube in one draw: median 452.4 us, 447.8 to 464.8 over 10 passes
+time: the grid: median 325.2 us, 324.1 to 335.6 over 10 passes
+ok: one instance of a 33x33 grid of shared corners covers the target
+ok: split: 10000 instances of 6 vertices in four draws by firstInstance
+ok: split: 10000 instances of 3 vertices in four draws by firstInstance
+ok: split: 10000 instances of 24 vertices in four draws by firstInstance
+ok: 10000 instances of the cube in draws of 128
+ok: 10000 instances of the cube at vertexOffset 8
+ok: rewrite of row 6948 alone (52 bytes at 361296)
+ok: rewrite of row 1526 alone (52 bytes at 79352)
+ok: rewrite of row 5607 alone (52 bytes at 291564)
+ok: rewrite of row 329 alone (52 bytes at 17108)
+ok: rewrite of 64 rows, each its own map, then one draw
+ok: the same rows drawn again as 6 vertices, unchanged
+ok: the same rows drawn again as 3 vertices, unchanged
+ok: the same rows drawn again as 24 vertices, unchanged
+PASS: 15 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id

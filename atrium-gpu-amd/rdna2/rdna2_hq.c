@@ -1175,7 +1175,9 @@ gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 /*
  * The graphics queue: one at a time. A new owner waits up to
  * RDNA2_GQ_WAIT_MS for the last one to stop (a process that probed the
- * device and is still exiting), then gets EBUSY. The KIQ and the
+ * device and is still exiting), then gets EUSERS: another client holds
+ * it, which is not the EBUSY of a ban or of a queue owing a GPU reset
+ * (gq_bad), so a client waits out only those. The KIQ and the
  * clear-state page are made on first use and kept until detach.
  */
 #define	RDNA2_GQ_WAIT_MS	3000
@@ -1191,9 +1193,10 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 	    waited < RDNA2_GQ_WAIT_MS; waited += 20)
 		(void)mtx_sleep(&sc->gq_owner, &sc->hq_mtx, 0, "rdna2gq",
 		    MAX(1, hz / 50));
-	if (sc->gq_owner != NULL || sc->gq_bad) {
+	if (sc->gq_bad || sc->gq_owner != NULL) {
+		err = sc->gq_bad ? EBUSY : EUSERS;
 		mtx_unlock(&sc->hq_mtx);
-		return (EBUSY);
+		return (err);
 	}
 	sc->gq_owner = q;
 	mtx_unlock(&sc->hq_mtx);

@@ -510,6 +510,13 @@ impl<M: Mem> Kernel<M> {
             }
             Waiting::Answering(reply) => {
                 reply.set_held(&mut self.mem, None)?;
+                // Let go with no answer (an answer has cleared the
+                // name first): the thread that took this caller is
+                // given the hint to ask.
+                if let Some(taker) = reply.taker(&self.mem)? {
+                    reply.set_taker(&mut self.mem, None)?;
+                    self.hint(taker)?;
+                }
                 // The time it lent comes back with it.
                 self.unlend(reply, Some(t))?;
             }
@@ -1304,7 +1311,7 @@ impl<M: Mem> Kernel<M> {
         receiver.set_message(&mut self.mem, message)?;
         self.give_up(caller)?;
         caller.set_message(&mut self.mem, None)?;
-        self.held_for_answer(caller, reply, root, &into, accept)?;
+        self.held_for_answer((caller, receiver), reply, root, &into, accept)?;
         // A receiver with no time of its own runs on the caller's
         // (kernel spec §6.2).
         self.lend(caller, receiver, reply)?;
@@ -1314,12 +1321,46 @@ impl<M: Mem> Kernel<M> {
         Ok(Progress::Done)
     }
 
+    /// The hint that says "ask now" (kernel spec §6.2d): one more in
+    /// the hint word of the message buffer the thread has now. The
+    /// buffer is found now, through the thread's own slot: a frame
+    /// remembered from the meeting may be another cell's memory by
+    /// this time (review finding C-IPC-7). A thread that is gone, or
+    /// another object at its address, or a thread with no buffer,
+    /// gets no hint. One store of one word.
+    fn hint(&mut self, (at, born): (u64, u64)) -> Result<(), Fault> {
+        let Some(t) = Header::lookup(&self.mem, self.keys, at, born)? else {
+            return Ok(());
+        };
+        if t.kind(&self.mem)? != ObjectType::Thread {
+            return Ok(());
+        }
+        let Some(frame) = self.thread_buffer(t)? else {
+            return Ok(());
+        };
+        let word = frame
+            .body(&self.mem)?
+            .word(u64::from(columen_abi::buffer::HINT))
+            .ok_or(Fault::Corrupt(frame.at()))?;
+        let n = self.mem.load(word)?;
+        self.mem.store(word, n.wrapping_add(1))
+    }
+
+    /// The thread that took the caller a Reply object holds. For
+    /// checkers.
+    ///
+    /// # Errors
+    /// As [`Header::taker`].
+    pub fn taker_of(&self, reply: Header) -> Result<Option<(u64, u64)>, Fault> {
+        reply.taker(&self.mem)
+    }
+
     /// The caller's message is delivered: the Reply object holds it
     /// until the answer, and it keeps where the answer's capabilities
     /// go.
     fn held_for_answer(
         &mut self,
-        caller: Header,
+        (caller, receiver): (Header, Header),
         reply: Header,
         root: Header,
         into: &[Option<SlotAddr>; MAX_MESSAGE_CAPS],
@@ -1327,6 +1368,9 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<(), Stop> {
         reply.set_held(&mut self.mem, Some(caller))?;
         reply.count_one(&mut self.mem, false)?;
+        // Who took it, for the hint if it leaves unanswered.
+        let taker = self.stamped(receiver)?;
+        reply.set_taker(&mut self.mem, Some(taker))?;
         caller.set_wait(&mut self.mem, Some(Waiting::Answering(reply)))?;
         self.set_names(
             caller,
@@ -1457,7 +1501,8 @@ impl<M: Mem> Kernel<M> {
                     receiver.set_message(&mut self.mem, message)?;
                     let fault = self.fault_wait(caller)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
-                    self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
+                    let met = (caller, receiver);
+                    self.held_for_answer(met, held, theirs, &names.into, names.accept)?;
                     self.lend(caller, receiver, held)?;
                     self.set_fault_wait(caller, fault)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
@@ -1621,6 +1666,8 @@ impl<M: Mem> Kernel<M> {
         if let (Ok(_), Some(server), false) = (answer, from, fault) {
             self.copy_words(server, caller, beyond)?;
         }
+        // Answered: no hint is owed for this caller.
+        held.set_taker(&mut self.mem, None)?;
         self.leave(caller, Waiting::Answering(held))?;
         held.count_one(&mut self.mem, true)?;
         caller.set_answer(&mut self.mem, (!fault).then_some(answer))?;

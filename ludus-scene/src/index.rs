@@ -23,9 +23,10 @@
 //!            u8 body, u8 shape, shape centre 3×f32, shape half extents 3×f32 }
 //! ```
 //!
-//! Format 2 is written for a scene with a skin, and is format 1 with two
-//! additions: the skins stand between the materials and the models, and
-//! each model ends with the skin it is drawn under.
+//! Format 2 is written for a scene with a skin, and is format 1 with
+//! three additions: the skins and the clips that move them stand between
+//! the materials and the models, and each model ends with the skin it is
+//! drawn under.
 //!
 //! ```text
 //! u32 skins
@@ -33,6 +34,8 @@
 //!           joints × { u8 name length, name, u32 parent or NONE,
 //!                      translation 3×f32, rotation 4×f32, scale 3×f32,
 //!                      inverse bind 12×f32 (three rows of four) } }
+//! u32 clips
+//! clips × { u8 name length, name, u32 skin, 32-byte hash }
 //! models × { as in format 1, then u32 skin or NONE }
 //! ```
 //!
@@ -52,6 +55,10 @@ pub const MAX_ENTRIES: u32 = 65_536;
 pub const MAX_NAME: usize = 64;
 const FLAG_CAMERA: u32 = 1;
 const FLAG_SUN: u32 = 2;
+/// After the models: `u32 looks`, then each look as `u32 material`, its
+/// stage's hash and sixteen numbers. A reader from before looks refuses
+/// the flag.
+const FLAG_LOOKS: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Body {
@@ -95,6 +102,17 @@ pub struct Model {
     pub skin: Option<u32>,
 }
 
+/// A material drawn by a surface stage of the title's own: the stage's
+/// SPIR-V by its hash (`fresco_3d::admit_stage` says what the worker
+/// takes), and the sixteen numbers it reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// An index into [`Index::materials`]; no two looks name the same.
+    pub material: u32,
+    pub stage: [u8; 32],
+    pub own: [f32; 16],
+}
+
 /// One joint of a skin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
@@ -110,6 +128,15 @@ pub struct Joint {
     /// Three rows that take a position of the mesh into the joint's own
     /// space as the mesh was bound to it.
     pub inverse_bind: [[f32; 4]; 3],
+}
+
+/// An animation of one skin: a cooked clip (`crate::clip`) by its hash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipRef {
+    pub name: String,
+    /// An index into [`Index::skins`].
+    pub skin: u32,
+    pub hash: [u8; 32],
 }
 
 /// A skeleton and how a mesh is bound to it. A vertex's joint numbers count
@@ -146,7 +173,10 @@ pub struct Index {
     pub textures: Vec<[u8; 32]>,
     pub materials: Vec<Material>,
     pub skins: Vec<Skin>,
+    pub clips: Vec<ClipRef>,
     pub models: Vec<Model>,
+    /// The materials a stage of the title's own draws.
+    pub looks: Vec<Look>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -216,7 +246,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -262,7 +292,9 @@ impl Index {
             textures: Vec::new(),
             materials: Vec::new(),
             skins: Vec::new(),
+            clips: Vec::new(),
             models: Vec::new(),
+            looks: Vec::new(),
         };
         for _ in 0..geometries {
             out.geometries.push(r.hash()?);
@@ -314,6 +346,23 @@ impl Index {
                 skin.joints.push(Joint { name: name.to_owned(), parent, translation, rotation, scale, inverse_bind });
             }
             out.skins.push(skin);
+        }
+        let clips = if format == FORMAT_SKINS { r.count()? } else { 0 };
+        // A clip is at least 37 bytes.
+        if usize::try_from(clips).map_or(true, |n| n.saturating_mul(37) > r.0.len()) {
+            return Err("index is cut short");
+        }
+        for _ in 0..clips {
+            let len = usize::from(r.u8()?);
+            if len > MAX_NAME {
+                return Err("clip name is too long");
+            }
+            let name = std::str::from_utf8(r.take(len)?).map_err(|_| "clip name is not text")?;
+            let skin = r.u32()?;
+            if skin >= skins {
+                return Err("clip names a skin the index lacks");
+            }
+            out.clips.push(ClipRef { name: name.to_owned(), skin, hash: r.hash()? });
         }
         for _ in 0..models {
             let len = usize::from(r.u8()?);
@@ -368,6 +417,22 @@ impl Index {
                 skin,
             });
         }
+        if flags & FLAG_LOOKS != 0 {
+            let looks = r.u32()?;
+            if looks == 0 || looks > materials {
+                return Err("index holds looks for materials it lacks");
+            }
+            for _ in 0..looks {
+                let look = Look { material: r.u32()?, stage: r.hash()?, own: r.floats()? };
+                if look.material >= materials || out.looks.iter().any(|l| l.material == look.material) {
+                    return Err("a look names a material the index lacks, or one that has a look");
+                }
+                out.looks.push(look);
+            }
+            if out.models.iter().any(|m| m.skin.is_some() && out.looks.iter().any(|l| l.material == m.material)) {
+                return Err("a model under a skin has no look");
+            }
+        }
         if !r.0.is_empty() {
             return Err("index has bytes left over");
         }
@@ -386,13 +451,15 @@ impl Index {
         };
         out.extend_from_slice(MAGIC);
         // A scene without a skin is written as it always was.
-        let skinned = !self.skins.is_empty() || self.models.iter().any(|m| m.skin.is_some());
+        let skinned =
+            !self.skins.is_empty() || !self.clips.is_empty() || self.models.iter().any(|m| m.skin.is_some());
         out.extend_from_slice(&if skinned { FORMAT_SKINS } else { FORMAT }.to_le_bytes());
         for n in [self.geometries.len(), self.textures.len(), self.materials.len(), self.models.len()] {
             out.extend_from_slice(&count(n)?.to_le_bytes());
         }
         let flags = if self.camera.is_some() { FLAG_CAMERA } else { 0 }
-            | if self.sun.is_some() { FLAG_SUN } else { 0 };
+            | if self.sun.is_some() { FLAG_SUN } else { 0 }
+            | if self.looks.is_empty() { 0 } else { FLAG_LOOKS };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -435,6 +502,16 @@ impl Index {
                 }
             }
         }
+        if skinned {
+            out.extend_from_slice(&count(self.clips.len())?.to_le_bytes());
+        }
+        for clip in &self.clips {
+            let len = u8::try_from(clip.name.len()).map_err(|_| "clip name is too long")?;
+            out.push(len);
+            out.extend_from_slice(clip.name.as_bytes());
+            out.extend_from_slice(&clip.skin.to_le_bytes());
+            out.extend_from_slice(&clip.hash);
+        }
         for m in &self.models {
             let len = u8::try_from(m.name.len()).map_err(|_| "model name is too long")?;
             out.push(len);
@@ -459,6 +536,14 @@ impl Index {
             floats(&mut out, &half);
             if skinned {
                 out.extend_from_slice(&m.skin.unwrap_or(NONE).to_le_bytes());
+            }
+        }
+        if !self.looks.is_empty() {
+            out.extend_from_slice(&count(self.looks.len())?.to_le_bytes());
+            for look in &self.looks {
+                out.extend_from_slice(&look.material.to_le_bytes());
+                out.extend_from_slice(&look.stage);
+                floats(&mut out, &look.own);
             }
         }
         Self::decode(&out)?;
@@ -487,6 +572,8 @@ mod tests {
                 Material { base_colour: [0.8, 0.1, 0.1], texture: None },
             ],
             skins: Vec::new(),
+            clips: Vec::new(),
+            looks: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -537,6 +624,7 @@ mod tests {
             inverse_bind: [[1., 0., 0., 0.], [0., 1., 0., -1.], [0., 0., 1., 0.]],
         };
         index.skins.push(Skin { joints: vec![joint("upper", None), joint("lower", Some(0))] });
+        index.clips.push(ClipRef { name: "wave".into(), skin: 0, hash: [9; 32] });
         index.models[2].skin = Some(0);
         index
     }
@@ -572,6 +660,15 @@ mod tests {
         assert_eq!(refused(&|i| i.skins[0].joints[0].rotation = [0.; 4]), "joint placement is out of range");
         assert_eq!(refused(&|i| i.skins[0].joints[1].inverse_bind[2][3] = f32::INFINITY), "index holds a number out of range");
         assert_eq!(refused(&|i| i.skins[0].joints[0].name = "n".repeat(65)), "joint name is too long");
+        assert_eq!(refused(&|i| i.clips[0].skin = 1), "clip names a skin the index lacks");
+        assert_eq!(refused(&|i| i.clips[0].name = "n".repeat(65)), "clip name is too long");
+        assert_eq!(
+            refused(&|i| {
+                i.skins.clear();
+                i.models[2].skin = None;
+            }),
+            "clip names a skin the index lacks"
+        );
 
         // A count of skins far above what the bytes could hold allocates
         // nothing: the skins begin after the materials.
@@ -580,6 +677,45 @@ mod tests {
         let mut greedy = bytes.clone();
         greedy[at..at + 4].copy_from_slice(&MAX_SKINS.to_le_bytes());
         assert_eq!(Index::decode(&greedy), Err("index holds too many skins"));
+    }
+
+    #[test]
+    fn a_look_is_kept_for_a_material_the_index_has_once_and_never_under_a_skin() {
+        let look = Look { material: 1, stage: [7; 32], own: std::array::from_fn(|i| i as f32) };
+        let mut index = sample();
+        let plain = index.encode().unwrap();
+        index.looks.push(look);
+        let bytes = index.encode().unwrap();
+        assert_eq!(Index::decode(&bytes).unwrap(), index);
+        // The look is all that was added, at the end, under its flag.
+        assert_eq!(bytes.len(), plain.len() + 4 + 4 + 32 + 64);
+        for len in plain.len()..bytes.len() {
+            assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut unflagged = bytes.clone();
+        unflagged[28] &= !4;
+        assert_eq!(Index::decode(&unflagged), Err("index has bytes left over"));
+        let mut flagged = plain.clone();
+        flagged[28] |= 4;
+        assert_eq!(Index::decode(&flagged), Err("index is cut short"));
+
+        let refused = |change: &dyn Fn(&mut Index)| {
+            let mut index = sample();
+            index.looks.push(look);
+            change(&mut index);
+            index.encode().unwrap_err()
+        };
+        const LACKS: &str = "a look names a material the index lacks, or one that has a look";
+        assert_eq!(refused(&|i| i.looks[0].material = 2), LACKS);
+        assert_eq!(refused(&|i| i.looks.push(Look { stage: [8; 32], ..i.looks[0] })), LACKS);
+        assert_eq!(refused(&|i| i.looks[0].own[15] = f32::INFINITY), "index holds a number out of range");
+        assert_eq!(
+            refused(&|i| {
+                i.looks.push(Look { material: 0, ..i.looks[0] });
+                i.looks.push(Look { material: 1, ..i.looks[0] });
+            }),
+            "index holds looks for materials it lacks"
+        );
     }
 
     #[test]

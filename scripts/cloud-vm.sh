@@ -476,7 +476,10 @@ disposable_cleanup() {
 
 case "${1:-}" in
     setup) setup ;;
-    up)    mkdir -p "$VMDIR"; boot; wait_ssh ;;
+    up)    mkdir -p "$VMDIR"; boot; wait_ssh
+           # A cloud guest is thrown away with its container. Gates that change a guest's trust
+           # configuration (scripts/peregrinus-window-vm-check.sh) refuse to run without this.
+           VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" 'touch /etc/atrium-disposable-guest' >/dev/null 2>&1 || true ;;
     down)  "$ROOT/scripts/vssh" 'sync; shutdown -p now' >/dev/null 2>&1 || true
            t0=$(date +%s)
            if [ -f "$VMDIR/vaahana.pid" ]; then

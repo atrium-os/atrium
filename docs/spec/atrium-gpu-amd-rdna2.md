@@ -1059,8 +1059,12 @@ KIQ. Logs:
 `rdna2_hq` (`gfx`), in slot `RDNA2_HQ_GFX_SLOT` (32) past the 32 compute
 slots, so it shares submit, fence, wait, report and stop with compute
 queues. `rdna2_hq_create_gfx` maps the KIQ and the clear-state page
-once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`;
-`EBUSY` for a second). `gq_program` does the whole bring-up above and
+once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`).
+A second client gets `EUSERS` after the 3 s wait below, not `EBUSY`:
+`EBUSY` means a ban or a queue owing a GPU reset (`gq_bad`), which the
+executor waits out for up to 70 s, while a held queue would not end in
+that time, so the executor fails at once and says another client holds
+the graphics queue. `gq_program` does the whole bring-up above and
 waits for the CP to read the preamble before the queue is handed out.
 Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
 VMID's waves and a reset unmap. Reset after a fault kills the waves, then
@@ -1192,8 +1196,8 @@ backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus the
 A new graphics-queue owner waits up to 3 s for the previous one to
 stop before `EBUSY`, because Ludus probes the device from one process
 and renders from the next while the first is still exiting. Two
-clients drawing at once still get `EBUSY` (there is one graphics
-queue). The host now logs every refused checked mutation
+clients drawing at once still cannot (there is one graphics queue;
+the second gets `EUSERS`). The host now logs every refused checked mutation
 (`refused op ...`), since the client sees only "initialization
 failed". This run reached `atrium-vk-icd` through `vkshim.c`, a
 bring-up `libvulkan.so.1` that forwards to the ICD; the Khronos-loader
@@ -1586,6 +1590,58 @@ radv's time at every point, 64² with 16384 triangles included (2013 vs
 Each half alone gains nothing: RB+ needs both a 16-bit export and a
 tiled target, and with them the SX's blend bypass is worth another 1.5x.
 What remains is about binning (radv's own `nobinning` costs 8%).
+Primitive batch binning is on by default (branch `rdna2-binning`;
+`ATRIUM_RDNA2_BINNING=0` turns it off): `PA_SC_BINNER_CNTL_0` 0x19fc00a0,
+radv's word in its gfx1036 capture (binning allowed, 128x64 bins, one
+context and one persistent state a bin, so no batch breaks on state
+changes), and `PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT` 84 with `MAX_PRIM_PER_BATCH` 1023.
+The CNTL_1 word is Mesa's formula, not the capture (it is preamble state
+the capture does not hold): `ac_gpu_info.c` gives 256 parameter-cache
+lines for `CHIP_RAPHAEL_MENDOCINO` and `pbb_max_alloc_count` = lines / 3
+= 85 on GFX10+, and `ac_cmdbuf.c` writes that less one below GFX11. radv's `radv_gfx10_compute_bin_size` gives 128x64 for
+every single-sample target on gfx1036 (one RB: its tag budgets stay under
+that floor), so the word does not depend on the attachments. A 4x pass would
+take the disabled word (4x passes are refused on gfx1036 for now, and
+radv's table picks smaller bins there, unchecked). Pixel shaders run wave64 where the compiler finds them straight-line and
+free of wave-size-dependent ops (`is_wave64_safe`, the same test as GFX12),
+with `ATRIUM_RDNA2_PS_WAVE64=1` (radv runs every gfx1036 pixel shader
+wave64 by default; ours stays wave32 by default, see the timings below): `PS_W32_EN`
+clear, `SPI_SHADER_PGM_RSRC1_PS.VGPRS` in granules of 4, `S_WQM_B64` on
+entry, and the gfx10 `V_INTERP_P1/P2` inputs unchanged. Compute and vertex
+shaders stay wave32. The executor logs its first eight wave64 pixel
+shaders (`gfx1036 pixel shader ...: wave64`). Ludus's scene shader has
+control flow, so it stays wave32. Timed in `igpu-20261226T085310Z-wave64`
+(3 alternated runs an arm): W3 512² 2034 to 2022 µs (0.6%), 2048² 0.15%;
+Ludus's shadow and scene passes 1079 to 1123 and 1369 to 1409 µs (ranges
+overlap), frames identical. A pass with both wave sizes is exact
+(`loader_graphics_mixed_waves`; the executor logs such passes). More Ludus
+runs decide the default. A pipeline barrier
+inside a pass (a subpass self-dependency) emits `BREAK_BATCH`,
+`PS_PARTIAL_FLUSH` and an L0/L1 invalidate on gfx1036, so a draw that
+reads what an earlier draw's pixel shader stored sees it in every bin
+(`loader_graphics_pass_barrier`). When the barrier's source stages hold
+the fragment tests or the colour output, the DB (and its HTILE lines) and
+the CB are written back first (`DB_CACHE_FLUSH_AND_INV`,
+`FLUSH_AND_INV_DB_META`, `CACHE_FLUSH_AND_INV_EVENT`) and the acquire is
+`acquire_all`, as at the end of a pass; no example reads an attachment
+inside its own pass yet (no input-attachment example exists). The
+write-back is enough for every attachment gfx1036 has today, so nothing is
+expanded or refused there: colour has no DCC or CMASK, and its clears (the
+fast RB clear's triangle, the DMA fill, the rect fill) write real texels;
+a depth image with HTILE is TC-compatible, and the only descriptor that can
+read it is a sampled one carrying `COMPRESSION_EN` and the HTILE address
+(the descriptor builder refuses any other use, and such an image has no
+storage or transfer usage), so the texture unit reads compressed and
+fast-cleared tiles as depth. That mid-pass depth read is argued, not
+run: `htile_sample` proves only a read after the pass ends, and a
+mid-pass sampled-depth case is to come with an example that can do it.
+A broad barrier (`ALL_COMMANDS`,
+`MEMORY_READ`) that reads no attachment only costs the extra write-back. Indirect
+draws are refused on gfx1036, so no indirect argument can follow a
+fragment store there; when they come, the in-pass acquire has to reach
+the PFP. Before this the in-pass barrier emitted nothing on either
+generation; GFX12 still emits nothing there, which needs its own change
+and an R9700 run.
 Committed now: FP16 colour exports on gfx1036 (`EXP COMPR`, two VGPRs of
 `V_CVT_PKRTZ_F16_F32` pairs, EN 0xf; `ATRIUM_RDNA2_FP16_EXPORT=0` turns
 them off), `FP16_ABGR`/`SX_PS_DOWNCONVERT`/`SX_BLEND_OPT_EPSILON` and
@@ -1611,7 +1667,7 @@ the MSAA work implements it. No example or Ludus shader uses it.
 #### Tiled colour images on gfx1036
 
 A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
-render targets) when it is single-sample 2D, one layer (any number of mips), above
+render targets) when it is single-sample 2D (any number of mips and layers), above
 64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
 colour attachment or transient, and its client marked it
 `ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
@@ -1619,8 +1675,37 @@ for an optimal-tiling image that is not a swapchain image and whose memory
 requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
 so a client that does not know the bit, a linear-tiling image and a
 presented image all stay linear. Storage and input-attachment images stay
-linear until they are checked tiled; layered colour images stay linear
-(the array and cube examples cover them). Depth stays `SW_64KB_Z_X`.
+linear until they are checked tiled. Depth stays `SW_64KB_Z_X`.
+
+Every layer of a tiled image is a whole mip chain, one after another
+(`one_layer_bytes` is the chain, the image `array_layers` of them; addrlib
+gives that slice and total on 1900 sizes with 2 to 2048 layers). The
+swizzle XORs the slice index into the address (addrlib's
+`ComputeSurfaceAddrFromCoord` for slice `s` differs from slice 0's plus
+`s` slices for about half the texels), so a layer is never reached by
+moving the address: each texel stays inside its own slice's bytes (a
+uniform fill of one layer is a fill of those bytes), but every view of a
+layer is the image's base with the layer named, as radv makes them.
+`DirectTarget::layer_view` gives that for the copy, readback and clear
+kernels and the blit (a 2D-array descriptor from `BASE_ARRAY` to the last
+layer, read by the kernel's 2D access); a sampled view names its layers
+the same way (a cube from any layer: `BASE_ARRAY` counts layers); a
+colour target into layer `l` is the image's base with
+`CB_COLOR*_VIEW.SLICE_START`/`SLICE_MAX` `l` and
+`CB_COLOR*_ATTRIB3.MIP0_DEPTH` the last layer, as
+`ac_init_gfx10_cb_surface` sets them (`SLICE_MAX` is that layer too: the
+driver offers no geometry shaders or `shaderOutputLayer`, so no shader picks
+another, and a multiview pass draws each view's layer apart). `ClearColorImage` of a layered tiled
+image clears each subresource through its own view. A resolve into one is
+refused (gfx1036 has no MSAA). Depth layers (`SW_64KB_Z_X`) stay separate
+surfaces reached by moving the VA, which holds because nothing names a
+depth slice (the DB draws slice 0 of the layer's address, the depth
+descriptor refuses layers) and each layer is whole 64 KiB blocks (a debug
+assertion at image create); layered depth views must move depth to named
+layers too. `loader_tiled_layers_sample` samples every
+layer and mip through 2D, 2D-array and cube views after an upload,
+subresource clears and draws into a layer's mip; `loader_mip_render` draws
+into mips of layer 2 of 3.
 
 A tiled image's mips are laid out as addrlib does on gfx1036
 (`aqueduct_gpu::tiling::gfx10_colour_mip_chain`, which the driver sizes the
@@ -1654,6 +1739,11 @@ footprint whose swizzle does not fit its kind and generation, replacing the
 old "tiled means depth" refusal. A tiled image cannot be shared
 (`share_surface_token` refuses it by name), and gfx1036 colour images get no
 DCC. `ATRIUM_RDNA2_TILED_COLOR=0` keeps every colour image linear, for A/B.
+When colour DCC or CMASK lands on gfx1036, `FLUSH_AND_INV_CB_META` joins
+the in-pass barrier's attachment write-back (see binning, below) and the
+end of a pass, and a fast clear that lives only in that metadata has to be
+expanded, or the read refused, before a later draw reads the image in the
+same pass.
 
 Checked on the iGPU (`igpu-20261225T140056Z`): `loader_graphics_tiled_colour`
 uploads a distinct value into every texel of 300x200 R32_UINT and
@@ -1878,6 +1968,11 @@ them written back over its own data. The kernel keeps clients apart:
 - `kenv hw.atrium_rdna2.inject=0x40` (`RDNA2_INJECT_NO_CACHE`, set at boot,
   root-only) drops all of this and withholds `FEAT_CACHE_ISOLATED`. It is
   the negative control for `tests/si_cache.c`.
+- `kenv hw.atrium_rdna2.inject=0x80` (`RDNA2_INJECT_VM_UC`, read at attach,
+  root-only) maps every client page MTYPE UC instead of NC, so GL2 keeps
+  none of them. It is a diagnostic, to tell a stale GL2 line from other
+  faults. UC made the depth test non-deterministic on gfx1036, so depth
+  results under it say nothing.
 
 `FEAT_CACHE_ISOLATED` means that the kernel does amdgpu's cache upkeep
 (the per-IB acquire, a write-back and invalidate before freed pages are
@@ -1969,7 +2064,12 @@ then one line saying the rest go unreported.
   one sample, one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
   attachment, plus at most sampled, transient and input attachment, so no
   transfer, storage or host access ever reads or writes the texels behind
-  the DB's back.
+  the DB's back. That mask also leaves out
+  `ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` (0x80000; the ICD sends the full
+  usage word), as radv does: a draw that samples the depth it is writing
+  races inside the draw, which no barrier can fix. The ICD offers
+  `VK_EXT_attachment_feedback_loop_layout`, so the mask must keep leaving
+  that bit out.
 - **Where it lives.** The HTILE is in its own BO (`DirectTarget::htile`), so
   an image aliasing the memory can only leave it stale, which Vulkan already
   calls undefined. It starts with every word expanded (`0xfffc000f`), so the
@@ -2073,3 +2173,104 @@ then one line saying the rest go unreported.
   depth fault. A jailed executor gets no environment from the broker, so
   the switch doesn't reach it there; if bisecting a shipped system needs
   that, it can become a broker option.
+
+### Vertex reuse (2026-12-26)
+
+With `VGT_REUSE_OFF` 0, gfx1036 indexed draws of a mesh with shared
+corners lose instances: some instances are drawn with another instance's
+attributes. The first case found was Ludus's crate, 8 corners and 36
+UINT32 indices drawn 10,000 times. It loses 1 to 57 of them a draw, mostly
+in runs of three, in places that move from run to run (run
+`igpu-20261226T123316Z-cube`).
+
+- The rows the GPU copies in the same submit match the host's, so the row
+  data reaches the GPU intact.
+- The loss is not depth, HTILE, HiZ, early Z, binning, tiling, the GL2
+  cache, direct map or FP16 exports: the example and Ludus fail with each
+  of those off (runs `-rows`, `-htile`).
+- Quads (4 shared corners), single triangles and 24-vertex meshes without
+  shared corners do not show it.
+- `VGT_REUSE_OFF` 1 fixes it, and so does `GE_CNTL.BREAK_WAVE_AT_EOI` for
+  the cube example. Ludus's 10,000-crate test needs reuse off.
+- One draw per instance still loses pixels with reuse on, so reuse also
+  misleads across draws, not only across instances.
+
+radv runs gfx1036 NGG with reuse on. Our GE_CNTL, VGT_GS_ONCHIP_CNTL,
+GE_MAX_OUTPUT_PER_SUBGROUP, PA_CL_NGG_CNTL and the shader's count handling
+match radv and ACO:
+
+- GS_ALLOC_REQ comes from wave 0 with gs_tg_info's totals;
+- the export guards come from merged_wave_info bits 7:0 and 15:8;
+- the primitive is exported from v0 unchanged.
+
+Run `igpu-20261226T125047Z-reuse` tried the two settings where we differ
+from radv. Neither fixes reuse:
+
+- `PRIMGEN_PASSTHRU_NO_MSG` with no GS_ALLOC_REQ (radv's way on Navi23
+  and later);
+- `VGT_VERTEX_REUSE_BLOCK_CNTL` at 0, at 30, or unwritten after
+  CLEAR_STATE. We write 14; radv leaves it at the clear-state value on
+  gfx10. We keep writing 14.
+
+The same run found:
+
+- one instance of a 33x33 grid (1,089 shared corners, 2,048 triangles) is
+  right with reuse on, so the fault is not count handling;
+- with reuse on, one draw per instance is still wrong. Reuse goes wrong
+  when the instance changes and the index does not, between instances in a
+  draw or between draws.
+
+So the RDNA2 command builder sets `VGT_REUSE_OFF` 1 for every pipeline.
+It costs about 1% on the grid, where reuse can help: medians of 325.2 to
+325.4 µs with reuse off, 321.9 to 324.0 with it on. With it off, Ludus's
+probe matches llvmpipe and Ludus's batch tests pass.
+
+Open: why reuse is wrong here, which no radv setting explains. The
+reviewer's guess is that reuse keys on the index and the GE's own
+instance id, and carries across a draw boundary or an instance step the GE
+does not see. Two arms for a later run, both with reuse on:
+
+1. `EVENT_WRITE VGT_FLUSH` between draws. If one draw per instance then
+   passes, reuse carries across draws.
+2. instanceCount = first + count, with the shader skipping instances
+   below first. If multi-instance draws then pass, the GE does not see
+   the instance step.
+
+`loader_graphics_instance_rows` with `INSTANCE_ROWS_LUDUS=1` is the test.
+It includes the grid pass, and `INSTANCE_ROWS_TIME=n` prints GPU times.
+
+#### Diagnostic switches (gfx1036 executor)
+
+All off by default. Each one is an environment variable of the unjailed
+executor.
+
+| Switch | Effect |
+|---|---|
+| `ATRIUM_RDNA2_REUSE_ON=1` | Vertex reuse back on (`VGT_REUSE_OFF` 0), to reproduce the fault |
+| `ATRIUM_RDNA2_GE_EOI=1` | `GE_CNTL.BREAK_WAVE_AT_EOI` |
+| `ATRIUM_RDNA2_VS_W32=1` | `VGT_SHADER_STAGES_EN.VS_W32_EN`, as radv sets it |
+| `ATRIUM_RDNA2_DB_OVERRIDE=<u32>` | `DB_RENDER_OVERRIDE` (0x2a forces HiZ and HiS off) |
+| `ATRIUM_RDNA2_LATE_Z=1` | Late Z: `DB_SHADER_CONTROL.Z_ORDER` 0 |
+| `ATRIUM_RDNA2_HTILE=0` | No HTILE on depth targets |
+| `ATRIUM_RDNA2_BINNING=0` | No primitive binning |
+| `ATRIUM_RDNA2_TILED_COLOR=0` | Linear colour targets |
+| `ATRIUM_RDNA2_FP16_EXPORT=0` | 32-bit colour exports |
+| Module `hw.atrium_rdna2.inject` 0x80 | Client pages mapped MTYPE UC (root only) |
+
+### Leftovers between clients (2026-12-26)
+
+**Until the cleaner and one owner per account are in, two apps on the
+iGPU can read each other's leftovers.** `si_leftover`
+(`atrium-gpu-amd/tests/si_leftover.c`, branch `rdna2-shared-gq`) found that
+nothing clears LDS or the VGPRs and SGPRs between VMIDs on gfx1036. A
+shader reads what another client's shader left, whether the two ran one
+after the other on compute or on the graphics queue, or at the same time on
+compute ([run](../igpu-runs/igpu-20261226T133637Z-leftover/leftover.txt);
+the numbers are in the HANDOFF row). frescod composites on the CPU by
+default (`render_backend.rs`), so window pixels are exposed only with
+`FRESCOD_RENDERER=gpu`, which is not safe with apps on the iGPU until this lands; app to app is exposed today. The fix
+([design note](../design/rdna2-shared-gfx-queue.md) §0): a cleaner shader
+that clears all LDS of the WGP, every VGPR and SGPR, at each change of
+account, and one account owning the device at a time (the graphics ring
+and every MEC queue). The R9700 needs `si_leftover` to pass before minted
+apps are allowed there.

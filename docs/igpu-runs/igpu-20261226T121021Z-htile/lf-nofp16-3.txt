@@ -1,0 +1,30 @@
+
+running 2 tests
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... adapter: atrium-vk-icd (amd:4150)
+a batch of 576 disagrees: 455 px see another object, 108 the same one at another depth (worst 0.0159 of it); in x 234..=809 y 117..=677; 37 pairs of (seen, wanted), the most: [(135, (0, 522)), (101, (0, 523)), (90, (0, 521)), (84, (545, 521)), (48, (520, 520)), (38, (392, 392))]
+FAILED
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 1411 px see another object, 147 the same one at another depth (worst 0.0040 of it); in x 216..=904 y 67..=719; 345 pairs of (seen, wanted), the most: [(18, (0, 1013)), (17, (0, 2815)), (17, (0, 1023)), (16, (0, 1641)), (16, (0, 1024)), (16, (0, 767))]
+FAILED
+
+failures:
+
+---- a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one stdout ----
+a batch of 576: 565 rows in view, 563 px disagree (0.0611%), 921145 compared, 71611 unlit, 3636 differ (0.395%)
+
+thread 'a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one' (100396) panicked at tests/reference.rs:878:5:
+563 pixels disagree
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them stdout ----
+10,000 crates: 9668 in view, 1558 px disagree (0.1691%), frame ms 104.6 100.8 101.5 (render and readback, not a product number)
+
+thread 'ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them' (100402) panicked at tests/reference.rs:962:5:
+1558 pixels disagree
+
+
+failures:
+    a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
+    ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.44s
+

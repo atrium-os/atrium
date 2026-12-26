@@ -61,6 +61,8 @@ use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
+mod stand;
+
 /// The most entries one step of a call, or a call that is not made in
 /// steps, adds to its record: a message gives away three mapped
 /// capabilities. Counted by the lockstep run, not argued (review
@@ -287,6 +289,9 @@ pub(crate) struct Run {
     pub(crate) thread: (u64, u64),
     pub(crate) space: (u64, u64),
     pub(crate) root: (u64, u64),
+    /// The SchedContext the thread was bound to when the core took
+    /// it.
+    pub(crate) sched: Option<(u64, u64)>,
 }
 
 /// A core's record, for whoever checks the kernel from outside.
@@ -1064,13 +1069,18 @@ impl<M: Mem> Kernel<M> {
             thread,
             space: self.pair(block, cb::RUN_SPACE)?.ok_or(corrupt)?,
             root: self.pair(block, cb::RUN_ROOT)?.ok_or(corrupt)?,
+            sched: self.pair(block, cb::RUN_SCHED)?,
         }))
     }
 
-    pub(crate) fn set_run(&mut self, block: Phys, run: Option<Run>) -> Result<(), Fault> {
-        self.set_pair(block, cb::RUN_THREAD, run.map(|r| r.thread))?;
-        self.set_pair(block, cb::RUN_SPACE, run.map(|r| r.space))?;
-        self.set_pair(block, cb::RUN_ROOT, run.map(|r| r.root))
+    /// The core runs this thread from now on. There is no way to
+    /// say "none" here: a core stops running a thread in
+    /// [`Kernel::stand_down`] alone.
+    pub(crate) fn set_run(&mut self, block: Phys, run: Run) -> Result<(), Fault> {
+        self.set_pair(block, cb::RUN_THREAD, Some(run.thread))?;
+        self.set_pair(block, cb::RUN_SPACE, Some(run.space))?;
+        self.set_pair(block, cb::RUN_ROOT, Some(run.root))?;
+        self.set_pair(block, cb::RUN_SCHED, run.sched)
     }
 
     pub(crate) fn registers_of(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
@@ -1107,6 +1117,15 @@ impl<M: Mem> Kernel<M> {
         Ok(named.then_some(h))
     }
 
+    /// The SchedContext the thread is bound to, by header and birth
+    /// stamp.
+    pub(crate) fn bound_to(&self, t: Header) -> Result<Option<(u64, u64)>, Fault> {
+        match t.sched(&self.mem, self.keys)? {
+            Some(s) => Ok(Some(self.stamped(s)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Whether the thread can still run where the core runs it: the
     /// same thread object, able to run, with a capability to that
     /// address space, whose top table is still the one the core
@@ -1127,6 +1146,16 @@ impl<M: Mem> Kernel<M> {
         // to the core like a stop, so that it counts and sets its
         // timer by them (review finding C-T-5).
         if self.queues() && self.counted(t)? != self.count_of(core, self.block(core)?)? {
+            return Ok(false);
+        }
+        // And its time is the SchedContext the core took it with,
+        // budget or none: a thread whose time became another (lent
+        // time taken back from a server that goes on with its
+        // reserve, or lent to one that ran on its reserve) goes
+        // through a take, on the core that time is on (review
+        // finding C-B-9). The same SchedContext put on another core
+        // by its owner is no stop (C-S1-2).
+        if self.queues() && self.bound_to(t)? != r.sched {
             return Ok(false);
         }
         match s.top(&self.mem, self.keys)? {
@@ -1251,9 +1280,7 @@ impl<M: Mem> Kernel<M> {
         let block = self.block(core)?;
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(core, r)? {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
             }
         }
         Ok(())
@@ -1298,9 +1325,7 @@ impl<M: Mem> Kernel<M> {
                 || self.names(block, What::Space, r.space.0, r.space.1)?
                 || self.names(block, What::Table, r.root.0, r.root.1)?
             {
-                self.set_run(mine, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
             }
         }
         // Not from a core that waits in a call of its own, while the
@@ -1366,8 +1391,9 @@ impl<M: Mem> Kernel<M> {
             thread: me,
             space: self.stamped(space)?,
             root: self.stamped(root)?,
+            sched: self.bound_to(thread)?,
         };
-        self.set_run(block, Some(run))?;
+        self.set_run(block, run)?;
         // Lenders' deadlines follow the thread that has their time.
         if let Some(s) = thread.sched(&self.mem, self.keys)? {
             self.lenders_follow(s, core)?;
@@ -1402,11 +1428,9 @@ impl<M: Mem> Kernel<M> {
         let Some(r) = self.run_of(block)? else {
             return Ok(false);
         };
-        self.set_run(block, None)?;
-        hw.load_root(&self.mem, core, None);
         // To the tail of its queue; the head runs, which may be the
         // same thread.
-        self.left_core(r.thread)?;
+        self.stand_down(core, hw, r)?;
         self.settle(Some(core), hw)?;
         Ok(true)
     }
@@ -1651,9 +1675,7 @@ impl<M: Mem> Kernel<M> {
         // is what it was asked to do (review finding C41-1).
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(core, r)? {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
                 return Ok(Ran::Stopped);
             }
         }
@@ -1680,15 +1702,17 @@ impl<M: Mem> Kernel<M> {
         // record; registers of a thread that is gone are dropped.
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(core, r)? {
-                self.set_run(block, None)?;
-                hw.load_root(&self.mem, core, None);
-                self.left_core(r.thread)?;
+                self.stand_down(core, hw, r)?;
             } else if let Some(t) = self.thread_named(r.thread.0, r.thread.1)? {
-                // It runs on, and may have had time lent to it in
-                // this call (a server that answered and met its next
-                // caller): no core takes it, so the lenders' deadlines
-                // follow here, as when a core takes a thread (review
-                // finding C-L-14).
+                // It runs on. Where a core was handed its thread
+                // (no queues), it may have had time lent to it in
+                // this call and no core takes it: the lenders'
+                // deadlines follow here (review finding C-L-14).
+                // With queues such a thread has left the core above
+                // (its SchedContext is another, C-B-9) and the take
+                // moves them, so this finds nothing to move there.
+                // It is not dead code: direct dispatch reaches it,
+                // and the model's `LenderElsewhere` tells its loss.
                 if let Some(s) = t.sched(&self.mem, self.keys)? {
                     self.lenders_follow(s, core)?;
                 }

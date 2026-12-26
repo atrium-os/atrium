@@ -1425,6 +1425,17 @@ sockopts = [
     "270:11",       # NETLINK_EXT_ACK (ifconfig, route)
 ]
 
+# A Windows program under Vaahana's native runtime (peregrinus.md §10.11):
+# the app class plus systrap(2), with which the runtime seals an allow table
+# so that a system call instruction in the program's own code traps
+# (hospes.md §13 R1). The call can only take system calls away from its
+# caller, so any signed manifest may ask for the class and no consent is
+# needed. No fork: one launch is one process (a class that forks is
+# peregrinus.md §10.11, not shipped yet).
+[sysfil.profiles.windows]
+include  = ["app"]
+syscalls = ["systrap"]
+
 # The shell and what it runs. rfork: posix_spawn(3) is rfork(RFSPAWN)
 # (cc runs its compiler and linker that way; M0 gate).
 [sysfil.profiles.terminal]
@@ -1489,3 +1500,4 @@ renderer = 2
 share-server = 2
 terminal = 2
 usb-driver = 2
+windows = 2

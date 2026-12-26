@@ -9,7 +9,7 @@ use std::sync::Arc;
 use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams, Texture};
 
 use crate::device::{
-    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
+    Blend, BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
     TargetId, JOINT_BYTES, ROW_BYTES, TextureId,
 };
 
@@ -27,10 +27,16 @@ pub struct Shaders<'a> {
     /// joints; its fragment stage is the scene's own.
     pub scene_skin_vertex: &'a [u32],
     pub shadow_skin_vertex: &'a [u32],
+    /// A particle's two stages, and the two of the pass that shows a frame
+    /// particles were blended into.
+    pub particle_vertex: &'a [u32],
+    pub particle_fragment: &'a [u32],
+    pub show_vertex: &'a [u32],
+    pub show_fragment: &'a [u32],
 }
 
-/// The eight stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 8]);
+/// The twelve stages as `shaders/build.sh` leaves them in a directory.
+pub struct ShaderFiles([Vec<u32>; 12]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
@@ -45,8 +51,12 @@ impl ShaderFiles {
             "shadow.rows.vert.spv",
             "scene.skin.vert.spv",
             "shadow.skin.vert.spv",
+            "particle.vert.spv",
+            "particle.frag.spv",
+            "show.vert.spv",
+            "show.frag.spv",
         ];
-        let mut words: [Vec<u32>; 8] = Default::default();
+        let mut words: [Vec<u32>; 12] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
             let path = dir.join(name);
             let bytes = std::fs::read(&path)
@@ -60,7 +70,7 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment] =
             &self.0;
         Shaders {
             scene_vertex,
@@ -71,6 +81,10 @@ impl ShaderFiles {
             shadow_rows_vertex,
             scene_skin_vertex,
             shadow_skin_vertex,
+            particle_vertex,
+            particle_fragment,
+            show_vertex,
+            show_fragment,
         }
     }
 }
@@ -87,6 +101,24 @@ const SKINNED_STRIDE: u32 = 28;
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
 const SHADOW_CONSTANTS: u32 = 64;
+/// A particle draw's constants: see `Draw` in `shaders/particle.vert`.
+/// Surface stages a renderer keeps a pipeline for.
+const MAX_STAGE_PIPELINES: usize = 64;
+const PARTICLE_CONSTANTS: u32 = 80;
+
+/// What drawing particles needs of the device, made when a scene first
+/// has an emitter: a device that cannot blend still draws every scene
+/// without one.
+struct Sprays {
+    add: PipelineId,
+    over: PipelineId,
+    /// `None` on a device that cannot sample its colour target: frames
+    /// with particles can then be read back for a check and not shown.
+    show: Option<PipelineId>,
+    /// A square of side one facing +z, and one triangle over the screen.
+    square: (BufferId, BufferId),
+    screen: (BufferId, BufferId),
+}
 /// How many shadow texels to step along the normal before the lookup, and
 /// how many texels nearer the sun a texel may be without casting a shadow.
 const SHADOW_BIAS_TEXELS: f64 = 1.5;
@@ -179,11 +211,27 @@ pub struct Renderer<D: Device> {
     batches: HashMap<u32, HeldRows>,
     /// Joints on the device, by their pose's node.
     poses: HashMap<u32, HeldRows>,
+    /// The four stages particles are drawn and shown by.
+    spray_stages: [Vec<u32>; 4],
+    /// The plain scene vertex stage, which every surface stage is drawn
+    /// with, and the pipeline of each surface stage drawn so far, by the
+    /// stage's content hash.
+    scene_vertex: Vec<u32>,
+    staged: HashMap<[u8; 32], PipelineId>,
+    /// The own numbers of each placement a stage draws, on the device, by
+    /// the placement's number.
+    owned: HashMap<u32, HeldRows>,
+    sprays: Option<Sprays>,
+    /// Particles on the device, a row each, by their emitter's node: as
+    /// many rows as the emitter's ceiling, the live ones first.
+    sprayed: HashMap<u32, HeldRows>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
     frame: u64,
     readback: Readback,
+    /// Frames shown without their particles: see [`Renderer::unshown`].
+    unshown: u64,
     /// For a measurement: frames in a block, and how long each `render`
     /// took in microseconds, by what it read back (check, then shown).
     compare: Option<(u64, [Vec<u64>; 2])>,
@@ -617,6 +665,9 @@ impl<D: Device> Renderer<D> {
             draw_constants: DRAW_CONSTANTS,
             rows: false,
             skin: None,
+            blend: None,
+            own: false,
+            show: false,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
@@ -626,6 +677,9 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
             skin: None,
+            blend: None,
+            own: false,
+            show: false,
         })?;
         let rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.scene_rows_vertex,
@@ -635,6 +689,9 @@ impl<D: Device> Renderer<D> {
             draw_constants: DRAW_CONSTANTS,
             rows: true,
             skin: None,
+            blend: None,
+            own: false,
+            show: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_rows_vertex,
@@ -644,6 +701,9 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: true,
             skin: None,
+            blend: None,
+            own: false,
+            show: false,
         })?;
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.scene_skin_vertex,
@@ -653,6 +713,9 @@ impl<D: Device> Renderer<D> {
             draw_constants: DRAW_CONSTANTS,
             rows: false,
             skin: Some(VERTEX_STRIDE),
+            blend: None,
+            own: false,
+            show: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_skin_vertex,
@@ -662,6 +725,9 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
             skin: Some(VERTEX_STRIDE),
+            blend: None,
+            own: false,
+            show: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
@@ -674,6 +740,17 @@ impl<D: Device> Renderer<D> {
             shadow_skin_pipeline,
             batches: HashMap::new(),
             poses: HashMap::new(),
+            scene_vertex: shaders.scene_vertex.to_vec(),
+            staged: HashMap::new(),
+            owned: HashMap::new(),
+            spray_stages: [
+                shaders.particle_vertex.to_vec(),
+                shaders.particle_fragment.to_vec(),
+                shaders.show_vertex.to_vec(),
+                shaders.show_fragment.to_vec(),
+            ],
+            sprays: None,
+            sprayed: HashMap::new(),
             shadow,
             shadow_side,
             shadow_drawn: false,
@@ -686,6 +763,7 @@ impl<D: Device> Renderer<D> {
             textures: HashMap::new(),
             frame: 0,
             readback: Readback::Check,
+            unshown: 0,
             compare: None,
         })
     }
@@ -742,6 +820,183 @@ impl<D: Device> Renderer<D> {
         self.device.parts()
     }
 
+    /// How many frames had particles and were shown without them: a device
+    /// that cannot sample its colour target cannot show what was blended
+    /// into it, so a frame read back as shown is the scene's without its
+    /// particles there. A frame read back for a check has them.
+    pub fn unshown(&self) -> u64 {
+        self.unshown
+    }
+
+    /// The pipeline that draws with a game's surface stage, made when the
+    /// stage is first drawn. A device that will not take the stage refuses
+    /// here, and the frame with it.
+    fn stage(&mut self, stage: &fresco_3d::Stage) -> Result<PipelineId> {
+        if let Some(pipeline) = self.staged.get(&stage.asset) {
+            return Ok(*pipeline);
+        }
+        if self.staged.len() >= MAX_STAGE_PIPELINES {
+            return Err(Error::Invalid("more surface stages than a renderer keeps"));
+        }
+        let pipeline = self.device.create_pipeline(&PipelineDesc {
+            vertex: &self.scene_vertex,
+            fragment: Some(&stage.words),
+            vertex_stride: VERTEX_STRIDE,
+            uv_offset: Some(12),
+            draw_constants: DRAW_CONSTANTS,
+            rows: false,
+            skin: None,
+            blend: None,
+            own: true,
+            show: false,
+        })?;
+        self.staged.insert(stage.asset, pipeline);
+        Ok(pipeline)
+    }
+
+    /// The pipelines and meshes particles are drawn with, made once.
+    fn sprays(&mut self) -> Result<&Sprays> {
+        if self.sprays.is_none() {
+            let [vertex, fragment, show_vertex, show_fragment] = &self.spray_stages;
+            let device = &mut self.device;
+            let mut blending = |blend| {
+                device.create_pipeline(&PipelineDesc {
+                    vertex,
+                    fragment: Some(fragment),
+                    vertex_stride: VERTEX_STRIDE,
+                    uv_offset: Some(12),
+                    draw_constants: PARTICLE_CONSTANTS,
+                    rows: true,
+                    skin: None,
+                    blend: Some(blend),
+                    own: false,
+                    show: false,
+                })
+            };
+            let (add, over) = (blending(Blend::Add)?, blending(Blend::Over)?);
+            let show = match device.create_pipeline(&PipelineDesc {
+                vertex: show_vertex,
+                fragment: Some(show_fragment),
+                vertex_stride: VERTEX_STRIDE,
+                uv_offset: Some(12),
+                draw_constants: 0,
+                rows: false,
+                skin: None,
+                blend: None,
+                own: false,
+                show: true,
+            }) {
+                Ok(show) => Some(show),
+                Err(Error::Unsupported(_)) => None,
+                Err(e) => return Err(e),
+            };
+            let mut mesh = |positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]| -> Result<(BufferId, BufferId)> {
+                Ok((
+                    device.create_buffer(BufferUse::Vertex, &vertices(positions, uvs, &[]))?,
+                    device.create_buffer(BufferUse::Index, &bytes_of(indices.iter().map(|i| i.to_le_bytes())))?,
+                ))
+            };
+            // The square's texture runs from its top left as the eye sees it.
+            let square = mesh(
+                &[[-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0.5, 0.5, 0.], [-0.5, 0.5, 0.]],
+                &[[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+                &[0, 1, 2, 0, 2, 3],
+            )?;
+            let screen =
+                mesh(&[[-1., -1., 0.], [3., -1., 0.], [-1., 3., 0.]], &[[0., 0.], [2., 0.], [0., 2.]], &[0, 1, 2])?;
+            self.sprays = Some(Sprays { add, over, show, square, screen });
+        }
+        self.sprays.as_ref().ok_or(Error::Invalid("particles"))
+    }
+
+    /// The draws of the scene's particles, each emitter's as one, in the
+    /// scene's order; their rows are put on the device, relative to the eye.
+    fn spray(&mut self, snapshot: &Snapshot, clip: &[[f64; 4]; 4], uploaded: &mut u64) -> Result<Vec<Draw>> {
+        let mut draws = Vec::new();
+        if snapshot.emitters.is_empty() {
+            return Ok(draws);
+        }
+        if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+            self.unshown = self.unshown.saturating_add(1);
+            return Ok(draws);
+        }
+        let (add, over, square) = {
+            let sprays = self.sprays()?;
+            (sprays.add, sprays.over, sprays.square)
+        };
+        let eye = snapshot.camera.origin;
+        let (right, up, _) = fresco_3d::facing(&snapshot.camera);
+        let from_eye: Rows = std::array::from_fn(|k| std::array::from_fn(|c| match c {
+            3 => f64::from(eye[k]),
+            c if c == k => 1.,
+            _ => 0.,
+        }));
+        let drawn = fresco_3d::sprayed(snapshot.emitters.iter().map(|e| &e.params), &snapshot.camera);
+        for (emitter, particles) in snapshot.emitters.iter().zip(drawn) {
+            let ceiling = emitter.params.ceiling as usize;
+            let count = u32::try_from(particles.len().min(ceiling)).map_err(|_| Error::Invalid("particles"))?;
+            if count == 0 {
+                continue;
+            }
+            // Always the ceiling's rows, so that the buffer is made once.
+            let mut bytes = Vec::with_capacity(ceiling * ROW_BYTES as usize);
+            for p in particles.iter().take(ceiling) {
+                for k in 0..3 {
+                    let centre = (f64::from(p.centre[k]) - f64::from(eye[k])) as f32;
+                    for x in [right[k] * p.size, up[k] * p.size, 0., centre] {
+                        bytes.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                bytes.extend_from_slice(&p.tint);
+            }
+            bytes.resize(ceiling * ROW_BYTES as usize, 0);
+            let (buffer, _) = hold(
+                &mut self.device,
+                &mut self.sprayed,
+                BufferUse::Rows,
+                ROW_BYTES as usize,
+                emitter.node,
+                bytes,
+                self.frame,
+                uploaded,
+            )?;
+            let texture = match &emitter.texture {
+                None => None,
+                Some(texture) => Some(self.texture(texture, uploaded)?),
+            };
+            let mut constants = Vec::with_capacity(PARTICLE_CONSTANTS as usize);
+            matrix(clip, &from_eye, &mut constants);
+            for x in [if emitter.params.soft { 1f32 } else { 0. }, 0., 0., 0.] {
+                constants.extend_from_slice(&x.to_le_bytes());
+            }
+            draws.push(Draw {
+                vertices: square.0,
+                indices: square.1,
+                index_count: 6,
+                constants,
+                texture,
+                pipeline: Some(if emitter.params.blend == fresco_3d::BLEND_OVER { over } else { add }),
+                rows: Some(crate::device::Rows { buffer, first: 0, count }),
+                joints: None,
+                own: None,
+            });
+        }
+        Ok(draws)
+    }
+
+    /// The device's copy of a scene's texture, made when first seen.
+    fn texture(&mut self, texture: &Arc<Texture>, uploaded: &mut u64) -> Result<TextureId> {
+        let key = Arc::as_ptr(texture) as usize;
+        if !self.textures.contains_key(&key) {
+            *uploaded += texture.rgba.len() as u64;
+            let id = self.device.create_texture(texture.width, texture.height, &texture.rgba)?;
+            self.textures.insert(key, (texture.clone(), id, 0));
+        }
+        let entry = self.textures.get_mut(&key).ok_or(Error::Invalid("texture"))?;
+        entry.2 = self.frame;
+        Ok(entry.1)
+    }
+
     /// Put a batch's rows on the device, sending only what changed, and
     /// give its unit, the last one, their buffer.
     fn hold_rows(&mut self, node: u32, bytes: Vec<u8>, units: &mut [Unit], uploaded: &mut u64) -> Result<()> {
@@ -773,6 +1028,11 @@ impl<D: Device> Renderer<D> {
 
     pub fn device(&self) -> &D {
         &self.device
+    }
+    /// For the probe test of `tests/reference.rs` only.
+    #[doc(hidden)]
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
@@ -907,21 +1167,7 @@ impl<D: Device> Renderer<D> {
                 ));
                 textured.push(match &placement.texture {
                     None => None,
-                    Some(texture) => {
-                        let key = Arc::as_ptr(texture) as usize;
-                        if !self.textures.contains_key(&key) {
-                            uploaded += texture.rgba.len() as u64;
-                            let id = self.device.create_texture(
-                                texture.width,
-                                texture.height,
-                                &texture.rgba,
-                            )?;
-                            self.textures.insert(key, (texture.clone(), id, 0));
-                        }
-                        let entry = self.textures.get_mut(&key).ok_or(Error::Invalid("texture"))?;
-                        entry.2 = self.frame;
-                        Some(entry.1)
-                    }
+                    Some(texture) => Some(self.texture(texture, &mut uploaded)?),
                 });
             }
 
@@ -987,6 +1233,7 @@ impl<D: Device> Renderer<D> {
                                 },
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
+                                own: None,
                             }
                         })
                         .collect(),
@@ -1015,6 +1262,7 @@ impl<D: Device> Renderer<D> {
                         clear: [0.; 4],
                         frame_constants: &[],
                         draws: &draws,
+                        show: None,
                     })?;
                     self.shadow_holds = reads;
                     self.shadow_drawn = true;
@@ -1029,6 +1277,24 @@ impl<D: Device> Renderer<D> {
                 // its first row's number and the device adds the row's.
                 let id = u32::try_from(unit.first + 1).map_err(|_| Error::Invalid("placements"))?;
                 let rows = if unit.rows.is_some() { &IDENTITY } else { rows };
+                // A placement a game's stage draws: the stage's pipeline,
+                // and the numbers it reads as its own.
+                let staged = unit
+                    .first
+                    .checked_sub(snapshot.surfaces.len())
+                    .and_then(|i| snapshot.geometry.get(i))
+                    .and_then(|placed| placed.stage.as_ref());
+                let staged = match staged {
+                    Some(staged) => {
+                        let pipeline = self.stage(&staged.stage)?;
+                        let bytes: Vec<u8> = staged.own.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let size = bytes.len();
+                        let (own, _) =
+                            hold(&mut self.device, &mut self.owned, BufferUse::Own, size, id, bytes, self.frame, &mut uploaded)?;
+                        Some((pipeline, own))
+                    }
+                    None => None,
+                };
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
@@ -1038,18 +1304,42 @@ impl<D: Device> Renderer<D> {
                     pipeline: match (unit.rows, unit.joints) {
                         (Some(_), _) => Some(self.rows_pipeline),
                         (None, Some(_)) => Some(self.skin_pipeline),
-                        (None, None) => None,
+                        (None, None) => staged.map(|(pipeline, _)| pipeline),
                     },
                     rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                     joints: unit.joints.map(|(buffer, _)| buffer),
+                    own: staged.map(|(_, own)| own),
                 });
             }
+            // Particles after everything opaque. A frame they were blended
+            // into is shown by the show pass.
+            let sprayed = self.spray(snapshot, &clip, &mut uploaded)?;
+            let show = match (&self.sprays, sprayed.is_empty(), self.readback) {
+                (Some(sprays), false, Readback::Shown) => {
+                    let pipeline =
+                        sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
+                    Some(Draw {
+                        vertices: sprays.screen.0,
+                        indices: sprays.screen.1,
+                        index_count: 3,
+                        constants: Vec::new(),
+                        texture: None,
+                        pipeline: Some(pipeline),
+                        rows: None,
+                        joints: None,
+                        own: None,
+                    })
+                }
+                _ => None,
+            };
+            draws.extend(sprayed);
             self.device.render(&Pass {
                 pipeline: self.pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
                 frame_constants: &frame_constants(snapshot, view.as_ref()),
                 draws: &draws,
+                show: show.as_ref(),
             })
         })();
         for buffer in transient {
@@ -1074,6 +1364,20 @@ impl<D: Device> Renderer<D> {
             keep
         });
         self.batches.retain(|_, rows| {
+            let keep = rows.frame == frame;
+            if !keep {
+                device.destroy_buffer(rows.buffer);
+            }
+            keep
+        });
+        self.owned.retain(|_, own| {
+            let keep = own.frame == frame;
+            if !keep {
+                device.destroy_buffer(own.buffer);
+            }
+            keep
+        });
+        self.sprayed.retain(|_, rows| {
             let keep = rows.frame == frame;
             if !keep {
                 device.destroy_buffer(rows.buffer);
@@ -1174,6 +1478,115 @@ mod tests {
         }
     }
 
+    /// A device that draws nothing and cannot sample its colour target:
+    /// it notes how many draws each pass had and whether it showed. A
+    /// frame's scene pass is its last.
+    #[derive(Default)]
+    struct Unsampled {
+        passes: Vec<(usize, bool)>,
+        made: u32,
+    }
+    impl Device for Unsampled {
+        fn name(&self) -> String {
+            "unsampled".into()
+        }
+        fn extent(&self) -> (u32, u32) {
+            (2, 2)
+        }
+        fn create_buffer(&mut self, _: BufferUse, _: &[u8]) -> Result<BufferId> {
+            self.made += 1;
+            Ok(BufferId(self.made))
+        }
+        fn destroy_buffer(&mut self, _: BufferId) {}
+        fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId> {
+            if desc.show {
+                return Err(Error::Unsupported("sampling the colour target"));
+            }
+            self.made += 1;
+            Ok(PipelineId(self.made))
+        }
+        fn create_texture(&mut self, _: u32, _: u32, _: &[u8]) -> Result<TextureId> {
+            self.made += 1;
+            Ok(TextureId(self.made))
+        }
+        fn destroy_texture(&mut self, _: TextureId) {}
+        fn create_shadow_target(&mut self, _: u32) -> Result<TargetId> {
+            Ok(TargetId(1))
+        }
+        fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
+            self.passes.push((pass.draws.len(), pass.show.is_some()));
+            Ok(())
+        }
+        fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
+            Ok(vec![[0.; 4]; 4])
+        }
+        fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>> {
+            Ok(vec![[0; 2]; 4])
+        }
+    }
+
+    #[test]
+    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
+        let shaders = Shaders {
+            scene_vertex: &[],
+            scene_fragment: &[],
+            shadow_vertex: &[],
+            scene_rows_vertex: &[],
+            scene_rows_fragment: &[],
+            shadow_rows_vertex: &[],
+            scene_skin_vertex: &[],
+            shadow_skin_vertex: &[],
+            particle_vertex: &[],
+            particle_fragment: &[],
+            show_vertex: &[],
+            show_fragment: &[],
+        };
+        let snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: Vec::new(),
+            camera: PhysicalCameraParams {
+                origin: [0., 0., 3.],
+                lower_left: [-1., -1., 2.],
+                horizontal: [2., 0., 0.],
+                vertical: [0., 2., 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.5; 3] },
+            sun: None,
+            emitters: vec![fresco_3d::Emitter {
+                node: 7,
+                params: fresco_3d::EmitterParams {
+                    origin: [0.; 3],
+                    age: 0.5,
+                    rate: 4.0,
+                    lifetime: 1.0,
+                    direction: [0., 1., 0.],
+                    spread: 0.0,
+                    speed: [0.1; 2],
+                    gravity: [0.; 3],
+                    size: [0.2; 2],
+                    colour: [[1.; 4]; 2],
+                    texture: 0,
+                    blend: fresco_3d::BLEND_ADD,
+                    soft: false,
+                    seed: 1,
+                    ceiling: 4,
+                },
+                texture: None,
+            }],
+        };
+        let mut renderer = Renderer::new(Unsampled::default(), &shaders, 1024).unwrap();
+        // Read back for a check, the particles are drawn: one emitter, one draw.
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(1, false)), 0));
+        // Read back as shown, the frame is the scene's without them, and counted.
+        renderer.set_readback(Readback::Shown);
+        let frame = renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.passes.last(), renderer.unshown()), (Some(&(0, false)), 1));
+        assert_eq!(frame.shown.len(), 16);
+        renderer.render(&Snapshot { emitters: Vec::new(), ..snapshot }).unwrap();
+        assert_eq!(renderer.unshown(), 1, "a frame without particles is not counted");
+    }
+
     #[test]
     fn a_device_without_a_needed_feature_is_refused_by_that_features_name() {
         let shaders = Shaders {
@@ -1185,6 +1598,10 @@ mod tests {
             shadow_rows_vertex: &[],
             scene_skin_vertex: &[],
             shadow_skin_vertex: &[],
+            particle_vertex: &[],
+            particle_fragment: &[],
+            show_vertex: &[],
+            show_fragment: &[],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {

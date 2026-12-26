@@ -1,0 +1,50 @@
+attached, inject 0
+module md5 3f6e8532cbe55ecd62d3d156ab052241, executor 0fa3437d6f6f94c6aeb4d6c4999c5486, driver dc58ef09eea51884dc6dee9d169bca37, rows example 6dbef1f6cfd8bd49025b52cb7e4fa3ef
+===== 1. instance rows (NC pages)
+-- rows copy run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows copy run 2: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows copy run 3: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   direct-map fds handed out: 0
+-- rows dmap run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows dmap run 2: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows dmap run 3: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   direct-map fds handed out: 3
+-- rows nobin run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   direct-map fds handed out: 0
+===== 2. Ludus batch tests (NC pages)
+-- ludus batch dmap: exit 101, direct-map fds 2
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... atrium-vk-icd: direct map on: host-visible memory mapped from the executor's BO
+a batch of 576 disagrees: 803 px see another object, 231 the same one at another depth (worst 0.0165 of it); in x 234..=897 y 117..=677; 42 pairs of (seen, wanted), the most: [(285, (0, 436)), (247, (0, 437)), (128, (0, 
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 1494 px see another object, 146 the same one at another depth (worst 0.0039 of it); in x 216..=905 y 67..=719; 363 pai
+a batch of 576: 565 rows in view, 1034 px disagree (0.1122%), 920797 compared, 71672 unlit, 3763 differ (0.409%)
+1034 pixels disagree
+10,000 crates: 9668 in view, 1640 px disagree (0.1780%), frame ms 18.5 17.8 17.7 (render and readback, not a product number)
+1640 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.37s
+-- ludus batch copy: exit 101, direct-map fds 0
+a batch of 576 disagrees: 685 px see another object, 143 the same one at another depth (worst 0.0148 of it); in x 234..=809 y 113..=677; 39 pairs of (seen, wanted), the most: [(176, (0, 564)), (137, (0, 565)), (109, (0, 
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 910 px see another object, 131 the same one at another depth (worst 0.0039 of it); in x 216..=883 y 67..=719; 263 pair
+a batch of 576: 565 rows in view, 828 px disagree (0.0898%), 920915 compared, 71507 unlit, 3668 differ (0.398%)
+828 pixels disagree
+10,000 crates: 9668 in view, 1041 px disagree (0.1130%), frame ms 102.4 96.8 97.3 (render and readback, not a product number)
+1041 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.41s
+===== 3. two drawers
+ludus still drawing at the second start
+second drawer exit 0 after 1 s: Vulkan device extension "VK_EXT_subpass_merge_feedback" revision=2
+after ludus: loader_graphics_clear exit 0 PASS: clear colour and triangle readback
+===== 4. client pages UC (inject 0x80)
+attached, inject 128
+-- rows uc-copy run 1: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows uc-copy run 2: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+-- rows uc-copy run 3: exit 0 | PASS: 17 passes of 10000 instances from a stride-52 instance-rate buffer, every instance's cell holds its row's id
+   direct-map fds handed out: 0
+-- ludus batch uc-dmap: exit 101, direct-map fds 2
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... atrium-vk-icd: direct map on: host-visible memory mapped from the executor's BO
+a batch of 576 disagrees: 458 px see another object, 134 the same one at another depth (worst 0.0160 of it); in x 234..=809 y 117..=677; 37 pairs of (seen, wanted), the most: [(135, (0, 522)), (101, (0, 523)), (90, (0, 5
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 1194 px see another object, 112 the same one at another depth (worst 0.0038 of it); in x 207..=904 y 67..=717; 299 pai
+a batch of 576: 565 rows in view, 592 px disagree (0.0642%), 921142 compared, 71610 unlit, 3859 differ (0.419%)
+592 pixels disagree
+10,000 crates: 9668 in view, 1306 px disagree (0.1417%), frame ms 18.0 17.8 18.3 (render and readback, not a product number)
+1306 pixels disagree
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.99s

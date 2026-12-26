@@ -739,6 +739,9 @@ pub struct CapabilityDelta {
     /// The manifest asks for the `terminal` system call class, which is
     /// wider than an app's (jail-sysfil.md §5.2).
     pub syscalls_terminal: bool,
+    /// The `windows-spawn` class: the app may start other programs from
+    /// its own folder (a Windows program that calls CreateProcess).
+    pub syscalls_spawn: bool,
     /// `input.gamepad_exclusive`, `input.pointer_lock`, `input.raw_hid`
     /// (fresco-capabilities.md §3). `input.gamepad` asks nothing: it reaches
     /// no further than focus already does, so it rides on the grant.
@@ -816,6 +819,7 @@ impl CapabilityDelta {
             && !self.arca_courier
             && self.embeds_added.is_empty()
             && !self.syscalls_terminal
+            && !self.syscalls_spawn
             && !self.input_gamepad_exclusive
             && !self.input_pointer_lock
             && !self.input_raw_hid
@@ -906,6 +910,7 @@ impl CapabilityDelta {
         if self.input_pointer_lock { out.push("Hide and capture the pointer while its window has focus (Escape releases it)".into()); }
         if self.input_raw_hid   { out.push("Read raw reports from input devices (specialty hardware)".into()); }
         if self.syscalls_terminal { out.push("Run other programs and control terminals (the terminal system call profile)".into()); }
+        if self.syscalls_spawn { out.push("Start other programs from its own folder".into()); }
         for p in &self.filesystem_added {
             out.push(format!("Read and write {p}"));
         }
@@ -1055,6 +1060,12 @@ pub fn compute_delta(
         && g.and_then(|c| c.syscalls.as_deref()) != Some("terminal")
     {
         d.syscalls_terminal = true;
+    }
+    /* `windows-spawn` adds fork to `windows`; `terminal` already has it. */
+    if requested.syscalls.as_deref() == Some("windows-spawn")
+        && !matches!(g.and_then(|c| c.syscalls.as_deref()), Some("windows-spawn" | "terminal"))
+    {
+        d.syscalls_spawn = true;
     }
 
     if let Some(req_paths) = &requested.filesystem {
@@ -1695,6 +1706,25 @@ run_as = "_navpage"
         assert_eq!(h1, h2);
         assert!(h1.starts_with("sha256:"));
         assert_ne!(h1, hash_manifest(b"world"));
+    }
+
+    #[test]
+    fn the_spawn_class_asks_for_consent_and_windows_does_not() {
+        let mut req = caps_full();
+        let granted = caps_full();
+        req.syscalls = Some("windows".into());
+        let d = compute_delta(&req, Some(&granted), None, "h");
+        assert!(!d.syscalls_spawn && !d.syscalls_terminal);
+        req.syscalls = Some("windows-spawn".into());
+        let d = compute_delta(&req, Some(&granted), None, "h");
+        assert!(d.syscalls_spawn && !d.is_empty());
+        assert!(d.describe().iter().any(|l| l == "Start other programs from its own folder"));
+        let mut g2 = caps_full();
+        g2.syscalls = Some("windows-spawn".into());
+        assert!(!compute_delta(&req, Some(&g2), None, "h").syscalls_spawn);
+        // Granted `windows` only: asking for spawn is still a new item.
+        g2.syscalls = Some("windows".into());
+        assert!(compute_delta(&req, Some(&g2), None, "h").syscalls_spawn);
     }
 
     #[test]

@@ -665,7 +665,11 @@ pub(crate) mod core_block {
     /// saves them when it next serves (review of the registers'
     /// calls: `Busy` is never for good).
     pub(crate) const ASKED: u64 = 34;
-    pub(crate) const FIRST_ENTRY: u64 = 35;
+    /// Words 35 and 36, which stay: the SchedContext the thread the
+    /// core runs was bound to when the core took it, by header and
+    /// birth stamp, with a budget or without (0 for none).
+    pub(crate) const RUN_SCHED: u64 = 35;
+    pub(crate) const FIRST_ENTRY: u64 = 37;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -716,7 +720,8 @@ pub(crate) mod core_block {
             && EARLY_FAR < LATE_BY
             && LATE_BY < OVERRUN
             && OVERRUN < ASKED
-            && ASKED < FIRST_ENTRY
+            && ASKED < RUN_SCHED
+            && RUN_SCHED + 2 == FIRST_ENTRY
     );
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
@@ -764,7 +769,13 @@ pub(crate) mod reply {
     /// were answered (kernel spec §6.2c).
     pub(crate) const MET: u64 = 3;
     pub(crate) const ANSWERED: u64 = 4;
-    const _: () = assert!((ANSWERED + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
+    /// While it holds a caller: the thread that took that caller in
+    /// its receive, by header and birth stamp (0 for none). The
+    /// thread may be gone before the caller is: the link is looked up
+    /// by its stamp and never followed blindly (kernel spec §6.2d).
+    pub(crate) const TAKER: u64 = 5;
+    pub(crate) const TAKER_BORN: u64 = 6;
+    const _: () = assert!((TAKER_BORN + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
 }
 
 #[cfg(test)]

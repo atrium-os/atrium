@@ -69,6 +69,8 @@ fn level(geometry: [u8; 32]) -> Index {
         geometries: vec![geometry],
         textures: vec![],
         skins: vec![],
+        clips: vec![],
+        looks: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -601,6 +603,8 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
         } else {
             vec![]
         },
+        clips: vec![],
+        looks: vec![],
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,
@@ -648,13 +652,30 @@ fn a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints() {
     game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2].rotation = turn;
     game.frame().unwrap();
     assert_eq!((game.link().joints, game.link().commits), (3, commits));
+    // Scales that are each in range and multiply out of it down the
+    // chain, and a joint that is no number: the worker would refuse either
+    // and end the scene, so neither is sent. The arm rests (three joints
+    // go back), the game goes on, and the pose is taken again once it fits.
+    let was = game.app.world().get::<Rig>(arm).unwrap().joints.clone();
+    for bad in [1e4, f32::NAN] {
+        let mut rig = game.app.world_mut().get_mut::<Rig>(arm).unwrap();
+        rig.joints[0].scale = Vec3::splat(bad);
+        rig.joints[1].scale = Vec3::splat(bad);
+        game.frame().unwrap();
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().joints, 3 + 2);
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints = was;
+    game.frame().unwrap();
+    assert_eq!(game.link().joints, 3 + 2 + 2);
+    let (joints, commits) = (game.link().joints, game.link().commits);
     // Put back, and the whole arm lifted: its placement goes, and the one
     // joint that moved in the mesh.
     let rest = game.app.world().get::<Rig>(arm).unwrap().rest(2).unwrap();
     game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2] = rest;
     game.app.world_mut().get_mut::<Transform>(arm).unwrap().translation.y = 0.5;
     game.frame().unwrap();
-    assert_eq!((game.link().joints, game.link().last_placements), (4, 1));
+    assert_eq!((game.link().joints - joints, game.link().commits - commits, game.link().last_placements), (1, 1, 1));
     game.quit().unwrap();
     let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
 
@@ -690,4 +711,372 @@ fn a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints() {
     let stale = drawn.iter().zip(&straight).filter(|(a, b)| a != b).count();
     println!("the same against the arm left straight: {stale} differ");
     assert!(stale > 500, "an arm left straight went unnoticed ({stale})");
+}
+
+#[test]
+fn a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time() {
+    use ludus::anim::{Animator, Clips};
+    use ludus_scene::clip::{Clip, Mode, Path, Track};
+    let store = Store::new("clip");
+    let (positions, triangles, skin) = arm();
+    let skinned = store.put(&cook_skinned_geometry(&positions, &triangles, None, None, Some(&skin)).unwrap());
+    // The elbow turns a quarter about z in a second.
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let turn = |joints| Clip {
+        joints,
+        duration: 1.0,
+        tracks: vec![Track {
+            joint: 1,
+            path: Path::Rotation,
+            mode: Mode::Linear,
+            times: vec![0.0, 1.0],
+            values: vec![0., 0., 0., 1., 0., 0., half, half],
+        }],
+    };
+    let mut level = arm_level(skinned, true);
+    let bend = store.put(&turn(3).encode().unwrap());
+    level.clips.push(index::ClipRef { name: "bend".into(), skin: 0, hash: bend });
+    let read = |hash: &[u8; 32]| {
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::read(store.0.join(name)).map_err(|e| e.to_string())
+    };
+
+    // A clip is taken only as the bytes its name says, for a skin its size.
+    let clips = Clips::load(&level, read).unwrap();
+    let why = Clips::load(&level, |_| Ok(turn(3).encode().unwrap()[..40].to_vec())).unwrap_err();
+    assert!(why.contains("clip bend: its bytes are not the ones its name says"), "{why}");
+    let mut other = level.clone();
+    other.clips[0].hash = store.put(&turn(2).encode().unwrap());
+    let why = Clips::load(&other, read).unwrap_err();
+    assert!(why.contains("clip bend: it moves 2 joints and its skin has 3"), "{why}");
+    let mut twice = level.clone();
+    twice.clips.push(level.clips[0].clone());
+    assert!(Clips::load(&twice, read).unwrap_err().contains("two clips of one skin have this name"));
+    let mut lost = level.clone();
+    lost.clips[0].hash = [0; 32];
+    assert!(Clips::load(&lost, read).unwrap_err().starts_with("clip bend: "));
+
+    let (scene, drawn) = watched(&store);
+    let mut game = Game::open(scene, &level, Clock::Stepped).unwrap();
+    let arm_entity = game.named("arm").unwrap();
+    let clip = clips.get(game.app.world().get::<Rig>(arm_entity).unwrap(), "bend").unwrap();
+    assert!(clips.get(game.app.world().get::<Rig>(arm_entity).unwrap(), "wave").is_none());
+    let mut animator = Animator::default();
+    animator.play(clip, false);
+    game.app.world_mut().entity_mut(arm_entity).insert(animator);
+    // Thirty steps of a sixtieth: half a second, half way between the two
+    // keys, which is an eighth of a turn exactly. Each step moved the
+    // elbow and the hand in the mesh, and nothing else was sent.
+    for _ in 0..30 {
+        game.frame().unwrap();
+    }
+    let time = game.app.world().get::<Animator>(arm_entity).unwrap().layers()[0].time;
+    assert!((time - 0.5).abs() < 1e-5, "{time}");
+    assert_eq!((game.link().joints, game.link().last_placements), (60, 0));
+    let turned = game.app.world().get::<Rig>(arm_entity).unwrap().joints[1].rotation;
+    assert!(turned.dot(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)).abs() > 1.0 - 1e-6, "{turned:?}");
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same arm bent here by `angle` about the elbow at (1.2, 1), by
+    // the published rule, and drawn as a plain model.
+    let picture = |angle: f32| {
+        let (sin, cos) = angle.sin_cos();
+        let bent: Vec<[f32; 3]> = positions
+            .iter()
+            .zip(&skin)
+            .map(|(p, held)| {
+                let (x, y) = (p[0] - 1.2, p[1] - 1.0);
+                let moved = [1.2 + cos * x - sin * y, 1.0 + sin * x + cos * y];
+                let stays = f32::from(held[4]) / 255.0;
+                [p[0] * stays + moved[0] * (1.0 - stays), p[1] * stays + moved[1] * (1.0 - stays), p[2]]
+            })
+            .collect();
+        let plain = store.put(&cook_geometry(&bent, &triangles, None, None).unwrap());
+        let (scene, seen) = watched(&store);
+        Game::open(scene, &arm_level(plain, false), Clock::Stepped).unwrap().quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let by_hand = picture(std::f32::consts::FRAC_PI_4);
+    let seen = by_hand.iter().flatten().count();
+    assert!(seen > 1000, "only {seen} pixels of the arm are in view");
+    let differ = drawn.iter().zip(&by_hand).filter(|(a, b)| a != b).count();
+    println!("a clip half a second in against the arm bent an eighth turn by hand: {seen} px of arm, {differ} differ");
+    assert!(differ * 2_000 <= drawn.len(), "{differ} pixels differ from the arm bent by hand");
+    // The comparison does notice a clip a tenth of a second behind.
+    let late = picture(0.4 * std::f32::consts::FRAC_PI_2);
+    let stale = drawn.iter().zip(&late).filter(|(a, b)| a != b).count();
+    println!("the same against the arm a tenth of a second behind: {stale} differ");
+    assert!(stale > 60, "a clip a tenth of a second behind went unnoticed ({stale})");
+}
+
+/// A worker as [`worker`] makes one, which also hands back the colour of
+/// its last frame.
+fn coloured(store: &Store) -> (Scene, mpsc::Receiver<Vec<[f32; 4]>>) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let assets = Assets::new(std::fs::File::open(&store.0).unwrap().into());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders")))
+            .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
+        let device = Vulkan::new(320, 180).expect("a Vulkan adapter");
+        let mut renderer = Renderer::new(device, &files.shaders(), 1024).unwrap();
+        let mut last = Vec::new();
+        let config = Config { token: [7; 16], generation: 1, grant: 4 << 20, assets: Some(assets) };
+        serve(theirs, config, &mut renderer, |_, frame| {
+            last = frame.colour.clone();
+            Ok(())
+        })
+        .unwrap();
+        tx.send(last).unwrap();
+    });
+    (Scene::connect(ours).unwrap(), rx)
+}
+
+#[test]
+fn a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers() {
+    let store = Store::new("spray");
+    let geometry = store.put(&cube());
+    let params = EmitterParams {
+        // Not read: the entity's Transform says where and which way.
+        origin: [99.0; 3],
+        age: 99.0,
+        rate: 120.0,
+        lifetime: 1.0,
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.25,
+        speed: [3.0, 4.0],
+        gravity: [0.0, -6.0, 0.0],
+        size: [0.15, 0.4],
+        colour: [[1.0, 0.8, 0.3, 1.0], [1.0, 0.2, 0.0, 0.0]],
+        texture: 0,
+        blend: BLEND_ADD,
+        soft: true,
+        seed: 21,
+        ceiling: 120,
+    };
+    let at = Transform::from_xyz(-3.0, 0.3, 2.0).with_rotation(Quat::from_rotation_z(0.3));
+    const STEPS: u32 = 30;
+
+    // The ball falls through all of this, so every frame commits.
+    let (scene, drawn) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let spray = game.emitter(at, params.clone(), None).unwrap();
+    for _ in 0..STEPS {
+        game.frame().unwrap();
+    }
+    let (sprays, placements, commits) = (game.link().sprays, game.link().placements, game.link().commits);
+    assert_eq!(game.app.world().get::<Spray>(spray).unwrap().age(), 0.5);
+    // One step, one emitter sent: its numbers, and never a particle.
+    assert_eq!(sprays, u64::from(STEPS));
+    let bytes = game.link().last_bytes;
+    assert!(bytes < 400, "a frame with a moving ball and a spray put {bytes} bytes on the channel");
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same play without a spray; before its last frame the emitter is
+    // put into the scene by hand, at the age the spray had reached.
+    let by_hand = |age: f32| {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+        for _ in 1..STEPS {
+            game.frame().unwrap();
+        }
+        let turned = [-(0.3f32.sin()), 0.3f32.cos(), 0.0];
+        let emitter = EmitterParams { origin: [-3.0, 0.3, 2.0], direction: turned, age, ..params.clone() };
+        game.link_mut().scene().emitter(&emitter, None).unwrap();
+        game.frame().unwrap();
+        let counts = (game.link().placements, game.link().commits);
+        game.quit().unwrap();
+        (seen.recv_timeout(Duration::from_secs(60)).unwrap(), counts)
+    };
+    let (expected, counts) = by_hand(0.5);
+    // A spray costs no placement and no commit of its own.
+    assert_eq!((placements, commits), counts);
+    let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()
+    };
+    let (bare, _) = {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+        for _ in 0..STEPS {
+            game.frame().unwrap();
+        }
+        game.quit().unwrap();
+        (seen.recv_timeout(Duration::from_secs(60)).unwrap(), ())
+    };
+    let touched = differ(&expected, &bare);
+    let wrong = differ(&drawn, &expected);
+    let (late, _) = by_hand(0.45);
+    let stale = differ(&drawn, &late);
+    println!("a spray against its emitter set by hand: {touched} px touched by particles, {wrong} differ; a twentieth of a second behind: {stale} differ");
+    assert!(touched > 300, "particles touch only {touched} pixels");
+    assert!(wrong * 100 <= touched, "{wrong} pixels differ from the emitter set by hand");
+    assert!(stale * 4 > touched, "an emitter a twentieth of a second behind went unnoticed ({stale})");
+
+    // A stopped spray is not sent again, and keeps its age.
+    let (scene, frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let spray = game.emitter(at, params.clone(), None).unwrap();
+    for _ in 0..5 {
+        game.frame().unwrap();
+    }
+    game.app.world_mut().get_mut::<Spray>(spray).unwrap().running = false;
+    for _ in 0..5 {
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().sprays, 5);
+    assert_eq!(game.app.world().get::<Spray>(spray).unwrap().age(), 5.0 / 60.0);
+    // Moved, it goes once more: where it is belongs to its numbers.
+    game.app.world_mut().get_mut::<Transform>(spray).unwrap().translation.x = -2.0;
+    game.frame().unwrap();
+    assert_eq!(game.link().sprays, 6);
+    game.quit().unwrap();
+    frames.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // An emitter out of range ends the game at its first frame, by the
+    // worker's refusal.
+    let (scene, frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    game.emitter(at, EmitterParams { ceiling: 100, ..params }, None).unwrap();
+    let refused = game.frame().unwrap_err();
+    println!("an emitter whose ceiling is too small: {refused}");
+    drop(game);
+    frames.recv_timeout(Duration::from_secs(60)).unwrap();
+}
+
+/// The toon stage the renderer's own tests draw with: the system's
+/// fragment stage with `ludus-cook/fixtures/toon.surface.glsl` in it.
+fn toon_stage() -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders/toon.surface.spv");
+    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"))
+}
+
+#[test]
+fn a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers() {
+    let store = Store::new("look");
+    let geometry = store.put(&cube());
+    let stage = store.put(&toon_stage());
+    let base = [0.8, 0.1, 0.1];
+    // Three steps of light, the top one at 1.2, a blue dark side.
+    let mut own = [0.0f32; 16];
+    own[..2].copy_from_slice(&[3.0, 1.2]);
+    own[4..7].copy_from_slice(&[0.1, 0.1, 0.5]);
+    let mut fewer = own;
+    fewer[0] = 1.0;
+    const STEPS: u32 = 30;
+    let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()
+    };
+
+    // The ball falls through all of this, so every frame commits. The
+    // look's numbers change before the last frame.
+    let (scene, drawn) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    game.restage(ball, stage, base, own).unwrap();
+    for _ in 1..STEPS {
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().looks, 0, "a look whose numbers stand was sent again");
+    let (placements, commits) = (game.link().placements, game.link().commits);
+    game.app.world_mut().get_mut::<Look>(ball).unwrap().own = fewer;
+    game.frame().unwrap();
+    assert_eq!(game.link().looks, 1);
+    // That frame: the ball's place and the look's sixteen numbers.
+    let bytes = game.link().last_bytes;
+    assert!(bytes < 300, "a frame with a moving ball and a look's new numbers put {bytes} bytes on the channel");
+    assert_eq!((game.link().placements, game.link().commits), (placements + 1, commits + 1));
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same play with the stage put on the ball by hand, through the
+    // scene, before its last frame; and with no stage.
+    let by_hand = |own: Option<[f32; 16]>| {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+        let ball = game.named("ball").unwrap();
+        for _ in 1..STEPS {
+            game.frame().unwrap();
+        }
+        if let Some(own) = own {
+            let model = game.app.world().get::<Drawn>(ball).unwrap().model();
+            let mut link = game.link_mut();
+            let scene = link.scene();
+            let named = scene.stage_asset(stage).unwrap();
+            let staged = scene.staged(base, None, named, own).unwrap();
+            // Where the ball is now; the last frame places it again where
+            // it has got to. It has not touched anything, so it is unturned.
+            let at = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 3.0], [0.0, 0.0, 0.5, 0.0]];
+            let dressed = scene.dress(model, staged.material(), at).unwrap();
+            drop(link);
+            game.app.world_mut().entity_mut(ball).insert(Drawn::new(dressed, &Transform::default()));
+        }
+        game.frame().unwrap();
+        game.quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let expected = by_hand(Some(fewer));
+    let plain = by_hand(None);
+    let stale = by_hand(Some(own));
+    let touched = differ(&expected, &plain);
+    let wrong = differ(&drawn, &expected);
+    let late = differ(&drawn, &stale);
+    println!("a look against its stage set by hand: {touched} px changed by the stage, {wrong} differ; with the numbers before: {late} differ");
+    assert!(touched > 300, "the stage changes only {touched} pixels");
+    assert_eq!(wrong, 0, "{wrong} pixels differ from the stage set by hand");
+    assert!(late * 4 > touched, "a look's new numbers went unnoticed ({late})");
+
+    // A level whose index gives the ball's material that look plays the
+    // same picture with no word from the game, and the ball has its Look.
+    let (scene, seen) = coloured(&store);
+    let mut index = level(geometry);
+    index.looks.push(index::Look { material: 1, stage, own: fewer });
+    let index = Index::decode(&index.encode().unwrap()).unwrap();
+    let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    assert_eq!(game.app.world().get::<Look>(ball).unwrap().own, fewer);
+    let ground = game.named("ground").unwrap();
+    assert!(game.app.world().get::<Look>(ground).is_none());
+    for _ in 0..STEPS {
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().looks, 0);
+    game.quit().unwrap();
+    let levelled = differ(&seen.recv_timeout(Duration::from_secs(60)).unwrap(), &expected);
+    assert_eq!(levelled, 0, "{levelled} pixels of a level's look differ from the stage set by hand");
+
+    // A stage the title's store lacks ends the game at its next frame, as
+    // any asset it lacks does.
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    game.restage(ball, [9; 32], base, own).unwrap();
+    let said = game.frame().unwrap_err();
+    assert!(said.contains("unavailable"), "{said}");
+
+    // A module the title has that is no stage (the system's own particle
+    // stage: it discards) is refused by name, at the latest by the frame
+    // that would draw with it.
+    let other = store.put(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders/particle.frag.spv")).unwrap());
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    let said = match game.restage(ball, other, base, own) {
+        Err(refused) => refused.to_string(),
+        Ok(()) => game.frame().unwrap_err(),
+    };
+    println!("a module that is no stage: {said}");
+    assert!(said.contains("stage: "), "{said}");
+
+    // Nor is a marker that was never a model's entity restaged.
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let nothing = game.app.world_mut().spawn(Transform::default()).id();
+    assert!(game.restage(nothing, stage, base, own).is_err());
+    game.frame().unwrap();
+    game.quit().unwrap();
 }

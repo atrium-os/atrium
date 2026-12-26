@@ -51,7 +51,7 @@ fn the_yard_cooks_to_what_its_author_wrote() {
     let dir = Dir::new("yard");
     let source = yard(&dir.0.join("src"));
     let out = dir.0.join("cooked");
-    let report = cook(&source, &out, &Options { environment: [0.1, 0.2, 0.3] }).unwrap();
+    let report = cook(&source, &out, &Options { environment: [0.1, 0.2, 0.3], ..Options::default() }).unwrap();
     let index = Index::decode(&std::fs::read(out.join("scene.ludus")).unwrap()).unwrap();
     assert_eq!(index, report.index);
     assert_eq!(report.notes, Vec::<String>::new(), "the yard uses nothing Ludus leaves out");
@@ -117,7 +117,7 @@ fn the_yard_cooks_to_what_its_author_wrote() {
 
     // The same input cooks to the same bytes.
     let again = dir.0.join("again");
-    cook(&source, &again, &Options { environment: [0.1, 0.2, 0.3] }).unwrap();
+    cook(&source, &again, &Options { environment: [0.1, 0.2, 0.3], ..Options::default() }).unwrap();
     assert_eq!(std::fs::read(out.join("scene.ludus")).unwrap(), std::fs::read(again.join("scene.ludus")).unwrap());
     let listing = |d: &Path| {
         let mut names: Vec<_> = std::fs::read_dir(d.join("assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -234,7 +234,13 @@ fn a_skin_cooks_to_joints_in_order_and_a_mesh_that_rests_where_it_was_drawn() {
     let dir = Dir::new("arm");
     let source = arm(&dir.0);
     let report = cook(&source, &dir.0.join("out"), &Options::default()).unwrap();
-    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(
+        report.notes,
+        [
+            "wave: cubic-spline keys are resampled 60 times a second, as straight runs",
+            "wave: it moves rig, which is no joint of a cooked skin; that is left out",
+        ]
+    );
     let index = &report.index;
     assert_eq!(Index::decode(&std::fs::read(dir.0.join("out/scene.ludus")).unwrap()).unwrap(), *index);
 
@@ -339,4 +345,215 @@ fn a_skin_cooks_to_joints_in_order_and_a_mesh_that_rests_where_it_was_drawn() {
     })
     .unwrap();
     assert_eq!(unbound.skins[0].joints[2].inverse_bind, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
+}
+
+#[test]
+fn animations_cook_to_clips_keyed_for_the_cooked_joints() {
+    use ludus_scene::clip::{Clip, Mode, Path as Moves};
+    let dir = Dir::new("clips");
+    let source = arm(&dir.0);
+    let report = cook(&source, &dir.0.join("out"), &Options::default()).unwrap();
+    let index = &report.index;
+    assert_eq!(index.clips.iter().map(|c| (c.name.as_str(), c.skin)).collect::<Vec<_>>(), [("bend", 0), ("wave", 0)]);
+    let clip = |at: usize| {
+        let name: String = index.clips[at].hash.iter().map(|b| format!("{b:02x}")).collect();
+        let blob = std::fs::read(dir.0.join("out/assets").join(name)).unwrap();
+        assert_eq!(aqueduct::cas::hash(&blob), index.clips[at].hash);
+        (Clip::decode(&blob).unwrap(), blob.len() as u64)
+    };
+    let ((bend, bend_bytes), (wave, wave_bytes)) = (clip(0), clip(1));
+    assert_eq!(report.clip_bytes, bend_bytes + wave_bytes);
+
+    // The elbow is the skin's second joint listed and the cooked skin's
+    // joint 1; its keys are as written.
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    assert_eq!((bend.joints, bend.duration, bend.tracks.len()), (3, 2.0, 1));
+    let turn = &bend.tracks[0];
+    assert_eq!((turn.joint, turn.path, turn.mode), (1, Moves::Rotation, Mode::Linear));
+    assert_eq!(turn.times, [0.0, 1.0, 2.0]);
+    assert!(close(&turn.values, &[0., 0., 0., 1., 0., 0., half, half, 0., 0., 0., 1.]), "{:?}", turn.values);
+
+    // Tracks stand by joint, then path. The shoulder's spline is sampled
+    // every 60th of a second to its last key, and is keyed where the rig
+    // above it puts it: a metre up. Level ends make the middle the mean.
+    let which: Vec<_> = wave.tracks.iter().map(|t| (t.joint, t.path, t.mode, t.times.len())).collect();
+    assert_eq!(
+        which,
+        [
+            (0, Moves::Translation, Mode::Linear, 31),
+            (1, Moves::Translation, Mode::Linear, 2),
+            (2, Moves::Translation, Mode::Linear, 2),
+            (2, Moves::Rotation, Mode::Step, 2),
+        ]
+    );
+    assert_eq!(wave.duration, 1.0);
+    let rise = &wave.tracks[0];
+    assert_eq!((rise.times[0], rise.times[30]), (0.0, 0.5));
+    assert!(close(&rise.values[..3], &[0., 1., 0.]) && close(&rise.values[90..], &[0., 1.3, 0.]));
+    assert!(close(&rise.values[45..48], &[0., 1.15, 0.]), "{:?}", &rise.values[45..48]);
+    assert!(rise.values.chunks(3).zip(rise.values.chunks(3).skip(1)).all(|(a, b)| b[1] > a[1]), "the rise is not steady");
+    // A quarter of the way in time a spline with level ends has gone
+    // 3s^2 - 2s^3 = 5/32 of the way, not a quarter.
+    let quarter = rise.at(0.125);
+    assert!((quarter[1] - (1.0 + 0.3 * 5.0 / 32.0)).abs() < 2e-3, "{quarter:?}");
+    // The elbow's keys are relative to the shoulder: the spacer's 1.2 m
+    // are in them.
+    assert!(close(&wave.tracks[1].values, &[1.2, 0., 0., 1.2, 0.1, 0.]), "{:?}", wave.tracks[1].values);
+    assert!(close(&wave.tracks[2].values, &[0.8, 0., 0., 0.8, 0.2, 0.]));
+    assert!(close(&wave.tracks[3].values, &[0., 0., 0., 1., 0.3f32.sin(), 0., 0., 0.3f32.cos()]));
+
+    // What a clip cannot hold is refused, by name.
+    let mut n = 0;
+    let mut attempt = |edit: &dyn Fn(&mut Value)| {
+        n += 1;
+        let at = dir.0.join(n.to_string());
+        std::fs::create_dir(&at).unwrap();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
+        edit(&mut doc);
+        std::fs::write(at.join("arm.gltf"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        cook(&at.join("arm.gltf"), &at.join("out"), &Options::default()).map(|r| r.index).map_err(|e| e.to_string())
+    };
+    let why = attempt(&|doc| doc["nodes"][2]["scale"] = json!([1, 2, 1])).unwrap_err();
+    assert!(why.contains("bend: it moves a joint under a node that is scaled unevenly"), "{why}");
+    let why = attempt(&|doc| {
+        let again = doc["animations"][0]["channels"][0].clone();
+        doc["animations"][0]["channels"].as_array_mut().unwrap().push(again);
+    })
+    .unwrap_err();
+    assert!(why.contains("bend: two channels move the same thing"), "{why}");
+    let why = attempt(&|doc| {
+        let times = doc["animations"][1]["samplers"][1]["input"].clone();
+        doc["animations"][0]["samplers"][0]["input"] = times;
+    })
+    .unwrap_err();
+    assert!(why.contains("bend: a channel's keys and values differ in number"), "{why}");
+    // An animation of a skin no node of the scene wears moves no cooked
+    // joint: every channel is named and no clip is written.
+    let bare = attempt(&|doc| {
+        doc["nodes"][5].as_object_mut().unwrap().remove("skin");
+        doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove("JOINTS_0");
+        doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove("WEIGHTS_0");
+    })
+    .unwrap();
+    assert!(bare.clips.is_empty() && bare.skins.is_empty());
+}
+
+/// A triangle whose material is drawn by the surface function `surface`,
+/// written beside it as `look.glsl`, with `own` as its numbers.
+fn looked(dir: &Path, surface: &str, own: Value) -> PathBuf {
+    let path = triangle(dir, |doc| {
+        doc["materials"][0]["extras"] = json!({"ludus": {"stage": "look.glsl", "own": own}});
+    });
+    std::fs::write(dir.join("look.glsl"), surface).unwrap();
+    path
+}
+
+#[test]
+fn a_materials_surface_function_cooks_to_a_stage_a_worker_admits() {
+    let dir = Dir::new("stage");
+    let toon = std::fs::read_to_string(format!("{}/fixtures/toon.surface.glsl", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let out = dir.0.join("out");
+    let report = cook(&looked(&dir.0, &toon, json!([3, 1.2, 0, 0, 0.1, 0.1, 0.5])), &out, &Options::default()).unwrap();
+    assert_eq!((report.stages, report.index.looks.len()), (1, 1));
+    let look = report.index.looks[0];
+    assert_eq!(look.material, 0);
+    let mut own = [0.0f32; 16];
+    own[..7].copy_from_slice(&[3., 1.2, 0., 0., 0.1, 0.1, 0.5]);
+    assert_eq!(look.own, own);
+    // The stage is in the bundle under its hash, it is what a worker
+    // admits, and the index on disk names it.
+    let name: String = look.stage.iter().map(|b| format!("{b:02x}")).collect();
+    let stage = std::fs::read(out.join("assets").join(name)).unwrap();
+    assert_eq!(report.stage_bytes, stage.len() as u64);
+    fresco_3d::admit_stage(&stage).unwrap();
+    let index = Index::decode(&std::fs::read(out.join("scene.ludus")).unwrap()).unwrap();
+    assert_eq!(index.looks, report.index.looks);
+    // Nothing of the build is left in the bundle.
+    assert!(!out.join("stage.tmp").exists());
+    assert_eq!(std::fs::read_dir(out.join("assets")).unwrap().count(), 2);
+
+    // The yard with its toon ball: the red material alone has the look.
+    let yard_dir = Dir::new("stage-yard");
+    let script = format!("{}/fixtures/make-yard.py", env!("CARGO_MANIFEST_DIR"));
+    assert!(Command::new("python3").arg(script).arg(&yard_dir.0).arg("--toon").status().unwrap().success());
+    let report = cook(&yard_dir.0.join("yard.gltf"), &yard_dir.0.join("out"), &Options::default()).unwrap();
+    assert_eq!(report.index.looks.len(), 1);
+    let ball = report.index.models.iter().find(|m| m.name == "ball").unwrap();
+    assert_eq!(report.index.looks[0].material, ball.material);
+    assert_eq!(report.index.materials[ball.material as usize].base_colour, [0.8, 0.1, 0.1]);
+    // The same function, the same stage.
+    assert_eq!(report.index.looks[0].stage, look.stage);
+
+    // What cannot be a stage is refused, and the cook says why in the
+    // title's own terms.
+    let refused = |tag: &str, surface: &str, own: Value, options: &Options| {
+        let dir = Dir::new(tag);
+        let said = cook(&looked(&dir.0, surface, own), &dir.0.join("out"), options).unwrap_err().to_string();
+        assert!(!dir.0.join("out/stage.tmp").exists(), "{tag}: the build was left behind");
+        said
+    };
+    let plain = Options::default();
+    // A mistake on the function's second line is reported there.
+    let said = refused("stage-typo", "vec3 surface(Surface s, vec4 own[4]) {\n    return s.bas;\n}\n", json!([]), &plain);
+    assert!(said.contains("look.glsl: it does not compile") && said.contains(":2:"), "{said}");
+    let looping = "vec3 surface(Surface s, vec4 own[4]) {\n    vec3 c = s.base;\n    for (int i = 0; i < 4; i++) c *= 0.9;\n    return c;\n}\n";
+    let said = refused("stage-loop", looping, json!([]), &plain);
+    assert!(said.ends_with("look.glsl: no worker would run it: stage: a loop"), "{said}");
+    let discarding = "vec3 surface(Surface s, vec4 own[4]) {\n    if (s.uv.x > 0.5) discard;\n    return s.base;\n}\n";
+    let said = refused("stage-discard", discarding, json!([]), &plain);
+    assert!(said.ends_with("no worker would run it: stage: a discard"), "{said}");
+    let reaching = "layout(set = 2, binding = 0) uniform sampler2D other;\nvec3 surface(Surface s, vec4 own[4]) {\n    return texture(other, s.uv).rgb;\n}\n";
+    let said = refused("stage-reach", reaching, json!([]), &plain);
+    assert!(said.contains("no worker would run it: stage: "), "{said}");
+    let said = refused("stage-many", &toon, json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), &plain);
+    assert!(said.ends_with("a stage reads at most sixteen numbers, each a finite one"), "{said}");
+    let lacking = Options { glslang: "/nonexistent/glslangValidator".into(), ..Options::default() };
+    let said = refused("stage-tool", &toon, json!([]), &lacking);
+    assert!(said.contains("/nonexistent/glslangValidator"), "{said}");
+    // A function elsewhere than beside the scene is not read.
+    let dir = Dir::new("stage-away");
+    let path = triangle(&dir.0, |doc| doc["materials"][0]["extras"] = json!({"ludus": {"stage": "../look.glsl"}}));
+    let said = cook(&path, &dir.0.join("out"), &plain).unwrap_err().to_string();
+    assert!(said.contains("a path must stay inside the scene's directory"), "{said}");
+}
+
+#[test]
+fn a_stage_built_with_the_optimiser_is_admitted_too() {
+    // What a title can write with branches, a helper and a ternary, built
+    // as the cooker builds it and again with glslang's optimiser on: the
+    // worker's check takes both.
+    let surface = "\
+float band(float x, float steps) {
+    return floor(x * steps) / steps;
+}
+vec3 surface(Surface s, vec4 own[4]) {
+    float b = dot(s.light, vec3(0.2126, 0.7152, 0.0722));
+    vec3 c = s.base;
+    if (b > own[0].y) {
+        c *= own[1].rgb;
+    } else if (s.uv.x > 0.5) {
+        c = mix(c, own[2].rgb, band(b, max(own[0].x, 1.0)));
+    }
+    float rim = s.normal.y > 0.0 ? own[3].x : own[3].y;
+    return c * (b + rim);
+}
+";
+    let dir = Dir::new("stage-optimised");
+    let system = std::fs::read_to_string(format!("{}/../ludus-render/shaders/scene.frag", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let source = dir.0.join("stage.frag");
+    std::fs::write(&source, format!("{system}\n#line 1\n{surface}")).unwrap();
+    let mut sizes = Vec::new();
+    for optimise in [None, Some("-Os")] {
+        let module = dir.0.join("stage.spv");
+        let mut build = Command::new("glslangValidator");
+        build.args(["--quiet", "-V", "--target-env", "vulkan1.0", "-DSURFACE"]);
+        build.args(optimise);
+        assert!(build.arg("-o").arg(&module).arg(&source).status().unwrap().success());
+        let bytes = std::fs::read(&module).unwrap();
+        let words = fresco_3d::admit_stage(&bytes).unwrap_or_else(|why| panic!("{optimise:?}: {why}"));
+        sizes.push(words.len());
+    }
+    // The optimiser did rewrite it.
+    assert!(sizes[1] < sizes[0], "{sizes:?}");
+    println!("a branching stage: {} words plain, {} optimised", sizes[0], sizes[1]);
 }

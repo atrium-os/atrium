@@ -944,6 +944,7 @@ pub fn compile_with_abi_fp16(
             | mir::MI::FmaMixF16Dpp { .. }
             | mir::MI::FmaMixF16 { .. }
             | mir::MI::Export { .. }
+            | mir::MI::Vintrp { .. }
             | mir::MI::Sopp { .. }
             | mir::MI::Sample { .. } if is_fragment => true,
             mir::MI::Image { name, .. } if is_fragment => {
@@ -986,7 +987,9 @@ pub fn compile_with_abi_fp16(
     }
 
     let uses_barrier = is.mi.iter().any(|m| matches!(m, mir::MI::Barrier));
-    let wave64_safe = !gfx10 && is_wave64_safe(f, ps_wave64, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
+    // gfx1036 runs wave64 pixel shaders only (radv's default there); its
+    // compute and vertex shaders stay wave32.
+    let wave64_safe = (!gfx10 || f.stage == Stage::Fragment) && is_wave64_safe(f, ps_wave64, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
     if f.stage == Stage::Fragment && ps_wave64 && !wave64_safe {
         let mut fallback = o.clone();
         fallback.ps_wave64 = false;

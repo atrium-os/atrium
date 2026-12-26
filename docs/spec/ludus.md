@@ -1717,9 +1717,10 @@ Limits of this step, on purpose:
   kernel's (§9.14).
 - A row cannot be removed, only moved or the whole batch replaced.
 - A batch has no texture coordinates of its own per row and one material.
-- On Atrium's own driver, the iGPU has run it and the CPU backend has
-  not: that backend fails step 1's picture test on the visibility number
-  (§9.15), which this step uses the same way.
+- On Atrium's own driver both have run it: the iGPU below, and the CPU
+  backend once it honoured `flat` on a varying (main `b7433b634`;
+  `ludus-cpu-driver-check.sh` 6 of 6 on 2026-12-26, with M1 18 of 18 and
+  M2 18 of 18 on `atrium-vk-icd (software:2)`).
 
 On the iGPU through our own driver (guest run igpu-29, 2026-12-26, branch
 `8f19127`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`): the
@@ -1827,11 +1828,508 @@ Limits of this step, on purpose:
 - Normals are not skinned because nothing reads vertex normals yet; the
   lighting is from the drawn surface.
 - A skinned mesh is not a batch: one draw a character.
-- Not yet run on Atrium's own driver. Its CPU backend draws the skinned
-  strip in the right place and the wrong colour: a uniform block at set
-  2 in the vertex stage replaces the fragment stage's block at set 0
-  there (with the CPU renderer's thread; not worked around here). The
-  iGPU has not been tried.
+- On Atrium's own driver it has run on the CPU backend only
+  (`ludus-cpu-driver-check.sh` 6 of 6 on 2026-12-26, the skinned strip
+  and the jointed arm among M1's 18 items), after that backend learned
+  to tell uniform blocks apart by set (main `b7433b634`; before, the
+  joints at set 2 replaced the fragment stage's block at set 0 and the
+  strip came out the wrong colour). The iGPU has not been tried.
+
+### 9.18 M5, step 4 as built: animation
+
+An animation is sampled in the game's process (D9) by Ludus's own code
+(D10). The worker and the wire know nothing of it: what leaves the game
+is the pose of §9.17, the joints that moved.
+
+- **The clip** (`ludus_scene::clip`, magic `LUDUSCLP`). A cooked blob
+  named by its hash, like a mesh, but read by the game and never by the
+  worker. It holds the number of joints of the skin it moves, a duration
+  and tracks: for one joint, its translation, rotation or scale as keys,
+  stepped or straight between keys. A rotation between two keys goes the
+  shorter way, as the mean of the two quaternions brought back to length
+  one. It is read as hostile bytes: counts are bounded by the bytes left
+  before anything is allocated, times must rise within the duration,
+  rotations must be unit, scales not flat, tracks in order with none
+  twice, and nothing may be left over. The scene index names each clip
+  with its skin and hash (format 2, §9.17).
+- **The cooker.** A glTF animation becomes one clip for each cooked skin
+  it moves a joint of. Tracks are keyed by the cooked joint numbers and
+  relative to the cooked parents: where nodes were folded into a joint
+  (§9.17), their placement is applied to the joint's keys, and a joint
+  under a node scaled unevenly is refused because keys cannot hold that.
+  Cubic-spline channels are sampled 60 times a second into straight
+  runs, and the report says so. A channel that moves a node that is no
+  joint of a cooked skin, or morph weights, is left out and named.
+- **Playing** (`ludus::anim`). `Clips::load` reads a level's clips
+  through a function the game gives it, and takes a clip only if its
+  bytes hash to its name and it was cooked for a skin of that size. An
+  `Animator` beside a `Rig` holds up to eight layers, each a clip with a
+  time, a speed, a weight, whether it loops, and a fade. `play` starts
+  one clip alone; `cross_fade` brings one in over a time while the rest
+  go out; a game may also set layers and weights itself. The system in
+  `Simulate::Animate`, between the game's own systems and physics, moves
+  every layer on by the fixed step and sets the rig's joints. A rig
+  whose animator plays nothing is left for the game to pose.
+- **A pose the worker would refuse.** The worker refuses a joint that
+  is no number or is past a million, and a refused edit ends the scene.
+  Keys that are each in range can multiply out of it down a chain of
+  joints, and a game can set a joint to anything. The draw step
+  therefore checks the rows it is about to send: a pose that does not
+  fit is not sent, the skin is drawn at rest, the game is told once on
+  its standard error, and the pose is taken again when it fits. A step
+  that is no length of time moves no layer, and a layer's time and
+  weight are never left as a number that is none.
+- **The blend.** For layers with weights that sum to *W*, each joint's
+  translation and scale are the mean weighted by *w/W* of where each
+  layer puts it (its track's value, or the joint's rest where the clip
+  has no track), and its rotation is the same mean of quaternions, each
+  taken on the side of the sphere the first layer's is on, at length
+  one. With no weight the skin rests. This is a mean, not a chain of
+  slerps: it does not depend on the order of the layers.
+
+What was measured, on llvmpipe in the cloud container:
+
+| Check | Result |
+|---|---|
+| A track's value between keys | Step holds; a rotation half way to a quarter turn is an eighth exactly, a quarter of the way the angle of the mean (not a sixteenth); a key written on the sphere's far side is no turn |
+| The arm fixture's two animations through the cooker | `bend`: the elbow's keys as written, as joint 1. `wave`: four tracks in order; the spline 31 keys over half a second with 5/32 of the rise at a quarter of the time; the rig's metre and the spacer's 1.2 m in the keys below them |
+| Two clips blended 3 to 1 | The elbow at (1.2, 0.05, 0) and turned 0.37696 rad, the values worked by hand; 0.3 to 0.1 gives the same |
+| A cross-fade of half a second on the fixed step | Even at a quarter second, the old clip gone and the new whole at the end |
+| A clip played 30 steps through the runtime and the wire, against the arm bent an eighth turn by hand and drawn plain | 0 of 1,367 arm pixels differ; against the arm a tenth of a second behind, 388; two joints sent a step, 60 in all, and no placement |
+
+`ludus-m2-check.sh` has 18 items; `ludus-cpu-driver-check.sh` passes 6 of
+6 with them on Atrium's own driver with its CPU backend.
+
+Limits of this step, on purpose:
+
+- A clip started in a step is first seen one step in: the layers move
+  on, then pose.
+- Rotations between keys are the normalised mean, not a slerp, so a
+  turn between two keys far apart is not at constant speed. Cooked
+  splines are 60 keys a second, where it cannot be seen.
+- No events on a clip's timeline, no additive layers, no masks that
+  give a layer some joints only, no root motion. A game that wants them
+  sets layers and joints itself.
+- Clips are not compressed: 16 or 20 bytes a key.
+- The yard has a figure for guest runs: the fixture written with
+  `--figure` adds a waver, a reed of three joints swayed by a looping
+  clip, which the yard plays whenever its level has one (it reads the
+  clip from its bundle's assets and prints `waver 1` and the joints it
+  sent). On the host a play of 300 steps sends 600 joints, 96 bytes a
+  drawn frame to the device, and no placement the plain yard does not
+  send.
+
+On the iGPU through our own driver (guest run igpu-30, 2026-12-26,
+commit `b6c1488`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`,
+direct host mapping on): the jailed gate passed, 13 host and 54 guest
+checks, with `LUDUS_BIG_FIGURE=1` beside the pile of 500 crates in the
+big play at 1920 by 1080. It is the first run of a skin and of a cooked
+clip on the GPU: the waver swayed for the play's 600 steps, 1,200
+joints sent, 601 commits, every one shown, exit 0. Frames in that play
+had a median of 23.0 ms (drawing 11.4, showing 11.6), where igpu-29's
+same play without the waver and with the mapping off had 50.2 ms. That
+is one play each, so it says the mapping matters and is not a
+measurement.
+
+### 9.19 M5, step 5 as built: particles
+
+An effect is an emitter: about a hundred bytes of numbers. Where each of
+its particles is at a given age is a closed formula of those numbers, so
+nobody keeps a particle. The game sends the emitter, and sends it again
+as it ages; the worker and the reference each call the same function
+and draw what it returns.
+
+**The record.** `EMITTER` (0x1017) carries `EmitterParams`: where
+particles are born, the emitter's age in seconds, how many are born a
+second, how long one lives, the axis and half angle of the cone of
+starting velocities, the least and greatest starting speed, gravity,
+side and colour with alpha at birth and at death, a texture or none,
+adding or covering, soft or square, a seed, and a ceiling on live
+particles. Setting the record again with a later age is how particles
+move. Every number is checked when the record arrives (finite, in
+range, `ceil(rate * lifetime)` no more than the ceiling, the ceiling no
+more than 4,096); the product is of the two floats as they are, so 150
+a second for 1.2 seconds needs a ceiling of 181. A node is charged 128
+bytes and a row of 52 for each particle of its ceiling, whatever its
+age, and a scene may hold 65,536 particles in all or the commit is
+refused for capacity.
+
+**The formula** (`fresco_3d::EmitterParams::live`). Particle `i` is born
+at `i / rate` and lives while `0 <= age - i / rate < lifetime`. Three
+numbers in [0, 1) come from a hash of the seed and `i`: one places its
+starting direction evenly over the cone's cap by the cosine of its angle
+from the axis, one turns it about the axis, one picks its speed. Its
+centre is the origin plus velocity times its age plus half gravity times
+its age squared; its side and its colour go straight from the birth
+values to the death values over its life; the colour is held to bytes,
+as a renderer holds it. The function returns at most the ceiling's
+particles, the newest if floats would make more. `drawn` gives them in
+the order they are drawn: as born for an adding emitter, the farthest in
+front of the eye first for a covering one.
+
+**What it may cost to fill.** The count of particles is bounded by the
+record; the pixels they cover are bounded when they are drawn, since a
+scene may ask for thousands of particles each larger than the view and
+the GPU that blends them is shared. A particle is drawn no larger than a
+quarter of the view's longer edge where it is (`MAX_PARTICLE_VIEW`), and
+not at all at or behind the eye. The particles of a scene together cover
+at most eight views (`MAX_SCENE_FILL`, counting each square whole,
+whether or not it is in the picture): beyond that the farthest from the
+eye are left out, whichever emitter's they are. Both are part of the
+formula's side (`drawn`, and `fresco_3d::sprayed` for a scene), so the
+reference and every renderer leave out and shrink the same particles.
+
+**What is drawn.** Each particle is a square of its side across the
+eye's line of sight, centred on it. Particles are drawn after everything
+opaque, emitters in the order of their node ids: hidden by anything
+nearer along the pixel's ray, hiding nothing, unlit, casting no shadow,
+and not a placement (the visibility a frame reports is the scene's
+without them). An adding particle's colour times its amount is added to
+what is behind it; a covering one is that plus what is behind times one
+less its amount. The amount is its alpha, which for a soft particle
+falls off as one less the squared distance from its centre, to nothing
+at the inscribed circle. A texture multiplies the colour (its top left
+at the square's top left as seen) and not the amount.
+
+**The device** gains blending pipelines (`PipelineDesc::blend`: add, or
+premultiplied over), which test depth and do not write it and leave the
+visibility and shown targets alone, and a show pass (`Pass::show`). The
+shown bytes are encoded by the scene's fragment stage, so nothing can be
+blended into them; a frame that particles were blended into is shown by
+one more draw that samples the finished colour and writes the shown
+bytes again. A device that cannot sample its colour target has no show
+pipeline: a frame read for a check has its particles there, a frame
+read as shown is the scene's without them, the renderer counts such
+frames (`Renderer::unshown`) and the worker says so once in its log.
+
+**The renderer** computes each emitter's rows on the CPU from `sprayed`
+(a row's three vectors are the square's side along the picture's right
+and up, and its centre relative to the eye; its tint is the particle's)
+into a rows buffer that always has the ceiling's rows, and draws the
+live ones as one instanced draw of a unit square. Only rows that differ
+are sent to the device. The particle pipelines and the two small meshes
+are made when a scene first has an emitter, so a device that cannot
+blend still draws every scene without one.
+
+**The game.** `ludus_scene::Scene::emitter`, `set_emitter`,
+`remove_emitter`. In the runtime an entity with a `Spray` is a source
+of particles: its `Transform` says where and turns the cone's axis, a
+running one ages a step each simulation step, and the draw step sends
+the emitter when its numbers differ from the worker's (`Link::sprays`
+counts them). `Game::emitter` makes one. The yard sprays from a model
+named `fountain` (`make-yard.py --fountain`; the yard without it is
+unchanged byte for byte).
+
+Departures from §9.13 as proposed:
+
+- The scene has no clock of its own: the age is in the record and the
+  game sends it. A game that stops committing has still particles.
+- The worker evaluates the formula on the CPU and sends rows, not in a
+  vertex shader: it reuses the batch path already proven on the iGPU
+  and needs no integer hashing of our shader compilers. What it costs
+  the worker a frame has not been measured.
+- The show pass was not in the proposal; it follows from the shown
+  bytes being encoded in the shader (§9.12).
+
+Checks (llvmpipe; `ludus-m1-check.sh` 20 items, `ludus-m2-check.sh` 19):
+
+- The formula against values worked by hand (a jet's heights, sides and
+  tints at four ages), a spray of 800 inside its cone and speeds and
+  the same every time, the drawing order, 14 kinds of bad record.
+- The bound: 4,000 particles a kilometre across are each drawn a quarter
+  of the view's width where they are and cover a ninth of it; of
+  sixteen such emitters (64,000 particles) 71 or 72 are drawn, the
+  nearest, covering eight views and no more; a small particle keeps
+  its size, a scene under the bound loses nothing, nothing behind the
+  eye is drawn. Planted, no shrinking, no budget, keeping the farthest
+  and drawing behind the eye each fail it. On a device, a cloud of a
+  thousand such particles in the fountain's scene: 104 of 1,164 drawn,
+  the widest 1.33 m, 195,537 pixels touched, 0 of 921,600 differ from
+  the reference.
+- What choosing costs: for the most a scene may hold (sixteen emitters
+  at their ceiling, 64,000 particles alive, all far too large), 5.2,
+  4.5 and 4.8 ms in a cloud container with other work running, of which
+  about 3.1 ms is the formula itself and 0.6 ms the shrinking; only the
+  nearest particles the budget can take are sorted. That is over the
+  2 ms the reviewer asked for, and the formula is the floor: fewer
+  particles a scene, or the formula in a vertex stage, would lower it.
+  The fountain's 210 are a few microseconds by the same rate.
+- A device that cannot sample its colour target (a stand-in): read for
+  a check the emitter is drawn; read as shown the pass has no particle
+  draw and no show draw, and the frame is counted.
+- The record through a session: its charge, its capture, moved by
+  setting it again, refused for a small ceiling, a bad number, a
+  texture that is none, and for the scene's 65,537th particle.
+- The reference against values worked by hand: added to a surface and
+  to the environment, hidden behind a surface, over once and twice,
+  soft at its middle and near its edge.
+- The device (`tests/blend.rs`) against values worked by hand, and the
+  show pass's bytes against the encoded colour; planted, a blending
+  pipeline that writes depth, one that writes visibility and one that
+  does not test depth each fail it. Passes on Atrium's own driver with
+  its CPU backend as well.
+- The fixture: a soft adding fountain partly behind a card and textured
+  covering smoke beside it, at 0.3, 1 and 5 seconds, at 1280 by 720: 0
+  of 921,600 pixels differ from the reference, with 7,938, 32,597 and
+  69,537 touched by a particle; also on Atrium's own driver with its
+  CPU backend. Missing particles, and particles a twentieth of a second
+  late, are each noticed; planted, a texture upside down, soft drawn
+  square, covering particles in order of birth and a covering emitter
+  that adds each fail it. The same frame again uploads nothing.
+- A spray run by the game for 30 steps against its emitter set by hand
+  at half a second: 0 of 420 touched pixels differ (a twentieth of a
+  second behind, 447 do); 30 emitters sent, no placement and no commit
+  more; a stopped spray is not sent; a bad one ends the game by the
+  worker's refusal.
+- The yard's fountain over 300 steps: 300 emitters sent, 151 bytes a
+  step on the channel, no placement more, every commit shown.
+
+Limits of this step, on purpose:
+
+- **As run on the iGPU** (2026-12-26, module md5 `c14c7738…`, direct
+  map on, the gate with `LUDUS_BIG_PLAY=1920x1080 LUDUS_BIG_CRATES=500
+  LUDUS_BIG_FIGURE=1 LUDUS_FIXTURES=1`). `LUDUS_FIXTURES=1` cross-builds
+  the renderer's four files of device tests (`reference`, `blend`,
+  `rows`, `skin`) and the gate runs each as a jailed app of its own,
+  launched by a person, drawing through its door, one check a file; the
+  tests run one at a time and say their adapter. Run igpu-32 (branch
+  `3bde936`; evidence `~/atrium-vm/evidence/ludus-2026-12-26/igpu-32`
+  on girivs-ubuntu): 12 of 13 host and 59 of 60 guest checks. The
+  fountain at its three ages differs from the reference in 0 of 921,600
+  pixels (7,938, 32,597 and 69,537 touched), the cloud of oversized
+  particles in 0 (195,537 touched), choosing what a scene of 64,000
+  particles draws took 2.75, 2.50 and 2.47 ms on the guest, and the
+  1080p play with 500 crates, the waver, the fountain and the toon ball
+  showed every frame (median 25.2 ms a frame, one run).
+- Owed: choosing what a full scene draws costs about 2.5 ms for 64,000
+  live particles, over the 2 ms asked of it. It is the worst case, and
+  about 3 ms of the host's 4.7 is the formula itself run for every live
+  particle. The follow-up is to leave out particles outside the view
+  before any are ranked, and to rank only as far as the budget reaches.
+- **Found by that run, and fixed in the driver: batches on the iGPU.**
+  The one failed check was the `reference` file, 14 of 16: the two batch
+  tests, with whole crates missing in scattered groups (885 pixels of
+  the 10,000 crates, 102 to 1,118 of the 576) where llvmpipe and our
+  driver's CPU backend show about 104 and 35. It was not the directly
+  mapped memory, primitive binning, tiled colour or depth: the GPU
+  driver thread ran each off and the tests failed alike. The cause was
+  the GPU reusing shared vertices across the boundary between two
+  instances of one draw; a crate is 8 corners under 36 indices, so
+  nearly every vertex is shared. The executor now draws with vertex
+  reuse off (main `4b4797904`, about 1% on a mesh that shares heavily).
+  The test `a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it`
+  is what narrowed it and stays: by `LUDUS_PROBE_*` in the environment
+  it draws the first N rows only, without the sun, without the wall, one
+  draw an instance or each row as a model of its own, and counts apart
+  the pixels that are only an outline's edge rule ("wrong off
+  outlines": 0 on a correct device up to 1,024 rows, 1 at 4,096 and 2 at
+  10,000 of the far crates, on llvmpipe and on the fixed iGPU alike).
+  The tests were not changed to pass.
+- Run igpu-31 before it failed for a reason of the tests' own: one
+  opened a second device with its first still open, and the iGPU gives
+  its one graphics queue to one client at a time (the second waited out
+  `EBUSY` for 70 s and was lost). Tests now close a device before they
+  open another; two games drawing at once on this GPU is not possible
+  until the driver shares the queue.
+- The reference's `shaded_at` tries every particle at every pixel. It
+  is for checks; a service that drew a client's scene with it would
+  need the same budget on that work.
+- A covering emitter sorts its own particles; two emitters are drawn in
+  node order whatever their depths.
+- Colours are bytes: a particle cannot be brighter than one.
+- A texture gives colour and no alpha; the cooker makes no emitters
+  from a scene file, a game makes them.
+- An emitter stops ageing at a million seconds.
+
+### 9.20 M5, step 6 as built: a game's own surface stage
+
+A title may say how one of its materials answers light. It writes one
+GLSL function; the cooker compiles it into the system's own fragment
+stage and puts the result in the title's bundle; the worker admits the
+module by reading every instruction of it, and draws the models of that
+material with it. Nothing else of the frame is the title's: the vertex
+stage, the shadow pass, depth, visibility and the picture's encoding
+stay the system's.
+
+**What the title writes.** A file beside its scene with
+
+```glsl
+vec3 surface(Surface s, vec4 own[4]);
+```
+
+where `Surface` is `{ vec3 base; vec3 normal; vec2 uv; vec3 light; }`:
+the material's colour times its texture, the unit normal in the scene,
+the texture coordinate, and the light arriving at the point (the sun
+where the shadow map lets it through, and the environment). It returns
+the colour leaving towards the eye, in the scene's linear units. `own`
+is sixteen numbers of the title's choosing. There is no time among the
+inputs (the design had one): a game that wants a clock puts it in one
+of its numbers. A material names the function in the scene file, as
+`"extras": {"ludus": {"stage": "toon.surface.glsl", "own": [3, 1.2]}}`
+on the glTF material (numbers left out are zero).
+
+**The cooker** (`ludus-cook`) appends the function to the system's
+`scene.frag`, which it carries, and runs `glslangValidator` on the two
+with `-DSURFACE` (`Options::glslang` names the compiler; what it says of
+the title's lines it says by their own line numbers). It then runs the
+worker's admission check on the result, so that a function no worker
+would run is refused at cook time with the check's own name, stores the
+module in `assets/` by its SHA-256, and writes a look into the index:
+`Look { material, stage, own }`. The index says it has looks by a flag
+(4) and holds them after the models; an index without looks is written
+as it was, and a reader from before looks refuses the flag. A function
+may be 64 KiB of source. A material under a skin cannot have a look.
+
+**Admission** (`fresco_3d::admit_stage`; the worker runs it on the
+bytes it read from the title's own store, by hash, before any driver
+sees them). The module is SPIR-V 1.0, at most 64 KiB, one fragment
+entry point, GLSL.std.450 the only instruction set. Every instruction
+is on a list (arithmetic, comparisons, selects, vectors, matrices,
+composites, the sampling of the two textures the system binds,
+forward branches, calls, loads, stores); what is not on it refuses the
+module: discard, integer division, built-in variables and any branch
+that goes back are among what is refused. The
+only variables outside a function are the interface's, each checked by
+location or set and binding, type and size: the frame's block (at most
+128 bytes), the draw's constants (at most 128), the stage's own block
+(64 bytes, set 3 binding 0), the two inputs, the three outputs (all
+required), and the two samplers. A store goes only to a function's own
+variable or an output; an access chain is indexed by constants within
+its type and keeps its storage class; a pointer passed to a function
+points into the caller's own memory. There is no loop of any kind
+(the design allowed one with a constant bound; none is simpler to
+check, and `MAX_STAGE_WORK` then bounds the work exactly): every branch
+goes forward, no function calls itself by any path, and the
+instructions one pixel can run, calls counted through, are at most
+4,096 in at most 32 functions. A refusal travels to the game as the
+check's name ("stage: a loop").
+
+**Which titles.** The stage is title-private: it is read from the
+bundle the title was installed and signed with, and no title can name
+another's. The design said "admitted under the extension policy"; no
+policy is asked, and none is needed for safety, for this reason: the
+module goes to the driver by `vkCreateShaderModule` in the title's own
+worker, whose GPU session and jailed executor serve that title alone,
+through the host's shader validator, which is the path any app's
+SPIR-V already takes. A stage is therefore no wider than the Vulkan an
+app may send today; the admission check only narrows it, so that the
+system's passes around the call keep their meaning. This holds while a
+stage is never compiled in a renderer shared between titles: one that
+did share would need operand types and structured control flow checked
+too, or a jail of its own.
+
+**The scene.** `STAGE_ASSET` (0x1018) `{ hash, interface }` names a
+module; `interface` is the number of the system stage it was built
+into (`STAGE_INTERFACE`, 1 today), and a worker whose own differs
+refuses it as "stage: cooked for another interface", so a change to
+what `scene.frag` shares with a stage means cooking again. `STAGED`
+(0x1019) is a material: base colour, texture or none, a stage, and the
+sixteen numbers. Only a `MODEL` may name it; a batch or a skinned model
+that does is refused as unsupported. A scene holds at most 16 stages.
+Setting a `STAGED` record again with other numbers is how a look
+changes: 64 bytes to the device and no pipeline made.
+
+**The renderer** makes one pipeline a module (the system's vertex stage
+with the title's fragment stage; at most 64 kept), one 64-byte uniform
+buffer a staged material bound at set 3, and draws a staged model as it
+draws any model. The shadow pass, the visibility target and the shown
+target are written by the system's code around the call, which the
+title's function cannot reach.
+
+**The reference** cannot run SPIR-V. `shaded_at` answers "unsupported"
+for a scene with a staged placement; `shaded_as` takes a Rust closure
+that stands for the stage and is given the same four inputs. A test
+writes the stage twice, in GLSL and in Rust, and compares. `frame_at`
+(visibility) ignores stages, as they cannot change what is seen.
+
+**The game** (`ludus`). A level's looks become staged materials when it
+opens, and each model of such a material gets a `Look` component whose
+`own` numbers a system may change; a frame in which they changed sends
+them and nothing else. `Game::restage(entity, hash, base, own)` puts a
+stage on a drawn model at run time. A stage the title's store lacks, or
+one the worker does not admit, ends the game at its next frame with the
+refusal's name. Models that share a level material share its look.
+
+**Checks.** `ludus-m1-check.sh` item "a game's own surface stage is
+admitted only within its interface, and a ball drawn by a toon stage is
+the stage written again" (22 items): hand-assembled modules for each
+refusal, the real toon module admitted (1,732 words), the system's
+particle stage and a vertex stage refused, one small function called
+2,000 times refused for its work (each call counted); a lit, shadowed ball drawn
+by the toon stage against its Rust twin, 1 of 78,896 ball pixels
+differing on llvmpipe, the wall beside it identical to the frame
+without a stage, the same frame again uploading nothing and other
+numbers uploading 64 bytes; two plants in the renderer (numbers
+shifted by one; the system's stage used) each fail it.
+`ludus-m2-check.sh` item "a material's surface function cooks to a
+stage a worker admits, a look set by the game is the stage set by
+hand, and the yard's toon ball costs no step a byte" (20 items): the
+cooker's refusals by name (a mistake reported at its own line, a loop,
+a discard, a sampler of its own, seventeen numbers, a path outside the
+scene's directory, no compiler), and a branching function built with
+glslang's optimiser admitted as the plain build is; a look set through the game against
+the stage set by hand, 0 pixels differing, a frame with new numbers
+under 300 bytes on the channel; the yard cooked with `--toon` playing
+the same play as the plain yard with the same bytes a step.
+
+**Limits, said plainly.**
+
+- No loops, no discard, no textures of its own, no vertex movement, no
+  depth, no transparency.
+- Plain models only: not a batch's rows, not a skinned model.
+- A stage is compiled by the driver when its first frame is drawn, so
+  that frame is late by a shader compile.
+- The cooker's copy of `scene.frag` and the worker's must be of one
+  interface number; nothing but that number ties them.
+- **As run.** On our driver's CPU backend
+  (`ludus-cpu-driver-check.sh`): M1 22 of 22 and M2 20 of 20, the toon
+  ball and the look tests among them. On the iGPU in the jailed gate
+  (igpu-32, `3bde936`): the toon ball differs from its Rust twin in 1
+  of 78,896 pixels, and the yard cooked with `--toon` played its 600
+  steps at 1080p with every frame shown (check "the yard's ball is
+  drawn by the yard's own surface stage on the GPU").
+
+### 9.21 M5 met: the closing run
+
+M5's "met when" (§9.13) was run on 2026-12-26 at `4c987529` on the
+iGPU, module md5 `3f6e8532cbe55ecd62d3d156ab052241` as read in the
+guest (main `1969434d9`, with the batch fix of §9.19), executor and
+driver built by the gate from the same tree, the hardened default path,
+direct host mapping on. Evidence is
+`~/atrium-vm/evidence/ludus-2026-12-26/igpu-33`, `-34` and `-35` on
+girivs-ubuntu.
+
+- **Every fixture passes in the jailed gate** (igpu-33, with
+  `LUDUS_FIXTURES=1`): 13 host and 60 guest checks, none failed. The
+  `reference` file passes 17 of 17 on `atrium-vk-icd (amd:4150)`, and
+  `blend`, `rows` and `skin` 2 of 2 each. The batch of 576 differs from
+  the reference in 35 pixels and the 10,000 crates in 102, the numbers
+  llvmpipe gives; the toon ball in 1 of 78,896; the fountain at its
+  three ages and the cloud of oversized particles in 0 of 921,600.
+  Choosing what 64,000 particles draw took 2.64, 2.47 and 2.42 ms.
+- **The yard plays there** at 1920 by 1080 with 500 crates in one
+  batch, the animated figure, the fountain and the ball under the
+  yard's own surface stage (`looks 1`), every frame shown.
+- **Frame time, three boots** (igpu-33, -34, -35; the same play, about
+  475 frames each; microseconds):
+
+  | Run | whole: median, 95th, 99th, longest | drawing (median) | showing (median) |
+  |---|---|---|---|
+  | igpu-33 | 24 858, 26 778, 28 707, 69 143 | 13 370 | 11 445 |
+  | igpu-34 | 24 941, 27 348, 30 529, 69 938 | 13 408 | 11 518 |
+  | igpu-35 | 24 796, 26 905, 28 776, 68 688 | 13 305 | 11 491 |
+
+  Beside M4's, exactly: these are three boots of M5's play against
+  M4's small-window plays, medians of 13.1 to 13.9 ms (§9.12), and one
+  earlier 1080p run before particles and the surface stage (crates and
+  figure, igpu-30) at 23.0 ms. It is not three 1080p runs on each side:
+  M4's own game was not timed at 1080p three times, and that is owed
+  (HANDOFF) before the two are compared as measurements. M5's content
+  at 1080p costs about 25 ms a frame on this GPU, of which showing
+  (the frame read back and handed to the compositor) is 11.5 ms that
+  the shared surface of the GPU work removes, and the longest frame of
+  each play, about 69 ms, is its first.
+- Owed still: choosing a full scene of particles under 2 ms (§9.19).
 
 ## 10. Where it will not work
 

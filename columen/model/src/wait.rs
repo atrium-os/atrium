@@ -205,6 +205,51 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// The Reply object holds a caller that this thread took in its
+    /// receive.
+    fn taken_by(&mut self, reply: ObjId, receiver: ObjId) -> Result<(), Error> {
+        let born = self.obj(receiver)?.born;
+        self.obj_mut(reply)?.taker = Some((receiver, born));
+        Ok(())
+    }
+
+    /// A caller the thread took was let go with no answer: the hint
+    /// word of the message buffer the thread has now is one more
+    /// (kernel spec §6.2d). The buffer is looked for now: not the
+    /// frame the thread had at the meeting (review finding C-IPC-7).
+    /// A thread that is gone, or has no buffer, gets no hint.
+    fn hint(&mut self, taker: Option<(ObjId, u64)>) -> Result<(), Error> {
+        let Some((thread, born)) = taker else {
+            return Ok(());
+        };
+        let t = self.obj(thread)?;
+        if t.kind != Some(Kind::Thread) || t.born != born {
+            return Ok(());
+        }
+        if let Some(frame) = self.thread_buffer(thread) {
+            let f = self.obj_mut(frame)?;
+            f.hinted = f.hinted.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    /// How many times the hint word of the message buffer this frame
+    /// is has been counted up. For checkers.
+    #[must_use]
+    pub fn hinted(&self, frame: ObjId) -> u64 {
+        self.objs.get(usize::from(frame.0)).map_or(0, |f| f.hinted)
+    }
+
+    /// The thread that took the caller a Reply object holds. For
+    /// checkers.
+    #[must_use]
+    pub fn taker_of(&self, reply: ObjId) -> Option<ObjId> {
+        self.objs
+            .get(usize::from(reply.0))
+            .and_then(|r| r.taker)
+            .map(|(t, _)| t)
+    }
+
     /// The Reply object's count of meetings, of answers, and whether
     /// it holds a caller now.
     fn meetings(&self, reply: ObjId) -> Result<(u64, u64, bool), Error> {
@@ -367,6 +412,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Err(Error::Internal);
             }
             r.holds = None;
+            // A caller let go with no answer: the thread that took
+            // it is given the hint to ask (kernel spec §6.2d).
+            let taker = r.taker.take();
+            if matches!(wait, Wait::Answering { .. }) {
+                self.hint(taker)?;
+            }
             // The time it lent comes back with it.
             self.unlend(reply.0, Some(thread))?;
         }
@@ -812,6 +863,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 r.answer = Some(Ok(badge));
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
                 self.met(reply.0)?;
+                self.taken_by(reply.0, receiver)?;
                 // A receiver with no time of its own runs on the
                 // caller's (kernel spec §6.2).
                 self.lend(caller, receiver, reply)?;
@@ -1125,6 +1177,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     });
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
                     self.met(reply.0)?;
+                    self.taken_by(reply.0, receiver)?;
                     self.lend(caller, receiver, reply)?;
                     let r = self.obj_mut(receiver)?;
                     r.answer = Some(Ok(badge));
@@ -1299,6 +1352,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let p = self.obj_mut(pcap.obj)?;
         p.holds = None;
+        p.taker = None;
         p.answered = p.answered.checked_add(1).ok_or(Error::Internal)?;
         let c = self.obj_mut(caller)?;
         c.wait = None;

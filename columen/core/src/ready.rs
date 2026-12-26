@@ -314,8 +314,9 @@ impl<M: Mem> Kernel<M> {
                 thread: me,
                 space: self.stamped(space)?,
                 root: self.stamped(root)?,
+                sched: self.bound_to(t)?,
             };
-            self.set_run(block, Some(run))?;
+            self.set_run(block, run)?;
             // A period of its budget starts, if none runs, and the
             // core counts from now, by the words it reads here.
             if let Some(s) = t.sched(&self.mem, self.keys)? {
@@ -329,7 +330,13 @@ impl<M: Mem> Kernel<M> {
             let counted = self.counted(t)?;
             self.set_count(block, counted)?;
             self.set_block_word(block, cb::SINCE, self.time)?;
-            self.set_block_word(block, cb::UNCOUNTED, 0)?;
+            // A core counts before it takes (`settle`), and a count
+            // leaves nothing left out: counts left out here would be
+            // kept from the budget of the thread it takes (review
+            // finding C-B-6).
+            if self.block_word(block, cb::UNCOUNTED)? != 0 {
+                return Err(Fault::Corrupt(block));
+            }
             self.requeue(t)?;
             match self.registers_of(block)? {
                 Some(before) if before != me => {

@@ -1278,6 +1278,13 @@ mod tests {
             Err(io::Error::from_raw_os_error(libc::EDQUOT))
         });
         assert_eq!((got.unwrap_err().raw_os_error(), tries), (Some(libc::EDQUOT), 1));
+        // A graphics queue another client holds (EUSERS) is not waited out.
+        let mut tries = 0;
+        let got: io::Result<()> = wait_out_busy(Duration::from_secs(5), Duration::from_millis(1), || {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(libc::EUSERS))
+        });
+        assert_eq!((got.unwrap_err().raw_os_error(), tries), (Some(libc::EUSERS), 1));
 
         // The wait is bounded: a driver that never lets go ends as EBUSY.
         let mut tries = 0;

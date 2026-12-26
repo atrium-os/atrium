@@ -824,6 +824,12 @@ pub struct ColorAttachment {
     /// The tiled target's mip count (`1..=15`), which places every level;
     /// `1` for a linear target.
     pub mip_levels: u32,
+    /// The layer drawn into, of a layered tiled target (gfx1036 only): `va`
+    /// is then the image's, and the CB finds the layer itself (its swizzle
+    /// XORs the slice into the address). `0` for any other target.
+    pub layer: u32,
+    /// The layered tiled target's layer count (`1..=8192`); `1` otherwise.
+    pub layers: u32,
 }
 
 impl Default for ColorAttachment {
@@ -839,6 +845,8 @@ impl Default for ColorAttachment {
             dcc: false,
             mip_level: 0,
             mip_levels: 1,
+            layer: 0,
+            layers: 1,
         }
     }
 }
@@ -1699,6 +1707,16 @@ pub struct RenderPassBuilder {
     last_z_clamp_viewport: bool,
     last_depth_clamp_zero_one: bool,
     gfx10: bool,
+    /// GFX10.3 primitive batch binning (`set_gfx10_binning`).
+    gfx10_binning: bool,
+    /// GFX10.3 `DB_RENDER_OVERRIDE` and late Z for every draw
+    /// (`set_gfx10_db_tests`).
+    gfx10_db_render_override: u32,
+    gfx10_late_z: bool,
+    /// GFX10.3 geometry-engine diagnostics (`set_gfx10_ge_tests`).
+    gfx10_break_wave_at_eoi: bool,
+    gfx10_reuse_off: bool,
+    gfx10_vs_w32_en: bool,
     /// GFX10.3 packs each face's reference, compare mask and write mask
     /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
     /// dynamic update of one field rewrites the others unchanged.
@@ -1774,6 +1792,12 @@ impl RenderPassBuilder {
             last_z_clamp_viewport: true,
             last_depth_clamp_zero_one: false,
             gfx10: false,
+            gfx10_binning: false,
+            gfx10_db_render_override: 0,
+            gfx10_late_z: false,
+            gfx10_break_wave_at_eoi: false,
+            gfx10_reuse_off: true,
+            gfx10_vs_w32_en: false,
             gfx10_stencil: [[0; 3]; 2],
             next_depth_htile: None,
             depth_htile_bound: false,
@@ -2230,7 +2254,7 @@ impl RenderPassBuilder {
                 self.g.reg(r_info, 0);
                 continue;
             }
-            if att.mip_level != 0 || att.mip_levels != 1 {
+            if att.mip_level != 0 || att.mip_levels != 1 || att.layer != 0 || att.layers != 1 {
                 return Err("GFX12 colour attachments are one mip of their own");
             }
             let (num_fragments, mip0_width, color_sw_mode) = if att.sample_count == 4 {
@@ -4139,6 +4163,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -4174,6 +4200,8 @@ mod tests {
                     dcc: false,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 },
                 ColorAttachment {
                     va: 0x2_0000_0000,
@@ -4186,6 +4214,8 @@ mod tests {
                     dcc: false,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 },
                 ColorAttachment {
                     va: 0x3_0000_0000,
@@ -4198,6 +4228,8 @@ mod tests {
                     dcc: false,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 },
                 ColorAttachment {
                     va: 0x4_0000_0000,
@@ -4210,6 +4242,8 @@ mod tests {
                     dcc: false,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 },
             ],
             depth_stencil: None,
@@ -4449,6 +4483,8 @@ mod tests {
                         dcc: false,
                         mip_level: 0,
                         mip_levels: 1,
+                        layer: 0,
+                        layers: 1,
                     };
                     5
                 ],
@@ -4671,6 +4707,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             },
             ColorAttachment {
                 va: 0x2000_0000,
@@ -4683,6 +4721,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             },
             ColorAttachment {
                 va: 0x3000_0000,
@@ -4695,6 +4735,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             },
             ColorAttachment {
                 va: 0x4000_0000,
@@ -4707,6 +4749,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             },
         ];
         desc.depth_stencil = Some(DepthStencilAttachment {
@@ -5015,6 +5059,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5447,6 +5493,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5977,6 +6025,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             },
             ColorAttachment {
                 va: 0x2100_0000,
@@ -5989,6 +6039,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             },
         ];
         let mut pipe = base_pipeline();
@@ -6075,6 +6127,8 @@ mod tests {
             dcc: false,
             mip_level: 0,
             mip_levels: 1,
+            layer: 0,
+            layers: 1,
         });
         let mut rp_mrt = RenderPassBuilder::new();
         rp_mrt
@@ -6143,6 +6197,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -6841,6 +6897,8 @@ mod tests {
                     dcc: false,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 },
                 ColorAttachment {
                     va: 0,
@@ -6923,6 +6981,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -7043,6 +7103,8 @@ mod tests {
                 dcc: false,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -7181,6 +7243,8 @@ mod tests {
                     dcc: false,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 }],
                 depth_stencil: None,
                 sample_count: 1,
@@ -7212,6 +7276,8 @@ mod tests {
                     dcc: true,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 }],
                 depth_stencil: None,
                 sample_count: 1,
@@ -7243,6 +7309,8 @@ mod tests {
                     dcc: true,
                     mip_level: 0,
                     mip_levels: 1,
+                    layer: 0,
+                    layers: 1,
                 }],
                 depth_stencil: None,
                 sample_count: 4,
@@ -7276,6 +7344,8 @@ mod tests {
                 dcc: true,
                 mip_level: 0,
                 mip_levels: 1,
+                layer: 0,
+                layers: 1,
             }],
             depth_stencil: None,
             sample_count: 1,

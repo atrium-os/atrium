@@ -783,7 +783,12 @@ note, for the review:
   time is on; there is no home field of the thread and no "core that resumed it". Time
   is handed out for a core, so whoever holds the SchedControl decides where a thread
   runs, and a test image needs no call of its own to put a thread on a second core. A
-  thread whose time moves joins the other core's queue at the tail.
+  thread whose time moves joins the other core's queue at the tail. And a thread
+  whose SchedContext becomes another (lent time in place of its reserve, or the
+  other way) joins the tail of the queue of its new time's core, also when that is
+  the core it ran on: a change of time is a new turn. If it kept its turn a thread
+  could hold a core by bringing such changes about itself, since a receive cut
+  short is in a server's own hands (C-B-9; review of 2505818e).
 - *The address space is not part of "can run".* A thread is queued by `can_run` alone
   (a capability, resumed, not waiting, time), which only ever changes one thread at a
   time. Whether its address space has a top table is looked at when the thread is at
@@ -1029,11 +1034,33 @@ as in the model: `BadArgument` for a budget above its period, a period above
 end, or none, and no budget (`unslice`). The hardware layer's `Configure` still
 calls the latter: the ABI changes with the hardware step.
 
+**The time a core took a thread with.** A core's block names, beside the thread it
+runs, the SchedContext that thread was bound to at the take (`RUN_SCHED`, words 35
+and 36; header and birth stamp, with a budget or without). `still_runs` is false
+where the thread is bound to another by now, so every place that asks it (entry and
+exit of a call, `stop_others`, `own_stops` at a timer's entry) sends the thread
+through `stand_down` and a take on the core the new time is on (C-B-9). The same
+SchedContext put on another core by its owner is no stop (C-S1-2). Before this only
+contexts with a budget were compared (`Counted`), and a thread that changed between
+two contexts without one ran on where it was. With queues the follow at the exit of
+`run_unsettled` (C-L-14) now finds nothing to move: a thread that was lent time in
+its own call has left the core; it still acts where a test hands a core its thread.
+
 **Where a core counts.** `Kernel::count`, the first thing in `settle`: once for
 everything a core does under the lock, as it leaves. A core that waits in a call
 counts when the call is over. What is charged is the context in the core's block,
 whatever the thread is bound to by then (C-B-2), and the words are cleared once the
-core has counted after it stopped running the thread. `take` reads the context,
+core has counted after it stopped running the thread. A core that stops running
+its thread while it has a record of its own open (it answers another core's record
+while it waits, or its own call leaves its thread waiting or stopped) does not
+wait for the call's end: `stand_down` (module `cores/stand.rs`, which alone can
+clear the block's thread: `set_run` takes a thread), the one place where a core's
+block comes to name no thread, counts there (`count_out`) and clears the words, so that the end of
+the call charges nothing (C-B-6, C-B-7). A count that finds the context out of time already
+leaves it where it is on the timer: a core that was asked to stop a thread ran it
+until it answered, and another core may have run the context out for another thread
+by then. A core counts before it takes, so a take finds no counts left out, and
+says `Corrupt` if it does. `take` reads the context,
 starts a period if none runs (`begins`) and sets the count. `set_timers` asks
 `Kernel::wants`: the earliest of the tree's and the end of the running thread's
 budget.
@@ -1402,6 +1429,31 @@ answers meetings less answers, less one if a caller is held now. Both read
 through a capability with the read right and write nothing. A new Reply
 object is zeroed memory, so it counts from the start. The lockstep runs
 compare both words of every Reply object with the model's after every step.
+
+## 4o. The hint that says "ask now" (2026-12-26; kernel spec §6.2d)
+
+- **Layout.** Reply words `TAKER` (5) and `TAKER_BORN` (6): the thread that took
+  the caller the object holds, by header address and birth stamp, set in
+  `held_for_answer` at both meeting sites and cleared when the caller is let go.
+  It is a link that may dangle (the thread can be destroyed while the caller
+  waits), so it is only ever looked up by its stamp (`Header::lookup`).
+  `columen_abi::buffer::HINT` is word 252 of a message buffer.
+- **Where the hint is written.** `leave_place`, the `Answering` arm, which every
+  end of a caller's wait comes through: if the Reply object still names a taker
+  the caller leaves unanswered, and `hint` adds one to the word. The answer's
+  path (`reply`) clears the name before it calls `leave`, so an answered
+  caller counts nothing.
+- **`hint`.** Looks the thread up by address and birth, checks that it is a
+  thread, finds the buffer through the thread's own slot (`thread_buffer`) at
+  that moment, and stores the word plus one, wrapping. No frame is remembered
+  from the meeting (C-IPC-7). A fixed number of steps, under the lock.
+- **Model.** `Obj::taker` on a Reply object, `Obj::hinted` on a frame;
+  `State::hinted`, `State::taker_of`; the invariant that a Reply object names a
+  taker exactly while it holds a caller.
+- **Lockstep.** After every step the harness adds to its copy of each followed
+  buffer's word what the model counted there (`count_hints`) and compares the
+  word (`compare_hints`), also after steps that carry no message; `compare`
+  checks the taker of every Reply object.
 
 ## 5. Order of building
 

@@ -19,7 +19,7 @@ if $R trap $F/trap.so 2>/tmp/k1.err; then fail "trap ran without hospes_trap.ko"
 fi
 
 kldload ./hospes_trap.ko || { echo "FAIL kldload"; exit 1; }
-echo "== $(dmesg | grep 'hospes_trap: syscall' | tail -1)"
+echo "== $(dmesg | grep 'hospes_trap: systrap' | tail -1)"
 
 # 2. Every fixture, under capability mode: loader tests, the isolation probe, the trap.
 if sh ./hospes-build.sh test $R $F; then pass "fixtures (with the probe and trap.so)"; else fail "fixtures"; fi
@@ -27,6 +27,20 @@ if sh ./hospes-build.sh test $R $F; then pass "fixtures (with the probe and trap
 # 3. The same as nobody.
 chmod -R a+rX . 
 if su -m nobody -c "$R trap $F/trap.so" 2>&1 | tail -1 | grep -q '^PASS'; then pass "trap.so as nobody"; else fail "trap.so as nobody"; fi
+
+# The allow table (HOSPES_TRAP_ALLOW_ADD, _ALLOW_ONLY): only registered text may call.
+if [ -x bin/allow_only ]; then
+    out=$(su -m nobody -c "$PWD/bin/allow_only" 2>&1)
+    if [ "$(echo "$out" | tail -1)" = "allow_only: 0 failed" ] && [ "$(echo "$out" | grep -c '^PASS')" -eq 12 ]; then
+        pass "allow table as nobody (12 checks)"
+    else
+        echo "$out"; fail "allow table"
+    fi
+elif [ "$ARCH" = x86_64 ]; then
+    fail "bin/allow_only missing"
+else
+    echo "note: the allow table test is amd64 only (its raw call is)"
+fi
 
 # 4. The module cannot unload while a process has a range table; it can once it exits.
 $R trap-hold $F/trap.so 2>/dev/null &

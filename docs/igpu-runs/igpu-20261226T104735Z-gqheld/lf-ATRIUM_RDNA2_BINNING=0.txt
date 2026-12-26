@@ -1,0 +1,31 @@
+
+running 2 tests
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... atrium-vk-icd: direct map unavailable (the executor offers no map fd); host-visible memory uses the copy path
+adapter: atrium-vk-icd (amd:4150)
+a batch of 576 disagrees: 392 px see another object, 89 the same one at another depth (worst 0.0159 of it); in x 234..=809 y 117..=677; 34 pairs of (seen, wanted), the most: [(143, (0, 341)), (102, (0, 340)), (95, (0, 342)), (65, (342, 342)), (24, (339, 339)), (17, (339, 340))]
+FAILED
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 955 px see another object, 80 the same one at another depth (worst 0.0038 of it); in x 216..=883 y 67..=717; 256 pairs of (seen, wanted), the most: [(15, (0, 1280)), (14, (0, 9759)), (14, (0, 1279)), (14, (0, 1033)), (13, (0, 4629)), (13, (0, 4628))]
+FAILED
+
+failures:
+
+---- a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one stdout ----
+a batch of 576: 565 rows in view, 481 px disagree (0.0522%), 921208 compared, 71665 unlit, 3667 differ (0.398%)
+
+thread 'a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one' (100193) panicked at tests/reference.rs:878:5:
+481 pixels disagree
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them stdout ----
+10,000 crates: 9668 in view, 1035 px disagree (0.1123%), frame ms 101.6 98.2 98.7 (render and readback, not a product number)
+
+thread 'ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them' (100199) panicked at tests/reference.rs:962:5:
+1035 pixels disagree
+
+
+failures:
+    a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
+    ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.40s
+

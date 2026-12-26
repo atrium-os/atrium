@@ -1005,9 +1005,13 @@ mod hw {
     }
 
     fn ps_wave64_enabled() -> bool {
-        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        // gfx1036: wave64 pixel shaders where the compiler finds them safe
+        // only with `ATRIUM_RDNA2_PS_WAVE64=1`: W3 gained 0.6% and Ludus's
+        // passes measured 3-4% slower (overlapping ranges), so wave32 stays
+        // the default though radv's is wave64.
         if target::is_gfx10() {
-            return false;
+            static GFX10: OnceLock<bool> = OnceLock::new();
+            return *GFX10.get_or_init(|| std::env::var("ATRIUM_RDNA2_PS_WAVE64").is_ok_and(|v| v == "1"));
         }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
@@ -1137,8 +1141,57 @@ mod hw {
         eprintln!("{line}");
     }
 
+    /// gfx1036 primitive batch binning as radv runs it (128x64 bins).
+    /// `ATRIUM_RDNA2_BINNING=0` turns it off, for timing.
+    fn rdna2_binning_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
+    }
+
+    /// gfx1036 depth-test diagnostics, off by default:
+    /// `ATRIUM_RDNA2_DB_OVERRIDE=<u32>` is every pass's `DB_RENDER_OVERRIDE`
+    /// (0x2a forces HiZ and HiS off), `ATRIUM_RDNA2_LATE_Z=1` makes every
+    /// draw `LATE_Z`. A jailed executor gets no environment, so there both
+    /// are off.
+    fn rdna2_db_tests() -> (u32, bool) {
+        static TESTS: OnceLock<(u32, bool)> = OnceLock::new();
+        *TESTS.get_or_init(|| {
+            let over = parse_u32_env("ATRIUM_RDNA2_DB_OVERRIDE").unwrap_or(0);
+            let late = std::env::var("ATRIUM_RDNA2_LATE_Z").is_ok_and(|v| v == "1");
+            if over != 0 || late {
+                log::warn!("depth tests: DB_RENDER_OVERRIDE {over:#x}, late Z {late} (a diagnostic)");
+            }
+            (over, late)
+        })
+    }
+
+    /// gfx1036 geometry-engine settings. Vertex reuse is off: with it,
+    /// indexed draws of shared-corner meshes lose instances (the RDNA2
+    /// spec, "Vertex reuse"). Diagnostics, all off by default:
+    /// `ATRIUM_RDNA2_GE_EOI=1` (`GE_CNTL.BREAK_WAVE_AT_EOI`),
+    /// `ATRIUM_RDNA2_REUSE_ON=1` (vertex reuse back on, to reproduce the
+    /// fault), `ATRIUM_RDNA2_VS_W32=1` (`VS_W32_EN`, as radv).
+    fn rdna2_ge_tests() -> (bool, bool, bool) {
+        static TESTS: OnceLock<(bool, bool, bool)> = OnceLock::new();
+        *TESTS.get_or_init(|| {
+            let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+            let t = (on("ATRIUM_RDNA2_GE_EOI"), !on("ATRIUM_RDNA2_REUSE_ON"), on("ATRIUM_RDNA2_VS_W32"));
+            if t.0 || !t.1 || t.2 {
+                log::warn!("geometry engine: break wave at EOI {}, reuse off {}, VS_W32_EN {} (a diagnostic)", t.0, t.1, t.2);
+            }
+            t
+        })
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_gfx10(target::is_gfx10());
+        b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
+        if target::is_gfx10() {
+            let (over, late) = rdna2_db_tests();
+            b.set_gfx10_db_tests(over, late);
+            let (eoi, reuse_off, vs_w32) = rdna2_ge_tests();
+            b.set_gfx10_ge_tests(eoi, reuse_off, vs_w32);
+        }
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
             .set_draw_state_dedup(wave29_opt_enabled())
@@ -1434,6 +1487,32 @@ mod hw {
 
         fn htile_va(&self) -> Option<u64> {
             self.htile.as_ref().map(|h| h.va)
+        }
+
+        /// A layered gfx1036 tiled colour image (`SW_64KB_R_X`), whose views
+        /// name their layers. Depth (`SW_64KB_Z_X`) and GFX12 images keep a
+        /// layer as its own surface.
+        fn layers_named(&self) -> bool {
+            self.sw_mode == atrium_rdna4_cmd::descriptors::SW_MODE_GFX10_64KB_R_X && self.array_layers > 1
+        }
+
+        /// How a descriptor or colour target reaches `layer` of this image:
+        /// `(va, base_array_layer, array_layers, bytes)`. A layered tiled
+        /// image is addressed from its base with the layer named, since the
+        /// swizzle XORs the slice index into the address; any other image's
+        /// layer is its own surface at `layer * one_layer_bytes`.
+        fn layer_view(&self, layer: u32) -> Result<(u64, u32, u32, u64), String> {
+            if layer >= self.array_layers.max(1) {
+                return Err(format!("layer {layer} is past the image's {} layers", self.array_layers));
+            }
+            if self.layers_named() {
+                return Ok((self.gpu_va(), layer, self.array_layers, self.layout.total_bytes));
+            }
+            let off = u64::from(layer)
+                .checked_mul(self.layout.one_layer_bytes)
+                .ok_or("image layer offset overflow")?;
+            let va = self.gpu_va().checked_add(off).ok_or("image layer VA overflow")?;
+            Ok((va, 0, 1, self.layout.one_layer_bytes))
         }
 
         fn gpu_va(&self) -> u64 {
@@ -3198,15 +3277,9 @@ mod hw {
                             t.array_layers
                         ));
                     }
-                    let layer_off = u64::from(array_layer)
-                        .checked_mul(t.layout.one_layer_bytes)
-                        .ok_or("tiled target write layer offset overflow")?;
-                    let layer_va = t
-                        .gpu_va()
-                        .checked_add(layer_off)
-                        .ok_or("tiled target write layer VA overflow")?;
+                    let (layer_va, base_layer, layers, surface_bytes) = t.layer_view(array_layer)?;
                     let (mip_w, mip_h) = t.mip_extent(mip_level)?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode, (mip_level, t.mip_levels.max(1)), (mip_w, mip_h)))
+                    Some((layer_va, t.width, t.height, fmt, bpp, surface_bytes, t.dcc, t.sw_mode, (mip_level, t.mip_levels.max(1), base_layer, layers), (mip_w, mip_h)))
                 } else {
                     None
                 }
@@ -3401,15 +3474,9 @@ mod hw {
                             t.array_layers
                         ));
                     }
-                    let layer_off = u64::from(array_layer)
-                        .checked_mul(t.layout.one_layer_bytes)
-                        .ok_or("tiled target read layer offset overflow")?;
-                    let layer_va = t
-                        .gpu_va()
-                        .checked_add(layer_off)
-                        .ok_or("tiled target read layer VA overflow")?;
+                    let (layer_va, base_layer, layers, surface_bytes) = t.layer_view(array_layer)?;
                     let (mip_w, mip_h) = t.mip_extent(mip_level)?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode, (mip_level, t.mip_levels.max(1)), (mip_w, mip_h)))
+                    Some((layer_va, t.width, t.height, fmt, bpp, surface_bytes, t.dcc, t.sw_mode, (mip_level, t.mip_levels.max(1), base_layer, layers), (mip_w, mip_h)))
                 } else {
                     None
                 }
@@ -3895,7 +3962,7 @@ mod hw {
                 layer_bytes,
                 false,
                 SW_MODE_64KB_2D,
-                (0, 1),
+                (0, 1, 0, 1),
                 x,
                 y,
                 w,
@@ -3962,7 +4029,7 @@ mod hw {
                 layer_bytes,
                 false,
                 SW_MODE_64KB_2D,
-                (0, 1),
+                (0, 1, 0, 1),
                 x,
                 y,
                 w,
@@ -4047,7 +4114,7 @@ mod hw {
                 layer_bytes,
                 false,
                 SW_MODE_64KB_2D,
-                (0, 1),
+                (0, 1, 0, 1),
                 x,
                 y,
                 w,
@@ -4279,7 +4346,23 @@ mod hw {
                     kind,
                     DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
                 );
-                let (va, view_type, array_layers, base_array_layer, slice_bytes) =
+                let (va, view_type, array_layers, base_array_layer, slice_bytes) = if t.layers_named() {
+                    // A layered tiled image: its base, the view's layers
+                    // named (BASE_ARRAY to the last layer), as radv makes
+                    // them; the swizzle XORs the slice into the address.
+                    let end = view
+                        .base_array_layer
+                        .checked_add(view.layer_count)
+                        .filter(|&e| view.layer_count >= 1 && e <= t.array_layers)
+                        .ok_or_else(|| format!("image view {id} layers past the image's {}", t.array_layers))?;
+                    let view_type = match view.view_type {
+                        WireImageViewType::Tex2D | WireImageViewType::Tex2DArray => ImageViewType::Tex2DArray,
+                        // BASE_ARRAY counts layers: a cube may start at any.
+                        WireImageViewType::Cube => ImageViewType::Cube,
+                        _ => return Err(format!("image view {id} of a layered tiled image must be 2D, 2D array or cube")),
+                    };
+                    (t.gpu_va(), view_type, end, view.base_array_layer, t.layout.total_bytes)
+                } else {
                     resolve_view_array_slice(
                         t.gpu_va(),
                         t.layout.one_layer_bytes,
@@ -4287,7 +4370,8 @@ mod hw {
                         view.base_array_layer,
                         view.layer_count,
                         t.depth,
-                    )?;
+                    )?
+                };
                 let sw_mode = t.sw_mode;
                 return Ok(ImageDescSource {
                     va,
@@ -4459,7 +4543,15 @@ mod hw {
                     SUBMIT_DEADLINE_NS,
                 )
             })
-            .map_err(|e| format!("vm.submit_multi failed: {e}"))?;
+            .map_err(|e| {
+                // EUSERS: another client holds the device's one graphics
+                // queue (gfx1036), which no wait here would end.
+                if e.raw_os_error() == Some(libc::EUSERS) {
+                    format!("vm.submit_multi failed: another client holds this GPU's graphics queue ({e})")
+                } else {
+                    format!("vm.submit_multi failed: {e}")
+                }
+            })?;
             if let Err(e) = self.sync.wait(fence_val, WAIT_TIMEOUT_MS) {
                 self.device_lost = true;
                 return Err(format!("sync.wait failed (device lost): {e}"));
@@ -4548,14 +4640,13 @@ mod hw {
                 return Err("GPU blit image subresource unsupported".into());
             }
             let (sub_off, mip_pitch, mip_w, mip_h) = image_subresource_offset(&t.layout, mip, layer, t.array_layers)?;
-            let (va, w, h, pitch, level, levels, bytes) = if !t.tiled_64kb && mip > 0 {
+            let (va, w, h, pitch, level, levels, bytes, base_layer, layers) = if !t.tiled_64kb && mip > 0 {
                 let va = t.gpu_va().checked_add(sub_off).ok_or("Blit mip VA overflow")?;
                 let bytes = u64::from(mip_pitch).checked_mul(u64::from(mip_h)).ok_or("Blit mip bytes overflow")?;
-                (va, mip_w, mip_h, mip_pitch, 0, 1, bytes)
+                (va, mip_w, mip_h, mip_pitch, 0, 1, bytes, 0, 1)
             } else {
-                let off = u64::from(layer).checked_mul(t.layout.one_layer_bytes).ok_or("Blit layer offset overflow")?;
-                let va = t.gpu_va().checked_add(off).ok_or("Blit layer VA overflow")?;
-                (va, t.width, t.height, if t.tiled_64kb { 0 } else { t.pitch_bytes }, mip, t.mip_levels, t.layout.one_layer_bytes)
+                let (va, base_layer, layers, bytes) = t.layer_view(layer)?;
+                (va, t.width, t.height, if t.tiled_64kb { 0 } else { t.pitch_bytes }, mip, t.mip_levels, bytes, base_layer, layers)
             };
             Ok((
                 ImageDescSource {
@@ -4564,12 +4655,12 @@ mod hw {
                     height: h,
                     pitch_bytes: pitch,
                     format,
-                    view_type: ImageViewType::Tex2D,
+                    view_type: if layers > 1 { ImageViewType::Tex2DArray } else { ImageViewType::Tex2D },
                     base_level: level,
                     last_level: level,
                     mip_levels: levels,
-                    array_layers: 1,
-                    base_array_layer: 0,
+                    array_layers: layers,
+                    base_array_layer: base_layer,
                     byte_size: Some(bytes),
                     allow_storage: storage,
                     sw_mode: t.sw_mode,
@@ -4678,9 +4769,10 @@ mod hw {
             surface_bytes: u64,
             dcc: bool,
             sw_mode: u32,
-            // (mip, mip count): a tiled image's levels are placed by the
-            // hardware from mip 0's extent and the count.
-            mip: (u32, u32),
+            // (mip, mip count, layer, layer count): a tiled image's levels
+            // and layers are placed by the hardware from mip 0's extent and
+            // the counts.
+            mip: (u32, u32, u32, u32),
             x: u32,
             y: u32,
             w: u32,
@@ -4752,12 +4844,15 @@ mod hw {
                 height: img_h,
                 pitch_bytes: 0,
                 format: fmt,
-                view_type: ImageViewType::Tex2D,
+                // One layer of a layered image is an array view from its
+                // base, as radv makes it; the kernel's 2D access reads slice
+                // BASE_ARRAY.
+                view_type: if mip.3 > 1 { ImageViewType::Tex2DArray } else { ImageViewType::Tex2D },
                 base_level: mip.0,
                 last_level: mip.0,
                 mip_levels: mip.1,
-                array_layers: 1,
-                base_array_layer: 0,
+                array_layers: mip.3,
+                base_array_layer: mip.2,
                 byte_size: Some(surface_bytes),
                 allow_storage: !detile,
                 sw_mode,
@@ -4826,7 +4921,7 @@ mod hw {
             surface_bytes: u64,
             dcc: bool,
             sw_mode: u32,
-            mip: (u32, u32),
+            mip: (u32, u32, u32, u32),
             src_x: u32,
             src_y: u32,
             w: u32,
@@ -4881,7 +4976,7 @@ mod hw {
             surface_bytes: u64,
             dcc: bool,
             sw_mode: u32,
-            mip: (u32, u32),
+            mip: (u32, u32, u32, u32),
             dst_x: u32,
             dst_y: u32,
             w: u32,
@@ -5097,6 +5192,10 @@ mod hw {
         cached_draw: Option<CachedDrawPipeline>,
         pending_queries: PendingQueryWrites,
         leading_timestamps: Vec<(u64, ResourceId, u32)>,
+        /// The bound pixel shader's wave size (gfx1036), and how many draws
+        /// of the pass ran wave32 and wave64.
+        ps_wave64_now: bool,
+        ps_wave_draws: [u32; 2],
         pass_began: bool,
     }
 
@@ -6099,13 +6198,16 @@ mod hw {
                     };
                     let layer = rp.layer()?;
                     let mip = rp.base_mip;
-                    let (att_va, att_w, att_h, mip_pitch) = if t.tiled_64kb && t.mip_levels > 1 {
-                        // A tiled image's mips: the CB takes the image's
-                        // address, mip 0's extent and the mip count, and
-                        // places the level itself (one layer: tiled images
-                        // with mips have one).
-                        if t.array_layers != 1 || layer != 0 {
-                            return Err(format!("colour attachment {} is a layered tiled image with mips", cid.raw()));
+                    let (att_va, att_w, att_h, mip_pitch) = if t.tiled_64kb && (t.mip_levels > 1 || t.layers_named()) {
+                        // A tiled image's mips and layers: the CB takes the
+                        // image's address, mip 0's extent and the counts,
+                        // and places the level and layer itself. SLICE_MAX is
+                        // the layer too: no shader can choose another (the
+                        // driver offers no geometry shaders or
+                        // shaderOutputLayer), and a multiview pass draws
+                        // each view's layer apart.
+                        if layer >= t.array_layers {
+                            return Err(format!("colour attachment {} layer {layer} is past its {}", cid.raw(), t.array_layers));
                         }
                         (t.gpu_va(), t.width, t.height, 0)
                     } else if mip != 0 {
@@ -6170,6 +6272,8 @@ mod hw {
                         dcc: t.dcc,
                         mip_level: if t.tiled_64kb { mip } else { 0 },
                         mip_levels: if t.tiled_64kb { t.mip_levels.max(1) } else { 1 },
+                        layer: if t.layers_named() { layer } else { 0 },
+                        layers: if t.layers_named() { t.array_layers } else { 1 },
                     });
                 }
                 let depth_att = if let Some(did) = rp.depth_id {
@@ -7074,6 +7178,14 @@ mod hw {
             log::debug!("pixel shader colour exports: fp16 mask {fp16_mask:#x}, gfx10 {}", target::is_gfx10());
             gfx_state.ps_col_export_comps = ps_col_export_comps;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
+            rp.ps_wave64_now = !gfx_state.ps_wave32;
+            if target::is_gfx10() && !gfx_state.ps_wave32 {
+                // The first few, so a run shows wave64 was used.
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    log::info!("gfx1036 pixel shader {ps_va:#x}: wave64, {ps_vgprs} VGPRs");
+                }
+            }
             gfx_state.ps_sched_tune = ps_sched_tune_enabled();
             let max_scratch_dwords = vs_scratch_dwords.max(ps_scratch_dwords);
             if max_scratch_dwords > 0 {
@@ -7515,14 +7627,14 @@ mod hw {
                         }
                     }
                     FrameOp::PipelineBarrier => {
-                        let dst_stage = match body.len() {
+                        let (src_stage, dst_stage) = match body.len() {
                             12 => {
                                 let w = words_exact::<3>(body, "PipelineBarrier")?;
-                                w[1]
+                                (w[0], w[1])
                             }
                             20 => {
                                 let w = words_exact::<5>(body, "PipelineBarrier")?;
-                                w[1]
+                                (w[0], w[1])
                             }
                             n => {
                                 return Err(format!(
@@ -7530,6 +7642,18 @@ mod hw {
                                 ));
                             }
                         };
+                        // Inside a pass (a subpass self-dependency) on
+                        // gfx1036: the earlier draws' pixels finish and land
+                        // before the later draws read, across bins; from the
+                        // fragment tests or the colour output (or a stage
+                        // mask that holds them), the CB and DB too.
+                        if target::is_gfx10() {
+                            if let Some(rb) = active_rp.as_mut().and_then(|rp| rp.rp_builder.as_mut()) {
+                                const ATTACHMENT_STAGES: u32 = 0x100 | 0x200 | 0x400 | 0x8000 | 0x1_0000;
+                                rb.gfx10_in_pass_barrier(src_stage & ATTACHMENT_STAGES != 0)
+                                    .map_err(|e| format!("in-pass barrier: {e}"))?;
+                            }
+                        }
                         if comp_has_work {
                             comp_blob.cs_partial_flush();
                             if pipeline_barrier_needs_l1_acquire(dst_stage, stream_nt_opt_enabled()) {
@@ -7673,6 +7797,8 @@ mod hw {
                             return Err("BeginRenderPass extent out of 1..=4096 range".into());
                         }
                         active_rp = Some(ActiveRenderPass {
+                            ps_wave64_now: false,
+                            ps_wave_draws: [0; 2],
                             color_ids,
                             depth_id: None,
                             sample_count,
@@ -8335,6 +8461,7 @@ mod hw {
                             &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
+                        rp.ps_wave_draws[usize::from(rp.ps_wave64_now)] += 1;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
                             .draw(
@@ -8395,6 +8522,7 @@ mod hw {
                             &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
+                        rp.ps_wave_draws[usize::from(rp.ps_wave64_now)] += 1;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
                             .draw_indexed(
@@ -8786,6 +8914,17 @@ mod hw {
                             return Err("EndRenderPass non-empty body".into());
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
+                        if target::is_gfx10() && rp.ps_wave_draws[0] > 0 && rp.ps_wave_draws[1] > 0 {
+                            // The first few passes that mix wave sizes, so a run shows them.
+                            static MIXED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if MIXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                log::info!(
+                                    "gfx1036 pass with mixed pixel-shader waves: {} wave32 and {} wave64 draws",
+                                    rp.ps_wave_draws[0],
+                                    rp.ps_wave_draws[1]
+                                );
+                            }
+                        }
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         if rp.pending_mrt_fast_clear.is_some() {
                             Self::ensure_rp_builder_ready(
@@ -9330,9 +9469,12 @@ mod hw {
                             }
                             _ => None,
                         };
-                        if tiled_64kb && mip_levels > 1 {
-                            // A tiled image's mips are placed by the
-                            // hardware: each is cleared through its own view.
+                        // (gfx1036 tiles colour SW_64KB_R_X only, so a
+                        // layered one there names its layers.)
+                        if tiled_64kb && (mip_levels > 1 || (array_layers > 1 && target::is_gfx10())) {
+                            // A tiled image's mips and layers are placed by
+                            // the hardware: each is cleared through its own
+                            // view (a whole layer of one mip by a fill).
                             flush_compute(
                                 st,
                                 &mut comp_blob,
@@ -10576,6 +10718,9 @@ mod hw {
                                         .ok_or("ResolveImage dst mip bytes overflow")?;
                                     (mip_va, mip_w, mip_h, mip_pitch, 0u32, 0u32, 1u32, mip_bytes)
                                 } else {
+                                    if t.layers_named() {
+                                        return Err("ResolveImage into a layered tiled image is not implemented".into());
+                                    }
                                     let layer_off = u64::from(dst_layer)
                                         .checked_mul(t.layout.one_layer_bytes)
                                         .ok_or("ResolveImage dst layer offset overflow")?;
@@ -12564,15 +12709,16 @@ mod hw {
                 req.usage,
                 footprint_sw_mode
             );
-            if tiled_64kb && req.mip_levels > 1 {
+            if tiled_64kb && (req.mip_levels > 1 || req.array_layers > 1) {
                 log::info!(
-                    "image {} {}x{} with {} mips: tiled, swizzle {}, a {}-byte chain",
+                    "image {} {}x{} with {} mips and {} layers: tiled, swizzle {}, {} bytes a layer",
                     id.raw(),
                     req.width,
                     req.height,
                     req.mip_levels,
+                    req.array_layers,
                     footprint_sw_mode,
-                    footprint.layout.total_bytes
+                    footprint.layout.one_layer_bytes
                 );
             }
             let layout = footprint.layout;
@@ -12760,6 +12906,14 @@ mod hw {
                 }
                 st.htile_logged = st.htile_logged.saturating_add(1);
             }
+            // A gfx1036 depth layer (SW_64KB_Z_X) is its own surface, reached
+            // by moving the VA: nothing names a depth slice. That holds only
+            // while each layer is whole 64 KiB blocks.
+            debug_assert!(
+                !(target::is_gfx10() && tiled_64kb && matches!(kind, DirectImageKind::DepthStencil { .. }))
+                    || (layout.one_layer_bytes % 65_536 == 0 && stencil_one_layer_bytes % 65_536 == 0),
+                "a gfx1036 depth layer is not 64 KiB aligned"
+            );
             st.targets.insert(
                 id,
                 DirectTarget {

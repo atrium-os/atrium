@@ -35,8 +35,15 @@ impl Drop for Dir {
 
 /// Write the yard, cook it, and delete what it was cooked from.
 fn bundle(dir: &Path) -> PathBuf {
-    let (source, cooked) = (dir.join("authoring"), dir.join("bundle"));
-    assert!(Command::new("python3").arg(env("LUDUS_YARD_FIXTURE")).arg(&source).status().unwrap().success());
+    bundle_of(dir, "bundle", &[])
+}
+
+/// The same for the yard written with `options` (`--figure`), cooked into
+/// `dir/name`.
+fn bundle_of(dir: &Path, name: &str, options: &[&str]) -> PathBuf {
+    let (source, cooked) = (dir.join("authoring"), dir.join(name));
+    let written = Command::new("python3").arg(env("LUDUS_YARD_FIXTURE")).arg(&source).args(options).status().unwrap();
+    assert!(written.success());
     let cook = Command::new(env("LUDUS_COOK")).arg(source.join("yard.gltf")).arg(&cooked).output().unwrap();
     assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
     assert!(!String::from_utf8_lossy(&cook.stdout).contains("left out"), "the yard cooks whole");
@@ -543,4 +550,91 @@ fn a_pile_of_crates_falls_as_one_batch() {
         .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
         .count();
     assert!(differ > 400, "the pile changed {differ} pixels of the last frame");
+}
+
+#[test]
+fn the_waver_sways_by_its_cooked_clip_and_costs_its_joints() {
+    let dir = Dir::new("waver");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "figure", &["--figure"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let swayed = play(&dir.0, &bundle, "swayed", "");
+    let count = |name: &str| *swayed.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!(count("waver"), 1);
+    assert!(!plain.counts.contains_key("waver") && !plain.counts.contains_key("joints"));
+    // Three hundred steps of a clip that turns two of the three joints:
+    // two joints a step, and no placement the plain yard does not send.
+    assert_eq!(count("joints"), 600);
+    assert_eq!(count("placements"), plain.counts["placements"]);
+    assert_eq!(swayed.at["ball"], plain.at["ball"]);
+    // Every step moved something, so every step was a version, and the
+    // last one was shown.
+    assert_eq!(count("commits"), 301);
+    assert_eq!(count("shown"), count("commits"));
+    // What the device took after the level opened is joints and nothing
+    // else: 48 bytes each, the two that move.
+    let joints = count("device-bytes-at-end") - count("device-bytes-at-open");
+    assert!(joints >= 96 && joints % 96 == 0, "{joints} bytes went to the device after the level");
+    // The waver is in the picture.
+    let differ = swayed.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    assert!(differ > 150, "the waver changed {differ} pixels of the last frame");
+    println!("the waver: {} joints sent, {joints} bytes to the device, {differ} pixels of the last frame", count("joints"));
+}
+
+#[test]
+fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
+    let dir = Dir::new("fountain");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "fountain", &["--fountain"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let sprayed = play(&dir.0, &bundle, "sprayed", "");
+    let count = |name: &str| *sprayed.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!(count("fountain"), 1);
+    assert!(!plain.counts.contains_key("fountain") && !plain.counts.contains_key("sprays"));
+    // Three hundred steps: the emitter's numbers once a step, and no
+    // placement the plain yard does not send.
+    assert_eq!(count("sprays"), 300);
+    assert_eq!(count("placements"), plain.counts["placements"]);
+    assert_eq!(sprayed.at["ball"], plain.at["ball"]);
+    assert_eq!(count("commits"), 301);
+    assert_eq!(count("shown"), count("commits"));
+    // A step costs the channel the emitter's record and a commit: far
+    // less than one particle row each for the 135 that are alive.
+    let moved = (count("move-bytes") - plain.counts["move-bytes"]) / 300;
+    assert!((60..400).contains(&moved), "a step of the fountain put {moved} bytes on the channel");
+    // The basin and its water are in the picture.
+    let differ = sprayed.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    assert!(differ > 150, "the fountain changed {differ} pixels of the last frame");
+    println!("the fountain: {} emitters sent, {moved} bytes a step, {differ} pixels of the last frame", count("sprays"));
+}
+
+#[test]
+fn the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte() {
+    let dir = Dir::new("toon");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "toon", &["--toon"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let toon = play(&dir.0, &bundle, "toon", "");
+    let count = |name: &str| *toon.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!(count("looks"), 1);
+    assert!(!plain.counts.contains_key("looks"));
+    // The same play: the stage and its numbers went with the level, and
+    // no step sends anything the plain yard does not.
+    assert_eq!(toon.at["ball"], plain.at["ball"]);
+    for same in ["placements", "commits", "shown", "move-bytes"] {
+        assert_eq!(count(same), plain.counts[same], "{same}");
+    }
+    let more = count("level-bytes") - plain.counts["level-bytes"];
+    assert!((1..400).contains(&more), "the look put {more} bytes on the channel");
+    // The ball, and nothing but a ball's worth of the picture, differs.
+    let differ = toon.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    let all = toon.frame.2.len();
+    assert!(differ > 100 && differ < all / 20, "the stage changed {differ} of {all} pixels of the last frame");
+    println!("the toon ball: {more} bytes with the level, {differ} of {all} pixels of the last frame");
 }

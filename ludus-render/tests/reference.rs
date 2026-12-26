@@ -2,6 +2,8 @@
 //! lighting, on whatever Vulkan adapter this host has. Needs
 //! `sh shaders/build.sh` first.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,9 +24,10 @@ const TOLERATED: f64 = 0.0002;
 
 
 fn renderer() -> Renderer<Vulkan> {
-    let files = ludus_render::ShaderFiles::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders")))
+    let files = ludus_render::ShaderFiles::read(&common::shaders())
         .unwrap_or_else(|e| panic!("{e}; run `sh ludus-render/shaders/build.sh`"));
     let device = Vulkan::new(WIDTH as u32, HEIGHT as u32).expect("a Vulkan adapter");
+    common::adapter(&device.name());
     let shaders = files.shaders();
     Renderer::new(device, &shaders, 4096).unwrap()
 }
@@ -110,6 +113,7 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         texture: None,
         batch: None,
         pose: None,
+        stage: None,
     }
 }
 
@@ -131,6 +135,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 camera: camera(),
                 environment: environment(),
                 sun: None,
+                emitters: Vec::new(),
             },
         ),
         (
@@ -147,6 +152,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 camera: camera(),
                 environment: environment(),
                 sun: None,
+                emitters: Vec::new(),
             },
         ),
         (
@@ -157,6 +163,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 camera: camera(),
                 environment: environment(),
                 sun: None,
+                emitters: Vec::new(),
             },
         ),
     ]
@@ -210,6 +217,7 @@ fn lighting(frame: &Frame, snapshot: &Snapshot) -> (usize, usize, usize) {
 
 #[test]
 fn sunlit_scenes_match_the_reference_lighting_and_its_shadows() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     // Placed for the first scene so that the quad's shadow falls on the wall
     // beside it, where the eye can see it; lower over the others.
@@ -290,6 +298,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
             texture: texture.cloned(),
             batch: None,
         pose: None,
+        stage: None,
         }
     };
     Snapshot {
@@ -305,11 +314,13 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.9, 0.6, 0.3])),
+        emitters: Vec::new(),
     }
 }
 
 #[test]
 fn textured_surfaces_match_the_reference_in_light_and_shadow() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     let texture = painted(256, [1.0, 1.0, 1.0]);
     let snapshot = textured_scene(&texture);
@@ -373,11 +384,13 @@ fn take(s: &Snapshot) -> Snapshot {
                 texture: g.texture.clone(),
                 batch: g.batch,
                 pose: g.pose.clone(),
+                stage: g.stage.clone(),
             })
             .collect(),
         camera: s.camera.clone(),
         environment: s.environment.clone(),
         sun: s.sun.clone(),
+        emitters: s.emitters.clone(),
     }
 }
 
@@ -397,8 +410,81 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
         .count()
 }
 
+/// The disagreements that are not a matter of which side of an outline a
+/// pixel's centre fell: a pixel that sees an object the reference sees in
+/// none of the eight pixels around it either, or the same object at
+/// another depth. A correct rasteriser has none, whatever its edge rule.
+/// A fault that moves an object by one pixel is not counted here: the
+/// count of all disagreements and the tolerance asserted on it see that.
+fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
+    let (wide, high) = (WIDTH as i64, HEIGHT as i64);
+    let mut count = 0;
+    for (at, pair) in frame.visibility.iter().zip(reference).enumerate() {
+        let seen = match pair {
+            (None, None) => continue,
+            (Some((a, da)), Some((b, db))) if a == b => {
+                if (da - db).abs() > 1e-3 * db.max(1.0) {
+                    count += 1;
+                }
+                continue;
+            }
+            (seen, _) => seen.map(|(id, _)| id),
+        };
+        let (x, y) = (at as i64 % wide, at as i64 / wide);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).any(|(nx, ny)| {
+            (0..wide).contains(&nx) && (0..high).contains(&ny) && reference[(ny * wide + nx) as usize].map(|(id, _)| id) == seen
+        });
+        if !near {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Where a frame and the reference disagree, for whoever reads a failure:
+/// how many pixels see another object and how many the same one at
+/// another depth, the box around them, and the pairs seen most.
+fn disagreeing(frame: &Frame, reference: &[Option<(u32, f32)>]) -> String {
+    let (mut other, mut deep, mut worst) = (0usize, 0usize, 0.0f32);
+    let (mut low, mut high) = ([usize::MAX; 2], [0usize; 2]);
+    let mut pairs = std::collections::BTreeMap::<(i64, i64), usize>::new();
+    for (at, pair) in frame.visibility.iter().zip(reference).enumerate() {
+        let (seen, wanted) = match pair {
+            (None, None) => continue,
+            (Some((a, da)), Some((b, db))) if a == b => {
+                let off = (da - db).abs() / db.max(1.0);
+                if off <= 1e-3 {
+                    continue;
+                }
+                deep += 1;
+                worst = worst.max(off);
+                (i64::from(*a), i64::from(*b))
+            }
+            // -1: nothing is seen there.
+            (a, b) => (a.map_or(-1, |v| i64::from(v.0)), b.map_or(-1, |v| i64::from(v.0))),
+        };
+        if seen != wanted {
+            other += 1;
+        }
+        *pairs.entry((seen, wanted)).or_default() += 1;
+        let xy = [at % WIDTH, at / WIDTH];
+        for c in 0..2 {
+            low[c] = low[c].min(xy[c]);
+            high[c] = high[c].max(xy[c]);
+        }
+    }
+    let mut most: Vec<_> = pairs.iter().map(|(pair, n)| (*n, *pair)).collect();
+    most.sort_unstable_by(|a, b| b.cmp(a));
+    most.truncate(6);
+    format!(
+        "{other} px see another object, {deep} the same one at another depth (worst {worst:.4} of it); in x {}..={} y {}..={}; {} pairs of (seen, wanted), the most: {most:?}",
+        low[0], high[0], low[1], high[1], pairs.len()
+    )
+}
+
 #[test]
 fn every_fixture_scene_sees_what_the_reference_sees() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     println!("adapter: {}", renderer.device().name());
     for (name, snapshot) in scenes() {
@@ -448,6 +534,7 @@ fn every_fixture_scene_sees_what_the_reference_sees() {
 
 #[test]
 fn the_comparison_fails_when_the_camera_is_nudged() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     let (_, mut snapshot) = scenes().remove(1);
     let frame = renderer.render(&snapshot).unwrap();
@@ -459,6 +546,7 @@ fn the_comparison_fails_when_the_camera_is_nudged() {
 
 #[test]
 fn held_geometry_is_not_sent_again_when_only_placements_change() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     let (_, mut snapshot) = scenes().remove(1);
     let first = renderer.render(&snapshot).unwrap();
@@ -485,6 +573,7 @@ fn held_geometry_is_not_sent_again_when_only_placements_change() {
 
 #[test]
 fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
+    let _alone = common::alone();
     use ludus_render::device::Readback;
     let mut renderer = renderer();
     let (_, snapshot) = scenes().remove(1);
@@ -521,6 +610,7 @@ fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
 /// is the same frame, and every part of every frame is counted.
 #[test]
 fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
+    let _alone = common::alone();
     use ludus_render::device::Readback;
     let mut renderer = renderer();
     let (_, snapshot) = scenes().remove(1);
@@ -548,6 +638,7 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
 /// renderer throughout: the check is of this renderer's own map.)
 #[test]
 fn the_shadow_map_is_kept_only_while_its_pass_would_read_the_same() {
+    let _alone = common::alone();
     // How many pixels are lit unlike the reference, within the tolerance or not.
     let unlike = |frame: &Frame, snapshot: &Snapshot| {
         let (compared, wrong, _) = lighting(frame, snapshot);
@@ -625,6 +716,7 @@ fn bounds(positions: &[[f32; 3]]) -> [[f32; 3]; 2] {
 /// the sun than the map's window still casts into it.
 #[test]
 fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     let (_, mut snapshot) = scenes().remove(1);
     let towards = [0.5, 0.7, 0.6];
@@ -763,6 +855,7 @@ fn crowd(side: u32) -> Snapshot {
                 [0., 0., size, 1.0 + 0.3 * (row as f32 * 0.61).sin()],
             ]),
             pose: None,
+            stage: None,
             texture: None,
             batch: Some(InBatch { node: 9, row, base, tint }),
         });
@@ -773,6 +866,7 @@ fn crowd(side: u32) -> Snapshot {
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.3, 1.0])),
+        emitters: Vec::new(),
     }
 }
 
@@ -787,6 +881,7 @@ fn apart(s: &Snapshot) -> Snapshot {
 
 #[test]
 fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     // As many blocks as leave the shadows' edges within what the lighting
     // comparison tolerates: drawn one by one they differ by the same count.
@@ -810,6 +905,7 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
         wrong as f64 * 100.0 / reference.len() as f64,
         differ as f64 * 100.0 / compared as f64
     );
+    common::say(&format!("a batch of {rows} disagrees: {}", disagreeing(&first, &reference)));
     assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
     assert!(unlit > compared / 50 && unlit < compared * 49 / 50, "{unlit} of {compared}");
     assert!(differ as f64 <= LIGHT_TOLERATED * compared as f64, "{differ} of {compared} pixels differ");
@@ -848,7 +944,11 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
     inside[2][3] = if inside[2][3] > 1.0 { 0.85 } else { 1.15 };
     let kept = renderer.render(&snapshot).unwrap();
     assert_eq!(kept.uploaded_bytes, 52);
-    let fresh = self::renderer().render(&snapshot).unwrap();
+    // The first is closed before the second is opened: a GPU may give one
+    // client at a time its graphics queue.
+    drop(renderer);
+    let mut renderer = self::renderer();
+    let fresh = renderer.render(&snapshot).unwrap();
     let apart = |a: &Frame, b: &Frame| {
         a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
     };
@@ -862,8 +962,72 @@ fn a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one() {
     println!("the frame before the move against the scene after it: {differ} of {compared} differ in light");
 }
 
+/// A batch with parts of the draw left out, for narrowing a fault of a
+/// driver: each arm is compared with the reference of the same scene.
+/// The environment says what to leave out; with nothing set it is the
+/// crowd of 576 with its sun, drawn as it always is.
+///   LUDUS_PROBE_SIDE=N        N by N blocks (24; 100 is ten thousand)
+///   LUDUS_PROBE_ROWS=A,B,...  only the first A rows, then the first B, ...
+///   LUDUS_PROBE_NO_SUN=1      no sun: no shadow pass, no shadow lookup
+///   LUDUS_PROBE_NO_WALL=1     no wall: the batch alone in the pass
+///   LUDUS_PROBE_ONE_A_DRAW=1  one draw an instance, by its first instance
+///   LUDUS_PROBE_APART=1       each row a model of its own (no rows at all)
+#[test]
+fn a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it() {
+    let _alone = common::alone();
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    let side: u32 = std::env::var("LUDUS_PROBE_SIDE").ok().map_or(24, |v| v.parse().expect("LUDUS_PROBE_SIDE"));
+    assert!((1..=100).contains(&side), "LUDUS_PROBE_SIDE takes 1 to 100");
+    let all = side * side;
+    let counts: Vec<u32> = match std::env::var("LUDUS_PROBE_ROWS") {
+        Ok(list) => list.split(',').map(|n| n.parse().expect("LUDUS_PROBE_ROWS")).collect(),
+        Err(_) => vec![all],
+    };
+    let (no_sun, no_wall) = (set("LUDUS_PROBE_NO_SUN"), set("LUDUS_PROBE_NO_WALL"));
+    let (one_a_draw, apart_rows) = (set("LUDUS_PROBE_ONE_A_DRAW"), set("LUDUS_PROBE_APART"));
+    let mut worst = 0;
+    for rows in counts {
+        assert!((1..=all).contains(&rows), "LUDUS_PROBE_ROWS takes 1 to {all}");
+        let mut snapshot = crowd(side);
+        snapshot.geometry.truncate(1 + rows as usize);
+        if no_wall {
+            snapshot.geometry.remove(0);
+        }
+        if no_sun {
+            snapshot.sun = None;
+        }
+        if apart_rows {
+            snapshot = apart(&snapshot);
+        }
+        let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+        let mut renderer = renderer();
+        renderer.device_mut().one_instance_a_draw = one_a_draw;
+        // Twice: the second frame uploads nothing and draws the same.
+        let first = renderer.render(&snapshot).unwrap();
+        let again = renderer.render(&snapshot).unwrap();
+        assert_eq!(again.uploaded_bytes, 0);
+        let switches = format!(
+            "probe side {side} rows {rows} no-sun {} no-wall {} one-a-draw {} apart {}",
+            u8::from(no_sun), u8::from(no_wall), u8::from(one_a_draw), u8::from(apart_rows)
+        );
+        for (which, frame) in [("first", &first), ("again", &again)] {
+            let wrong = disagreements(frame, &reference);
+            let real = off_outlines(frame, &reference);
+            common::say(&format!(
+                "{switches}: {which} frame {real} px wrong off outlines, {wrong} px disagree in all: {}",
+                disagreeing(frame, &reference)
+            ));
+            worst = worst.max(wrong);
+        }
+        // One device at a time.
+        drop(renderer);
+    }
+    assert!(worst as f64 <= TOLERATED * (WIDTH * HEIGHT) as f64, "{worst} pixels disagree");
+}
+
 #[test]
 fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     let mut snapshot = crowd(100);
     snapshot.sun = None;
@@ -888,6 +1052,7 @@ fn ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them() {
         "10,000 crates: {in_view} in view, {wrong} px disagree ({:.4}%), frame ms {:.1} {:.1} {:.1} (render and readback, not a product number)",
         wrong as f64 * 100.0 / reference.len() as f64, times[0], times[1], times[2]
     );
+    common::say(&format!("10,000 crates disagree: {}", disagreeing(&frame, &reference)));
     assert!(wrong as f64 <= TOLERATED * reference.len() as f64, "{wrong} pixels disagree");
     // Each crate is its own tint over the material's colour.
     let env = snapshot.environment.radiance;
@@ -987,11 +1152,13 @@ fn arms(arm: &Arc<Geometry>, wall: &Arc<Geometry>, joints: [Rows; 3]) -> Snapsho
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.7, 0.6])),
+        emitters: Vec::new(),
     }
 }
 
 #[test]
 fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
+    let _alone = common::alone();
     let mut renderer = renderer();
     let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
     let bent = |elbow: f32, wrist: f32| {
@@ -1054,7 +1221,11 @@ fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
     let now = arms(&arm, &wall, [REST, fore, REST]);
     let kept = renderer.render(&now).unwrap();
     assert_eq!(kept.uploaded_bytes, 48);
-    let fresh = self::renderer().render(&now).unwrap();
+    // The first is closed before the second is opened: a GPU may give one
+    // client at a time its graphics queue.
+    drop(renderer);
+    let mut renderer = self::renderer();
+    let fresh = renderer.render(&now).unwrap();
     let apart = |a: &Frame, b: &Frame| {
         a.colour.iter().zip(&b.colour).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > LIGHT_ERROR)).count()
     };
@@ -1070,4 +1241,303 @@ fn a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it() {
     let lifted = arms(&arm, &wall, [away, after(&away, &fore), after(&away, &fore)]);
     let frame = renderer.render(&lifted).unwrap();
     compare("an arm carried off by its pose", &frame, &lifted);
+}
+
+/// A fountain in front of a wall, partly behind a card, and a column of
+/// smoke beside it: the first adds, soft; the second covers, textured.
+fn fountain(age: f32, texture: &Arc<Texture>) -> Snapshot {
+    use fresco_3d::{Emitter, EmitterParams, BLEND_ADD, BLEND_OVER};
+    let (wall, card) = (grid(8, |_, _| 0.0), card());
+    let water = EmitterParams {
+        origin: [0.0, -0.9, 0.5],
+        age,
+        rate: 150.0,
+        lifetime: 1.2,
+        direction: [0.0, 1.0, 0.0],
+        spread: 0.3,
+        speed: [2.0, 3.0],
+        gravity: [0.0, -4.0, 0.0],
+        size: [0.05, 0.14],
+        colour: [[0.4, 0.6, 1.0, 0.9], [0.1, 0.2, 0.6, 0.0]],
+        texture: 0,
+        blend: BLEND_ADD,
+        soft: true,
+        seed: 11,
+        // 150 a second for 1.2 s is 180, and a little more as floats.
+        ceiling: 181,
+    };
+    let smoke = EmitterParams {
+        origin: [-1.2, -0.8, 0.2],
+        rate: 12.0,
+        lifetime: 2.5,
+        spread: 0.15,
+        speed: [0.5, 0.7],
+        gravity: [0.05, 0.0, 0.0],
+        size: [0.2, 0.5],
+        colour: [[0.8, 0.8, 0.8, 0.6], [0.5, 0.5, 0.5, 0.1]],
+        blend: BLEND_OVER,
+        soft: false,
+        seed: 5,
+        ceiling: 30,
+        ..water.clone()
+    };
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            placed(&wall, 0.7, Some([[2.4, 0., 0., 0.], [0., 1.4, 0., 0.], [0., 0., 1., -1.]])),
+            // Nearer the eye than the fountain, over part of its spray.
+            placed(&card, 0.3, Some([[0.15, 0., 0., 0.3], [0., 0.3, 0., -0.2], [0., 0., 1., 1.8]])),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
+        sun: Some(sun([0.5, 0.7, 0.6])),
+        emitters: vec![
+            Emitter { node: 40, params: water, texture: None },
+            Emitter { node: 41, params: smoke, texture: Some(texture.clone()) },
+        ],
+    }
+}
+
+/// Pixels compared (those where frame and reference see the same thing),
+/// how many of them differ in colour, and how many a particle touches.
+fn sprayed(frame: &Frame, snapshot: &Snapshot) -> (usize, usize, usize) {
+    let reference = shaded_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let bare = shaded_at(&Snapshot { emitters: Vec::new(), ..take(snapshot) }, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let (mut compared, mut wrong, mut touched) = (0, 0, 0);
+    for i in 0..reference.len() {
+        if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        compared += 1;
+        touched += usize::from(reference[i] != bare[i]);
+        let error = (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max);
+        wrong += usize::from(error > 0.02);
+    }
+    (compared, wrong, touched)
+}
+
+/// Not a device test: it is here to be timed where the device tests run.
+#[test]
+fn choosing_what_a_full_scene_of_particles_draws_is_timed() {
+    let _alone = common::alone();
+    let texture = painted(4, [1.0; 3]);
+    let snapshot = fountain(1.0, &texture);
+    // The most a scene may hold: sixteen emitters at their ceiling, every
+    // particle far too large, so that the budget sorts them all.
+    let mut full = snapshot.emitters[0].params.clone();
+    full.origin = [0.0, 0.0, 0.5];
+    full.rate = 1000.0;
+    full.lifetime = 4.0;
+    full.age = 10.0;
+    full.spread = 3.1;
+    full.speed = [0.0, 0.3];
+    full.gravity = [0.0; 3];
+    full.size = [1e3, 1e3];
+    full.ceiling = fresco_3d::MAX_EMITTER_PARTICLES;
+    let scene: Vec<_> = (0..16).map(|seed| fresco_3d::EmitterParams { seed, ..full.clone() }).collect();
+    let alive: usize = scene.iter().map(|e| e.live().len()).sum();
+    assert!(alive >= 63_900, "{alive} alive");
+    let mut micros = Vec::new();
+    let mut drawn = 0;
+    for _ in 0..3 {
+        let began = Instant::now();
+        let lists = fresco_3d::sprayed(&scene, &snapshot.camera);
+        micros.push(began.elapsed().as_micros());
+        drawn = lists.iter().map(Vec::len).sum();
+    }
+    common::say(&format!("sprayed-us {alive} alive {drawn} drawn: {} {} {}", micros[0], micros[1], micros[2]));
+    assert!((1..1000).contains(&drawn), "{drawn} drawn");
+}
+
+#[test]
+fn particles_far_too_large_are_drawn_within_the_bound_as_the_reference_draws_them() {
+    let _alone = common::alone();
+    let texture = painted(64, [1.0, 0.9, 0.8]);
+    let mut snapshot = fountain(1.0, &texture);
+    // A thousand particles a kilometre across, in a ball in front of the wall.
+    let mut cloud = snapshot.emitters[0].params.clone();
+    cloud.origin = [0.0, 0.0, 0.5];
+    cloud.rate = 500.0;
+    cloud.lifetime = 2.0;
+    cloud.age = 10.0;
+    cloud.spread = 3.1;
+    cloud.speed = [0.0, 0.3];
+    cloud.gravity = [0.0; 3];
+    cloud.size = [1e3, 1e3];
+    cloud.colour = [[0.3, 0.5, 0.2, 0.05], [0.3, 0.5, 0.2, 0.05]];
+    cloud.ceiling = 1001;
+    snapshot.emitters.push(fresco_3d::Emitter { node: 99, params: cloud.clone(), texture: None });
+    let live: usize = snapshot.emitters.iter().map(|e| e.params.live().len()).sum();
+    let drawn = fresco_3d::sprayed(snapshot.emitters.iter().map(|e| &e.params), &snapshot.camera);
+    let (count, widest) = (drawn.iter().map(Vec::len).sum::<usize>(), drawn.iter().flatten().map(|p| p.size).fold(0.0, f32::max));
+    let frame = renderer().render(&snapshot).unwrap();
+    let (compared, wrong, touched) = sprayed(&frame, &snapshot);
+    common::say(&format!(
+        "cloud: {live} particles alive, {count} drawn, the widest {widest} m, {compared} px compared, {touched} touched, {wrong} differ"
+    ));
+    // The bound left most of them out and shrank the rest, a fifth of the
+    // picture is still under them, and the renderer drew the ones the
+    // reference did.
+    assert!(live > 1100 && count < 300, "{count} of {live} drawn");
+    assert!(widest < 2.0, "a particle {widest} m across was drawn");
+    assert!(compared > WIDTH * HEIGHT * 99 / 100 && touched > WIDTH * HEIGHT / 8, "{touched} of {compared} touched");
+    assert!(wrong as f64 <= 0.002 * compared as f64, "{wrong} of {compared} pixels differ");
+}
+
+#[test]
+fn a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages() {
+    let _alone = common::alone();
+    use ludus_render::device::Readback;
+    let mut renderer = renderer();
+    let texture = painted(64, [1.0, 0.9, 0.8]);
+    let mut frames = Vec::new();
+    for age in [0.3f32, 1.0, 5.0] {
+        let snapshot = fountain(age, &texture);
+        let live: Vec<usize> = snapshot.emitters.iter().map(|e| e.params.live().len()).collect();
+        let frame = renderer.render(&snapshot).unwrap();
+        let (compared, wrong, touched) = sprayed(&frame, &snapshot);
+        common::say(&format!(
+            "fountain aged {age} s: {} and {} particles, {compared} px compared, {touched} touched by a particle, {wrong} differ ({:.3}%)",
+            live[0], live[1], 100.0 * wrong as f64 / compared as f64
+        ));
+        // Nearly every pixel is compared, particles cover a real part of
+        // the picture, and the two agree but at a few edges.
+        assert!(compared > WIDTH * HEIGHT * 99 / 100, "aged {age}: only {compared} pixels compared");
+        assert!(touched > 3000, "aged {age}: particles touch {touched} pixels");
+        assert!(wrong as f64 <= 0.002 * compared as f64, "aged {age}: {wrong} of {compared} pixels differ");
+        // What is seen is the scene without particles: they are no placement.
+        let bare = renderer.render(&Snapshot { emitters: Vec::new(), ..take(&snapshot) }).unwrap();
+        assert_eq!(bare.visibility, frame.visibility, "aged {age}: particles changed what is seen");
+        // The comparison notices particles that are missing, and ones a
+        // twentieth of a second late.
+        let (compared, wrong, _) = sprayed(&bare, &snapshot);
+        assert!(compared > 0 && wrong > touched / 2, "aged {age}: missing particles went unnoticed ({wrong} of {touched})");
+        let late = renderer.render(&fountain(age + 0.05, &texture)).unwrap();
+        let (compared, wrong, _) = sprayed(&late, &snapshot);
+        assert!(compared > 0 && wrong > touched / 10, "aged {age}: late particles went unnoticed ({wrong} of {touched})");
+        frames.push((snapshot, frame));
+    }
+    // The spray grows until it is full: 45 particles, then 150, then 180.
+    let counts: Vec<usize> = frames.iter().map(|(s, _)| s.emitters[0].params.live().len()).collect();
+    assert_eq!(counts, [46, 151, 180]);
+
+    // Some of the spray is behind the card, where the reference hides it:
+    // the card's pixels are its own colour there and nowhere brighter.
+    let (snapshot, frame) = &frames[2];
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let card: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].map(|s| s.0) == Some(1)).collect();
+    let without_card = Snapshot { geometry: take(snapshot).geometry.into_iter().take(1).collect(), ..take(snapshot) };
+    let open = shaded_at(&without_card, WIDTH, HEIGHT).unwrap();
+    let bare = shaded_at(&Snapshot { emitters: Vec::new(), ..take(&without_card) }, WIDTH, HEIGHT).unwrap();
+    let hidden = card.iter().filter(|&&i| open[i] != bare[i]).count();
+    assert!(hidden > 500, "only {hidden} of the card's pixels have spray behind them");
+    let first = frame.colour[card[0]];
+    assert!(card.iter().all(|&i| (0..3).all(|c| (frame.colour[i][c] - first[c]).abs() < 1e-3)), "spray shows through the card");
+
+    // The same frame sent again uploads nothing; a later one sends rows only.
+    let (snapshot, _) = &frames[1];
+    renderer.render(snapshot).unwrap();
+    assert_eq!(renderer.render(snapshot).unwrap().uploaded_bytes, 0);
+    let mut aged = take(snapshot);
+    for emitter in &mut aged.emitters {
+        emitter.params.age = 1.01;
+    }
+    let later = renderer.render(&aged).unwrap().uploaded_bytes;
+    assert!(later > 0 && later <= (181 + 30) * 52, "a later age uploaded {later} bytes");
+
+    // Shown: the bytes are the frame with its particles, encoded.
+    let drawn = renderer.render(snapshot).unwrap();
+    let mut expected = Vec::new();
+    ludus_render::display::encode(&drawn.colour, &mut expected).unwrap();
+    renderer.set_readback(Readback::Shown);
+    let shown = renderer.render(snapshot).unwrap();
+    let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
+}
+
+/// The cooker's toon ramp (`ludus-cook/fixtures/toon.surface.glsl`),
+/// written again: what the stage is checked against.
+fn toon(given: &fresco_3d::SurfaceInputs, own: &[f32; 16]) -> [f32; 3] {
+    let brightness = given.light[0] * 0.2126 + given.light[1] * 0.7152 + given.light[2] * 0.0722;
+    let steps = own[0].max(1.0);
+    let level = (brightness / own[1] * steps).floor().min(steps) / steps;
+    std::array::from_fn(|k| given.base[k] * (own[4 + k] * (1.0 - level) + own[1] * level))
+}
+
+fn toon_ball(own: [f32; 16]) -> Snapshot {
+    let bytes = std::fs::read(common::shaders().join("toon.surface.spv"))
+        .unwrap_or_else(|e| panic!("toon.surface.spv: {e}; run `sh ludus-render/shaders/build.sh`"));
+    let stage = Arc::new(fresco_3d::Stage::from_bytes(&bytes, [7; 32]).expect("the toon ramp is admitted"));
+    let (wall, ball) = (grid(8, |_, _| 0.0), sphere(24, 48));
+    let mut drawn = placed(&ball, 0.8, Some([[0.7, 0., 0., 0.2], [0., 0.7, 0., 0.], [0., 0., 0.7, 0.4]]));
+    drawn.stage = Some(fresco_3d::Staged { stage, own });
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![placed(&wall, 0.7, Some([[2.4, 0., 0., 0.], [0., 1.4, 0., 0.], [0., 0., 1., -1.]])), drawn],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
+        sun: Some(sun([0.5, 0.7, 0.6])),
+        emitters: Vec::new(),
+    }
+}
+
+#[test]
+fn a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again() {
+    let _alone = common::alone();
+    // Three steps up to a light of 1.2, from a dark violet.
+    let mut own = [0.0f32; 16];
+    own[..2].copy_from_slice(&[3.0, 1.2]);
+    own[4..7].copy_from_slice(&[0.15, 0.1, 0.3]);
+    let snapshot = toon_ball(own);
+    let mut renderer = renderer();
+    let frame = renderer.render(&snapshot).unwrap();
+    let differing = |frame: &Frame, snapshot: &Snapshot| {
+        let reference = fresco_3d::shaded_as(snapshot, WIDTH, HEIGHT, &|staged, given| toon(given, &staged.own)).unwrap();
+        let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+        let (mut ball, mut wrong, mut levels) = (0, 0, std::collections::BTreeSet::new());
+        for i in 0..reference.len() {
+            if seen[i].map(|s| s.0) != Some(1) || frame.visibility[i].map(|s| s.0) != Some(1) {
+                continue;
+            }
+            ball += 1;
+            levels.insert((reference[i][0] * 1000.0) as u32);
+            wrong += usize::from((0..3).any(|c| (frame.colour[i][c] - reference[i][c]).abs() > 0.02));
+        }
+        (ball, wrong, levels.len())
+    };
+    let (ball, wrong, levels) = differing(&frame, &snapshot);
+    common::say(&format!("toon ball: {ball} px of the ball compared, {levels} levels, {wrong} differ"));
+    // The ball is a real part of the picture in several flat steps, and
+    // the device ran the stage as it is written.
+    assert!(ball > 40_000 && (3..=4).contains(&levels), "{ball} px, {levels} levels");
+    assert!(wrong as f64 <= 0.002 * ball as f64, "{wrong} of {ball} pixels differ");
+    // It is not the ball the system's own stage draws: that one differs.
+    let plain = Snapshot {
+        geometry: take(&snapshot).geometry.into_iter().map(|g| GeometrySurface { stage: None, ..g }).collect(),
+        ..take(&snapshot)
+    };
+    let unstaged = renderer.render(&plain).unwrap();
+    assert!(differing(&unstaged, &snapshot).1 > ball / 2, "the stage made no difference");
+    // The wall behind is the system's still: with the ball's shadow on
+    // it, and the same to the last bit whichever stage draws the ball.
+    let (compared, wrong, shadowed) = lighting(&unstaged, &plain);
+    assert!(shadowed > 1000 && wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared}, {shadowed} shadowed");
+    let wall: Vec<usize> = (0..frame.colour.len()).filter(|&i| frame.visibility[i].map(|s| s.0) == Some(0)).collect();
+    assert!(wall.len() > 200_000, "{} px of wall", wall.len());
+    assert!(wall.iter().all(|&i| frame.colour[i] == unstaged.colour[i]), "the stage changed the wall");
+
+    // The same frame again sends nothing; other numbers send sixteen
+    // floats and no stage, and are the picture of those numbers.
+    renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.render(&snapshot).unwrap().uploaded_bytes, 0);
+    own[0] = 5.0;
+    own[4..7].copy_from_slice(&[0.4, 0.0, 0.0]);
+    let mut other = take(&snapshot);
+    other.geometry[1].stage.as_mut().unwrap().own = own;
+    let frame = renderer.render(&other).unwrap();
+    assert_eq!(frame.uploaded_bytes, 64);
+    let (ball, wrong, levels) = differing(&frame, &other);
+    assert!((5..=6).contains(&levels) && wrong as f64 <= 0.002 * ball as f64, "{levels} levels, {wrong} of {ball} differ");
+    assert!(differing(&frame, &snapshot).1 > ball / 4, "other numbers made no difference");
 }

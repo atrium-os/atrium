@@ -30,6 +30,8 @@ pub enum PolicyError {
     MissingSection(&'static str),
     #[error("invalid [build_jails] policy ({rule}): {detail}")]
     InvalidBuildJails { rule: &'static str, detail: String },
+    #[error("sysfil profile {0:?}: a profile's name may not start with \"need:\"")]
+    SysfilProfileName(String),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -164,6 +166,28 @@ pub struct SysfilProfile {
     pub families: Option<Vec<String>>,
 }
 
+/// What a jail must have to be given a class. A profile asks for one with
+/// an `include` entry `need:<name>`. It is an include on purpose: a jaild
+/// that does not know the need (or was built before needs existed) finds no
+/// profile of that name and refuses the class, where it would silently
+/// ignore a new table or key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SysfilNeed {
+    /// For classes that may fork: the jail must have a `memoryuse` limit
+    /// (its `maxproc` bounds the count, this bounds what the count costs).
+    MemoryLimit,
+}
+
+impl SysfilNeed {
+    fn parse(include: &str) -> Option<Result<SysfilNeed, String>> {
+        let n = include.strip_prefix("need:")?;
+        Some(match n {
+            "memory_limit" => Ok(SysfilNeed::MemoryLimit),
+            _ => Err(format!("sysfil profile need {n:?} is not known to this jaild")),
+        })
+    }
+}
+
 /// A profile with its includes folded in, in the kernel's string form:
 /// comma-joined lists, `None` for an unrestricted class.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +249,7 @@ impl SysfilPolicy {
             return Err(format!("sysfil.mode {} is not 1, 2 or 3", self.mode));
         }
         let mut acc: [Option<std::collections::BTreeSet<String>>; 4] = Default::default();
-        self.fold(name, &mut acc, &mut Vec::new())?;
+        self.fold(name, &mut acc, &mut Vec::new(), &mut Default::default())?;
         let own = self.class_modes.get(name).copied();
         if let Some(m) = own.filter(|m| !(1..=3).contains(m)) {
             return Err(format!("sysfil profile {name:?}: mode {m} is not 1, 2 or 3"));
@@ -243,20 +267,32 @@ impl SysfilPolicy {
         })
     }
 
+    /// What a jail must have to be given this class (its own needs and its
+    /// includes'). An error when the profile does not resolve.
+    pub fn needs(&self, name: &str) -> Result<Vec<SysfilNeed>, String> {
+        let mut needs = std::collections::BTreeSet::new();
+        self.fold(name, &mut Default::default(), &mut Vec::new(), &mut needs)?;
+        Ok(needs.into_iter().collect())
+    }
+
     fn fold(&self, name: &str,
             acc: &mut [Option<std::collections::BTreeSet<String>>; 4],
-            path: &mut Vec<String>) -> Result<(), String> {
+            path: &mut Vec<String>,
+            needs: &mut std::collections::BTreeSet<SysfilNeed>) -> Result<(), String> {
         if path.iter().any(|p| p == name) {
             return Err(format!("sysfil profile include cycle: {} -> {name}", path.join(" -> ")));
         }
         if path.len() >= 8 {
             return Err(format!("sysfil profile includes nest deeper than 8 at {name}"));
         }
-        let prof = self.profiles.get(name)
+        let prof = self.profiles.get(name).filter(|_| !name.starts_with("need:"))
             .ok_or_else(|| format!("no sysfil profile {name:?}"))?;
         path.push(name.to_string());
         for inc in &prof.include {
-            self.fold(inc, acc, path)?;
+            match SysfilNeed::parse(inc) {
+                Some(need) => { needs.insert(need?); }
+                None => self.fold(inc, acc, path, needs)?,
+            }
         }
         path.pop();
         let lists = [&prof.syscalls, &prof.ioctls, &prof.sockopts, &prof.families];
@@ -1562,6 +1598,11 @@ impl Policy {
             .map_err(|e| PolicyError::Read(path.display().to_string(), e))?;
         let mut policy: Policy = toml::from_str(&bytes)?;
         policy.sysfil.class_modes = policy.sysfil_class_modes.clone();
+        // An include of that form is a need; a profile so named would let a
+        // jaild that does not know the need resolve it as an empty profile.
+        if let Some(name) = policy.sysfil.profiles.keys().find(|n| n.starts_with("need:")) {
+            return Err(PolicyError::SysfilProfileName(name.clone()));
+        }
         if policy.schema_version != SCHEMA_VERSION {
             return Err(PolicyError::SchemaVersion {
                 found: policy.schema_version,
@@ -1620,6 +1661,48 @@ mod tests {
         assert_eq!(p.ioctls.as_deref(), Some("0x4004667f"));
         assert_eq!(p.families.as_deref(), Some("inet,inet6,unix"));
         assert_eq!(p.sockopts, None, "a class no profile names stays unrestricted");
+    }
+
+    #[test]
+    fn a_need_is_collected_through_includes_and_an_unknown_one_refuses_the_class() {
+        let mut s = SysfilPolicy::default();
+        s.profiles.insert("a".into(), SysfilProfile { syscalls: Some(vec!["read".into()]), ..Default::default() });
+        s.profiles.insert("forks".into(), SysfilProfile {
+            include: vec!["a".into(), "need:memory_limit".into()],
+            syscalls: Some(vec!["fork".into()]), ..Default::default() });
+        s.profiles.insert("outer".into(), SysfilProfile { include: vec!["forks".into()], ..Default::default() });
+        s.profiles.insert("later".into(), SysfilProfile { include: vec!["a".into(), "need:noexec_home".into()], ..Default::default() });
+        assert_eq!(s.needs("a").unwrap(), vec![]);
+        assert_eq!(s.needs("forks").unwrap(), vec![SysfilNeed::MemoryLimit]);
+        assert_eq!(s.needs("outer").unwrap(), vec![SysfilNeed::MemoryLimit]);
+        assert_eq!(s.resolve("forks").unwrap().syscalls.as_deref(), Some("fork,read"), "a need adds nothing to the lists");
+        // A profile cannot stand in for a need, by include or by name.
+        s.profiles.insert("need:noexec_home".into(), SysfilProfile::default());
+        assert!(s.resolve("need:noexec_home").is_err());
+        let dir = std::env::temp_dir().join(format!("jaild-policy-need-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/jaild.policy.toml")).unwrap();
+        let edited = shipped.replacen("[sysfil.profiles.windows]", "[sysfil.profiles.\"need:memory_limit\"]\n\n[sysfil.profiles.windows]", 1);
+        assert_ne!(edited, shipped);
+        std::fs::write(dir.join("p.toml"), edited).unwrap();
+        assert!(matches!(Policy::load(dir.join("p.toml")), Err(PolicyError::SysfilProfileName(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A need this jaild does not know: the class is refused, both ways in.
+        assert!(s.resolve("later").is_err());
+        assert!(s.needs("later").is_err());
+    }
+
+    #[test]
+    fn the_shipped_windows_class_is_app_plus_systrap_and_cannot_fork() {
+        let p = Policy::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/jaild.policy.toml"))).unwrap();
+        let w = p.sysfil.resolve("windows").unwrap();
+        let app = p.sysfil.resolve("app").unwrap();
+        let calls = |x: &SysfilParams| x.syscalls.clone().unwrap().split(',').map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+        let extra: Vec<String> = calls(&w).difference(&calls(&app)).cloned().collect();
+        assert_eq!(extra, vec!["systrap".to_string()]);
+        assert_eq!((w.mode, &w.ioctls, &w.sockopts, &w.families), (2, &app.ioctls, &app.sockopts, &app.families));
+        assert_eq!(p.sysfil.needs("windows").unwrap(), vec![]);
+        assert!(p.sysfil.resolve("windows-spawn").is_err(), "the forking class is not shipped until it has run end to end");
     }
 
     #[test]

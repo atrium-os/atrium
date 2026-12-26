@@ -309,7 +309,18 @@ fn main() -> std::process::ExitCode {
     // ── Stencil attachment: Vulkan tests stencil only against a
     // stencil attachment, so the pass has a D32_SFLOAT_S8_UINT one,
     // cleared to 0.
-    let ds_fmt = vk::Format::D32_SFLOAT_S8_UINT;
+    // `FS_WRITES_MEMORY_DEPTH=d32`: D32_SFLOAT with no stencil, which gets
+    // an HTILE on gfx1036. The clear to 0.0 is then a fast clear, so the
+    // coarse (HiZ) test fails every tile and only the per-pixel early test
+    // stands between the early-tests shader and its store.
+    let d32 = std::env::var("FS_WRITES_MEMORY_DEPTH").is_ok_and(|v| v == "d32");
+    let ds_fmt = if d32 { vk::Format::D32_SFLOAT } else { vk::Format::D32_SFLOAT_S8_UINT };
+    let ds_aspect = if d32 {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    };
+    println!("depth format {ds_fmt:?}");
     let ds_img = unsafe { device.create_image(
         &vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -335,7 +346,7 @@ fn main() -> std::process::ExitCode {
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(ds_fmt)
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                aspect_mask: ds_aspect,
                 base_mip_level: 0, level_count: 1,
                 base_array_layer: 0, layer_count: 1,
             }),
