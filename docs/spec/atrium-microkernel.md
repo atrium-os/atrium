@@ -469,6 +469,108 @@ away from another. Only the memory manager can reclaim a shared page, and it doe
 through the paging protocol (system spec §4). Cells hold untyped only in a small, fixed
 allowance for their own kernel objects (threads, page tables, reply objects).
 
+### 3.4a Zeroing in bounded steps: a design note (2026-12-26; not reviewed, not built)
+
+Today one `Retype` zeroes everything it makes with the lock held, up to 2 MiB,
+which is the longest hold a program can cause: 0.20 to 0.25 ms under KVM (§8,
+review finding C-T-11). This note replaces that with steps of a fixed size. It
+changes one thing a caller sees: **`Retype` may answer `Preempted`, and the
+caller repeats the same call.**
+
+**The rule.** An untyped object keeps one more number beside its watermark:
+**clean**, with `watermark <= clean`, and every byte from the watermark up to
+clean is zero. It belongs to the untyped object, never to a caller or a thread.
+A `Retype` first makes every check it makes today (rights, the slots, the
+depth, room for the objects and their headers) and refuses as today. Then, with
+`end` the end of the objects it would place:
+
+1. If clean is below `end`, it zeroes from clean upward, at most **one step**
+   (`ZERO_STEP` bytes, proposed 64 KiB) and moves clean.
+2. If clean has reached `end`, it finishes in the same call as it does today:
+   headers written (at most 512 bytes, zeroed there), watermark moved to `end`,
+   capabilities placed.
+3. Otherwise it answers `Preempted`. Nothing else has changed: no object, no
+   header, no capability, no watermark move, no memory tied to anyone.
+
+So a call holds the lock for one step of zeroing plus what a small `Retype`
+costs today, whatever is asked for.
+
+**What the reviewer said it would attack, answered.**
+
+- *Every `Preempted` leaves progress that cannot be undone (CS23).* Each one
+  has moved clean up by a whole step, and nothing moves clean down but the
+  untyped object's own reset (below). The measure is `limit - clean`: it falls
+  by a step with each `Preempted`, so the calls on one untyped object that can
+  answer `Preempted` between two resets are at most its size divided by the
+  step, whoever makes them and in whatever order.
+- *No capability to a partly zeroed object ever exists.* The object is born
+  only when the last byte is zero, in the call that finds it so. Until then
+  there is no object at all, only a number in the untyped object; the model's
+  "was zeroed" mark and its invariant stay as they are.
+- *A `Revoke` or `Delete` of the untyped object in the middle.* There is
+  nothing to join, end or come back to, because the zeroing is no one's: it
+  made no object and holds no thread. A revoke finds what it finds today. A
+  `Retype` on memory under a revoke is refused `RevokeInProgress` at entry, as
+  today, before it zeroes anything (CS27: no call waits for a zeroing).
+- *Two callers on one untyped object.* The clean memory is the untyped
+  object's. Whoever calls next continues from clean, and whoever's call first
+  finds enough takes it; one caller's steps can end up in another's object.
+  Both hold the right to write and the right to revoke on the same memory, so either could have used
+  it all anyway, and a holder that wants its own gives each party a smaller
+  untyped object. No caller can move clean down, so none can make another's
+  zeroing start again; a caller that keeps taking the clean memory in small
+  objects is using the memory up, and the other ends with `NoMemory` after a
+  bounded number of calls.
+- *Bytes per locked step, and DMA.* One step, `ZERO_STEP`, a constant of the
+  ABI; from the measured 2 MiB it should be 6 to 8 microseconds at 64 KiB,
+  and it is measured under KVM before the step closes, with the bare machine's
+  owed as before. Memory between the watermark and the untyped object's end is
+  in no object, so no frame names it, and only a frame can be mapped, for a
+  processor or for a device. Memory comes back below the watermark only by
+  the reset, which already waits until every record of a mapping made from
+  that memory is answered, the IOMMU's included (`held_within`). So nothing
+  can write clean memory but the kernel's own zeroing, from the moment it is
+  zeroed to the moment an object is born there.
+
+**The reset.** When an untyped object's last child goes and its watermark
+returns to zero, clean returns to zero in the same step, by the same function:
+that memory held objects. This is the one place the rule can leak another
+cell's data, a clean left standing over memory that was used, so it is an
+invariant of the model (`watermark <= clean <= the headers' floor`, and a reset
+sets both) and the first planted fault of the tests.
+
+**The gap.** A new object is placed at the next multiple of its size, so there
+can be a gap between the watermark and its start. This note zeroes the gap too,
+because then clean is one number that every request can use and nothing ever
+discards it. The cost is at most the size of the object again (a 2 MiB frame
+after a small object: up to 4 MiB of zeroing, in steps). The other design, a
+clean range that starts at the object, zeroes less but must throw the range
+away when a request of another size comes, and that is exactly the reset by
+another caller the reviewer asked to rule out.
+
+**What is not zeroed stays so.** A smaller untyped object is not zeroed and
+starts with clean equal to its own watermark, zero; the parent's clean is
+moved up to its new watermark if it was below. Device memory is never zeroed
+and has no clean.
+
+**How it is checked.** Model: `clean` on the untyped object, `Retype`
+answering `Preempted`, the invariant above, the measure falling on every
+`Preempted` in the joined model's enumeration. Lockstep: clean compared after
+every step, and the harness reads the kernel's memory: every byte from the
+watermark to clean of every untyped object is zero after every step, and every
+new object's body is zero at birth; walks with two callers on one untyped
+object, with a revoke and with a last child's delete between the steps.
+Planted faults: clean left standing at the reset; a step that moves clean
+without zeroing; an object born one step early; clean moved down by a request
+of another size. Kernel: the root image's library repeats `Retype` on
+`Preempted`, and the test image counts the answers for a 2 MiB frame (32, or
+more with a gap) and measures the longest hold again.
+
+**Open questions for the review.** (1) The gap zeroed, or two numbers. (2)
+`Preempted` to the caller for every step, 32 traps for a 2 MiB frame, or
+several steps in one entry with the lock let go between them (more machinery
+in the lock model; not proposed). (3) 64 KiB.
+
 ### 3.5 Executable memory
 
 - **There is one ExecGrant object**, made at boot. Every right to make memory
