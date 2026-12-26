@@ -429,6 +429,67 @@ impl Message {
     }
 }
 
+/// `Thread.ReadRegisters`. A function of its own, like `retype`, for
+/// the copy of the registers it holds.
+#[inline(never)]
+fn read_registers<M: Mem, H: Hardware>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    on: SlotName,
+) -> Result<Progress, Stop> {
+    let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+    if k.thread_buffer(caller)?.is_none() {
+        return Err(Error::NotConfigured.into());
+    }
+    let mut words = [0u64; IMAGE];
+    k.read_registers(hw, on, &mut words)?;
+    for (n, word) in (buffer::MESSAGE..).zip(words) {
+        k.buffer_store(caller, n, word)?;
+    }
+    Ok(Progress::Done)
+}
+
+/// `Thread.WriteRegisters`. A function of its own, like `retype`.
+#[inline(never)]
+fn write_registers<M: Mem, H: Hardware>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    on: SlotName,
+) -> Result<Progress, Stop> {
+    let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+    let mut words = [0u64; IMAGE];
+    for (n, word) in (buffer::MESSAGE..).zip(words.iter_mut()) {
+        *word = k.buffer_word(caller, n)?.ok_or(Error::NotConfigured)?;
+    }
+    let given = registers::from_words(&words).ok_or(MISREAD)?;
+    match crate::first::write_registers(k, hw, on, &given)? {
+        Ok(()) => Ok(Progress::Done),
+        Err(_) => Err(Error::BadArgument.into()),
+    }
+}
+
+/// `Untyped.Retype`. A function of its own, so that the names of its
+/// destinations are on the stack only while it runs and not in the
+/// frame of every call (`scripts/columen-frames.py` holds an entry to
+/// half its stack, and the deepest call is another).
+#[inline(never)]
+fn retype<M: Mem>(
+    k: &mut Kernel<M>,
+    root: Header,
+    on: SlotName,
+    m: &Message,
+) -> Result<Progress, Stop> {
+    let kind = ObjectType::from_raw(m.small(0)?).ok_or(Error::BadArgument)?;
+    let size_bits = m.small(1)?;
+    let mut slots = [on; WORDS.len()];
+    let count = m.count.saturating_sub(2);
+    for (index, slot) in slots.iter_mut().enumerate().take(count) {
+        *slot = m.slot(k, root, index.saturating_add(2))?;
+    }
+    let slots = slots.get(..count).ok_or(MISREAD)?;
+    k.retype(on, kind, size_bits, slots)
+}
+
 /// Make the call of `method` on the capability in `on`, which is of
 /// the method's kind and was named by `at`, with its message.
 fn invoke<M: Mem, H: Hardware>(
@@ -442,17 +503,7 @@ fn invoke<M: Mem, H: Hardware>(
 ) -> Result<Progress, Stop> {
     let done = |()| Progress::Done;
     match method {
-        Method::UntypedRetype => {
-            let kind = ObjectType::from_raw(m.small(0)?).ok_or(Error::BadArgument)?;
-            let size_bits = m.small(1)?;
-            let mut slots = [on; WORDS.len()];
-            let count = m.count.saturating_sub(2);
-            for (index, slot) in slots.iter_mut().enumerate().take(count) {
-                *slot = m.slot(k, root, index.saturating_add(2))?;
-            }
-            let slots = slots.get(..count).ok_or(MISREAD)?;
-            k.retype(on, kind, size_bits, slots).map(done)
-        }
+        Method::UntypedRetype => retype(k, root, on, m),
         Method::FrameMap => {
             let space = m.slot(k, root, 0)?;
             let word = m.value(1)?;
@@ -483,30 +534,8 @@ fn invoke<M: Mem, H: Hardware>(
         // The registers are in the caller's message buffer, read
         // once or written once the call has passed; a caller with no
         // buffer makes neither call.
-        Method::ThreadReadRegisters => {
-            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
-            if k.thread_buffer(caller)?.is_none() {
-                return Err(Error::NotConfigured.into());
-            }
-            let mut words = [0u64; IMAGE];
-            k.read_registers(hw, on, &mut words)?;
-            for (n, word) in (buffer::MESSAGE..).zip(words) {
-                k.buffer_store(caller, n, word)?;
-            }
-            Ok(Progress::Done)
-        }
-        Method::ThreadWriteRegisters => {
-            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let mut words = [0u64; IMAGE];
-            for (n, word) in (buffer::MESSAGE..).zip(words.iter_mut()) {
-                *word = k.buffer_word(caller, n)?.ok_or(Error::NotConfigured)?;
-            }
-            let given = registers::from_words(&words).ok_or(MISREAD)?;
-            match crate::first::write_registers(k, hw, on, &given)? {
-                Ok(()) => Ok(Progress::Done),
-                Err(_) => Err(Error::BadArgument.into()),
-            }
-        }
+        Method::ThreadReadRegisters => read_registers(k, hw, on),
+        Method::ThreadWriteRegisters => write_registers(k, hw, on),
         // Two words in the caller's message buffer: the count, and
         // the address the faults are reported through (all ones for
         // none).

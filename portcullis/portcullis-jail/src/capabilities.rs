@@ -425,7 +425,9 @@ pub fn apply_fonts(path: &str, mode: &str, jc: &mut JailConfig, _opts: &BuildOpt
     let src = PathBuf::from(path);
     let dst = jc.root_path.join(path.strip_prefix('/').unwrap_or(path));
     let opts = if mode == "read-only" { "ro" } else { "rw" };
-    jc.add_mount(&src, &dst, "nullfs", &[opts]);
+    // Fonts are data: nothing in the folder is ever run. (nosuid is how jaild mounts every
+    // nullfs into an app jail already.)
+    jc.add_mount(&src, &dst, "nullfs", &[opts, "noexec"]);
 }
 
 pub fn apply_network(net: NetworkCap, jc: &mut JailConfig) {
@@ -747,7 +749,7 @@ mod tests {
     fn fonts_readonly() {
         let mut j = jc();
         apply_fonts("/usr/share/fonts", "read-only", &mut j, &opts());
-        assert_eq!(j.mounts[0].opts, vec!["ro"]);
+        assert_eq!(j.mounts[0].opts, vec!["ro", "noexec"]);
     }
 
     #[test]

@@ -121,6 +121,10 @@ pub(crate) fn run_vaahana_target(
             // (peregrinus.md §10.11). Elsewhere the engine translates and this does nothing.
             #[cfg(target_arch = "x86_64")]
             vaahana_x86_user::require_syscall_trap();
+            // An app jail's system call class has no extended attributes, and each refused
+            // call is logged: the engine keeps no hidden or system bit and asks for none.
+            #[cfg(target_arch = "x86_64")]
+            let env = &[env, &[("VAAHANA_NO_FILE_XATTR".to_owned(), "1".to_owned())]].concat();
             vaahana_x86_user::run_windows_pe(entry, args, env)
                 .map_err(|e| format!("vaahana run_windows_pe: {e}"))
         }

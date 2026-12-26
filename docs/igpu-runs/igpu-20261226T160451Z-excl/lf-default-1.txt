@@ -1,0 +1,28 @@
+
+running 2 tests
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... adapter: atrium-vk-icd (amd:4150)
+atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): vm.submit_multi failed: Input/output error (os error 5)
+FAILED
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... atrium-vk-icd: submit_frame failed: validation error on op 0x0200 (resource None): vm.submit_multi failed: Input/output error (os error 5)
+FAILED
+
+failures:
+
+---- a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one stdout ----
+
+thread 'a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one' (100170) panicked at tests/reference.rs:863:44:
+called `Result::unwrap()` on an `Err` value: Device("submit: The logical device has been lost. See <https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#devsandqueues-lost-device>")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them stdout ----
+
+thread 'ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them' (100176) panicked at tests/reference.rs:944:44:
+called `Result::unwrap()` on an `Err` value: Device("submit: The logical device has been lost. See <https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#devsandqueues-lost-device>")
+
+
+failures:
+    a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
+    ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 3.08s
+

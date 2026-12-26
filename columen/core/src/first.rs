@@ -363,6 +363,42 @@ mod tests {
         w
     }
 
+    /// An untyped object's two marks share a word. A pair that does
+    /// not fit it is refused and nothing is written: no bit of one
+    /// ever lands in the other.
+    #[test]
+    fn the_marks_of_an_untyped_object_are_stored_whole_or_not_at_all() {
+        let mut w = world();
+        let at = w.k.slot(w.name(BOOT_UNTYPED_INDEX)).unwrap();
+        let u = w.k.cap(at).unwrap().unwrap().object;
+        let was = (u.watermark(&w.k.mem).unwrap(), u.clean(&w.k.mem).unwrap());
+        assert!(was.0 > 0 && was.1 == was.0);
+        let most = (1u64 << 23) - 8;
+        for bad in [
+            // Clean below the watermark.
+            (was.0, was.0 - 8),
+            // Further ahead than the field holds, by one and by far.
+            (was.0, was.0 + most + 8),
+            (0, 1 << 40),
+            // A watermark beyond any untyped object.
+            (1 << 41, 1 << 41),
+        ] {
+            assert_eq!(
+                u.set_marks(&mut w.k.mem, bad),
+                Err(crate::Fault::Corrupt(u.at())),
+                "{bad:?}"
+            );
+            let now = (u.watermark(&w.k.mem).unwrap(), u.clean(&w.k.mem).unwrap());
+            assert_eq!(now, was, "after {bad:?}");
+        }
+        // The most that fits comes back as it went in.
+        for good in [(was.0, was.0 + most), (1 << 40, 1 << 40), (0, 0), was] {
+            u.set_marks(&mut w.k.mem, good).unwrap();
+            let now = (u.watermark(&w.k.mem).unwrap(), u.clean(&w.k.mem).unwrap());
+            assert_eq!(now, good);
+        }
+    }
+
     #[test]
     fn the_right_to_build_the_first_cell_is_given_once() {
         let mut w = world();

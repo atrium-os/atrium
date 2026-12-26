@@ -1,6 +1,9 @@
 //! Interrupts for drivers, case by case (hardware layer design §5e,
 //! H5-16).
 #![allow(
+    // The model's states are large and these tests hold several by
+    // value; the gate gives test threads the stack for it.
+    clippy::large_unopt_stack_frames,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,

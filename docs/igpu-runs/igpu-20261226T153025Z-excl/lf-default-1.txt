@@ -1,0 +1,25 @@
+
+running 2 tests
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... FAILED
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... FAILED
+
+failures:
+
+---- a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one stdout ----
+
+thread 'a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one' (100176) panicked at tests/reference.rs:29:59:
+a Vulkan adapter: Unsupported("no Vulkan adapter with a graphics queue")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them stdout ----
+
+thread 'ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them' (100182) panicked at tests/reference.rs:29:59:
+a Vulkan adapter: Unsupported("no Vulkan adapter with a graphics queue")
+
+
+failures:
+    a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one
+    ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.01s
+

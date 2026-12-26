@@ -1053,6 +1053,11 @@ struct Seen {
     /// A `Delete` or `Revoke` that had to wait and left as many
     /// capabilities as it found: it could be made to go round.
     no_progress: usize,
+    /// A `Retype` that answered "make the call again".
+    zeroing: usize,
+    /// Of those, the ones after which no more of the untyped object's
+    /// memory was zero than before: the caller could go round for ever.
+    zero_idle: usize,
     /// Steps taken while a revoke was part done.
     mid_revoke: usize,
     /// Of those, steps other than the revoke's own after which it had
@@ -1168,6 +1173,12 @@ fn work(s: &S, slot: SlotRef) -> (usize, usize) {
         .filter(|r| s.recorded_mapping(**r).is_some())
         .count();
     (mine.len() + scans, mappings)
+}
+
+/// How much of the untyped object named in `slot` is known to be zero.
+fn clean(s: &S, slot: SlotRef) -> Option<u64> {
+    let cap = s.cap(slot).ok().flatten()?;
+    s.obj_view(cap.obj).ok().map(|v| v.clean)
 }
 
 fn capabilities(s: &S) -> usize {
@@ -1369,6 +1380,21 @@ fn explore_with(rules: JoinRules, depth: usize, start: J<2>, watch: bool) -> See
                 {
                     seen.put_off += 1;
                 }
+                // A `Retype` that is to be made again has zeroed more of
+                // the untyped object, which nothing but the object's own
+                // reset takes back (kernel spec §3.4a).
+                if let JoinStep::Call {
+                    call: Call::Retype { untyped, .. },
+                    ..
+                } = step
+                {
+                    if outcome == JoinOutcome::Preempted {
+                        seen.zeroing += 1;
+                        if clean(m.caps(), *untyped) <= clean(state.caps(), *untyped) {
+                            seen.zero_idle += 1;
+                        }
+                    }
+                }
                 // A removing call that waits has done work that cannot
                 // be undone: fewer capabilities than before.
                 if outcome == JoinOutcome::Waiting
@@ -1509,12 +1535,43 @@ fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
     assert_eq!(seen.no_progress, 0);
     assert_eq!(seen.stuck, 0);
     assert_eq!(seen.put_off, 0);
+    assert_eq!(seen.zero_idle, 0);
     assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
     assert!(seen.mid_revoke > 1000, "{}", seen.mid_revoke);
     // The interesting cases were reached.
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0 && seen.remade > 0);
     assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
+}
+
+/// Core 1 writes the frame through its TLB, and one call zeroes a
+/// quarter of a page.
+fn loaded_in_small_steps(rules: JoinRules) -> J<2> {
+    let mut m = J::<2>::new(world().with_zero_step(1024).unwrap(), rules);
+    let touch = JoinStep::Touch {
+        core: 1,
+        slot: root(SHARED),
+    };
+    assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+    m.check().unwrap();
+    m
+}
+
+#[test]
+fn every_short_interleaving_with_zeroing_in_small_steps_keeps_every_invariant() {
+    let seen = explore(
+        JoinRules::SPEC,
+        depth(),
+        loaded_in_small_steps(JoinRules::SPEC),
+    );
+    assert_eq!(seen.broken, None);
+    assert_eq!((seen.no_progress, seen.stuck, seen.put_off), (0, 0, 0));
+    assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
+    // Calls that zeroed a step and made nothing were reached, each left
+    // more zeroed than it found, and objects were still made in the end.
+    assert!(seen.zeroing > 100, "{}", seen.zeroing);
+    assert_eq!(seen.zero_idle, 0);
+    assert!(seen.remade > 0 && seen.freed > 0);
 }
 
 /// The first world with a second level: a table in the top table of the

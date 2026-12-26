@@ -227,12 +227,8 @@ pub fn tss(from_user: u64, own: [u64; 7]) -> [u64; TSS_WORDS] {
         *slot = byte;
     }
     let mut words = [0u64; TSS_WORDS];
-    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-        let mut b = [0u8; 8];
-        for (to, from) in b.iter_mut().zip(chunk) {
-            *to = *from;
-        }
-        *word = u64::from_le_bytes(b);
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*chunk);
     }
     words
 }

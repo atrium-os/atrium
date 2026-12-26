@@ -246,6 +246,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Ok(());
             }
             p.watermark = 0;
+            // What was handed out held objects: none of it is clean.
+            p.clean = 0;
             p.headers = 0;
             p.adrift = false;
             if p.caps != 0 {

@@ -2274,3 +2274,29 @@ that clears all LDS of the WGP, every VGPR and SGPR, at each change of
 account, and one account owning the device at a time (the graphics ring
 and every MEC queue). The R9700 needs `si_leftover` to pass before minted
 apps are allowed there.
+
+**Who counts as one owner** (branch `rdna2-shared-gq`, not yet measured).
+Exclusivity is checked when a shader queue is created (`rdna2_fe_q_new`,
+compute and graphics). Copy (SDMA) queues, minting and client open are not
+checked. Each VM carries an owner, a kind and an id that are compared
+together (`fe/vm.rs` `Vm::owner`):
+
+- **A minted client** is its account: the jail and the person's uid. Every
+  mint for one jail shares one account, so an app's processes share the
+  device with each other and with probes that run under its jail:uid. A
+  mint with no jail (jail id 0) gets a fresh negative tag for each mint
+  (`fe/account.rs` `NEXT_TAG`). So two jail-less mints are two owners even
+  when they are for the same person, and mints for different people never
+  merge.
+- **An unminted VM** (root's own tools) is an owner of its own, with an id
+  that is never reused. Two VMs in one process are two owners.
+
+A queue for another owner waits up to 3 s for the holder's last shader
+queue to stop. It then gets `EUSERS`, or `EBUSY` while a GPU reset is
+owed. The reset runs by itself from the service task, so `EBUSY` lasts
+for one recovery. The cleaner runs when the first queue is created after
+no client shader queue was live.
+
+`hw.atrium_rdna2.excl=0` at attach lets owners share. It is a diagnostic,
+and leftovers may then cross. `dev.atrium_gpu_amd_rdna2.0.excl_n` counts
+the holder's live queues.

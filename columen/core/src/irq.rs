@@ -180,7 +180,7 @@ impl<M: Mem> Kernel<M> {
         if self.told_waits(group)? || self.irq_kept(&irq)? {
             return Err(Error::Busy.into());
         }
-        self.make(untyped, ObjectType::IrqHandler, 0, &[dst])?;
+        self.make_small(untyped, ObjectType::IrqHandler, dst)?;
         // Commit. Nothing below is refused.
         let made = self.validate(dst).and_then(|at| Ok(self.cap(at)?));
         let h = match made {

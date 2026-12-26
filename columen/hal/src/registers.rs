@@ -438,8 +438,8 @@ mod tests {
         frame.vector = 256;
         frame.error = 9;
         let r = taken(&frame, 0xffff_8000_0000_0000, 0x7000);
-        for i in 0..16 {
-            assert_eq!(r.general[i], 0xffff_9000_0000_0000 + i as u64);
+        for (i, word) in r.general.iter().enumerate() {
+            assert_eq!(*word, 0xffff_9000_0000_0000 + i as u64);
         }
         assert_eq!((r.instruction, r.flags), (0x40_1002, 0x246));
         assert_eq!((r.fs_base, r.gs_base), (0xffff_8000_0000_0000, 0x7000));

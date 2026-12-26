@@ -80,6 +80,10 @@ LLVM="${LLVM_BIN:-/usr/lib/llvm-19/bin}"
         -mno-stack-arg-probe -O2 -c win-x64-gui.c -o gui.obj \
   && "$LLVM/lld-link" /subsystem:windows /entry:mainCRTStartup /nodefaultlib gui.obj kernel32.lib user32.lib \
         /out:win-x64-gui.exe ) >"$W/win.log" 2>&1 || gate_abort "the Windows window program did not build ($W/win.log)"
+# The engine's C shims are compiled for the guest, as position-independent code for the library.
+CC_x86_64_unknown_freebsd="${CC_x86_64_unknown_freebsd:-clang}"
+CFLAGS_x86_64_unknown_freebsd="--target=$T --sysroot=$SYSROOT -fPIC"
+export CC_x86_64_unknown_freebsd CFLAGS_x86_64_unknown_freebsd
 build() { (cd "$1" && shift && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --release --target $T "$@" >"$W/build.log" 2>&1) || gate_abort "build failed in $1 ($W/build.log)"; }
 build "$ROOT/frescod"
 build "$ROOT/peregrinus/peregrinus-pack"

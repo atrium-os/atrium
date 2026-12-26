@@ -47,7 +47,7 @@ impl<M: Mem> Kernel<M> {
         if !has(ccap.rights, Rights::WRITE) {
             return Err(Error::NoRights.into());
         }
-        self.make(untyped, ObjectType::DmaDomain, 0, &[dst])
+        self.make_small(untyped, ObjectType::DmaDomain, dst)
     }
 
     /// `IommuControl.IssueDevice`: make the Device object of a group,
