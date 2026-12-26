@@ -21,6 +21,8 @@ use fresco_3d::{
     QUIT, ROWS, ROWS_HEADER, STREAM_ROWS, SUN, TEXTURE_ASSET,
 };
 pub use fresco_3d::MAX_BATCH_ROWS;
+pub use fresco_3d::{Joint, MAX_POSE_JOINTS};
+use fresco_3d::{PoseParams, SkinnedParams, POSE, POSE_JOINT_BYTES, SKINNED};
 pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
 use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
 
@@ -107,6 +109,28 @@ impl Row {
 }
 
 /// Rows a record carries.
+/// A pose: a table of joints that skinned models are drawn under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pose {
+    node: u32,
+    joints: u32,
+}
+
+/// A model drawn where a pose's joints put its mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Skinned {
+    node: u32,
+    geometry: Geometry,
+    material: Material,
+    pose: Pose,
+}
+
+const JOINTS_PER_RECORD: usize = (MAX_RECORD - ROWS_HEADER) / POSE_JOINT_BYTES;
+
+fn joint_bytes(joints: &[Joint], out: &mut Vec<u8>) {
+    out.extend(joints.iter().flatten().flatten().flat_map(|x| x.to_le_bytes()));
+}
+
 const ROWS_PER_RECORD: usize = (MAX_RECORD - ROWS_HEADER) / BATCH_ROW_BYTES;
 
 impl Model {
@@ -333,6 +357,79 @@ impl Scene {
             self.send(ROWS, 0, &payload)?;
         }
         Ok(())
+    }
+
+    /// A pose of `joints.len()` joints, at least one and no more than
+    /// [`MAX_POSE_JOINTS`]. The number is fixed for the pose's life. Each
+    /// joint is three rows that take a position of the mesh to where the
+    /// joint puts it: the joint's place times its inverse bind.
+    pub fn pose(&mut self, joints: &[Joint]) -> Result<Pose> {
+        let count = u32::try_from(joints.len()).ok().filter(|n| (1..=MAX_POSE_JOINTS).contains(n));
+        let count = count.ok_or(Error::Protocol("joints in a pose"))?;
+        let node = self.node()?;
+        self.set(node, POSE, &PoseParams { joints: count })?;
+        let mut payload = Vec::with_capacity(MAX_RECORD);
+        for chunk in joints.chunks(JOINTS_PER_RECORD) {
+            payload.clear();
+            payload.extend(node.to_le_bytes());
+            payload.push(STREAM_ROWS);
+            joint_bytes(chunk, &mut payload);
+            self.send(DATA, 0, &payload)?;
+        }
+        Ok(Pose { node, joints: count })
+    }
+
+    /// Replace the joints from `first` on with `joints`, all of which the
+    /// pose must already have. Only these joints are sent.
+    pub fn set_joints(&mut self, pose: Pose, first: u32, joints: &[Joint]) -> Result<()> {
+        let end = u32::try_from(joints.len()).ok().and_then(|n| first.checked_add(n));
+        if end.is_none_or(|end| end > pose.joints) {
+            return Err(Error::Protocol("joints outside their pose"));
+        }
+        let mut payload = Vec::with_capacity(MAX_RECORD);
+        for (i, chunk) in joints.chunks(JOINTS_PER_RECORD).enumerate() {
+            payload.clear();
+            payload.extend(pose.node.to_le_bytes());
+            payload.extend((first + (i * JOINTS_PER_RECORD) as u32).to_le_bytes());
+            joint_bytes(chunk, &mut payload);
+            self.send(ROWS, 0, &payload)?;
+        }
+        Ok(())
+    }
+
+    /// A model of a geometry that has a skin, drawn where `pose` puts it
+    /// and then placed by `at`. The pose must have every joint the skin
+    /// names.
+    pub fn skinned(&mut self, geometry: Geometry, material: Material, pose: Pose, at: Placement) -> Result<Skinned> {
+        let model = Skinned { node: self.node()?, geometry, material, pose };
+        self.place_skinned(model, at)?;
+        Ok(model)
+    }
+
+    /// Move a skinned model as a whole; its pose moves its parts.
+    pub fn place_skinned(&mut self, model: Skinned, at: Placement) -> Result<()> {
+        let params = SkinnedParams {
+            geometry: model.geometry.0,
+            material: model.material.0,
+            pose: model.pose.node,
+            world_from_mesh: at,
+        };
+        self.set(model.node, SKINNED, &params)
+    }
+
+    fn clear(&mut self, node_id: u32) -> Result<()> {
+        let payload =
+            fresco_protocol::encode(&SceneNodeClearPayload { node_id }).map_err(|_| Error::Protocol("encode"))?;
+        self.send(control::OP_SCENE_NODE_CLEAR, 0, &payload)
+    }
+
+    pub fn remove_skinned(&mut self, model: Skinned) -> Result<()> {
+        self.clear(model.node)
+    }
+
+    /// Remove a pose. Every model drawn under it must go in the same commit.
+    pub fn remove_pose(&mut self, pose: Pose) -> Result<()> {
+        self.clear(pose.node)
     }
 
     pub fn remove_batch(&mut self, batch: Batch) -> Result<()> {

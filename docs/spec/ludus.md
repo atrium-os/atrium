@@ -1699,8 +1699,8 @@ table is what matters; times there are not product numbers):
 | 196 crates as a batch and as 196 models, through the runtime | Same picture within one pixel in 5,000 |
 | The yard with `--crates 200` | Every crate falls and is sent as rows only; the level's own placements and the ball's path are those of a play without the pile |
 
-`ludus-m1-check.sh` has 16 items and `ludus-m2-check.sh` 16; both pass on
-llvmpipe.
+`ludus-m1-check.sh` had 16 items and `ludus-m2-check.sh` 16 at this step;
+both passed on llvmpipe.
 
 Limits of this step, on purpose:
 
@@ -1717,9 +1717,111 @@ Limits of this step, on purpose:
   kernel's (§9.14).
 - A row cannot be removed, only moved or the whole batch replaced.
 - A batch has no texture coordinates of its own per row and one material.
-- Not yet run on Atrium's own driver: its CPU backend fails step 1's
-  picture test on the visibility number (§9.15), which this step uses the
-  same way, and the iGPU run waits for a slot.
+- On Atrium's own driver, the iGPU has run it and the CPU backend has
+  not: that backend fails step 1's picture test on the visibility number
+  (§9.15), which this step uses the same way.
+
+On the iGPU through our own driver (guest run igpu-29, 2026-12-26, branch
+`8f19127`, rdna2 module md5 `c14c773889d61f5c592ae2479007e193`): the
+jailed gate passed, 53 guest checks, with the big play at 1920 by 1080
+dropping a pile of 500 crates (`LUDUS_BIG_CRATES=500`): one batch, 56,000
+rows sent over 601 commits, every commit shown, the play's exit 0. Frames
+in that play had a median of 50.2 ms, of which drawing 38.3 ms and
+showing 11.8 ms. That is one play with the direct host mapping off, where
+reading a 1080p frame back was measured at about 27 ms (§9.12), so it is
+not a measurement of batches; the play without a pile was not run beside
+it. The host side printed 12 of 13 because it still expected 52 guest
+checks; it now counts the pile's check when the big play has one.
+
+### 9.17 M5, step 3 as built: skins and poses
+
+A skinned model is a mesh whose vertices each follow up to four joints.
+The joints of one character are a pose: a table of placements that the
+game rewrites and the renderer reads in its vertex stage. Posing a
+character sends its joints, 48 bytes each, and never a vertex.
+
+- **The rule.** A vertex with joints *j0..j3* and weights *w0..w3*
+  (bytes that sum to 255) is drawn at the sum of *w/255* times joint
+  *j*'s three rows applied to its position. A joint's rows are its
+  final placement in the mesh's space: where the joint is, through its
+  parents, times its inverse bind. The scene contract knows nothing of
+  skeletons; whoever writes the pose has already multiplied them out.
+  `fresco_3d::Geometry::posed` is the rule in code, and the reference
+  renderers draw a skinned model by it.
+- **The records** (`fresco-3d`). A geometry may carry a skin stream
+  (`HAS_SKIN`, stream 4: eight bytes a vertex); cooked, such a mesh is
+  geometry format 2, which a reader of format 1 refuses. `POSE` (0x1015)
+  declares 1 to 256 joints, which arrive by `DATA` and are rewritten in
+  place by `ROWS`, as a batch's rows are. `SKINNED` (0x1016) names a
+  geometry, a material, a pose and a placement for the whole. A geometry
+  with a skin can be drawn only by `SKINNED`, and its pose must have
+  every joint the skin names with a weight. Joints are checked as
+  numbers (finite, within a million), not as placements: a joint may
+  flatten or mirror what it holds.
+- **The device** (`ludus-render`). A buffer use `Joints` (a uniform
+  block of 256 joints at set 2, always its full size on the device and
+  zero past the pose's own joints), a pipeline flag for the skin's two
+  vertex attributes, and a joints buffer named by a draw. The scene and
+  shadow vertex stages are built a third time with `-DSKIN`.
+- **The renderer.** A mesh with a skin is held as 28-byte vertices. A
+  pose is one buffer for every model drawn under it, written from the
+  first joint that differs to the last. The kept shadow map's key holds
+  each skinned draw's joints buffer and a version every write changes.
+  For the sun's view a skinned model's box is the union, over the joints
+  its skin names, of where each joint puts the mesh's own box: a vertex
+  is a weighted mean of those, so it lies inside.
+- **The cooker.** A glTF node with a skin cooks to a model under that
+  skin. The mesh's `JOINTS_0` and `WEIGHTS_0` become the skin stream,
+  the weights brought to bytes that sum to 255 by largest remainder; the
+  skin becomes joints in the scene index (format 2, written only for a
+  scene with a skin): name, parent, rest placement relative to the
+  parent, inverse bind. Joints are put in an order where every parent
+  comes first, and the vertices renumbered to match. Nodes between two
+  joints, or above the first, are folded into the joint below them. As
+  glTF has it, the mesh node's own placement counts for nothing. A joint
+  placement that shears, a vertex held by no joint, a body on a skinned
+  model and more than 256 joints are refused; influences past four a
+  vertex are left out and named in the report.
+- **The game side.** `ludus_scene::Scene::pose`, `set_joints`,
+  `skinned`, `place_skinned`. In the runtime a model under a skin is an
+  entity with a `Transform` for the whole and a `Rig`: one `Transform`
+  for each joint, relative to its parent, at rest when the level opens.
+  A game's system (and, from step 4, an animation) sets them; the draw
+  step multiplies them out and sends each run of neighbouring joints
+  whose rows changed, counted in `Link::joints`.
+
+What was measured, on llvmpipe in the cloud container:
+
+| Check | Result |
+|---|---|
+| A skinned strip on the device against the same strip moved on the CPU and drawn plain | No pixel differs in three poses, one a turn of 170° |
+| Two arms under one pose against the reference, 1280x720, sunlit: at rest, bent 60°, folded 170°, the hand alone put back, carried 1.6 m towards the sun by the pose | At most 1 pixel differs in what is seen; 0.01% to 0.09% in light (tolerance 0.5%) |
+| A pose rewritten | 48 bytes a joint that changed to the device, nothing of the mesh |
+| Joints changed with every draw's constants the same | The frame equals a fresh renderer's; with the joints left out of the shadow key, or their version not bumped, 37,640 pixels are lit by a pose that had gone |
+| The rest box used for the sun's view | 0.57% of pixels differ in light on the carried pose, which fails |
+| The arm fixture through the cooker | Joints in parent-first order from a child-first skin, the two nodes that are no joints folded in, the mesh at rest where it was drawn, a quarter turn of the elbow puts the hand end where the arithmetic says |
+| A rig posed through the runtime and the wire against the mesh bent by hand and drawn plain | 0 of 1,217 arm pixels differ (left straight: 1,153 differ); the elbow turned costs two joints in one record, the hand one, a turn set again nothing |
+
+`ludus-m1-check.sh` has 18 items and `ludus-m2-check.sh` 17; both pass on
+llvmpipe.
+
+Limits of this step, on purpose:
+
+- Skinning is linear blend in the vertex stage, so a joint turned far
+  pinches the mesh at the blend (the folded arm does, and matches the
+  reference doing the same). Dual quaternions are not planned.
+- A model has one pose and a pose at most 256 joints. Many characters in
+  one draw, and skinning in a compute pass, are M5.2's (§9.14).
+- A skinned model has no body, and its joints do not collide. Ragdolls
+  are M5.2's.
+- Normals are not skinned because nothing reads vertex normals yet; the
+  lighting is from the drawn surface.
+- A skinned mesh is not a batch: one draw a character.
+- Not yet run on Atrium's own driver. Its CPU backend draws the skinned
+  strip in the right place and the wrong colour: a uniform block at set
+  2 in the vertex stage replaces the fragment stage's block at set 0
+  there (with the CPU renderer's thread; not worked around here). The
+  iGPU has not been tried.
 
 ## 10. Where it will not work
 

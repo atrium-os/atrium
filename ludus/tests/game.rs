@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use fresco_3d::{cook_geometry, Assets};
+use fresco_3d::{cook_geometry, cook_skinned_geometry, Assets};
 use ludus::prelude::*;
 use ludus::{Index, Link};
 use ludus_render::vulkan::Vulkan;
@@ -60,6 +60,7 @@ fn level(geometry: [u8; 32]) -> Index {
         scale,
         body,
         shape,
+        skin: None,
     };
     Index {
         environment: [0.3, 0.35, 0.4],
@@ -67,6 +68,7 @@ fn level(geometry: [u8; 32]) -> Index {
         sun: Some(Sun { direction: [0.3, 0.9, 0.3162], irradiance: [3.; 3] }),
         geometries: vec![geometry],
         textures: vec![],
+        skins: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -535,6 +537,7 @@ fn a_batch_of_crates_is_the_picture_of_as_many_models() {
             scale: at.scale.to_array(),
             body: index::Body::None,
             shape: Shape::None,
+            skin: None,
         });
     }
     let (scene, as_models) = watched(&store);
@@ -547,4 +550,144 @@ fn a_batch_of_crates_is_the_picture_of_as_many_models() {
     assert!(crates > 150, "only {crates} of the models are in view");
     let differ = as_batch.iter().zip(&as_models).filter(|(a, b)| a != b).count();
     assert!(differ * 5_000 <= as_batch.len(), "{differ} pixels see another crate");
+}
+
+/// An arm along x from the origin, 2.4 m long and 0.3 m thick at y = 1,
+/// in rings a tenth of a metre apart: positions, triangles, and a skin of
+/// three joints (upper, lower from the elbow at x = 1.2, hand from 2.0).
+fn arm() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<[u8; 8]>) {
+    let (mut positions, mut triangles, mut skin) = (Vec::new(), Vec::new(), Vec::new());
+    for ring in 0..=24u32 {
+        let x = 2.4 * ring as f32 / 24.0;
+        let hand = (255.0 * ((x - 1.9) / 0.2).clamp(0., 1.)).round() as u8;
+        let fore = (f32::from(255 - hand) * ((x - 0.9) / 0.6).clamp(0., 1.)).round() as u8;
+        for (y, z) in [(-0.15, -0.15), (0.15, -0.15), (0.15, 0.15), (-0.15, 0.15)] {
+            positions.push([x, 1.0 + y, z]);
+            skin.push([0, 1, 2, 0, 255 - hand - fore, fore, hand, 0]);
+        }
+        if ring > 0 {
+            let (a, b) = ((ring - 1) * 4, ring * 4);
+            for side in 0..4 {
+                let next = (side + 1) % 4;
+                triangles.extend([[a + side, a + next, b + next], [a + side, b + next, b + side]]);
+            }
+        }
+    }
+    triangles.extend([[0, 2, 1], [0, 3, 2], [96, 97, 98], [96, 98, 99]]);
+    (positions, triangles, skin)
+}
+
+/// A level of one model of `geometry`, under the arm's skin or under none.
+fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
+    let joint = |name: &str, parent, x: f32, rests: f32| index::Joint {
+        name: name.into(),
+        parent,
+        translation: [x, if parent.is_none() { 1. } else { 0. }, 0.],
+        rotation: [0., 0., 0., 1.],
+        scale: [1.; 3],
+        inverse_bind: [[1., 0., 0., -rests], [0., 1., 0., -1.], [0., 0., 1., 0.]],
+    };
+    Index {
+        environment: [0.3, 0.35, 0.4],
+        camera: Some(Camera { origin: [1.2, 1.6, 6.], rotation: [0., 0., 0., 1.], field_of_view: 0.7, aspect: 16. / 9. }),
+        sun: Some(Sun { direction: [0.3, 0.9, 0.3162], irradiance: [3.; 3] }),
+        geometries: vec![geometry],
+        textures: vec![],
+        materials: vec![Material { base_colour: [0.8, 0.5, 0.3], texture: None }],
+        skins: if skinned {
+            vec![index::Skin {
+                joints: vec![joint("upper", None, 0., 0.), joint("lower", Some(0), 1.2, 1.2), joint("hand", Some(1), 0.8, 2.0)],
+            }]
+        } else {
+            vec![]
+        },
+        models: vec![Model {
+            name: "arm".into(),
+            geometry: 0,
+            material: 0,
+            translation: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            scale: [1.; 3],
+            body: index::Body::None,
+            shape: Shape::None,
+            skin: skinned.then_some(0),
+        }],
+    }
+}
+
+#[test]
+fn a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints() {
+    let store = Store::new("rig");
+    let (positions, triangles, skin) = arm();
+    let skinned = store.put(&cook_skinned_geometry(&positions, &triangles, None, None, Some(&skin)).unwrap());
+
+    let (scene, drawn) = watched(&store);
+    let mut game = Game::open(scene, &arm_level(skinned, true), Clock::Stepped).unwrap();
+    let arm = game.named("arm").unwrap();
+    game.frame().unwrap();
+    let (commits, bytes) = (game.link().commits, game.link().sent_bytes());
+    // Nothing moved: nothing is sent, however many frames pass.
+    game.frame().unwrap();
+    assert_eq!((game.link().commits, game.link().sent_bytes(), game.link().joints), (commits, bytes, 0));
+
+    // The elbow turned a right angle: the two joints from it on are sent,
+    // as one edit, and the shoulder's is not.
+    let elbow = game.app.world().get::<Rig>(arm).unwrap().joint("lower").unwrap();
+    assert_eq!(elbow, 1);
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[elbow].rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    game.frame().unwrap();
+    assert_eq!((game.link().joints, game.link().last_placements), (2, 0));
+    let edit = game.link().last_bytes;
+    assert!((2 * 48..2 * 48 + 96).contains(&edit), "two joints cost {edit} bytes");
+    // The hand turned on its own: one joint. The same turn set again: none.
+    let turn = Quat::from_rotation_x(0.6);
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2].rotation = turn;
+    game.frame().unwrap();
+    assert_eq!(game.link().joints, 3);
+    let commits = game.link().commits;
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2].rotation = turn;
+    game.frame().unwrap();
+    assert_eq!((game.link().joints, game.link().commits), (3, commits));
+    // Put back, and the whole arm lifted: its placement goes, and the one
+    // joint that moved in the mesh.
+    let rest = game.app.world().get::<Rig>(arm).unwrap().rest(2).unwrap();
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[2] = rest;
+    game.app.world_mut().get_mut::<Transform>(arm).unwrap().translation.y = 0.5;
+    game.frame().unwrap();
+    assert_eq!((game.link().joints, game.link().last_placements), (4, 1));
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same arm bent here, by the published rule, and drawn as a plain
+    // model: about the elbow at (1.2, 1), a quarter turn takes (x, y) to
+    // (1.2 - (y - 1), 1 + (x - 1.2)).
+    let bent = |lift: f32, turned: bool| -> Vec<[f32; 3]> {
+        positions
+            .iter()
+            .zip(&skin)
+            .map(|(p, held)| {
+                let moved = if turned { [1.2 - (p[1] - 1.0), 1.0 + (p[0] - 1.2), p[2]] } else { *p };
+                let stays = f32::from(held[4]) / 255.0;
+                [p[0] * stays + moved[0] * (1.0 - stays), p[1] * stays + moved[1] * (1.0 - stays) + lift, p[2]]
+            })
+            .collect()
+    };
+    let picture = |positions: &[[f32; 3]]| {
+        let plain = store.put(&cook_geometry(positions, &triangles, None, None).unwrap());
+        let (scene, seen) = watched(&store);
+        Game::open(scene, &arm_level(plain, false), Clock::Stepped).unwrap().quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let by_hand = picture(&bent(0.5, true));
+    assert_eq!(drawn.len(), by_hand.len());
+    let seen = by_hand.iter().flatten().count();
+    assert!(seen > 1000, "only {seen} pixels of the arm are in view");
+    let differ = drawn.iter().zip(&by_hand).filter(|(a, b)| a != b).count();
+    println!("a rig against the arm bent by hand: {seen} px of arm, {differ} differ");
+    assert!(differ * 2_000 <= drawn.len(), "{differ} pixels differ from the arm bent by hand");
+    // The comparison does notice an arm left straight.
+    let straight = picture(&bent(0.5, false));
+    let stale = drawn.iter().zip(&straight).filter(|(a, b)| a != b).count();
+    println!("the same against the arm left straight: {stale} differ");
+    assert!(stale > 500, "an arm left straight went unnoticed ({stale})");
 }

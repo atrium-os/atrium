@@ -11,7 +11,7 @@
 //! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
 //!               Simulate::Physics   one physics step
 //!               Simulate::Settle    bodies' poses written to their Transforms
-//! PostUpdate    Draw                changed Transforms and View to scene edits, one commit
+//! PostUpdate    Draw                changed Transforms, Rigs and View to scene edits, one commit
 //! ```
 
 pub mod host;
@@ -37,7 +37,7 @@ pub use physics::{Body, Physics};
 
 /// What a game needs in scope.
 pub mod prelude {
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Row, Simulate, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Rig, Row, Simulate, View};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
     pub use bevy_math::{Quat, Vec3};
@@ -90,6 +90,83 @@ impl Row {
     }
     pub fn row(&self) -> u32 {
         self.row
+    }
+}
+
+/// An entity the worker draws under a skin. Its `Transform` places the
+/// whole of it; `joints` places each joint relative to its parent, and
+/// whatever sets them (a game's own system, an animation) poses the mesh.
+/// A frame sends the joints whose place in the mesh changed, and no vertex.
+#[derive(Component, Clone, Debug)]
+pub struct Rig {
+    model: ludus_scene::Skinned,
+    pose: ludus_scene::Pose,
+    skin: std::sync::Arc<index::Skin>,
+    /// One for each joint of the skin, in its order: a parent comes before
+    /// its children.
+    pub joints: Vec<Transform>,
+    /// What the worker has: the model's place and each joint's rows.
+    placed: Placement,
+    sent: Vec<ludus_scene::Joint>,
+}
+impl Rig {
+    /// The number of the joint the skin names `name`, if exactly one has
+    /// that name.
+    pub fn joint(&self, name: &str) -> Option<usize> {
+        let mut found = self.skin.joints.iter().enumerate().filter(|(_, j)| j.name == name).map(|(at, _)| at);
+        match (found.next(), found.next()) {
+            (Some(at), None) => Some(at),
+            _ => None,
+        }
+    }
+    pub fn skin(&self) -> &index::Skin {
+        &self.skin
+    }
+    /// Where the skin's author left joint `at`, relative to its parent.
+    pub fn rest(&self, at: usize) -> Option<Transform> {
+        self.skin.joints.get(at).map(rest)
+    }
+    /// A rig for `model` under `pose`, both already in the scene with the
+    /// skin at rest and the model at `at`.
+    pub(crate) fn new(
+        model: ludus_scene::Skinned,
+        pose: ludus_scene::Pose,
+        skin: std::sync::Arc<index::Skin>,
+        at: &Transform,
+    ) -> Self {
+        let joints: Vec<Transform> = skin.joints.iter().map(rest).collect();
+        let sent = joint_rows(&skin, &joints);
+        Self { model, pose, skin, joints, placed: placement(at), sent }
+    }
+}
+
+/// Each joint's rows for the pose `joints` gives a skin: the joint's place
+/// in the mesh's space, through its parents, times its inverse bind. A
+/// joint the pose leaves out rests.
+pub(crate) fn joint_rows(skin: &index::Skin, joints: &[Transform]) -> Vec<ludus_scene::Joint> {
+    let mut placed: Vec<Mat4> = Vec::with_capacity(skin.joints.len());
+    let mut out = Vec::with_capacity(skin.joints.len());
+    for (at, joint) in skin.joints.iter().enumerate() {
+        let local = joints.get(at).copied().unwrap_or_else(|| rest(joint));
+        let local = Mat4::from_scale_rotation_translation(local.scale, local.rotation, local.translation);
+        // The index is read with every parent before its joint.
+        let above = joint.parent.and_then(|p| placed.get(p as usize)).copied().unwrap_or(Mat4::IDENTITY);
+        let world = above * local;
+        let b = &joint.inverse_bind;
+        let bind = Mat4::from_cols_array_2d(&[b[0], b[1], b[2], [0., 0., 0., 1.]]).transpose();
+        let m = world * bind;
+        let row = |i: usize| [m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]];
+        out.push([row(0), row(1), row(2)]);
+        placed.push(world);
+    }
+    out
+}
+
+pub(crate) fn rest(joint: &index::Joint) -> Transform {
+    Transform {
+        translation: Vec3::from(joint.translation),
+        rotation: Quat::from_array(joint.rotation),
+        scale: Vec3::from(joint.scale),
     }
 }
 
@@ -190,6 +267,8 @@ pub struct Link {
     staged: bool,
     /// Rows sent, in all.
     pub rows: u64,
+    /// Joints sent, in all.
+    pub joints: u64,
     /// Placements sent, in all and in the last frame that sent any.
     pub placements: u64,
     pub last_placements: u64,
@@ -217,6 +296,7 @@ fn draw(
     mut link: ResMut<Link>,
     mut moved: Query<(&mut Drawn, &Transform), Changed<Transform>>,
     rows: Query<(&Row, &Transform), Or<(Changed<Transform>, Changed<Row>)>>,
+    mut rigs: Query<(&mut Rig, &Transform), Or<(Changed<Transform>, Changed<Rig>)>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -256,6 +336,31 @@ fn draw(
                 link.rows += run.len() as u64;
                 rows_sent = true;
             }
+        }
+        // A rig's joints that are elsewhere in the mesh than the worker has
+        // them; each run of neighbours goes as one edit.
+        for (mut rig, transform) in &mut rigs {
+            let at = placement(transform);
+            let now = joint_rows(&rig.skin, &rig.joints);
+            if at == rig.placed && now == rig.sent {
+                continue;
+            }
+            // Only here is the rig written, so that a rig nothing moved is
+            // not seen as changed in the next frame.
+            let rig = &mut *rig;
+            if at != rig.placed {
+                link.scene.place_skinned(rig.model, at)?;
+                rig.placed = at;
+                sent += 1;
+            }
+            let differ: Vec<u32> = (0u32..).zip(now.iter().zip(&rig.sent)).filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+            for run in differ.chunk_by(|a, b| a + 1 == *b) {
+                let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+                link.scene.set_joints(rig.pose, run[0], &now[first..=last])?;
+                link.joints += run.len() as u64;
+                rows_sent = true;
+            }
+            rig.sent = now;
         }
         let mut staged = sent != 0 || rows_sent || std::mem::take(&mut link.staged);
         if let Some(view) = view.filter(|v| link.view != Some(**v)) {
@@ -316,6 +421,7 @@ impl Game {
             batches: HashMap::new(),
             staged: false,
             rows: 0,
+            joints: 0,
             placements: 0,
             last_placements: 0,
             commits: 0,

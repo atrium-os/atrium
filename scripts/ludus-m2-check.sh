@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 16
+gate_begin ludus-m2 17
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -81,6 +81,10 @@ ran "ten thousand crates go as one batch, a moved one costs its row, and a pile 
     ten_thousand_crates_go_as_one_batch_and_a_moved_one_costs_one_row
     a_batch_of_crates_is_the_picture_of_as_many_models
     a_pile_of_crates_falls_as_one_batch"
+ran "a glTF skin cooks to joints in order, and a rig the game poses is the mesh bent by hand at the cost of its joints" "
+    a_scene_with_a_skin_reads_back_and_one_without_is_written_as_before
+    a_skin_cooks_to_joints_in_order_and_a_mesh_that_rests_where_it_was_drawn
+    a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints"
 ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
     a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "
