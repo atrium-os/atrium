@@ -3,6 +3,8 @@
 //!
 //! - `assets/<sha-256 in hex>`: one cooked blob per distinct geometry and
 //!   texture, in the formats the scene worker loads (`LUDUSGEO`, `LUDUSTEX`);
+//! - `assets/<sha-256 in hex>` too for each animation of a cooked skin: a
+//!   clip the game reads (`ludus_scene::clip`, `LUDUSCLP`);
 //! - `scene.ludus`: the scene index a game reads (`ludus_scene::index`).
 //!
 //! The same input gives the same bytes. What a scene holds that Ludus does
@@ -22,7 +24,10 @@ use base64::Engine;
 use fresco_3d::{cook_skinned_geometry, cook_texture, MAX_GEOMETRY_TRIANGLES, MAX_TEXTURE_SIDE};
 use glam::{Mat4, Quat, Vec3};
 use gltf::khr_lights_punctual::Kind;
-use ludus_scene::index::{Body, Camera, Index, Joint, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME};
+use ludus_scene::clip::{self, Clip, Track};
+use ludus_scene::index::{
+    Body, Camera, ClipRef, Index, Joint, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
+};
 
 /// The largest scene file, buffer or image the cooker will read.
 const MAX_INPUT_BYTES: u64 = 1 << 30;
@@ -58,6 +63,7 @@ pub struct Report {
     pub index: Index,
     pub geometry_bytes: u64,
     pub texture_bytes: u64,
+    pub clip_bytes: u64,
     /// Things the scene holds that were left out, one line each, in order.
     pub notes: Vec<String>,
 }
@@ -123,6 +129,11 @@ struct Cook<'a> {
     /// glTF skin index to skin index, and for each joint of the glTF skin
     /// its number in the cooked one.
     skins: BTreeMap<usize, (u32, Vec<u8>)>,
+    /// For a glTF node that is a joint of a cooked skin: each such skin,
+    /// the joint's number in it, and the placement of the nodes folded
+    /// into the joint from above.
+    joints: BTreeMap<usize, Vec<(u32, u8, Mat4)>>,
+    clip_bytes: u64,
     geometry_bytes: u64,
     texture_bytes: u64,
     notes: Vec<String>,
@@ -166,6 +177,47 @@ fn held_by(held: [u16; 4], weights: [f32; 4], joints: &[u8]) -> Result<[u8; 8], 
     }
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok([pairs[0].0, pairs[1].0, pairs[2].0, pairs[3].0, pairs[0].1, pairs[1].1, pairs[2].1, pairs[3].1])
+}
+
+/// How often a cubic-spline channel is sampled, a second.
+const RESAMPLE_RATE: u32 = 60;
+
+/// A cubic-spline channel (glTF: for each key an in-tangent, a value and
+/// an out-tangent, `width` numbers each) as keys every 60th of a second
+/// from its first key to its last, both included. `None` if that is more
+/// keys than a track holds.
+fn resample(times: &[f32], values: &[f32], width: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    let (first, last) = (*times.first()?, *times.last()?);
+    let steps = ((last - first) * RESAMPLE_RATE as f32).ceil();
+    if !(steps >= 0.0 && steps < clip::MAX_KEYS as f32) {
+        return None;
+    }
+    let steps = steps as usize;
+    let part = |key: usize, which: usize| values.get((key * 3 + which) * width..(key * 3 + which + 1) * width);
+    let (mut out_times, mut out) = (Vec::with_capacity(steps + 1), Vec::with_capacity((steps + 1) * width));
+    for step in 0..=steps {
+        let time = if step == steps { last } else { first + step as f32 / RESAMPLE_RATE as f32 };
+        // The last sample before the end may fall on it.
+        if out_times.last().is_some_and(|before| *before >= time) {
+            continue;
+        }
+        let next = times.partition_point(|t| *t <= time).clamp(1, times.len().max(2) - 1);
+        let (a, b) = (next - 1, next.min(times.len() - 1));
+        let span = times[b] - times[a];
+        let s = if span > 0.0 { ((time - times[a]) / span).clamp(0.0, 1.0) } else { 0.0 };
+        let (s2, s3) = (s * s, s * s * s);
+        let (v0, out0, in1, v1) = (part(a, 1)?, part(a, 2)?, part(b, 0)?, part(b, 1)?);
+        for i in 0..width {
+            out.push(
+                (2.0 * s3 - 3.0 * s2 + 1.0) * v0[i]
+                    + (s3 - 2.0 * s2 + s) * span * out0[i]
+                    + (-2.0 * s3 + 3.0 * s2) * v1[i]
+                    + (s3 - s2) * span * in1[i],
+            );
+        }
+        out_times.push(time);
+    }
+    Some((out_times, out))
 }
 
 fn entry(n: usize) -> Result<u32> {
@@ -402,12 +454,15 @@ impl Cook<'_> {
         // its placement relative to that one: the nodes between the two
         // are folded in.
         let mut placed = Vec::with_capacity(nodes.len());
+        let mut folds = Vec::with_capacity(nodes.len());
         for node in &nodes {
             let who = node.name().map_or(format!("joint node {}", node.index()), str::to_owned);
             if who.len() > MAX_NAME {
                 return refuse(format!("{who}: a name may be at most {MAX_NAME} bytes"));
             }
-            let mut local = *self.locals.get(node.index()).ok_or(Error("a joint is not a node".into()))?;
+            let own = *self.locals.get(node.index()).ok_or(Error("a joint is not a node".into()))?;
+            // What the nodes folded in from above come to, without the joint.
+            let mut folded = Mat4::IDENTITY;
             let mut above = self.parents.get(node.index()).copied().flatten();
             let mut parent = None;
             let mut steps = 0;
@@ -420,9 +475,10 @@ impl Cook<'_> {
                 if steps > MAX_DEPTH {
                     return refuse("the node tree is deeper than 64");
                 }
-                local = *self.locals.get(node).ok_or(Error("a joint's parent is not a node".into()))? * local;
+                folded = *self.locals.get(node).ok_or(Error("a joint's parent is not a node".into()))? * folded;
                 above = self.parents.get(node).copied().flatten();
             }
+            let local = folded * own;
             let (scale, rotation, translation) = local.to_scale_rotation_translation();
             let rebuilt = Mat4::from_scale_rotation_translation(scale, rotation, translation);
             let size = local.to_cols_array().iter().fold(1.0f32, |m, x| m.max(x.abs()));
@@ -430,6 +486,7 @@ impl Cook<'_> {
                 return refuse(format!("{who}: its placement shears, which a joint cannot hold"));
             }
             placed.push((node.name().unwrap_or("").to_owned(), parent, scale, rotation.normalize(), translation));
+            folds.push(folded);
         }
         // How many joints stand above each one. A joint is deeper than its
         // parent, so sorted by depth every parent comes first.
@@ -469,9 +526,136 @@ impl Cook<'_> {
             });
         }
         let at = entry(self.index.skins.len())?;
+        for ((node, number), folded) in nodes.iter().zip(&cooked).zip(&folds) {
+            self.joints.entry(node.index()).or_default().push((at, *number, *folded));
+        }
         self.index.skins.push(Skin { joints });
         self.skins.insert(skin.index(), (at, cooked.clone()));
         Ok((at, cooked))
+    }
+
+    /// Cook one animation: a clip for each cooked skin it moves a joint of.
+    fn animation(&mut self, animation: &gltf::Animation<'_>) -> Result<()> {
+        use gltf::animation::util::ReadOutputs;
+        use gltf::animation::{Interpolation, Property};
+        let which = animation.name().map_or(format!("animation {}", animation.index()), str::to_owned);
+        if which.len() > MAX_NAME {
+            return refuse(format!("{which}: a name may be at most {MAX_NAME} bytes"));
+        }
+        let mut notes = Vec::new();
+        let mut by_skin: BTreeMap<u32, Vec<Track>> = BTreeMap::new();
+        for channel in animation.channels() {
+            let node = channel.target().node();
+            let path = match channel.target().property() {
+                Property::Translation => clip::Path::Translation,
+                Property::Rotation => clip::Path::Rotation,
+                Property::Scale => clip::Path::Scale,
+                Property::MorphTargetWeights => {
+                    notes.push(format!("{which}: morph target weights are not cooked"));
+                    continue;
+                }
+            };
+            let Some(targets) = self.joints.get(&node.index()) else {
+                let named = node.name().map_or(format!("node {}", node.index()), str::to_owned);
+                notes.push(format!("{which}: it moves {named}, which is no joint of a cooked skin; that is left out"));
+                continue;
+            };
+            let buffers = &self.buffers;
+            let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+            let Some(times) = reader.read_inputs() else {
+                return refuse(format!("{which}: a channel has no key times"));
+            };
+            let times: Vec<f32> = times.collect();
+            let width = if path == clip::Path::Rotation { 4 } else { 3 };
+            let values: Vec<f32> = match reader.read_outputs() {
+                Some(ReadOutputs::Translations(v)) if path == clip::Path::Translation => v.flatten().collect(),
+                Some(ReadOutputs::Scales(v)) if path == clip::Path::Scale => v.flatten().collect(),
+                Some(ReadOutputs::Rotations(v)) if path == clip::Path::Rotation => v.into_f32().flatten().collect(),
+                _ => return refuse(format!("{which}: a channel's values do not fit what it moves")),
+            };
+            if times.is_empty() || times.len() > clip::MAX_KEYS as usize {
+                return refuse(format!("{which}: a channel holds {} keys; from 1 to {}", times.len(), clip::MAX_KEYS));
+            }
+            if !times.iter().all(|t| t.is_finite() && *t >= 0.0) || times.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return refuse(format!("{which}: a channel's key times do not rise from zero or later"));
+            }
+            let interpolation = channel.sampler().interpolation();
+            let per_key = if interpolation == Interpolation::CubicSpline { 3 * width } else { width };
+            if values.len() != times.len() * per_key || values.iter().any(|v| !v.is_finite()) {
+                return refuse(format!("{which}: a channel's keys and values differ in number, or a value is no number"));
+            }
+            let (times, mut values, mode) = match interpolation {
+                Interpolation::Step => (times, values, clip::Mode::Step),
+                Interpolation::Linear => (times, values, clip::Mode::Linear),
+                Interpolation::CubicSpline => {
+                    notes.push(format!("{which}: cubic-spline keys are resampled {RESAMPLE_RATE} times a second, as straight runs"));
+                    let (times, values) = resample(&times, &values, width)
+                        .ok_or(Error(format!("{which}: a cubic-spline channel resamples to more than {} keys", clip::MAX_KEYS)))?;
+                    (times, values, clip::Mode::Linear)
+                }
+            };
+            if path == clip::Path::Rotation {
+                for q in values.chunks_exact_mut(4) {
+                    let length = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if !(length > 1e-3) {
+                        return refuse(format!("{which}: a rotation key has no direction"));
+                    }
+                    q.iter_mut().for_each(|x| *x /= length);
+                }
+            }
+            for (skin, joint, folded) in targets {
+                // The joint's keys are relative to its glTF parent; the
+                // cooked joint also holds the nodes folded in above it.
+                let mut values = values.clone();
+                if !folded.abs_diff_eq(Mat4::IDENTITY, 1e-6) {
+                    let (scale, rotation, _) = folded.to_scale_rotation_translation();
+                    let even = (scale.max_element() - scale.min_element()).abs() <= 1e-4 * scale.max_element().abs();
+                    if !even || !folded.is_finite() {
+                        return refuse(format!(
+                            "{which}: it moves a joint under a node that is scaled unevenly, which keys cannot hold"
+                        ));
+                    }
+                    match path {
+                        clip::Path::Translation => values.chunks_exact_mut(3).for_each(|t| {
+                            t.copy_from_slice(&folded.transform_point3(Vec3::from_slice(t)).to_array());
+                        }),
+                        clip::Path::Rotation => values.chunks_exact_mut(4).for_each(|q| {
+                            q.copy_from_slice(&(rotation * Quat::from_slice(q)).normalize().to_array());
+                        }),
+                        clip::Path::Scale => values.iter_mut().for_each(|s| *s *= scale.x),
+                    }
+                }
+                by_skin.entry(*skin).or_default().push(Track {
+                    joint: u16::from(*joint),
+                    path,
+                    mode,
+                    times: times.clone(),
+                    values,
+                });
+            }
+        }
+        for note in notes {
+            self.note(note);
+        }
+        for (skin, mut tracks) in by_skin {
+            tracks.sort_by_key(|track| (track.joint, track.path));
+            if tracks.windows(2).any(|pair| (pair[0].joint, pair[0].path) == (pair[1].joint, pair[1].path)) {
+                return refuse(format!("{which}: two channels move the same thing"));
+            }
+            let joints = self.index.skins.get(skin as usize).map_or(0, |s| s.joints.len());
+            let last = tracks.iter().filter_map(|t| t.times.last()).fold(0.0f32, |m, t| m.max(*t));
+            let cooked = Clip {
+                joints: entry(joints)?,
+                // A clip of one moment still lasts a step.
+                duration: last.max(1.0 / RESAMPLE_RATE as f32),
+                tracks,
+            };
+            let blob = cooked.encode().map_err(|e| Error(format!("{which}: {e}")))?;
+            let hash = self.store(&blob)?;
+            self.clip_bytes += blob.len() as u64;
+            self.index.clips.push(ClipRef { name: animation.name().unwrap_or("").to_owned(), skin, hash });
+        }
+        Ok(())
     }
 
     fn node(&mut self, node: &gltf::Node<'_>, parent: Mat4, depth: usize) -> Result<()> {
@@ -655,6 +839,7 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
             textures: Vec::new(),
             materials: Vec::new(),
             skins: Vec::new(),
+            clips: Vec::new(),
             models: Vec::new(),
         },
         geometries: BTreeMap::new(),
@@ -664,6 +849,8 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
         parents,
         locals,
         skins: BTreeMap::new(),
+        joints: BTreeMap::new(),
+        clip_bytes: 0,
         geometry_bytes: 0,
         texture_bytes: 0,
         notes: Vec::new(),
@@ -675,11 +862,12 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
     if document.scenes().len() > 1 {
         cook.note("the file holds more than one scene; the default one is cooked".into());
     }
-    if document.animations().len() != 0 {
-        cook.note("animations are not cooked yet".into());
-    }
     for node in scene.nodes() {
         cook.node(&node, Mat4::IDENTITY, 0)?;
+    }
+    // After the nodes: an animation is cooked for the skins they brought in.
+    for animation in document.animations() {
+        cook.animation(&animation)?;
     }
     // Keep the camera's and sun's turns exact unit quaternions on disk.
     if let Some(camera) = &mut cook.index.camera {
@@ -692,6 +880,7 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
         index: cook.index,
         geometry_bytes: cook.geometry_bytes,
         texture_bytes: cook.texture_bytes,
+        clip_bytes: cook.clip_bytes,
         notes: cook.notes,
     })
 }

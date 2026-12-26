@@ -234,7 +234,13 @@ fn a_skin_cooks_to_joints_in_order_and_a_mesh_that_rests_where_it_was_drawn() {
     let dir = Dir::new("arm");
     let source = arm(&dir.0);
     let report = cook(&source, &dir.0.join("out"), &Options::default()).unwrap();
-    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(
+        report.notes,
+        [
+            "wave: cubic-spline keys are resampled 60 times a second, as straight runs",
+            "wave: it moves rig, which is no joint of a cooked skin; that is left out",
+        ]
+    );
     let index = &report.index;
     assert_eq!(Index::decode(&std::fs::read(dir.0.join("out/scene.ludus")).unwrap()).unwrap(), *index);
 
@@ -339,4 +345,95 @@ fn a_skin_cooks_to_joints_in_order_and_a_mesh_that_rests_where_it_was_drawn() {
     })
     .unwrap();
     assert_eq!(unbound.skins[0].joints[2].inverse_bind, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
+}
+
+#[test]
+fn animations_cook_to_clips_keyed_for_the_cooked_joints() {
+    use ludus_scene::clip::{Clip, Mode, Path as Moves};
+    let dir = Dir::new("clips");
+    let source = arm(&dir.0);
+    let report = cook(&source, &dir.0.join("out"), &Options::default()).unwrap();
+    let index = &report.index;
+    assert_eq!(index.clips.iter().map(|c| (c.name.as_str(), c.skin)).collect::<Vec<_>>(), [("bend", 0), ("wave", 0)]);
+    let clip = |at: usize| {
+        let name: String = index.clips[at].hash.iter().map(|b| format!("{b:02x}")).collect();
+        let blob = std::fs::read(dir.0.join("out/assets").join(name)).unwrap();
+        assert_eq!(aqueduct::cas::hash(&blob), index.clips[at].hash);
+        (Clip::decode(&blob).unwrap(), blob.len() as u64)
+    };
+    let ((bend, bend_bytes), (wave, wave_bytes)) = (clip(0), clip(1));
+    assert_eq!(report.clip_bytes, bend_bytes + wave_bytes);
+
+    // The elbow is the skin's second joint listed and the cooked skin's
+    // joint 1; its keys are as written.
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    assert_eq!((bend.joints, bend.duration, bend.tracks.len()), (3, 2.0, 1));
+    let turn = &bend.tracks[0];
+    assert_eq!((turn.joint, turn.path, turn.mode), (1, Moves::Rotation, Mode::Linear));
+    assert_eq!(turn.times, [0.0, 1.0, 2.0]);
+    assert!(close(&turn.values, &[0., 0., 0., 1., 0., 0., half, half, 0., 0., 0., 1.]), "{:?}", turn.values);
+
+    // Tracks stand by joint, then path. The shoulder's spline is sampled
+    // every 60th of a second to its last key, and is keyed where the rig
+    // above it puts it: a metre up. Level ends make the middle the mean.
+    let which: Vec<_> = wave.tracks.iter().map(|t| (t.joint, t.path, t.mode, t.times.len())).collect();
+    assert_eq!(
+        which,
+        [
+            (0, Moves::Translation, Mode::Linear, 31),
+            (1, Moves::Translation, Mode::Linear, 2),
+            (2, Moves::Translation, Mode::Linear, 2),
+            (2, Moves::Rotation, Mode::Step, 2),
+        ]
+    );
+    assert_eq!(wave.duration, 1.0);
+    let rise = &wave.tracks[0];
+    assert_eq!((rise.times[0], rise.times[30]), (0.0, 0.5));
+    assert!(close(&rise.values[..3], &[0., 1., 0.]) && close(&rise.values[90..], &[0., 1.3, 0.]));
+    assert!(close(&rise.values[45..48], &[0., 1.15, 0.]), "{:?}", &rise.values[45..48]);
+    assert!(rise.values.chunks(3).zip(rise.values.chunks(3).skip(1)).all(|(a, b)| b[1] > a[1]), "the rise is not steady");
+    // A quarter of the way in time a spline with level ends has gone
+    // 3s^2 - 2s^3 = 5/32 of the way, not a quarter.
+    let quarter = rise.at(0.125);
+    assert!((quarter[1] - (1.0 + 0.3 * 5.0 / 32.0)).abs() < 2e-3, "{quarter:?}");
+    // The elbow's keys are relative to the shoulder: the spacer's 1.2 m
+    // are in them.
+    assert!(close(&wave.tracks[1].values, &[1.2, 0., 0., 1.2, 0.1, 0.]), "{:?}", wave.tracks[1].values);
+    assert!(close(&wave.tracks[2].values, &[0.8, 0., 0., 0.8, 0.2, 0.]));
+    assert!(close(&wave.tracks[3].values, &[0., 0., 0., 1., 0.3f32.sin(), 0., 0., 0.3f32.cos()]));
+
+    // What a clip cannot hold is refused, by name.
+    let mut n = 0;
+    let mut attempt = |edit: &dyn Fn(&mut Value)| {
+        n += 1;
+        let at = dir.0.join(n.to_string());
+        std::fs::create_dir(&at).unwrap();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
+        edit(&mut doc);
+        std::fs::write(at.join("arm.gltf"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        cook(&at.join("arm.gltf"), &at.join("out"), &Options::default()).map(|r| r.index).map_err(|e| e.to_string())
+    };
+    let why = attempt(&|doc| doc["nodes"][2]["scale"] = json!([1, 2, 1])).unwrap_err();
+    assert!(why.contains("bend: it moves a joint under a node that is scaled unevenly"), "{why}");
+    let why = attempt(&|doc| {
+        let again = doc["animations"][0]["channels"][0].clone();
+        doc["animations"][0]["channels"].as_array_mut().unwrap().push(again);
+    })
+    .unwrap_err();
+    assert!(why.contains("bend: two channels move the same thing"), "{why}");
+    let why = attempt(&|doc| {
+        let times = doc["animations"][1]["samplers"][1]["input"].clone();
+        doc["animations"][0]["samplers"][0]["input"] = times;
+    })
+    .unwrap_err();
+    assert!(why.contains("bend: a channel's keys and values differ in number"), "{why}");
+    // An animation of a skin no node of the scene wears moves no cooked
+    // joint: every channel is named and no clip is written.
+    let bare = attempt(&|doc| {
+        doc["nodes"][5].as_object_mut().unwrap().remove("skin");
+        doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove("JOINTS_0");
+        doc["meshes"][0]["primitives"][0]["attributes"].as_object_mut().unwrap().remove("WEIGHTS_0");
+    })
+    .unwrap();
+    assert!(bare.clips.is_empty() && bare.skins.is_empty());
 }

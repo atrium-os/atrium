@@ -23,9 +23,10 @@
 //!            u8 body, u8 shape, shape centre 3×f32, shape half extents 3×f32 }
 //! ```
 //!
-//! Format 2 is written for a scene with a skin, and is format 1 with two
-//! additions: the skins stand between the materials and the models, and
-//! each model ends with the skin it is drawn under.
+//! Format 2 is written for a scene with a skin, and is format 1 with
+//! three additions: the skins and the clips that move them stand between
+//! the materials and the models, and each model ends with the skin it is
+//! drawn under.
 //!
 //! ```text
 //! u32 skins
@@ -33,6 +34,8 @@
 //!           joints × { u8 name length, name, u32 parent or NONE,
 //!                      translation 3×f32, rotation 4×f32, scale 3×f32,
 //!                      inverse bind 12×f32 (three rows of four) } }
+//! u32 clips
+//! clips × { u8 name length, name, u32 skin, 32-byte hash }
 //! models × { as in format 1, then u32 skin or NONE }
 //! ```
 //!
@@ -112,6 +115,15 @@ pub struct Joint {
     pub inverse_bind: [[f32; 4]; 3],
 }
 
+/// An animation of one skin: a cooked clip (`crate::clip`) by its hash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipRef {
+    pub name: String,
+    /// An index into [`Index::skins`].
+    pub skin: u32,
+    pub hash: [u8; 32],
+}
+
 /// A skeleton and how a mesh is bound to it. A vertex's joint numbers count
 /// along `joints`.
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +158,7 @@ pub struct Index {
     pub textures: Vec<[u8; 32]>,
     pub materials: Vec<Material>,
     pub skins: Vec<Skin>,
+    pub clips: Vec<ClipRef>,
     pub models: Vec<Model>,
 }
 
@@ -262,6 +275,7 @@ impl Index {
             textures: Vec::new(),
             materials: Vec::new(),
             skins: Vec::new(),
+            clips: Vec::new(),
             models: Vec::new(),
         };
         for _ in 0..geometries {
@@ -314,6 +328,23 @@ impl Index {
                 skin.joints.push(Joint { name: name.to_owned(), parent, translation, rotation, scale, inverse_bind });
             }
             out.skins.push(skin);
+        }
+        let clips = if format == FORMAT_SKINS { r.count()? } else { 0 };
+        // A clip is at least 37 bytes.
+        if usize::try_from(clips).map_or(true, |n| n.saturating_mul(37) > r.0.len()) {
+            return Err("index is cut short");
+        }
+        for _ in 0..clips {
+            let len = usize::from(r.u8()?);
+            if len > MAX_NAME {
+                return Err("clip name is too long");
+            }
+            let name = std::str::from_utf8(r.take(len)?).map_err(|_| "clip name is not text")?;
+            let skin = r.u32()?;
+            if skin >= skins {
+                return Err("clip names a skin the index lacks");
+            }
+            out.clips.push(ClipRef { name: name.to_owned(), skin, hash: r.hash()? });
         }
         for _ in 0..models {
             let len = usize::from(r.u8()?);
@@ -386,7 +417,8 @@ impl Index {
         };
         out.extend_from_slice(MAGIC);
         // A scene without a skin is written as it always was.
-        let skinned = !self.skins.is_empty() || self.models.iter().any(|m| m.skin.is_some());
+        let skinned =
+            !self.skins.is_empty() || !self.clips.is_empty() || self.models.iter().any(|m| m.skin.is_some());
         out.extend_from_slice(&if skinned { FORMAT_SKINS } else { FORMAT }.to_le_bytes());
         for n in [self.geometries.len(), self.textures.len(), self.materials.len(), self.models.len()] {
             out.extend_from_slice(&count(n)?.to_le_bytes());
@@ -434,6 +466,16 @@ impl Index {
                     floats(&mut out, row);
                 }
             }
+        }
+        if skinned {
+            out.extend_from_slice(&count(self.clips.len())?.to_le_bytes());
+        }
+        for clip in &self.clips {
+            let len = u8::try_from(clip.name.len()).map_err(|_| "clip name is too long")?;
+            out.push(len);
+            out.extend_from_slice(clip.name.as_bytes());
+            out.extend_from_slice(&clip.skin.to_le_bytes());
+            out.extend_from_slice(&clip.hash);
         }
         for m in &self.models {
             let len = u8::try_from(m.name.len()).map_err(|_| "model name is too long")?;
@@ -487,6 +529,7 @@ mod tests {
                 Material { base_colour: [0.8, 0.1, 0.1], texture: None },
             ],
             skins: Vec::new(),
+            clips: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -537,6 +580,7 @@ mod tests {
             inverse_bind: [[1., 0., 0., 0.], [0., 1., 0., -1.], [0., 0., 1., 0.]],
         };
         index.skins.push(Skin { joints: vec![joint("upper", None), joint("lower", Some(0))] });
+        index.clips.push(ClipRef { name: "wave".into(), skin: 0, hash: [9; 32] });
         index.models[2].skin = Some(0);
         index
     }
@@ -572,6 +616,15 @@ mod tests {
         assert_eq!(refused(&|i| i.skins[0].joints[0].rotation = [0.; 4]), "joint placement is out of range");
         assert_eq!(refused(&|i| i.skins[0].joints[1].inverse_bind[2][3] = f32::INFINITY), "index holds a number out of range");
         assert_eq!(refused(&|i| i.skins[0].joints[0].name = "n".repeat(65)), "joint name is too long");
+        assert_eq!(refused(&|i| i.clips[0].skin = 1), "clip names a skin the index lacks");
+        assert_eq!(refused(&|i| i.clips[0].name = "n".repeat(65)), "clip name is too long");
+        assert_eq!(
+            refused(&|i| {
+                i.skins.clear();
+                i.models[2].skin = None;
+            }),
+            "clip names a skin the index lacks"
+        );
 
         // A count of skins far above what the bytes could hold allocates
         // nothing: the skins begin after the materials.

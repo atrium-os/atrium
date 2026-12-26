@@ -18,6 +18,17 @@ The skin lists its joints child first (hand, lower, upper), with joints
 as bytes and weights as floats that do not all sum to one. The mesh is
 the arm at rest in the scene: 2.4 m along x from the shoulder, 0.3 m
 thick, in rings a tenth of a metre apart, blended across the elbow.
+
+Two animations move it, and between them use each way glTF keys a joint:
+
+  bend    the elbow turns a quarter about z in a second and back in the
+          next: linear rotation keys
+  wave    the hand snaps to a turn of 0.6 radians about x at half a
+          second (step keys) and rises 0.2 m in a second (linear); the
+          elbow, under the spacer, rises 0.1 m in a second; the shoulder,
+          under the rig, rises 0.3 m in half a second on a cubic spline
+          with level ends; and the rig itself, which is no joint, is
+          moved too, which a cooker has to leave out and say so
 """
 import base64, json, struct, sys
 from pathlib import Path
@@ -78,6 +89,32 @@ def main():
     index = add("H", indices, "SCALAR", USHORT, 34963)
     bind = add("f", binds, "MAT4", FLOAT)
 
+    import math
+    half = math.sqrt(0.5)
+    samplers, channels = [], []
+
+    def channel(node, path, times, values, kind, interpolation):
+        samplers.append({"input": add("f", times, "SCALAR", FLOAT), "output": add("f", values, kind, FLOAT),
+                         "interpolation": interpolation})
+        channels.append({"sampler": len(samplers) - 1, "target": {"node": node, "path": path}})
+
+    def animation(name):
+        made = {"name": name, "samplers": list(samplers), "channels": list(channels)}
+        samplers.clear()
+        channels.clear()
+        return made
+
+    channel(3, "rotation", [0.0, 1.0, 2.0], [(0, 0, 0, 1), (0, 0, half, half), (0, 0, 0, 1)], "VEC4", "LINEAR")
+    bend = animation("bend")
+    channel(4, "rotation", [0.0, 0.5], [(0, 0, 0, 1), (math.sin(0.3), 0, 0, math.cos(0.3))], "VEC4", "STEP")
+    channel(4, "translation", [0.0, 1.0], [(0.8, 0, 0), (0.8, 0.2, 0)], "VEC3", "LINEAR")
+    channel(3, "translation", [0.0, 1.0], [(0, 0, 0), (0, 0.1, 0)], "VEC3", "LINEAR")
+    # In-tangent, value, out-tangent for each key.
+    channel(1, "translation", [0.0, 0.5],
+            [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0.3, 0), (0, 0, 0)], "VEC3", "CUBICSPLINE")
+    channel(0, "translation", [0.0, 1.0], [(0, 1, 0), (0, 2, 0)], "VEC3", "LINEAR")
+    wave = animation("wave")
+
     doc = {
         "asset": {"version": "2.0", "generator": "ludus make-arm.py"},
         "scene": 0,
@@ -93,6 +130,7 @@ def main():
             {"name": "sun", "extensions": {"KHR_lights_punctual": {"light": 0}},
              "rotation": [-0.3826834, 0.0, 0.0, 0.9238795]},
         ],
+        "animations": [bend, wave],
         "skins": [{"name": "arm", "joints": [4, 3, 1], "inverseBindMatrices": bind, "skeleton": 1}],
         "meshes": [{"name": "arm", "primitives": [{
             "attributes": {"POSITION": position, "JOINTS_0": joint, "WEIGHTS_0": weight},
