@@ -921,14 +921,16 @@ impl Tier2Registry {
                  snap_subpixel(vp_y + (ndc[2][1] + 1.0) * 0.5 * vp_h)),
             ];
 
-            // Step 4: attr/w per varying lane.
-            let mut varying_over_w: [Vec<f32>; 3] = [
+            // Step 4: each varying lane as the first vertex's value
+            // and the other two's differences from it.
+            let mut varying_plane: [Vec<f32>; 3] = [
                 vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n],
             ];
-            for j in 0..3 {
-                for k in 0..n {
-                    varying_over_w[j][k] = tri_verts[j].varyings[k] * inv_w[j];
-                }
+            for k in 0..n {
+                let v0 = tri_verts[0].varyings[k];
+                varying_plane[0][k] = v0;
+                varying_plane[1][k] = tri_verts[1].varyings[k] - v0;
+                varying_plane[2][k] = tri_verts[2].varyings[k] - v0;
             }
 
             // Step 5: bbox, then intersect with scissor rect.
@@ -997,7 +999,7 @@ impl Tier2Registry {
             // global thread pool.
             //
             // Triangle setup (a, b, c, total_edge, ndc,
-            // inv_w, varying_over_w) is shared via `&`; each
+            // inv_w, varying_plane) is shared via `&`; each
             // task allocates its own `interp_buf` since
             // that's mutated per-pixel.  Function pointers
             // (`fs_main`) and slice references are Send +
@@ -1010,7 +1012,7 @@ impl Tier2Registry {
             let setup = TriangleSetup {
                 a, b, c, total_edge,
                 ndc, inv_w,
-                varying_over_w,
+                varying_plane,
                 flat: flat.clone(),
                 n, varying_bytes,
                 min_x, max_x, min_y, max_y,
@@ -1933,11 +1935,12 @@ pub(crate) struct TriangleSetup {
     ndc: [[f32; 3]; 3],
     /// 1/w per vertex for the perspective denominator.
     inv_w: [f32; 3],
-    /// Pre-divided varying lanes: varying_over_w[i][k] =
-    /// varying_per_vertex[i][k] / w[i].  Owned (not borrowed) so a
-    /// batch of per-triangle setups can be collected into a Vec and
-    /// rasterized in one pass-level dispatch (P1b).
-    varying_over_w: [Vec<f32>; 3],
+    /// Varying lanes as `[v0, v1 - v0, v2 - v0]`, so that a lane
+    /// equal at all three vertices interpolates to exactly that value
+    /// (`varying_at`).  Owned (not borrowed) so a batch of
+    /// per-triangle setups can be collected into a Vec and rasterized
+    /// in one pass-level dispatch (P1b).
+    varying_plane: [Vec<f32>; 3],
     /// `Flat` lanes and the provoking vertex's bits for them, written
     /// over the interpolated lanes at every pixel.
     flat: Vec<(usize, u32)>,
@@ -2022,6 +2025,32 @@ pub(crate) struct TriangleSetup {
     /// is outside so shared diagonals and right/bottom edges are not double-
     /// or over-drawn.
     pub(crate) top_left: [bool; 3],
+}
+
+impl TriangleSetup {
+    /// At screen-space barycentrics `b0, b1, b2`: the interpolated `w`
+    /// (zero where `1/w` interpolates to zero) and the
+    /// perspective-correct weights of vertices 1 and 2.
+    #[inline]
+    fn perspective(&self, b0: f32, b1: f32, b2: f32) -> (f32, f32, f32) {
+        let iw = b0 * self.inv_w[0] + b1 * self.inv_w[1] + b2 * self.inv_w[2];
+        let w = if iw == 0.0 { 0.0 } else { 1.0 / iw };
+        (w, b1 * self.inv_w[1] * w, b2 * self.inv_w[2] * w)
+    }
+
+    /// Varying lane `k` at perspective weights `p1, p2` (from
+    /// `perspective`). Exactly the vertices' value where all three
+    /// agree, so a constant stays constant and its derivatives are zero.
+    #[inline]
+    fn varying_at(&self, k: usize, p1: f32, p2: f32) -> f32 {
+        self.varying_plane[0][k] + p1 * self.varying_plane[1][k] + p2 * self.varying_plane[2][k]
+    }
+
+    /// Varying lane `k` at vertex `i`.
+    fn vertex_varying(&self, i: usize, k: usize) -> f32 {
+        let v0 = self.varying_plane[0][k];
+        if i == 0 { v0 } else { v0 + self.varying_plane[i][k] }
+    }
 }
 
 /// One stripe's mutable working set for R.7's per-stripe
@@ -2455,8 +2484,7 @@ fn try_merge_textured_rect(s0: &TriangleSetup, s1: &TriangleSetup)
     }
     let bounds = try_merge_rect(s0, s1)?;
     let [x0, y0, x1, y1] = bounds;
-    // varying_over_w[i] == UV when w == 1 (checked above).
-    let uv_of = |s: &TriangleSetup, i: usize| (s.varying_over_w[i][0], s.varying_over_w[i][1]);
+    let uv_of = |s: &TriangleSetup, i: usize| (s.vertex_varying(i, 0), s.vertex_varying(i, 1));
     let verts = [
         (s0.a, uv_of(s0, 0)), (s0.b, uv_of(s0, 1)), (s0.c, uv_of(s0, 2)),
         (s1.a, uv_of(s1, 0)), (s1.b, uv_of(s1, 1)), (s1.c, uv_of(s1, 2)),
@@ -2933,17 +2961,10 @@ fn rasterize_stripe(
                 let b1 = we1 / setup.total_edge;
                 let b2 = we2 / setup.total_edge;
 
-                let interp_inv_w = b0 * setup.inv_w[0]
-                    + b1 * setup.inv_w[1]
-                    + b2 * setup.inv_w[2];
-                let one_over_interp_inv_w = if interp_inv_w == 0.0 {
-                    0.0
-                } else { 1.0 / interp_inv_w };
+                let (one_over_interp_inv_w, p1, p2) =
+                    setup.perspective(b0, b1, b2);
                 for k in 0..setup.n {
-                    let sow = b0 * setup.varying_over_w[0][k]
-                        + b1 * setup.varying_over_w[1][k]
-                        + b2 * setup.varying_over_w[2][k];
-                    let v = sow * one_over_interp_inv_w;
+                    let v = setup.varying_at(k, p1, p2);
                     interp_buf[k*4 .. k*4 + 4]
                         .copy_from_slice(&v.to_le_bytes());
                 }
@@ -3031,15 +3052,9 @@ fn rasterize_stripe(
                         let g0 = edge_fn(b, c, (x, y)) / setup.total_edge;
                         let g1 = edge_fn(c, a, (x, y)) / setup.total_edge;
                         let g2 = edge_fn(a, b, (x, y)) / setup.total_edge;
-                        let iw = g0 * setup.inv_w[0] + g1 * setup.inv_w[1]
-                            + g2 * setup.inv_w[2];
-                        let oiw = if iw == 0.0 { 0.0 } else { 1.0 / iw };
-                        let uu = (g0 * setup.varying_over_w[0][0]
-                            + g1 * setup.varying_over_w[1][0]
-                            + g2 * setup.varying_over_w[2][0]) * oiw;
-                        let vv = (g0 * setup.varying_over_w[0][1]
-                            + g1 * setup.varying_over_w[1][1]
-                            + g2 * setup.varying_over_w[2][1]) * oiw;
+                        let (_, p1, p2) = setup.perspective(g0, g1, g2);
+                        let uu = setup.varying_at(0, p1, p2);
+                        let vv = setup.varying_at(1, p1, p2);
                         (uu, vv)
                     };
                     let (u0, v0) = uv_at(cx, cy);
@@ -3113,16 +3128,10 @@ fn rasterize_stripe(
                         let lb0 = le0 / setup.total_edge;
                         let lb1 = le1 / setup.total_edge;
                         let lb2 = le2 / setup.total_edge;
-                        let liw = lb0 * setup.inv_w[0]
-                            + lb1 * setup.inv_w[1]
-                            + lb2 * setup.inv_w[2];
-                        let loiw = if liw == 0.0 { 0.0 }
-                                   else { 1.0 / liw };
+                        let (loiw, lp1, lp2) =
+                            setup.perspective(lb0, lb1, lb2);
                         for k in 0..setup.n {
-                            let sow = lb0 * setup.varying_over_w[0][k]
-                                + lb1 * setup.varying_over_w[1][k]
-                                + lb2 * setup.varying_over_w[2][k];
-                            let v = sow * loiw;
+                            let v = setup.varying_at(k, lp1, lp2);
                             probe_buf[k*4 .. k*4 + 4]
                                 .copy_from_slice(&v.to_le_bytes());
                         }
@@ -3408,14 +3417,9 @@ fn rasterize_stripe_span(
                 let b0 = we0 / setup.total_edge;
                 let b1 = we1 / setup.total_edge;
                 let b2 = we2 / setup.total_edge;
-                let interp_inv_w = b0 * setup.inv_w[0]
-                    + b1 * setup.inv_w[1] + b2 * setup.inv_w[2];
-                let oiw = if interp_inv_w == 0.0 { 0.0 } else { 1.0 / interp_inv_w };
+                let (oiw, p1, p2) = setup.perspective(b0, b1, b2);
                 for k in 0..setup.n {
-                    let sow = b0 * setup.varying_over_w[0][k]
-                        + b1 * setup.varying_over_w[1][k]
-                        + b2 * setup.varying_over_w[2][k];
-                    let v = sow * oiw;
+                    let v = setup.varying_at(k, p1, p2);
                     let off = lane * vb + k * 4;
                     varyings_soa[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 }
@@ -3566,11 +3570,15 @@ fn rasterize_stripe_simd(
 
             // Perspective-correct varyings: per k, SIMD across lanes,
             // scatter into the lane-major SoA.
+            // The same rule as `TriangleSetup::varying_at`, eight lanes
+            // at a time: weights of vertices 1 and 2, then
+            // v0 + p1 (v1 - v0) + p2 (v2 - v0).
+            let p1 = b1 * f32x8::splat(setup.inv_w[1]) * oiw;
+            let p2 = b2 * f32x8::splat(setup.inv_w[2]) * oiw;
             for k in 0..n {
-                let v = (b0 * f32x8::splat(setup.varying_over_w[0][k])
-                    + b1 * f32x8::splat(setup.varying_over_w[1][k])
-                    + b2 * f32x8::splat(setup.varying_over_w[2][k]))
-                    * oiw;
+                let v = f32x8::splat(setup.varying_plane[0][k])
+                    + p1 * f32x8::splat(setup.varying_plane[1][k])
+                    + p2 * f32x8::splat(setup.varying_plane[2][k]);
                 let arr = v.to_array();
                 for lane in 0..lanes { soa[lane * n + k] = arr[lane]; }
             }
@@ -4598,7 +4606,7 @@ mod srgb_tests {
             b: (4.0, 0.0),
             c: (0.0, 4.0),
             inv_w: [1.0; 3],
-            varying_over_w: [Vec::new(), Vec::new(), Vec::new()],
+            varying_plane: [Vec::new(), Vec::new(), Vec::new()],
             flat: Vec::new(),
             ndc: [[0.0; 3]; 3],
             n: 0,

@@ -787,6 +787,20 @@ it sits in the reordered triple as `DrawTriangle::provoking_vertex`), and
 the first vertex of a line. `NoPerspective` is still interpolated with
 perspective.
 
+**Interpolation keeps constants exact.** A triangle's varyings are kept as
+the first vertex's value and the other two's differences from it
+(`TriangleSetup::varying_plane`), and each pixel takes
+`v0 + p1 (v1 - v0) + p2 (v2 - v0)` with `p1, p2` the perspective-correct
+weights of vertices 1 and 2 (`TriangleSetup::perspective`, the same rule
+in the eight-lane path). A lane equal at all three vertices is therefore
+exactly that value at every pixel and its derivatives are exactly zero,
+as llvmpipe's plane equations give. Interpolating `v / w` and dividing
+again does not: it rounds a constant by about one part in 10^7, and a
+shader that tests a sign against such a lane (a mesh normal lying in the
+plane of a flat wall, against the wall's own facing from `dFdx`/`dFdy`)
+flipped by rounding over a sixth of a frame
+(`rasterizer_r2_constant_varying_stays_exact_under_perspective`).
+
 **Varyings are bounded.** A vertex shader's Location outputs and the
 reach of a fragment shader's Location inputs are each at most
 `MAX_VARYING_BYTES` (256, the driver's 64 components); a module past

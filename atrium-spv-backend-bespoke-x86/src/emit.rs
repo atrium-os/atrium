@@ -199,6 +199,12 @@ pub(crate) fn emit(vc: &VCode, alloc: &Allocation) -> Result<(Vec<u8>, Vec<(u32,
         e.inst(inst, next)?;
     }
 
+    // A label bound after the last instruction has nothing to bind to (or
+    // would bind to the pool's first entry): code that reaches it has run
+    // off the function's end, so it traps there.
+    if e.bound_at == Some(e.a.instructions().len()) {
+        e.a.ud2().map_err(enc)?;
+    }
     // The constant pool goes after the code. VEX memory operands don't
     // need alignment, so the entries aren't aligned.
     let code_insts = e.a.instructions().len();
@@ -467,7 +473,8 @@ impl<'a> Emit<'a> {
         }
     }
 
-    /// Binds `l` to the next instruction emitted. iced allows one label per
+    /// Binds `l` to the next instruction emitted. Every label goes through
+    /// here, never `set_label` directly. iced allows one label per
     /// instruction, so when the last label bound has had no instruction
     /// since (an empty block, or an op whose code ends at an internal label
     /// and emits nothing more), a NOP goes between the two.
@@ -907,10 +914,9 @@ impl<'a> Emit<'a> {
                 a.js(done).map_err(enc)?;
                 a.mov(eax, i32::MAX).map_err(enc)?;
                 a.jmp(done).map_err(enc)?;
-                a.set_label(&mut nan).map_err(enc)?;
-                a.xor(eax, eax).map_err(enc)?;
-                a.set_label(&mut done).map_err(enc)?;
-                a.nop().map_err(enc)?;
+                self.bind(&mut nan)?;
+                self.a.xor(eax, eax).map_err(enc)?;
+                self.bind(&mut done)?;
                 self.g_fin(*d, eax)?;
             }
             M::CvtFToU { d, a } => {
@@ -928,7 +934,8 @@ impl<'a> Emit<'a> {
                 a.mov(eax, -1).map_err(enc)?;
                 a.jmp(done).map_err(enc)?;
                 // rax < 0: x ≤ -1, NaN, or x ≥ 2^63.
-                a.set_label(&mut special).map_err(enc)?;
+                self.bind(&mut special)?;
+                let a = &mut self.a;
                 a.vucomiss(ra, ra).map_err(enc)?;
                 a.jp(zero).map_err(enc)?;
                 a.vmovd(r11d, ra).map_err(enc)?;
@@ -936,10 +943,9 @@ impl<'a> Emit<'a> {
                 a.js(zero).map_err(enc)?;
                 a.mov(eax, -1).map_err(enc)?;
                 a.jmp(done).map_err(enc)?;
-                a.set_label(&mut zero).map_err(enc)?;
-                a.xor(eax, eax).map_err(enc)?;
-                a.set_label(&mut done).map_err(enc)?;
-                a.nop().map_err(enc)?;
+                self.bind(&mut zero)?;
+                self.a.xor(eax, eax).map_err(enc)?;
+                self.bind(&mut done)?;
                 self.g_fin(*d, eax)?;
             }
             M::MovXToG { d, s } => match (self.g(*d)?, self.x_ss(*s)) {
@@ -1853,5 +1859,31 @@ mod tests {
             num_slots: 0,
         };
         assert!(matches!(emit(&vc, &bad_table), Err(BackendError::Internal(_))));
+    }
+
+    /// Two labels with nothing between them, and a label after the last
+    /// instruction (an empty last block): both assemble, and the last
+    /// traps rather than running into what follows the code.
+    #[test]
+    fn empty_blocks_and_a_trailing_label_assemble() {
+        let vc = VCode {
+            insts: vec![
+                MInst::Entry { defs: vec![] },
+                MInst::Label(Label(0)),
+                MInst::Label(Label(1)),
+                MInst::Ret,
+                MInst::Label(Label(2)),
+            ],
+            classes: vec![],
+            fixed: HashMap::new(),
+            hints: HashMap::new(),
+            num_labels: 3,
+            local_bytes: 0,
+            helper_bytes: 0,
+        };
+        let alloc = Allocation { locs: vec![], num_slots: 0 };
+        let (code, _, code_len) = emit(&vc, &alloc).expect("assembles");
+        assert!(code_len >= 2 && code[..code_len].ends_with(&[0x0f, 0x0b]), "{:02x?}", &code[..code_len]);
+        assert!(code[..code_len].contains(&0x90), "a NOP between the two labels: {:02x?}", &code[..code_len]);
     }
 }
