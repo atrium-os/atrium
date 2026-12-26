@@ -1583,6 +1583,9 @@ impl Device for Vulkan {
         if desc.skin.is_some_and(|at| at.checked_add(8).map_or(true, |end| end > desc.vertex_stride)) {
             return Err(Error::Invalid("skin offset"));
         }
+        if desc.normal_offset.is_some_and(|at| at.checked_add(12).map_or(true, |end| end > desc.vertex_stride)) {
+            return Err(Error::Invalid("normal offset"));
+        }
         if desc.skin.is_some() && desc.rows {
             return Err(Error::Invalid("a pipeline that skins takes no rows"));
         }
@@ -1667,6 +1670,15 @@ impl Device for Vulkan {
                     ];
                     if desc.uv_offset.is_none() {
                         attributes.truncate(1);
+                    }
+                    if let Some(at) = desc.normal_offset {
+                        attributes.push(
+                            vk::VertexInputAttributeDescription::default()
+                                .location(8)
+                                .binding(0)
+                                .format(vk::Format::R32G32B32_SFLOAT)
+                                .offset(at),
+                        );
                     }
                     if desc.rows {
                         attributes.extend([

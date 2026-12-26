@@ -2331,6 +2331,211 @@ girivs-ubuntu.
   each play, about 69 ms, is its first.
 - Owed still: choosing a full scene of particles under 2 ms (§9.19).
 
+### 9.22 M5.1: renderer breadth, the design
+
+Chosen by Shankar as the next milestone on 2026-12-26, and D12 to D14
+accepted by him the same day as recommended. Built step by step below.
+
+**Where it starts.** A surface today is one colour and one texture,
+shaded flat (the triangle's own normal) under a uniform environment and
+one sun with one shadow map fitted to 20 m around the eye. Cooked
+geometry already carries normals; no renderer reads them. The
+reference (`fresco_3d::shaded_at`) shades the same way, so §9.14's "the
+reference already traces the full material and any light" is not yet
+true: each step below adds the formula to the reference first and to
+the device second, as M5 did.
+
+**What a game gains.**
+
+- **Materials** (the glTF metallic-roughness model, §4.2): smooth
+  normals from the mesh, a normal map, metallic and roughness (numbers
+  and one texture), occlusion, emission, and the alpha modes opaque,
+  cut-out and blended; one-sided surfaces. Textures gain smaller levels
+  (made by the cooker) so that a detailed surface does not shimmer.
+- **Point and spot lights**, by emitted power in watts with a range
+  and, for a spot, a cone; up to 256 in a scene. Spots may cast
+  shadows (up to four at once); point lights do not in M5.1.
+- **Sun shadows to 200 m** in place of 20 m.
+
+**The surface formula** is the one every glTF viewer uses, so cooked
+art looks as its author saw it: a diffuse term and a GGX specular term
+with Schlick's Fresnel and Smith's height-correlated visibility, per
+light, plus the environment. It is written once in Rust in `fresco-3d`
+(the contract) and once in GLSL; fixtures compare the two within the
+published tolerance, per light kind and at grazing angles.
+
+The formula is not exact about energy, and that is kept on purpose. glTF
+weighs the scattered part by one less the Fresnel term at the half way
+vector, which leaves it nearly whole while the mirrored lobe is added: a
+white dielectric returns up to 1.08 of the light reaching it at 80
+degrees from its normal at roughness 0.5 and 1.22 at roughness 0.3 (a
+white metal never more than 1). `fresco_3d::shade`'s tests pin those
+figures. With one pass and no light fed back the gain is bounded and
+harmless; **a step that follows light past its first bounce (reflections,
+global illumination) must revisit it**, since a surface returning more
+than it receives makes light there.
+
+**The three choices.**
+
+- **D12, the environment's part in a shiny surface.** With only a
+  uniform environment a metal has nothing to mirror and reads as flat
+  grey. (a) *Recommended:* keep the uniform environment in M5.1 and
+  give it the standard analytic term (the environment's colour times a
+  fitted function of roughness and angle), so metals look plausible
+  under a plain sky, and leave an environment image to a follow-up
+  with its own cooked format and limits. (b) An environment image now
+  (a cooked, pre-blurred cube): the best-looking, and about a third
+  more work in this milestone, with a new asset kind to bound and
+  check. (c) Nothing: metals stay dull until the image exists.
+- **D13, how many lights reach a pixel.** (a) *Recommended:* clustered
+  lights: the worker sorts the scene's lights into a coarse grid of the
+  view each frame on the CPU (16 by 9 by 24 cells, at most 32 lights a
+  cell, cells and lists in two small buffers), and a pixel looks only
+  at its cell. It is what §5.2 planned, costs the same for a batch of
+  10,000 as for one model, and is bounded whatever the scene says.
+  (b) A list of up to eight lights per drawn object, chosen on the CPU:
+  simpler, but a batch is one object, so a street of lamps over a
+  field of batched crates would light all or none of them.
+- **D14, long sun shadows.** (a) *Recommended:* three cascades of the
+  sun's map, each fitted to a slice of the view (to about 20, 60 and
+  200 m), in one 4096 by 4096 atlas of 2048 squares, blended across
+  their seams; the nearest slice keeps today's sharpness.
+  (b) One second, coarser map of everything beyond 20 m: half the
+  work, visibly blocky shadows at middle distance.
+
+**Order of work**, each step reviewed, run on llvmpipe, on our
+driver's CPU backend and on the iGPU, and put to Shankar for main:
+
+1. Smooth normals and tangents: the mesh's own normals reach the
+   shader; the cooker writes tangents; the reference interpolates
+   them. Flat shading stays for a mesh without normals.
+2. The material record grown (metallic, roughness, emission,
+   occlusion, their textures, the normal map), the formula under the
+   sun and the environment (D12), texture levels in the cooker.
+3. Alpha modes: cut-out in both passes; blended surfaces drawn after
+   the opaque ones, farthest first, casting no shadow.
+4. Point and spot lights: the `LIGHT` record, the clusters (D13).
+5. Spot shadows, in the shadow atlas.
+6. Sun cascades (D14).
+7. The closing run: the yard relit (a metal ball, a lamp over the
+   ramp, a spot through the fountain) in the jailed iGPU gate, frame
+   time in three boots beside M5's 24.9 ms at 1080p and beside M4's
+   game measured the same way (owed from §9.21).
+
+**Limits a hostile game meets:** every new number finite and in range
+(roughness and metallic in 0..=1, power and range bounded, a cone
+inside a half turn); lights a scene, lights a cell, shadowed spots and
+texture levels counted against negotiated ceilings; a light list is
+built by the worker and never taken from the game; a blended scene's
+sort is bounded as the particles' is.
+
+**From the reviewer's read of this design** (2026-12-26), taken in:
+
+- Clusters: each light's bounding sphere is projected to a range of
+  cells and only those are visited; the worst case (256 lights over
+  every cell) gets one timed number on the guest. A cell's 33rd light:
+  the 32 strongest at the cell's centre are kept (power over distance
+  squared, nothing past the range), ties by light number; the
+  reference makes the same cut; lights dropped are counted a frame and
+  said once.
+- Blended surfaces are sorted by object, never by triangle, and at
+  most 4,096 a frame are drawn (the farthest left out, counted);
+  blending inside one mesh is not sorted.
+- Cut-out surfaces are drawn after the opaque ones: on the iGPU a
+  shader that discards loses early depth rejection.
+- Texture levels are a new version of the cooked texture, not a flag:
+  an old reader refuses it by name. Levels are at most
+  floor(log2(longest side)) + 1, each level's size follows from the
+  header, and the blob's length must match exactly.
+- Every field of a light is bounded where emitters' are (finite; power
+  and range under fixed maxima; a cone in (0, a quarter turn]).
+- The shadow atlas is one fixed size a scene, never sized by the game.
+- Tangents come from the mesh or from the cooker; a tangent crate and
+  any new glTF feature pass the licence audit first.
+
+**Met when** every fixture (one per material term, per light kind, per
+alpha mode, per cascade seam) passes in the jailed iGPU gate within
+the published tolerance, and the relit yard plays there with its frame
+time measured in three boots.
+
+**Not in M5.1:** an environment image and mirror reflections (unless
+D12 b), point-light shadows, area lights, global illumination, fog,
+order-independent transparency, refraction, clear-coat and the other
+glTF extensions, anti-aliasing beyond what the device gives, tone
+mapping beyond today's clamp, lights or materials from a game's own
+stage (the surface stage of §9.20 keeps its interface; a second
+interface that hands it the new inputs is a follow-up).
+
+### 9.23 M5.1, step 1 as built: a mesh's own normals
+
+A surface is lit by its mesh's normals, blended across each triangle,
+and no longer by the triangle's own alone. Tangents moved to step 2,
+where the normal map that needs them arrives.
+
+- **The rule** (`fresco_3d::render`, and the same in
+  `ludus-render/shaders/scene.vert` and `scene.frag`):
+  - A normal is moved by a placement's rows, a batch row or a joint's
+    rows by the cofactors of their turning and scaling part
+    (`moved_normal`), so it stays square to the surface under any
+    stretch. A skinned vertex's normal is the weighted sum of its
+    joints' moved normals (`Geometry::posed_normal`), then moved by the
+    placement. In world space it is brought to length one at each
+    corner, and blended between the corners.
+  - At a pixel the blended normal is brought to length one again and
+    turned to the side the triangle faces the eye from. Where the mesh
+    gives no normals (all zeros in the vertex), or the blend's length
+    is not between a half and two, the triangle's own normal is used:
+    flat, as before. A moved normal whose length is not between 1e-18
+    and 1e18 counts as none. Both tests are ranges, so a length that is
+    not a number fails them and nothing not finite reaches a colour.
+  - A normal's parts are finite and at most 1,000 either way, checked
+    by the cooker and again when the worker loads the mesh
+    (`MAX_NORMAL`).
+  - The sun reaches a point only where it is in front of the triangle
+    itself as well as of that normal, and the shadow lookup steps off
+    the surface along the triangle's normal. So a rounded mesh has no
+    light leaking round its dark side, and both renderers agree where.
+- **On the wire and in the device:** nothing new on the wire; cooked
+  geometry already carried normals (`HAS_NORMALS`). A vertex is now 32
+  bytes (position, texture coordinate, normal) and 40 with a skin;
+  `PipelineDesc::normal_offset` names the normal for the scene
+  pipelines (location 8); shadow pipelines do not read it.
+- **A game's surface stage** is given that normal (`Surface.normal`),
+  and the stage's interface has one more input, so `STAGE_INTERFACE`
+  is 2: a stage cooked for 1 is refused by name and must be cooked
+  again.
+- **Checked** by `meshes_with_normals_are_lit_by_them_blended_as_the_reference_lights_them`
+  (five coarse balls under stretching and shearing rows, a batch of 36
+  blocks, two bent arms under a pose): lighting within the published
+  tolerance of the reference (164, 305 and 109 pixels of 247,050,
+  921,587 and 749,516 on llvmpipe), and tens of thousands of pixels
+  unlike the same meshes without normals. With the placement's rows
+  applied to the normal as to a direction, the plant, 36,174 pixels of
+  the balls differ and the test fails.
+- The reference's path tracer (`frame_at`) still lights by the
+  triangle's own normal: it and `shaded_at` are not to be compared on
+  a mesh with normals.
+- **As run** (2026-12-26, `922b8c75`, which holds main `9df2db0c5`):
+  on llvmpipe the M1 gate passes 22 of 22 and M2 20 of 20; on our
+  driver's CPU backend `ludus-cpu-driver-check.sh` passes the same
+  counts; on the iGPU the jailed gate passes in full (igpu-37, module
+  md5 `3f6e8532…`: 13 host and 60 guest checks, `reference` 19 of 19
+  with llvmpipe's numbers, `blend`, `rows` and `skin` 2 of 2 each), and
+  the 1080p play had a median frame of 26.8 ms against 24.9 before the
+  normals (one run, so not a measurement: the vertex is 12 bytes
+  larger and the vertex stage moves a normal).
+- **Found on the way** (igpu-36, the run before):
+  - our driver's CPU backend could not compile the skinned scene
+    vertex stage, drew a value equal at a triangle's three corners as
+    not quite constant, and read stray bytes for a vertex input a
+    pipeline did not name. All three were faults of the driver, fixed
+    there (main `9df2db0c5`), not worked round here.
+  - the device tests `blend`, `rows` and `skin` made scene pipelines
+    without the normal their vertex stage reads. llvmpipe drew them;
+    our driver refused them on the iGPU, rightly: Vulkan leaves such an
+    input undefined. The tests now give the normal, and the renderer's
+    own scene pipelines always name it.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
@@ -2362,3 +2567,6 @@ D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 | D9 | Where animation is sampled | **In the game process**: the game sends a finished pose per character per frame; sampling in the worker (clip, time, weights) is a later crowd path and leaves pose records valid |
 | D10 | The animation code | **Our own sampler and blender** in `ludus` on `glam`; `bevy_animation` would bring Bevy's asset and reflection crates |
 | D11 | Order of M5 | Driver check, **batches**, skins and poses, animation, particles, the custom stage last |
+| D12 | M5.1: the environment's part in a shiny surface | **The uniform environment** with the analytic specular term; an environment image is a follow-up (§9.22) |
+| D13 | M5.1: how many lights reach a pixel | **Clustered lights**, built by the worker on the CPU each frame (§9.22) |
+| D14 | M5.1: long sun shadows | **Three cascades** to 200 m in one atlas (§9.22) |

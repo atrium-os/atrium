@@ -27,7 +27,7 @@ pub const MAX_STAGE_BYTES: usize = 64 * 1024;
 pub const MAX_STAGE_WORK: u64 = 4096;
 /// Which interface [`admit`] checks: a stage cooked for another is refused
 /// by the loader before its bytes are read.
-pub const STAGE_INTERFACE: u32 = 1;
+pub const STAGE_INTERFACE: u32 = 2;
 /// The bytes of the block of the game's own numbers: sixteen floats.
 pub const STAGE_OWN_BYTES: usize = 64;
 
@@ -525,6 +525,7 @@ impl Module {
             let (slot, fits) = match (class, d.location, d.set, d.binding) {
                 (CLASS_INPUT, Some(0), None, None) => ("in 0", vector(Type::Float, 3)?),
                 (CLASS_INPUT, Some(1), None, None) => ("in 1", vector(Type::Float, 2)?),
+                (CLASS_INPUT, Some(4), None, None) => ("in 4", vector(Type::Float, 3)?),
                 (CLASS_OUTPUT, Some(0), None, None) => ("out 0", vector(Type::Float, 4)?),
                 (CLASS_OUTPUT, Some(1), None, None) => ("out 1", vector(Type::Float, 4)?),
                 (CLASS_OUTPUT, Some(2), None, None) => ("out 2", vector(Type::Int { signed: false }, 2)?),

@@ -92,11 +92,14 @@ impl ShaderFiles {
 /// Clip-space depth of everything: with `w` the distance in image-plane
 /// units, depth is `NEAR / w`, one at the near plane and zero at infinity.
 const NEAR: f64 = 1e-3;
-/// A vertex: three floats of position, then two of texture coordinate.
-const VERTEX_STRIDE: u32 = 20;
+/// A vertex: three floats of position, two of texture coordinate, then
+/// three of the mesh's normal (zeros for a mesh that gives none).
+const VERTEX_STRIDE: u32 = 32;
+/// Where in a vertex its normal is.
+const NORMAL_OFFSET: u32 = 20;
 /// A vertex of a mesh with a skin: the same, then four joint numbers and
 /// four weights, a byte each.
-const SKINNED_STRIDE: u32 = 28;
+const SKINNED_STRIDE: u32 = 40;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
@@ -604,14 +607,15 @@ fn bytes_of(values: impl Iterator<Item = [u8; 4]>) -> Vec<u8> {
 }
 
 /// Positions with their texture coordinates, or zeros where there are none.
-/// Vertices as the pipelines read them: a position and a texture
-/// coordinate, and for a mesh with a skin its eight bytes after them.
-fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], skin: &[[u8; 8]]) -> Vec<u8> {
+/// Vertices as the pipelines read them: a position, a texture coordinate
+/// and a normal, and for a mesh with a skin its eight bytes after them.
+fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin: &[[u8; 8]]) -> Vec<u8> {
     let stride = if skin.is_empty() { VERTEX_STRIDE } else { SKINNED_STRIDE };
     let mut out = Vec::with_capacity(positions.len() * stride as usize);
     for (i, p) in positions.iter().enumerate() {
         let uv = uvs.get(i).copied().unwrap_or([0.; 2]);
-        for x in p.iter().chain(&uv) {
+        let normal = normals.get(i).copied().unwrap_or([0.; 3]);
+        for x in p.iter().chain(&uv).chain(&normal) {
             out.extend_from_slice(&x.to_le_bytes());
         }
         if let Some(skin) = skin.get(i) {
@@ -661,6 +665,7 @@ impl<D: Device> Renderer<D> {
             vertex: shaders.scene_vertex,
             fragment: Some(shaders.scene_fragment),
             vertex_stride: VERTEX_STRIDE,
+            normal_offset: Some(NORMAL_OFFSET),
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
             rows: false,
@@ -673,6 +678,7 @@ impl<D: Device> Renderer<D> {
             vertex: shaders.shadow_vertex,
             fragment: None,
             vertex_stride: VERTEX_STRIDE,
+            normal_offset: None,
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
@@ -685,6 +691,7 @@ impl<D: Device> Renderer<D> {
             vertex: shaders.scene_rows_vertex,
             fragment: Some(shaders.scene_rows_fragment),
             vertex_stride: VERTEX_STRIDE,
+            normal_offset: Some(NORMAL_OFFSET),
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
             rows: true,
@@ -697,6 +704,7 @@ impl<D: Device> Renderer<D> {
             vertex: shaders.shadow_rows_vertex,
             fragment: None,
             vertex_stride: VERTEX_STRIDE,
+            normal_offset: None,
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
             rows: true,
@@ -709,6 +717,7 @@ impl<D: Device> Renderer<D> {
             vertex: shaders.scene_skin_vertex,
             fragment: Some(shaders.scene_fragment),
             vertex_stride: SKINNED_STRIDE,
+            normal_offset: Some(NORMAL_OFFSET),
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
             rows: false,
@@ -721,6 +730,7 @@ impl<D: Device> Renderer<D> {
             vertex: shaders.shadow_skin_vertex,
             fragment: None,
             vertex_stride: SKINNED_STRIDE,
+            normal_offset: None,
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
@@ -842,6 +852,7 @@ impl<D: Device> Renderer<D> {
             vertex: &self.scene_vertex,
             fragment: Some(&stage.words),
             vertex_stride: VERTEX_STRIDE,
+            normal_offset: Some(NORMAL_OFFSET),
             uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
             rows: false,
@@ -864,6 +875,7 @@ impl<D: Device> Renderer<D> {
                     vertex,
                     fragment: Some(fragment),
                     vertex_stride: VERTEX_STRIDE,
+                    normal_offset: None,
                     uv_offset: Some(12),
                     draw_constants: PARTICLE_CONSTANTS,
                     rows: true,
@@ -878,6 +890,7 @@ impl<D: Device> Renderer<D> {
                 vertex: show_vertex,
                 fragment: Some(show_fragment),
                 vertex_stride: VERTEX_STRIDE,
+                normal_offset: None,
                 uv_offset: Some(12),
                 draw_constants: 0,
                 rows: false,
@@ -892,7 +905,7 @@ impl<D: Device> Renderer<D> {
             };
             let mut mesh = |positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]| -> Result<(BufferId, BufferId)> {
                 Ok((
-                    device.create_buffer(BufferUse::Vertex, &vertices(positions, uvs, &[]))?,
+                    device.create_buffer(BufferUse::Vertex, &vertices(positions, uvs, &[], &[]))?,
                     device.create_buffer(BufferUse::Index, &bytes_of(indices.iter().map(|i| i.to_le_bytes())))?,
                 ))
             };
@@ -1072,7 +1085,7 @@ impl<D: Device> Renderer<D> {
         let mut transient = Vec::new();
         let result = (|| {
             for (mesh, surface) in &snapshot.surfaces {
-                let vertices = vertices(&mesh.positions, &[], &[]);
+                let vertices = vertices(&mesh.positions, &[], &[], &[]);
                 let indices = bytes_of(
                     mesh.triangles.iter().flatten().map(|i| u32::from(*i).to_le_bytes()),
                 );
@@ -1094,7 +1107,7 @@ impl<D: Device> Renderer<D> {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
                     let g = &placement.geometry;
-                    let vertices = vertices(&g.positions, &g.uvs, &g.skin);
+                    let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
                     let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
                     let index_count = u32::try_from(indices.len() / 4)
                         .map_err(|_| Error::Invalid("index count"))?;
