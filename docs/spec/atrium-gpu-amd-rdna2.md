@@ -1615,7 +1615,10 @@ a depth image with HTILE is TC-compatible, and the only descriptor that can
 read it is a sampled one carrying `COMPRESSION_EN` and the HTILE address
 (the descriptor builder refuses any other use, and such an image has no
 storage or transfer usage), so the texture unit reads compressed and
-fast-cleared tiles as depth. A broad barrier (`ALL_COMMANDS`,
+fast-cleared tiles as depth. That mid-pass depth read is argued, not
+run: `htile_sample` proves only a read after the pass ends, and a
+mid-pass sampled-depth case is to come with an example that can do it.
+A broad barrier (`ALL_COMMANDS`,
 `MEMORY_READ`) that reads no attachment only costs the extra write-back. Indirect
 draws are refused on gfx1036, so no indirect argument can follow a
 fragment store there; when they come, the in-pass acquire has to reach
@@ -2010,7 +2013,12 @@ then one line saying the rest go unreported.
   one sample, one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
   attachment, plus at most sampled, transient and input attachment, so no
   transfer, storage or host access ever reads or writes the texels behind
-  the DB's back.
+  the DB's back. That mask also leaves out
+  `ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` (0x80000; the ICD sends the full
+  usage word), as radv does: a draw that samples the depth it is writing
+  races inside the draw, which no barrier can fix. The ICD offers
+  `VK_EXT_attachment_feedback_loop_layout`, so the mask must keep leaving
+  that bit out.
 - **Where it lives.** The HTILE is in its own BO (`DirectTarget::htile`), so
   an image aliasing the memory can only leave it stale, which Vulkan already
   calls undefined. It starts with every word expanded (`0xfffc000f`), so the
