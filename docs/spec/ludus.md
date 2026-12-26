@@ -2675,6 +2675,32 @@ renderer, the cooker, the game API and texture levels.
   pixels compared, 0 differ; against a reference that reads the images
   alone 304,297 differ (the reference itself differs from that one in
   304,154), so the picture is the levels'.
+- **As run** (2026-12-26). On Atrium's own driver with its CPU
+  backend `sh scripts/ludus-cpu-driver-check.sh` passes 6 of 6 at
+  `a655df99` (M1 23 of 23, M2 20 of 20), after two faults of that
+  backend that these tests found were fixed there: sampled images told
+  apart by binding without their set (main `fbd69daf5`), and a sampler
+  that read between levels as the nearest one and read level zero past
+  the last (main `178aa463b`). On the iGPU in the jailed gate, igpu-39
+  at `a655df99` with `LUDUS_FIXTURES=1`: 13 host and 60 guest checks,
+  `reference` 25 of 25; the finishes 70 of 322,536 pixels off the
+  reference, the far-off textures 0 of 312,016 (304,238 off a reference
+  without levels), one image both ways 0, the batch 302 of 921,588 and
+  the bent arms 107 of 749,516. That run was on main's driver module
+  built for the guest's kernel (md5 `58d04f00…`, with the wipe between
+  owners) and with the compiler's fix for `textureSize` on gfx1036
+  (branch `rdna2-texsize`, which this test is the hardware check of;
+  before it sizes came out wrong there). igpu-38 before it tested
+  nothing: its module was built for a debug kernel and did not load.
+  **Frame time:** the 1080p play (500 crates, figure, fountain, toon
+  ball) had a median frame of 32.5 ms, drawing 21.0 and showing 11.5,
+  against 24.9, 13.4 and 11.5 at M5's close: drawing costs 7.6 ms
+  more. One run, and two things changed at once (every material of
+  the yard is now lit by the full formula with five texture reads, and
+  the driver module is a newer one), so the share of each is not
+  known; step 7's closing run measures it in three boots, and an
+  opaque finish with no textures could take a shorter shader if the
+  formula is the cost.
 - **Not held to the formula:** the path tracer (`frame_at`, the picture
   of a worker without a device) traces a finish as the plain surface of
   its base colour.
