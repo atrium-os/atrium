@@ -40,7 +40,7 @@ pub use physics::{Body, Physics};
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Rig, Row, Simulate, Spray, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Physics, Rig, Row, Simulate, Spray, View};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -79,6 +79,17 @@ impl Drawn {
     pub fn model(&self) -> ludus_scene::Model {
         self.model
     }
+}
+
+/// An entity whose model a game's own surface stage draws
+/// ([`Game::restage`]). `own` is the sixteen numbers the stage reads; a
+/// frame in which they changed sends them, and nothing else of the look.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Look {
+    staged: ludus_scene::Staged,
+    pub own: [f32; 16],
+    /// What the worker has.
+    sent: [f32; 16],
 }
 
 /// An entity the worker draws as one row of a batch. Its `Transform` is
@@ -332,6 +343,10 @@ pub struct Link {
     pub joints: u64,
     /// Emitters sent again, in all.
     pub sprays: u64,
+    /// Looks whose numbers were sent again, in all.
+    pub looks: u64,
+    /// The title's surface stages the worker has, by their hash.
+    stages: HashMap<[u8; 32], ludus_scene::Stage>,
     /// Placements sent, in all and in the last frame that sent any.
     pub placements: u64,
     pub last_placements: u64,
@@ -361,6 +376,7 @@ fn draw(
     rows: Query<(&Row, &Transform), Or<(Changed<Transform>, Changed<Row>)>>,
     mut rigs: Query<(&mut Rig, &Transform), Or<(Changed<Transform>, Changed<Rig>)>>,
     mut sprays: Query<(&mut Spray, &Transform), Or<(Changed<Transform>, Changed<Spray>)>>,
+    mut looks: Query<&mut Look, Changed<Look>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -456,6 +472,17 @@ fn draw(
                 spray.sent = now;
             }
         }
+        // A look whose numbers are not the worker's: the numbers alone.
+        // Compared by their bits, so that numbers that are none go, and
+        // are refused by the worker, once.
+        for mut look in &mut looks {
+            if look.own.map(f32::to_bits) != look.sent.map(f32::to_bits) {
+                link.scene.set_own(look.staged, look.own)?;
+                link.looks += 1;
+                rows_sent = true;
+                look.sent = look.own;
+            }
+        }
         let mut staged = sent != 0 || rows_sent || std::mem::take(&mut link.staged);
         if let Some(view) = view.filter(|v| link.view != Some(**v)) {
             link.scene.set_camera(&view.camera())?;
@@ -519,6 +546,8 @@ impl Game {
             rows: 0,
             joints: 0,
             sprays: 0,
+            looks: 0,
+            stages: HashMap::new(),
             placements: 0,
             last_placements: 0,
             commits: 0,
@@ -611,6 +640,40 @@ impl Game {
             entities.push(entity.id());
         }
         Ok(entities)
+    }
+
+    /// Have a drawn entity's model drawn by the title's surface stage
+    /// `stage` (the hash the cooker gave it), with `base_colour` as the
+    /// stage's base and `own` as its numbers: the entity gains a [`Look`].
+    /// The next frame commits it; the worker refuses that commit, and the
+    /// game ends with the refusal's name, if it does not admit the stage.
+    /// A row of a batch and a rigged model cannot be restaged.
+    pub fn restage(
+        &mut self,
+        entity: Entity,
+        stage: [u8; 32],
+        base_colour: [f32; 3],
+        own: [f32; 16],
+    ) -> Result<(), ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let Some((drawn, at)) = world.get::<Drawn>(entity).copied().zip(world.get::<Transform>(entity).copied()) else {
+            return Err(ludus_scene::Error::Protocol("restage: not a drawn model"));
+        };
+        let mut link = world.resource_mut::<Link>();
+        let link = &mut *link;
+        let named = match link.stages.get(&stage) {
+            Some(named) => *named,
+            None => {
+                let named = link.scene.stage_asset(stage)?;
+                link.stages.insert(stage, named);
+                named
+            }
+        };
+        let staged = link.scene.staged(base_colour, None, named, own)?;
+        let model = link.scene.dress(drawn.model, staged.material(), placement(&at))?;
+        link.staged = true;
+        world.entity_mut(entity).insert((Drawn { model, sent: placement(&at) }, Look { staged, own, sent: own }));
+        Ok(())
     }
 
     /// A source of particles at `at`, running from now: a new entity with

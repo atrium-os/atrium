@@ -944,3 +944,118 @@ fn a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
     drop(game);
     frames.recv_timeout(Duration::from_secs(60)).unwrap();
 }
+
+/// The toon stage the renderer's own tests draw with: the system's
+/// fragment stage with `ludus-cook/fixtures/toon.surface.glsl` in it.
+fn toon_stage() -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders/toon.surface.spv");
+    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}; run `sh ludus-render/shaders/build.sh`"))
+}
+
+#[test]
+fn a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers() {
+    let store = Store::new("look");
+    let geometry = store.put(&cube());
+    let stage = store.put(&toon_stage());
+    let base = [0.8, 0.1, 0.1];
+    // Three steps of light, the top one at 1.2, a blue dark side.
+    let mut own = [0.0f32; 16];
+    own[..2].copy_from_slice(&[3.0, 1.2]);
+    own[4..7].copy_from_slice(&[0.1, 0.1, 0.5]);
+    let mut fewer = own;
+    fewer[0] = 1.0;
+    const STEPS: u32 = 30;
+    let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()
+    };
+
+    // The ball falls through all of this, so every frame commits. The
+    // look's numbers change before the last frame.
+    let (scene, drawn) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    game.restage(ball, stage, base, own).unwrap();
+    for _ in 1..STEPS {
+        game.frame().unwrap();
+    }
+    assert_eq!(game.link().looks, 0, "a look whose numbers stand was sent again");
+    let (placements, commits) = (game.link().placements, game.link().commits);
+    game.app.world_mut().get_mut::<Look>(ball).unwrap().own = fewer;
+    game.frame().unwrap();
+    assert_eq!(game.link().looks, 1);
+    // That frame: the ball's place and the look's sixteen numbers.
+    let bytes = game.link().last_bytes;
+    assert!(bytes < 300, "a frame with a moving ball and a look's new numbers put {bytes} bytes on the channel");
+    assert_eq!((game.link().placements, game.link().commits), (placements + 1, commits + 1));
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same play with the stage put on the ball by hand, through the
+    // scene, before its last frame; and with no stage.
+    let by_hand = |own: Option<[f32; 16]>| {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+        let ball = game.named("ball").unwrap();
+        for _ in 1..STEPS {
+            game.frame().unwrap();
+        }
+        if let Some(own) = own {
+            let model = game.app.world().get::<Drawn>(ball).unwrap().model();
+            let mut link = game.link_mut();
+            let scene = link.scene();
+            let named = scene.stage_asset(stage).unwrap();
+            let staged = scene.staged(base, None, named, own).unwrap();
+            // Where the ball is now; the last frame places it again where
+            // it has got to. It has not touched anything, so it is unturned.
+            let at = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 3.0], [0.0, 0.0, 0.5, 0.0]];
+            let dressed = scene.dress(model, staged.material(), at).unwrap();
+            drop(link);
+            game.app.world_mut().entity_mut(ball).insert(Drawn::new(dressed, &Transform::default()));
+        }
+        game.frame().unwrap();
+        game.quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let expected = by_hand(Some(fewer));
+    let plain = by_hand(None);
+    let stale = by_hand(Some(own));
+    let touched = differ(&expected, &plain);
+    let wrong = differ(&drawn, &expected);
+    let late = differ(&drawn, &stale);
+    println!("a look against its stage set by hand: {touched} px changed by the stage, {wrong} differ; with the numbers before: {late} differ");
+    assert!(touched > 300, "the stage changes only {touched} pixels");
+    assert_eq!(wrong, 0, "{wrong} pixels differ from the stage set by hand");
+    assert!(late * 4 > touched, "a look's new numbers went unnoticed ({late})");
+
+    // A stage the title's store lacks ends the game at its next frame, as
+    // any asset it lacks does.
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    game.restage(ball, [9; 32], base, own).unwrap();
+    let said = game.frame().unwrap_err();
+    assert!(said.contains("unavailable"), "{said}");
+
+    // A module the title has that is no stage (the system's own particle
+    // stage: it discards) is refused by name, at the latest by the frame
+    // that would draw with it.
+    let other = store.put(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../ludus-render/shaders/particle.frag.spv")).unwrap());
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    let said = match game.restage(ball, other, base, own) {
+        Err(refused) => refused.to_string(),
+        Ok(()) => game.frame().unwrap_err(),
+    };
+    println!("a module that is no stage: {said}");
+    assert!(said.contains("stage: "), "{said}");
+
+    // Nor is a marker that was never a model's entity restaged.
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let nothing = game.app.world_mut().spawn(Transform::default()).id();
+    assert!(game.restage(nothing, stage, base, own).is_err());
+    game.frame().unwrap();
+    game.quit().unwrap();
+}

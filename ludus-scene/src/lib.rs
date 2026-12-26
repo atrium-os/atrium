@@ -25,6 +25,8 @@ pub use fresco_3d::MAX_BATCH_ROWS;
 pub use fresco_3d::{Joint, MAX_POSE_JOINTS};
 pub use fresco_3d::{EmitterParams, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES};
 use fresco_3d::EMITTER;
+use fresco_3d::{StageAssetParams, StagedParams, STAGED, STAGE_ASSET};
+pub use fresco_3d::STAGE_INTERFACE;
 use fresco_3d::{PoseParams, SkinnedParams, POSE, POSE_JOINT_BYTES, SKINNED};
 pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
 use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
@@ -75,6 +77,26 @@ pub struct Geometry(u32);
 pub struct Texture(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Material(u32);
+/// A game's own surface stage, from the title's assets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Stage(u32);
+/// A material a [`Stage`] draws. A model takes its [`Staged::material`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Staged {
+    node: u32,
+    base_colour: [f32; 3],
+    texture: u32,
+    stage: u32,
+}
+
+impl Staged {
+    /// What a model names to be drawn by the stage. A batch and a skinned
+    /// model cannot: the worker refuses the commit as `unsupported`.
+    pub fn material(&self) -> Material {
+        Material(self.node)
+    }
+}
+
 /// A geometry with a material at a place. Moving it sends its place alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Model {
@@ -316,6 +338,42 @@ impl Scene {
         Ok(Material(node))
     }
 
+    /// A cooked surface stage from the title's assets, by its SHA-256. The
+    /// worker takes it only if it passes admission, and refuses by the name
+    /// of the check it failed (`stage: a loop`, and so on).
+    pub fn stage_asset(&mut self, hash: [u8; 32]) -> Result<Stage> {
+        let node = self.node()?;
+        self.set(node, STAGE_ASSET, &StageAssetParams { hash, interface: STAGE_INTERFACE })?;
+        Ok(Stage(node))
+    }
+
+    /// A material drawn by `stage`: what [`Scene::material`] takes, which
+    /// the stage is given as its base colour, and sixteen numbers the stage
+    /// reads as its own.
+    pub fn staged(
+        &mut self,
+        base_colour: [f32; 3],
+        texture: Option<Texture>,
+        stage: Stage,
+        own: [f32; 16],
+    ) -> Result<Staged> {
+        let staged = Staged { node: self.node()?, base_colour, texture: texture.map_or(0, |t| t.0), stage: stage.0 };
+        self.set_own(staged, own)?;
+        Ok(staged)
+    }
+
+    /// Other numbers for the stage of `staged`: 76 bytes of record, and no
+    /// stage, geometry or texture sent again.
+    pub fn set_own(&mut self, staged: Staged, own: [f32; 16]) -> Result<()> {
+        let params = StagedParams {
+            base_colour: staged.base_colour,
+            base_colour_texture: staged.texture,
+            stage: staged.stage,
+            own,
+        };
+        self.set(staged.node, STAGED, &params)
+    }
+
     pub fn model(&mut self, geometry: Geometry, material: Material, at: Placement) -> Result<Model> {
         let model = Model { node: self.node()?, geometry, material };
         self.place(model, at)?;
@@ -331,6 +389,14 @@ impl Scene {
             world_from_mesh: at,
         };
         self.set(model.node, MODEL, &params)
+    }
+
+    /// The same model drawn with another material, at `at`: its record
+    /// alone is sent.
+    pub fn dress(&mut self, model: Model, material: Material, at: Placement) -> Result<Model> {
+        let model = Model { material, ..model };
+        self.place(model, at)?;
+        Ok(model)
     }
 
     /// A batch of `rows.len()` rows, at least one and no more than
