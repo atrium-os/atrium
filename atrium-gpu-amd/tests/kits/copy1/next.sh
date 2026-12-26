@@ -7,15 +7,19 @@
 #   4. inject 0x40000: 9f (SETTLE_NOHEAD: the head never counts as stuck, nobody is charged).
 #   5. inject 0x10000: 9c unchecked (the negative control: with the range checks off, a copy into a read-only
 #      binding faults and loses its queue, so the checks are what refuses it in 1).
+#   6. module R (rdna2-dead-range), the attach-time hq self-test (gmc=6, as next25 M ran it): a queue hung, reset, ran clean work,
+#      hung and reset again: both hangs read failed, the work between reads done. Then its two negative controls, each
+#      the old way: 0x100000 (one widened range) must read the work between FAILED; 0x200000 (no range for a compute
+#      reset) must read the first hang DONE. Last, after every gated copy check, so it cannot weaken them.
 # Gated on si-client-test's own PASS/FAIL lines for case 9 only; sections 10-28 skipped. Verdict: the exit status.
 sysctl debug.debugger_on_panic=0 kern.panic_reboot_wait_time=0 >/dev/null 2>&1
-attach() { kenv hw.atrium_rdna2.psp=4 >/dev/null; kenv hw.atrium_rdna2.gmc=1 >/dev/null; kenv hw.atrium_rdna2.gfx=1 >/dev/null
-  kenv hw.atrium_rdna2.client=1 >/dev/null; kenv hw.atrium_rdna2.copy=1 >/dev/null; kenv hw.atrium_rdna2.inject=$1 >/dev/null
+attach() { kenv hw.atrium_rdna2.psp=4 >/dev/null; kenv hw.atrium_rdna2.gmc=${2:-1} >/dev/null; kenv hw.atrium_rdna2.gfx=1 >/dev/null
+  kenv hw.atrium_rdna2.client=${3:-1} >/dev/null; kenv hw.atrium_rdna2.copy=1 >/dev/null; kenv hw.atrium_rdna2.inject=$1 >/dev/null
   kldload /boot/atrium/atrium_gpu_amd_rdna2.ko 2>/dev/null; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED; sync; sleep 1; }
 detach() { devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; sleep 1; kldunload atrium_gpu_amd_rdna2 2>/dev/null
   dmesg -c >> /root/out/dmesg-all.txt; }
 mkdir -p /root/out; rm -f /root/out/dmesg-all.txt; dmesg -c >> /root/out/dmesg-all.txt
-GATE_N=13 RAN=0 FAILS=0
+GATE_N=17 RAN=0 FAILS=0
 ck() { RAN=$((RAN+1)); if eval "$2"; then echo "gate ok: $1"; else echo "gate FAIL: $1"; FAILS=$((FAILS+1)); fi; }
 SKIP=10,11,12,17,18,19,20,21,22,23,24,25,26,27,28
 ct() { n=$1; shift; env SI_SKIP=$SKIP SI_SKIPHANG=1 "$@" timeout ${T:-300} /root/si-client-test > /root/out/$n.txt 2>&1; R=$?
@@ -51,6 +55,14 @@ attach 0x10000; ct c9u SI_COPY_UNCHECKED=1; detach
 ck "5 unchecked: the copy into a read-only binding faults (EIO), not refused" '[ "$(np "9c copy unchecked: a copy into a read-only" c9u)" = 1 ]'
 ck "5 unchecked: the read-only BO is unchanged, the faulted queue is lost" '[ "$(np "9c copy unchecked: the read-only BO" c9u)" = 1 ] && [ "$(np "9c copy unchecked: the faulted queue is lost" c9u)" = 1 ]'
 ck "5 unchecked: another VM's copy queue runs on" '[ "$(np "9c copy unchecked: another VM" c9u)" = 1 ]'
+echo "===== 6. module R: dead ranges across two resets (the hq self-test, gmc=6), and its two negative controls"
+cp /root/mod-R.ko /boot/atrium/atrium_gpu_amd_rdna2.ko; echo "module R $(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)"
+dr() { attach $1 6 1; dmesg | grep -a -E 'hq: (dead ranges|B reset alone)|queue check \(stage 5b\)' > /root/out/dead-$2.txt; detach; cat /root/out/dead-$2.txt; }
+dr 0 new; dr 0x100000 widen; dr 0x200000 none
+ck "6 R the module" '[ "$(md5 -q /root/mod-R.ko)" = "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" ]'
+ck "6 both hangs read failed, the work between done, and the self-test passed" 'grep -a -q "dead ranges after a second reset: 0; the first hang failed, the work between done, the second hang failed (2 range" /root/out/dead-new.txt && grep -a -q "queue check (stage 5b): passed" /root/out/dead-new.txt'
+ck "6 control 0x100000 (one widened range): the work between reads FAILED, the self-test fails" 'grep -a -q "the work between FAILED" /root/out/dead-widen.txt && grep -a -q "queue check (stage 5b): FAILED" /root/out/dead-widen.txt'
+ck "6 control 0x200000 (no range for a compute reset): the first hang reads DONE, the self-test fails" 'grep -a -q "B.s hung work READS DONE" /root/out/dead-none.txt && grep -a -q "the first hang DONE" /root/out/dead-none.txt && grep -a -q "queue check (stage 5b): FAILED" /root/out/dead-none.txt'
 dmesg >> /root/out/dmesg-all.txt
 NW=$(grep -a -i -c -E 'lock order reversal|sleeping with|panic|failed to assert|mtx_assert' /root/out/dmesg-all.txt)
 grep -a -i -E 'lock order reversal|sleeping with|panic' /root/out/dmesg-all.txt | head -8
