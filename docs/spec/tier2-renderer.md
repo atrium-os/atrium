@@ -815,7 +815,12 @@ before it is used (`checked_vs_inputs`): each input a 32-bit scalar or
 vector of one to four components, at its own Location below
 `MAX_VERTEX_INPUT_LOCATIONS` (16, the driver's `maxVertexInputAttributes`),
 offsets packed in Location order; any other module, or one that does not
-translate, gets no layout and its draws are skipped. Vertices keep the
+translate, gets no layout and its draws are skipped. A client's index
+never addresses the packed buffer: assembly writes one record per output
+slot (slot `v` of `vertex_count`), and the index only chooses which
+source bytes fill it, each read checked against the end of its vertex
+buffer (the draw fails past it); the vertex stage is handed slot `v`'s
+record for `v < vertex_count` only. Vertices keep the
 attribute packing only with no vertex shader bound, where nothing reads
 them. Packed by the pipeline's attributes alone, an input with no
 attribute (Ludus's mesh normal at Location 8 in a pipeline for meshes
