@@ -1607,7 +1607,16 @@ the fragment tests or the colour output, the DB (and its HTILE lines) and
 the CB are written back first (`DB_CACHE_FLUSH_AND_INV`,
 `FLUSH_AND_INV_DB_META`, `CACHE_FLUSH_AND_INV_EVENT`) and the acquire is
 `acquire_all`, as at the end of a pass; no example reads an attachment
-inside its own pass yet (no input-attachment example exists). Indirect
+inside its own pass yet (no input-attachment example exists). The
+write-back is enough for every attachment gfx1036 has today, so nothing is
+expanded or refused there: colour has no DCC or CMASK, and its clears (the
+fast RB clear's triangle, the DMA fill, the rect fill) write real texels;
+a depth image with HTILE is TC-compatible, and the only descriptor that can
+read it is a sampled one carrying `COMPRESSION_EN` and the HTILE address
+(the descriptor builder refuses any other use, and such an image has no
+storage or transfer usage), so the texture unit reads compressed and
+fast-cleared tiles as depth. A broad barrier (`ALL_COMMANDS`,
+`MEMORY_READ`) that reads no attachment only costs the extra write-back. Indirect
 draws are refused on gfx1036, so no indirect argument can follow a
 fragment store there; when they come, the in-pass acquire has to reach
 the PFP. Before this the in-pass barrier emitted nothing on either
@@ -1681,6 +1690,11 @@ footprint whose swizzle does not fit its kind and generation, replacing the
 old "tiled means depth" refusal. A tiled image cannot be shared
 (`share_surface_token` refuses it by name), and gfx1036 colour images get no
 DCC. `ATRIUM_RDNA2_TILED_COLOR=0` keeps every colour image linear, for A/B.
+When colour DCC or CMASK lands on gfx1036, `FLUSH_AND_INV_CB_META` joins
+the in-pass barrier's attachment write-back (see binning, below) and the
+end of a pass, and a fast clear that lives only in that metadata has to be
+expanded, or the read refused, before a later draw reads the image in the
+same pass.
 
 Checked on the iGPU (`igpu-20261225T140056Z`): `loader_graphics_tiled_colour`
 uploads a distinct value into every texel of 300x200 R32_UINT and
