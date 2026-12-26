@@ -2086,17 +2086,39 @@ Checks (llvmpipe; `ludus-m1-check.sh` 20 items, `ludus-m2-check.sh` 19):
 
 Limits of this step, on purpose:
 
-- Not run on the iGPU. The gate's `LUDUS_BIG_FIGURE=1` now cooks the
-  big play's yard with the waver and the fountain and counts two
-  checks; blending and sampling the 32-bit float colour target are both
-  new to our GPU backend's use. `LUDUS_FIXTURES=1` cross-builds the
-  renderer's four files of device tests (`reference`, `blend`, `rows`,
-  `skin`: 21 tests, the fountain and the cloud among them, and one
-  that times choosing what a full scene of 64,000 particles draws) and the gate
-  runs each as a jailed app of its own, launched by a person, drawing
-  through its door, one check a file (expect 13 host, 59 guest with
-  both). The tests run one at a time whatever the harness is told and
-  say their adapter. This stage has not run yet either.
+- **As run on the iGPU** (2026-12-26, module md5 `c14c7738…`, direct
+  map on, the gate with `LUDUS_BIG_PLAY=1920x1080 LUDUS_BIG_CRATES=500
+  LUDUS_BIG_FIGURE=1 LUDUS_FIXTURES=1`). `LUDUS_FIXTURES=1` cross-builds
+  the renderer's four files of device tests (`reference`, `blend`,
+  `rows`, `skin`) and the gate runs each as a jailed app of its own,
+  launched by a person, drawing through its door, one check a file; the
+  tests run one at a time and say their adapter. Run igpu-32 (branch
+  `3bde936`; evidence `~/atrium-vm/evidence/ludus-2026-12-26/igpu-32`
+  on girivs-ubuntu): 12 of 13 host and 59 of 60 guest checks. The
+  fountain at its three ages differs from the reference in 0 of 921,600
+  pixels (7,938, 32,597 and 69,537 touched), the cloud of oversized
+  particles in 0 (195,537 touched), choosing what a scene of 64,000
+  particles draws took 2.75, 2.50 and 2.47 ms on the guest, and the
+  1080p play with 500 crates, the waver, the fountain and the toon ball
+  showed every frame (median 25.2 ms a frame, one run).
+- **Open from that run: batches on the iGPU.** The one failed check is
+  the `reference` file, 14 of 16: the two batch tests. In the frame of
+  10,000 crates 885 pixels show the wall where a crate should be, in
+  281 groups of about 15 pixels: whole crates missing, scattered. In
+  the batch of 576 the first frame had 102 wrong pixels (1,118 in the
+  run before: it varies), and after one row is rewritten in place 540
+  pixels still show the old row. llvmpipe and our driver's CPU backend
+  show 35 and about 104 for the same frames. Rows written to the rows
+  buffer do not all reach the GPU before the draw; whether that is the
+  directly mapped memory, the driver's cache upkeep or something else
+  is with the GPU driver work, and the tests stay as they are. The
+  yard's 500 crates draw in the play, where no check compares pixels.
+- Run igpu-31 before it failed for a reason of the tests' own: one
+  opened a second device with its first still open, and the iGPU gives
+  its one graphics queue to one client at a time (the second waited out
+  `EBUSY` for 70 s and was lost). Tests now close a device before they
+  open another; two games drawing at once on this GPU is not possible
+  until the driver shares the queue.
 - The reference's `shaded_at` tries every particle at every pixel. It
   is for checks; a service that drew a client's scene with it would
   need the same budget on that work.
@@ -2247,8 +2269,13 @@ the same play as the plain yard with the same bytes a step.
   that frame is late by a shader compile.
 - The cooker's copy of `scene.frag` and the worker's must be of one
   interface number; nothing but that number ties them.
-- Not run on a GPU yet, nor on our driver's CPU backend, as this is
-  written.
+- **As run.** On our driver's CPU backend
+  (`ludus-cpu-driver-check.sh`): M1 22 of 22 and M2 20 of 20, the toon
+  ball and the look tests among them. On the iGPU in the jailed gate
+  (igpu-32, `3bde936`): the toon ball differs from its Rust twin in 1
+  of 78,896 pixels, and the yard cooked with `--toon` played its 600
+  steps at 1080p with every frame shown (check "the yard's ball is
+  drawn by the yard's own surface stage on the GPU").
 
 ## 10. Where it will not work
 

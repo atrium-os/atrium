@@ -106,6 +106,9 @@ struct Counts {
     frames: u64,
     version: u64,
     uploaded: u64,
+    /// Frames the renderer would not draw, and why the last one.
+    skipped: u64,
+    skipped_for: &'static str,
     times: Times,
     drawing: Times,
     showing: Times,
@@ -137,7 +140,16 @@ fn present<D: Device>(
             frame
         }
         Err(Error::Device(what)) => return Err(io::Error::other(what)),
-        Err(Error::Unsupported(_) | Error::Invalid(_)) => return Ok(()),
+        Err(Error::Unsupported(what) | Error::Invalid(what)) => {
+            // Said when the reason is not the one said last, so that a
+            // scene skipped every frame says it once.
+            counts.skipped = counts.skipped.saturating_add(1);
+            if what != counts.skipped_for {
+                eprintln!("ludus-worker: a frame was not drawn and the last one stays: {what}");
+                counts.skipped_for = what;
+            }
+            return Ok(());
+        }
     };
     let drawn = began.elapsed();
     counts.frames = counts.frames.saturating_add(1);
