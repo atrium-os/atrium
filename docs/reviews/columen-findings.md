@@ -5537,7 +5537,25 @@ Review of 2de36fe (no High). Asked for and built:
     `~/atrium-vm/columen-h4/committed-100495a6/` on the box.
     The reviewer: settled in direction; a third run of each arm
     is owed (the rule is three), with the entry that zeroed
-    nothing named, which the test image now says.)
+    nothing named, which the test image now says.
+    **The third run of each (d8b79cfc, load 0.4 before, up to
+    2.2 during, 251 of 251 both):** main boot 565,532 counts
+    without the option (the `Retype` again) and 167,728 with it
+    (a `Call` that zeroed nothing). Three of three each way, so
+    closed: 566 to 659 thousand counts against 121 to 168
+    thousand. The entry that zeroes nothing and holds about
+    0.11 ms is named, and is no matter of memory: in the boot
+    with the IOMMU on it is `DmaDomain.Attach` (header 0x10b00),
+    486,552 counts without the option and 495,704 with it; in
+    every other boot the longest such entry is 104 to 220
+    thousand. Attach writes the device's table entry and waits
+    for the unit to have taken its commands, and under an
+    emulator each of those register accesses leaves the guest;
+    how many it makes, and so how much of the time is the
+    emulator's, is not counted yet (owed, Low). The line's
+    "trap" is the register a trap's number would be in: for an
+    entry by a fault or an interrupt it is whatever the program
+    had there (0x5d519b99 in one boot).)
     **C-W-2 (Medium, the reviewer's, open): nothing compares what
     the traps make of a program's words with the model.** The
     lockstep's operations call the kernel proper; `make`,
