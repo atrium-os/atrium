@@ -3055,6 +3055,22 @@ Not yet run: it needs the iGPU.
   checks the executor's own line for which arm it ran. Written and
   tried on llvmpipe outside a jail (3 runs, 6 passes counted); not run
   in a guest.
+
+- **Steps 3 to 7 whole on the iGPU (igpu-43, 27 Dec, 09:50 to 10:05
+  UTC, `794f058e` = main with the driver's kill-export fix `41fca9790`,
+  module `58d04f00`).** 13 host checks and 61 in the guest, none failed:
+  the reference tests 34 of 34 (the three cut-out ones among them, which
+  the driver side's own boot showed fail without that fix and pass with
+  it, three times each way), blend, rows and skin 2 of 2 each. The lit
+  big play at 1920x1080 with 500 crates: lights 2, shadowed 1, 473
+  frames, frame median 42.5 ms (draw 29.9, show 13.1; p10 40.0, p90
+  45.2); by the worker's own parts, the scene pass 23.5 ms and a shadow
+  pass 0.97 ms (p90 1.6), 1,027 passes in 473 frames, so a little over
+  two a frame and about 2 ms a frame for all shadows; copy 2.2 ms, read
+  0.9 ms. One run, so not yet a measurement: step 7's closing boots
+  repeat it and add the unlit play. That module lacks the driver's
+  later handover wipe and address-range limit; the run says nothing of
+  those.
 - **A refused shader no longer reaches a boot.**
   `ludus-render/examples/igpu_shaders.rs` puts every shader through that
   compiler on the host (front end, GIR, passes, and the gfx1036 back
