@@ -285,6 +285,7 @@ vmt_teardown(struct rdna2_softc *sc, bool free_pages)
 static void
 mec_report(struct rdna2_softc *sc, const char *when)
 {
+	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	device_printf(sc->dev, "mec: %s: CP_MEC_CNTL %#x MEC1 ip %#x; CPC "
 	    "status %#x busy %#x stalled %#x; HQD active %#x rptr %#x wptr "
@@ -294,6 +295,7 @@ mec_report(struct rdna2_softc *sc, const char *when)
 	    gc_r(sc, CP_HQD_ACTIVE), gc_r(sc, CP_HQD_PQ_RPTR),
 	    gc_r(sc, CP_HQD_PQ_WPTR_LO), gc_r(sc, CP_HQD_PQ_CONTROL));
 	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
 }
 
 static int
@@ -422,6 +424,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
 
 	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
+	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
 	    ~CP_PQ_WPTR_POLL_EN);
@@ -460,6 +463,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	    ~0x3ff00u) | (0x53u << 8));
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
 
 	/* gfx_v10_0_set_compute_eop_interrupt_state(1, 0, enable). */
 	if (level >= 3)
@@ -485,9 +489,11 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	mtx_unlock(&sc->ih_mtx);
 	data[CP_WPTR_POLL / 4] = w;
 	wmb();
+	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	gc_w(sc, CP_HQD_PQ_WPTR_LO, w);
 	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) |
 	    CP_PQ_WPTR_POLL_EN);
 	for (i = 0; i < 1000; i++) {
