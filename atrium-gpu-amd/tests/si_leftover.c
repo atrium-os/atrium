@@ -96,9 +96,9 @@
  *          queues, and a queue the hang check killed, are not charged; of
  *          ten opened up front and closed one by one, the fourth is
  *          (control: inject 0x4000000);
- *   resetq: (inject 0x10000000) does UNMAP_QUEUES take a queue off: RESET
- *          on a busy compute and an idle graphics queue, PREEMPT on an
- *          idle compute one;
+ *   resetq: (inject 0x10000000) does UNMAP_QUEUES take a queue off: idle
+ *          compute (PREEMPT, RESET), idle graphics, hung compute, hung
+ *          graphics (RESET); recorded, and the next queue must run;
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1628,66 +1628,94 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 }
 
 /*
- * inject 0x10000000: does UNMAP_QUEUES take a queue off (sysctl
- * resetq_probe, rdna2.h RDNA2_PROBE_*)? RESET on a compute queue with an
- * endless job (the hang check sends it), PREEMPT on an idle one, RESET on
- * an idle graphics queue; each time the next queue must run its job.
+ * inject 0x10000000: does UNMAP_QUEUES take a queue off (sysctls resetq_arm
+ * and resetq_probe, rdna2.h RDNA2_PROBE_*)? What each case did is recorded
+ * (GATE resetq-*: OFF, ACTIVE or NOKIQ), not judged. Judged: the probe was
+ * sent; the job ended as it should (an idle queue's done, a hung one's EIO);
+ * another account's next queue runs its job; and a hung graphics queue
+ * either went off or a GPU reset followed. The least disruptive first; every
+ * wait is bounded.
  */
 static void
 resetq(void)
 {
-	static const struct { const char *tok, *what; u_int shift; } t[3] = {
-	    { "resetq-cs-reset", "RESET, a compute queue with a job running", 0 },
-	    { "resetq-cs-preempt", "PREEMPT, an idle compute queue", 4 },
-	    { "resetq-gfx-reset", "RESET, an idle graphics queue", 8 } };
-	const struct kind *k0 = K;
+	static const struct { const char *tok, *what; int gfx, hung; } t[5] = {
+	    { "resetq-cs-preempt", "PREEMPT, an idle compute queue", 0, 0 },
+	    { "resetq-cs-reset", "RESET, an idle compute queue", 0, 0 },
+	    { "resetq-gfx-reset", "RESET, an idle graphics queue", 1, 0 },
+	    { "resetq-cs-hung", "RESET, a compute queue with a job running",
+		0, 1 },
+	    { "resetq-gfx-hung", "RESET, a graphics queue with a job running",
+		1, 1 } };
+	struct timespec t0;
 	uint32_t fam;
 	struct cl c;
 	char tok[40];
-	long v;
-	int i, fd, r, job, next;
+	long v, g0, g1;
+	u_int arm;
+	int i, fd, fd2, r, job, next, ok;
 
-	for (i = 0; i < 3; i++) {
-		fam = i == 2 ? ATRIUM_GPU_QUEUE_FAMILY_GFX :
+	for (i = 0; i < 5; i++) {
+		fam = t[i].gfx ? ATRIUM_GPU_QUEUE_FAMILY_GFX :
 		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
 		job = next = -1;
-		if ((fd = mint_uid(60031 + i)) < 0) {
-			check(0, "resetq: mint", "%s", strerror(errno));
+		g0 = dev_sysctl("gpu_resets");
+		fd = mint_uid(60031 + 2 * i);
+		fd2 = mint_uid(60032 + 2 * i);
+		if (fd < 0 || fd2 < 0) {
+			check(0, "resetq: two accounts", "%s", strerror(errno));
 			gate(t[i].tok, -1);
+			if (fd >= 0)
+				close(fd);
+			if (fd2 >= 0)
+				close(fd2);
 			continue;
 		}
 		r = cl_open(&c, fd, fam) != 0 ? errno : 0;
-		if (r == 0 && i == 0) {
-			r = cl_endless(&c);
-			if (r == 0)
+		arm = i + 1;
+		if (r == 0 && sysctlbyname("dev.atrium_gpu_amd_rdna2.0."
+		    "resetq_arm", NULL, NULL, &arm, sizeof(arm)) != 0)
+			r = errno;
+		if (r == 0 && t[i].hung) {
+			if ((r = cl_endless(&c)) == 0)
 				job = cl_wait(&c, 20000);
 		} else if (r == 0)
 			job = cl_pass(&c, 1, 0x5e5e0001u, 1);
-		K = k0;
-		nwg = 2;
 		cl_close(&c);
 		v = dev_sysctl("resetq_probe");
-		v = v < 0 ? 0 : (v >> t[i].shift) & 0xf;
-		if (cl_open(&c, fd, fam) == 0)
+		v = v < 0 ? 0 : (v >> (4 * i)) & 0xf;
+		arm = 0;	/* a probe that was not sent stays off the next */
+		(void)sysctlbyname("dev.atrium_gpu_amd_rdna2.0.resetq_arm",
+		    NULL, NULL, &arm, sizeof(arm));
+		/* A queue the reset left active is owed a GPU reset. */
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((g1 = dev_sysctl("gpu_resets")) == g0 && t[i].hung &&
+		    t[i].gfx && (v & 4) == 0 && ms_since(&t0) < 10000)
+			usleep(10000);
+		if (cl_open(&c, fd2, fam) == 0)
 			next = cl_pass(&c, 1, 0x5e5e0002u, 1);
 		cl_close(&c);
 		close(fd);
+		close(fd2);
 		printf("RESULT: resetq: %s: sent %s, the KIQ's fence %s, the "
-		    "queue %s; its job: %s\n", t[i].what, v & 1 ? "yes" : "no",
-		    v & 2 ? "landed" : "missing", v & 4 ? "went off" :
-		    "stayed active", job == -1 ? "not run" : job ?
-		    strerror(job) : "done");
-		check(v == 7, "resetq: UNMAP_QUEUES takes the queue off",
-		    "%s: %#lx, want 0x7 (setup %s)", t[i].what, v,
-		    r ? strerror(r) : "ok");
-		gate(t[i].tok, (v & 1) != 0 ? v == 7 : -1);
+		    "queue %s; its job: %s; gpu_resets %ld -> %ld\n",
+		    t[i].what, v & 1 ? "yes" : "no", v & 2 ? "landed" :
+		    "missing", v & 4 ? "went off" : "stayed active",
+		    job == -1 ? "not run" : job ? strerror(job) : "done",
+		    g0, g1);
+		printf("GATE %s %s\n", t[i].tok, (v & 1) == 0 ? "SKIP" :
+		    (v & 2) == 0 ? "NOKIQ" : v & 4 ? "OFF" : "ACTIVE");
+		ok = r == 0 && (v & 1) != 0 && job == (t[i].hung ? EIO : 0) &&
+		    next == 0 && (t[i].hung && t[i].gfx && (v & 4) == 0 ?
+		    g1 == g0 + 1 : g1 == g0);
+		check(ok, "resetq: the probe was sent, its job ends as it "
+		    "should, and another account's queue runs", "%s: setup %s, "
+		    "probe %#lx, job %s, next %s, gpu_resets %ld -> %ld",
+		    t[i].what, r ? strerror(r) : "ok", v, job == -1 ?
+		    "not run" : job ? strerror(job) : "done", next == -1 ?
+		    "not made" : next ? strerror(next) : "ok", g0, g1);
 		snprintf(tok, sizeof(tok), "%s-after", t[i].tok);
-		check(job == (i == 0 ? EIO : 0) && next == 0, "resetq: its job "
-		    "ends as it should, and the next queue runs", "%s: job %s, "
-		    "next %s", t[i].what, job == -1 ? "not run" : job ?
-		    strerror(job) : "done", next == -1 ? "not made" : next ?
-		    strerror(next) : "ok");
-		gate(tok, job == (i == 0 ? EIO : 0) && next == 0);
+		gate(tok, ok);
 	}
 }
 

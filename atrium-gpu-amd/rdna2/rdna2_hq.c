@@ -841,24 +841,27 @@ rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 }
 
 /*
- * Inject RDNA2_INJECT_RESETQ_PROBE: UNMAP_QUEUES (action 0 preempts, 1
- * resets) for a minted client's queue, before the driver's own way to stop
- * it. Logs which wait ends it, the KIQ's fence or the HQD, and records it in
- * sysctl resetq_probe. True: the HQD went inactive. hq_mtx held.
+ * Inject RDNA2_INJECT_RESETQ_PROBE: if `which` is the case sysctl resetq_arm
+ * names, UNMAP_QUEUES (preempt or reset) for a minted client's queue, once,
+ * before the driver's own way to stop it. Logs which wait ends it, the KIQ's
+ * fence or the HQD, and records it in sysctl resetq_probe. True: the HQD
+ * went inactive. hq_mtx held.
  */
 static bool
-resetq_probe(struct rdna2_softc *sc, struct rdna2_hq *q, u_int action,
-    u_int shift)
+resetq_probe(struct rdna2_softc *sc, struct rdna2_hq *q, u_int which)
 {
 	struct rdna2_hq *k = sc->kiq;
-	uint32_t p[6], act0, act1, dq, r0, w0, f0;
-	u_int got = RDNA2_PROBE_RAN;
+	uint32_t p[6], act0, act1 = 1, dq, r0, w0, f0;
+	u_int action = which == RDNA2_PROBE_CS_PREEMPT ? 0 : 1;
+	u_int got = RDNA2_PROBE_RAN, shift = (which - 1) * 4;
 	int err, us;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	if ((sc->inject & RDNA2_INJECT_RESETQ_PROBE) == 0 || q->blame == 0 ||
-	    q->own != NULL || k == NULL || !k->live)
+	if ((sc->inject & RDNA2_INJECT_RESETQ_PROBE) == 0 ||
+	    sc->resetq_arm != which || q->blame == 0 || q->own != NULL ||
+	    k == NULL || !k->live)
 		return (false);
+	sc->resetq_arm = 0;
 	r0 = hq_wb(k)[WB_RPTR / 4];
 	f0 = hq_wb(k)[WB_FENCE / 4];
 	w0 = k->wptr;
@@ -890,10 +893,10 @@ resetq_probe(struct rdna2_softc *sc, struct rdna2_hq *q, u_int action,
 	grbm_select(sc, 0, 0, 0, 0);
 	sc->resetq_probe = (sc->resetq_probe & ~(0xfu << shift)) |
 	    (got << shift);
-	device_printf(sc->dev, "hq: probe: UNMAP_QUEUES action %u, %s queue "
+	device_printf(sc->dev, "hq: probe %u: UNMAP_QUEUES action %u, %s queue "
 	    "(doorbell %#x, fence %u of %u): KIQ %d (rptr %u -> %u, wptr %u -> "
 	    "%u, fence %u -> %u of %u); HQD ACTIVE %#x -> %#x after %d polls, "
-	    "DEQUEUE_REQUEST %#x\n", action, q->gfx ? "graphics" : "compute",
+	    "DEQUEUE_REQUEST %#x\n", which, action, q->gfx ? "graphics" : "compute",
 	    q->db, rdna2_hq_landed(q), q->seq, err, r0,
 	    hq_wb(k)[WB_RPTR / 4], w0, k->wptr, f0, hq_wb(k)[WB_FENCE / 4],
 	    k->seq, act0, act1, us, dq);
@@ -924,8 +927,8 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 */
 	fence = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
 	q->rst_fence_pre = fence;
-	if (!q->gfx)
-		(void)resetq_probe(sc, q, 1, RDNA2_PROBE_CS_RESET);
+	(void)resetq_probe(sc, q, q->gfx ? RDNA2_PROBE_GFX_HUNG :
+	    RDNA2_PROBE_CS_HUNG);
 	if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
 		atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
 	err = rdna2_rlc_safe_mode(sc, true);
@@ -1074,7 +1077,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			    "fails\n");
 			unmap = ETIMEDOUT;
 		} else if (settled && !killed &&
-		    resetq_probe(sc, q, 1, RDNA2_PROBE_GFX_RESET))
+		    resetq_probe(sc, q, RDNA2_PROBE_GFX_RESET))
 			unmap = 0;
 		else
 			unmap = settled ? gq_unmap(sc, q, 0) : EBUSY;
@@ -1103,8 +1106,9 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		}
 		goto out;
 	}
-	if ((int32_t)(rdna2_hq_landed(q) - q->seq) >= 0)
-		(void)resetq_probe(sc, q, 0, RDNA2_PROBE_CS_PREEMPT);
+	if ((int32_t)(rdna2_hq_landed(q) - q->seq) >= 0 &&
+	    !resetq_probe(sc, q, RDNA2_PROBE_CS_PREEMPT))
+		(void)resetq_probe(sc, q, RDNA2_PROBE_CS_RESET);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
