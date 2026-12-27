@@ -32,6 +32,8 @@
 /* gfx_v10_0_ring_emit_fence's cache actions (nvd.h). */
 #define CP_FENCE		0x100		/* in the data page */
 #define CP_FENCE_SEQ		0x00001234
+#define CP_FENCE_A		0x104		/* VM A's own, in the fault run */
+#define CP_FENCE_A_SEQ		0x00001235
 
 /*
  * Stage 4's dispatch: one group of 64 wave32 threads, each storing
@@ -373,6 +375,24 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 			else
 				w += rdna2_pkt_ib(&ring[w], VMT_IB_VA,
 				    vmt[i].ib_dw, vmt[i].vm.vmid);
+			/*
+			 * VM B's fault holds back the fence after both, so VM
+			 * A gets its own before B's IB: it writes GL2 back,
+			 * where A's stores (NC pages) can still be when the
+			 * CPU checks them. No interrupt.
+			 */
+			if (vm_fault && i == 0) {
+				ring[w++] = PACKET3(PACKET3_RELEASE_MEM, 6);
+				ring[w++] = RELEASE_MEM_GCR |
+				    CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
+				ring[w++] = RELEASE_MEM_DATA32;
+				ring[w++] = (uint32_t)(CP_DATA_GART + CP_FENCE_A);
+				ring[w++] = (uint32_t)((CP_DATA_GART +
+				    CP_FENCE_A) >> 32);
+				ring[w++] = CP_FENCE_A_SEQ;
+				ring[w++] = 0;
+				ring[w++] = 0;
+			}
 		}
 	/*
 	 * Level 3: a fence, as gfx_v10_0_ring_emit_fence writes it, that also
@@ -518,8 +538,11 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 		    "stored %#x + id; VM B (VMID %u): %u stored %#x + id, %u "
 		    "untouched\n", vmt[0].vm.vmid, ga, CS_THREADS, vmt_base[0],
 		    vmt[1].vm.vmid, gb, vmt_base[1], ub);
-		ok = ok && ga == CS_THREADS && (vm_fault ? ub == CS_THREADS :
-		    gb == CS_THREADS);
+		if (vm_fault)
+			device_printf(sc->dev, "vm: VM A's own fence %#x (want "
+			    "%#x)\n", data[CP_FENCE_A / 4], CP_FENCE_A_SEQ);
+		ok = ok && ga == CS_THREADS && (vm_fault ? ub == CS_THREADS &&
+		    data[CP_FENCE_A / 4] == CP_FENCE_A_SEQ : gb == CS_THREADS);
 	}
 	mec_report(sc, "after submit");
 	device_printf(sc->dev, "mec: WRITE_DATA results: %#x %#x %#x (want "
