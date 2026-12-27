@@ -174,12 +174,17 @@ gc1_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
 	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
 }
 
-/* nv_grbm_select: the HQD / SH_MEM registers that follow are this one's. */
+/*
+ * nv_grbm_select: the HQD / SH_MEM registers that follow are this one's. One
+ * selection for the whole GC, so hq_mtx is held from the select to the one
+ * that puts it back to 0.
+ */
 static inline void
 grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue,
     u_int vmid)
 {
-	/* A queue the MEC does not have may select one that is in use. */
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	/* A queue the MEC does not have selects one it has (queue & 3). */
 	KASSERT(pipe < RDNA2_HQ_PIPES && queue < RDNA2_HQ_QUEUES,
 	    ("rdna2: select of pipe %u queue %u", pipe, queue));
 	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) |
