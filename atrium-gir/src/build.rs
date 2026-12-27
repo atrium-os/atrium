@@ -30,11 +30,21 @@ fn malformed<T>(s: impl Into<String>) -> Result<T, BuildError> {
 
 type B = spv::BlockId;
 
+/// Most exits one loop may have (its merge block and the blocks inlined
+/// `return`s inside it branch to).
+const MAX_LOOP_EXITS: usize = 8;
+
 #[derive(Clone)]
 struct LoopInfo {
     header: B,
     body: BTreeSet<B>,
     exit: Option<B>,
+    /// Exits other than `exit` (a `return` inside the loop of an inlined
+    /// function branches to the code after the call): reaching one stores
+    /// its index + 1 to the private `sel` and breaks; after the loop, `sel`
+    /// picks the exit to go on at. `sel` is 0 on leaving by `exit`.
+    extra: Vec<B>,
+    sel: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -247,8 +257,8 @@ impl<'a> Builder<'a> {
             }
         }
         // Natural loops, merged per header.
-        for (latch, header) in back {
-            let info = self.loops.entry(header).or_insert_with(|| LoopInfo { header, body: BTreeSet::from([header]), exit: None });
+        for &(latch, header) in &back {
+            let info = self.loops.entry(header).or_insert_with(|| LoopInfo { header, body: BTreeSet::from([header]), exit: None, extra: vec![], sel: None });
             let mut work = vec![latch];
             while let Some(b) = work.pop() {
                 if info.body.insert(b) {
@@ -259,17 +269,42 @@ impl<'a> Builder<'a> {
         // A structured loop's body also holds blocks that leave it by
         // `break` (they don't reach the back edge, so the natural loop
         // misses them): take everything reachable from the header
-        // without passing the SPIR-V merge block.
+        // without passing the SPIR-V merge block, except what the merge
+        // block reaches without a back edge (code after the loop, such
+        // as the rest of a caller that an inlined `return` in the loop
+        // branches to: that is another exit, not the body).
+        // The merges of this loop and of every loop around it count: a
+        // `return` in an inner loop leaves the outer one too.
+        let back_set: HashSet<(B, B)> = back.iter().copied().collect();
+        let natural: Vec<(B, BTreeSet<B>)> = self.loops.values().map(|l| (l.header, l.body.clone())).collect();
+        let merge_of_header = |h: B| match self.f.blocks.get(&h).map(|b| &b.kind) {
+            Some(atrium_spv_ir::BlockKind::LoopHeader { merge, .. }) => Some(*merge),
+            _ => None,
+        };
+        let merges: HashMap<B, Vec<B>> = natural
+            .iter()
+            .map(|(h, _)| (*h, natural.iter().filter(|(_, body)| body.contains(h)).filter_map(|(o, _)| merge_of_header(*o)).collect()))
+            .collect();
         for info in self.loops.values_mut() {
             let merge = match self.f.blocks.get(&info.header).map(|b| &b.kind) {
                 Some(atrium_spv_ir::BlockKind::LoopHeader { merge, .. }) => *merge,
                 _ => continue,
             };
+            let starts = merges.get(&info.header).cloned().unwrap_or_default();
+            let mut after: HashSet<B> = starts.iter().copied().collect();
+            let mut work = starts;
+            while let Some(b) = work.pop() {
+                for s in self.succ.get(&b).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    if !back_set.contains(&(b, *s)) && after.insert(*s) {
+                        work.push(*s);
+                    }
+                }
+            }
             let mut work = vec![info.header];
             let mut seen = BTreeSet::from([info.header]);
             while let Some(b) = work.pop() {
                 for s in &self.succ[&b] {
-                    if *s != merge && seen.insert(*s) {
+                    if *s != merge && !after.contains(s) && seen.insert(*s) {
                         work.push(*s);
                     }
                 }
@@ -297,10 +332,27 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if exits.len() > 1 {
+            if exits.len() > MAX_LOOP_EXITS {
                 return unsup(format!("loop at {:?} has {} exits {exits:?}", info.header, exits.len()));
             }
-            info.exit = exits.into_iter().next();
+            let merge = match self.f.blocks.get(&info.header).map(|b| &b.kind) {
+                Some(atrium_spv_ir::BlockKind::LoopHeader { merge, .. }) if exits.contains(merge) => Some(*merge),
+                _ => None,
+            };
+            let mut rest: Vec<B> = exits.into_iter().collect();
+            info.exit = match merge {
+                Some(m) => {
+                    rest.retain(|b| *b != m);
+                    Some(m)
+                }
+                None if rest.is_empty() => None,
+                None => Some(rest.remove(0)),
+            };
+            if !rest.is_empty() {
+                self.out.privates.push(4);
+                info.sel = Some(self.out.privates.len() as u32 - 1);
+            }
+            info.extra = rest;
         }
         Ok(())
     }
@@ -368,6 +420,63 @@ impl<'a> Builder<'a> {
                 (nodes[me], ipdom.filter(|&d| d != sink).map(|d| nodes[d]))
             })
             .collect()
+    }
+
+    /// The nearest block that post-dominates every one of `bs` inside
+    /// `lp` (or the whole function); `None` when their paths only meet at
+    /// the sink (a `return`, or leaving `lp`).
+    fn common_pdom(&self, bs: &[B], lp: Option<&LoopInfo>) -> Option<B> {
+        let chains: Vec<Vec<B>> = bs.iter().map(|b| self.pdom_chain(*b, lp)).collect();
+        let (first, rest) = chains.split_first()?;
+        first.iter().copied().find(|x| {
+            rest.iter().all(|c| c.contains(x)) && lp.map_or(true, |l| *x != l.header && l.body.contains(x))
+        })
+    }
+
+    /// Where the targets of a branch that has no post-dominator (one of
+    /// them leaves: a `return`, a `break`, a loop exit) meet again: the
+    /// common post-dominator of the targets that meet some other target
+    /// (by sharing a block of their post-dominator chains). A target that
+    /// leaves at once is left out; its region stops there too, if it gets
+    /// there. `None` when fewer than two targets meet.
+    fn merge_of_staying(&self, targets: &[B], lp: Option<&LoopInfo>) -> Option<B> {
+        let mut ts: Vec<B> = targets.to_vec();
+        ts.sort();
+        ts.dedup();
+        let chains: Vec<Vec<B>> = ts.iter().map(|t| self.pdom_chain(*t, lp)).collect();
+        let staying: Vec<B> = (0..ts.len())
+            .filter(|&i| (0..ts.len()).any(|j| j != i && chains[i].iter().any(|x| chains[j].contains(x))))
+            .map(|i| ts[i])
+            .collect();
+        if staying.len() < 2 {
+            return None;
+        }
+        self.common_pdom(&staying, lp)
+    }
+
+    /// `b` and its post-dominators inside `lp`, nearest first.
+    fn pdom_chain(&self, b: B, lp: Option<&LoopInfo>) -> Vec<B> {
+        let mut c = vec![];
+        let mut cur = Some(b);
+        while let Some(x) = cur {
+            if c.contains(&x) {
+                break;
+            }
+            c.push(x);
+            if lp.map_or(false, |l| x == l.header || !l.body.contains(&x)) {
+                break;
+            }
+            cur = self.merge_of_opt(x, lp);
+        }
+        c
+    }
+
+    /// [`Self::merge_of`] for a block that may lie outside the region.
+    fn merge_of_opt(&self, b: B, lp: Option<&LoopInfo>) -> Option<B> {
+        if lp.map_or(!self.succ.contains_key(&b), |l| !l.body.contains(&b)) {
+            return None;
+        }
+        self.merge_of(b, lp)
     }
 
     // ── Values ──────────────────────────────────────────────────
@@ -2742,11 +2851,22 @@ impl<'a> Builder<'a> {
                     Self::emit_void(&mut r, Op::Break(vec![]));
                     break;
                 }
+                if let (Some(k), Some(sel)) = (l.extra.iter().position(|e| *e == cur), l.sel) {
+                    let z = self.konst(0, Ty::I32);
+                    let n = self.konst(k as u32 + 1, Ty::I32);
+                    Self::emit_void(&mut r, Op::Store(Space::Private(sel), z, n));
+                    Self::emit_void(&mut r, Op::Break(vec![]));
+                    break;
+                }
             }
             let entering_own = first && loop_body;
             first = false;
             if !entering_own {
                 if let Some(inner) = self.loops.get(&cur).cloned() {
+                    if let Some(sel) = inner.sel {
+                        let z = self.konst(0, Ty::I32);
+                        Self::emit_void(&mut r, Op::Store(Space::Private(sel), z, z));
+                    }
                     let body = self.region(cur, None, Some(&inner), true)?;
                     r.push(Node::Loop { inits: vec![], params: vec![], body, results: vec![] });
                     let mut leaving: Vec<(spv::ValueId, u32)> = self
@@ -2776,6 +2896,25 @@ impl<'a> Builder<'a> {
                                 self.vals.insert(v, mat);
                             }
                             _ => {}
+                        }
+                    }
+                    if let (Some(sel), Some(e)) = (inner.sel, inner.exit) {
+                        // Go on at the exit the loop was left by: the
+                        // exits' common post-dominator (in `lp`) is where
+                        // the paths meet again.
+                        let targets: Vec<B> = std::iter::once(e).chain(inner.extra.iter().copied()).collect();
+                        let join = self.common_pdom(&targets, lp);
+                        let z = self.konst(0, Ty::I32);
+                        let which = self.emit(&mut r, Ty::I32, Op::Load(Space::Private(sel), z));
+                        let cases: Vec<(i64, B)> = inner.extra.iter().enumerate().map(|(k, b)| (k as i64 + 1, *b)).collect();
+                        let tree = self.switch_chain(which, &cases, e, join, lp)?;
+                        r.extend(tree);
+                        match join {
+                            Some(b) => {
+                                cur = b;
+                                continue;
+                            }
+                            None => break,
                         }
                     }
                     match inner.exit {
@@ -2810,7 +2949,7 @@ impl<'a> Builder<'a> {
                 Some(spv::Op::Branch(t)) => cur = t,
                 Some(spv::Op::BranchCond { cond, t_block, f_block }) => {
                     let c = self.val(&cond)?;
-                    let m = self.merge_of(cur, lp);
+                    let m = self.merge_of(cur, lp).or_else(|| self.merge_of_staying(&[t_block, f_block], lp));
                     let then = self.region(t_block, m, lp, false)?;
                     let els = self.region(f_block, m, lp, false)?;
                     r.push(Node::If { cond: c, then, els, results: vec![] });
@@ -2821,7 +2960,9 @@ impl<'a> Builder<'a> {
                 }
                 Some(spv::Op::Switch { selector, cases, default }) => {
                     let sel = self.val(&selector)?;
-                    let m = self.merge_of(cur, lp);
+                    let mut targets: Vec<B> = cases.iter().map(|(_, t)| *t).collect();
+                    targets.push(default);
+                    let m = self.merge_of(cur, lp).or_else(|| self.merge_of_staying(&targets, lp));
                     let tree = self.switch_chain(sel, &cases, default, m, lp)?;
                     r.extend(tree);
                     match m {

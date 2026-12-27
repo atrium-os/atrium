@@ -185,3 +185,27 @@ fn smooth_pixel_shader_runs_wave64_on_gfx1036() {
         assert!(!b.wave64_safe);
     }
 }
+
+/// An indexed read of an array that starts past the GFX10.3 global
+/// offset range (12-bit signed) in its uniform block, and a divergent
+/// fixed read out there: the offset goes into the address VGPR. GFX12's
+/// 24-bit offsets take it as an immediate. Both must compile (gfx1036
+/// refused it before), and llvm-mc's gfx1036 decoder must accept it.
+#[test]
+fn far_uniform_offsets_compile_for_gfx1036() {
+    let bytes = std::fs::read(format!("{}/tests/shaders/far_uniform.frag.spv", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let m = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut g = atrium_gir::build::build(&m, 0).unwrap();
+    atrium_gir::passes::optimize(&mut g);
+    let gfx12 = atrium_rdna4_compiler::compile_with(&g, &Options::default());
+    assert!(gfx12.is_ok(), "gfx12: {gfx12:?}");
+    let o = Options { target: Target::Gfx1036, ..Default::default() };
+    let b = atrium_rdna4_compiler::compile_with(&g, &o).unwrap_or_else(|e| panic!("gfx1036: {e:?}"));
+    let globals = decode("far_uniform.frag", &b.code).iter().filter(|o| o.starts_with("GLOBAL_LOAD")).count();
+    assert!(globals > 0, "no global loads: the reads did not take the VMEM path this test is for");
+    if let Some(text) = llvm_mc(&b.code) {
+        assert!(!text.contains("warning") && !text.contains("invalid"), "llvm-mc gfx1036 rejects\n{text}");
+        // map_from_rel starts at 12288 = 0x3000: added to the address, not an immediate offset.
+        assert!(text.lines().any(|l| l.contains("v_add_nc_u32") && l.contains("0x3000")), "no v_add of 0x3000\n{text}");
+    }
+}

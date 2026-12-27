@@ -1,0 +1,5 @@
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang DONE, the work between done, the second hang DONatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x220, IH_RB_WPTR 0x220, rptr 0x200
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
