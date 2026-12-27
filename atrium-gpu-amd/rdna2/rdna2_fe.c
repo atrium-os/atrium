@@ -1152,9 +1152,9 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	if (((struct rdna2_hq *)q)->gfx)
 		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
 	((struct rdna2_hq *)q)->vmid = vmid;
+	rdna2_own_ran(sc, q);
 	mtx_lock(&sc->hq_mtx);
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
-	((struct rdna2_hq *)q)->ran_at = sbinuptime();
 	mtx_unlock(&sc->hq_mtx);
 	if (((struct rdna2_hq *)q)->ring != NULL)
 		return (fe_vq_submit(sc, q, ib, n, seq));

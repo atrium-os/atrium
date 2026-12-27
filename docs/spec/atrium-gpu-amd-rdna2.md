@@ -1458,10 +1458,11 @@ an owed reset does. The kills of work a process left on its queues when it began
 event (branch `rdna2-kill-teardown`, not built yet). A queue remembers the
 process that made it (pid and start time), and a `process_exit` handler marks
 that process's queues, so it does not matter who drops the last reference: a
-child that inherited the file, a socket's teardown, another thread. Work
-submitted after the exit began is not part of it, nor is a kill more than 12 s
-after (`RDNA2_KILL_EXIT_S`), so a child can't hang and close its dead parent's
-queues for free. Kills
+child that inherited the file, a socket's teardown, another thread. A queue to
+which any other process ever submitted is never part of it, so a child can't
+hang and close its parent's queues for free, before that exit or after. Nor is
+a kill later than the exit's own can come: 6 s and 0.2 s a queue
+(`RDNA2_KILL_EXIT`). Kills
 within 0.9 s (`RDNA2_KILL_EVENT`) of an event's first are that event too, while
 hung queues closed one after another count as time passes,
 whenever they were made. There is no minting pause, since nobody else lost

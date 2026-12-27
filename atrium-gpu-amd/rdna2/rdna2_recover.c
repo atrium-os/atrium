@@ -157,13 +157,30 @@ rdna2_proc_id(const struct proc *p)
 	    ((uint32_t)p->p_pid & 0xfffff));
 }
 
+#define OWN_LIST(sc, id)	\
+	(&(sc)->own_queues[((id) & 0xfffff) % RDNA2_OWN_HASH])
+
 void
 rdna2_own_add(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	mtx_lock(&sc->own_mtx);
 	q->maker = rdna2_proc_id(curproc);
 	q->maker_exit = 0;
-	LIST_INSERT_HEAD(&sc->own_queues, q, own_link);
+	q->other_ran = false;
+	LIST_INSERT_HEAD(OWN_LIST(sc, q->maker), q, own_link);
+	atomic_add_int(&sc->own_n, 1);
+	mtx_unlock(&sc->own_mtx);
+}
+
+/* This process submits to q. */
+void
+rdna2_own_ran(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	const uint64_t id = rdna2_proc_id(curproc);
+
+	mtx_lock(&sc->own_mtx);
+	if (q->maker != id)
+		q->other_ran = true;
 	mtx_unlock(&sc->own_mtx);
 }
 
@@ -171,8 +188,10 @@ void
 rdna2_own_del(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	mtx_lock(&sc->own_mtx);
-	if (q->maker != 0)
+	if (q->maker != 0) {
 		LIST_REMOVE(q, own_link);
+		atomic_subtract_int(&sc->own_n, 1);
+	}
 	q->maker = 0;
 	mtx_unlock(&sc->own_mtx);
 }
@@ -181,6 +200,11 @@ rdna2_own_del(struct rdna2_softc *sc, struct rdna2_hq *q)
  * A process begins to exit, before it closes any file: its queues say so
  * from here on. Their last close may come from another process that was
  * given the file, a socket's teardown or another thread, and later.
+ *
+ * Every exit on the system comes here: one that made no queue costs a load,
+ * or a look at one hash chain. A process's own queues were added by its own
+ * threads, all gone by now, so own_n counts them. Nothing here may sleep or
+ * take another lock.
  */
 void
 rdna2_own_exit(void *arg, struct proc *p)
@@ -188,18 +212,26 @@ rdna2_own_exit(void *arg, struct proc *p)
 	struct rdna2_softc *sc = arg;
 	const uint64_t id = rdna2_proc_id(p);
 	struct rdna2_hq *q;
+	sbintime_t until;
+	u_int n = 0;
 
+	if (atomic_load_int(&sc->own_n) == 0)
+		return;
 	mtx_lock(&sc->own_mtx);
-	LIST_FOREACH(q, &sc->own_queues, own_link)
-		if (q->maker == id && q->maker_exit == 0)
-			q->maker_exit = sbinuptime();
+	LIST_FOREACH(q, OWN_LIST(sc, id), own_link)
+		n += q->maker == id;
+	until = sbinuptime() + RDNA2_KILL_EXIT(n);
+	if (n != 0)
+		LIST_FOREACH(q, OWN_LIST(sc, id), own_link)
+			if (q->maker == id)
+				q->maker_exit = until;
 	mtx_unlock(&sc->own_mtx);
 }
 
 /*
- * The exit a kill of q's work now is part of, 0: none. Only for work that
- * was submitted before it: another process that holds the queue and hangs
- * it afterwards does so on its own account.
+ * The exit a kill of q's work now is part of, 0: none. Only if nobody but
+ * its maker ever submitted to q: another process that holds the queue hangs
+ * it on its own account, before that exit or after.
  */
 static uint64_t
 kill_exit(struct rdna2_softc *sc, const struct rdna2_hq *q, sbintime_t now)
@@ -207,8 +239,7 @@ kill_exit(struct rdna2_softc *sc, const struct rdna2_hq *q, sbintime_t now)
 	uint64_t id = 0;
 
 	mtx_lock(&sc->own_mtx);
-	if (q->maker != 0 && q->ran_at < q->maker_exit &&
-	    RDNA2_RECENT(now, q->maker_exit, RDNA2_KILL_EXIT_S))
+	if (q->maker != 0 && !q->other_ran && now < q->maker_exit)
 		id = q->maker;
 	mtx_unlock(&sc->own_mtx);
 	return (id);

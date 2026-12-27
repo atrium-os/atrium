@@ -587,7 +587,12 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->ih_mtx);
 	if (mtx_initialized(&sc->hq_mtx))
 		mtx_destroy(&sc->hq_mtx);
-	if (sc->exit_tag != NULL)	/* waits for one that runs */
+	/*
+	 * An exit anywhere may be in rdna2_own_exit now: the deregistration
+	 * waits for it (the _NOWAIT form does not), and only then may its lock
+	 * go, and after that the softc and this module's code.
+	 */
+	if (sc->exit_tag != NULL)
 		EVENTHANDLER_DEREGISTER(process_exit, sc->exit_tag);
 	sc->exit_tag = NULL;
 	if (mtx_initialized(&sc->own_mtx))
@@ -615,7 +620,8 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
 	mtx_init(&sc->own_mtx, "rdna2 own", NULL, MTX_DEF);
-	LIST_INIT(&sc->own_queues);
+	for (u_int i = 0; i < nitems(sc->own_queues); i++)
+		LIST_INIT(&sc->own_queues[i]);
 	sc->exit_tag = EVENTHANDLER_REGISTER(process_exit, rdna2_own_exit, sc,
 	    EVENTHANDLER_PRI_ANY);
 	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);

@@ -297,7 +297,8 @@ struct rdna2_softc {
 	} kills[64];
 	/* Client queues by the process that made them, for its exit. */
 	struct mtx		own_mtx;	/* a leaf: taken under hq_mtx */
-	LIST_HEAD(, rdna2_hq)	own_queues;	/* own_mtx */
+	LIST_HEAD(, rdna2_hq)	own_queues[RDNA2_OWN_HASH];	/* by pid; own_mtx */
+	volatile u_int		own_n;		/* queues on them */
 	eventhandler_tag	exit_tag;
 	u_int			hang_kills;	/* counted in all */
 	u_int			kill_charges;	/* charged: past the free ones */
@@ -464,15 +465,17 @@ struct rdna2_softc {
 /*
  * Events (rdna2_kill_note) in which an account's hung queues were killed
  * that are free a minute. The exit of the process that made the queues is one
- * event, whoever closes them, for work the GPU had before the exit began and
- * for RDNA2_KILL_EXIT_S: 32 queues take 0.2 s each to stop, and the hang check
- * comes after 4 s. Else kills within RDNA2_KILL_EVENT of an event's first are
- * that event: less than a graphics queue's close gives its work
- * (GQ_CLOSE_MS), so two of those are never one.
+ * event, whoever closes them, if no other process ever submitted to them, and
+ * until the exit's kills must be over: the hang check takes 4 s, a compute
+ * queue's stop 0.2 s, a graphics queue's 1.2 s (an account has one). Else
+ * kills within RDNA2_KILL_EVENT of an event's first are that event: less than
+ * a graphics queue's close gives its work (GQ_CLOSE_MS), so two of those are
+ * never one.
  */
 #define RDNA2_KILL_FREE		3
 #define RDNA2_KILL_EVENT	(900 * SBT_1MS)
-#define RDNA2_KILL_EXIT_S	12
+#define RDNA2_KILL_EXIT(n)	((6000 + (n) * 200) * SBT_1MS)	/* n queues */
+#define RDNA2_OWN_HASH		32
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.
@@ -566,12 +569,16 @@ struct rdna2_hq {
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
 	uint32_t	blame_uid;	/* and that app's own uid; RDNA2_NO_UID none */
-	/* The process that made it (rdna2_proc_id) and when its exit began, 0:
-	 * it has not. On sc->own_queues while maker is not 0. own_mtx. */
+	/*
+	 * The process that made it (rdna2_proc_id); until when a kill is part
+	 * of that process's exit, 0: it has not begun; and whether any other
+	 * process ever submitted to it, whose kills never are. On
+	 * sc->own_queues while maker is not 0. own_mtx.
+	 */
 	uint64_t	maker;
 	sbintime_t	maker_exit;
+	bool		other_ran;
 	LIST_ENTRY(rdna2_hq) own_link;
-	sbintime_t	ran_at;		/* work was last submitted; hq_mtx */
 	/*
 	 * sc->gpu_resets + 1 when work was last submitted (fe_q_submit), 0
 	 * never: a queue that has run nothing since the last GPU reset can't
@@ -675,6 +682,7 @@ bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
 /* A client queue's maker is this process; forgotten before q is freed. */
 void	rdna2_own_add(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_own_ran(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_own_del(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_own_exit(void *arg, struct proc *p);	/* process_exit */
 /*
