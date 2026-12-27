@@ -28,6 +28,7 @@ WANTED = ("vulkan-loader", "mesa-devel", "pkg")
 MAX_PACKAGES = 200
 MAX_BYTES = 2 << 30
 MAX_INDEX = 1 << 30
+PART = 4 << 20
 SUMS = "SHA256SUMS"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+,-]*$")
 ZBASE32 = "ybndrfg8ejkmcpqxot1uwisza345h769"
@@ -44,6 +45,23 @@ def get(url, limit):
     if len(data) > limit:
         die(f"{url} is larger than {limit} bytes")
     return data
+
+
+def get_in_parts(url, size):
+    """A file of a known size, PART bytes a request: a proxy on the way
+    may refuse a large reply whole."""
+    parts = []
+    for start in range(0, size, PART):
+        end = min(start + PART, size) - 1
+        ask = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+        with urllib.request.urlopen(ask, timeout=60) as reply:
+            if reply.status != 206:
+                die(f"{url}: asked for bytes {start}-{end}, the server answered {reply.status}")
+            part = reply.read(PART + 1)
+        if len(part) != end - start + 1:
+            die(f"{url}: bytes {start}-{end} came as {len(part)} bytes")
+        parts.append(part)
+    return b"".join(parts)
 
 
 def unzstd(data):
@@ -77,8 +95,10 @@ def pkg_sum(data):
 
 def fetch(where):
     os.makedirs(where, exist_ok=True)
-    if any(name.endswith(".pkg") or name == SUMS for name in os.listdir(where)):
-        die(f"{where} already holds packages; fetch into an empty directory")
+    if os.path.exists(os.path.join(where, SUMS)):
+        die(f"{where} already holds a finished set; fetch into another directory")
+    # Files from a fetch that stopped are kept only where they are whole.
+    old = {name for name in os.listdir(where) if name.endswith(".pkg")}
     index = None
     with tarfile.open(fileobj=io.BytesIO(unzstd(get(REPO + "packagesite.pkg", 64 << 20)))) as archive:
         for member in archive:
@@ -112,15 +132,28 @@ def fetch(where):
         if not NAME.match(file):
             die(f"a package's name is not a plain file name: {file!r}")
         size = int(entry["pkgsize"])
-        data = get(REPO + urllib.parse.quote(entry["repopath"]), size)
-        if len(data) != size:
-            die(f"{file} is {len(data)} bytes, the index says {size}")
-        if not entry["sum"].startswith("2$") or pkg_sum(data) != entry["sum"]:
-            die(f"{file} does not have the index's sum")
-        with open(os.path.join(where, file), "xb") as out:
-            out.write(data)
+        if not entry["sum"].startswith("2$"):
+            die(f"{file}: the index gives a sum of a form this does not know")
+        path = os.path.join(where, file)
+        data = None
+        if file in old:
+            old.discard(file)
+            if not os.path.islink(path) and os.path.getsize(path) == size:
+                with open(path, "rb") as kept:
+                    data = kept.read()
+            if data is None or pkg_sum(data) != entry["sum"]:
+                data = None
+                os.remove(path)
+        if data is None:
+            data = get_in_parts(REPO + urllib.parse.quote(entry["repopath"]), size)
+            if pkg_sum(data) != entry["sum"]:
+                die(f"{file} does not have the index's sum")
+            with open(path, "xb") as out:
+                out.write(data)
         lines.append(f"{hashlib.sha256(data).hexdigest()}  {file}\n")
         print(f"  {file} {size}")
+    for stale in old:
+        os.remove(os.path.join(where, stale))
     with open(os.path.join(where, SUMS), "x") as out:
         out.writelines(lines)
     print(f"ludus-guest-pkgs: {len(lines)} packages, {total} bytes in {where}")
