@@ -2002,6 +2002,7 @@ rdna2_fe_start(struct rdna2_softc *sc)
 	 * are not mapped, every handover's clean fails (closed: no queue).
 	 */
 	(void)rdna2_clean_prepare(sc);
+	rdna2_gds_zero(sc, "attach");
 	/*
 	 * Turns share the cores in time only: owners at once (excl 0, or
 	 * gfx_share's work of several on the ring) and the copy engine, which

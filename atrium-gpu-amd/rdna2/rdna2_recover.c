@@ -441,6 +441,9 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	if (err == 0 && (err = rdna2_gl2_flush_once(sc, true)) != 0)
 		device_printf(sc->dev, "recover: the GL2 flush after the reset "
 		    "failed (%d)\n", err);
+	/* No client's work is written before reset_sx is dropped. */
+	if (err == 0)
+		rdna2_gds_zero(sc, "recovery");
 	if (err != 0)
 		recover_dead(sc);
 	else

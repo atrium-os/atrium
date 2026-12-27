@@ -205,6 +205,13 @@ struct rdna2_softc {
 	u_int			switch_hangs;	/* sequences that stuck the ring */
 	bool			clean_gds;	/* kenv clean_gds, at attach */
 	/*
+	 * GDS holds what was there before attach or a GPU reset: the next clean
+	 * zeroes it, clean_gds or not. gds_zero_bad: the job for it failed
+	 * once and is not tried by itself again.
+	 */
+	bool			gds_owed;
+	bool			gds_zero_bad;
+	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
 	 */
@@ -744,6 +751,7 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
+void	rdna2_gds_zero(struct rdna2_softc *sc, const char *when);
 /*
  * With turns on two MEC slots are set aside: the cleaner's (pipe 3 queue 3),
  * and one only the client node, the compositor's, may take (pipe 2 queue 3),

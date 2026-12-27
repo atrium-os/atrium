@@ -72,7 +72,9 @@
 #define CP_PERFMON_CNTL		0x3808		/* 0: disabled and reset */
 #define RLC_PERFMON_CNTL	0x3cc0
 #define RLC_PERFMON_CLK_CNTL	0x3ce4
-#define SQ_THREAD_TRACE_CTRL	0x10e7		/* segment 0 */
+#define SQ_THREAD_TRACE_BUF0_BASE 0x10e0	/* segment 0; SIZE, BUF1's two next */
+#define SQ_THREAD_TRACE_CTRL	0x10e7
+#define SQ_THREAD_TRACE_STATUS	0x10e8
 #define SQ_THREAD_TRACE_MODE	0x3u
 #define CP_CPC_STATUS		0x0e24
 #define CP_CPC_BUSY_STAT	0x0e25

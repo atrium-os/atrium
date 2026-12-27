@@ -250,7 +250,9 @@ rdna2_clean_prepare(struct rdna2_softc *sc)
 static void
 clean_counters(struct rdna2_softc *sc)
 {
-	uint32_t v;
+	uint32_t v, st = 0;
+	bool traced;
+	u_int i;
 
 	if (sc->ip.gc.nbase < 2 ||
 	    (sc->turn_test & RDNA2_TURN_TEST_PERF) != 0)
@@ -261,9 +263,19 @@ clean_counters(struct rdna2_softc *sc)
 	gc1_w(sc, RLC_PERFMON_CNTL, 0);
 	gc1_w(sc, RLC_PERFMON_CLK_CNTL, 0);
 	v = gc_r(sc, SQ_THREAD_TRACE_CTRL);
-	if ((v & SQ_THREAD_TRACE_MODE) != 0)
+	traced = (v & SQ_THREAD_TRACE_MODE) != 0;
+	if (traced) {
+		st = gc_r(sc, SQ_THREAD_TRACE_STATUS);
 		gc_w(sc, SQ_THREAD_TRACE_CTRL, v & ~SQ_THREAD_TRACE_MODE);
+	}
+	/* Its buffers: the next owner neither learns nor writes to them. */
+	for (i = 0; i < 4; i++)
+		gc_w(sc, SQ_THREAD_TRACE_BUF0_BASE + i, 0);
+	v = traced ? gc_r(sc, SQ_THREAD_TRACE_STATUS) : 0;
 	mtx_unlock(&sc->hq_mtx);
+	if (traced)
+		device_printf(sc->dev, "clean: the last owner left a thread "
+		    "trace running: off (status %#x, then %#x)\n", st, v);
 }
 
 /*
@@ -271,7 +283,7 @@ clean_counters(struct rdna2_softc *sc)
  * registers may reach it past its closed range (kenv clean_gds).
  */
 static void
-clean_gds(struct rdna2_softc *sc, struct clean_ib *ib)
+clean_gds_put(struct rdna2_softc *sc, struct clean_ib *ib)
 {
 	gc_w(sc, GDS_VMID_BASE(0), 0);
 	gc_w(sc, GDS_VMID_SIZE(0), GDS_BYTES);
@@ -296,6 +308,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0 &&
 	    sc->clean_hangs < RDNA2_CLEAN_HANGS;
 	sbintime_t t0 = sbinuptime();
+	bool gds;
 	u_int to0 = sc->hq_wait_timeouts;
 	u_int ms;
 	volatile uint32_t *cnt;
@@ -354,8 +367,9 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
 	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B, CLEAN_SPINS);
-	if (sc->clean_gds)
-		clean_gds(sc, &ib);
+	gds = sc->clean_gds || sc->gds_owed;
+	if (gds)
+		clean_gds_put(sc, &ib);
 	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
 		for (u_int i = 0; i < CLEAN_IB_DW; i++)
 			ib_put(&ib, PACKET3(PACKET3_NOP, 0x3fff));
@@ -387,6 +401,8 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    CLEAN_WAVES_A, cnt[1], CLEAN_WAVES_B);
 		return (EIO);
 	}
+	if (gds)
+		sc->gds_owed = false;
 	t0 = sbinuptime() - t0;
 	ms = (u_int)(t0 / SBT_1MS);
 	if (ms > sc->clean_ms_max)
@@ -397,6 +413,75 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	sc->clean_wait_timeouts = sc->hq_wait_timeouts - to0;
 	sc->cleans++;
 	return (0);
+}
+
+/* A free MEC slot for a kernel queue, taken; or the count of slots: none. */
+static u_int
+clean_slot(struct rdna2_softc *sc)
+{
+	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
+	u_int slot;
+
+	mtx_lock(&sc->hq_mtx);
+	for (slot = 1; slot < n; slot++)
+		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0) {
+			sc->hq_slots |= 1u << slot;
+			break;
+		}
+	mtx_unlock(&sc->hq_mtx);
+	return (slot);
+}
+
+/*
+ * GDS to zero at attach, before any client node, and in each recovery, before
+ * any client's work runs again: what an earlier driver or owner left there is
+ * nobody's to read. On a queue of its own. If it can't (no free slot, or it
+ * failed), the next handover's clean does it (gds_owed).
+ */
+void
+rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
+{
+	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
+	struct clean_ib ib;
+	struct rdna2_hq *q;
+	uint32_t was, now, seq;
+	u_int slot;
+	int err;
+
+	sc->gds_owed = true;
+	if (sc->ip.gc.nbase < 2 || sc->gds_zero_bad)
+		return;
+	if ((slot = clean_slot(sc)) == n) {
+		device_printf(sc->dev, "gds: %s: no MEC slot free: the next "
+		    "handover zeroes it\n", when);
+		return;
+	}
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, GDS_RD_ADDR, 0);
+	was = gc1_r(sc, GDS_RD_DATA);
+	mtx_unlock(&sc->hq_mtx);
+	memset(&ib, 0, sizeof(ib));
+	clean_gds_put(sc, &ib);
+	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
+	err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
+	    slot / RDNA2_HQ_PIPES);
+	if (err == 0 &&
+	    (err = rdna2_hq_submit(sc, q, ib.w, ib.n, &seq)) == 0)
+		err = rdna2_hq_wait(sc, q, seq, CLEAN_MS);
+	rdna2_hq_stop(sc, q);		/* no-op when it was not made */
+	rdna2_hq_free(q);
+	free(q, M_DEVBUF);
+	mtx_lock(&sc->hq_mtx);
+	sc->hq_slots &= ~(1u << slot);	/* hq_bad keeps it if it stuck */
+	gc1_w(sc, GDS_RD_ADDR, 0);
+	now = gc1_r(sc, GDS_RD_DATA);
+	mtx_unlock(&sc->hq_mtx);
+	if (err == 0)
+		sc->gds_owed = false;
+	else
+		sc->gds_zero_bad = true;
+	device_printf(sc->dev, "gds: %s: %s (%d); its first word %#x, then "
+	    "%#x\n", when, err == 0 ? "zeroed" : "NOT zeroed", err, was, now);
 }
 
 /*
@@ -416,18 +501,11 @@ rdna2_clean_handover(struct rdna2_softc *sc)
 	u_int slot;
 	int err;
 
-	mtx_lock(&sc->hq_mtx);
-	for (slot = 1; slot < n; slot++)
-		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0)
-			break;
-	if (slot == n) {
-		mtx_unlock(&sc->hq_mtx);
+	if ((slot = clean_slot(sc)) == n) {
 		device_printf(sc->dev, "clean: no MEC slot free for the "
 		    "cleaner\n");
 		return (EBUSY);
 	}
-	sc->hq_slots |= 1u << slot;
-	mtx_unlock(&sc->hq_mtx);
 	cq = malloc(sizeof(*cq), M_DEVBUF, M_WAITOK | M_ZERO);
 	/* Slot k is pipe k % 4, queue k / 4, as rdna2_fe.c's. */
 	err = rdna2_hq_create(sc, cq, slot % RDNA2_HQ_PIPES,
