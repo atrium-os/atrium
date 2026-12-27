@@ -234,6 +234,9 @@ pub struct Vulkan {
     readback: Readback,
     /// The scene pass's third target, and its copy for the host.
     shown: Image,
+    /// Whether the device writes some of a pass's targets and not others
+    /// (Vulkan's `independentBlend`).
+    masks_apart: bool,
     shown_out: Buffer,
     /// The pass a show pipeline draws in, into the shown colour alone, and
     /// the set through which it samples the finished colour. Null on a
@@ -290,7 +293,14 @@ impl Vulkan {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        // SAFETY: `physical` came from this instance.
+        let offered = unsafe { instance.get_physical_device_features(physical) };
+        // Targets masked one by one are targets blended unlike each other.
+        let features = vk::PhysicalDeviceFeatures::default()
+            .independent_blend(offered.independent_blend == vk::TRUE);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&features);
         // SAFETY: `physical` came from this instance and `family` is one of
         // its queue families with at least one queue.
         let device = match unsafe { instance.create_device(physical, &info, None) } {
@@ -349,6 +359,7 @@ impl Vulkan {
             visibility_out: Buffer::default(),
             readback: Readback::Check,
             shown: Image::default(),
+            masks_apart: features.independent_blend == vk::TRUE,
             shown_out: Buffer::default(),
             show_pass: vk::RenderPass::null(),
             show_framebuffer: vk::Framebuffer::null(),
@@ -1008,6 +1019,14 @@ impl Vulkan {
                     image_view: white.image.view,
                     image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 }];
+                // A frame only shown stores nothing but the colour before
+                // its show pass: what else that pass read would be stale
+                // on one device and garbage on another.
+                let views = [self.colour.view, self.shown.view, self.visibility.view];
+                let lost = |view| views.iter().zip(Kept::Colour.targets()).any(|(&of, kept)| of == view && !kept);
+                if images.iter().chain(&rest).any(|image| lost(image.image_view)) {
+                    return Err(Error::Invalid("a show pass over a target that is not kept"));
+                }
                 let writes: [_; GROUP] = std::array::from_fn(|binding| {
                     vk::WriteDescriptorSet::default()
                         .dst_set(self.show_set)
@@ -1376,6 +1395,8 @@ impl Vulkan {
     /// frame is shown from.
     fn kept(&self, pass: &Pass<'_>) -> Kept {
         match (self.readback, pass.show) {
+            // A device that masks all targets alike or none keeps them.
+            _ if !self.masks_apart => Kept::All,
             (Readback::Check, _) => Kept::All,
             (Readback::Shown, Some(_)) => Kept::Colour,
             (Readback::Shown, None) => Kept::Shown,

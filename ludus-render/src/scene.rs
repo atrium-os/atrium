@@ -156,10 +156,13 @@ const SKINNED_STRIDE: u32 = 40;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
-/// Texels in a cell's row of the lights' texture: its count, then
-/// `MAX_CELL_LIGHTS` numbers four a texel.
-const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
 const SHADOW_CONSTANTS: u32 = 64;
+/// Texels in a cell's row of the lights' texture: one byte of count, then
+/// up to `MAX_CELL_LIGHTS` numbers of a byte each, four bytes a texel.
+const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
+// `scene.frag` reads at most 32 numbers of a cell from rows of nine
+// texels, and a light's number is one byte.
+const _: () = assert!(fresco_3d::MAX_CELL_LIGHTS <= 32 && CELL_TEXELS == 9 && fresco_3d::MAX_LIGHTS <= 256);
 /// A cut-out's shadow draw: the same, then how much of the surface is
 /// there, its cutoff and two zeros.
 const CUT_SHADOW_CONSTANTS: u32 = SHADOW_CONSTANTS + 16;

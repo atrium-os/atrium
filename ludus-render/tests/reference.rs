@@ -657,7 +657,11 @@ fn every_kind_of_surface_is_shown_as_a_check_draws_it() {
         ("a batch with a finish", steel(crowd(6))),
         ("bent arms", arms()),
         ("bent arms with a finish", steel(arms())),
-        ("a stage of a game's own", toon_ball([3.0, 1.2, 0., 0., 0.15, 0.1, 0.3, 0., 0., 0., 0., 0., 0., 0., 0., 0.])),
+        ("a stage of a game's own", toon_ball(TOON)),
+        ("a stage of a game's own behind glass", glazed(toon_ball(TOON))),
+        // The same without the stage: were the stage passed over, the
+        // two pictures would be one.
+        ("the ball behind glass without its stage", glazed(plain_ball())),
     ];
     let mut renderer = renderer();
     let mut before: Vec<u8> = Vec::new();
@@ -1732,6 +1736,25 @@ fn toon(given: &fresco_3d::SurfaceInputs, own: &[f32; 16]) -> [f32; 3] {
     let steps = own[0].max(1.0);
     let level = (brightness / own[1] * steps).floor().min(steps) / steps;
     std::array::from_fn(|k| given.base[k] * (own[4 + k] * (1.0 - level) + own[1] * level))
+}
+
+/// Numbers for the toon ramp: three steps up to a light of 1.2, from a
+/// dark violet.
+const TOON: [f32; 16] = [3.0, 1.2, 0., 0., 0.15, 0.1, 0.3, 0., 0., 0., 0., 0., 0., 0., 0., 0.];
+
+/// The toon ball with the engine's own stage.
+fn plain_ball() -> Snapshot {
+    let mut scene = toon_ball(TOON);
+    scene.geometry[1].stage = None;
+    scene
+}
+
+/// A thin pane over the middle of the scene, which a show pass follows.
+fn glazed(mut scene: Snapshot) -> Snapshot {
+    let mut pane = placed(&card(), 0.9, Some([[0.6, 0., 0., 0.], [0., 0.6, 0., 0.], [0., 0., 0.6, 1.4]]));
+    pane.finish = Some(fresco_3d::Finish { opacity: 0.3, alpha: fresco_3d::Alpha::Blended, ..finish(0.0, 0.3) });
+    scene.geometry.push(pane);
+    scene
 }
 
 fn toon_ball(own: [f32; 16]) -> Snapshot {

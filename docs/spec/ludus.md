@@ -3247,6 +3247,13 @@ picture as it was, which the reference tests hold it to.
   number of the frame's `forward`). A check still keeps all three.
   `every_kind_of_surface_is_shown_as_a_check_draws_it` holds each kind
   of surface to the frame a check draws, within a rounding step.
+  Masking targets unlike each other is Vulkan's `independentBlend`,
+  which the renderer now asks for; the validation layer found that its
+  blended pipelines had needed it all along. A device without it keeps
+  all three targets (our CPU backend does not name it, so its shown
+  frames are drawn as before). The show pass is refused if its set names
+  a target such a pass does not keep. A game's own stage has no part in
+  leaving the encoding out: its block does not hold the number.
 - Registers a pixel on the iGPU after both: a finish with textures 112
   (126 before), without 100 (124), a plain surface 84 (108); fewer
   registers let it shade more pixels at once. None of these cuts is timed on
