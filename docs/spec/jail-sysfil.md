@@ -290,6 +290,11 @@ name for itself (`windows-networked`, `windows-spawn-networked`,
 request has a network (loopback or routed), so the calls come with the app's network
 grant and cannot be had by naming the class.
 
+`networked-sockets` is the part of `networked` that those variants include: the socket
+families, the interface ioctls and the socket options, with an empty system call list,
+so it adds no call to the class it joins and allows none as a class of its own.
+`networked` includes it and adds the process and module calls its own users need.
+
 ## 6. Upstream
 
 The kernel patch is written to be offered to FreeBSD as it is:

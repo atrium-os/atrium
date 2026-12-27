@@ -1402,12 +1402,22 @@ include = ["base"]
 # nuntiusd uses libcasper (cap_init() -> pdfork, setsid) before entering
 # Capsicum and getifaddrs(3) (SIOCGIFAFLAG_IN6 for IPv6 address flags).
 [sysfil.profiles.networked]
-include  = ["base"]
-families = ["inet", "inet6", "netlink"]
+include  = ["base", "networked-sockets"]
 syscalls = [
     "modstat", "modfnext", "modfind", "kldnext", "kldfirstmod", "kldstat", "kldfind",
     "pdfork", "setsid",
 ]
+
+# The part of `networked` that is the network itself: the socket families,
+# the interface ioctls and the socket options. No system call of its own:
+# not the process calls (pdfork, setsid), which the Windows classes must not
+# get by asking for the network (windows-spawn has its own, with a memory
+# limit), and not the kernel module queries, which tell a program what is
+# loaded. The empty list is on purpose: a profile with no list leaves its
+# system calls open, and this one must be useless as a class of its own.
+[sysfil.profiles.networked-sockets]
+syscalls = []
+families = ["inet", "inet6", "netlink"]
 ioctls = [
     "0xc0206911",   # SIOCGIFFLAGS
     "0x80206910",   # SIOCSIFFLAGS (priv)
@@ -1456,15 +1466,16 @@ include  = ["windows", "need:memory_limit"]
 syscalls = ["fork", "vfork", "rfork", "wait4", "wait6"]
 
 # The two Windows classes for an app that was granted the network: the
-# class plus the network's calls. A manifest does not name these; portcullisd
+# class plus the network itself (networked-sockets, not all of networked).
+# A manifest does not name these; portcullisd
 # picks one when the manifest names a Windows class and has a network
 # capability other than none, and jaild gives it only to a jail that has a
 # network (need:network), so the calls come with the grant.
 [sysfil.profiles.windows-networked]
-include  = ["windows", "networked", "need:network"]
+include  = ["windows", "networked-sockets", "need:network"]
 
 [sysfil.profiles.windows-spawn-networked]
-include  = ["windows-spawn", "networked", "need:network"]
+include  = ["windows-spawn", "networked-sockets", "need:network"]
 
 # The shell and what it runs. rfork: posix_spawn(3) is rfork(RFSPAWN)
 # (cc runs its compiler and linker that way; M0 gate).

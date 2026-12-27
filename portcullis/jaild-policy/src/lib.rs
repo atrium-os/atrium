@@ -2072,9 +2072,21 @@ mod tests {
         assert_eq!(p.sysfil.needs("networked").unwrap(), vec![]);
         assert_eq!(p.sysfil.fork_limits("windows-spawn-networked").unwrap(), p.sysfil.fork_limits("windows-spawn").unwrap());
         assert_eq!(p.sysfil.fork_limits("windows-networked").unwrap(), None);
-        // Everything of both parents, nothing else.
-        let union = p.sysfil.resolve("windows").unwrap().union(&p.sysfil.resolve("networked").unwrap());
-        assert_eq!(p.sysfil.resolve("windows-networked").unwrap(), union);
+        // The class plus the sockets part of `networked`, nothing else: asking
+        // for the network buys no way to make a process and no module queries.
+        let wn = p.sysfil.resolve("windows-networked").unwrap();
+        assert_eq!(wn.syscalls, p.sysfil.resolve("windows").unwrap().syscalls, "the same system calls as windows");
+        // Named as a class of its own, the sockets part allows no system call at all.
+        assert_eq!(p.sysfil.resolve("networked-sockets").unwrap().syscalls.as_deref(), Some(""));
+        let calls = |f: &SysfilParams| f.syscalls.clone().unwrap_or_default();
+        let has = |f: &SysfilParams, c: &str| calls(f).split(',').any(|x| x == c);
+        for c in ["pdfork", "setsid", "fork", "rfork", "vfork", "modfind", "kldstat"] {
+            assert!(!has(&wn, c), "windows-networked must not have {c}");
+        }
+        assert!(has(&p.sysfil.resolve("networked").unwrap(), "pdfork"), "networked itself is unchanged");
+        let wsn = p.sysfil.resolve("windows-spawn-networked").unwrap();
+        assert!(has(&wsn, "fork") && !has(&wsn, "pdfork") && !has(&wsn, "modfind"));
+        assert!(wn.families.as_deref().unwrap_or("").split(',').any(|x| x == "inet"));
     }
 
     /// A row whose name is no sysfil profile refuses the whole policy.

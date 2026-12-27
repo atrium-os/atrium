@@ -21,7 +21,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 24
+gate_begin peregrinus-spawn 25
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${WINSOCK:?winsock.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -45,6 +45,7 @@ hog:256:hog 1024
 heap:256:heap 1024
 big:8192:echo
 net:512+loopback:run winsock.exe
+netfull:512+full:run winsock.exe
 nonet:512:run winsock.exe
 plain:-:run winspawn.exe sleep 10"
 
@@ -157,8 +158,8 @@ install() {
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$IDP$1\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$IDP$1\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
 }
-for n in raw line home sleep wait many leave hog heap big net nonet plain; do install $n; done
-check "all thirteen installed by the package daemon" 13 "$(grep -c '"answer":"done"' "$W/install.log")"
+for n in raw line home sleep wait many leave hog heap big net netfull nonet plain; do install $n; done
+check "all fourteen installed by the package daemon" 14 "$(grep -c '"answer":"done"' "$W/install.log")"
 M=$(got "cat $P/app-raw/atrium.toml"); MP=$(got "cat $P/app-plain/atrium.toml")
 check "the manifest asks for the windows-spawn class with a memory limit; the plain one for windows with none" "1 1 1 0" \
     "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "512M"') $(has "$MP" '^syscalls = "windows"$') $(has "$MP" 'resources')"
@@ -180,7 +181,7 @@ R=$(got "mv /etc/atrium/developer-mode /etc/atrium/developer-mode.pgsp 2>/dev/nu
   mv /etc/atrium/developer-mode.pgsp /etc/atrium/developer-mode 2>/dev/null; id -u pgperson | sed 's/^/uid=/'")
 check "a person who is not root cannot skip the question with --no-prompt: refused by the daemon, nothing runs" "1 1 0 0 0" \
     "$(has "$R" '^uid=1977$') $(has "$R" 'no-prompt needs developer mode') $(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:')"
-for n in raw line home sleep wait many leave hog heap big net nonet plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
+for n in raw line home sleep wait many leave hog heap big net netfull nonet plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
 
 R=$(launch raw)
 check "a started program runs, and its own system call instruction is trapped there too" "1 1 1 1" \
@@ -301,6 +302,15 @@ R=$(launch net 180); MN=$(got "cat $P/app-net/atrium.toml")
 echo "    sockets test with the loopback grant: $(printf '%s\n' "$R" | grep -c '^ok ') ok, $(printf '%s\n' "$R" | grep -c '^FAIL') failed; $(printf '%s\n' "$R" | grep '^spawn: child exit')"
 check "a Windows app granted the loopback network passes the sockets test" "1 1 1 1 1" \
     "$(has "$MN" '^syscalls = "windows-spawn"$') $(has "$MN" '^network = "loopback"$') $(has "$R" '^all ok$') $(has "$R" '^spawn: child exit 0$') $(has "$R" '^rc=0$')"
+
+# The same with network = "full": a routed jail (its own stack, an address, pf between it and
+# the host). The program still talks to itself over loopback; what this adds is that the
+# jail's network is set up under the Windows variant's filter, which has the sockets part of
+# `networked` and none of its process or module calls.
+R=$(launch netfull 180)
+echo "    sockets test with the full grant: $(printf '%s\n' "$R" | grep -c '^ok ') ok, $(printf '%s\n' "$R" | grep -c '^FAIL') failed; $(printf '%s\n' "$R" | grep '^spawn: child exit'); $(got "grep -c 'netfull' /var/log/atrium/jaild.log") jaild log lines"
+check "a Windows app granted the full network runs in a routed jail and passes the sockets test" "1 1 1" \
+    "$(has "$R" '^all ok$') $(has "$R" '^spawn: child exit 0$') $(has "$R" '^rc=0$')"
 
 D=$(got "dmesg | grep 'sysfil:.*denied'")
 check "none of the launches so far had a call refused by the filter" 0 "$(printf '%s' "$D" | grep -c denied)"
