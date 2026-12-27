@@ -5674,10 +5674,40 @@ Review of 2de36fe (no High). Asked for and built:
     is not written under a hypervisor, which may refuse it with a
     fault that would stop the boot, nor on a processor before
     family 10h, which has none. The reviewer asked for an access
-    that survives the fault; the kernel has none, and I chose not
+    that survives the fault; the kernel had none, and I chose not
     to write where a fault can come over building one for this
-    single use. It costs nothing in safety (the other way is in
-    order on any processor) and a few cycles a reading there.
+    single use.
+    **That access, built (2026-12-27, not reviewed).** Two more
+    instructions whose general protection fault the kernel goes
+    on from, beside the load of extended registers: a `RDMSR` and
+    a `WRMSR` in assembly routines of their own
+    (`columen_register_read`, `columen_register_write`; the
+    architecture crate's `Core::msr_if_there` and
+    `set_msr_if_taken`), each known to the trap code by its
+    address (`trap::Places::registers`) and sent on to one place
+    where the routine answers "refused"; a refused read stores
+    nothing. The trap code looks for them before it asks which
+    core's stack the entry is on, and only for the kernel's code
+    segment, so the boot core may ask once its own tables are
+    loaded and before it is on its own stack; the boot's question
+    about the fences moved to after that load for it. `fence` now
+    asks the register on any AMD or Hygon processor that does not
+    say its fences order, under a hypervisor too: a refused read
+    or write, or a write that does not hold, is the other way of
+    reading. Checks: host tests
+    `a_refused_register_goes_on_where_the_access_says_so` (every
+    other vector there, a byte off, the place gone on to and
+    another segment all stop) and the fences' test with a
+    register that refuses the read or the write; every test
+    image reads and writes a register no processor has
+    (0x8000_0000) and reads one every processor has, and says
+    `COLUMEN-TEST refused-register ok` (smoke: 257 checks on the
+    software machine, 251 under KVM, with the line that says what
+    a look at the counter's adjustment costs, C-T-17). Weak points: the write
+    routine writes whatever it is given, so its callers answer
+    for the register as `set_msr`'s do; a hypervisor that
+    ignores unknown registers instead of refusing them would
+    fail the test line, not the kernel.
     The exchanges are adaptive (the reviewer's answer to my
     question): they go on until they place the difference within
     half the bound or show a step past it, 64 at most, and the
