@@ -106,11 +106,49 @@ impl RenderPassBuilder {
                 }
             }
             self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+            self.gfx10_wait_cb_db_flush();
             self.g.0.acquire_all();
         } else {
             self.g.0.acquire_l1();
         }
         Ok(self)
+    }
+
+    /// The dword at `va` (4-byte aligned, GPU-writable, the builder's
+    /// alone while its IB runs) that the CP writes and polls at each pass
+    /// end and attachment barrier to wait for the CB and DB flush
+    /// ([`Self::gfx10_wait_cb_db_flush`]). Without it no wait is emitted.
+    pub fn set_gfx10_flush_wait_va(&mut self, va: Option<u64>) -> Result<&mut Self, &'static str> {
+        if va.is_some_and(|v| v & 3 != 0) {
+            return Err("the GFX10.3 flush-wait dword must be 4-byte aligned");
+        }
+        self.gfx10_flush_wait_va = va;
+        Ok(self)
+    }
+
+    /// GFX10.3: wait until the CB and DB caches are written back. The
+    /// `EVENT_WRITE` flushes do not wait, `PS_PARTIAL_FLUSH` waits only for
+    /// the pixel shaders, and `ACQUIRE_MEM` does not wait for the flushes,
+    /// so depth a draw writes after its pixel shader (late Z: a shader that
+    /// discards) could still be in the DB when the next pass samples it.
+    /// As radv's `gfx10_cs_emit_cache_flush`: the flush as an end-of-pipe
+    /// event (`CACHE_FLUSH_AND_INV_TS_EVENT` in `RELEASE_MEM`) that writes
+    /// 1 to the dword, and `WAIT_REG_MEM` for it. The dword is set to 0
+    /// first (`WRITE_DATA`, write-confirmed), so no earlier pass's 1
+    /// satisfies the wait. GFX12 is unchanged.
+    pub(crate) fn gfx10_wait_cb_db_flush(&mut self) {
+        let Some(va) = self.gfx10_flush_wait_va.filter(|_| self.gfx10) else { return };
+        let (lo, hi) = (va as u32, (va >> 32) as u32);
+        const DST_SEL_MEM: u32 = 5 << 8;
+        const WR_CONFIRM: u32 = 1 << 20;
+        self.g.packet(op::WRITE_DATA, &[DST_SEL_MEM | WR_CONFIRM, lo, hi, 0]);
+        const CACHE_FLUSH_AND_INV_TS_EVENT: u32 = 0x14;
+        const EVENT_INDEX_EOP: u32 = 5 << 8;
+        const DATA_SEL_32: u32 = 1 << 29;
+        self.g.packet(op::RELEASE_MEM, &[CACHE_FLUSH_AND_INV_TS_EVENT | EVENT_INDEX_EOP, DATA_SEL_32, lo, hi, 1, 0, 0]);
+        const FUNC_EQ: u32 = 3;
+        const MEM_SPACE: u32 = 1 << 4;
+        self.g.packet(op::WAIT_REG_MEM, &[FUNC_EQ | MEM_SPACE, lo, hi, 1, 0xffff_ffff, 4]);
     }
 
     /// Whether this builder emits GFX10.3 state.
@@ -1597,5 +1635,100 @@ mod tests {
         assert_eq!(blend_factor10(BlendFactor::SrcAlphaSaturate), 10);
         assert_eq!(blend_factor10(BlendFactor::ConstantColor), 13);
         assert_eq!(blend_factor10(BlendFactor::OneMinusConstantAlpha), 20);
+    }
+
+    /// Where a wait for the CB and DB flush sits in `dw`: WRITE_DATA 0,
+    /// RELEASE_MEM CACHE_FLUSH_AND_INV_TS_EVENT writing 1, WAIT_REG_MEM == 1,
+    /// all at `va`, then ACQUIRE_MEM. The opcode indexes of each found.
+    fn flush_waits(dw: &[u32], va: u64) -> Vec<usize> {
+        let (_, ops) = decode(dw);
+        let mut bodies = vec![];
+        let mut i = 0;
+        while i < dw.len() {
+            let n = ((dw[i] >> 16) & 0x3fff) as usize + 1;
+            bodies.push(dw[i + 1..i + 1 + n].to_vec());
+            i += 1 + n;
+        }
+        let (lo, hi) = (va as u32, (va >> 32) as u32);
+        (0..ops.len().saturating_sub(3))
+            .filter(|&k| {
+                ops[k] == op::WRITE_DATA
+                    && bodies[k] == [5 << 8 | 1 << 20, lo, hi, 0]
+                    && ops[k + 1] == op::RELEASE_MEM
+                    && bodies[k + 1] == [0x14 | 5 << 8, 1 << 29, lo, hi, 1, 0, 0]
+                    && ops[k + 2] == op::WAIT_REG_MEM
+                    && bodies[k + 2] == [3 | 1 << 4, lo, hi, 1, 0xffff_ffff, 4]
+                    && ops[k + 3] == op::ACQUIRE_MEM
+            })
+            .collect()
+    }
+
+    fn depth_pass() -> RenderPassDesc {
+        let mut p = pass(8, 8);
+        p.depth_stencil = Some(DepthStencilAttachment { z_read_va: 0x40_0000, z_write_va: 0x40_0000, width: 8, height: 8, ..DepthStencilAttachment::default() });
+        p
+    }
+
+    /// The CB and DB flush at a pass end, and at a barrier from the
+    /// attachments, is waited for on GFX10.3 before the caches are
+    /// invalidated (late-Z depth from a shader that discards is written
+    /// after its pixel shader, past what PS_PARTIAL_FLUSH waits for).
+    /// Without the dword, and on GFX12, the stream is as before.
+    #[test]
+    fn gfx10_pass_end_waits_for_the_cb_and_db_flush() {
+        const VA: u64 = 0x80_0000;
+        let build = |gfx10: bool, va: Option<u64>, barrier: bool| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(gfx10);
+            b.set_gfx10_flush_wait_va(va).unwrap();
+            b.begin_render_pass(&depth_pass()).unwrap();
+            if barrier {
+                b.gfx10_in_pass_barrier(true).unwrap();
+            }
+            b.end_render_pass().unwrap();
+            b.into_dwords().unwrap()
+        };
+        assert_eq!(flush_waits(&build(true, Some(VA), false), VA).len(), 1, "pass end");
+        assert_eq!(flush_waits(&build(true, Some(VA), true), VA).len(), 2, "barrier and pass end");
+        // The wait follows the DB flush events (42, 22), not the other way.
+        let dw = build(true, Some(VA), false);
+        let (_, ops) = decode(&dw);
+        let k = flush_waits(&dw, VA)[0];
+        assert!(ops[..k].iter().filter(|o| **o == op::EVENT_WRITE).count() >= 3, "after PS_PARTIAL_FLUSH, DB and CB flushes");
+        assert_eq!(build(true, None, true), {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            b.begin_render_pass(&depth_pass()).unwrap();
+            b.gfx10_in_pass_barrier(true).unwrap();
+            b.end_render_pass().unwrap();
+            b.into_dwords().unwrap()
+        }, "no dword, no wait");
+        assert!(flush_waits(&build(true, None, true), VA).is_empty());
+        let mut g12 = RenderPassBuilder::new();
+        g12.set_gfx10_flush_wait_va(Some(VA)).unwrap();
+        g12.begin_render_pass(&depth_pass()).unwrap();
+        g12.end_render_pass().unwrap();
+        let mut g12b = RenderPassBuilder::new();
+        g12b.begin_render_pass(&depth_pass()).unwrap();
+        g12b.end_render_pass().unwrap();
+        assert_eq!(g12.into_dwords().unwrap(), g12b.into_dwords().unwrap(), "GFX12 unchanged");
+        let mut b = RenderPassBuilder::new();
+        assert!(b.set_gfx10_flush_wait_va(Some(VA + 2)).is_err(), "unaligned");
+    }
+
+    /// An HTILE fill waits for the DB's lines (HTILE's among them) to land
+    /// before the CP overwrites HTILE.
+    #[test]
+    fn gfx10_htile_fill_waits_for_the_db_flush() {
+        const VA: u64 = 0x80_0000;
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.set_gfx10_flush_wait_va(Some(VA)).unwrap();
+        b.htile_fill(0x10_0000, 16384, 0).unwrap();
+        let dw = b.into_dwords().unwrap();
+        let (_, ops) = decode(&dw);
+        let w = ops.iter().position(|o| *o == op::WAIT_REG_MEM).expect("a wait");
+        let fill = ops.iter().position(|o| *o == op::DMA_DATA).expect("the fill");
+        assert!(w < fill, "the wait comes before the fill");
     }
 }

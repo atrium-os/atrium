@@ -1725,6 +1725,9 @@ pub struct RenderPassBuilder {
     next_depth_htile: Option<DepthHtile>,
     /// The bound depth target has HTILE: its metadata is flushed with it.
     depth_htile_bound: bool,
+    /// GFX10.3: a dword the CP may write and poll, for waiting until the
+    /// CB and DB flush at a pass end has landed ([`Self::set_gfx10_flush_wait_va`]).
+    gfx10_flush_wait_va: Option<u64>,
 }
 
 /// A depth target's HTILE for the next GFX10.3 render pass
@@ -1801,6 +1804,7 @@ impl RenderPassBuilder {
             gfx10_stencil: [[0; 3]; 2],
             next_depth_htile: None,
             depth_htile_bound: false,
+            gfx10_flush_wait_va: None,
         }
     }
 
@@ -3776,6 +3780,8 @@ impl RenderPassBuilder {
         self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
         self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
         self.g.packet(op::EVENT_WRITE, &[FLUSH_AND_INV_DB_META]);
+        // The DB's lines, HTILE's among them, land before the fill does.
+        self.gfx10_wait_cb_db_flush();
         self.g.0.dma_fill(htile_va, bytes, word);
         self.g.0.acquire_all();
         Ok(self)
@@ -3960,6 +3966,7 @@ impl RenderPassBuilder {
             self.deferred_db_flush = false;
         }
         self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+        self.gfx10_wait_cb_db_flush();
         self.g.0.acquire_all();
         self.deferred_flush_pending = false;
         Ok(self)

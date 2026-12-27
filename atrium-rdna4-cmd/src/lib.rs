@@ -60,6 +60,10 @@ pub mod op {
     pub const EVENT_WRITE: u32 = 0x46;
     /// End-of-pipe event with a memory write.
     pub const RELEASE_MEM: u32 = 0x49;
+    /// The CP writes dwords to memory or a register.
+    pub const WRITE_DATA: u32 = 0x37;
+    /// The CP waits until a register or memory dword compares true.
+    pub const WAIT_REG_MEM: u32 = 0x3c;
     /// CP DMA copy or constant fill.
     pub const DMA_DATA: u32 = 0x50;
     /// Wait for and invalidate / write back caches.

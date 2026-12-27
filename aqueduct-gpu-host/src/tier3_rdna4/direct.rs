@@ -1183,8 +1183,9 @@ mod hw {
         })
     }
 
-    fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
+    fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool, flush_wait_va: Option<u64>) -> Result<(), String> {
         b.set_gfx10(target::is_gfx10());
+        b.set_gfx10_flush_wait_va(flush_wait_va).map_err(|e| e.to_string())?;
         b.set_gfx10_binning(target::is_gfx10() && rdna2_binning_enabled());
         if target::is_gfx10() {
             let (over, late) = rdna2_db_tests();
@@ -1217,6 +1218,7 @@ mod hw {
         if let Some(ov) = gfx_db_override() {
             b.set_depth_render_override(ov);
         }
+        Ok(())
     }
 
     fn ring_shared_flush_enabled() -> bool {
@@ -1719,6 +1721,9 @@ mod hw {
         fast_clear_pipeline: Option<FastClearPipeline>,
         fast_clear_mrt_pipelines: HashMap<(usize, u8, u8), FastClearPipeline>,
         fast_clear_push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        /// GFX10.3: the dword the CP writes and polls to wait for a pass
+        /// end's CB and DB flush (`set_gfx10_flush_wait_va`).
+        flush_wait_bo: Option<Bo<'static>>,
         fast_clear_slot: usize,
         tile_scratch_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         rings_bo: Option<(Bo<'static>, u64)>,
@@ -1770,6 +1775,7 @@ mod hw {
             self.fast_clear_pipeline = None;
             self.fast_clear_mrt_pipelines.clear();
             self.fast_clear_push_bo = None;
+            self.flush_wait_bo = None;
             self.tile_scratch_bo = None;
             self.rings_bo = None;
             self.scratch_bo = None;
@@ -2136,6 +2142,21 @@ mod hw {
                 bo.write(0, &bytes)
                     .map_err(|e| format!("cmd_bo write failed: {e}"))
             }
+        }
+
+        /// GFX10.3: the flush-wait dword's VA (made on first use); `None`
+        /// on GFX12, which needs none.
+        fn gfx10_flush_wait_va(&mut self) -> Result<Option<u64>, String> {
+            if !target::is_gfx10() {
+                return Ok(None);
+            }
+            if self.flush_wait_bo.is_none() {
+                let bo = self.vm.alloc(4096, BO_VRAM).map_err(|e| format!("flush-wait dword alloc failed: {e}"))?;
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.flush_wait_bo = Some(bo_static);
+            }
+            Ok(self.flush_wait_bo.as_ref().map(|b| b.gpu_va()))
         }
 
         fn ensure_fast_clear_push_bo(&mut self) -> Result<u64, String> {
@@ -5336,6 +5357,7 @@ mod hw {
                 fast_clear_pipeline: None,
                 fast_clear_mrt_pipelines: HashMap::new(),
                 fast_clear_push_bo: None,
+                flush_wait_bo: None,
                 fast_clear_slot: 0,
                 tile_scratch_bo: None,
                 rings_bo: None,
@@ -5785,8 +5807,9 @@ mod hw {
             if rp.rp_builder.is_none()
                 && ((need_any_clear && !fast_clear) || !rp.leading_timestamps.is_empty())
             {
+                let fw = st.gfx10_flush_wait_va()?;
                 let mut builder = RenderPassBuilder::new();
-                configure_rp_builder(&mut builder, gfx_binning_for_pass(active_colors, false));
+                configure_rp_builder(&mut builder, gfx_binning_for_pass(active_colors, false), fw)?;
                 rp.rp_builder = Some(builder);
             }
             if !rp.leading_timestamps.is_empty() && gfx_hoist_preamble_enabled() {
@@ -6007,8 +6030,9 @@ mod hw {
                                     blob.dw = b.into_dwords().map_err(|e| format!("pre-clear flush: {e}"))?;
                                     blob.pad(8);
                                     st.submit_ib(&blob.dw, ENGINE_GFX, true)?;
+                                    let fw = st.gfx10_flush_wait_va()?;
                                     let mut nb = RenderPassBuilder::new();
-                                    configure_rp_builder(&mut nb, gfx_binning_for_pass(active_colors, false));
+                                    configure_rp_builder(&mut nb, gfx_binning_for_pass(active_colors, false), fw)?;
                                     rp.rp_builder = Some(nb);
                                 }
                                 Self::htile_db_clear(st, did, (cx, cy, cw, ch), rp.depth_clear)?;
@@ -6118,8 +6142,9 @@ mod hw {
                     let overlap_fc = comp_fastclear_overlap_enabled()
                         && !*comp_wrote_image
                         && will_fast_clear;
+                    let fw = st.gfx10_flush_wait_va()?;
                     let mut builder = RenderPassBuilder::new();
-                    configure_rp_builder(&mut builder, binning);
+                    configure_rp_builder(&mut builder, binning, fw)?;
                     if gfx_hoist_preamble_enabled() {
                         let rings_va = st.ensure_rings_bo()?;
                         builder
@@ -6343,8 +6368,9 @@ mod hw {
                 };
 
                 let binning = gfx_binning_for_pass(active_colors, inlined_compute);
+                let fw = st.gfx10_flush_wait_va()?;
                 let builder = rp.rp_builder.get_or_insert_with(RenderPassBuilder::new);
-                configure_rp_builder(builder, binning);
+                configure_rp_builder(builder, binning, fw)?;
                 if !rp.leading_timestamps.is_empty() && gfx_hoist_preamble_enabled() {
                     builder
                         .emit_preamble_and_rings(rings_va)
@@ -6696,8 +6722,9 @@ mod hw {
             state.depth_stencil.depth_test_enable = true;
             state.depth_stencil.depth_write_enable = true;
             state.depth_stencil.depth_compare_op = CompareOp::Always;
+            let fw = st.gfx10_flush_wait_va()?;
             let mut b = RenderPassBuilder::new();
-            configure_rp_builder(&mut b, gfx_binning_for_pass(0, false));
+            configure_rp_builder(&mut b, gfx_binning_for_pass(0, false), fw)?;
             b.set_depth_htile(Some(htile)).map_err(|e| format!("HTILE clear: {e}"))?;
             b.begin_render_pass(&RenderPassDesc {
                 rings_va,
