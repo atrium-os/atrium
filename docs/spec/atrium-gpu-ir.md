@@ -126,6 +126,10 @@ faster form).
    staying; every arm that stays must reach the block where they meet; no
    block before it is reached from two arms. Arms that meet in two separate
    groups are refused.
+   The backstop for a merge `merge_of_staying` misses is `block_body`: it
+   refuses any block emitted twice in the function unless it is in `dup_ok`.
+   Its `translated` set must stay one set for the whole function, never one
+   per region, or a missed merge would compile wrong instead of failing.
 4. **Structurisation check.** If the CFG does not fit the region tree, fail
    loudly with the SPIR-V offset. No structuriser rewrites in V1: Slang's
    output is structured.

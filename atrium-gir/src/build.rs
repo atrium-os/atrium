@@ -2928,6 +2928,8 @@ impl<'a> Builder<'a> {
     // ── Structurisation ─────────────────────────────────────────
 
     fn block_body(&mut self, r: &mut Region, b: B) -> Result<(), BuildError> {
+        // One set for the whole function: this is what catches a merge that
+        // `merge_of_staying` did not find.
         if !self.translated.insert(b) && !self.dup_ok.contains(&b) {
             return unsup(format!("block {b:?} reached on two structured paths (unstructured control flow)"));
         }
