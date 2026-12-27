@@ -14,7 +14,7 @@
 use columen_abi::arguments::{self, NO_SLOT};
 use columen_abi::{
     Access, Error as Refusal, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer,
-    Trap, CAPS_KEPT, FAULT_REPORT, FOREVER, NOTIFIED, REPLIED,
+    Trap, ANSWER_LOST, CAPS_KEPT, FAULT_REPORT, FOREVER, NOTIFIED, REPLIED,
 };
 use columen_rt::buffer::{Buffer, WORDS};
 use columen_rt::cap::{self, Arg, Cap, Handler, Kernel, Ticket, OFFERED};
@@ -612,6 +612,8 @@ fn a_receive_is_a_message_bits_a_fault_or_an_error() {
         answer(22 | REPLIED, 0, 0, [0; 6]),
         answer(CAPS_KEPT | REPLIED, 0xb3, header, [0; 6]),
         answer(19 | REPLIED | CAPS_KEPT, 0, 0, [0; 6]),
+        answer(ANSWER_LOST, 0xb4, header, [0; 6]),
+        answer(19 | ANSWER_LOST, 0, 0, [0; 6]),
         answer(0, 0, odd, [0; 6]),
         answer(0, 0, NOTIFIED | 5, [0; 6]),
         answer(
@@ -620,7 +622,7 @@ fn a_receive_is_a_message_bits_a_fault_or_an_error() {
             MessageInfo::new(1, 4, 0).unwrap().raw() | FAULT_REPORT,
             [0; 6],
         ),
-        answer(1 << 34, 0, header, [0; 6]),
+        answer(1 << 35, 0, header, [0; 6]),
         answer(0, 0, NOTIFIED | FAULT_REPORT, [0; 6]),
     ]);
     let k = Kernel::new(&gate);
@@ -663,16 +665,24 @@ fn a_receive_is_a_message_bits_a_fault_or_an_error() {
     assert_eq!(got.heard, Err(Error::Kernel(Refusal::TimedOut)));
     assert!(got.replied && got.caps_kept);
 
+    // An answer that found nobody: with a message, and an error.
+    let got = hear();
+    assert!(matches!(got.heard, Ok(Heard::Message(m)) if m.badge == 0xb4));
+    assert!(got.answer_lost && !got.replied && !got.caps_kept);
+    let got = hear();
+    assert_eq!(got.heard, Err(Error::Kernel(Refusal::TimedOut)));
+    assert!(got.answer_lost && !got.replied && !got.caps_kept);
+
     // Headers and status words no kernel writes are said, not read.
     assert_eq!(hear().heard, Err(Error::BadAnswer(odd)));
     assert_eq!(hear().heard, Err(Error::BadAnswer(NOTIFIED | 5)));
     assert!(matches!(hear().heard, Err(Error::BadAnswer(_))));
     let got = hear();
-    assert_eq!(got.heard, Err(Error::Unknown(1 << 34)));
+    assert_eq!(got.heard, Err(Error::Unknown(1 << 35)));
     assert!(!got.replied && !got.caps_kept);
     // Beside a mark that is unknown, the gift is still said.
     let odd = Recorder::answering(vec![answer(
-        (1 << 34) | CAPS_KEPT | REPLIED,
+        (1 << 35) | CAPS_KEPT | REPLIED,
         0,
         header,
         [0; 6],
@@ -689,14 +699,19 @@ fn a_receive_is_a_message_bits_a_fault_or_an_error() {
 fn an_answer_given_alone_says_what_became_of_it() {
     let quiet = u64::from(Refusal::NotReady.raw());
     let refused = u64::from(Refusal::BadArgument.raw());
+    let timeless = u64::from(Refusal::NotConfigured.raw());
     let header = MessageInfo::new(1, 0, 0).unwrap().raw();
     let gate = Recorder::answering(vec![
         answer(0, 0, 0, [0; 6]),
         answer(quiet | REPLIED, 0, 0, [0; 6]),
         answer(quiet | REPLIED | CAPS_KEPT, 0, 0, [0; 6]),
-        answer(quiet, 0, 0, [0; 6]),
+        answer(quiet | ANSWER_LOST, 0, 0, [0; 6]),
+        answer(timeless | REPLIED, 0, 0, [0; 6]),
+        answer(timeless | REPLIED | CAPS_KEPT, 0, 0, [0; 6]),
+        answer(timeless | ANSWER_LOST, 0, 0, [0; 6]),
+        answer(timeless, 0, 0, [0; 6]),
         answer(refused, 0, 0, [0; 6]),
-        answer(refused | REPLIED, 0, 0, [0; 6]),
+        answer(quiet | REPLIED | 1 << 63, 0, 0, [0; 6]),
         answer(0, 7, header, [0; 6]),
     ]);
     let k = Kernel::new(&gate);
@@ -722,9 +737,16 @@ fn an_answer_given_alone_says_what_became_of_it() {
     assert_eq!(first.timeout, columen_abi::NO_WAIT);
     assert_eq!(give(&k, &[]), Ok(HandedOver::Kept));
     assert_eq!(give(&k, &[]), Ok(HandedOver::Nobody));
+    // A server on its caller's time has none for the receive: the
+    // answer went all the same, or not, as the kernel says.
+    assert_eq!(give(&k, &[]), Ok(HandedOver::Whole));
+    assert_eq!(give(&k, &[]), Ok(HandedOver::Kept));
+    assert_eq!(give(&k, &[]), Ok(HandedOver::Nobody));
+    // It says nothing of the answer: that was not given.
+    assert_eq!(give(&k, &[]), Err(Error::Kernel(Refusal::NotConfigured)));
     assert_eq!(give(&k, &[]), Err(Error::Kernel(Refusal::BadArgument)));
-    // An end no receive there has: not taken for an outcome.
-    assert_eq!(give(&k, &[]), Err(Error::Kernel(Refusal::BadArgument)));
+    // Beside a mark nobody knows, nothing is taken for an outcome.
+    assert!(matches!(give(&k, &[]), Err(Error::Unknown(_))));
     assert!(matches!(give(&k, &[]), Err(Error::BadAnswer(_))));
     // Without a buffer nothing is sent.
     let made = gate.made.borrow().len();

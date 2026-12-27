@@ -10,7 +10,7 @@ use crate::layout::{
 };
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
-use crate::wait::{Message, MESSAGE_WORDS};
+use crate::wait::{Answered, Message, MESSAGE_WORDS};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
 
 fn get<M: Mem>(m: &M, h: Header, n: u64) -> Result<u64, Fault> {
@@ -1474,22 +1474,33 @@ impl Header {
         }
     }
 
-    /// Thread: whether the answer of its last `ReplyRecv` went
-    /// without what it carried and it has yet to be told
-    /// ([`columen_abi::CAPS_KEPT`]). The hardware layer says it with
-    /// the answer it delivers.
+    /// Thread: how the answer of its last `ReplyRecv` went, where it
+    /// has yet to be told: `Whole` is nothing to tell. The hardware
+    /// layer says it with the answer it delivers
+    /// ([`Answered::marks`]).
     ///
     /// # Errors
-    /// `Corrupt` if the object is not a thread; `NoMemory`.
-    pub fn kept<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+    /// `Corrupt` if the object is not a thread or says none of them;
+    /// `NoMemory`.
+    pub fn untold<M: Mem>(self, m: &M) -> Result<Answered, Fault> {
         let word = m.load(self.thread_word(m, thread::FAULTS)?)?;
-        Ok(thread::KEPT.get(word) != 0)
+        match thread::UNTOLD.get(word) {
+            0 => Ok(Answered::Whole),
+            1 => Ok(Answered::WithoutCapabilities),
+            2 => Ok(Answered::Nobody),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
     }
 
-    pub(crate) fn set_kept<M: Mem>(self, m: &mut M, kept: bool) -> Result<(), Fault> {
+    pub(crate) fn set_untold<M: Mem>(self, m: &mut M, answered: Answered) -> Result<(), Fault> {
         let at = self.thread_word(m, thread::FAULTS)?;
-        let word = thread::KEPT
-            .set(m.load(at)?, u64::from(kept))
+        let said = match answered {
+            Answered::Whole => 0,
+            Answered::WithoutCapabilities => 1,
+            Answered::Nobody => 2,
+        };
+        let word = thread::UNTOLD
+            .set(m.load(at)?, said)
             .ok_or(Fault::Corrupt(self.at()))?;
         m.store(at, word)
     }

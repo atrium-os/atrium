@@ -503,7 +503,7 @@ fn the_specs_prose_names_only_what_exists() {
         known.insert(format!("{}.{}", m.object().name(), m.name()));
     }
     // The crate's own types, and the flag of a status word.
-    let _: u64 = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
+    let _: u64 = columen_abi::REPLIED | columen_abi::CAPS_KEPT | columen_abi::ANSWER_LOST;
     let _ = columen_abi::Transfer::Give;
     for item in [
         "SlotAddr",
@@ -511,6 +511,7 @@ fn the_specs_prose_names_only_what_exists() {
         "MessageInfo",
         "REPLIED",
         "CAPS_KEPT",
+        "ANSWER_LOST",
         "Transfer",
     ] {
         known.insert(item.into());

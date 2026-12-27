@@ -18,6 +18,7 @@
 //!   core's queue.
 
 use crate::state::{Error, Kind, ObjId, SlotRef, State};
+use crate::wait::Answered;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The same state, keeping the queues of ready threads from now
@@ -226,7 +227,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // What it had yet to be told of an answer it made goes with
         // this one.
         if answer.is_some() {
-            t.kept = false;
+            t.untold = Answered::Whole;
         }
         Ok(answer)
     }

@@ -21,8 +21,8 @@ use columen_abi::{
     Transfer, Trap, FAULT_REPORT,
 };
 use columen_core::{
-    Accept, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach, SlotName,
-    Stop, Trapped,
+    Accept, Answered, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach,
+    SlotName, Stop, Trapped,
 };
 use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
@@ -268,13 +268,10 @@ pub struct Pending {
     /// The call was `Yield`: the thread gives up the core once it
     /// has its answer.
     yields: bool,
-    /// The call was `ReplyRecv` and its answer was delivered: an
-    /// error after that is the receive half's.
-    replied: bool,
-    /// The answer of such a `ReplyRecv` went without what it carried
-    /// (the caller could not take it): the receive half was not
-    /// made, and the status says so ([`columen_abi::CAPS_KEPT`]).
-    kept: bool,
+    /// The call was `ReplyRecv`, its answer went as this says, and
+    /// its receive half ended here with an error, beside which the
+    /// status says it ([`Answered::marks`]).
+    answer: Option<Answered>,
     /// What the receive half of such a `ReplyRecv` was refused for.
     /// The call itself is not refused: the answer went, and what it
     /// took from threads on other cores is told to them like any
@@ -897,14 +894,15 @@ fn recv<M: Mem, H: Enters>(k: &mut Kernel<M>, hw: &mut H, r: &Registers) -> Resu
 /// receive at the endpoint with the same Reply object. An error of
 /// the first half has changed nothing, and but for `ReplyUsed` ends
 /// the trap. After an answer that went, it is out whatever the
-/// second half comes to, and the status says so
-/// ([`columen_abi::REPLIED`]).
+/// second half comes to. How it went is said beside how the receive
+/// ended ([`Answered::marks`]); `answer` has it where that is in
+/// this trap.
 #[inline(never)]
 fn reply_recv<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     r: &Registers,
-    (replied, kept): (&mut bool, &mut bool),
+    answer: &mut Option<Answered>,
     late: &mut Option<Error>,
 ) -> Result<Progress, Stop> {
     let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
@@ -925,21 +923,19 @@ fn reply_recv<M: Mem, H: Enters>(
     // the receive is made all the same, so a server whose
     // request died does not have to notice (C-L-6). Any
     // other error is the thread's own and refuses the whole.
-    match k.reply(reply, items, Some(message), Some(thread)) {
-        Ok(columen_core::Answered::Whole) => *replied = true,
-        // The caller could not take the answer as sent and
-        // was let go with the reason: what the answer named
-        // is the server's still. The receive is made all the
-        // same (a server on its caller's time has none now
-        // and must wait, C-L-6), and the server is told with
-        // how that receive ends (C-IPC-4, C-IPC-5).
-        Ok(columen_core::Answered::WithoutCapabilities) => {
-            *replied = true;
-            *kept = true;
-            k.say_kept(thread, true)?;
-        }
-        Err(Stop::Refused(Error::ReplyUsed)) => {}
+    let answered = match k.reply(reply, items, Some(message), Some(thread)) {
+        // Of a caller that could not take the answer as sent and
+        // was let go with the reason, what the answer named is the
+        // server's still. The receive is made all the same (a
+        // server on its caller's time has none now and must wait).
+        Ok(answered) => answered,
+        Err(Stop::Refused(Error::ReplyUsed)) => Answered::Nobody,
         Err(e) => return Err(e),
+    };
+    // Anything but an answer that went whole the server is told of
+    // with how that receive ends (C-IPC-4, C-IPC-5, C-IPC-8).
+    if answered != Answered::Whole {
+        k.tell_later(thread, answered)?;
     }
     let received = k.recv_until(
         thread,
@@ -948,23 +944,22 @@ fn reply_recv<M: Mem, H: Enters>(
         hw.steps(),
         register(r, TIMEOUT),
     );
+    // A receive that got as far as an answer or a wait says it with
+    // that answer; any other end says it in this trap's status.
+    if !matches!(received, Ok(Progress::Done)) {
+        *answer = Some(answered);
+        if answered != Answered::Whole {
+            k.tell_later(thread, Answered::Whole)?;
+        }
+    }
     // A receive refused after an answer that went does not
     // refuse the call: the answer may have taken lent time
     // from a thread that another core runs, and only after
     // a call that was made are the other cores told to stop
     // what they can no longer run. The status still says
     // what the receive was refused for (C-L-10).
-    // A receive that got as far as an answer or a wait says
-    // what was kept with that answer; any other end says it
-    // in this trap's status.
-    if *kept {
-        match received {
-            Ok(Progress::Done) => *kept = false,
-            _ => k.say_kept(thread, false)?,
-        }
-    }
     match received {
-        Err(Stop::Refused(e)) if *replied => {
+        Err(Stop::Refused(e)) if answered != Answered::Nobody => {
             *late = Some(e);
             Ok(Progress::Done)
         }
@@ -980,10 +975,10 @@ fn make<M: Mem, H: Enters>(
     hw: &mut H,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
-    (unknown, yields, (replied, kept), late): (
+    (unknown, yields, answer, late): (
         &mut Option<u64>,
         &mut bool,
-        (&mut bool, &mut bool),
+        &mut Option<Answered>,
         &mut Option<Error>,
     ),
     stands: impl FnOnce(&mut H, u16) -> bool,
@@ -1058,7 +1053,7 @@ fn make<M: Mem, H: Enters>(
         }
         Trap::Send => send(k, hw, r),
         Trap::Recv => recv(k, hw, r),
-        Trap::ReplyRecv => reply_recv(k, hw, r, (replied, kept), late),
+        Trap::ReplyRecv => reply_recv(k, hw, r, answer, late),
     }
 }
 
@@ -1169,8 +1164,7 @@ pub fn entered<M: Mem, H: Enters>(
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
     let mut judged = Trapped::Call;
-    let (mut unknown, mut yields, mut replied, mut late) = (None, false, false, None);
-    let mut kept = false;
+    let (mut unknown, mut yields, mut answered, mut late) = (None, false, None, None);
     let mut word = None;
     // Unsettled: the answer is written below while the registers of
     // the thread that called are still on the core, and only then
@@ -1183,12 +1177,7 @@ pub fn entered<M: Mem, H: Enters>(
                 hw,
                 &registers,
                 &mut other,
-                (
-                    &mut unknown,
-                    &mut yields,
-                    (&mut replied, &mut kept),
-                    &mut late,
-                ),
+                (&mut unknown, &mut yields, &mut answered, &mut late),
                 |hw: &mut H, group| hw.path_stands(group),
                 &mut word,
             ),
@@ -1205,8 +1194,7 @@ pub fn entered<M: Mem, H: Enters>(
         judged,
         unknown,
         yields,
-        replied,
-        kept,
+        answer: answered,
         late,
         word,
     };
@@ -1325,8 +1313,7 @@ fn answer<M: Mem, H: Enters>(
         judged,
         unknown,
         yields,
-        replied,
-        kept,
+        answer,
         late,
         word,
     } = pending;
@@ -1351,18 +1338,12 @@ fn answer<M: Mem, H: Enters>(
         Ok(Ran::Preempted) => u64::from(Error::Preempted.raw()),
         Err(error) => u64::from(error.raw()),
     };
-    // A `ReplyRecv` whose answer went out says so beside what its
-    // receive half was refused for.
-    let status = match (status, replied) {
-        (0, _) | (_, false) => status,
-        (_, true) => status | columen_abi::REPLIED,
-    };
-    // And one whose answer went without what it carried says that
-    // too, where its receive ended here with an error; a receive
-    // that waits or was answered says it with that answer.
-    let status = match (status, kept) {
-        (0, _) | (_, false) => status,
-        (_, true) => status | columen_abi::CAPS_KEPT,
+    // A `ReplyRecv` that got as far as its receive says how its
+    // answer went beside what that receive was refused for; a
+    // receive that waits or was answered says it with that answer.
+    let status = match (status, answer) {
+        (0, _) | (_, None) => status,
+        (_, Some(answered)) => status | answered.marks(),
     };
     // The answer goes where the thread's registers are: on the
     // core still, whether or not the thread still runs, since the

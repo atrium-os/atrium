@@ -636,6 +636,7 @@ never repeats, so an object made later in the same place is not the one named.
 | An interrupt handler's notification, and its device | Child capabilities in the handler's own slots. **Without either the handler is bound to nothing, for good**; its entry and vector are free. A notification that a long-lived handler signals does not come from memory that is lent |
 | A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
 | A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
+| Whoever took the caller a Reply object holds | Stamp, compared before the hint is written (§6.2d) |
 | A DMA domain with a device behind it | The device is attached to nothing and blocked |
 | A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
 
@@ -656,6 +657,15 @@ Each makes the link, takes the range back, checks that all of it can be handed
 out, and makes an object of the same kind in the same place. The two slot
 addresses are in the random walks of faults and of bound receivers. The set-aside
 zombie is in `columen/model/tests/park.rs`.
+
+That the table is whole is checked too: after every step of every walk the harness
+reads the kernel's memory word by word, and a word that has the address of the header
+of an object that is gone is a fault unless it is at one of the places that keep a
+stamp, listed there. A link added later that is neither cut nor stamped fails
+those tests. Outside it are names by slot address (the two above), and page tables,
+which name bodies and not headers and are walked entry by entry. A core keeps two such
+stamped names of its own, whose time it counts and whose it last ran on, and its last
+record's; they lead to nothing a cell can use.
 
 ### 3.5 Executable memory
 
@@ -2211,8 +2221,15 @@ several cores, and without timeouts or priorities).
   `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does
   not answer again. An answer that finds nobody, because the caller's call
   ended first, is not the server's error: the receive half is made all the
-  same and the status is the receive's, without the flag (review finding
-  C-L-6). A server's loop so needs no case for a caller that has gone.
+  same (review finding C-L-6). The server is told with `ANSWER_LOST` (bit
+  34), never beside `REPLIED`, in the status of whatever that receive answers
+  it with, as `CAPS_KEPT` below; every capability the answer named is in the
+  server's slot still. So after a `ReplyRecv` a status with none of the three
+  bits and no error says that the answer was delivered whole, and an error
+  with none of them is the reply half's, which changed nothing (as built
+  2026-12-27, review finding C-IPC-8: before, a receive that succeeded looked
+  the same after a delivered answer and after a lost one). A server for which
+  neither matters masks the bits off.
 - An answer the caller cannot take as it was sent (its capabilities, or words
   beyond the registers) lets the caller go with the reason (C-K4-1). The
   server is told with `CAPS_KEPT` (bit 33), always beside `REPLIED`: every
@@ -2228,8 +2245,9 @@ several cores, and without timeouts or priorities).
   server returned to user mode there would have none to run on, for good if
   it has no reserve (as built 2026-12-25, review finding C-IPC-5; the first
   build returned at once without the receive). The thread carries the flag
-  while it waits (one bit beside its fault count); the hardware layer reads
-  it where it hands the thread an answer.
+  while it waits (two bits beside its fault count say which of the two it has
+  yet to hear, or neither); the hardware layer reads it where it hands the
+  thread an answer.
 - Inside the kernel a `ReplyRecv` whose answer went is a call that was made,
   whatever its receive comes to (as built 2026-12-25, finding C-L-10): the
   answer may have taken lent time from a server that another core runs, and
@@ -2631,11 +2649,9 @@ rate.
   one request at a time needs only "not 0".
 - **`Reply.Lost`.** Needs the read right and answers one word: how many
   callers the Reply object held and let go without an answer. That is what
-  sizing a reserve needs. The review asked for a flag in the status of a
-  `ReplyRecv` whose answer found nobody; a count is built instead, because a
-  receive that succeeds answers 0 at once or is answered later by the
-  hardware layer when a caller comes, and neither has room for a flag
-  without changing what success looks like.
+  sizing a reserve needs. The status of the `ReplyRecv` itself says
+  `ANSWER_LOST` too (§6.1.2, since 2026-12-27); the count also has the callers
+  a server never tried to answer.
 - **Why a question and not a message.** It is authoritative and per request:
   it names the Reply object of the request and nobody can forge it. A timeout
   message (§6.2) needs an endpoint, a thread to hear it and a way to

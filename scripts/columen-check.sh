@@ -142,9 +142,9 @@ fi
 # crate, the two images and the first program), which must instead
 # refuse an unsafe block
 # without its reason and one that does two things.
-# The cells' two are the same, and are no part of the kernel's trusted
+# The cells' three are the same, and are no part of the kernel's trusted
 # base: a wrong line there harms the cell it runs in.
-CELLS_UNSAFE="cells/root cells/rt"
+CELLS_UNSAFE="cells/probe cells/root cells/rt"
 UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64 image/root-x86_64"
 : >"$WORK/lint.log"
 for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
@@ -158,6 +158,13 @@ for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
             done
             ;;
         *)
+            # A cell crate with no unsafe code forbids it itself: the
+            # cells' workspace has no lints to take.
+            case "$crate" in cells/*)
+                grep -q '^unsafe_code = "forbid"' "$toml" || echo "$crate: does not forbid unsafe code" >>"$WORK/lint.log"
+                continue
+                ;;
+            esac
             awk '/^\[lints\]/ { getline; if ($0 == "workspace = true") found = 1 } END { exit !found }' "$toml" \
                 || echo "$crate: does not take the workspace lints" >>"$WORK/lint.log"
             grep -nE 'unsafe_code|workspace *= *false' "$toml" >>"$WORK/lint.log" || true
@@ -168,7 +175,7 @@ if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
     bad "a crate is outside the safety lints"
 else
-    ok "every crate takes the safety lints; the four of the kernel and the two of the cells with unsafe code refuse an unsafe block without its reason"
+    ok "every crate takes the safety lints; the four of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -281,7 +288,7 @@ done
 everywhere=$(unsafe_in "$ROOT/columen")
 planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
 if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
-    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's four crates, $((total - kernels)) in the cells' two, none elsewhere)"
+    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's four crates, $((total - kernels)) in the cells' three, none elsewhere)"
 else
     [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
     bad "unsafe code differs from columen/TRUSTED.md (in the named crates $total, in all of columen $everywhere, planted $planted of 2)"

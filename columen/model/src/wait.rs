@@ -81,6 +81,10 @@ pub enum Answered {
     /// let go with the reason as its answer; the capabilities are
     /// where they were.
     WithoutCapabilities,
+    /// There was no caller. Never what a reply answers, which is
+    /// refused with `ReplyUsed`; it is what a `ReplyRecv` makes of
+    /// that refusal (review findings C-L-6, C-IPC-8).
+    Nobody,
 }
 
 /// What a thread is blocked in.

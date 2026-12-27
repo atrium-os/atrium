@@ -465,6 +465,17 @@ build refused. The layout file sets the page now and not the section.
 reserve's rule, the two sides of the five seconds, the rule that it calls nobody, the
 estimate against exact books, and the stop.
 
+**A fault the loader's first boots found** (2026-12-27, fixed). About one capability in four
+hundred that an answer handed over was taken back though its caller had received it: the
+manager took the chunk for its own again, and the caller lost it with the next `Retype`. The
+manager runs on its caller's time, and the answer gives that back. With nothing of its reserve
+left in that period, the kernel refuses the receive behind the answer with `NotConfigured` and
+not `NotReady`. `ipc::hand_over` took any error but `NotReady` for an answer that did not go.
+It goes now by what the kernel says of the answer alone (`REPLIED`, `CAPS_KEPT`,
+`ANSWER_LOST`), which it says beside every error of the receive. The boot has a check for it, 99
+in all: every chunk of the machine goes into one account, one call each, and the account has
+as many as were received. It failed on each of five boots before the fix.
+
 **Later, when something needs it** (Shankar asked about memory speed, 2026-12-27):
 
 - *Channels.* The memory controller spreads neighbouring addresses over the channels by
