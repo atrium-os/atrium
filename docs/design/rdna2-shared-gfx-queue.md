@@ -537,6 +537,17 @@ limit holds the others up for about 3 s a minute, since its fourth such event
 bans it for 60 s (kills within 0.9 s are one event). Until item 13 is in,
 closes that finish within their 1 s are outside it.
 
+**A hang that fills the cores.** A dispatch of hung waves can take every wave
+slot: in igpu-20261227T190257Z-gds, 128 waves (4096 lanes) of a refused GDS job
+started, of the 512 it asked for, and none ended. With owners at once
+(`excl` 0) everyone else would then wait for a slot until the kill at 4 s,
+whatever the waves hang on: a loop, a GDS access, anything that never returns.
+This is read from the lane count, not measured with a second account.
+`si_leftover gdshang` hangs one workgroup only, so it shows that the GDS block
+holds no one up, not this. With turns the turn's limit bounds it. A later limit
+of wave slots per account, for owners at once, must cover this case too, and
+its test is a full-size hang beside another account's job.
+
 ### 9.6 Steps and boots
 
 Each step is a branch the reviewer clears before it is built, and each boot
@@ -690,6 +701,9 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
   the job is killed as any endless one is, with no GPU reset. The test now
   leaves the last 256 bytes out, expects that kill when closed (`gds-refused`),
   and runs an ordinary job after it (`gds-next`).
+- `gdshang` (kenv `excl` 0): while a client's one-workgroup job hangs, first in
+  a loop, then on a refused GDS read, a third account's jobs on another queue
+  must take no longer than before.
 - not read back: `COMPUTE_TMPRING_SIZE` and `SPI_TMPRING_SIZE`. They are
   registers a client's own IB sets, and scratch is addressed in its own VM.
 
