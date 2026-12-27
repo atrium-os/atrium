@@ -397,3 +397,64 @@ with slice 3. So the order is:
 
 The root task then never hands memory to an ordinary cell itself, and §4.1's
 "for now" shrinks to starting the memory manager and the loader.
+
+## 10. The kernel thread's answers (2026-12-27)
+
+- **K1.** A third workspace, `columen/cells/Cargo.toml`, with the crates under it
+  (`columen/cells/rt`, later `columen/cells/root`); §2's paths change to these. The
+  kernel thread fits `columen-check.sh`, the test count and `TRUSTED.md` to it from the
+  counts we send; this thread never edits those.
+- **K2.** `columen_kernel::call::entered` is public over any hardware that enters, and
+  `kernel/tests/boot.rs` boots a kernel in memory and makes traps so. The harness is in
+  that test file (over a thousand lines of it); the kernel thread has offered to lift
+  it into a support module, which is asked for. Until then the checks are those of
+  §11.
+- **K3.** Boot a test image's kernel and use `SAY`. A log capability for development
+  kernels is taken as a request.
+- **K4.** A new address space gets a mapping of the trap page's frame through a ticket
+  of its own (one ticket per executable mapping), then `SetTrapPage`. The stub's offset
+  is to be stated in `columen-abi`.
+- **K5.** `Thread.WriteRegisters` on a stopped thread, then `Resume`.
+- **K6.** 96 capabilities, 16 page tables, image frames of 1 MiB; a raise is asked for
+  with a number when one is needed.
+- **K7.** `columen_abi::rate::Rate::read` is the protocol; the runtime gives it a
+  loader of atomic words and copies nothing.
+
+## 11. Slice 1 as built, first part (2026-12-27; not reviewed)
+
+`columen/cells/rt`, crate `columen-rt`: 14 tests, 10 lines of `unsafe`, all in
+`src/arch/x86_64.rs`.
+
+| module | what |
+|---|---|
+| `lib.rs` | `Registers`, `Gate`, `Error`, `judged`, `again` (bounded, with a step between tries), `retype_tries` from `ZERO_STEP` |
+| `arch/x86_64.rs` | `TrapPage` (the one `asm!` of a trap, with no option, C-RT-1), `counter` (fenced), `stop`, and the three first references: `buffer_at`, `clock_at`, `words_at` |
+| `buffer.rs` | the message buffer as 512 atomic words: message words, capabilities given, slots taken into, the hint, a thread's register image |
+| `cap.rs` | `invoke`, which holds every call against `columen_abi::arguments` **at run time** and sends nothing the table does not describe (`Error::Layout`); `Cap<K>` and the 40 methods the table lays out |
+| `ipc.rs` | `call`, `send`, `recv`, `reply_recv`, `signal`, `wait`, `yield_now`; a receive is a message, bits or a fault by the kernel's marks |
+| `slots.rs` | the free slots of one CNode, never slot 0 |
+| `clock.rs` | the rate page through the ABI's reader; a deadline so many nanoseconds on, never early, never one of the two values that are no deadline |
+
+Differences from §3, and what is not built yet:
+
+- The comparison with the argument table is in the code, not only in a test: a call
+  whose arguments are not what the table says is refused before any trap. The test
+  then makes every wrapper once and compares each word, the label, the capability
+  register and the count; and holds the list of methods offered to the table both
+  ways.
+- **The trap's instructions run on a host** (`tests/gate.rs`): a stub that stands for
+  the trap page adds a different amount to each register the ABI names and overwrites
+  `rcx` and `r11`, so each field of `Registers` is seen to travel in its register both
+  ways. That answers part of R3 (which register carries what) without the kernel.
+- Not yet built, and built with the root task that first uses them: `Memory`, `Space`,
+  `serve`, the entry and the boot information's reading, the log through `SAY` with
+  its compile-time bar, the seed. `Slots` knows slot 0 only; the root task gives it
+  the free range the boot information names.
+- Still owed for R3: every method made once by a real trap in the Vaahana boot (with
+  slice 2), and the kernel's reader as a host gate once the harness is a module.
+
+Planted faults: 32, each a change to one line of the runtime, each run against the
+tests, 32 found (a register pair swapped in the `asm!`, the table check dropped, a
+label, `NO_SLOT`, the access bits, `ReplyRecv`'s two capabilities, a deadline not
+passed, each mark of a receive, each bound of the buffer, slot 0, a slot twice, a
+deadline rounded down, the offset left out).
