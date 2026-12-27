@@ -66,6 +66,21 @@ vssh 'rm -rf /root/ludus-guest && mkdir -p /root/ludus-guest && cat >/root/ludus
 got=$(vssh 'sha256 -q /root/ludus-guest/kit.tar && cd /root/ludus-guest && tar -xf kit.tar' | head -1)
 check "the kit arrived on the guest whole" "$want" "$got"
 
+# The software Vulkan from the package servers, into the log named. The
+# host's resolver can be out for a while, so the guest first waits, two
+# minutes at most, for the servers' name, and says how long it took.
+from_servers() {
+    vssh 'n=0
+        until getent hosts pkg.freebsd.org >/dev/null 2>&1; do
+            n=$((n + 1))
+            [ "$n" -lt 24 ] || { echo "pkg.freebsd.org did not resolve in 120 s"; exit 1; }
+            sleep 5
+        done
+        echo "pkg.freebsd.org resolved after $((n * 5)) s"
+        env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$1" 2>&1 || true
+    grep -h 'pkg.freebsd.org \(resolved\|did not\)' "$1" | sed 's/^/  /' || true
+}
+
 # A Vulkan loader and at least one driver manifest in the guest.
 vulkan='ls /usr/local/lib/libvulkan.so.1 >/dev/null 2>&1 && ls /usr/local/share/vulkan/icd.d/*.json /usr/local/etc/vulkan/icd.d/*.json 2>/dev/null | head -5'
 drivers=$(vssh "$vulkan" || true)
@@ -82,7 +97,7 @@ if [ -z "$drivers" ]; then
     [ "${free:-0}" -ge 3000 ] || gate_abort "the guest has ${free:-0} MiB free; the packages need 3000 (see $evidence/grow.log)"
     case "${LUDUS_GUEST_PKGS:-network}" in
     network)
-        vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg.log" 2>&1 || true
+        from_servers "$evidence/pkg.log"
         ;;
     *)
         # From the host's own set, with no network: checked here, checked
@@ -112,7 +127,7 @@ if [ -z "$drivers" ]; then
         # failed, say so and ask the package servers.
         if [ -z "$(vssh "$vulkan" || true)" ]; then
             echo "  the package set did not install (see $evidence/pkg.log); trying the package servers"
-            vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg-network.log" 2>&1 || true
+            from_servers "$evidence/pkg-network.log"
         fi
         ;;
     esac
