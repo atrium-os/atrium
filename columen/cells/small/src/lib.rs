@@ -76,6 +76,21 @@ pub struct Object {
     pub mappings: Vec<(Id, u64, Access)>,
     /// Of a thread.
     pub thread: Thread,
+    /// Of a `SchedContext`.
+    pub time: Time,
+}
+
+/// What a `SchedContext` was told.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Time {
+    /// The counts of every period, and the period.
+    pub budget: u64,
+    /// See `budget`.
+    pub period: u64,
+    /// The core they are on.
+    pub core: u32,
+    /// From how many threads it is still to be taken.
+    pub bound: u32,
 }
 
 /// What a thread was told.
@@ -160,6 +175,7 @@ pub fn object(kind: ObjectType, bits: u8, base: u64, from: Option<Id>) -> Object
         sealed: false,
         mappings: Vec::new(),
         thread: Thread::default(),
+        time: Time::default(),
     }
 }
 
@@ -562,6 +578,26 @@ impl Small {
                 let mapped = self.caps.borrow_mut().get_mut(&at).unwrap().mapped.take();
                 let (space, address) = mapped.ok_or(Status::NotMapped)?;
                 self.unmapped(self.cap(at)?.object, space, address);
+                Ok(())
+            }
+            Method::SchedControlConfigure => {
+                self.of_kind(at, ObjectType::SchedControl)?;
+                let sched = self.of_kind(self.resolve(r.words[0])?, ObjectType::SchedContext)?;
+                let (budget, period) = (r.words[1], r.words[2]);
+                if budget > period {
+                    return Err(Status::BadArgument);
+                }
+                let mut objects = self.objects.borrow_mut();
+                let time = &mut objects.get_mut(&sched.object).unwrap().time;
+                (time.budget, time.period) = (budget, period);
+                time.core = r.words[3] as u32;
+                Ok(())
+            }
+            Method::SchedContextUnbind => {
+                let sched = self.of_kind(at, ObjectType::SchedContext)?.object;
+                let mut objects = self.objects.borrow_mut();
+                let time = &mut objects.get_mut(&sched).unwrap().time;
+                time.bound = time.bound.checked_sub(1).ok_or(Status::NotMapped)?;
                 Ok(())
             }
             Method::FrameSeal => {

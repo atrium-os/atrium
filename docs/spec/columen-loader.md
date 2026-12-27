@@ -159,7 +159,9 @@ still starts by itself is these two.
   for the kernel's hardware.
 - A fault endpoint that the thread holds itself (the reviewer's C-F-5). **Done** (2026-12-27): the
   thread keeps a copy, made from slot `PARENT` of the cell's CNode when the thread is put together,
-  and what the cell does to that slot later changes nothing.
+  and what the cell does to that slot later changes nothing. The slot stays, because it is also the
+  cell's way to call its parent: the memory manager and the loader say there that they are ready. A
+  cell that has nothing to say may delete it.
 
 ## 8. Order of building
 

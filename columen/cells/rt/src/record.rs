@@ -29,8 +29,10 @@ const _: () = assert!(8 * MOST_WORDS == MOST_BYTES);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 pub enum Given {
-    /// An endpoint of whoever started the cell, to call. Its faults
-    /// are reported there.
+    /// An endpoint of whoever started the cell, for the cell to call:
+    /// to say that it is ready, or how it ended. Its faults are told
+    /// there too, but not through this: the thread has a copy of its
+    /// own, and the cell may delete this one.
     Parent = 1,
     /// Its own root CNode, to be read and written.
     Root = 2,

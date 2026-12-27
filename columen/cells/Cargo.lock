@@ -80,6 +80,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-scheduler"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+ "columen-small",
+]
+
+[[package]]
 name = "columen-sha256"
 version = "0.0.1"
 

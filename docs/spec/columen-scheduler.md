@@ -146,7 +146,8 @@ the numbers for it. If not, the kernel stays as it is.
 
 - **On a host:** the books against a second, plain count after random calls, with lost answers and
   each trap failing once. Admission against a simulation of the core, count by count, with the kernel's
-  rules: what was admitted is never late, for all small cases and random larger ones.
+  rules: what was admitted is never late, for all small cases and random larger ones (with stage 2,
+  since stage 1 admits no promise).
 - **On a boot:** a thread gets no more than its budget; `End` takes time from one that runs; the
   scheduler stops, and the others run on; more is asked for than there is, and refused; and in
   stage 2 a deadline thread among busy ones is never late, by the counter.
@@ -175,3 +176,41 @@ and Moderamen's modes. They set the same words later.
 | S1, the scheduler owns every context | yes: the books must be the truth. Each asker has a most | §4 |
 | S2, the root task keeps `SchedControl` | yes, as a type that can only start the scheduler again | §4 |
 | S3, stage 1 on its own | yes: all of it is needed in stage 2. `Ask` says that there is no promise | §2, §5 |
+
+## 12. Step 1 as built: the books
+
+`columen/cells/scheduler`, a library with no unsafe code. `handle` takes a request and says what to
+answer; there is no program yet. What was decided on the way:
+
+- **The badge says it all.** Bits 0 to 2 are the classes an asker may ask for, bits 8 to 15 how many
+  times it has at most, bits 16 to 23 its most parts of any one core, the upper half its number. So
+  the scheduler keeps no list of askers, and whoever hands out the way decides. Two badges are two
+  askers, also with the same number.
+- **What was given back is not free at once.** The kernel fills a budget whenever its words change.
+  An asker that toggled between two budgets, or ended its time and asked again, would have a whole one
+  each time, and with it the core. So what a time had stays taken, from the core and from its asker,
+  until its period has gone by: after `End`, and after `Change`, when old and new both count and a
+  second `Change` is told `Limit`. **The cost:** on a full core a time cannot be made smaller in place.
+  If the kernel took what was used of the old budget off the new one, that would go; it was told.
+- **`Change`, both ways.** Since old and new both count from before the kernel is told, the order of
+  §5 is one order. If the kernel fails, which of the two is out is not known: both stay counted and the
+  time can only be ended.
+- **`End`** takes the time out first, so that a thread on it stops at once, then every copy, then the
+  context from whatever thread still has it: bound, lent or as a reserve. Without the last, the next
+  one to get the context could not bind it. Only then is it nobody's.
+- **Bounds for every word:** a least budget, a longest period for deadlines and a longest slice for each
+  other class, given at the start. Without a longest period, 75 of 100 parts could be seven seconds in ten.
+- **The reserves of servers** are a number for each core that the scheduler is given at its start. The
+  deadlines get 75 parts or what those leave, whichever is less. Two eighths are 26 parts, rounded up,
+  so 74 are left.
+- **Any core:** for a deadline the one with the most room, for the others the one with the fewest of
+  their class.
+- **`Limit` is another answer than `Refused`:** it may fit later. Neither changes anything.
+- An asker learns from `State` and `Limit` how much of a core others have. That is accepted: whoever
+  shares a core can measure it.
+
+Tests: eleven. The random one makes 36,000 calls with a clock that moves, traps that fail and revokes that are
+cut short, and counts from what the kernel was told, not from the books, what is out and was within
+its last period: never more than the core's or the asker's most, and never more than the books say. 39
+planted faults, all found, and the unchanged copy passes; one of them (a context that is still bound) was
+found only after a test was added for it, and another (a word too many in `Change`) likewise.
