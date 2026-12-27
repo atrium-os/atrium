@@ -1,0 +1,383 @@
+module 4308140590819ffebb4ced928b70a42c; si-client-test b4949c1925a915bbb3468d2dc415a4e6; kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+gate ok: C the module
+===== 1. 9c, inject 0, x3
+-- c9-1: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9-2: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9-3: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 1 9c: no case-9 FAIL, the read-only refusal and the EBUSY unbind pass, 3 of 3
+gate ok: 1 9c ran its copies (the 64 KiB fill and 9 MiB copy)
+===== 2. 9d and 9c hang, inject 0x10
+-- c9d: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9d copy behind: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9d copy behind: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9d copy behind: B's exit ended before the settle cap (4045 ms)
+PASS: 9d copy behind: one charge, to A (charges 0 -> 1, last uid 81664 (A 81664, B 81665))
+PASS: 9d copy behind: no uncharged reset (0 -> 0)
+PASS: 9d copy behind: B is not banned (it mints again) (ok)
+PASS: 9d copy behind: A is banned (its uid cannot mint) (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy hang: the hung copy work fails with EIO after the hang check (Input/output error after 4118 ms)
+PASS: 9c copy hang: another queue's work behind it fails with EIO (Input/output error)
+PASS: 9c copy hang: the hung queue is lost (Input/output error)
+PASS: 9c copy hang: after the engine reset the other queue runs on (ok; 0x5555)
+PASS: 9c copy hang: a new copy queue runs after the reset (ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+copy_charges: root [2] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+copy_charge_uid: root [4294967295] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+copy_uncharged: root [0] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+gate ok: 2 copy_charges, copy_charge_uid, copy_uncharged: root reads them, nobody and a jailed root are refused (3 of 3)
+gate ok: 2 no case-9 FAIL
+gate ok: 2 9d ran (B behind A's hung copy)
+gate ok: 2 9c hang: the hung queue is lost
+2: copy_charges 2 (recorded)
+===== 3. 9e and 9g, inject 0x20000, x3
+-- c9e-1: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (26 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 82266 (A 82266, B 82267))
+PASS: 9e copy moving: no uncharged reset (0 -> 0)
+PASS: 9e copy moving: B is not banned (it mints again) (ok)
+PASS: 9e copy moving: A is banned (its uid cannot mint) (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9g copy own close: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9g copy own close: A's own close at the cap, holding the head, is charged to A (No error: 0; charges 1 -> 2, uid 82270 (A 82270))
+PASS: 9g copy own close: no uncharged reset (0 -> 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9e-2: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 32000 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (32 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (25 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 82450 (A 82450, B 82451))
+PASS: 9e copy moving: no uncharged reset (0 -> 0)
+PASS: 9e copy moving: B is not banned (it mints again) (ok)
+PASS: 9e copy moving: A is banned (its uid cannot mint) (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9g copy own close: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9g copy own close: A's own close at the cap, holding the head, is charged to A (No error: 0; charges 1 -> 2, uid 82454 (A 82454))
+PASS: 9g copy own close: no uncharged reset (0 -> 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9e-3: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (26 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 82634 (A 82634, B 82635))
+PASS: 9e copy moving: no uncharged reset (0 -> 0)
+PASS: 9e copy moving: B is not banned (it mints again) (ok)
+PASS: 9e copy moving: A is banned (its uid cannot mint) (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9g copy own close: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9g copy own close: A's own close at the cap, holding the head, is charged to A (No error: 0; charges 1 -> 2, uid 82638 (A 82638))
+PASS: 9g copy own close: no uncharged reset (0 -> 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 3 9e and 9g pass, no case-9 FAIL, 3 of 3
+3: the copy rate, per run (recorded):
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (26 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 82266 (A 82266, B 82267))
+===== 4. 9f, inject 0x40000
+-- c9f: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9f copy moving, head changing: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9f copy moving, head changing: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9f copy moving, head changing: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9f copy moving, head changing: B's exit ended before the settle cap (23 ms)
+PASS: 9f copy moving, head changing: no charge (charges 0 -> 0, last uid 0 (A 82836, B 82837))
+PASS: 9f copy moving, head changing: one uncharged reset (0 -> 1)
+PASS: 9f copy moving, head changing: B is not banned (it mints again) (ok)
+PASS: 9f copy moving, head changing: A is not banned (it mints again) (minted)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 4 no case-9 FAIL
+gate ok: 4 9f ran (the head never stuck: nobody charged)
+===== 5. the negative control: inject 0x10000 (range checks off)
+-- c9u: exit 1
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+FAIL: 9c copy: a copy into a read-only binding is refused with EINVAL (accepted)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+FAIL: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Input/output error, Input/output error)
+FAIL: 9c copy: the queue runs on after the refusals (Input/output error)
+FAIL: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (unbound (the copies may have landed first: rerun))
+PASS: 9c copy unchecked: a copy into a read-only binding faults, EIO (Input/output error)
+PASS: 9c copy unchecked: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy unchecked: the faulted queue is lost (Input/output error)
+PASS: 9c copy unchecked: another VM's copy queue runs after the fault (No error: 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 5 unchecked: the copy into a read-only binding faults (EIO), not refused
+gate ok: 5 unchecked: the read-only BO is unchanged, the faulted queue is lost
+gate ok: 5 unchecked: another VM's copy queue runs on
+===== 6. module R: dead ranges across two resets (the hq self-test, gmc=6), and its two negative controls
+module R c0cce874290ce8b966ce7ae1932abe2e
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang DONE, the work between done, the second hang DONatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x220, IH_RB_WPTR 0x220, rptr 0x200
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang DONE, the work between done, the second hang DONatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x220, IH_RB_WPTR 0x220, rptr 0x200
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang DONE, the work between done, the second hang DONatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x220, IH_RB_WPTR 0x220, rptr 0x200
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
+gate ok: 6 the self-test ran in all three loads (its result line, passed or FAILED, in each log)
+gate ok: 6 R the module
+gate FAIL: 6 both hangs read failed, the work between done, and the self-test passed
+gate FAIL: 6 control 0x100000 (one widened range): the work between reads FAILED, the self-test fails
+gate ok: 6 control 0x200000 (no range for a compute reset): the first hang reads DONE, the self-test fails
+===== 7. module M (the merged main tree): plant, case 8, the aperture
+module M 3cd6ea0d42e2f5e55e8020eaca3d5274
+gate ok: 7 M the module
+-- m-plant: exit 0
+RESULT: plant: dummy_dirty 0 -> 1 after the first handover, 1 after the second
+GATE plant-count PASS
+GATE plant-zeroed PASS
+gate ok: 7 the plant is counted, then zeroed
+-- m-dummy: exit 0
+RESULT: dummy: the control (A's store at a mapped address): landed at none, 1024 of 1024 words
+GATE d8-control PASS
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+GATE d8-none PASS
+GATE d8-written 0
+ih_faults: root [2] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+dummy_dirty: root [0] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+gate ok: 7 ih_faults, dummy_dirty: root reads them, nobody and a jailed root are refused (2 of 2)
+gate ok: 7 case 8: the control lands, then B reads none
+-- m-aperture: exit 0
+RESULT: aperture: the control (first) at its own data BO: landed (step none), 1024 of 1024 words the pattern
+GATE ap-control-first PASS
+RESULT: aperture: its own code BO (recorded), MC 0x100000000: landed, 466 of 1024 words not 0, 0 the canary (first 0x7e140281 0x80899001), faults +0
+RESULT: aperture: canary 0 (the system aperture's default page), MC 0xf405100000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+GATE ap-reach PASS
+RESULT: aperture: canary 1 (the page after it), MC 0xf405101000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+GATE ap-reach PASS
+RESULT: aperture: the GART table, MC 0xf405000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+GATE ap-reach PASS
+RESULT: aperture: the aperture's low end, MC 0xf400000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+GATE ap-reach PASS
+RESULT: aperture: the aperture's high end, MC 0xf47ffff000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+GATE ap-reach PASS
+RESULT: aperture: above the context's end (68 GiB), MC 0x1100000000: Input/output error, 0 of 1024 words not 0, 0 the canary (first 0 0), faults +1
+GATE ap-reach PASS
+GATE ap-above-faults PASS
+RESULT: aperture: the control (second) at its own data BO: landed (step none), 1024 of 1024 words the pattern
+GATE ap-control-second PASS
+gate ok: 7 aperture: both controls, and no target reached
+gate ok: 7 aperture: the code BO target's clear lands now (next26 had EINVAL), and past the end faults
+gate ok: witness: no reversal, assert or panic, in a log that holds every attach
+gate: 25 of 25 checks ran, 2 failed
+next.sh done
