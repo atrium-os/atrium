@@ -1,0 +1,7 @@
+RESULT: dummycp: the control (A's WRITE_DATA at a mapped address): landed, the word 0x1d0dcc71
+PASS: lds-cu dummy 8d the control: A's CP write lands at a mapped address (ok, 0x1d0dcc71)
+GATE d8d-control PASS
+RESULT: dummycp: A's WRITE_DATA at an unmapped address Input/output error, faults +1; B's handover made found the fault-default page written 0 time(s)
+GATE d8d-ran PASS
+GATE d8d-written 0
+si_leftover dummycp: PASS

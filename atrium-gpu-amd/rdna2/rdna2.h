@@ -172,6 +172,9 @@ struct rdna2_softc {
 	bool			clean_reset;
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
+	u_int			dummy_dirty;	/* handovers that found it non-zero */
+	uint64_t		canary_mc[2];	/* the aperture probe's pages */
+	uint64_t		ap_lo, ap_hi;	/* its read-back, at the last write */
 	u_int			clean_hangs;	/* inject 0x800: hung so far */
 	uint32_t		excl_kind;
 	uint64_t		excl_owner;
@@ -269,6 +272,7 @@ struct rdna2_softc {
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
+	uint64_t		vmid_last[16];	/* each VMID's last page number */
 	bitstr_t		*pt_used;
 	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
@@ -319,7 +323,7 @@ struct rdna2_softc {
  * kenv hw.atrium_rdna2.inject bits. Every bit is reserved here, on main,
  * before any branch uses it, so two branches never take the same one:
  *   0x1 .. 0x4000     defined below (main)
- *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page; not for main)
+ *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page only, a diagnostic; reserved)
  *   0x10000           COPY_UNCHECKED    (rdna2-copy-bound)
  *   0x20000           SETTLE_SHORT      (rdna2-copy-bound)
  *   0x40000           SETTLE_NOHEAD     (rdna2-copy-bound)
@@ -378,6 +382,9 @@ struct rdna2_softc {
 /* As SETTLE_SHORT, but the head never counts as stuck: si_client_test 9f,
  * the cap reached while the head keeps changing (reset uncharged). */
 #define RDNA2_INJECT_SETTLE_NOHEAD 0x40000
+/* sysctl dummy_plant works (EPERM without this bit, set at attach): the
+ * handover check's positive control. */
+#define RDNA2_INJECT_DUMMY_PLANT 0x80000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -423,6 +430,10 @@ int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
+uint64_t rdna2_hub_ctx_end(struct rdna2_softc *sc, bool gc, u_int vmid);
+int	rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc);
+void	rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo,
+	    uint64_t *hi);
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
@@ -562,7 +573,8 @@ struct rdna2_vm {
 #define RDNA2_VM_UC	(1ull << 62)
 int	rdna2_vm_init(struct rdna2_softc *sc);
 void	rdna2_vm_fini(struct rdna2_softc *sc);
-int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);
+int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm,
+	    uint64_t end);
 void	rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm);
 int	rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 	    vm_paddr_t pa, uint64_t prot);

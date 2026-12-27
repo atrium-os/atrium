@@ -129,8 +129,15 @@ rdna2_vm_fini(struct rdna2_softc *sc)
 		    sc->pt_live);
 }
 
+/*
+ * A VM's context covers [0, end) (end 0: the whole 48-bit range). The
+ * hubs fault an access past its end on the range check, before any page
+ * table or aperture: so a client's context ends where its arena does,
+ * and an address beyond (the carve-out's MC addresses among them) is no
+ * address of the client's at all.
+ */
 int
-rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm)
+rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t end)
 {
 	u_int v;
 	int err;
@@ -148,7 +155,9 @@ rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm)
 	vm->pages = 1;
 	sc->vmids_used |= 1u << v;
 	sc->vmid_root[v] = vm->root;
-	rdna2_hub_ctx_set(sc, v, page_pde(sc, vm->root), VM_MAX_PFN - 1);
+	sc->vmid_last[v] = end == 0 || (end >> PAGE_SHIFT) > VM_MAX_PFN ?
+	    VM_MAX_PFN - 1 : (end >> PAGE_SHIFT) - 1;
+	rdna2_hub_ctx_set(sc, v, page_pde(sc, vm->root), sc->vmid_last[v]);
 	rdna2_cp_vmid_init(sc, v);
 	return (rdna2_vm_flush(sc, vm));
 }
@@ -258,7 +267,7 @@ rdna2_vm_restore(struct rdna2_softc *sc)
 		if ((sc->vmids_used & (1u << v)) == 0)
 			continue;
 		rdna2_hub_ctx_set(sc, v, page_pde(sc, sc->vmid_root[v]),
-		    VM_MAX_PFN - 1);
+		    sc->vmid_last[v]);
 		rdna2_cp_vmid_init(sc, v);
 		vm.vmid = v;
 		vm.root = sc->vmid_root[v];

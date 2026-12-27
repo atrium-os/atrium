@@ -1,0 +1,18 @@
+# The cross-link check's probe (scripts/cross-link-vm-check.sh): a shared library that reads
+# `environ` the way C code does, and a program that loads it. No dependencies.
+[package]
+name = "crosslink-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "crosslinkprobe"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "crosslink-probe"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"

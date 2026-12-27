@@ -409,6 +409,18 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   `VM_BIND2` honours `READONLY` and `EXEC` (W^X: `EXEC` only with
   `READONLY`); a binding holds a reference on its VM. `BO_WRITE`/`BO_READ`
   copy page by page.
+- **A client context ends at 68 GiB** on both hubs (the arena's end), so
+  a client address can never be taken as an MC address: the carve-out, the
+  GART table and the system aperture are out of every client engine's
+  reach (run igpu-20261226T211029Z: six targets, each faulted and read 0).
+- **The fault-default page.** The hubs send every client fault to one
+  dummy page. At each handover between owners the driver counts its
+  non-zero words (sysctl `dummy_dirty`, and a log line) and zeroes it.
+  Measured on gfx1036 (next26), with each writer's mapped control landing:
+  compute stores, SDMA fills and CP `WRITE_DATA` at unmapped addresses
+  wrote it 0 times. Rating LOW for those writers; draws (CB/DB, case 8c)
+  are the one writer left. `dummy_plant` (inject 0x80000 at attach only)
+  writes a known word there, the check's positive control.
 - **Freeing respects the GPU.** Unbinding (or the BO's last close) clears
   the PTEs and flushes the VMID. If the VM still has submissions not
   retired or failed, the pages go on the VM's deferred list, freed when it
@@ -903,6 +915,15 @@ is dropped: each compute queue gets a dead range (fence, seq], as copy
 queues already had for an engine reset, and the front-end fails those with
 EIO (`rdna2_fe_q_state`, `QState::landed`). The queues take new work at
 once. A queue whose HQD will not take after the reset is the only one lost.
+
+`rdna2_recover` runs only from the front-end's service task (`fe_task`),
+with a service pass (`rdna2_rs_fe_service`) before it and another straight
+after it. That second pass retires every registered queue, so the work a
+reset dropped is failed before any later reset can happen. Until each
+queue keeps a dead range per reset (branch `rdna2-dead-range`), a second
+reset replaces the first one's range, and only this ordering keeps work the
+first reset dropped from reading done; calling `rdna2_recover` from
+anywhere else would break it.
 
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway

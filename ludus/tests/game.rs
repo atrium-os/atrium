@@ -71,6 +71,7 @@ fn level(geometry: [u8; 32]) -> Index {
         skins: vec![],
         clips: vec![],
         looks: vec![],
+        finishes: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -605,6 +606,7 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
         },
         clips: vec![],
         looks: vec![],
+        finishes: vec![],
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,
@@ -1079,4 +1081,77 @@ fn a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers() 
     assert!(game.restage(nothing, stage, base, own).is_err());
     game.frame().unwrap();
     game.quit().unwrap();
+}
+
+#[test]
+fn a_levels_finish_is_the_finish_set_by_hand_and_no_plain_material() {
+    let store = Store::new("finish");
+    let geometry = store.put(&cube());
+    const STEPS: u32 = 30;
+    let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()
+    };
+    // The ball's material, material 1 of the level: polished metal.
+    let finish = index::Finish {
+        material: 1,
+        metallic: 1.0,
+        roughness: 0.3,
+        measures: None,
+        normal: None,
+        normal_scale: 1.0,
+        occlusion: None,
+        occlusion_strength: 1.0,
+        emissive: [0.0, 0.0, 0.2],
+        emissive_texture: None,
+    };
+    let play = |finishes: Vec<index::Finish>| {
+        let (scene, seen) = coloured(&store);
+        let mut index = level(geometry);
+        index.finishes = finishes;
+        let index = Index::decode(&index.encode().unwrap()).unwrap();
+        let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+        for _ in 0..STEPS {
+            game.frame().unwrap();
+        }
+        game.quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let (plain, finished) = (play(Vec::new()), play(vec![finish]));
+
+    // The same play with the finish set by hand on the ball, as the look's
+    // test sets its stage.
+    let (scene, seen) = coloured(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let ball = game.named("ball").unwrap();
+    for _ in 1..STEPS {
+        game.frame().unwrap();
+    }
+    let model = game.app.world().get::<Drawn>(ball).unwrap().model();
+    let mut link = game.link_mut();
+    let scene = link.scene();
+    let by_hand = ludus_scene::Finish {
+        metallic: finish.metallic,
+        roughness: finish.roughness,
+        measures: None,
+        normal: None,
+        normal_scale: finish.normal_scale,
+        occlusion: None,
+        occlusion_strength: finish.occlusion_strength,
+        emissive: finish.emissive,
+        emissive_texture: None,
+    };
+    let material = scene.finish([0.8, 0.1, 0.1], None, &by_hand).unwrap();
+    let at = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 3.0], [0.0, 0.0, 0.5, 0.0]];
+    let dressed = scene.dress(model, material, at).unwrap();
+    drop(link);
+    game.app.world_mut().entity_mut(ball).insert(Drawn::new(dressed, &Transform::default()));
+    game.frame().unwrap();
+    game.quit().unwrap();
+    let expected = seen.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    let (touched, wrong) = (differ(&finished, &plain), differ(&finished, &expected));
+    println!("a level's finish against the finish set by hand: {touched} px changed by the finish, {wrong} differ");
+    assert!(touched > 300, "the finish changes only {touched} pixels");
+    assert_eq!(wrong, 0, "{wrong} pixels differ from the finish set by hand");
 }

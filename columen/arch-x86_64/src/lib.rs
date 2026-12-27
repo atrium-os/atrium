@@ -33,6 +33,10 @@ pub mod start;
 pub struct Core {
     /// How many bytes of physical memory the direct map covers.
     direct: u64,
+    /// Whether this core reads its time counter by `RDTSCP`: set
+    /// where `LFENCE` does not order on it and cannot be made to
+    /// ([`Core::order_by_rdtscp`]).
+    by_rdtscp: bool,
 }
 
 /// The core's I/O ports.
@@ -83,7 +87,10 @@ impl Core {
     ///   same memory.
     #[must_use]
     pub const unsafe fn take(direct: u64) -> Core {
-        Core { direct }
+        Core {
+            direct,
+            by_rdtscp: false,
+        }
     }
 
     /// How many bytes of physical memory the direct map covers.
@@ -197,12 +204,43 @@ impl Core {
         (ok != 0).then_some(value)
     }
 
-    /// The processor's count of time since it was reset.
+    /// From now on [`Core::time`] reads the counter by `RDTSCP`.
+    /// Only after the processor said it has the instruction.
+    pub fn order_by_rdtscp(&mut self) {
+        self.by_rdtscp = true;
+    }
+
+    /// The processor's count of time since it was reset, read in
+    /// its place among the instructions around it: the processor
+    /// may run `RDTSC` before a load that comes earlier has
+    /// finished, or after a store that comes later has begun, and a
+    /// reading set beside another processor's, or beside a timer's
+    /// count, would then say another moment than the code does
+    /// (review finding C-T-15). `LFENCE` before it waits for
+    /// everything earlier, and after it holds back everything
+    /// later.
     #[must_use]
     pub fn time(&self) -> u64 {
+        let (low, high): (u32, u32);
+        if self.by_rdtscp {
+            // SAFETY: RDTSCP reads the counter into two registers
+            // and a word the kernel does not use into a third, and
+            // touches nothing else; the boot asked CPUID for the
+            // instruction before anything set the word that leads
+            // here ([`Core::order_by_rdtscp`]).
+            unsafe {
+                asm!("rdtscp", "lfence", out("eax") low, out("edx") high, out("ecx") _, options(nomem, nostack, preserves_flags));
+            }
+            return u64::from(high) << 32 | u64::from(low);
+        }
         // SAFETY: RDTSC reads a counter into two registers and
-        // touches nothing else; in ring 0 it cannot be refused.
-        unsafe { core::arch::x86_64::_rdtsc() }
+        // touches nothing else, and LFENCE changes nothing; in ring
+        // 0 neither can be refused, and every x86-64 processor has
+        // both.
+        unsafe {
+            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+        }
+        u64::from(high) << 32 | u64::from(low)
     }
 
     /// Whether this core takes interrupts now: the flag in its flags

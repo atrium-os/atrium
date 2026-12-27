@@ -196,6 +196,15 @@ reading them. Two ways, checked in this order:
 - The cleaner runs between jail accounts only. Two queues of one jail
   trust each other.
 
+**The fault-default page and the carve-out** (settled for one owner at a
+time, 2026-12-26, run next26). Client contexts end at 68 GiB on both hubs,
+so no client engine reaches the carve-out by MC address. The shared dummy
+page is zeroed at every handover; compute stores, SDMA fills and CP
+`WRITE_DATA` were measured not to write it (LOW). Draws (8c) are the one
+writer left to measure. Owners at once (gfx_share, or copy queues beside
+another owner's work) still share the page and need a fault mode or a
+per-owner page first.
+
 ## 4. Fair turns
 
 - The scheduler takes turns **per jail account, not per queue**, round
@@ -321,3 +330,57 @@ exist, and the review. Each boot needs Shankar's yes.
 - The compute leak has its own HANDOFF row.
 - The cleaner runs on a kernel compute queue of its own, not the
   graphics ring (2026-12-26, after it timed out on the graphics ring).
+
+## 9. Two accounts at once: taking turns on every queue (proposal, 2026-12-27)
+
+Today one account owns the iGPU (graphics ring and every MEC queue) and a
+second account's queue waits up to 3 s for the first's last queue to stop,
+then gets `EUSERS`. To let two apps draw at once, the turn has to be a job,
+not a queue's lifetime. Not reviewed; nothing built.
+
+**Why not CU masks on gfx1036 (§0's first option).** The part has one WGP
+(two CUs), and a WGP's LDS is shared by both CUs. Whether a wave may use the
+whole WGP's LDS is `WGP_MODE` in the dispatch's `COMPUTE_PGM_RSRC1`, which
+the client's own IB sets, so a CU mask that gave each account one CU would
+still leave the other CU's LDS readable. (From the register's meaning, not
+measured; `si_leftover` with a CU mask would show it.) So on gfx1036 the
+accounts take turns.
+
+**The turn.**
+- Every client queue is already a kernel ring (`rdna2_hq_submit` writes
+  `ACQUIRE_MEM` + the client's IB), so the kernel decides what reaches the
+  hardware. A queue of an account that does not hold the turn keeps its
+  submits in a kernel list instead of its ring.
+- An account holds the turn until its work in the rings lands and another
+  account has work waiting (or after a budget, §4's one job per turn to
+  start with). Then: wait for every ring's last fence, run the cleaner,
+  hand the turn on and write the waiting account's listed submits into
+  its rings.
+- Compute and graphics take turns together: LDS and the register files
+  are the CU's, so a clean between accounts must have both pipes idle.
+- The compositor is the exception to watch: frescod composites on compute,
+  and taking turns with it would put games' frames in its way. Until §4's
+  priority lands, frescod's account goes next at every turn.
+
+**What it costs: the clean, per turn.** At 60 frames a second each, two
+apps hand over about 120 times a second, so the clean has to be well under
+a millisecond. `clean_ms_max` reads 9 to 10 ms, but it is measured in whole
+milliseconds, and `rdna2_hq_wait` sleeps in 10 ms steps unless the fence's
+interrupt wakes it (`MAX(1, hz / 100)`). The first step is to find what the
+clean really costs:
+1. `clean_us_max` and `clean_us_last` (µs), and a count of waits that ended
+   by the 10 ms timeout rather than an interrupt.
+2. The cleaner's queue made once at attach and kept (no create and stop per
+   clean).
+3. Measured over 3 runs of the existing exclusivity kit; no new hardware
+   behaviour is needed.
+If the clean stays near 10 ms on the GPU itself, sharing by turns costs too
+much for games and the choice (turns, or one owner, or a smaller clean)
+goes to Shankar with the numbers.
+
+**Steps.** (a) the clean's cost, above; (b) turns between accounts behind a
+feature bit, off by default, with the existing `si_leftover` cases run with
+two accounts interleaving (B must read zeros; control: the cleaner off);
+(c) the graphics queue's virtual queues (§2 A, §7 boot A) on top of the
+same turn; (d) Ludus beside a second app (§7 boot C).
+

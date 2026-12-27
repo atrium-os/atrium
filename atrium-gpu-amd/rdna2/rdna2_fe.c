@@ -576,7 +576,8 @@ fe_vm_new(struct rdna2_softc *sc, int *err)
 
 	vm = malloc(sizeof(*vm), M_RDNA2FE, M_WAITOK | M_ZERO);
 	sx_xlock(&sc->vm_sx);
-	*err = rdna2_vm_create(sc, vm);
+	/* The copy-queue IB windows (RDNA2_FE_CQ_VA) lie below the arena. */
+	*err = rdna2_vm_create(sc, vm, RDNA2_FE_VA_BASE + RDNA2_FE_VA_SIZE);
 	if (*err != 0 && vm->vmid != 0)
 		rdna2_vm_destroy(sc, vm);
 	sx_xunlock(&sc->vm_sx);

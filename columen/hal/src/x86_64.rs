@@ -111,7 +111,8 @@ pub trait Cpu {
     /// Write a model-specific register.
     fn write_msr(&mut self, msr: u32, value: u64);
     /// Read one. The machine asks only for the registers of the
-    /// interrupt controller that say what is in service.
+    /// interrupt controller that say what is in service, and for
+    /// [`COUNTER_ADJUST`] where it was told the processor has it.
     fn read_msr(&self, msr: u32) -> u64;
     /// The processor's count of time (`rdtsc`).
     fn time(&self) -> u64;
@@ -182,7 +183,16 @@ pub enum Broken {
     /// An IOMMU's log could not be read or, once full, started
     /// again.
     EventLog,
+    /// What is added to this processor's time counter is not what
+    /// it was when the core started: the counter was written
+    /// ([`Machine::counter_stands`]).
+    CounterMoved,
 }
+
+/// The register that holds what was added to the processor's time
+/// counter since its reset (`IA32_TSC_ADJUST`): a write of the
+/// counter moves it by as much, and a write of it moves the counter.
+pub const COUNTER_ADJUST: u32 = 0x3b;
 
 /// Why a core cannot leave for a thread ([`Machine::depart`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -285,6 +295,9 @@ pub struct Machine<C> {
     /// what the kernel had counted (kernel design §8.1; review
     /// finding C-T-8). It never falls.
     offset: u64,
+    /// What [`COUNTER_ADJUST`] held when the core started, where
+    /// the processor has the register.
+    adjust: Option<u64>,
     broken: Option<Broken>,
     /// Counts of the time counter spent writing interrupt table
     /// entries, and telling the IOMMUs to forget them: a test image
@@ -339,6 +352,7 @@ impl<C: Cpu> Machine<C> {
             interrupts: setup.interrupts,
             once: setup.once,
             offset: 0,
+            adjust: None,
             broken: None,
             #[cfg(feature = "measure")]
             told: [0; 2],
@@ -424,6 +438,41 @@ impl<C: Cpu> Machine<C> {
         // sum is the time the machine ran: centuries from its end.
         debug_assert!(counted.checked_add(self.offset).is_some());
         counted.saturating_add(self.offset)
+    }
+
+    /// Keep what the processor's register for its counter's
+    /// adjustment holds now, to see a later change
+    /// ([`Machine::counter_stands`]). The caller has asked the
+    /// processor whether it has the register (CPUID leaf 7, EBX
+    /// bit 1): reading one that is not there is a fault. Called
+    /// where a core starts, and again where its counter began anew.
+    pub fn watch_counter(&mut self) {
+        self.adjust = Some(self.cpu.read_msr(COUNTER_ADJUST));
+    }
+
+    /// Whether the counter's adjustment is watched on this core.
+    #[must_use]
+    pub const fn counter_watched(&self) -> bool {
+        self.adjust.is_some()
+    }
+
+    /// Whether this processor's time counter is still the one the
+    /// core started with: `false`, and the machine is broken, when
+    /// what is added to it has changed (firmware, or anything else
+    /// in ring 0, wrote the counter or the register). Asked before
+    /// the kernel is told the time, so that a counter that stepped
+    /// forward ends no wait early (review finding C-T-17). `true`
+    /// where the register is not watched: a step is then seen only
+    /// by another core, after the fact
+    /// ([`columen_core::Kernel::went_back`]).
+    pub fn counter_stands(&mut self) -> bool {
+        match self.adjust {
+            Some(kept) if self.cpu.read_msr(COUNTER_ADJUST) != kept => {
+                self.broken = Some(Broken::CounterMoved);
+                false
+            }
+            _ => self.broken != Some(Broken::CounterMoved),
+        }
     }
 
     /// What this core adds to its processor's counter.
@@ -1605,6 +1654,30 @@ mod tests {
         assert!(m.timer_fired());
         m.cpu_mut().words.insert(MSRS + TIME, 99);
         assert_eq!(m.time(), 99);
+    }
+
+    /// A write of the time counter shows in the register for its
+    /// adjustment: a core that watches it says so, from then on, and
+    /// one that does not watch says nothing.
+    #[test]
+    fn a_time_counter_that_was_written_is_seen_where_its_adjustment_is_watched() {
+        let at = MSRS + u64::from(COUNTER_ADJUST);
+        let mut m = machine(1, &[]);
+        m.cpu_mut().words.insert(at, 5);
+        assert!(!m.counter_watched() && m.counter_stands());
+        m.watch_counter();
+        assert!(m.counter_watched() && m.counter_stands());
+        assert_eq!(m.broken(), None);
+        m.cpu_mut().words.insert(at, 6);
+        assert!(!m.counter_stands());
+        assert_eq!(m.broken(), Some(Broken::CounterMoved));
+        // Written back, it has still moved once.
+        m.cpu_mut().words.insert(at, 5);
+        assert!(!m.counter_stands());
+        let mut m = machine(1, &[]);
+        m.cpu_mut().words.insert(at, 6);
+        assert!(m.counter_stands());
+        assert_eq!(m.broken(), None);
     }
 
     /// On a processor whose timer counts down the count that is
