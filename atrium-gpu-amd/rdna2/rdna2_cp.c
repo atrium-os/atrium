@@ -702,6 +702,10 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    rdna2_hq_dead(sc, qb, sb1) ? "failed" : "DONE",
 	    rdna2_hq_dead(sc, qb, sb2) ? "FAILED" : "done",
 	    rdna2_hq_dead(sc, qb, sb) ? "failed" : "DONE", qb->ndead);
+	sc->dead_check =
+	    (rdna2_hq_dead(sc, qb, sb1) ? RDNA2_DEADCK_HANG1 : 0) |
+	    (rdna2_hq_dead(sc, qb, sb2) ? 0 : RDNA2_DEADCK_BETWEEN) |
+	    (rdna2_hq_dead(sc, qb, sb) ? RDNA2_DEADCK_HANG2 : 0);
 	ok = ok && eb == ETIMEDOUT && err == 0 && rdna2_hq_dead(sc, qb, sb1) &&
 	    !rdna2_hq_dead(sc, qb, sb2) && rdna2_hq_dead(sc, qb, sb);
 
@@ -725,6 +729,9 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    rdna2_hq_done(qb, sb2) ? "done" : "NOT DONE",
 	    rdna2_hq_done(qb, sb) ? "DONE" : "not done", sb,
 	    rdna2_hq_landed(qb));
+	sc->dead_check |= RDNA2_DEADCK_RAN |
+	    (rdna2_hq_done(qb, sb2) ? RDNA2_DEADCK_STOP_DONE : 0) |
+	    (rdna2_hq_done(qb, sb) ? 0 : RDNA2_DEADCK_STOP_HANG);
 	ok = ok && ea == 0 && eb == ETIMEDOUT && rdna2_hq_done(qb, sb2) &&
 	    !rdna2_hq_done(qb, sb);
 	return (ok ? 0 : EIO);

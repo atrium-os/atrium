@@ -835,6 +835,12 @@ rdna2_attach(device_t dev)
 	    "GFX resets under open clients");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_dead_check", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->dead_check, 0,
+	    priv_uint_sysctl, "IU",
+	    "what the hq self-test read of dead work (RDNA2_DEADCK_*)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "copy_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charges, 0,
 	    priv_uint_sysctl, "IU", "copy-engine resets charged to an app");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),

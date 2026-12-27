@@ -220,6 +220,7 @@ struct rdna2_softc {
 	bool			gpu_dead;
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
+	u_int			dead_check;	/* RDNA2_DEADCK_*, at attach */
 	/*
 	 * GL2 write-back and invalidate for freed client pages (rdna2_fe.c
 	 * fe_gl2_sync): flushes are numbered as they start (gl2_started) and
@@ -413,6 +414,16 @@ struct rdna2_softc {
  */
 #define RDNA2_INJECT_DEAD_RACE	0x400000
 #define RDNA2_INJECT_DEAD_LATE	0x800000
+/*
+ * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
+ * si_leftover deadcheck. 0x1f with RAN: as it must be.
+ */
+#define RDNA2_DEADCK_HANG1	0x01	/* the first hang reads failed */
+#define RDNA2_DEADCK_BETWEEN	0x02	/* landed work between reads done */
+#define RDNA2_DEADCK_HANG2	0x04	/* the second hang reads failed */
+#define RDNA2_DEADCK_STOP_DONE	0x08	/* landed before a stop: done */
+#define RDNA2_DEADCK_STOP_HANG	0x10	/* the stop's hang: not done */
+#define RDNA2_DEADCK_RAN	0x100	/* the test got to its end */
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60

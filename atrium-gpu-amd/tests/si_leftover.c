@@ -2515,6 +2515,27 @@ g_cases(void)
 	g_draw_reader(0, rounds, 'p');
 }
 
+/*
+ * deadcheck: the driver's own dead-range test at attach (sysctl
+ * hq_dead_check, RDNA2_DEADCK_* in rdna2.h) against SI_DEAD_WANT, by
+ * default all of it right. No client node is needed.
+ */
+static int
+dead_check(void)
+{
+	long want = env_int("SI_DEAD_WANT", 0x11f);
+	long got = dev_sysctl("hq_dead_check");
+
+	check(got == want, "deadcheck: what the hq self-test read",
+	    "%#lx, want %#lx: the first hang %s, the work between %s, the "
+	    "second hang %s; at a stop the work before %s, the hang %s", got,
+	    want, got & 1 ? "failed" : "DONE", got & 2 ? "done" : "FAILED",
+	    got & 4 ? "failed" : "DONE", got & 8 ? "done" : "NOT DONE",
+	    got & 16 ? "not done" : "DONE");
+	gate("deadcheck", got == want);
+	return (got == want ? 0 : 1);
+}
+
 int
 main(void)
 {
@@ -2525,6 +2546,11 @@ main(void)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	wg_env = nwg = env_int("SI_LEFT_WG", 8);
 	ncus = env_int("SI_LEFT_SIMDS", 4);
+	if (getenv("SI_LEFT_ONLY") != NULL &&
+	    strcmp(getenv("SI_LEFT_ONLY"), "deadcheck") == 0) {
+		K = &kinds[0];
+		return (dead_check());
+	}
 	if (nwg > 512 || (fd = open(dev, O_RDWR)) < 0) {
 		printf("SKIP: open %s: %s\n", dev, strerror(errno));
 		return (2);
