@@ -124,7 +124,10 @@ layout(set = 3, binding = 0) uniform Finish {
     // x: how much of the surface is there, times its base colour
     // texture's alpha; y: a cut-out's cutoff.
     vec4 sheer;
-    vec4 unused;
+    // One for each texture the finish names: the measures', the
+    // occlusion's, the emissive's, the base colour's. One it does not
+    // name would read white, so it is not read.
+    vec4 named;
 } m;
 const float PI = 3.14159265358979;
 // `Matter::lit`: radiance to `v` for each unit of irradiance from `l`.
@@ -396,10 +399,16 @@ void main() {
         discard;
     }
 #endif
-    vec4 based = levelled(base, st, sx, sy);
+    vec4 based = vec4(1.0);
+    if (m.named.w > 0.0) {
+        based = levelled(base, st, sx, sy);
+    }
     vec3 colour_here = reflectance * based.rgb;
     float there = m.sheer.x * based.a;
-    vec4 measured = levelled(measures, st, sx, sy);
+    vec4 measured = vec4(1.0);
+    if (m.named.x > 0.0) {
+        measured = levelled(measures, st, sx, sy);
+    }
     float metallic = m.numbers.x * measured.b;
     float roughness = m.numbers.y * measured.g;
     if (m.emissive.w > 0.0) {
@@ -433,8 +442,14 @@ void main() {
             }
         }
     }
-    float open = 1.0 + m.numbers.w * (levelled(opening, st, sx, sy).r - 1.0);
-    vec3 glowing = m.emissive.rgb * levelled(glow, st, sx, sy).rgb;
+    float open = 1.0;
+    if (m.named.y > 0.0) {
+        open = 1.0 + m.numbers.w * (levelled(opening, st, sx, sy).r - 1.0);
+    }
+    vec3 glowing = m.emissive.rgb;
+    if (m.named.z > 0.0) {
+        glowing *= levelled(glow, st, sx, sy).rgb;
+    }
 #endif
     vec3 to_eye = -normalize(rel);
     vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;

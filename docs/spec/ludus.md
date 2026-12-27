@@ -3150,6 +3150,29 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   those add work when the GPU changes hands, the times may be slightly
   higher on today's driver. They were not rerun on it.
 
+### 9.31 After M5.1: a cheaper scene pass
+
+M5.1 left the scene pass at 16 ms unlit and 23.5 ms lit at 1080p on the
+iGPU (§9.30). What is cut, in the order done; each cut leaves the
+picture as it was, which the reference tests hold it to.
+
+- **A finish reads only the textures it names.** The stage for a
+  finish with any texture read all of base colour, measures, occlusion
+  and glow at the level each asked for, and a texture the finish does
+  not name is the one white texel: three reads, three sizes and three
+  logarithms a pixel for the yard's ground, which names a base colour
+  alone and covers most of the screen. The finish's numbers now say
+  which it names (the block's fourth row), and the stage reads no
+  other; white times anything is the same number, so not a pixel
+  changes. Finishes alike in everything but which textures they name
+  no longer share their sixty-four bytes. llvmpipe: M1 27 of 27, M2 22
+  of 22. Not yet timed on the iGPU.
+- `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
+  fragment shader's machine code size and registers a pixel for the
+  iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no
+  texture 3,574 and 124, with textures 5,499 and 126. Size is not time,
+  but 124 registers a pixel is worth the driver side's eye.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

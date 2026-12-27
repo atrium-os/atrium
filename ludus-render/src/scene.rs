@@ -1426,10 +1426,12 @@ impl<D: Device> Renderer<D> {
             },
             0.0,
             0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
+            // Which of its textures it names beside the normal's: the
+            // stage reads no other, since each would read white.
+            if finish.metallic_roughness.is_some() { 1.0 } else { 0.0 },
+            if finish.occlusion.is_some() { 1.0 } else { 0.0 },
+            if finish.emissive_texture.is_some() { 1.0 } else { 0.0 },
+            if base.is_some() { 1.0 } else { 0.0 },
         ];
         let key = numbers.map(f32::to_bits);
         let own = match self.finishes.get_mut(&key) {

@@ -172,13 +172,29 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         }
     }
     // A finish's numbers are sixty-four bytes, held once however many
-    // materials have the same ones.
-    let mut numbers: Vec<[u32; 8]> = index
+    // materials have the same ones; which of its textures it names is
+    // among them, since a stage reads no other.
+    let named = |there: bool| if there { 1.0f32 } else { 0.0 };
+    let mut numbers: Vec<[u32; 12]> = index
         .finishes
         .iter()
         .map(|f| {
-            [f.metallic, f.roughness, f.normal_scale, f.occlusion_strength, f.emissive[0], f.emissive[1], f.emissive[2], if f.normal.is_some() { 1.0 } else { 0.0 }]
-                .map(f32::to_bits)
+            let base = index.materials.get(f.material as usize).is_some_and(|m| m.texture.is_some());
+            [
+                f.metallic,
+                f.roughness,
+                f.normal_scale,
+                f.occlusion_strength,
+                f.emissive[0],
+                f.emissive[1],
+                f.emissive[2],
+                named(f.normal.is_some()),
+                named(f.measures.is_some()),
+                named(f.occlusion.is_some()),
+                named(f.emissive_texture.is_some()),
+                named(base),
+            ]
+            .map(f32::to_bits)
         })
         .collect();
     numbers.sort_unstable();
