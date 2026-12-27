@@ -114,7 +114,7 @@ rdna2_vm_init(struct rdna2_softc *sc)
 	if (sc->pt_used == NULL)
 		sc->pt_used = bit_alloc(PT_POOL_PAGES, M_DEVBUF, M_WAITOK);
 	sc->vmids_used = 1;	/* VMID 0 is the kernel's */
-	return (0);
+	return (rdna2_gds_close(sc));
 }
 
 void
@@ -251,8 +251,8 @@ rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm)
 }
 
 /*
- * After a GFX reset: every live VMID's context on both hubs and its
- * SH_MEM apertures again, then a flush of each. The tables themselves are
+ * After a GFX reset: GDS closed to clients, every live VMID's context on
+ * both hubs and its SH_MEM apertures again, then a flush of each. The tables themselves are
  * in the carve-out, which the reset leaves alone. vm_sx held.
  */
 int
@@ -260,9 +260,10 @@ rdna2_vm_restore(struct rdna2_softc *sc)
 {
 	struct rdna2_vm vm;
 	u_int v;
-	int err = 0;
+	int err;
 
 	sx_assert(&sc->vm_sx, SA_XLOCKED);
+	err = rdna2_gds_close(sc);
 	for (v = 1; v < 16; v++) {
 		if ((sc->vmids_used & (1u << v)) == 0)
 			continue;
