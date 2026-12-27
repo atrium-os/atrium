@@ -585,7 +585,7 @@ int
 rdna2_hq_test(struct rdna2_softc *sc)
 {
 	struct rdna2_hq *qa = &hqt[0], *qb = &hqt[1];
-	uint32_t ib[4], sa, sb, st;
+	uint32_t ib[4], sa, sb, sb1, sb2, st;
 	uint64_t page;
 	u_int f0;
 	int ea, eb, err, t0, ms;
@@ -629,6 +629,12 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	device_printf(sc->dev, "hq: B reset alone: %d, in %d ms; its fence "
 	    "%s\n", err, ms, rdna2_hq_done(qb, sb) ? "retired" : "still owed");
 	ok = ok && err == 0 && rdna2_hq_done(qb, sb);
+	sb1 = sb;
+	device_printf(sc->dev, "hq: dead ranges: B's hung work %s (seq %u; "
+	    "fence %u before the wave kill, %u after)\n",
+	    rdna2_hq_dead(sc, qb, sb1) ? "reads failed" : "READS DONE", sb1,
+	    qb->rst_fence_pre, qb->rst_fence_post);
+	ok = ok && rdna2_hq_dead(sc, qb, sb1);
 
 	vmt_clear_out(0);
 	vmt_clear_out(1);
@@ -650,6 +656,31 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    st ? "FAULT" : "no fault");
 	ok = ok && eb == 0 && ea == 0 && vmt_good(0) == CS_THREADS &&
 	    vmt_good(1) == CS_THREADS && st == 0;
+
+	/*
+	 * A second hang and reset on B, with landed work between: the first
+	 * hang and the second read failed, and what landed between reads done.
+	 */
+	sb2 = sb;
+	rdna2_gmc_fault_clear(sc);
+	rdna2_pkt_ib(ib, VMT_FIB_VA, vmt[1].fib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb)) != 0)
+		return (err);
+	eb = rdna2_hq_wait(sc, qb, sb, 200);
+	(void)rdna2_ih_drain(sc, "hq fault 2");
+	err = rdna2_hq_reset(sc, qb);
+	rdna2_gmc_fault_clear(sc);
+	device_printf(sc->dev, "hq: dead ranges: the second hang seq %u; fence "
+	    "%u before the wave kill, %u after\n", sb, qb->rst_fence_pre,
+	    qb->rst_fence_post);
+	device_printf(sc->dev, "hq: dead ranges after a second reset: %d; the "
+	    "first hang %s, the work between %s, the second hang %s (%u "
+	    "range(s))\n", err,
+	    rdna2_hq_dead(sc, qb, sb1) ? "failed" : "DONE",
+	    rdna2_hq_dead(sc, qb, sb2) ? "FAILED" : "done",
+	    rdna2_hq_dead(sc, qb, sb) ? "failed" : "DONE", qb->ndead);
+	ok = ok && eb == ETIMEDOUT && err == 0 && rdna2_hq_dead(sc, qb, sb1) &&
+	    !rdna2_hq_dead(sc, qb, sb2) && rdna2_hq_dead(sc, qb, sb);
 	return (ok ? 0 : EIO);
 }
 

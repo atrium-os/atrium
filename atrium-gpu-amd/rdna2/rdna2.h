@@ -370,6 +370,15 @@ struct rdna2_softc {
 /* sysctl dummy_plant works (EPERM without this bit, set at attach): the
  * handover check's positive control. (0x10000 to 0x40000: rdna2-copy-bound's.) */
 #define RDNA2_INJECT_DUMMY_PLANT 0x80000
+/*
+ * The hq self-test's negative controls, each one old way of dead ranges:
+ * DEAD_WIDEN keeps one range and widens it over what landed between two
+ * resets; DEAD_NONE records none for a compute queue reset. (0x8000:
+ * rdna2-dummy-page's; 0x10000 to 0x40000: rdna2-copy-bound's; 0x80000:
+ * dummy_plant.)
+ */
+#define RDNA2_INJECT_DEAD_WIDEN	0x100000
+#define RDNA2_INJECT_DEAD_NONE	0x200000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -435,6 +444,13 @@ struct rdna2_hq_own {
 	uint32_t	uid;
 };
 
+/*
+ * Dead ranges a hardware queue keeps: one per reset that dropped work, so
+ * work that landed between two resets is not marked failed. When they run
+ * out the two oldest merge, widening (failed, never done).
+ */
+#define RDNA2_HQ_DEAD_N	4
+
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
@@ -467,11 +483,23 @@ struct rdna2_hq {
 	uint64_t	owner;
 	bool		held;
 	bool		kiq;
-	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
-	bool		dead;
-	uint32_t	dead_lo, dead_hi;
+	/*
+	 * Submissions a reset dropped, oldest first: each [lo, hi] reads as
+	 * failed, never done, whatever the fence says. hq_mtx.
+	 */
+	u_int		ndead;
+	struct {
+		uint32_t lo, hi;
+	}		dead[RDNA2_HQ_DEAD_N];
+	/*
+	 * The last rdna2_hq_reset's fence, read before the waves were killed
+	 * and again after (as the old code read it), for the self-test.
+	 */
+	uint32_t	rst_fence_pre, rst_fence_post;
 };
 void	rdna2_mec_enable(struct rdna2_softc *sc);
+void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t lo, uint32_t hi);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
 void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);

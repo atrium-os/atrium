@@ -153,9 +153,10 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 		 * A GPU reset dropped (fence, dead_hi] and left the fence: that
 		 * work never runs again, so it cannot be what is stuck now.
 		 */
-		if (q->dead && (int32_t)(next - q->dead_lo) >= 0 &&
-		    (int32_t)(q->dead_hi - next) >= 0)
-			next = q->dead_hi + 1;
+		for (u_int d = 0; d < q->ndead; d++)
+			if ((int32_t)(next - q->dead[d].lo) >= 0 &&
+			    (int32_t)(q->dead[d].hi - next) >= 0)
+				next = q->dead[d].hi + 1;
 		o = &q->own[next % RDNA2_HQ_OWN];
 		blame = 0;
 		if ((int32_t)(q->seq - next) >= 0 && o->seq == next) {
@@ -643,13 +644,49 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 bool
 rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 {
-	bool dead;
+	bool dead = false;
+	u_int d;
 
 	mtx_lock(&sc->hq_mtx);
-	dead = q->dead && (int32_t)(seq - q->dead_lo) >= 0 &&
-	    (int32_t)(q->dead_hi - seq) >= 0;
+	for (d = 0; d < q->ndead && !dead; d++)
+		dead = (int32_t)(seq - q->dead[d].lo) >= 0 &&
+		    (int32_t)(q->dead[d].hi - seq) >= 0;
 	mtx_unlock(&sc->hq_mtx);
 	return (dead);
+}
+
+/*
+ * [lo, hi] was dropped by a reset: it reads as failed from now on. Joined
+ * to the newest range when it touches it; else a range of its own, so what
+ * landed between two resets stays done. Out of ranges, the two oldest merge
+ * (the work between them reads failed: the safe side). hq_mtx held.
+ */
+void
+rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t lo,
+    uint32_t hi)
+{
+	u_int n = q->ndead;
+
+	if ((int32_t)(hi - lo) < 0)
+		return;
+	if ((sc->inject & RDNA2_INJECT_DEAD_WIDEN) != 0 && n > 0) {
+		q->dead[0].hi = hi;	/* the old way: one range, widened */
+		return;
+	}
+	if (n > 0 && (int32_t)(lo - (q->dead[n - 1].hi + 1)) <= 0) {
+		if ((int32_t)(hi - q->dead[n - 1].hi) > 0)
+			q->dead[n - 1].hi = hi;
+		return;
+	}
+	if (n == RDNA2_HQ_DEAD_N) {
+		q->dead[0].hi = q->dead[1].hi;
+		memmove(&q->dead[1], &q->dead[2],
+		    (RDNA2_HQ_DEAD_N - 2) * sizeof(q->dead[0]));
+		n--;
+	}
+	q->dead[n].lo = lo;
+	q->dead[n].hi = hi;
+	q->ndead = n + 1;
 }
 
 /*
@@ -679,11 +716,8 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;
 		fence = hq_wb(q)[WB_FENCE / 4];
-		if ((int32_t)(q->seq - fence) > 0) {
-			q->dead = true;
-			q->dead_lo = fence + 1;
-			q->dead_hi = q->seq;
-		}
+		if ((int32_t)(q->seq - fence) > 0)
+			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 	}
 	rdna2_mec_enable(sc);
 	for (i = 0; i < nitems(sc->hq_live); i++) {
@@ -738,13 +772,26 @@ rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int
 rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	uint32_t fence;
 	int err, err2;
 
 	if (!q->live)
 		return (ENXIO);
 	mtx_lock(&sc->hq_mtx);
+	/*
+	 * The dropped range starts after the fence as it stands before the
+	 * waves are killed: killing a hung wave can let the CP run on to its
+	 * end-of-pipe write, so a fence read after the kill can name work that
+	 * never finished. Work whose fence lands between this read and the kill
+	 * reads failed too (EIO for work that may have finished: the safe side,
+	 * never done for work that did not). Both reads are atomic loads: the
+	 * GPU writes the word, and the compiler must not merge them.
+	 */
+	fence = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
+	q->rst_fence_pre = fence;
 	err = rdna2_rlc_safe_mode(sc, true);
 	sq_kill_vmid(sc, q->vmid);
+	q->rst_fence_post = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
 	if (q->gfx) {
 		(void)rdna2_rlc_safe_mode(sc, false);
 		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
@@ -762,17 +809,9 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			/*
 			 * What had not landed never runs: a dead range, so
 			 * other clients of a shared ring see EIO, not done.
-			 * A range already dead is widened, never dropped
-			 * (work between that lands as failed, not done).
 			 */
-			uint32_t fence = hq_wb(q)[WB_FENCE / 4];
-
-			if ((int32_t)(q->seq - fence) > 0) {
-				if (!q->dead)
-					q->dead_lo = fence + 1;
-				q->dead = true;
-				q->dead_hi = q->seq;
-			}
+			if ((int32_t)(q->seq - fence) > 0)
+				rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 			hq_wb(q)[WB_FENCE / 4] = q->seq;
 			err2 = gq_program(sc, q);
 		}
@@ -789,7 +828,14 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (err == 0)
 		err = err2;
 	if (err == 0) {
-		/* Fences up to now are void: mark them done, as failed. */
+		/*
+		 * What had not landed never runs: a dead range first, then
+		 * the fence moves past it, so that work reads failed, never
+		 * done, whoever asks.
+		 */
+		if ((int32_t)(q->seq - fence) > 0 &&
+		    (sc->inject & RDNA2_INJECT_DEAD_NONE) == 0)
+			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 		hq_wb(q)[WB_FENCE / 4] = q->seq;
 		err = hq_program(sc, q);
 	}
