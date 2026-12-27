@@ -1028,6 +1028,7 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 
 	if (!handover)
 		return (0);
+	rdna2_gds_retry(sc);
 	if (sc->turns)
 		err = rdna2_clean_turn(sc);
 	else if ((sc->inject & RDNA2_INJECT_CLEAN_ON_GQ) != 0 && (q->gfx ||

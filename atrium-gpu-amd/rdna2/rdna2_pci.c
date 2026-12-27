@@ -938,6 +938,11 @@ rdna2_attach(device_t dev)
 	    "1: a handover zeroes GDS (kenv hw.atrium_rdna2.clean_gds)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_zero_failed", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->gds_zero_failed, 0, priv_uint_sysctl, "IU",
+	    "jobs that should have zeroed GDS (attach, recovery) and failed");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gds_word", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    gds_word_sysctl, "IU", "GDS's first word (root; for the tests)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),

@@ -205,12 +205,14 @@ struct rdna2_softc {
 	u_int			switch_hangs;	/* sequences that stuck the ring */
 	bool			clean_gds;	/* kenv clean_gds, at attach */
 	/*
-	 * GDS holds what was there before attach or a GPU reset: the next clean
-	 * zeroes it, clean_gds or not. gds_zero_bad: the job for it failed
-	 * once and is not tried by itself again.
+	 * GDS holds what was there before attach or a GPU reset, because the job
+	 * that zeroes it failed (gds_owed). With clean_gds the next clean does
+	 * it, or fails. Without, the job is tried once more at the next handover,
+	 * and after a second failure never again (gds_zero_bad).
 	 */
 	bool			gds_owed;
 	bool			gds_zero_bad;
+	u_int			gds_zero_failed;
 	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
@@ -752,6 +754,7 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
 void	rdna2_gds_zero(struct rdna2_softc *sc, const char *when);
+void	rdna2_gds_retry(struct rdna2_softc *sc);
 /*
  * With turns on two MEC slots are set aside: the cleaner's (pipe 3 queue 3),
  * and one only the client node, the compositor's, may take (pipe 2 queue 3),
@@ -775,6 +778,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_LATCH	0x200	/* a virtual queue's fault stays */
 #define RDNA2_TURN_TEST_SW_HANG	0x400	/* one switch after an app's work hangs */
 #define RDNA2_TURN_TEST_PERF	0x800	/* a handover leaves the counters on */
+#define RDNA2_TURN_TEST_GDS_FAIL 0x1000	/* rdna2_gds_zero's job is not run */
 int	rdna2_switch_prepare(struct rdna2_softc *sc);
 void	rdna2_switch_free(struct rdna2_softc *sc);
 int	rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q);

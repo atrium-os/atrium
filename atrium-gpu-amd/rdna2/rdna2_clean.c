@@ -308,7 +308,6 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0 &&
 	    sc->clean_hangs < RDNA2_CLEAN_HANGS;
 	sbintime_t t0 = sbinuptime();
-	bool gds;
 	u_int to0 = sc->hq_wait_timeouts;
 	u_int ms;
 	volatile uint32_t *cnt;
@@ -367,8 +366,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
 	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B, CLEAN_SPINS);
-	gds = sc->clean_gds || sc->gds_owed;
-	if (gds)
+	if (sc->clean_gds)
 		clean_gds_put(sc, &ib);
 	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
 		for (u_int i = 0; i < CLEAN_IB_DW; i++)
@@ -401,7 +399,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    CLEAN_WAVES_A, cnt[1], CLEAN_WAVES_B);
 		return (EIO);
 	}
-	if (gds)
+	if (sc->clean_gds)
 		sc->gds_owed = false;
 	t0 = sbinuptime() - t0;
 	ms = (u_int)(t0 / SBT_1MS);
@@ -432,34 +430,21 @@ clean_slot(struct rdna2_softc *sc)
 	return (slot);
 }
 
-/*
- * GDS to zero at attach, before any client node, and in each recovery, before
- * any client's work runs again: what an earlier driver or owner left there is
- * nobody's to read. On a queue of its own. If it can't (no free slot, or it
- * failed), the next handover's clean does it (gds_owed).
- */
-void
-rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
+/* One job that zeroes GDS, on a queue of its own. */
+static int
+gds_zero_run(struct rdna2_softc *sc)
 {
 	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
 	struct clean_ib ib;
 	struct rdna2_hq *q;
-	uint32_t was, now, seq;
+	uint32_t seq;
 	u_int slot;
 	int err;
 
-	sc->gds_owed = true;
-	if (sc->ip.gc.nbase < 2 || sc->gds_zero_bad)
-		return;
-	if ((slot = clean_slot(sc)) == n) {
-		device_printf(sc->dev, "gds: %s: no MEC slot free: the next "
-		    "handover zeroes it\n", when);
-		return;
-	}
-	mtx_lock(&sc->hq_mtx);
-	gc1_w(sc, GDS_RD_ADDR, 0);
-	was = gc1_r(sc, GDS_RD_DATA);
-	mtx_unlock(&sc->hq_mtx);
+	if ((sc->turn_test & RDNA2_TURN_TEST_GDS_FAIL) != 0)
+		return (EIO);
+	if ((slot = clean_slot(sc)) == n)
+		return (EBUSY);
 	memset(&ib, 0, sizeof(ib));
 	clean_gds_put(sc, &ib);
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
@@ -473,15 +458,67 @@ rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
 	free(q, M_DEVBUF);
 	mtx_lock(&sc->hq_mtx);
 	sc->hq_slots &= ~(1u << slot);	/* hq_bad keeps it if it stuck */
-	gc1_w(sc, GDS_RD_ADDR, 0);
-	now = gc1_r(sc, GDS_RD_DATA);
 	mtx_unlock(&sc->hq_mtx);
-	if (err == 0)
-		sc->gds_owed = false;
-	else
-		sc->gds_zero_bad = true;
+	return (err);
+}
+
+static uint32_t
+gds_first(struct rdna2_softc *sc)
+{
+	uint32_t v;
+
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, GDS_RD_ADDR, 0);
+	v = gc1_r(sc, GDS_RD_DATA);
+	mtx_unlock(&sc->hq_mtx);
+	return (v);
+}
+
+/*
+ * GDS to zero at attach, before any client node, and in each recovery, before
+ * any client's work runs again: what an earlier driver or owner left there is
+ * nobody's to read. A failure is counted (gds_zero_failed) and left to the
+ * next handover; until then no recovery tries again, so a job that itself
+ * needs a GPU reset can't cause one after another.
+ */
+void
+rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
+{
+	uint32_t was;
+	int err;
+
+	if (sc->ip.gc.nbase < 2 || sc->gds_owed || sc->gds_zero_bad)
+		return;
+	was = gds_first(sc);
+	if ((err = gds_zero_run(sc)) != 0) {
+		sc->gds_owed = true;
+		sc->gds_zero_failed++;
+	}
 	device_printf(sc->dev, "gds: %s: %s (%d); its first word %#x, then "
-	    "%#x\n", when, err == 0 ? "zeroed" : "NOT zeroed", err, was, now);
+	    "%#x\n", when, err == 0 ? "zeroed" : "NOT ZEROED, tried again at "
+	    "the next handover", err, was, gds_first(sc));
+}
+
+/*
+ * At a handover, before its clean, when the above failed. With clean_gds the
+ * clean itself zeroes GDS, or fails. Without, this second try is the last, and
+ * the handover goes on whatever comes of it.
+ */
+void
+rdna2_gds_retry(struct rdna2_softc *sc)
+{
+	int err;
+
+	if (!sc->gds_owed || sc->clean_gds)
+		return;
+	sc->gds_owed = false;
+	if ((err = gds_zero_run(sc)) != 0) {
+		sc->gds_zero_bad = true;
+		sc->gds_zero_failed++;
+	}
+	device_printf(sc->dev, "gds: second try: %s (%d)\n", err == 0 ?
+	    "zeroed" : "NOT ZEROED, not tried again: it keeps what it held",
+	    err);
 }
 
 /*

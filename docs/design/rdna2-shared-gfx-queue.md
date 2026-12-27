@@ -684,7 +684,10 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   gdsreg` probes it. The kernel puts nothing in GDS: no kernel job or register
   write stores there, and only VMID 0 has a range. What was in it before
   attach or a GPU reset is zeroed at attach and in each recovery
-  (`rdna2_gds_zero`; if that fails, by the next handover's clean). The remedy
+  (`rdna2_gds_zero`). A failure is logged and counted (`gds_zero_failed`) and
+  tried once more at the next handover; if that fails too, GDS keeps what it held
+  and work goes on (control: `turns_test` 0x1000). With `clean_gds` on, the
+  handover's clean must zero it, or nobody gets the GPU. The remedy
   between owners, kenv `clean_gds` (off until it has run): the cleaner zeroes
   all 64 KiB from VMID 0 with `DMA_DATA` at every handover. It goes on by
   default if the probe shows that clients reach GDS; if the CP refuses them, it
