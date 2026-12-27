@@ -3339,7 +3339,9 @@ path a game falls back to where a surface cannot be shared.
   this slot bound in this window with the same size and format, the copy
   replaces the texture's texels (`EnvelopeFrontend::update_whole_slot`):
   no hash and nothing kept. Anything else sets the texture the old way.
-  Peregrinus's shared frames gain the same.
+  Peregrinus's shared frames
+  will gain the same once a runtime turns them on
+  (`FrescoBridge::set_shm_slots`; only its tests do today).
 - **Nothing is shared by hash after that.** Renderers keep textures by slot
   number and use a hash only to find a blob's bytes at upload, so
   replacing a slot's texels cannot change another slot that was set from
