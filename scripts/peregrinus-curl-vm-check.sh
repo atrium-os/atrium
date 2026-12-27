@@ -13,18 +13,21 @@
 # 3.5.10 (Library/bin of each; curl, Zlib, BSD, MIT, Apache licences). They are the program
 # under test, fetched by whoever runs this, and not part of the tree or an image.
 #
-# The host needs python3, sshd and ssh-keygen: it runs a web server and an SFTP server on its
-# own loopback for the run, which the guest reaches at the test network's gateway (FETCH_GW).
+# The host needs root, python3, curl, sshd and the ssh client tools: it runs a web server and an
+# SFTP server on its own loopback for the run, which the guest reaches at the test network's
+# gateway (FETCH_GW). The guest holds a key to the SFTP server, so that server is closed to all
+# but the download: an unprivileged user, a chroot with the one file, read-only, no forwarding.
 # Guest: as for scripts/peregrinus-spawn-vm-check.sh, and like it this puts a throwaway
 # publisher key in the guest's trust list and takes it out when it ends.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-curl 11
+gate_begin peregrinus-curl 15
 : "${CURL_WIN:?the folder with curl.exe and its libraries}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 DLLS="libcurl.dll zlib.dll libssh2.dll psl-5.dll icuuc79.dll icudt79.dll libcrypto-3-x64.dll libssl-3-x64.dll"
 for f in curl.exe $DLLS; do [ -s "$CURL_WIN/$f" ] || gate_abort "no $f in $CURL_WIN"; done
 SSHD="${SSHD:-/usr/sbin/sshd}"; [ -x "$SSHD" ] || gate_abort "the host needs sshd ($SSHD)"
+[ "$(id -u)" = 0 ] || gate_abort "run as root: the SFTP server's chroot needs it"
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
@@ -33,45 +36,82 @@ T=x86_64-unknown-freebsd
 W="${1:-${PG_WORK:-$(mktemp -d)}}"; mkdir -p "$W"; W="$(cd "$W" && pwd)"
 P=/var/tmp/pgcu
 IDP=org.atrium.peregrinus.cu$(date +%s)
-FETCH_GW="${FETCH_GW:-10.0.2.2}"; WEB_PORT="${WEB_PORT:-18434}"; SFTP_PORT="${SFTP_PORT:-18435}"
+FETCH_GW="${FETCH_GW:-10.0.2.2}"
+free_port() { python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+WEB_PORT="${WEB_PORT:-$(free_port)}"; SFTP_PORT="${SFTP_PORT:-$(free_port)}"
+SFTP_USER=nobody
 
 [ "$(got 'test -f /etc/atrium-disposable-guest && echo yes')" = yes ] \
     || gate_abort "the guest is not marked disposable (/etc/atrium-disposable-guest): this gate changes its trust list"
 GUEST_IP=$(got "ifconfig vtnet0 inet | awk '/inet /{print \$2; exit}'")
-WEB=; SFTP=
-cleanup() {
+WEB=; J=
+# Everything that holds the key: the servers and their folder here, every copy in the guest.
+clean_host() {
     [ -z "$WEB" ] || kill "$WEB" 2>/dev/null
-    [ -z "$SFTP" ] || kill "$SFTP" 2>/dev/null
-    rm -f "$W/keys/user" "$W/keys/host" "$W/stage/win/user.key" "$W/stage.tgz"
-    got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win" >/dev/null 2>&1
+    [ -z "$J" ] || { [ ! -s "$J/sshd.pid" ] || kill "$(cat "$J/sshd.pid")" 2>/dev/null; rm -rf "$J"; }
+    WEB=; J=; rm -rf "$W/stage" "$W/stage.tgz"
 }
-trap cleanup EXIT
+clean_guest() {
+    got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win $P/k $P/s.tgz /var/lib/atrium/apps/$IDP*" >/dev/null 2>&1
+}
+trap 'clean_host; clean_guest' EXIT
+trap 'exit 1' HUP INT TERM
 
 # The servers, on the host's loopback. The file is fresh random text, so a right copy can only
-# come from here on this run. The SFTP server takes one throwaway key and serves read-only.
-mkdir -p "$W/web" "$W/keys"; rm -f "$W"/keys/user* "$W"/keys/host*
+# come from here on this run. J is not under /tmp: sshd wants every folder above a chroot to be
+# writable by root alone.
+mkdir -p "$W/web"
 head -c 100000 /dev/urandom | od -An -v -tx1 | tr -d ' ' > "$W/web/body.txt"
 SUM=$(sha256sum < "$W/web/body.txt" | cut -d' ' -f1)
-ssh-keygen -q -t ed25519 -N '' -f "$W/keys/host"; ssh-keygen -q -t rsa -b 3072 -m PEM -N '' -f "$W/keys/user"
-HOSTFP=$(ssh-keygen -lf "$W/keys/host.pub" | awk '{print substr($2, 8)}')
-cat > "$W/sshd.conf" <<EOF
+J=$(mktemp -d /run/pg-curl-sftp.XXXXXX) || gate_abort "no folder for the SFTP server"
+chmod 755 "$J"; mkdir -m 755 "$J/files"; install -m 644 "$W/web/body.txt" "$J/files/body.txt"
+ssh-keygen -q -t ed25519 -N '' -f "$J/host"; ssh-keygen -q -t rsa -b 3072 -m PEM -N '' -f "$J/user"
+HOSTFP=$(ssh-keygen -lf "$J/host.pub" | awk '{print substr($2, 8)}')
+KEYLINE=$(sed -n 5p "$J/user")
+printf 'restrict %s\n' "$(cat "$J/user.pub")" > "$J/authorized"; chmod 644 "$J/authorized"
+printf '[127.0.0.1]:%s %s\n' "$SFTP_PORT" "$(cut -d' ' -f1,2 "$J/host.pub")" > "$J/known"
+cat > "$J/sshd.conf" <<EOF
 Port $SFTP_PORT
 ListenAddress 127.0.0.1
-HostKey $W/keys/host
-AuthorizedKeysFile $W/keys/user.pub
-StrictModes no
+HostKey $J/host
+AuthorizedKeysFile $J/authorized
+PidFile $J/sshd.pid
+AllowUsers $SFTP_USER
+PermitRootLogin no
+AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-PermitRootLogin prohibit-password
+DisableForwarding yes
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+ChrootDirectory $J/files
 ForceCommand internal-sftp -R
 Subsystem sftp internal-sftp -R
-PidFile none
 EOF
 mkdir -p /run/sshd 2>/dev/null
 : > "$W/sshd.log"
-"$SSHD" -D -f "$W/sshd.conf" -E "$W/sshd.log" & SFTP=$!
+"$SSHD" -D -f "$J/sshd.conf" -E "$W/sshd.log" &
 python3 -I -m http.server "$WEB_PORT" --bind 127.0.0.1 --directory "$W/web" >"$W/web.log" 2>&1 & WEB=$!
-sleep 1; kill -0 $SFTP 2>/dev/null && kill -0 $WEB 2>/dev/null || gate_abort "a server did not start ($W/sshd.log, $W/web.log)"
+sleep 1; [ -s "$J/sshd.pid" ] && kill -0 "$(cat "$J/sshd.pid")" 2>/dev/null && kill -0 $WEB 2>/dev/null || gate_abort "a server did not start ($W/sshd.log, $W/web.log)"
+
+# What the key opens, tried from here with the usual client: the one file and nothing else.
+SSHO="-F none -i $J/user -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$J/known -o ConnectTimeout=5"
+fetch() { rm -f "$J/got"; sftp -q $SSHO -P "$SFTP_PORT" "$SFTP_USER@127.0.0.1:$1" "$J/got" >/dev/null 2>&1; [ -s "$J/got" ] && echo read || echo refused; }
+UP=$(printf 'put %s /new.txt\n' "$J/known" | sftp -q $SSHO -P "$SFTP_PORT" -b - "$SFTP_USER@127.0.0.1" >/dev/null 2>&1 && echo written || echo refused)
+check "the test's SFTP key reads the one file, nothing outside its folder, and writes nothing" "read refused refused refused 1" \
+    "$(fetch /body.txt) $(fetch /etc/hostname) $(fetch ../../../etc/hostname) $UP $(ls "$J/files" | wc -l)"
+LP=$(free_port); ssh $SSHO -N -L "127.0.0.1:$LP:127.0.0.1:$WEB_PORT" -p "$SFTP_PORT" "$SFTP_USER@127.0.0.1" 2>"$W/forward.log" & FWD=$!
+i=0; while [ $i -lt 25 ] && ! grep -q 'prohibited' "$W/forward.log"; do
+    curl -s --noproxy '*' -m 2 -o "$W/forward.out" "http://127.0.0.1:$LP/forwarded" ; i=$((i+1)); sleep 0.2; done
+kill $FWD 2>/dev/null
+check "and opens no way to the host's other services (ssh -L)" "yes 0" \
+    "$(grep -q 'administratively prohibited' "$W/forward.log" && echo yes) $(grep -c 'forwarded' "$W/web.log")"
+accepted() { grep -c 'Accepted publickey' "$W/sshd.log"; }
 
 set -- env   # dash passes no arguments to a sourced file
 . "$ROOT/scripts/cloud-vm.sh" >/dev/null 2>&1
@@ -92,12 +132,12 @@ cp "$ROOT/peregrinus/peregrinus-pack/target/$T/release/peregrinus-pack" "$ROOT/p
    "$O/opifex" "$O/opifexd" "$O/opifex-check" "$O/opifex-fetch" "$S/" || gate_abort "a built file is missing"
 cp "$PEREGRINUS_LIB_DIR/libperegrinus.so" "$S/libperegrinus.so.1" || gate_abort "no libperegrinus.so"
 for f in curl.exe $DLLS; do cp "$CURL_WIN/$f" "$S/win/"; done
-cp "$W/keys/user" "$S/win/user.key"; cp "$W/keys/user.pub" "$S/win/user.pub"
+cp "$J/user" "$S/win/user.key"; cp "$J/user.pub" "$S/win/user.pub"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
 # One app per line: id suffix, network capability, curl's arguments. An app starts in the root
 # of its bundle; the program's own folder is /guest there.
 HTTP="http://$FETCH_GW:$WEB_PORT/body.txt"
-SFTPARGS="-u $(id -un): --key /guest/user.key --pubkey /guest/user.pub sftp://$FETCH_GW:$SFTP_PORT$W/web/body.txt"
+SFTPARGS="-u $SFTP_USER: --key /guest/user.key --pubkey /guest/user.pub sftp://$FETCH_GW:$SFTP_PORT/body.txt"
 OTHERFP=$(printf x | openssl dgst -sha256 -binary | openssl base64 | tr -d =)
 APPS="version none -V
 http full $HTTP
@@ -168,8 +208,12 @@ check "the manifest asks for the plain windows class and the network, and nothin
     "$(has "$M" '^syscalls = "windows"$') $(has "$M" '^network = "full"') $(has "$M" 'resources') $(has "$M" 'graphics') $(has "$M" '^paths')"
 
 # launch NAME: install the app if it is not, run it to its end and take it off the guest's
-# small disk again. Its output stays in the guest (NAME.out, NAME.err).
-launch() { [ "$1" = http ] || install "$1"; launch1 "$1"; got "rm -rf $A$1" >/dev/null; }
+# small disk again, archive included. Its output stays in the guest (NAME.out, NAME.err).
+launch() {
+    [ "$1" = http ] || install "$1"
+    launch1 "$1"
+    got "rm -rf $A$1 $P/web/gate.invalid/app-$1.insula; find $P/state -type f -size +5M -delete; sync" >/dev/null
+}
 launch1() { "$V" "cd $P; timeout 150 portcullis launch $IDP$1 > $1.out 2> $1.err < /dev/null; echo \"rc=\$?\" > $1.rc" >/dev/null 2>&1; got "cat $P/$1.rc; head -c 600 $P/$1.err"; }
 sum() { got "sha256 -q $P/$1.out"; }
 size() { got "wc -c < $P/$1.out" | tr -d ' '; }
@@ -177,12 +221,12 @@ R=$(launch version); O=$(got "cat $P/version.out"); printf '%s\n' "$O" | head -1
 check "curl starts and names its libraries" "1 1 1" "$(has "$R" '^rc=0$') $(has "$O" '^curl 8') $(has "$O" 'libssh2/')"
 R=$(launch http); printf '%s\n' "$R" | head -3 | sed 's/^/    http: /'
 check "it downloads a file over HTTP from outside the machine, byte for byte" "1 $SUM" "$(has "$R" '^rc=0$') $(sum http)"
-R=$(launch sftp); printf '%s\n' "$R" | head -3 | sed 's/^/    sftp: /'
+N0=$(accepted); R=$(launch sftp); printf '%s\n' "$R" | head -3 | sed 's/^/    sftp: /'
 check "and over SFTP, with the server's key checked and a key of its own; the server saw that key" "1 $SUM 1" \
-    "$(has "$R" '^rc=0$') $(sum sftp) $(grep -c 'Accepted publickey' "$W/sshd.log")"
-R=$(launch wronghost); printf '%s\n' "$R" | head -3 | sed 's/^/    wrong host key: /'
-check "with another host key expected it refuses before signing in" "1 0 1" \
-    "$(has "$R" '^rc=60$') $(size wronghost) $(grep -c 'Accepted publickey' "$W/sshd.log")"
+    "$(has "$R" '^rc=0$') $(sum sftp) $(($(accepted) - N0))"
+N0=$(accepted); R=$(launch wronghost); printf '%s\n' "$R" | head -3 | sed 's/^/    wrong host key: /'
+check "with another host key expected it refuses before signing in" "1 0 0" \
+    "$(has "$R" '^rc=60$') $(size wronghost) $(($(accepted) - N0))"
 R=$(launch self); printf '%s\n' "$R" | head -3 | sed 's/^/    self: /'
 check "the machine it runs on is out of reach (its own sshd answers the machine itself)" "1 1" \
     "$(has "$R" '^rc=28$') $(got "nc -z -w 3 $GUEST_IP 22 && echo open" | grep -c open)"
@@ -192,4 +236,12 @@ check "with loopback only the download fails and the server sees no request" "1 
 D=$(got "dmesg | grep 'sysfil:.*denied'"); printf '%s\n' "$D" | grep . | sort | uniq -c | head -4 | sed 's/^/    /'
 check "every one of them was installed by the package daemon" 6 "$(grep -c '"answer":"done"' "$W/install.log")"
 check "no call of any of them was refused by the filter" 0 "$(printf '%s' "$D" | grep -c denied)"
+
+# The key goes with the run. The search is tried first while the key is still there.
+keys() { got "find /var /tmp /atrium -type f -size -64k -print0 | xargs -0 grep -lF '$KEYLINE' | wc -l" | tr -d ' '; }
+K0=$(keys); PID=$(cat "$J/sshd.pid"); J0=$J; clean_host; clean_guest; wait "$PID" 2>/dev/null
+check "the guest holds no copy of the key any more, packed or not" "found 0 0" \
+    "$([ "${K0:-0}" -gt 0 ] && echo found) $(keys) $(got "ls -d $P/web $P/state $P/win /var/lib/atrium/apps/$IDP* 2>/dev/null | wc -l" | tr -d ' ')"
+check "and the SFTP server, its folder and its keys are gone from the host" "stopped 0" \
+    "$(kill -0 "$PID" 2>/dev/null || echo stopped) $(ls -d "$J0" "$W/stage" "$W/stage.tgz" 2>/dev/null | wc -l)"
 gate_end

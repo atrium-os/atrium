@@ -1059,13 +1059,18 @@ Not done yet: HTTPS for programs that leave it to Windows (§10.17); IPv6 from a
 `scripts/peregrinus-curl-vm-check.sh` runs an unmodified curl 8.24.0 for Windows
 (conda-forge's build, with its own libssh2, OpenSSL, zlib, libpsl and ICU) as signed,
 installed apps of the `windows-networked` class: one process, no memory limit, no files,
-no graphics. In the cloud amd64 guest, 11 of 11:
+no graphics. In the cloud amd64 guest, 15 of 15:
 
 - HTTP and SFTP downloads from servers outside the guest arrive byte for byte. For SFTP the
   program checks the server's key and signs in with one of its own; with another key
   expected it refuses before signing in.
 - The machine the app runs on stays out of reach, and with `network = "loopback"` the
   download fails and the server sees no request. The filter refuses none of its calls.
+
+The guest holds a key to the test's SFTP server on the host, so that server is closed to all
+but the download, and the check proves it: an unprivileged user in a chroot with the one file,
+read-only, no forwarding of any kind, fresh keys and a random port each run, and no copy of
+the key left in the guest or on the host afterwards.
 
 The engine lacked one call, `_wsopen_s` (Vaahana PR 179).
 
