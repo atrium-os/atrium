@@ -1388,6 +1388,17 @@ pub const COUNTER_STEP_PART: u64 = 1 << 16;
 /// as they were, which works only because every argument is still in
 /// its register then.
 pub mod x86_64 {
+    /// The page every address space has for making calls, as bytes:
+    /// the instruction and a return. Only here may a `SYSCALL` be
+    /// (kernel spec §5.2); the rest is breakpoints, so that running
+    /// into it stops in the program. A program calls the address of
+    /// its trap page plus [`TRAP_PAGE_CALL`].
+    pub const TRAP_PAGE_CODE: [u8; 3] = [0x0f, 0x05, 0xc3];
+    /// What the rest of the page is filled with: `INT3`.
+    pub const TRAP_PAGE_FILL: u8 = 0xcc;
+    /// Where in the page the one `SYSCALL` is.
+    pub const TRAP_PAGE_CALL: u64 = 0;
+
     numbered! {
         /// The general registers, by their number in an instruction's
         /// encoding.

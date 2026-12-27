@@ -147,15 +147,9 @@ pub fn apply(r: &mut impl Registers, entries: Entries, page: u64) -> Result<(), 
     Ok(())
 }
 
-/// The page every address space has for making calls, as bytes: the
-/// instruction and a return. Only here may a `SYSCALL` be (kernel
-/// spec §5.2); the rest is breakpoints, so that running into it
-/// stops in the program.
-pub const TRAP_PAGE_CODE: [u8; 3] = [0x0f, 0x05, 0xc3];
-/// What the rest of the page is filled with: `INT3`.
-pub const TRAP_PAGE_FILL: u8 = 0xcc;
-/// Where in the page the one `SYSCALL` is.
-pub const TRAP_PAGE_CALL: u64 = 0;
+/// The page every address space has for making calls: what a
+/// program that makes one must know of it is the ABI's.
+pub use columen_abi::x86_64::{TRAP_PAGE_CALL, TRAP_PAGE_CODE, TRAP_PAGE_FILL};
 /// The bytes of `SYSCALL`.
 pub const CALL_BYTES: [u8; 2] = [0x0f, 0x05];
 
