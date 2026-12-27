@@ -872,11 +872,18 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
     anonymous mappings coalesce into one object that carries the swap charge, and the
     charge is given back only when the object's tail is unmapped or the object dies.
     A candidate kernel patch: for an object with one mapping, credit any removed range.
-    Not started (Shankar's call). Not yet tested, and possibly worse: an allocator that
-    keeps its address space and frees with `madvise` rather than `munmap` (jemalloc with
-    retain) would never be credited for freed heap even with that patch, so `swapuse`
-    would bound the most a program ever reserved, not what it uses. Test with a native
-    program that grows, frees and grows again before deciding anything.
+    Not started (Shankar's call).
+  - **Freed heap is never given back either** (cloud guest, 2026-12-27,
+    `scripts/commit-limit/heap-credit.c` in a jail at `swapuse:deny=256M`): a native
+    program grew its heap to 150 MiB with `malloc`, freed all of it, and 15 s later the
+    jail's `swapuse` had not moved (195 MiB) and 150 MiB asked of the kernel directly
+    was refused; the heap itself could be grown again. The same with
+    `MALLOC_CONF=retain:false`, with decay times of 0, and with both (179 to 195 MiB
+    throughout). So under this rule `swapuse` bounds the most a program has ever
+    reserved, not what it uses now. With the allocator giving memory back by `munmap`
+    (`retain:false`) the unmap gap above still keeps the charge, so whether the kernel
+    patch plus that setting would be enough can only be tested with the patch; with the
+    default allocator the patch alone is not enough.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:
