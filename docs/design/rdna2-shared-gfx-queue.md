@@ -379,7 +379,7 @@ the client's to set (from the register's meaning, not measured).
 - **The turn's limit: 250 ms, only while another account waits** (100 ms
   while the compositor does). It runs from the later of two moments: the
   holder's work last moved on, or the other's job began to wait. Past it the
-  job is killed and counts as a hang. An app alone has no limit but the 4 s
+  job is killed, as one of the free kills (9.4). An app alone has no limit but the 4 s
   hang check. Both numbers are kenvs, and the check runs on the 100 ms tick,
   so a kill comes up to 100 ms late. The work an account wrote while it was
   alone gets this limit for each job once somebody waits, and 4 s in all.
@@ -424,7 +424,7 @@ wait without a bound.
 ### 9.2 What must change in the driver
 
 - **`q->seq` stays the last number written; listed jobs have the numbers after
-  it.** Today the last number given out and the last written are the same,
+  it.** Without turns every number is written as it is given out,
   and dead ranges, kill marks and the wait after a wave kill all go up to it.
   They must keep meaning *written*. Otherwise a reset or a kill marks as lost
   jobs that never started, and the wait after a kill waits for a fence nobody
@@ -487,10 +487,16 @@ hardware can lose them. They wait.
 | **Exit or close mid-job** | the job has 1 s, then the kill; its listed jobs are cancelled at once | a wait of up to 1.2 s |
 | **Banned while it has jobs listed** | they fail with `EIO`; none is written | nothing |
 
-**A hang that others waited behind is charged at once**: the app is banned for
-60 s, not given one of the three free kills a minute. A kill at the turn's
-limit is always one of these. A hang with nobody waiting, a VM fault and a
-close mid-job still count as free ones first.
+**A 4 s hang found with another account waiting is charged at once**: the app
+is banned for 60 s, not given one of the three free kills a minute. With the
+default limits this hardly ever happens, because the limit kills the job
+first: the other must have begun to wait within the hang's last 0.35 s or so.
+It matters when `turn_ms` is raised. A kill at the turn's limit is a free one
+first, since the job may only be slow, and so are a hang with nobody waiting,
+a VM fault and a close mid-job. All of them count in one counter, so closing
+the queue before the limit gains nothing. Kills within 0.9 s count as one, so
+an app that keeps at it holds the others up for about 3 s before the fourth
+bans it.
 
 **The compositor needs a fallback, in frescod**: when its job is killed or
 fails with `EIO`, or a GPU reset is running (about 0.3 s), it shows the last
@@ -517,7 +523,7 @@ Also needed before `turns` goes on, from the review:
 
 | # | Item | Test, and its control |
 |---|---|---|
-| 8 | **The turn's limit** (9.1) | A's endless job with B waiting is killed within 0.6 s, charged at once, and B's job lands; the same job alone runs to the 4 s check. Control: a limit of 4 s, B waits that long |
+| 8 | **The turn's limit** (9.1) | A's endless job with B waiting is killed within 0.6 s, as a free kill, and B's job lands; closes that kill count with it, the fourth bans; the same job alone runs to the 4 s check. Control: a limit of 4 s, B waits that long |
 | 9 | **The compositor next, after every app's turn, with the short limit** (9.1) | two apps and a node client all with work: every second turn is the node's. A minted client asking for it is refused. Behind A's endless job the node waits under 0.45 s |
 | 10 | **frescod's fallback** (9.4) | a GPU reset and a killed job under a running frescod: the last frame stays up, then new ones come |
 | 11 | **Round robin by account** (9.1) | two clients of uid A and one of uid B, all always with work: B gets half the turns, not a third |
@@ -558,8 +564,13 @@ numbers and decides whether `turns` goes on by default.
 
 - One job a turn to start with. Later a turn could be every job an account had
   ready when it began, within the limit. Measure first.
-- A hang that others waited behind is charged at once.
+- A 4 s hang with another account waiting is charged at once; a kill at the
+  turn's limit is one of the three free ones. With the limit in force the
+  first can hardly ever happen (9.4).
+- The compositor is whoever opened the client node (`NODE`). The only way
+  round that is a descriptor of that node passed on by frescod or by root,
+  and both are trusted.
 - The compute step lands alone, behind the bit, with its own boot.
 - **Shankar's to choose when `turns` is to go on by default:** the turn's
-  limit, since it kills slow jobs that work, and whether such a kill should
-  ban the app at once.
+  limit, since it kills slow jobs that work (the fourth such kill in a
+  minute bans the app for 60 s).

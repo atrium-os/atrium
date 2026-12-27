@@ -330,8 +330,6 @@ impl Queue {
         }
         if !st.copy && fault_vmids & (1u32 << (vmid & 31)) != 0 {
             st.lose(self.dev, &self.vm, "its VM faulted");
-        } else if overrun {
-            st.lose(self.dev, &self.vm, "its work ran past its turn while others waited");
         } else if ticks().wrapping_sub(st.head_since) > hang_ticks() {
             // A copy queue waiting behind another queue's hung work is not the one
             // stuck (EBUSY): it waits for that queue's check to reset the engine.
@@ -341,8 +339,14 @@ impl Queue {
                 st.retire(self.dev, &self.vm); // a copy queue: it landed, its trap unseen
             }
             if r != EBUSY.as_c_type() && !st.lost && st.len != 0 {
+                if !st.copy {
+                    // SAFETY: our live compute or graphics queue.
+                    unsafe { sys::rdna2_fe_q_hung(self.dev.raw(), st.hw.as_ptr()) };
+                }
                 st.lose(self.dev, &self.vm, "its oldest work hung");
             }
+        } else if overrun {
+            st.lose(self.dev, &self.vm, "its work ran past its turn while others waited");
         }
         drop(st);
         self.vm.idle();

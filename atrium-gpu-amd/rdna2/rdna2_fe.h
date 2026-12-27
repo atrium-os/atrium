@@ -104,6 +104,8 @@ void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
  */
 bool	rdna2_fe_q_waiting(struct rdna2_softc *sc, void *q, uint32_t seq);
 bool	rdna2_fe_q_overrun(struct rdna2_softc *sc, void *q);
+/* The hang check found it hung, and is about to reset it. */
+void	rdna2_fe_q_hung(struct rdna2_softc *sc, void *q);
 
 /*
  * Copy queues (SDMA0). The IB windows sit below the client arena; one per

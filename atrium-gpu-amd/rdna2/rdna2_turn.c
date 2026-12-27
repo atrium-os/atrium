@@ -21,9 +21,11 @@
  *   reaches a job that did not start.
  * - A holder that others wait behind has turn_ms for a job (turn_comp_ms when
  *   the compositor waits): past it rdna2_turn_check marks its queue, and the
- *   service pass kills it as hung (fe/queue.rs).
+ *   service pass kills it (fe/queue.rs). That kill, and a close's, is one of
+ *   the free ones; a hang at HANG_MS with others waiting is not.
  *
- * All state is under hq_mtx. Only the service task writes a waiting job.
+ * All state is under hq_mtx. Only the service task (one thread) writes a
+ * waiting job or cleans: no ioctl reaches rdna2_turn_run, they only wake it.
  */
 #include "rdna2.h"
 
@@ -226,6 +228,28 @@ rdna2_fe_q_overrun(struct rdna2_softc *sc, void *p)
 }
 
 /*
+ * The hang check found `p` hung (fe/queue.rs), and resets it next: note
+ * whether another account waits behind it. With the default limits that is
+ * rare: only one that began to wait in the hang's last moments, since a kill
+ * at the limit comes first otherwise.
+ */
+void
+rdna2_fe_q_hung(struct rdna2_softc *sc, void *p)
+{
+	struct rdna2_hq *o, *q = p;
+	u_int i;
+
+	if (!sc->turns)
+		return;
+	mtx_lock(&sc->hq_mtx);
+	for (i = 0; i < nitems(sc->hq_live); i++)
+		if ((o = turn_q(sc, i)) != NULL && o->nwait != 0 &&
+		    turn_acct(o) != turn_acct(q))
+			q->hung = true;
+	mtx_unlock(&sc->hq_mtx);
+}
+
+/*
  * The queue is stopped (`stop`: for good) or lost: its waiting jobs are never
  * written. The front end fails them.
  */
@@ -263,8 +287,9 @@ rdna2_turn_release(struct rdna2_softc *sc, const struct rdna2_hq *q)
 
 /*
  * Must this kill of `q`'s waves be charged at once, not as one of the free
- * ones? When others waited behind it past the limit, or their work was on the
- * hardware with it (which turns prevent). hq_mtx.
+ * ones? When the hang check found it with others waiting, or their work was
+ * on the hardware with it (which turns prevent). A kill at the turn's limit
+ * is not: the job may only be slow. hq_mtx.
  */
 bool
 rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q)
@@ -282,7 +307,7 @@ rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q)
 			foreign = true;
 	if (foreign)
 		sc->turn_foreign++;
-	return (foreign || q->overrun);
+	return (foreign || q->hung);
 }
 
 /*
@@ -418,9 +443,8 @@ rdna2_turn_run(struct rdna2_softc *sc)
 		if (q == NULL && (q = turn_pick(sc, false)) == NULL)
 			break;
 		if (q->blame != 0 && rdna2_banned(sc, q->blame, q->blame_uid)) {
-			if (rdna2_hq_busy(q))
+			if (!rdna2_hq_skip(sc, q, q->nwait))
 				break;
-			rdna2_hq_skip(sc, q, q->nwait);
 			q->nwait = 0;
 			dropped = true;
 			continue;
@@ -434,7 +458,8 @@ rdna2_turn_run(struct rdna2_softc *sc)
 			 * while. Its jobs fail rather than wait unbounded.
 			 */
 			if (rdna2_fe_clean_limited(sc)) {
-				rdna2_hq_skip(sc, q, q->nwait);
+				if (!rdna2_hq_skip(sc, q, q->nwait))
+					break;
 				q->nwait = 0;
 				dropped = true;
 				continue;

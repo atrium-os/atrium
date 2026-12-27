@@ -129,7 +129,9 @@ hq_range_has(u_int n, const struct rdna2_hq_range *v, uint32_t seq)
  * The fences are read before the kill, so two kinds of work read failed though
  * they may have run whole: what lands between this read and the kill, and what
  * was queued and not started. That is deliberate: never done for killed work.
- * hq_mtx held, so nothing is submitted in between.
+ * hq_mtx held, so nothing is submitted in between. Up to q->seq, the last
+ * number written: a job that waits for its turn (rdna2_turn.c) did not start,
+ * and is not marked (turns_test 4, the control, marks it).
  */
 static void
 hq_kill_mark(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
@@ -145,7 +147,8 @@ hq_kill_mark(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
 		/* The shared ring (own) is no one VM's: its clients follow. */
 		if (q != NULL && q != self && q->own == NULL && q->vmid == vmid)
 			hq_range_add(&q->nkilled, q->killed,
-			    rdna2_hq_landed(q) + 1, q->seq);
+			    rdna2_hq_landed(q) + 1, q->seq + ((sc->turn_test &
+			    RDNA2_TURN_TEST_MARK) != 0 ? q->nwait : 0));
 	}
 	LIST_FOREACH(q, &sc->gq_vqs, vq_link)
 		if (q->vmid == vmid)
@@ -699,19 +702,25 @@ rdna2_hq_busy(const struct rdna2_hq *q)
 
 /*
  * The next `n` numbers are never written: they read failed, and the fence
- * moves past them. Only while the queue is idle, or the CP would write an
- * older number after. hq_mtx held.
+ * moves past them. Refused (false, nothing changed) while the CP may still
+ * write an older number after: work is outstanding, or a GPU reset is owed
+ * (a stuck ring's dropped work reads as not busy, and its fence can still
+ * land until that reset). The dead range is there before the fence moves, so
+ * a reader that saw the fence sees the range. hq_mtx held.
  */
-void
+bool
 rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n)
 {
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	KASSERT(!rdna2_hq_busy(q), ("rdna2: jobs skipped on a busy queue"));
+	if (rdna2_hq_busy(q) || q->lost || sc->hq_bad != 0 || sc->gq_bad ||
+	    sc->clean_reset || sc->gpu_dead)
+		return (false);
 	if (n == 0)
-		return;
+		return (true);
 	hq_range_add(&q->ndead, q->dead, q->seq + 1, q->seq + n);
 	q->seq += n;
 	atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
+	return (true);
 }
 
 /* Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. */

@@ -1754,13 +1754,20 @@ rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
 	struct rdna2_hq *hw;
 	int state;
+	bool done;
 
 	if (sc->turns && rdna2_turn_state(sc, q, seq, &state))
 		return (state);
 	hw = fe_q_hw(sc, q);
+	/*
+	 * The fence is read first and dead wins: jobs that are dropped get
+	 * their dead range before the fence passes them (rdna2_hq_skip), so
+	 * the other order could miss the range and then see the fence.
+	 */
+	done = rdna2_hq_done(hw, seq);
 	if (rdna2_hq_dead(sc, hw, seq))
 		return (RDNA2_FE_CQ_DEAD);
-	if (!rdna2_hq_done(hw, seq))
+	if (!done)
 		return (RDNA2_FE_CQ_PENDING);
 	return (rdna2_hq_killed(sc, q, seq) ? RDNA2_FE_CQ_DEAD :
 	    RDNA2_FE_CQ_DONE);

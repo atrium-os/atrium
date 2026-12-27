@@ -615,12 +615,12 @@ struct rdna2_hq {
 	/*
 	 * With turns: jobs not written yet, oldest first. They have the
 	 * numbers after seq. stopping: takes no more. overrun: others waited
-	 * past the limit behind its work. served: turn_no at its account's
-	 * last turn. hq_mtx.
+	 * past the limit behind its work. hung: the hang check found it with
+	 * others waiting. served: turn_no at its account's last turn. hq_mtx.
 	 */
 	struct rdna2_wait wait[RDNA2_WAIT_N];
 	u_int		wait_head, nwait;
-	bool		stopping, overrun;
+	bool		stopping, overrun, hung;
 	uint64_t	served;
 	bool		kiq;
 	/*
@@ -700,6 +700,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 /* kenv hw.atrium_rdna2.turns_test: the negative controls. */
 #define RDNA2_TURN_TEST_OVERLAP	0x1	/* written with others' work on */
 #define RDNA2_TURN_TEST_CLOCK	0x2	/* the hang clock runs while it waits */
+#define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
 void	rdna2_turn_check(struct rdna2_softc *sc);
 void	rdna2_turn_run(struct rdna2_softc *sc);
 int	rdna2_turn_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -714,7 +715,7 @@ int	rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 int	rdna2_fe_handover(struct rdna2_softc *sc);
 bool	rdna2_fe_clean_limited(struct rdna2_softc *sc);		/* hq_mtx */
 bool	rdna2_hq_busy(const struct rdna2_hq *q);		/* hq_mtx */
-void	rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n);
+bool	rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq,
 	    struct rdna2_hq *vq);

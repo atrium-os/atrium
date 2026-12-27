@@ -2507,7 +2507,12 @@ a time, with the cleaner between owners.
   is the compositor's, goes after every app's turn.
 - With another account waiting a job has `turn_ms` (250; `turn_comp_ms`, 100,
   while the compositor waits), checked every 100 ms. Past it its queue is
-  killed as hung and the account charged at once (`rdna2_kill_note`).
+  killed, which is one of the three free events a minute (`rdna2_kill_note`);
+  so is a close that kills. Only a 4 s hang found with another account waiting
+  is charged at once. With the default limits that is rare: the other must
+  have begun to wait within the hang's last 0.35 s or so.
+- A job is dropped unwritten (`rdna2_hq_skip`) only while its queue is idle
+  and no GPU reset is owed, for a stuck ring's old fence can still land.
 - The cleaner keeps a queue of its own on pipe 3 queue 7, so clients have 30
   compute slots, not 31.
 - `turns` is refused, with a line in the log, with `excl=0`, `gfx_share=1` or
@@ -2515,7 +2520,8 @@ a time, with the cleaner between owners.
 - Sysctls: `turns`, and for root `turn_handovers`, `turn_us_last`,
   `turn_us_max`, `turn_overruns`, and two that must stay 0, `turn_overlap`
   and `turn_foreign`. `kenv hw.atrium_rdna2.turns_test`: 1 writes a job under
-  another owner's, 2 runs the hang clock while a job waits (the controls).
+  another owner's, 2 runs the hang clock while a job waits, 4 marks waiting
+  jobs as killed with their VM's (the controls).
 - Tests: `si_leftover` modes `turn*`.
 
 **The cost of a clean (baseline, igpu-20261227T094046Z-deadrace):** 65 to

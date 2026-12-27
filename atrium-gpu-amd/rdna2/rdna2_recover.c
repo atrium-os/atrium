@@ -157,9 +157,10 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
  * moved on by them, so closing hung queues one after another is an event
  * each time it is over, whenever the queues were made. No minting pause:
  * with gfx_share off nobody else's work was lost (before it goes on, a kill
- * that drops others' work must be charged at once). With turns, a kill that
- * others waited behind past the limit is charged at once
- * (rdna2_turn_charge_now). hq_mtx.
+ * that drops others' work must be charged at once). With turns, a queue the
+ * hang check found with others waiting behind it is charged at once
+ * (rdna2_turn_charge_now); one killed at its turn's limit is an event like
+ * any other, and so is a close that kills. hq_mtx.
  */
 void
 rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)

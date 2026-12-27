@@ -106,7 +106,8 @@
  *          reset);
  *   turn*: (kenv turns 1) owners taking turns, above excl_only: turnleak
  *          (control: inject 0x100), turnlimit, turncomp, turnfault,
- *          turnclose, turnreset (inject 0x2), turnalone, turnshare,
+ *          turnclose, turnreset (inject 0x2), turnhang, turndodge,
+ *          turnsib (control: kenv turns_test 4), turnalone, turnshare,
  *          turncomporder, turnclaim, turnlong (kenv turn_ms 4000; control:
  *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turntime
  *          (times only; also with turns 0);
@@ -1998,7 +1999,9 @@ turn_leak(void)
  * A does something wrong with B's job behind it. how: "limit" A's job never
  * ends; "comp" the same with the client node (the compositor) behind it;
  * "fault" it stores to an unmapped address; "close" its queue is closed under
- * it; "reset" (inject 0x2) the same, and the close leaves a GPU reset owed.
+ * it; "reset" (inject 0x2) the same, and the close leaves a GPU reset owed;
+ * "hang" B's job comes in the last moments of A's 4 s hang, so the hang check
+ * finds it with somebody waiting: the one kill that is charged at once.
  */
 static void
 turn_wrong(const char *how, uint32_t uid)
@@ -2010,6 +2013,7 @@ turn_wrong(const char *how, uint32_t uid)
 	const int comp = strcmp(how, "comp") == 0;
 	const int fault = strcmp(how, "fault") == 0;
 	const int reset = strcmp(how, "reset") == 0;
+	const int hang = strcmp(how, "hang") == 0;
 	const struct kind *k0;
 	long r0, r1, c0, c1, h0, h1, o0, o1, ms = -1;
 	int r, ja = -1, jb = -1, jn = -1, mint, want, wreset, ok;
@@ -2034,11 +2038,11 @@ turn_wrong(const char *how, uint32_t uid)
 		r = cl_pass(&a, 1, 0x7a220002u, 0);
 		K = k0;
 	} else if (r == 0 && (r = cl_endless(&a)) == 0)
-		usleep(20000);
+		usleep(hang ? 3850000 : 20000);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	if (r == 0)
 		r = cl_pass(&b, 1, 0x7a220003u, 0);
-	if (r == 0 && !limit && !comp && !fault) {
+	if (r == 0 && !limit && !comp && !fault && !hang) {
 		close(a.q);
 		a.q = -1;
 	}
@@ -2069,23 +2073,142 @@ turn_wrong(const char *how, uint32_t uid)
 	snprintf(tok, sizeof(tok), "turn%s-b", how);
 	gate(tok, ok);
 	ok = r == 0 && r0 >= 0 && r1 - r0 == wreset &&
-	    ja == (limit || comp || fault ? EIO : ECANCELED);
+	    ja == (limit || comp || fault || hang ? EIO : ECANCELED);
 	check(ok, "turns: A's job fails, never done, with the GPU resets meant",
 	    "%s: %d, +%ld", how, ja, r1 - r0);
 	snprintf(tok, sizeof(tok), "turn%s-a", how);
 	gate(tok, ok);
-	/* Charged at once only when others waited to the limit, or a reset. */
-	if (limit || comp || reset)
+	/* Charged at once: a 4 s hang with others waiting, or a reset owed. */
+	if (hang || reset)
 		ok = c1 == c0 + 1 && mint == EBUSY &&
 		    dev_sysctl("charge_uid") == (long)uid &&
-		    o1 - o0 == (reset ? 0 : 1);
+		    h1 - h0 == (reset ? 0 : 1);
 	else
-		ok = c1 == c0 && mint == 0 && h1 == h0 + 1 && o1 == o0;
+		ok = c1 == c0 && mint == 0 && h1 == h0 + 1 &&
+		    o1 - o0 == (limit || comp ? 1 : 0);
 	ok = ok && r == 0 && c0 >= 0;
 	check(ok, "turns: charged as meant", "%s: +%ld, mint %d", how, c1 - c0,
 	    mint);
 	snprintf(tok, sizeof(tok), "turn%s-charge", how);
 	gate(tok, ok);
+}
+
+/*
+ * Closing the queue before the limit is no way round the count: kills at the
+ * limit and closes that kill, in turn, are events of one account. Three are
+ * free, the fourth bans it. Over 0.9 s apart, or two would be one event.
+ */
+static void
+turn_dodge(void)
+{
+	const uint32_t uid = UID_T + 90;
+	long c0 = dev_sysctl("kill_charges"), h0 = dev_sysctl("hang_kills");
+	long o0 = dev_sysctl("turn_overruns"), c, h, o;
+	int i, r, ja, jb, mint, ok = 1;
+	struct cl a, b;
+
+	K = &kinds[2];
+	nwg = 16;
+	r = tc_open(&b, uid + 1);
+	for (i = 0; i < 4; i++) {
+		ja = jb = -1;
+		cl_none(&a);
+		if (r == 0)
+			r = tc_open(&a, uid);
+		if (r == 0 && (r = cl_endless(&a)) == 0) {
+			usleep(20000);
+			r = cl_pass(&b, 1, 0x7a550000u + i, 0);
+		}
+		if (r == 0 && i % 2 != 0) {
+			close(a.q);
+			a.q = -1;
+		}
+		if (r == 0) {
+			jb = cl_wait(&b, 10000);
+			ja = cl_wait(&a, 5000);
+		}
+		tc_close(&a);
+		c = dev_sysctl("kill_charges") - c0;
+		h = dev_sysctl("hang_kills") - h0;
+		o = dev_sysctl("turn_overruns") - o0;
+		mint = mint_err(uid);
+		printf("RESULT: turndodge %d (%s): setup %d, A's job %d, B's %d; "
+		    "hang_kills +%ld, overruns +%ld, charges +%ld, A's mint "
+		    "%d\n", i + 1, i % 2 ? "closed" : "limit", r, ja, jb, h, o,
+		    c, mint);
+		ok = ok && r == 0 && ja == (i % 2 ? ECANCELED : EIO) &&
+		    jb == 0 && h == i + 1 && o == i / 2 + 1 &&
+		    c == (i == 3) && mint == (i == 3 ? EBUSY : 0);
+		usleep(1000000);
+	}
+	tc_close(&b);
+	check(ok && c0 >= 0, "turndodge: a close that kills counts with the "
+	    "kills at the limit, and the fourth is charged", NULL);
+	gate("turndodge", ok && c0 >= 0);
+}
+
+/*
+ * A's queue is killed while another queue of the same VM has a job that waits
+ * for its turn: that job did not start, so it runs after and reads done, with
+ * its words there. By the hang check (4 s, B only has a queue), then at the
+ * limit (B's job waits too). The control, turns_test 4, marks waiting jobs as
+ * killed: it reads EIO.
+ */
+static void
+turn_sib(void)
+{
+	int i, k, r, ja, js, jb, ok, marked = 1;
+	uint32_t ids[2 * 16];		/* two words a workgroup */
+	struct cl a, s, b;
+	long hits;
+	char tok[48];
+
+	K = &kinds[2];
+	nwg = 16;
+	for (k = 0; k < 2; k++) {
+		ja = js = jb = -1;
+		hits = -1;
+		cl_none(&s);
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T + 94 + 2 * k)) == 0 &&
+		    (r = tc_open(&b, UID_T + 95 + 2 * k)) == 0)
+			r = sib_open(&a, &s, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+		if (r == 0 && cl_clear(&a) != 0)
+			r = errno;
+		/* They share the IB: the endless job must have started. */
+		if (r == 0 && (r = cl_endless(&a)) == 0) {
+			usleep(100000);
+			r = cl_pass(&s, 1, 0x7a660001u, 0);
+		}
+		if (r == 0 && k == 1)
+			r = cl_pass(&b, 1, 0x7a660000u, 0);
+		if (r == 0) {
+			ja = cl_wait(&a, 10000);
+			js = cl_wait(&s, 10000);
+			jb = k == 1 ? cl_wait(&b, 10000) : 0;
+			/* The writer leaves its ids in a cleared BO: it ran. */
+			if (bo_xfer(s.dev, s.dst, ids, sizeof(ids), IDS_OFF,
+			    0) == 0)
+				for (hits = i = 0; i < 32; i++)
+					hits += ids[i] != 0;
+		}
+		if (s.q >= 0)
+			close(s.q);
+		if (s.so >= 0)
+			close(s.so);
+		tc_close(&a);
+		tc_close(&b);
+		ok = r == 0 && ja == EIO && js == 0 && jb == 0 && hits > 0;
+		marked = marked && r == 0 && ja == EIO && js == EIO;
+		printf("RESULT: turnsib %s: setup %d, the killed job %d, the "
+		    "waiting one %d (%ld words of its run), B's %d\n", k ?
+		    "limit" : "hang", r, ja, js, hits, jb);
+		check(ok, "turnsib: a job that waited behind a killed one of its "
+		    "VM runs and reads done", "%d", js);
+		snprintf(tok, sizeof(tok), "turnsib-%s", k ? "limit" : "hang");
+		gate(tok, ok);
+	}
+	gate("turnsib-marked", marked);		/* the control's */
 }
 
 /* Alone, an endless job runs to the 4 s hang check, turns or not. */
@@ -2323,6 +2446,12 @@ turn_modes(const char *mode)
 		turn_wrong("close", UID_T + 16);
 	else if (strcmp(mode, "turnreset") == 0)
 		turn_wrong("reset", UID_T + 18);
+	else if (strcmp(mode, "turnhang") == 0)
+		turn_wrong("hang", UID_T + 20);
+	else if (strcmp(mode, "turndodge") == 0)
+		turn_dodge();
+	else if (strcmp(mode, "turnsib") == 0)
+		turn_sib();
 	else if (strcmp(mode, "turnalone") == 0)
 		turn_alone();
 	else if (strcmp(mode, "turnshare") == 0)
@@ -3006,7 +3135,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turntime\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turntime\n",
 		    mode);
 		return (2);
 	}
