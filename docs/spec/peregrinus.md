@@ -795,6 +795,23 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   the memory limit when it makes the jail. At 100 the spawn check's program is refused
   memory at 208 MiB (`ERROR_NOT_ENOUGH_MEMORY`) and exits by itself; the check sets the
   value for its run and fails without it.
+  It is a mechanism that is off until a machine's policy sets it. Open before any machine
+  does (code review, 2026-12-27), none of it tested yet:
+  1. What `swapuse` counts: the swap reservation of private and anonymous memory and of
+     shared memory objects, charged to the jail of the credential that made them. It does
+     not count dirty pages of file-backed shared mappings, pipe and socket buffers or
+     kernel memory. Whether pages of a tmpfs or memory disk an app jail can reach are
+     charged has to be checked: if not, that is a way round the limit.
+  2. Fork reserves the parent's private writable memory a second time, so a program with
+     a large heap can be refused at fork well below its real use. The Windows engine's
+     way of starting a program, and one native app that forks, need a run.
+  3. A native Rust program aborts when an allocation fails (SIGABRT, not a clean error).
+     One worker started with a memory limit and one background app need a run with the
+     rule on so the failure is a known one.
+  4. The commit limit is fixed at the jail's permanent memory limit. When memfed lowers
+     `memoryuse` far below it, the old behaviour (ended up to a second late) is back for
+     that jail: the commit limit is an upper cap only, unless it is made to follow.
+  5. A jaild restart with live jails must neither duplicate nor lose the rule.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:

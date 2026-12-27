@@ -1171,7 +1171,11 @@ impl ResourceControl {
             return Err(format!(
                 "[resource_control] commit_percent {p} outside {COMMIT_PERCENT_MIN}..={COMMIT_PERCENT_MAX}"));
         }
-        memoryuse_mb.checked_mul(u64::from(p)).map(|v| Some(v / 100))
+        // Refused, not wrapped: neither the product nor the limit in bytes (what the
+        // kernel stores) may overflow.
+        memoryuse_mb.checked_mul(u64::from(p)).map(|v| v / 100)
+            .filter(|mb| mb.checked_mul(1024 * 1024).is_some())
+            .map(Some)
             .ok_or_else(|| format!("memory limit {memoryuse_mb} MiB is too large for a commit limit"))
     }
 }
@@ -1963,8 +1967,16 @@ mod tests {
             let rc = ResourceControl { commit_percent: Some(bad), ..Default::default() };
             assert!(rc.commit_limit_mb(256).is_err(), "{bad}");
         }
-        let rc = ResourceControl { commit_percent: Some(1000), ..Default::default() };
+        // At the top percentage: the largest build-jail limit and a 1 TiB limit give
+        // exact answers; a product, or a byte count, past u64 is refused.
+        let rc = ResourceControl { commit_percent: Some(COMMIT_PERCENT_MAX), ..Default::default() };
+        assert_eq!(rc.commit_limit_mb(BUILD_JAIL_MAX_MEMORY_MB), Ok(Some(BUILD_JAIL_MAX_MEMORY_MB * 10)));
+        assert_eq!(rc.commit_limit_mb(1 << 20), Ok(Some(10 << 20)));
         assert!(rc.commit_limit_mb(u64::MAX / 2).is_err());
+        assert!(rc.commit_limit_mb(u64::MAX / 1000).is_err(), "fits the product, not the bytes");
+        let rc = ResourceControl { commit_percent: Some(100), ..Default::default() };
+        assert!(rc.commit_limit_mb(u64::MAX).is_err());
+        assert_eq!(rc.commit_limit_mb((u64::MAX >> 20) - 1), Ok(Some((u64::MAX >> 20) - 1)));
     }
 
     /// When present, the flags parse.
