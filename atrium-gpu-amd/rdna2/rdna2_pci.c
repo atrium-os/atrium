@@ -465,6 +465,19 @@ priv_uint_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/* The same for a flag, read as SYSCTL_ADD_BOOL gives it. */
+static int
+priv_bool_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	bool v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = *(volatile bool *)arg1;
+	return (sysctl_handle_bool(oidp, &v, 0, req));
+}
+
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -736,18 +749,24 @@ rdna2_attach(device_t dev)
 	    "1 (the default; kenv hw.atrium_rdna2.excl at attach): one owner's "
 	    "shader queues at a time, the cleaner between owners; 0 lets owners "
 	    "share, and leftovers may cross");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "clean_faults", CTLFLAG_RD, &sc->clean_faults, 0,
+	    "clean_faults", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->clean_faults, 0,
+	    priv_uint_sysctl, "IU",
 	    "cleans that failed since attach (driver faults)");
-	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "clean_owed", CTLFLAG_RD, &sc->clean_owed, 0,
+	    "clean_owed", CTLTYPE_U8 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->clean_owed, 0,
+	    priv_bool_sysctl, "CU",
 	    "a clean failed and none has landed since: the cores are not "
 	    "known clean");
-	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "clean_reset", CTLFLAG_RD, &sc->clean_reset, 0,
+	    "clean_reset", CTLTYPE_U8 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->clean_reset, 0,
+	    priv_bool_sysctl, "CU",
 	    "a failed clean's GPU reset is not done: no handover");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
@@ -787,9 +806,11 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "dummy_dirty", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->dummy_dirty, 0,
 	    priv_uint_sysctl, "IU", "handovers that found the fault-default page written (zeroed)");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
+	    "excl_n", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->excl_n, 0,
+	    priv_uint_sysctl, "IU",
 	    "live client shader queues of the owner holding the device");
 	/* Read-only: kenv hw.atrium_rdna2.gfx_share at attach, until tested. */
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
@@ -806,17 +827,23 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
 	    0, priv_canary_reg_sysctl, "IU", "its absolute dword offset");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
+	    "gpu_resets", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->gpu_resets, 0,
+	    priv_uint_sysctl, "IU",
 	    "GFX resets under open clients");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "cleans", CTLFLAG_RD, &sc->cleans, 0,
+	    "cleans", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->cleans, 0,
+	    priv_uint_sysctl, "IU",
 	    "cleaner runs that landed (rdna2_clean.c)");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "gpu_resets_ok", CTLFLAG_RD, &sc->gpu_resets_ok, 0,
+	    "gpu_resets_ok", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->gpu_resets_ok, 0,
+	    priv_uint_sysctl, "IU",
 	    "of those, recoveries that succeeded (each with a GL2 flush)");
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
