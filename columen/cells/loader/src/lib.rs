@@ -28,8 +28,8 @@ pub mod client;
 mod tests;
 
 use calls::{
-    BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, START, STATE,
-    STEP,
+    BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, RETIME, START,
+    STATE, STEP,
 };
 use columen_abi::{
     Access, Error as Status, ObjectType, Rights, SlotAddr, Taking, FOREVER, PAGE_SIZE,
@@ -216,6 +216,11 @@ impl Row {
         time: None,
     };
 
+    /// Whether it can only be ended.
+    fn failed(&self) -> bool {
+        matches!(self.stage, Stage::Broken | Stage::Ending)
+    }
+
     /// One more for the start record. Whether there was room.
     fn name(&mut self, entry: Entry) -> Option<()> {
         *self.given.get_mut(self.count)? = entry;
@@ -283,18 +288,18 @@ pub const WORDS: usize = MOST_PART + 2;
 pub struct Answer {
     /// [`DONE`] or why not.
     pub label: u16,
-    words: [u64; 2],
+    words: [u64; 3],
     count: usize,
 }
 
 impl Answer {
-    fn of(done: Result<[u64; 2], Why>, count: usize) -> Answer {
+    fn of(done: Result<[u64; 3], Why>, count: usize) -> Answer {
         let (label, words, count) = match done {
             Ok(words) => (DONE, words, count),
-            Err(Why::Refused) => (REFUSED, [0; 2], 0),
-            Err(Why::Limit) => (LIMIT, [0; 2], 0),
-            Err(Why::NotAllowed) => (NOT_ALLOWED, [0; 2], 0),
-            Err(Why::Failed(word)) => (FAILED, [word, 0], 1),
+            Err(Why::Refused) => (REFUSED, [0; 3], 0),
+            Err(Why::Limit) => (LIMIT, [0; 3], 0),
+            Err(Why::NotAllowed) => (NOT_ALLOWED, [0; 3], 0),
+            Err(Why::Failed(word)) => (FAILED, [word, 0, 0], 1),
         };
         Answer {
             label,
@@ -376,13 +381,16 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
         if asker == 0 {
             return refused;
         }
+        self.tidy(asker, words.first().copied());
         if (request.label, words) == (STATE, &[]) {
             let free = |r: &&Row| r.stage == Stage::Free;
             let of = |r: &&Row| !free(r) && r.asker == asker;
             let count = |n: usize| u64::try_from(n).unwrap_or(0);
             let theirs = count(self.rows.iter().filter(of).count());
             let more = count(self.rows.iter().filter(free).count());
-            return Answer::of(Ok([theirs, more]), 2);
+            let half = |r: &&Row| of(r) && r.failed();
+            let half = count(self.rows.iter().filter(half).count());
+            return Answer::of(Ok([theirs, more, half]), 3);
         }
         let Some((name, rest)) = words.split_first() else {
             return refused;
@@ -398,7 +406,7 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
                         own.begin(at, row, (asker, *name), asked).map(|()| 0)
                     });
                     if let (DONE, Some(row)) = (answer.label, self.rows.get(n)) {
-                        answer.words = [row.account, row.copy];
+                        answer.words = [row.account, row.copy, 0];
                         answer.count = 2;
                     }
                     answer
@@ -407,7 +415,10 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             };
         }
         let Some(n) = row else {
-            return refused;
+            return match (request.label, rest) {
+                (END, []) => Answer::of(Ok([0; 3]), 1),
+                _ => refused,
+            };
         };
         match (request.label, rest) {
             (FILE, [before, part @ ..]) => {
@@ -421,12 +432,28 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             }),
             (STEP, []) => self.on(n, 1, |own, at, row| own.step(at, row)),
             (END, []) => self.on(n, 1, |own, _, row| own.end(row)),
+            (RETIME, []) => self.on(n, 0, |own, at, row| {
+                own.retime(at, row, request.caps).map(|()| 0)
+            }),
             _ => refused,
         }
     }
 
+    /// One step of the end of a cell of the asker's that failed, on
+    /// the asker's time, unless it is the one `named`. So whoever had
+    /// its time taken in the middle of a call, and does not know what
+    /// came of it, has nothing left over once it has gone on for a
+    /// while.
+    fn tidy(&mut self, asker: u64, named: Option<u64>) {
+        let half = |r: &Row| r.failed() && r.asker == asker && Some(r.name) != named;
+        if let Some(n) = self.rows.iter().position(half) {
+            // What fails is as it was: the next call tries again.
+            let _ = self.on(n, 1, |own, _, row| own.end(row));
+        }
+    }
+
     /// Do something to row `n`. What fails leaves a cell that can only
-    /// be ended.
+    /// be ended, unless it runs already.
     fn on(
         &mut self,
         n: usize,
@@ -446,10 +473,12 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             piece: self.piece,
         };
         let done = what(&mut work, at, row);
-        if !matches!(done, Ok(_) | Err(Why::Refused)) && row.stage != Stage::Ending {
+        if !matches!(done, Ok(_) | Err(Why::Refused))
+            && !matches!(row.stage, Stage::Ending | Stage::Running)
+        {
             row.stage = Stage::Broken;
         }
-        Answer::of(done.map(|left| [left, 0]), words)
+        Answer::of(done.map(|left| [left, 0, 0]), words)
     }
 
     /// Serve for ever. Back only with an error that stays.
@@ -793,6 +822,32 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         }
         row.stage = Stage::Placing(0, 0);
         Ok(left(row))
+    }
+
+    /// Other time for a cell that runs. What it had may be gone, and
+    /// where this fails it may have none: it can be made again.
+    fn retime(&mut self, at: u32, row: &mut Row, caps: u8) -> Result<(), Why> {
+        if row.stage != Stage::Running || caps != 1 {
+            return Err(Why::Refused);
+        }
+        let k = &self.k;
+        let (sched, reserve) = row.time.ok_or(Why::Refused)?;
+        let thread = row.making.as_ref().ok_or(Why::Refused)?.thread;
+        match sched.unbind(k) {
+            // Whoever gave it took it back, or it was moved on.
+            Ok(()) | Err(Error::Kernel(Status::EmptySlot | Status::NotMapped)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let parts: Cap<CNode> = Cap::at(SlotAddr::root(at.saturating_add(PARTS)));
+        let index = sched.slot().index();
+        again(BUSY_TRIES, || parts.delete(k, index), || ipc::yield_now(k))?;
+        parts.move_in(k, SlotAddr::root(self.own.landing), index)?;
+        if reserve {
+            thread.set_reserve(k, sched)?;
+        } else {
+            thread.bind_sched(k, sched)?;
+        }
+        Ok(())
     }
 
     fn step(&mut self, at: u32, row: &mut Row) -> Result<u64, Why> {

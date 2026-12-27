@@ -11,6 +11,7 @@
 
 use crate::grants::Grants;
 use crate::memory::{bytes_for, MANAGER, STACK_BITS};
+use crate::scheduler::Control;
 use crate::starting::{Plan, Time};
 use crate::{Own, Root, KEPT_BITS, MOST_CELLS};
 use columen_abi::{Access, Error as Status, MessageInfo, Method, ObjectType, SlotAddr, Trap};
@@ -178,7 +179,7 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
         slots,
         memory: Untypeds::of_record(&Record::read(&words).unwrap(), Given::Memory).unwrap(),
         rest: None,
-        control: Some(Cap::at(at(12))),
+        control: Some(Control::of(Cap::at(at(12)))),
         cores: crate::Cores { count: 1, left: 0 },
         space: Space::new(Cap::at(at(17))),
         grants: Grants::over(18).unwrap(),

@@ -236,23 +236,28 @@ passive on a reserve of a 32nd of a core, and makes its 64 contexts when it star
 - **The bounds,** from that rate: no budget under 20 microseconds, no period of a deadline over 100
   milliseconds, slices of 10 milliseconds at most, or 2 in the background. Guesses, for §8 to correct.
 - **`SchedControl` leaves the root task's hands.** `start_scheduler` moves it into `Scheduler`, in a
-  field nobody else can name, and the one thing that can be done with it is `Scheduler::again`. The
+  field nobody else can name (its type is not copied, and is the root task's from the start), and the one thing that can be done with it is `Scheduler::again`. The
   root task can then give no time itself (`NoRights`) and so makes no more cells of its own: they come
   from the loader, on time from the scheduler.
 - **When it stops,** what it gave goes on being used, with nobody to change it. **When it is started again,
   every time it gave is gone,** because the contexts were made from its memory. The ways to it stay
-  good, since the endpoint is the root task's: whoever had a time asks again. To keep the times over a
+  good, since the endpoint is the root task's. **A cell cannot ask for itself then, because it stands still:**
+  its context is gone, and its thread with it from every queue. Whoever started it gets a new time
+  and gives it to the cell with the loader's `Retime` (the reviewer's C-SC-4, Medium). Until that is
+  done for a cell, it does not run; the root task, the memory manager and the loader go on, on reserves
+  that are not the scheduler's. Nobody does it by itself yet: that is the supervisor's. To keep the times over a
   restart, the contexts and the books would have to live outside the cell. That is not built, and
   is a question for when there is a supervisor.
 - **The client** (`client.rs`) says `NoTime` for an answer whose context did not arrive, which is ended
   like any other.
 
-Boot checks, twelve, on the software machine with three cores: it starts, and has room; its state is what the
+Boot checks, fourteen, on the software machine with three cores: it starts, and has room; its state is what the
 reserves leave; a time is given, 46 parts where 45 are free are not, and neither is a number twice;
 a cell the loader starts runs on it; with 25 parts it gets 26 to 28 of 100 (measured from outside,
 which counts the kernel's own work with it), changed to 40 it gets 41, and none after `End`; the parts are free
 again; a cell with a time on any core runs on another, where there is most room; what was given goes
-on while the scheduler is stopped, and is gone when it has started again. No number here is a timing of
+on while the scheduler is stopped, and is gone when it has started again; the cell then stands still, and runs
+on with the same part of the core once it has another time by `Retime`. No number here is a timing of
 a product: §8 is that.
 
 Eight planted faults, each found by these checks: what is spoken for ignored, a clock that stands still, a copy

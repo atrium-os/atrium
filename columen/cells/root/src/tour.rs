@@ -8,7 +8,7 @@
 use crate::grants::{remove, What};
 use crate::loader::{Loader, LOADER};
 use crate::memory::{Memory, MANAGER, RESERVE};
-use crate::scheduler::SCHEDULER;
+use crate::scheduler::{Scheduler, SCHEDULER};
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
@@ -1040,7 +1040,7 @@ fn loading<G: Gate>(
     };
     let before = it.opener.state(&k, soon()).map_err(no)?;
     let none = |k: &Kernel<'_, Noted<G>>| {
-        asker.state(k, soon()) == Ok((0, 64)) && it.opener.state(k, soon()) == Ok(before)
+        asker.state(k, soon()) == Ok((0, 64, 0)) && it.opener.state(k, soon()) == Ok(before)
     };
     said.check("loader-state", loader.cells == 64 && none(&k));
 
@@ -1061,7 +1061,7 @@ fn loading<G: Gate>(
         matches!(end, Ok(Event::Stranger(r)) if r.badge == LOADED
             && r.fault == Some(Fault::UndefinedInstruction)),
     );
-    let there = asker.state(&k, soon()) == Ok((1, 63));
+    let there = asker.state(&k, soon()) == Ok((1, 63, 0));
     let ended = asker.end(&k, LOADED, soon);
     said.check("loaded-cell-ended", there && ended == Ok(()) && none(&k));
 
@@ -1196,7 +1196,7 @@ fn giving<G: Gate>(
 
     // Five of twenty milliseconds, on this core.
     let period = milli.saturating_mul(20);
-    let ask = |k: &Kernel<'_, Noted<G>>, n, core| {
+    let ask_of = |it: &Scheduler, k: &Kernel<'_, Noted<G>>, n, core| {
         let deadline = (n, Class::Deadline);
         it.way.time(
             k,
@@ -1207,6 +1207,7 @@ fn giving<G: Gate>(
             soon(),
         )
     };
+    let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
     // 46 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
@@ -1301,6 +1302,17 @@ fn giving<G: Gate>(
     parts(on, off, 0);
     let state = it.way.state(&k, here, soon());
     said.check("scheduler-starts-again", state == whole && off < 50);
+
+    // The cell stands still without a time: its asker gets it another.
+    let given = ask_of(&it, &k, 1, Some(here));
+    let time = Cap::at(bench.time);
+    let retimed = bench.loader.asker.retime(&k, LOADED, time, soon());
+    let back = part(&k);
+    parts(off, back, 0);
+    said.check(
+        "cell-goes-on-with-another-time",
+        given == Ok(here) && retimed == Ok(()) && (200..320).contains(&back),
+    );
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     it.down(root)
 }
@@ -1549,6 +1561,7 @@ fn tour<G: Gate>(
     said.done(
         "interrupt-time",
         root.control
+            .as_ref()
             .ok_or(Error::NoSlot)
             .and_then(|control| control.interrupt_time(&k, own.core)),
     );

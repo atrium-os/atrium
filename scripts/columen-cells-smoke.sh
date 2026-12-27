@@ -38,6 +38,7 @@ loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole 
 loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
 scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
+cell-goes-on-with-another-time
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing

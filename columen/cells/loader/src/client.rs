@@ -232,10 +232,33 @@ impl Asker {
         Err(No::NoEnd)
     }
 
-    /// End it, whatever it is doing.
+    /// Other time for a cell that runs, as [`Asker::start`] has it. It is
+    /// what a cell needs whose time came from a scheduler that was
+    /// started again: that time is gone, and the cell stands still.
     ///
     /// # Errors
-    /// The loader's; [`No::Refused`] if there is no such cell.
+    /// The loader's; [`No::Refused`] if the cell does not run. It can
+    /// be made again.
+    pub fn retime<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        cell: u64,
+        time: Cap<Sched>,
+        deadline: u64,
+    ) -> Result<(), No> {
+        let change = Rights::READ.union(Rights::WRITE);
+        let message = Message {
+            label: calls::RETIME,
+            words: &[cell],
+            caps: &[(time.slot(), Transfer::Copy(change))],
+        };
+        self.ask(k, &message, deadline).map(|_| ())
+    }
+
+    /// End it, whatever it is doing. One that is not there is ended.
+    ///
+    /// # Errors
+    /// The loader's.
     pub fn end<G: Gate>(
         self,
         k: &Kernel<'_, G>,
@@ -251,12 +274,13 @@ impl Asker {
         Err(No::NoEnd)
     }
 
-    /// How many cells the asker has, and for how many there is room.
+    /// How many cells the asker has, for how many there is room, and
+    /// how many of the asker's failed or are being ended.
     ///
     /// # Errors
     /// The loader's.
-    pub fn state<G: Gate>(self, k: &Kernel<'_, G>, deadline: u64) -> Result<(u64, u64), No> {
+    pub fn state<G: Gate>(self, k: &Kernel<'_, G>, deadline: u64) -> Result<(u64, u64, u64), No> {
         self.plain(k, calls::STATE, &[], deadline)
-            .map(|[mine, more, ..]| (mine, more))
+            .map(|[mine, more, half, ..]| (mine, more, half))
     }
 }

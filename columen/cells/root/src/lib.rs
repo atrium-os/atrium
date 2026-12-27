@@ -26,7 +26,7 @@ use columen_abi::FOREVER;
 use columen_rt::arch::x86_64::Seed;
 use columen_rt::cap::{
     CNode, Cap, Endpoint, ExecGrant, Frame, IommuControl, IrqControl, Kernel, Reply, Sched,
-    SchedControl, Space as SpaceKind, Thread,
+    Space as SpaceKind, Thread,
 };
 use columen_rt::clock::Clock;
 use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Nobody, Report};
@@ -36,6 +36,7 @@ use columen_rt::start::{own_buffer, Boot};
 use columen_rt::{again, Error, Gate};
 use grants::{Grants, GRANT_SLOT_BITS};
 use memory::MANAGER;
+use scheduler::Control;
 
 // Another crate of a build must not turn the test kernel's trap on
 // unseen: what the runtime was built for is what this was built for.
@@ -163,7 +164,7 @@ pub struct Root<'a, G: Gate> {
     /// The right to give time, until the scheduler is started: from
     /// then on [`scheduler::Scheduler`] holds it, which can do nothing
     /// with it but start the scheduler again.
-    pub(crate) control: Option<Cap<SchedControl>>,
+    pub(crate) control: Option<Control>,
     /// The cores the kernel has.
     pub(crate) cores: Cores,
     /// Its address space, likewise. Nothing is mapped at
@@ -245,7 +246,7 @@ impl<'a, G: Gate> Root<'a, G> {
             slots,
             memory,
             rest: Some(Rest(rest)),
-            control: Some(control),
+            control: Some(Control::of(control)),
             cores,
             space,
             grants,
@@ -346,8 +347,9 @@ impl<'a, G: Gate> Root<'a, G> {
     ) -> Result<(), Error> {
         let control = self
             .control
+            .as_ref()
             .ok_or(Error::Kernel(columen_abi::Error::NoRights))?;
-        control.configure(&self.k, sched, budget, period, self.own.core)
+        control.configure(&self.k, sched, (budget, period), self.own.core)
     }
 
     /// Whether a cell with this number can be looked after.

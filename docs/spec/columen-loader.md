@@ -71,8 +71,9 @@ knows what to end, also when it did not hear the answer to `Begin`.
 | `Give` | a cell, what it is for (`Given`), a number, an endpoint or a notification; or nothing, for a chunk of its account | |
 | `Start` | a cell, whether the time is a reserve; its time and its parent's endpoint | how much is left to do |
 | `Step` | a cell | how much is left to do, nought when it runs |
-| `End` | a cell | how much is left to take back, nought when it is gone |
-| `State` | | how many cells the asker has, and for how many there is room |
+| `End` | a cell | how much is left to take back, nought when it is gone or was not there |
+| `State` | | how many cells the asker has, for how many there is room, and how many of the asker's failed or are being ended |
+| `Retime` | a cell that runs, a time | |
 
 - **The file comes in messages**, and the loader writes it into frames that only it can write.
   Nothing of the asker's is ever mapped in the loader: an asker can take a frame back at any
@@ -99,8 +100,19 @@ knows what to end, also when it did not hear the answer to `Begin`.
   the reserve is sized for one step of 256 KiB, and every place where a call can end, or fail, leaves
   a cell that `End` takes away, on the time of whoever asks for that.
 - **An error ends the cell.** After any answer but `Done` and `Refused` the only thing left to
-  ask is `End`, so no half cell can be gone on with. That holds for `Begin` too.
-- **`Refused` means that nothing changed.** It is the one answer for everything that is not the
+  ask is `End`, so no half cell can be gone on with. That holds for `Begin` too. The one exception is a
+  `Retime` that failed: the cell runs on, perhaps without time, and the call can be made again.
+- **A half cell is taken back by its asker's next calls.** Every call first does one step of `End` for
+  a cell of the same asker that failed, unless it is the one the call names, on the time of that call. An
+  asker whose time was taken in the middle does not always know what it left, and what it
+  left holds chunks (the reviewer's finding, 2026-12-27). `State` asked until its third number
+  is nought takes back all of it. For the same reason `End` of a cell that is not there is `Done`.
+- **`Retime` gives a cell that runs another time** in place of what it has, or had: only the loader
+  holds the cell's thread, and a time that came from a scheduler goes when that is started again
+  (columen-scheduler.md §13). It needs nothing from the memory manager, so it ends on the loader's reserve
+  if the caller's time is taken in the middle.
+  Thirteen planted faults in this and the step before it, all found by the host tests.
+- **`Refused` means that nothing changed,** but for that step of a cell that had failed. It is the one answer for everything that is not the
   asker's, not the next thing to do, or out of range, and for a `Begin` when there is no room
   for another cell.
 

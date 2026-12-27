@@ -310,10 +310,11 @@ impl Bench {
         if self.gate.fails.get().is_none() && self.gate.failed.get().is_none() {
             assert_eq!(self.loader.landed, 0);
         }
-        // What failed can only be ended.
+        // What failed can only be ended, unless it runs.
         if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
-            let stage = self.row(badge, *name).stage;
-            assert!(matches!(stage, Stage::Broken | Stage::Ending), "{stage:?}");
+            let row = self.row(badge, *name);
+            let runs = label == RETIME && row.stage == Stage::Running;
+            assert!(row.failed() || runs, "{:?}", row.stage);
         }
         (answer.label, answer.words().to_vec())
     }
@@ -645,6 +646,15 @@ enum How {
 
 type Came = BTreeMap<(u16, u16), u32>;
 
+/// The context is bound to nobody.
+fn unbound(g: &Small, sched: Id) {
+    for o in g.objects.borrow_mut().values_mut() {
+        for time in [&mut o.thread.time, &mut o.thread.reserve] {
+            *time = time.filter(|t| *t != sched);
+        }
+    }
+}
+
 /// Everything but what the askers have of their own.
 fn everything(b: &Bench) -> Vec<(Place, Id)> {
     let caps = b.gate.caps.borrow();
@@ -665,18 +675,15 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
     let mut asked = vec![
         (0, STATE, vec![]),
         (0, END, vec![name]),
-        (badge, STATE, vec![1]),
-        (badge, END, vec![]),
+        (badge, STATE, vec![name, 1]),
         (badge, END, vec![name, 0]),
-        (badge, END, vec![name + 1000]),
-        (other, END, vec![name]),
         (other, STEP, vec![name]),
         (other, FILE, next.clone()),
         (badge, 99, vec![name]),
         (badge, 0, vec![name]),
         // The same cell again.
         (badge, BEGIN, vec![name, length, 9, 5, 14, 0]),
-        (badge, BEGIN, vec![name + 1000, length, 9, 5, 14]),
+        (badge, BEGIN, vec![name, length, 9, 5, 14]),
         (badge, START, vec![name, 2]),
         (badge, FILE, vec![name]),
         (badge, FILE, vec![name, cell.sent as u64]),
@@ -737,8 +744,15 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         (badge, GIVE, vec![name, memory, 0], vec![parent]),
         (badge, GIVE, vec![name, 2, 0], vec![parent]),
         (badge, GIVE, vec![name, 8, 0], vec![parent, parent]),
-        (badge, STATE, vec![1], vec![time, parent]),
+        (badge, STATE, vec![name], vec![time, parent]),
+        (badge, RETIME, vec![name], vec![]),
+        (badge, RETIME, vec![name], vec![time, parent]),
+        (badge, RETIME, vec![name, 0], vec![time]),
+        (other, RETIME, vec![name], vec![time]),
     ];
+    if cell.how != How::Running {
+        asked.push((badge, RETIME, vec![name], vec![time]));
+    }
     if cell.how != How::Whole {
         asked.push((badge, START, vec![name, 0], vec![time, parent]));
     }
@@ -752,6 +766,10 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
             let _ = b.loader.empty_landing();
         }
     }
+    // A cell that is not there is ended.
+    if other != 3 - badge || !both {
+        assert_eq!(b.ask(other, END, &[name], &[]), (DONE, vec![0]));
+    }
     assert!(everything(b) == before, "nonsense changed something");
 }
 
@@ -762,7 +780,17 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
     let mut came = Came::new();
     let mut cells: Vec<Cell_> = Vec::new();
     let mut names = 0;
+    // What failed goes with any of its asker's calls.
+    let sync = |b: &Bench, cells: &mut Vec<Cell_>| {
+        cells.retain(|c| {
+            let mut rows = b.loader.rows.iter();
+            let there =
+                rows.any(|r| (r.asker, r.name) == (c.badge, c.name) && r.stage != Stage::Free);
+            there || !matches!(c.how, How::Broken | How::Ending)
+        });
+    };
     for _ in 0..steps {
+        sync(&b, &mut cells);
         if g.random(30) == 0 {
             g.trouble.set([0, 0, 3, 20][g.random(4) as usize]);
             g.hold.set([0, 0, 5, 100][g.random(4) as usize]);
@@ -779,6 +807,7 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
             let account = g.random(2);
             let label = b.begin(badge, name, &files[file], limit, account);
             *came.entry((BEGIN, label)).or_default() += 1;
+            sync(&b, &mut cells);
             if cells.len() == 4 {
                 assert_eq!(label, REFUSED);
             } else {
@@ -810,14 +839,33 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
         let what = g.random(40);
         let asked = match (what, cell.how) {
             (0, _) => {
+                // Any call ends a step of what failed: not here.
+                let half = |c: &Cell_| matches!(c.how, How::Broken | How::Ending);
+                let others = cells.iter().filter(|c| (c.badge, c.name) != (badge, name));
+                for c in others.filter(|c| half(c)) {
+                    b.end(c.badge, c.name);
+                }
                 nonsense(&mut b, &cell, all);
                 None
             }
             (1, _) => {
-                let theirs = cells.iter().filter(|c| c.badge == badge).count() as u64;
-                let free = 4 - cells.len() as u64;
-                let answer = b.ask(badge, STATE, &[], &[]);
-                assert_eq!(answer, (DONE, vec![theirs, free]));
+                let half = |c: &&Cell_| matches!(c.how, How::Broken | How::Ending);
+                let (label, said) = b.ask(badge, STATE, &[], &[]);
+                assert_eq!(
+                    (label, said[0] + said[1]),
+                    (DONE, {
+                        let others = b.loader.rows.iter();
+                        let others = others.filter(|r| r.stage != Stage::Free && r.asker != badge);
+                        4 - others.count() as u64
+                    })
+                );
+                // One of those that failed may be gone by it, and no
+                // other cell is.
+                let theirs = cells.iter().filter(|c| c.badge == badge);
+                let whole = theirs.clone().filter(|c| !half(c)).count() as u64;
+                let failed = theirs.filter(half).count() as u64;
+                assert_eq!(said[0] - said[2], whole);
+                assert!(said[2] <= failed);
                 None
             }
             (2, _) | (_, How::Broken | How::Ending) => {
@@ -885,6 +933,25 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
                 assert_ne!(left, [0]);
                 cell.how = How::Placing;
                 Some((START, label))
+            }
+            (3..=9, How::Running) => {
+                // What it had is there still, is nobody's, or is gone.
+                let old = cell.time;
+                match g.random(3) {
+                    0 => {}
+                    1 => unbound(g, old),
+                    _ => {
+                        unbound(g, old);
+                        let row = b.row(badge, name);
+                        let slot = row.time.unwrap().0.slot().raw();
+                        g.remove(g.resolve(slot).unwrap());
+                    }
+                }
+                cell.time = b.thing(ObjectType::SchedContext);
+                let (label, _) = b.ask(badge, RETIME, &[name], &[cell.time]);
+                assert_eq!(label, DONE);
+                b.runs(badge, name, all, &cell);
+                Some((RETIME, label))
             }
             (_, How::Placing | How::Running) => {
                 let (label, left) = b.ask(badge, STEP, &[name], &[]);
@@ -958,6 +1025,7 @@ fn whatever_is_asked_a_cell_is_what_its_file_says_or_nothing() {
         (STEP, DONE),
         (STEP, LIMIT),
         (END, DONE),
+        (RETIME, DONE),
         (99, 0),
     ] {
         assert!(
@@ -1073,6 +1141,79 @@ fn wherever_it_fails_the_end_leaves_nothing() {
             b.nothing_left(&before);
         }
     }
+}
+
+/// An asker loses its time in the middle of cell after cell, never
+/// says `End` and takes a new number each time: its next calls take
+/// back what is left, and nobody else's cell or running cell goes.
+#[test]
+fn what_failed_is_taken_back_by_the_next_calls() {
+    let file = small_file();
+    let files = [file.clone()];
+    let mut b = Bench::new(3, 4, &files);
+    let before = b.shared.state.get();
+    // One that failed as well, and is another asker's.
+    b.shared.lose.set(Some((1, Lost::Call)));
+    assert_eq!(b.begin(2, 2, &file, 9, 0), FAILED);
+    for (n, name) in (0..30).zip(10..) {
+        b.shared.lose.set(Some((n % 3, Lost::Call)));
+        let _ = b.begin(1, name, &file, 9, 0);
+        b.shared.lose.set(None);
+        let mut left = 1;
+        for _ in 0..100 {
+            if left == 0 {
+                break;
+            }
+            let (label, said) = b.ask(1, STATE, &[], &[]);
+            assert_eq!(label, DONE);
+            left = said[2];
+        }
+        assert_eq!(left, 0, "it is there still");
+        // What did not fail is not touched.
+        b.end(1, name);
+    }
+    assert_eq!(b.ask(1, STATE, &[], &[]), (DONE, vec![0, 3, 0]));
+    // Any call of the asker's does it, but none for the cell named.
+    for _ in 0..100 {
+        b.ask(2, STEP, &[2], &[]);
+    }
+    assert!(b.row(2, 2).failed());
+    b.ask(2, STEP, &[3], &[]);
+    b.ask(2, STATE, &[], &[]);
+    assert!(b.loader.rows.iter().all(|r| r.stage == Stage::Free));
+    b.nothing_left(&before);
+}
+
+/// Other time for a cell that runs fails at each of its traps: the
+/// cell is there still, and gets it when it is asked for again.
+#[test]
+fn a_cell_gets_other_time_or_is_asked_again() {
+    let file = small_file();
+    let files = [file.clone()];
+    let mut b = Bench::new(4, 2, &files);
+    let before = b.shared.state.get();
+    assert!(whole_life(&mut b, &file));
+    for n in 0..5 {
+        let time = b.thing(ObjectType::SchedContext);
+        b.gate.fails.set(Some((n, Status::BadArgument)));
+        let (label, _) = b.ask(1, RETIME, &[5], &[time]);
+        b.gate.fails.set(None);
+        let failed = b.gate.failed.take();
+        assert_eq!(label == FAILED, n < 4, "{n} {failed:?}");
+        if b.loader.landed != 0 {
+            b.loader.empty_landing().unwrap();
+        }
+        // The calls of others do not end it.
+        assert_eq!(b.ask(1, STATE, &[], &[]), (DONE, vec![1, 1, 0]));
+        let time = b.thing(ObjectType::SchedContext);
+        assert_eq!(b.ask(1, RETIME, &[5], &[time]).0, DONE);
+        let making = b.row(1, 5).making.as_ref().unwrap();
+        let at = b.gate.resolve(making.thread.slot().raw()).unwrap();
+        let id = b.gate.cap(at).unwrap().object;
+        assert_eq!(b.gate.objects.borrow()[&id].thread.time, Some(time));
+    }
+    b.end(1, 5);
+    b.nothing_left(&before);
 }
 
 /// `Begin` until there is no more room; then one ends, and there is

@@ -596,6 +596,14 @@ impl Small {
             Method::SchedContextUnbind => {
                 let sched = self.of_kind(at, ObjectType::SchedContext)?.object;
                 let mut objects = self.objects.borrow_mut();
+                let has = |o: &&mut Object| {
+                    o.thread.time == Some(sched) || o.thread.reserve == Some(sched)
+                };
+                if let Some(of) = objects.values_mut().find(has) {
+                    of.thread.time = of.thread.time.filter(|t| *t != sched);
+                    of.thread.reserve = of.thread.reserve.filter(|t| *t != sched);
+                    return Ok(());
+                }
                 let time = &mut objects.get_mut(&sched).unwrap().time;
                 time.bound = time.bound.checked_sub(1).ok_or(Status::NotMapped)?;
                 Ok(())
@@ -707,8 +715,20 @@ impl Small {
                 let cap = self.of_kind(self.resolve(r.words[0])?, ObjectType::Endpoint)?;
                 thread.faults = Some((cap.object, cap.badge));
             }
-            Method::ThreadBindSchedContext => thread.time = named(ObjectType::SchedContext)?,
-            Method::ThreadSetReserve => thread.reserve = named(ObjectType::SchedContext)?,
+            Method::ThreadBindSchedContext | Method::ThreadSetReserve => {
+                let sched = named(ObjectType::SchedContext)?;
+                let objects = self.objects.borrow();
+                let mut threads = objects.values().map(|o| &o.thread);
+                let place = if method == Method::ThreadSetReserve {
+                    &mut thread.reserve
+                } else {
+                    &mut thread.time
+                };
+                if place.is_some() || threads.any(|t| t.time == sched || t.reserve == sched) {
+                    return Err(Status::AlreadyMapped);
+                }
+                *place = sched;
+            }
             Method::ThreadWriteRegisters => thread.registers = true,
             _ => {
                 assert!(thread.space.is_some() && thread.root.is_some());

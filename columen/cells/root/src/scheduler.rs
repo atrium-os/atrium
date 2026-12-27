@@ -6,7 +6,7 @@ use crate::starting::Plan;
 use crate::{loader, memory, Root, KEPT_BITS};
 use columen_abi::{Error as Status, Rights};
 use columen_place::Image;
-use columen_rt::cap::{Cap, Endpoint, SchedControl, Untyped};
+use columen_rt::cap::{Cap, Endpoint, Kernel, Sched, SchedControl, Untyped};
 use columen_rt::record::{Entry, Given, MOST_GIVEN};
 use columen_rt::{Error, Gate};
 use columen_scheduler::calls::READY;
@@ -51,10 +51,40 @@ pub struct Scheduler {
     control: Control,
 }
 
-/// The right to give time, while the scheduler has a copy of it. What
-/// holds this can start the scheduler again, and nothing else.
+/// The right to give time. There is one, it is not copied, and what it
+/// is a name for is seen here only: the root task has it until the
+/// scheduler runs, and from then on [`Scheduler`], which can start the
+/// scheduler again with it and nothing else.
 #[derive(Debug)]
-struct Control(Cap<SchedControl>);
+pub(crate) struct Control(Cap<SchedControl>);
+
+impl Control {
+    /// The one, from what the kernel named at the start.
+    pub(crate) const fn of(control: Cap<SchedControl>) -> Control {
+        Control(control)
+    }
+
+    /// As the call of this name.
+    pub(crate) fn configure<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        (budget, period): (u64, u64),
+        core: u32,
+    ) -> Result<(), Error> {
+        self.0.configure(k, sched, budget, period, core)
+    }
+
+    /// As the call of this name.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn interrupt_time<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        core: u32,
+    ) -> Result<u64, Error> {
+        self.0.interrupt_time(k, core)
+    }
+}
 
 impl Scheduler {
     /// Start it again, after it stopped or in the middle of its work.
@@ -72,7 +102,7 @@ impl Scheduler {
 
     /// Take it down: its memory goes, and with it every time.
     fn stopped<G: Gate>(self, root: &mut Root<'_, G>) -> Result<(), Error> {
-        root.control = Some(self.control.0);
+        root.control = Some(self.control);
         match root.take_down(SCHEDULER) {
             Ok(_) | Err(Error::Kernel(Status::EmptySlot)) => Ok(()),
             Err(e) => Err(e),
@@ -130,7 +160,8 @@ impl<G: Gate> Root<'_, G> {
         let memory_bits = u8::try_from(whole.trailing_zeros()).map_err(|_| short)?;
         let rate = self.clock.as_ref().and_then(|c| c.rate());
         let rate = rate.map_or(1_000_000_000, |rate| rate.hz);
-        let control = self.control.ok_or(Error::Kernel(Status::NoRights))?;
+        let control = self.control.as_ref();
+        let control = control.ok_or(Error::Kernel(Status::NoRights))?.0;
 
         let mut given: [Entry; MOST_GIVEN] = [(Given::Root, ROOT, 0); MOST_GIVEN];
         let named = [
@@ -191,12 +222,13 @@ impl<G: Gate> Root<'_, G> {
             root.fill(new, &plan)
         })?;
         let [times, ..] = self.ready(SCHEDULER, (READY, 1), RESERVE)?;
-        self.control = None;
+        let control = self.control.take();
+        let control = control.ok_or(Error::Kernel(Status::NoRights))?;
         Ok(Scheduler {
             way,
             endpoint,
             times,
-            control: Control(control),
+            control,
         })
     }
 

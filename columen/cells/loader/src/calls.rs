@@ -39,11 +39,18 @@ pub const START: u16 = 4;
 pub const STEP: u16 = 5;
 /// End the cell, whatever it is doing. Word: the cell. Answer: how
 /// much is left at least; to be called again until it is nought.
-/// Then its number can be used again.
+/// Then its number can be used again. Nought too for a cell that is not
+/// there: whoever did not hear the last answer asks once more.
 pub const END: u16 = 6;
-/// What there is. Answer: how many cells the asker has, and how many
-/// more there can be in all.
+/// What there is. Answer: how many cells the asker has, how many more
+/// there can be in all, and how many of the asker's failed or are
+/// being ended.
 pub const STATE: u16 = 7;
+/// Other time for a cell that runs, in place of what it has or had: a
+/// reserve if that was one. Word: the cell. With one capability, as the
+/// first of [`START`]. The cell runs on whatever the answer is, but
+/// after [`FAILED`] it may have no time: this can be asked again.
+pub const RETIME: u16 = 8;
 
 /// The most words of a file in one message.
 pub const MOST_PART: usize = columen_rt::buffer::MOST_WORDS + 6 - 2;
@@ -57,7 +64,9 @@ pub const READY: u16 = 1;
 pub const DONE: u16 = 0;
 /// The answer to what is no call, or not one to make now: a number
 /// that is out of range, a cell that is not there, a part of the file
-/// that is not the next, no room for another cell. Nothing changed.
+/// that is not the next, no room for another cell. Nothing changed,
+/// but for what every call does first: a cell of the asker's that
+/// failed, and is not the one it names, is ended by a step.
 pub const REFUSED: u16 = 1;
 /// The answer when the cell's limit, or what the memory manager has,
 /// is not enough. The cell can only be ended now.
@@ -67,5 +76,5 @@ pub const LIMIT: u16 = 2;
 pub const NOT_ALLOWED: u16 = 3;
 /// The answer when something failed that must not fail. Word: why, as
 /// [`columen_rt::Error::word`] has it. The cell can only be ended
-/// now.
+/// now, if it did not run yet.
 pub const FAILED: u16 = 4;
