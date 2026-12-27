@@ -10,6 +10,7 @@
 pub mod grants;
 #[cfg(feature = "test-kernel")]
 pub mod second;
+pub mod starting;
 #[cfg(feature = "test-kernel")]
 pub mod tour;
 
@@ -17,11 +18,11 @@ use columen_abi::boot::What;
 use columen_abi::FOREVER;
 use columen_rt::arch::x86_64::Seed;
 use columen_rt::cap::{
-    CNode, Cap, Endpoint, ExecGrant, IommuControl, IrqControl, Kernel, Reply, Sched, SchedControl,
-    Space as SpaceKind, Thread,
+    CNode, Cap, Endpoint, ExecGrant, Frame, IommuControl, IrqControl, Kernel, Reply, Sched,
+    SchedControl, Space as SpaceKind, Thread,
 };
 use columen_rt::clock::Clock;
-use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Report};
+use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Nobody, Report};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES, MOST_BLOCKS};
 use columen_rt::slots::Slots;
 use columen_rt::start::{own_buffer, Boot};
@@ -36,6 +37,15 @@ const _: () = assert!(columen_rt::TEST_KERNEL == cfg!(feature = "test-kernel"));
 /// kernel maps for it (`columen_kernel::first` ends below), which the
 /// kernel would refuse to map over.
 pub const BUFFER_AT: u64 = 0x5000_0000;
+
+/// Where it writes frames that are for others, one at a time.
+pub const WINDOW_AT: u64 = 0x5001_0000;
+
+/// What the root task keeps of the machine's memory: the smallest
+/// block of at least so many bytes, as a power of two, and all that
+/// are smaller. Its own objects and the cells it starts come out of
+/// it; the rest is the memory manager's.
+pub const KEPT_BITS: u8 = 24;
 
 /// The most cells the root task looks after. It starts the few
 /// everything else is started by, not every cell of a system.
@@ -95,6 +105,9 @@ pub struct Own {
     pub iommu: Cap<IommuControl>,
     /// The right to give interrupts.
     pub irq: Cap<IrqControl>,
+    /// The page its traps are made from, which it shares with every
+    /// cell it starts.
+    pub trap_page: Cap<Frame>,
     /// The core it runs on.
     pub core: u32,
 }
@@ -109,15 +122,17 @@ pub struct Root<'a, G: Gate> {
     pub slots: Slots,
     /// Its memory.
     pub memory: Untypeds<MOST_BLOCKS>,
+    /// The machine's memory that is not its own, untouched.
+    pub rest: Untypeds<MOST_BLOCKS>,
     /// Its address space.
     pub space: Space,
     /// What it gave.
     pub grants: Grants,
     /// Where every cell's faults and calls arrive.
     pub endpoint: Cap<Endpoint>,
-    /// An endpoint nobody else has a capability to
-    /// ([`ipc::hand_over`]).
-    nobody: Cap<Endpoint>,
+    /// What an answer that hands something over is given with
+    /// ([`ipc::hand_over`]), from the root task's own memory.
+    nobody: Nobody,
     /// Who is being served.
     pub reply: Cap<Reply>,
     /// The words the kernel drew for it, for whoever comes to need
@@ -150,11 +165,16 @@ impl<'a, G: Gate> Root<'a, G> {
             exec: Cap::at(slot(What::ExecGrant)?),
             iommu: Cap::at(slot(What::IommuControl)?),
             irq: Cap::at(slot(What::IrqControl)?),
+            trap_page: Cap::at(slot(What::TrapPage)?),
             core: boot.info().header().boot_core,
         };
         let space: Cap<SpaceKind> = Cap::at(slot(What::Space)?);
         let mut slots = Slots::of_boot(boot.info()).ok_or(lacking)?;
-        let memory = Untypeds::of_boot(boot.info()).ok_or(lacking)?;
+        let mut memory = Untypeds::of_boot(boot.info()).ok_or(lacking)?;
+        // Before anything is made: a block with an object of the root
+        // task's in it could not be somebody else's.
+        let full = Error::Kernel(columen_abi::Error::NoMemory);
+        let rest = memory.split(KEPT_BITS).ok_or(full)?;
         let mut space = Space::new(space);
 
         let k = Kernel::new(gate);
@@ -166,13 +186,14 @@ impl<'a, G: Gate> Root<'a, G> {
         memory.make_at::<CNode, G>(&k, at, GRANT_SLOT_BITS)?;
         let grants = Grants::over(index).ok_or(Error::NoSlot)?;
         let endpoint = memory.make(&k, &mut slots, 0)?;
-        let nobody = memory.make(&k, &mut slots, 0)?;
+        let nobody = Nobody::make(&k, &memory, &mut slots)?;
         let reply = memory.make(&k, &mut slots, 0)?;
         Ok(Root {
             k,
             own,
             slots,
             memory,
+            rest,
             space,
             grants,
             endpoint,
@@ -203,7 +224,7 @@ impl<'a, G: Gate> Root<'a, G> {
             // Whether a capability was handed over has to be known
             // before anything else is heard.
             Some(answer) if !answer.caps.is_empty() => {
-                let handed = ipc::hand_over(&self.k, self.reply, self.nobody, answer);
+                let handed = ipc::hand_over(&self.k, self.reply, &self.nobody, answer);
                 if handed != Ok(HandedOver::Whole)
                     && self.grants.not_given(&self.k, answer).is_err()
                 {
@@ -247,8 +268,8 @@ impl<'a, G: Gate> Root<'a, G> {
     /// # Errors
     /// [`Error::NoSlot`] if there are as many as there can be, one
     /// has the number, or the number is nought.
-    pub fn look_after(&mut self, cell: Cell) -> Result<(), Error> {
-        if cell.number == 0 || self.cell(cell.number).is_some() {
+    fn look_after(&mut self, cell: Cell) -> Result<(), Error> {
+        if !self.room_for(cell.number) {
             return Err(Error::NoSlot);
         }
         let place = self
@@ -258,6 +279,11 @@ impl<'a, G: Gate> Root<'a, G> {
             .ok_or(Error::NoSlot)?;
         *place = Some(cell);
         Ok(())
+    }
+
+    /// Whether a cell with this number can be looked after.
+    fn room_for(&self, number: u64) -> bool {
+        number != 0 && self.cell(number).is_none() && self.cells.iter().any(Option::is_none)
     }
 
     /// The cell with this number.

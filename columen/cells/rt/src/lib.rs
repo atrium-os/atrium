@@ -24,8 +24,10 @@ pub mod ipc;
 #[cfg(feature = "test-kernel")]
 pub mod log;
 pub mod memory;
+pub mod record;
 pub mod slots;
 pub mod start;
+pub mod window;
 
 /// Whether this build can say lines through a test image's kernel
 /// (module `log`). A program holds it against its own feature when it is

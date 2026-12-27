@@ -7,10 +7,43 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-core"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+]
+
+[[package]]
+name = "columen-hal"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-core",
+]
+
+[[package]]
+name = "columen-place"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
+name = "columen-probe"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
 name = "columen-root-task"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-hal",
+ "columen-place",
  "columen-rt",
 ]
 

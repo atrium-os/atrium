@@ -542,9 +542,6 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 
 ### 12.5 Open
 
-- **A start that fails half way** leaves what it made in the ledger, where `take_back`
-  finds it, but the two root slots it took are not given back: nothing looks after a
-  cell that never was. To be done with the loader, which starts cells for others.
 - **Memory given back is not free again in the root task's block.** The kernel lets a
   block begin again only when nothing made from it is left. That accounting is the
   memory manager's.

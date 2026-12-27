@@ -7,11 +7,13 @@
 
 use crate::grants::remove;
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
+use crate::starting::Plan;
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
 use columen_abi::{
     Access, Error as Status, Fault, Method, Rights, SlotAddr, Transfer, Trap, FOREVER, NO_WAIT,
 };
+use columen_place::Image;
 use columen_rt::arch::x86_64::counter;
 use columen_rt::cap::{
     CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Notification, PageTable, Reply, Sched,
@@ -162,6 +164,10 @@ pub fn run<G: Gate>(
     let seed = u64::try_from(root.seed.words().as_ptr().addr()).unwrap_or(0);
     let ended = once_more(root, objects, seed);
     said.check("seed-is-its-own", ended == Ok(true));
+    if let Err(e) = own_program(root, &mut said) {
+        said.why(&e);
+        said.check("cell", false);
+    }
     if let Err(e) = tour(root, &mut said, device) {
         said.why(&e);
         said.check("tour", false);
@@ -372,6 +378,96 @@ fn once_more<G: Gate>(
     let event = root.next(Some(&gift), soon())?;
     root.take_down(NUMBER)?;
     Ok(matches!(event, Event::Stopped(r) if r.fault == Some(Fault::Page) && r.address == touched))
+}
+
+include!(concat!(env!("OUT_DIR"), "/PROBE.rs"));
+
+/// A cell with a program of its own (`columen-probe`): it finds its
+/// record, its constants, its data and its noughts as they are to
+/// be, in a second life as in the first; and a cell that cannot be
+/// made leaves nothing.
+fn own_program<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+) -> Result<(), Error> {
+    const CELL: u64 = 4;
+    let plan = Plan {
+        number: CELL,
+        image: &PROBE,
+        memory_bits: 20,
+        stack_bits: 14,
+        slot_bits: 3,
+        time: (1 << 20, 1 << 21),
+    };
+    let clock = root.clock;
+    let soon = || {
+        clock
+            .and_then(|c| c.after(counter(), 2_000_000_000))
+            .unwrap_or(FOREVER)
+    };
+    // The constants of the program, worked out here once more.
+    let mut word = 1u64;
+    let mut read = 0u64;
+    for n in 0..700u32 {
+        word = word.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        read = read.wrapping_add(word.rotate_left(n & 63));
+    }
+    let free = root.slots.free();
+    for (started, whole, ended) in [
+        ("cell-started", "cell-is-whole", "cell-ends"),
+        (
+            "cell-started-again",
+            "cell-begins-afresh",
+            "cell-ends-again",
+        ),
+    ] {
+        if said.done(started, root.start(&plan)).is_none() {
+            return Ok(());
+        }
+        let heard = root.next(None, soon());
+        said.check(
+            whole,
+            matches!(heard, Ok(Event::Called(m)) if m.badge == CELL
+                && m.label == 1
+                && m.words == 6
+                && m.first == [CELL, 0x1234, 0x1235, 0, read, 1]),
+        );
+        let end = root.next(Some(&Message::empty(1)), soon());
+        let own = matches!(end, Ok(Event::Stopped(r)) if r.badge == CELL
+            && r.fault == Some(Fault::UndefinedInstruction)
+            && PROBE.segments.iter().any(|s| s.access == Access::Exec
+                && r.instruction.checked_sub(s.at).is_some_and(|n| n < s.size)));
+        // The number is taken while the cell is there, stopped or not,
+        // and what it has is not touched by who asks for it again.
+        let had = root.grants.of(CELL).count();
+        let twice = root.start(&plan) == Err(Error::NoSlot);
+        let kept = had != 0 && root.grants.of(CELL).count() == had;
+        let down = root.take_down(CELL) == Ok(had);
+        said.check(
+            ended,
+            own && twice && kept && down && root.slots.free() == free,
+        );
+    }
+    // Memory for some of the cell and not all of it: at each size it
+    // fails at another point.
+    let mut nothing = true;
+    let mut failed = 0u32;
+    for memory_bits in 12..17 {
+        let small = Plan {
+            memory_bits,
+            ..plan
+        };
+        failed = failed.saturating_add(u32::from(refused(&root.start(&small), Status::NoMemory)));
+        nothing = nothing
+            && root.grants.of(CELL).count() == 0
+            && root.slots.free() == free
+            && root.cell(CELL).is_none();
+    }
+    said.check(
+        "half-a-cell-leaves-nothing",
+        nothing && failed == 5 && root.unsettled == 0,
+    );
+    Ok(())
 }
 
 /// The rest of what is offered, on objects made for it.

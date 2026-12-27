@@ -1,8 +1,8 @@
-/* Columen's root task: linked for 2 MiB
-   (columen_kernel::first::IMAGE_LOW), in three parts that each begin
-   at a page: code, what is only read, what is written. The kernel
-   maps each as its flags say and refuses a part that is writable and
-   executable. */
+/* A cell's program, the root task's too: linked for 2 MiB, in three
+   parts that each begin at a page: code, what is only read, what is
+   written. Whoever starts it maps each as its flags say
+   (columen_kernel::first for the root task, columen_place for the
+   rest) and refuses a part that is writable and executable. */
 ENTRY(_start)
 
 PHDRS

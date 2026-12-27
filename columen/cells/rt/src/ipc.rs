@@ -5,6 +5,8 @@
 //! kernel sets, so no cell reads a status word or a header by hand.
 
 use crate::cap::{Cap, Endpoint, Kernel, Notification, Reply};
+use crate::memory::Untypeds;
+use crate::slots::Slots;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::{
     fault, Fault, MessageInfo, SlotAddr, Transfer, Trap, CAPS_KEPT, FAULT_REPORT, NOTIFIED, REPLIED,
@@ -295,6 +297,26 @@ pub enum HandedOver {
     Nobody,
 }
 
+/// An endpoint at which nothing is ever heard: the capability its
+/// maker has is the only one. It does not say its slot, so there is
+/// no way to copy it, give it away or make it a fault endpoint.
+pub struct Nobody(Cap<Endpoint>);
+
+impl Nobody {
+    /// Make one, from memory that is the caller's for good: without
+    /// it [`hand_over`] can hand nothing over.
+    ///
+    /// # Errors
+    /// As [`Untypeds::make`].
+    pub fn make<G: Gate, const N: usize, const S: usize>(
+        k: &Kernel<'_, G>,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
+    ) -> Result<Nobody, Error> {
+        memory.make(k, slots, 0).map(Nobody)
+    }
+}
+
 /// Answer the caller `reply` holds, wait for nobody, and say what
 /// became of the answer: for one that hands over a capability, after
 /// which the server has to know whether it did.
@@ -302,29 +324,29 @@ pub enum HandedOver {
 /// There is no trap that only answers, and a `ReplyRecv` whose
 /// receive half succeeds does not tell a delivered answer from one
 /// whose caller had gone. So this receives, without waiting, at
-/// `nobody`: an endpoint of the server's own that no one else has a
-/// capability to. That always ends in an error, and beside an error
-/// the kernel says whether the answer was delivered.
+/// [`Nobody`]. That always ends in `NotReady`, and beside an error the
+/// kernel says whether the answer was delivered.
 ///
 /// # Errors
 /// [`Error::TooLong`] or [`Error::NoBuffer`], before any trap; the
 /// kernel's, for an answer it refused. The caller is still held.
-/// [`Error::BadAnswer`] if something was heard: `nobody` is no such
-/// endpoint.
+/// [`Error::BadAnswer`] if something was heard, which cannot be.
 pub fn hand_over<G: Gate>(
     k: &Kernel<'_, G>,
     reply: Cap<Reply>,
-    nobody: Cap<Endpoint>,
+    nobody: &Nobody,
     answer: &Message<'_>,
 ) -> Result<HandedOver, Error> {
-    let served = reply_recv(k, reply, nobody, answer, columen_abi::NO_WAIT)?;
+    let served = reply_recv(k, reply, nobody.0, answer, columen_abi::NO_WAIT)?;
     let quiet = Error::Kernel(columen_abi::Error::NotReady);
     match served.heard {
         Ok(_) => Err(Error::BadAnswer(0)),
+        // The one way that receive can end. Any other is no answer to
+        // the question asked here, whatever is beside it.
+        Err(e) if e != quiet => Err(e),
         Err(_) if served.caps_kept => Ok(HandedOver::Kept),
         Err(_) if served.replied => Ok(HandedOver::Whole),
-        Err(e) if e == quiet => Ok(HandedOver::Nobody),
-        Err(e) => Err(e),
+        Err(_) => Ok(HandedOver::Nobody),
     }
 }
 

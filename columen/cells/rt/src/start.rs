@@ -5,6 +5,7 @@ use crate::buffer::{Buffer, IMAGE};
 use crate::cap::{self, Cap, Kernel};
 use crate::clock::Clock;
 use crate::memory::{Space, Untypeds};
+use crate::record::Record;
 use crate::slots::Slots;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
@@ -191,6 +192,61 @@ impl Begin {
 /// Where a thread runs next, in its registers: after the sixteen
 /// general ones.
 pub const INSTRUCTION: usize = 16;
+
+/// What a cell has when it begins, from its start record.
+pub struct Started {
+    /// The record.
+    pub record: Record<'static>,
+    /// The way into the kernel.
+    pub gate: TrapPage,
+    /// Its first thread's message buffer.
+    pub buffer: Buffer<'static>,
+}
+
+impl Started {
+    /// A cell's, from the address its first instruction was given.
+    /// Nothing if there is no record of this version there.
+    ///
+    /// # Safety
+    /// `at` is the address whoever built the cell handed this
+    /// program's entry, with a sealed page mapped there, and what a
+    /// record in it says of the trap page and the buffer is so; this
+    /// is called once, there.
+    #[must_use]
+    pub unsafe fn take(at: u64) -> Option<Started> {
+        // SAFETY: by the contract.
+        let record = unsafe { arch::record(at) }?;
+        // SAFETY: by the contract, the record says where they are.
+        let (gate, buffer) = unsafe { given(record.trap_page(), record.buffer()) }?;
+        Some(Started {
+            record,
+            gate,
+            buffer,
+        })
+    }
+}
+
+/// A cell's entry: `_start`, which reads the start record and calls
+/// `$main(Started) -> !`, or stops if there is none.
+#[macro_export]
+macro_rules! cell_entry {
+    ($main:path) => {
+        /// The cell's first thread begins here, with the address of
+        /// its start record.
+        // SAFETY: the name is the one the linker script names as the
+        // entry, and no other symbol of the program has it.
+        #[unsafe(no_mangle)]
+        pub extern "sysv64" fn _start(at: u64) -> ! {
+            // SAFETY: this is the program's entry, which runs once,
+            // and `at` is what whoever built the cell handed it.
+            let started = unsafe { $crate::start::Started::take(at) };
+            match started {
+                Some(started) => $main(started),
+                None => $crate::arch::x86_64::stop(),
+            }
+        }
+    };
+}
 
 /// The root task's entry: `_start`, which reads the boot information
 /// and calls `$main(Boot) -> !`, or stops if there is none.

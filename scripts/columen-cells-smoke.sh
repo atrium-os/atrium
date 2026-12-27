@@ -31,6 +31,8 @@ WANTED="begun seed
 second-started clock second-sent second-heard second-held second-called second-asked late-gift-is-not-given second-faulted
 gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-has-no-time
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
+cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
+half-a-cell-leaves-nothing
 frame-unmap frame-seal sealed-is-not-written table-unmap
 no-table-no-map map-with-tables copy-owner mint move copy signal wait
 wait-is-over a-copy-owns-nothing revoke revoked delete deleted
@@ -80,6 +82,12 @@ root_task() { # features, where to
         || gate_abort "the root task did not build ($1)"
     cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root-task" "$2"
 }
+RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+    -p columen-probe --target x86_64-unknown-none >&2 \
+    || gate_abort "the probe did not build"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
+export COLUMEN_CELL_PROBE="$RUN/probe"
 root_task "" "$RUN/ordinary"
 root_task "--features test-kernel" "$RUN/test"
 
@@ -87,10 +95,10 @@ root_task "--features test-kernel" "$RUN/test"
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "the root task has no trap instruction of its own" 0,0 "$(calls "$RUN/ordinary"),$(calls "$RUN/test")"
+check "no program has a trap instruction of its own" 0,0,0 "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \

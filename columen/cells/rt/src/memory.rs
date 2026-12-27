@@ -55,6 +55,39 @@ impl<const N: usize> Untypeds<N> {
         (all.count != 0).then_some(all)
     }
 
+    /// Keep the smallest block of at least `2^bits` bytes and every
+    /// smaller one, and take the others out, for somebody else.
+    /// Nothing, and no change, if no block is as large.
+    ///
+    /// Two holders of a block share how far it is used, and neither
+    /// could get it back alone: what is handed on is not made from
+    /// here again because it is no longer here.
+    pub fn split(&mut self, bits: u8) -> Option<Untypeds<N>> {
+        let blocks = self.blocks.get(..self.count)?;
+        // Smallest first.
+        let kept = blocks
+            .iter()
+            .position(|(_, size)| *size >= bits)?
+            .saturating_add(1);
+        let mut rest = Untypeds {
+            blocks: [(SlotAddr::root(0), 0); N],
+            count: 0,
+        };
+        for (to, from) in rest.blocks.iter_mut().zip(blocks.get(kept..)?) {
+            *to = *from;
+            rest.count = rest.count.saturating_add(1);
+        }
+        self.count = kept;
+        Some(rest)
+    }
+
+    /// The blocks, smallest first: where each is and its size as a
+    /// power of two.
+    pub fn blocks(&self) -> impl Iterator<Item = (Cap<Untyped>, u8)> + '_ {
+        let blocks = self.blocks.iter().take(self.count);
+        blocks.map(|(slot, bits)| (Cap::at(*slot), *bits))
+    }
+
     /// Make one object of kind `K` in a free slot of `slots`. `bits`
     /// is the size of a frame or an untyped object, the number of a
     /// CNode's slots, each as a power of two, and nought for the

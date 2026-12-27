@@ -1,7 +1,7 @@
 # The memory manager on Columen: its first small form
 
 Status: design note, 2026-12-27, reviewed the same day (nothing High; §9 is the review
-and wins where a section above differs), nothing built. Slice 3 of
+and wins where a section above differs). Step 1 of §8 is built (§10). Slice 3 of
 [columen-cells.md](columen-cells.md) §9. What it grows into is
 [the system above Columen](atrium-microkernel-system.md) §4, which stands as written.
 
@@ -236,11 +236,52 @@ never used twice, and is checked when it is used.
 - **A fault endpoint and a bound notification's address** are numbers of slots in the
   thread's root CNode, looked up each time. Nothing dangles, but whoever fills that slot
   with something else redirects the thread's faults.
-- Threads, Reply objects, notifications, lent and reserve time and DMA domains hold
-  capabilities or are let go when the object goes.
-- Still to be confirmed by the kernel thread, which writes the list into the kernel spec
-  and builds a test for it: what a thread destroyed from other memory still holds of a
-  chunk, and how long the IOMMU may take to answer.
+- **An interrupt handler that loses its notification is unbound for good.** A
+  notification a long-lived handler signals never comes from a lent chunk.
+- **A thread that loses its root CNode runs on**, and its calls answer `NotConfigured`;
+  one that loses its address space stops when a core would run it.
+- Reply objects, lent and reserve time and DMA domains hold capabilities or are let go
+  when the object goes.
+- A thread destroyed from other memory holds nothing of the chunk (model test
+  `columen/model/tests/park.rs`).
+- **The IOMMU:** a `Revoke` answers done only when every core and the IOMMU have answered
+  its record. `Busy` on the next `Retype` can then only come from another core's call
+  that still waits for a record of its own; no cell's help is needed for that to end.
 
-No code that takes a chunk back is merged before that is confirmed. Step 1 of §8 takes
-none back and does not wait.
+All points are answered (kernel thread, 2026-12-27). It has a test in the model and the
+kernel that lends a chunk, fills it with one of each, revokes and tries every stale name,
+and writes the list into the kernel spec; this section then cites it.
+
+## 10. Step 1 as built: a cell from an image of its own
+
+2026-12-27, not reviewed.
+
+- **The build cuts the image, not the root task.** `columen/cells/root/build.rs` reads
+  the cell's program with the loader's own ELF reader (`columen_hal::elf`, a dependency
+  of the build only) and writes a `columen_place::Image`: for each segment an address, a
+  size, its bytes and what may be done there. `COLUMEN_CELL_PROBE` names the program;
+  a build for the machine without it is refused.
+- **`columen/cells/place`** (no unsafe) puts an image into a cell in the making: frames
+  of 4 to 64 KiB, each filled through a window, sealed unless it is to be written, run
+  only with a ticket. The start record goes in the same way, as an image of one segment.
+- **The window** (`columen_rt::window`) is one place in the root task's address space. A
+  frame is mapped there, filled and unmapped before it is sealed or mapped for the cell.
+- **The start record** (`columen_rt::record`): 64 words at the start of a sealed page. It
+  names the trap page, the message buffer, the stack and the capabilities the cell was
+  given, each by what it is for. Writer and reader are in one file. `cell_entry!` reads
+  it, or stops.
+- **`Root::make_cell`** makes every cell, the second thread of slice 2 too. **A cell that
+  cannot be finished leaves nothing**: its grants are taken back and the root task's two
+  slots are free again. That closes the first point of columen-cells §12.5.
+- **The root task's memory is split before anything is made from it**: it keeps the
+  smallest block of at least 16 MiB and every smaller one. The others are out of its
+  reach in `Root::rest`, for the memory manager. That the 16 MiB suffice is a guess until
+  step 3 computes it (M5).
+- **Checked:** 31 host tests; `columen-cells-smoke.sh` 76 of 76. A cell of its own,
+  `columen/cells/probe`, says its number, its data as the file has it and as it wrote it,
+  its noughts, a sum over its constants and that its stack is where the record says; then
+  it ends by a fault of its own. Taken down and started again it finds the same. Asked for
+  while it is there, a second with its number is refused and the first keeps what it has.
+  Started with too little memory, at five sizes that fail at different points, nothing is
+  left. Planted faults: 45 in the host tests, 28 at boot, each found by the check meant
+  for it, and the 32 of slice 1 once more.

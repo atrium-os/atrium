@@ -2,6 +2,7 @@
 
 use crate::buffer::{self, Buffer};
 use crate::clock::{self, Clock};
+use crate::record::{self, Record};
 use crate::{Gate, Registers};
 use columen_abi::boot::{Info, HEADER_WORDS};
 use columen_abi::x86_64::TRAP_PAGE_CALL;
@@ -154,6 +155,36 @@ pub unsafe fn words_at(address: usize, count: usize) -> &'static [u64] {
     unsafe {
         core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u64>(address), count)
     }
+}
+
+/// Put `bytes` at `address`.
+///
+/// # Safety
+/// `address` is not nought, at least as many bytes are mapped there
+/// to be read and written, and no reference to any of them is alive.
+pub(crate) unsafe fn fill_at(address: usize, bytes: &[u8]) {
+    // SAFETY: by the contract; a byte has no alignment.
+    let there = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::with_exposed_provenance_mut::<u8>(address),
+            bytes.len(),
+        )
+    };
+    there.copy_from_slice(bytes);
+}
+
+/// The start record at `at`, or nothing if it is none of this
+/// version.
+///
+/// # Safety
+/// `at` is the address whoever built this cell handed its first
+/// thread: one page it mapped there, sealed, for the rest of the
+/// program.
+#[must_use]
+pub(crate) unsafe fn record(at: u64) -> Option<Record<'static>> {
+    let at = usize::try_from(at).ok()?;
+    // SAFETY: by the contract, and a page is longer than any record.
+    Record::read(unsafe { words_at(at, record::MOST_WORDS) })
 }
 
 /// The boot information at `at`, or nothing if it is none of this

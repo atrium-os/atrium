@@ -5,7 +5,7 @@
 # in. Design: docs/spec/columen-cells.md.
 [workspace]
 resolver = "2"
-members = ["root", "rt"]
+members = ["place", "probe", "root", "rt"]
 
 [workspace.package]
 version = "0.0.1"
