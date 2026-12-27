@@ -22,6 +22,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-memory"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
 name = "columen-place"
 version = "0.0.1"
 dependencies = [

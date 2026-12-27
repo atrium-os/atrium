@@ -5,7 +5,7 @@
 # in. Design: docs/spec/columen-cells.md.
 [workspace]
 resolver = "2"
-members = ["place", "probe", "root", "rt"]
+members = ["memory", "place", "probe", "root", "rt"]
 
 [workspace.package]
 version = "0.0.1"
@@ -18,6 +18,13 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+# The model test of the memory manager is a long random run: ten times
+# as far in the same time, with every check still on.
+[profile.test]
 opt-level = 2
 debug-assertions = true
 overflow-checks = true

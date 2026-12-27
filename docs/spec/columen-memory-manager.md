@@ -248,9 +248,10 @@ never used twice, and is checked when it is used.
   its record. `Busy` on the next `Retype` can then only come from another core's call
   that still waits for a record of its own; no cell's help is needed for that to end.
 
-All points are answered (kernel thread, 2026-12-27). It has a test in the model and the
-kernel that lends a chunk, fills it with one of each, revokes and tries every stale name,
-and writes the list into the kernel spec; this section then cites it.
+All points are answered. The kernel spec has the whole list as §3.4b, with a test for
+each of its lines (608c1dd). What it asks of this design: trap pages and long-lived
+handlers' notifications never come from a chunk, and a dead ticket is its holder's to
+delete.
 
 ## 10. Step 1 as built: a cell from an image of its own
 
@@ -295,3 +296,74 @@ and writes the list into the kernel spec; this section then cites it.
 - **A known loss.** A chunk's number is its place in a cell's address space (step 2), so a
   cell can foresee where its pages will be: no address randomisation there. The number is
   the manager's own count and says nothing of physical memory.
+
+## 11. Step 2 as built: the manager's logic
+
+2026-12-27. `columen/cells/memory` is a library over any gate, with no unsafe code: the
+rows, the lists and every call of §4. `Manager::handle` answers one request,
+`Manager::settle` hears whether a capability in the answer was taken, `Manager::serve`
+is the loop around them. The labels, badges and answers are in `memory/src/calls.rs`,
+which has no other content, for its clients to use.
+
+**Where things are.** Chunk `n`'s capability is in slot `n + 1` of one CNode; what
+belongs to accounts is in a second. A page chunk shows as the `n`th 2 MiB of the
+manager's region in whichever address space has it, and page `p` of those addresses is
+page `p` of the chunk and slot `p + 1` of its CNode. So an address alone finds the
+frame, and nothing is kept for a page but one bit: whether a `Get` began there.
+
+**What a chunk of pages costs.** 16 pages for its CNode, one for its page table, 8 for
+the kernel's headers. An account's first page chunk also has the tables above, and keeps
+31 pages for more of them. It goes last, since the others' mappings are beneath its
+tables. So the first 2 MiB has 456 pages to give and each other one 487.
+
+**What differs from §3 and §4:**
+
+- **`Get` gives pages to be read and written, no others.** Read-only pages of a cell's
+  own that it could never have filled are of no use. (The reviewer agrees.)
+- **The answer to a call is one of five:** done, refused, limit, later, failed. `Later`
+  is the kernel's `Busy` and `Preempted`, after a bounded number of tries: the caller
+  asks again in its own time. An opener that names an account that is not its own is
+  told what it is told of one that does not exist.
+- **`Close` answers at least how many steps are left**, and nought when it is done. The
+  account's own capability goes first, so nothing is asked of it any more.
+- **`LetGo` in part is not letting go.** The first frame goes last, so if the kernel
+  puts off one in the middle, the same address can be given back again.
+- **One badge, the root task's, reaches every account**, for what an opener that ended
+  left open. Any other opener reaches its own.
+- **What was handed over and not taken was never given.** An account nobody heard of is
+  closed and a chunk nobody took leaves its account.
+
+**A chunk that came back is tried before it is used** (§9, M2): half of it at once, for
+which there is room only if it begins anew. One that does not yet goes to the end of the
+list, and at most eight are looked at for one request.
+
+- **A cell's way in hangs under an owner's copy of the endpoint**, one for each account.
+  A capability with a badge never carries the owner's right, so it cannot be revoked
+  itself; the copy above it can, and that ends the cell's and every copy it made. While
+  such a revoke is under way the kernel copies the endpoint for nobody. So whoever opens
+  an account goes on with the revoke of one that is closing, and no opener can hold up
+  the others by stopping in the middle.
+
+**Checked.** The model test holds the books against a small kernel after each of 144,000
+random requests by up to six clients, nonsense among them, with calls put off, frames
+held, mappings refused and callers that leave; it fails if any of the outcomes it is
+there for did not come about. Ten more tests are for one rule each: the limit; the churn
+of C-MM-2 (57 rounds of eight pages); the thousand accounts; a chunk that is held; parts;
+the order of the chunks; closing. 49 planted faults: 48 found by the tests, one refused
+by the compiler; the unchanged copy passes.
+
+What it found, and what holding the small kernel against the real one's source found:
+
+- A trial that was cut short left its half behind, and the next chunk tried was taken for
+  a bad one and lost.
+- The way in was revoked through itself, which the kernel refuses (above). The small
+  kernel had allowed it.
+- Deleting from an empty slot is no error in the kernel, so letting the same address go
+  twice counted twice. The first frame is now unmapped first, which says whether it is
+  there.
+
+So the small kernel is only as good as its reading of the real one: the boot checks of
+step 3 ask the same things there.
+
+**Not here yet:** the program around it, its reserve and its start (step 3). A cell's own
+objects in an allowance chunk are its own affair, and no test here has a real one.

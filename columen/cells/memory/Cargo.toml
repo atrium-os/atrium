@@ -1,0 +1,26 @@
+[package]
+name = "columen-memory"
+description = "Columen's memory manager, the part that decides: whose memory each piece of the machine is, how much a cell may have, and how all of it comes back."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }
+columen-rt = { path = "../rt" }
