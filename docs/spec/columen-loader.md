@@ -51,9 +51,9 @@ way to the memory manager.
 - **Tickets** hang under the loader's copy of the grant, in the CNode of the cell's parts,
   so they go with it. One that was somewhere else and outlived its frame would vouch for
   nothing: a ticket names the frame by its birth (memory manager note §9.1, C-MM-1). Revoking the root task's grant above the loader ends every one.
-- **Time.** The asker moves a `SchedContext` to the loader that is configured already, and the
-  loader binds it, or sets it as a reserve. The asker keeps what it was made from and no
-  working copy; with one it could stop its own cell and do nothing else. So the loader needs no `SchedControl`, which could take
+- **Time.** The asker gives the loader a copy of a `SchedContext` that is configured already, and
+  the loader binds it, or sets it as a reserve. The asker may keep its own or delete it; with
+  one it can stop its own cell and do nothing else. So the loader needs no `SchedControl`, which could take
   all time of every core.
 - **Faults.** The asker hands over the endpoint the cell's faults go to, with the badge the
   asker chose. The loader hears of none.
@@ -66,7 +66,7 @@ knows what to end, also when it did not hear the answer to `Begin`.
 
 | call | with | answer |
 |---|---|---|
-| `Begin` | a number, the file's length, the limit in chunks, the sizes of its CNode and stack, whether it gets a way to its account | |
+| `Begin` | a number, the file's length, the limit in chunks, the sizes of its CNode and stack, whether it gets a way to its account | the numbers of its two accounts, the cell's and the copy's |
 | `File` | a cell, how many bytes went before, the next bytes: at most 1904 in one message | how much of it is still to come |
 | `Give` | a cell, what it is for (`Given`), a number, an endpoint or a notification; or nothing, for a chunk of its account | |
 | `Start` | a cell, whether the time is a reserve; its time and its parent's endpoint | how much is left to do |
@@ -222,6 +222,40 @@ file, it read nothing from beyond the file's end, which the window refuses.
 **Left for later:** an asker that goes away without ending its cells leaves its rows full. The root
 task can take the memory back, but a row is free only when its asker says `End`. With the
 supervisor there will be somebody to say it for another.
+
+## 8c. Step 3 as built
+
+2026-12-27. The loader is a program (`loader/src/main.rs`), and the root task starts it as
+cell 2, after the memory manager and before anything else. `loader/src/client.rs` is what an
+asker uses: a call for each row of §4, and `STEPS`, how often it asks at most.
+
+**What it is given**, each by a kind of its own in the start record, so that nothing is known by
+its slot's number: its CNode, 64 KiB for what it makes itself, the endpoint it serves, an
+opener's way to the memory manager, its address space (for its window), the right to make code
+runnable, the trap page, how long it waits for the memory manager (a second), and its free
+slots. Two kinds are new for all cells, the address space and the patience, and two are for the
+loader alone. `Started::own_space` gives the window once; it lies at an address of its own above the
+stack, and that nothing the root task or the loader places reaches it is checked when it is built.
+
+**The list.** The build hashes the files that `COLUMEN_LOADER_FILES` names, and without that
+variable the program does not build. The image to run has an empty list, because its root task
+loads nothing yet. The test image has two files: the probe, and the probe with its first segment
+marked to be written and run, so that what refuses that one is the reader and not the list. The smoke script holds
+the hashes in both programs against `sha256sum`.
+
+**What changed against the reviewed note:**
+
+| was | is | because |
+|---|---|---|
+| `Begin` answers nothing | the numbers of the cell's two accounts | when the loader stops, the root task ends the cell through the memory manager and has to name them |
+| the asker's time is moved to the loader | a copy goes with `Start` | a `Start` that is refused or fails leaves the asker with its own, and whether it keeps one is for it to decide: it can only stop its own cell (L2) |
+
+**On a boot** (14 checks of the root task, and one of the hashes): those of §6, with the slots of a loaded cell's
+CNode looked at one by one by the cell itself. The memory manager's books are compared before
+and after each.
+
+**Not known yet:** how large its reserve has to be. It is the memory manager's, and is to be
+measured on a real processor with a step of 256 KiB.
 
 ## 9. The review of this note
 
