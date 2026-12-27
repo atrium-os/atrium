@@ -6,6 +6,7 @@
 //! [`ValueId`] so all SSA references stay consistent.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use atrium_spv_ir::{
     Block, BlockId, BlockKind, DescriptorArrayBinding, DescriptorArrayKind, Function,
@@ -169,7 +170,7 @@ fn translate_one(
     // the SpvOp::Variable arm. Capped at 4 KiB (sandbox).
     let mut scratch_bytes: u32 = 0;
     let mut idx_state = IndexedState::default();
-    let mut struct_ssa: HashMap<Word, Vec<Value>> = HashMap::new();
+    let mut struct_ssa: StructSsa = HashMap::new();
 
     let mut label_to_block_id: HashMap<Word, BlockId> = HashMap::new();
     for (i, spv_block) in spv.blocks.iter().enumerate() {
@@ -241,6 +242,26 @@ fn translate_one(
             // representable) are ignored — the constant
             // will fail later if actually referenced, with
             // a more localised diagnostic.
+        }
+        // Struct and array constants used as values, not only stored whole:
+        // their members are needed, and must dominate every use too.
+        let mut agg_ids: Vec<Word> = spv.blocks.iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i.class.opcode, SpvOp::Phi | SpvOp::CompositeConstruct | SpvOp::CompositeExtract))
+            .flat_map(|i| &i.operands)
+            .filter_map(|o| match o { Operand::IdRef(id) => Some(*id), _ => None })
+            .filter(|id| constants.get(*id).is_some_and(|c| types.get(c.type_id).is_err()))
+            .collect();
+        agg_ids.sort_unstable();
+        agg_ids.dedup();
+        let mut members = 0;
+        for id in agg_ids {
+            let Some(c) = constants.get(id) else { continue };
+            let agg = constant_aggregate(
+                c.type_id, Some(id), 0, &mut members, types, constants, iface,
+                &mut id_map, &mut next_value_id, &mut entry_prelude,
+            )?;
+            struct_ssa.insert(id, agg);
         }
     }
 
@@ -493,7 +514,7 @@ fn translate_inst_with_cfg(
     ptr_matrix_layout: &mut HashMap<Word, (Option<u32>, bool)>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
-    struct_ssa: &mut HashMap<Word, Vec<Value>>,
+    struct_ssa: &mut StructSsa,
     source_spirv_offset: u32,
 ) -> Result<(), FrontendError> {
     match spv_inst.class.opcode {
@@ -613,7 +634,7 @@ fn translate_inst(
     ptr_matrix_layout: &mut HashMap<Word, (Option<u32>, bool)>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
-    struct_ssa: &mut HashMap<Word, Vec<Value>>,
+    struct_ssa: &mut StructSsa,
     source_spirv_offset: u32,
 ) -> Result<(), FrontendError> {
 
@@ -695,7 +716,8 @@ fn translate_inst(
                     | rspirv::spirv::MemoryAccess::VOLATILE,
             );
             (|| -> Result<(), FrontendError> {
-                if let Some(fields) = struct_ssa.get(&value_id).cloned() {
+                if let Some(agg) = struct_ssa.get(&value_id).cloned() {
+                let fields = &agg.fields;
                 let pointee_id = iface
                     .variables
                     .get(&ptr_id)
@@ -709,12 +731,11 @@ fn translate_inst(
                     store_composite_ssa_fields(
                         pointee_id,
                         0,
-                        &fields,
+                        fields,
                         &target,
                         types,
                         constants,
                         iface,
-                        struct_ssa,
                         insts,
                         next_value_id,
                         source_spirv_offset,
@@ -740,12 +761,11 @@ fn translate_inst(
                 store_composite_ssa_fields(
                     pointee_id,
                     0,
-                    &fields,
+                    fields,
                     &target,
                     types,
                     constants,
                     iface,
-                    struct_ssa,
                     insts,
                     next_value_id,
                     source_spirv_offset,
@@ -977,7 +997,6 @@ fn translate_inst(
                         constants,
                         iface,
                         insts,
-                        struct_ssa,
                         next_value_id,
                         source_spirv_offset,
                     )?
@@ -1007,7 +1026,6 @@ fn translate_inst(
                         constants,
                         iface,
                         insts,
-                        struct_ssa,
                         next_value_id,
                         source_spirv_offset,
                     )?
@@ -1022,7 +1040,6 @@ fn translate_inst(
                         types,
                         constants,
                         iface,
-                        struct_ssa,
                         insts,
                         next_value_id,
                         source_spirv_offset,
@@ -1054,7 +1071,6 @@ fn translate_inst(
                         types,
                         constants,
                         iface,
-                        struct_ssa,
                         insts,
                         next_value_id,
                         source_spirv_offset,
@@ -3092,38 +3108,38 @@ fn translate_inst(
                     _ => None,
                 })
                 .collect();
-            if let Some(fields) = struct_ssa.get(&composite_id).cloned() {
-                let mut cur_fields = fields;
-                let mut idx_pos = 0usize;
-                while idx_pos < indices.len() {
-                    let member_idx = indices[idx_pos] as usize;
-                    let member_val = cur_fields.get(member_idx).cloned().ok_or_else(|| FrontendError::Malformed(format!(
+            if let Some(mut agg) = struct_ssa.get(&composite_id).cloned() {
+                let mut at = indices.iter();
+                while let Some(&member_idx) = at.next() {
+                    let member = agg.fields.get(member_idx as usize).cloned().ok_or_else(|| FrontendError::Malformed(format!(
                         "CompositeExtract struct index {member_idx} out of range ({} fields)",
-                        cur_fields.len(),
+                        agg.fields.len(),
                     )))?;
-                    idx_pos += 1;
-                    if idx_pos == indices.len() {
-                        id_map.insert(result_id, member_val);
-                        return Ok(());
+                    match (member, at.as_slice()) {
+                        (Field::Leaf(v), []) => {
+                            id_map.insert(result_id, v);
+                            return Ok(());
+                        }
+                        (Field::Agg(sub), []) => {
+                            struct_ssa.insert(result_id, sub);
+                            return Ok(());
+                        }
+                        (Field::Agg(sub), _) => agg = sub,
+                        (Field::Leaf(vector), &[index]) => {
+                            let ty = types.get(result_type_id)?.clone();
+                            let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
+                            insts.push(Inst {
+                                op: Op::VectorExtract { vector, index },
+                                result: Some(result),
+                                source_spirv_offset,
+                            });
+                            return Ok(());
+                        }
+                        (Field::Leaf(_), _) => return Err(FrontendError::Unsupported(format!(
+                            "CompositeExtract on struct with {} indices unsupported",
+                            indices.len(),
+                        ))),
                     }
-                    if let Some(sub) = struct_ssa.get(&member_val.id.0).cloned() {
-                        cur_fields = sub;
-                        continue;
-                    }
-                    if idx_pos + 1 == indices.len() {
-                        let ty = types.get(result_type_id)?.clone();
-                        let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
-                        insts.push(Inst {
-                            op: Op::VectorExtract { vector: member_val, index: indices[idx_pos] },
-                            result: Some(result),
-                            source_spirv_offset,
-                        });
-                        return Ok(());
-                    }
-                    return Err(FrontendError::Unsupported(format!(
-                        "CompositeExtract on struct with {} indices unsupported",
-                        indices.len(),
-                    )));
                 }
             }
             let ty = types.get(result_type_id)?.clone();
@@ -3179,6 +3195,7 @@ fn translate_inst(
             let is_composite = types
                 .get_raw(result_type_id)
                 .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray));
+            let mut members = Vec::new();
             let mut elements = Vec::with_capacity(spv_inst.operands.len());
             for op in &spv_inst.operands {
                 let elem_id = match op {
@@ -3187,18 +3204,24 @@ fn translate_inst(
                         "CompositeConstruct expected IdRef, got {other:?}",
                     ))),
                 };
-                if is_composite && struct_ssa.contains_key(&elem_id) {
-                    elements.push(Value { id: ValueId(elem_id), ty: Type::Void });
-                    continue;
+                if is_composite {
+                    if let Some(sub) = struct_ssa.get(&elem_id) {
+                        members.push(Field::Agg(sub.clone()));
+                        continue;
+                    }
                 }
                 let v = resolve_value(
                     elem_id, types, constants, id_map, next_value_id, insts,
                     source_spirv_offset,
                 )?;
-                elements.push(v);
+                if is_composite {
+                    members.push(Field::Leaf(v));
+                } else {
+                    elements.push(v);
+                }
             }
             if is_composite {
-                struct_ssa.insert(result_id, elements);
+                struct_ssa.insert(result_id, Agg::new(members)?);
                 return Ok(());
             }
             let ty = types.get(result_type_id)?.clone();
@@ -3223,9 +3246,12 @@ fn translate_inst(
             let result_type_id = spv_inst.result_type.ok_or_else(||
                 FrontendError::Malformed(
                     "Phi without result type".to_string()))?;
-            let ty = types.get(result_type_id)?.clone();
+            let is_composite = types
+                .get_raw(result_type_id)
+                .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray));
             // Walk operands two at a time.
             let mut arms: Vec<atrium_spv_ir::PhiArm> = Vec::new();
+            let mut agg_arms: Vec<(BlockId, Rc<Agg>)> = Vec::new();
             let mut i = 0;
             while i + 1 < spv_inst.operands.len() {
                 let val_id = match &spv_inst.operands[i] {
@@ -3244,13 +3270,29 @@ fn translate_inst(
                     .ok_or_else(|| FrontendError::Malformed(format!(
                         "Phi arm parent label {parent_label} not in this function",
                     )))?;
+                i += 2;
+                if is_composite {
+                    let agg = struct_ssa.get(&val_id).cloned().ok_or_else(|| FrontendError::Unsupported(format!(
+                        "struct Phi value {val_id} is not defined before the Phi",
+                    )))?;
+                    agg_arms.push((from, agg));
+                    continue;
+                }
                 let value = resolve_value(
                     val_id, types, constants, id_map,
                     next_value_id, insts, source_spirv_offset,
                 )?;
                 arms.push(atrium_spv_ir::PhiArm { from, value });
-                i += 2;
             }
+            if is_composite {
+                let mut members = 0;
+                let agg = phi_aggregate(
+                    &agg_arms, &mut members, insts, next_value_id, source_spirv_offset,
+                )?;
+                struct_ssa.insert(result_id, agg);
+                return Ok(());
+            }
+            let ty = types.get(result_type_id)?.clone();
             let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
             insts.push(Inst {
                 op: Op::Phi(arms),
@@ -4172,11 +4214,10 @@ fn translate_inst(
                                 constants,
                                 iface,
                                 insts,
-                                struct_ssa,
                                 next_value_id,
                                 source_spirv_offset,
                             )?;
-                            struct_ssa.insert(result_id, fields);
+                            struct_ssa.insert(result_id, Agg::new(fields)?);
                             return Ok(());
                         }
                         let ptr_value = match resolve_variable(
@@ -4197,11 +4238,10 @@ fn translate_inst(
                             constants,
                             iface,
                             insts,
-                            struct_ssa,
                             next_value_id,
                             source_spirv_offset,
                         )?;
-                        struct_ssa.insert(result_id, fields);
+                        struct_ssa.insert(result_id, Agg::new(fields)?);
                         return Ok(());
                     }
                     return Err(orig_err);
@@ -6663,7 +6703,7 @@ fn translate_inst(
                         let (frac, whole) = emit_modf(
                             x, source_spirv_offset, insts, next_value_id,
                         )?;
-                        struct_ssa.insert(result_id, vec![frac, whole]);
+                        struct_ssa.insert(result_id, Agg::new(vec![Field::Leaf(frac), Field::Leaf(whole)])?);
                     } else {
                         let (sig, exp) = emit_frexp(
                             x, source_spirv_offset, insts, next_value_id,
@@ -6672,7 +6712,7 @@ fn translate_inst(
                         let exp = coerce_int_value_signedness(
                             exp, &m1_ty, source_spirv_offset, insts, next_value_id,
                         )?;
-                        struct_ssa.insert(result_id, vec![sig, exp]);
+                        struct_ssa.insert(result_id, Agg::new(vec![Field::Leaf(sig), Field::Leaf(exp)])?);
                     }
                     return Ok(());
                 }
@@ -11796,16 +11836,149 @@ fn constant_access_chain_index_u32(
     }
 }
 
+/// One member of a struct or array value.
+#[derive(Clone, Debug)]
+enum Field {
+    Leaf(Value),
+    Agg(Rc<Agg>),
+}
+
+/// A struct or array value, scalarized by member. Members hold their own
+/// aggregates: an IR value id is never looked up among SPIR-V ids, which are
+/// numbered apart and collide.
+#[derive(Debug)]
+struct Agg {
+    fields: Vec<Field>,
+    depth: u32,
+}
+
+/// Aggregate values by SPIR-V result id.
+type StructSsa = HashMap<Word, Rc<Agg>>;
+
+impl Agg {
+    /// Nesting is bounded, so walking or dropping one can't exhaust the stack.
+    fn new(fields: Vec<Field>) -> Result<Rc<Agg>, FrontendError> {
+        let depth = 1 + fields.iter().map(|f| match f {
+            Field::Leaf(_) => 0,
+            Field::Agg(a) => a.depth,
+        }).max().unwrap_or(0);
+        if depth > MAX_LOCAL_TYPE_DEPTH {
+            return Err(FrontendError::Unsupported("aggregate value nesting depth exceeded".into()));
+        }
+        Ok(Rc::new(Agg { fields, depth }))
+    }
+}
+
+/// `OpPhi` of a struct or array: one Phi a leaf, in member order.
+fn phi_aggregate(
+    arms: &[(BlockId, Rc<Agg>)],
+    members: &mut usize,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<Rc<Agg>, FrontendError> {
+    let mismatch = || FrontendError::Malformed("struct Phi values differ in shape".into());
+    let Some((_, first)) = arms.first() else {
+        return Err(FrontendError::Malformed("struct Phi without values".into()));
+    };
+    if arms.iter().any(|(_, a)| a.fields.len() != first.fields.len()) {
+        return Err(mismatch());
+    }
+    let mut out = Vec::with_capacity(first.fields.len());
+    for (k, field) in first.fields.iter().enumerate() {
+        // Every member counts, aggregates too: one shared by many is walked
+        // once for each.
+        *members += 1;
+        if *members > MAX_AGGREGATE_LEAF_STORES {
+            return Err(FrontendError::Unsupported(format!(
+                "struct Phi member count exceeds {MAX_AGGREGATE_LEAF_STORES}"
+            )));
+        }
+        match field {
+            Field::Agg(_) => {
+                let sub = arms.iter().map(|(from, a)| match &a.fields[k] {
+                    Field::Agg(s) => Ok((*from, s.clone())),
+                    Field::Leaf(_) => Err(mismatch()),
+                }).collect::<Result<Vec<_>, _>>()?;
+                out.push(Field::Agg(phi_aggregate(&sub, members, insts, next_value_id, source_spirv_offset)?));
+            }
+            Field::Leaf(v) => {
+                let phi = arms.iter().map(|(from, a)| match &a.fields[k] {
+                    Field::Leaf(value) if value.ty == v.ty => Ok(atrium_spv_ir::PhiArm { from: *from, value: value.clone() }),
+                    _ => Err(mismatch()),
+                }).collect::<Result<Vec<_>, _>>()?;
+                let result = fresh_value(v.ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::Phi(phi),
+                    result: Some(result.clone()),
+                    source_spirv_offset,
+                });
+                out.push(Field::Leaf(result));
+            }
+        }
+    }
+    Agg::new(out)
+}
+
+/// The members of a struct or array constant (`const_id` None: null).
+#[allow(clippy::too_many_arguments)]
+fn constant_aggregate(
+    type_id: Word,
+    const_id: Option<Word>,
+    depth: u32,
+    members: &mut usize,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+) -> Result<Rc<Agg>, FrontendError> {
+    if depth >= MAX_LOCAL_TYPE_DEPTH {
+        return Err(FrontendError::Unsupported("aggregate constant nesting depth exceeded".into()));
+    }
+    let member_types = compute_struct_member_layouts(type_id, types, constants, iface)?;
+    let elements = match const_id.and_then(|id| constants.get(id)).map(|c| &c.kind) {
+        Some(ConstantKind::Composite(ids)) if ids.len() == member_types.len() => Some(ids.clone()),
+        Some(ConstantKind::Null) | None => None,
+        Some(_) => return Err(FrontendError::Malformed("aggregate constant does not match its type".into())),
+    };
+    let mut fields = Vec::with_capacity(member_types.len());
+    for (k, (member_ty, ..)) in member_types.into_iter().enumerate() {
+        let id = elements.as_ref().map(|e| e[k]);
+        *members += 1;
+        if *members > MAX_AGGREGATE_LEAF_STORES {
+            return Err(FrontendError::Unsupported(format!(
+                "aggregate constant member count exceeds {MAX_AGGREGATE_LEAF_STORES}"
+            )));
+        }
+        let Ok(ty) = types.get(member_ty).cloned() else {
+            fields.push(Field::Agg(constant_aggregate(
+                member_ty, id, depth + 1, members, types, constants, iface, id_map, next_value_id, insts,
+            )?));
+            continue;
+        };
+        fields.push(Field::Leaf(match id {
+            Some(id) => resolve_value(id, types, constants, id_map, next_value_id, insts, 0)?,
+            None => {
+                let v = fresh_value(ty, next_value_id);
+                insts.push(Inst { op: Op::ConstNull, result: Some(v.clone()), source_spirv_offset: 0 });
+                v
+            }
+        }));
+    }
+    Agg::new(fields)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn store_composite_ssa_fields(
     agg_type_id: Word,
     base_off: u32,
-    fields: &[Value],
+    fields: &[Field],
     target: &PointerTarget<'_>,
     types: &TypeContext,
     constants: &ConstantContext,
     iface: &InterfaceContext,
-    struct_ssa: &HashMap<Word, Vec<Value>>,
     insts: &mut Vec<Inst>,
     next_value_id: &mut u32,
     source_spirv_offset: u32,
@@ -11822,30 +11995,28 @@ fn store_composite_ssa_fields(
         let off = base_off.checked_add(member_off).ok_or_else(|| {
             FrontendError::Malformed("composite Store byte offset overflow".into())
         })?;
-        if let Some(sub_fields) = struct_ssa.get(&field_val.id.0) {
-            store_composite_ssa_fields(
+        match field_val {
+            Field::Agg(sub) => store_composite_ssa_fields(
                 member_ty_id,
                 off,
-                sub_fields,
+                &sub.fields,
                 target,
                 types,
                 constants,
                 iface,
-                struct_ssa,
                 insts,
                 next_value_id,
                 source_spirv_offset,
-            )?;
-        } else {
-            emit_layout_store(
+            )?,
+            Field::Leaf(value) => emit_layout_store(
                 target,
                 off,
-                field_val.clone(),
+                value.clone(),
                 (mat_stride, row_major),
                 insts,
                 next_value_id,
                 source_spirv_offset,
-            )?;
+            )?,
         }
     }
     Ok(())
@@ -11955,10 +12126,9 @@ fn load_struct_ssa(
     constants: &ConstantContext,
     iface: &InterfaceContext,
     insts: &mut Vec<Inst>,
-    struct_ssa: &mut HashMap<Word, Vec<Value>>,
     next_value_id: &mut u32,
     source_spirv_offset: u32,
-) -> Result<Vec<Value>, FrontendError> {
+) -> Result<Vec<Field>, FrontendError> {
     if depth >= MAX_LOCAL_TYPE_DEPTH {
         return Err(FrontendError::Unsupported(
             "struct Load nesting depth exceeded".into(),
@@ -12001,7 +12171,7 @@ fn load_struct_ssa(
                 next_value_id,
                 source_spirv_offset,
             )?;
-            fields.push(val);
+            fields.push(Field::Leaf(val));
         } else if types
             .get_raw(mid)
             .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray))
@@ -12033,14 +12203,10 @@ fn load_struct_ssa(
                 constants,
                 iface,
                 insts,
-                struct_ssa,
                 next_value_id,
                 source_spirv_offset,
             )?;
-            let synth_id = *next_value_id;
-            *next_value_id += 1;
-            struct_ssa.insert(synth_id, sub_fields);
-            fields.push(Value { id: ValueId(synth_id), ty: Type::Void });
+            fields.push(Field::Agg(Agg::new(sub_fields)?));
         } else {
             return Err(FrontendError::Unsupported(format!(
                 "struct Load of aggregate member type {mid} unsupported"
@@ -12060,10 +12226,9 @@ fn load_indexed_struct_ssa(
     constants: &ConstantContext,
     iface: &InterfaceContext,
     insts: &mut Vec<Inst>,
-    struct_ssa: &mut HashMap<Word, Vec<Value>>,
     next_value_id: &mut u32,
     source_spirv_offset: u32,
-) -> Result<Vec<Value>, FrontendError> {
+) -> Result<Vec<Field>, FrontendError> {
     if depth >= MAX_LOCAL_TYPE_DEPTH {
         return Err(FrontendError::Unsupported(
             "indexed struct Load nesting depth exceeded".into(),
@@ -12087,7 +12252,7 @@ fn load_indexed_struct_ssa(
                 next_value_id,
                 source_spirv_offset,
             )?;
-            fields.push(val);
+            fields.push(Field::Leaf(val));
         } else if types
             .get_raw(mid)
             .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray))
@@ -12101,14 +12266,10 @@ fn load_indexed_struct_ssa(
                 constants,
                 iface,
                 insts,
-                struct_ssa,
                 next_value_id,
                 source_spirv_offset,
             )?;
-            let synth_id = *next_value_id;
-            *next_value_id += 1;
-            struct_ssa.insert(synth_id, sub_fields);
-            fields.push(Value { id: ValueId(synth_id), ty: Type::Void });
+            fields.push(Field::Agg(Agg::new(sub_fields)?));
         } else {
             return Err(FrontendError::Unsupported(format!(
                 "indexed struct Load of aggregate member type {mid} unsupported"
