@@ -589,13 +589,9 @@ fn invoke_other<M: Mem, H: Hardware>(
             }
             Ok(Progress::Done)
         }
-        Method::ThreadBindNotification => {
-            let at = match m.value(0)? {
-                NO_SLOT => None,
-                word => Some(SlotAddr::from_raw(word)),
-            };
-            k.bind_notification(on, at).map(done)
-        }
+        Method::ThreadBindNotification => k
+            .bind_notification(on, m.slot_or_none(k, root, 0)?)
+            .map(done),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadSetReserve => k.set_reserve(on, Some(m.slot(k, root, 0)?)).map(done),
         Method::ThreadResume => k.resume(on).map(done),

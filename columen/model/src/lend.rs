@@ -232,8 +232,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the thread has a reserve, or the
-    /// SchedContext is bound, lent or a reserve; `NotMapped` when
-    /// there is none to clear.
+    /// SchedContext is bound, lent or a reserve; `NotConfigured` for
+    /// one that has no time; `NotMapped` when there is none to clear.
     pub fn set_reserve(&mut self, thread: SlotRef, sched: Option<SlotRef>) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
         let t = *self.obj(tcap.obj)?;
@@ -244,6 +244,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let s = *self.obj(scap.obj)?;
         if t.reserve.is_some() || s.sched.is_some() || s.lent.is_some() || s.reserve.is_some() {
             return Err(Error::AlreadyMapped);
+        }
+        // A reserve without time would leave its thread where it is
+        // for good, with the caller it holds (review finding C-L-16).
+        if !s.budget {
+            return Err(Error::NotConfigured);
         }
         self.obj_mut(tcap.obj)?.reserve = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.reserve = Some((tcap.obj, t.born));

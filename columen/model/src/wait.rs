@@ -130,9 +130,8 @@ pub enum Wait {
         /// What it accepts.
         accept: Accept,
         /// The notification it listens to meanwhile, which holds it
-        /// as its one waiter, and the receiver's capability to it
-        /// (kernel spec §6.3a).
-        also: Option<((ObjId, u64), Named)>,
+        /// as its one waiter (kernel spec §6.3a).
+        also: Option<(ObjId, u64)>,
     },
     /// In a call, delivered: held by the receiver's Reply object.
     Answering {
@@ -372,7 +371,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             reply,
             into,
             accept,
-            also: Some((notification, _)),
+            also: Some(notification),
         }) = t.wait
         else {
             return Ok(());
@@ -1043,17 +1042,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.recv_named(receiver, caps, (slots, accept), (budget, until))
     }
 
-    /// The bits at the notification the thread is bound to, as a
-    /// receive of its would find them; none where the address leads
-    /// to no such notification. For checkers.
+    /// The bits at the notification the thread is bound to. For
+    /// checkers.
     #[must_use]
     pub fn bound_bits(&self, thread: ObjId) -> u64 {
-        let found = self
-            .obj(thread)
-            .ok()
-            .and_then(|t| t.bound_at)
-            .and_then(|addr| self.listens_at(thread, addr).ok());
-        found.map_or(0, |(n, _)| self.bits_of(n.0))
+        self.bound_of(thread).map_or(0, |n| self.bits_of(n))
     }
 
     /// Answer a receive with the bits of the notification it listens
@@ -1061,9 +1054,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     fn hears_bits(
         &mut self,
         receiver: ObjId,
-        listens: Option<((ObjId, u64), Named)>,
+        listens: Option<(ObjId, u64)>,
     ) -> Result<bool, Error> {
-        let Some((n, _)) = listens else {
+        let Some(n) = listens else {
             return Ok(false);
         };
         let word = self.obj(n.0)?.signalled;
@@ -1077,31 +1070,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(true)
     }
 
-    /// The notification a receiver listens to, by the address it was
-    /// bound with: the capability must be a notification's with the
-    /// read right, its memory not being taken back, and its one
-    /// place not another thread's that can still be served.
-    fn listens_at(&self, receiver: ObjId, addr: SlotAddr) -> Result<((ObjId, u64), Named), Error> {
-        let root = self.thread_root(receiver).ok_or(Error::NotConfigured)?;
-        let named = self.name(root, addr);
-        let slot = self.resolve(root, addr, Reach::Use)?;
-        let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
-        if cap.kind != Kind::Notification {
-            return Err(Error::WrongKind);
-        }
-        if !cap.rights.contains(Rights::READ) {
-            return Err(Error::NoRights);
-        }
-        let n = *self.obj(cap.obj)?;
+    /// The notification a receiver listens to, which it has a
+    /// capability of its own to: with no bits there its memory must not
+    /// be being taken back, and its one place not be another thread's
+    /// that can still be served.
+    fn listens_to(&self, receiver: ObjId) -> Result<Option<(ObjId, u64)>, Error> {
+        let Some(id) = self.bound_of(receiver) else {
+            return Ok(None);
+        };
+        let n = *self.obj(id)?;
         if n.signalled == 0 {
-            self.may_wait_at(cap.obj)?;
+            self.may_wait_at(id)?;
             if let Some((held, _)) = n.holds {
-                if self.waiter_fit(self.waits_by(held)?, cap.obj).is_ok() {
+                if self.waiter_fit(held, id).is_ok() {
                     return Err(Error::AlreadyBound);
                 }
             }
         }
-        Ok(((cap.obj, n.born), named))
+        Ok(Some((id, n.born)))
     }
 
     fn recv_named(
@@ -1135,17 +1121,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let ep = (rcap.obj, self.obj(rcap.obj)?.born);
         let reply = (pcap.obj, robj.born);
         // The notification the receiver also listens to (kernel spec
-        // §6.3a) is found by its address now. Bits that are there
+        // §6.3a) is the one it has a capability of its own to. Bits that are there
         // are the answer before any caller, and nothing else changes;
         // but not twice running: after such an answer a caller that
         // waits is met first, so whoever may signal cannot keep the
         // callers out (review finding C-N-3). The flag stands through a
         // receive that is preempted, which so looks at the callers
         // again.
-        let listens = match self.obj(receiver)?.bound_at {
-            Some(addr) => Some(self.listens_at(receiver, addr)?),
-            None => None,
-        };
+        let listens = self.listens_to(receiver)?;
         if !self.obj(receiver)?.heard && self.hears_bits(receiver, listens)? {
             return Ok(Progress::Done);
         }
@@ -1237,10 +1220,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // The waiter's place at the notification: whoever has it and
         // can no longer be served is sent away now, as a thread that
         // comes to wait there would send it (review finding C-N-1).
-        if let Some((n, _)) = listens {
+        if let Some(n) = listens {
             if let Some((held, _)) = self.obj(n.0)?.holds {
-                let theirs = self.waits_by(held)?;
-                if let Err(why) = self.waiter_fit(theirs, n.0) {
+                if let Err(why) = self.waiter_fit(held, n.0) {
                     self.cancel_wait(held, why)?;
                 }
             }
@@ -1249,7 +1231,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // A thread that waits to receive has no need of its reserve.
         self.reserve_rests(receiver)?;
         let since = self.stamp()?;
-        if let Some((n, _)) = listens {
+        if let Some(n) = listens {
             self.obj_mut(n.0)?.holds = Some((receiver, born));
         }
         let t = self.obj_mut(receiver)?;

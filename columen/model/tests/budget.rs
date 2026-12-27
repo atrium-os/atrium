@@ -98,6 +98,51 @@ impl W {
     }
 }
 
+/// Other words are no new budget (review finding C-B-10): a budget
+/// changed to and fro is used up once a period, whatever core it is
+/// moved to, and one made less than what was used is used up at once.
+#[test]
+fn a_budget_that_is_changed_goes_on_with_what_was_used_of_it() {
+    let mut w = world();
+    w.configure(0, 10, 40, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    let mut ran = 0;
+    for turn in 0..20u64 {
+        w.s.advance(turn + 1).unwrap();
+        if !w.s.charge(w.t[0], 1).unwrap() {
+            ran += 1;
+        }
+        w.configure(0, 10 + (turn & 1), 40, u8::from(turn & 2 != 0))
+            .unwrap();
+        w.s.check().unwrap();
+        if !w.s.can_run(w.t[0]) {
+            break;
+        }
+        w.s.begins(w.t[0]).unwrap();
+    }
+    assert!((9..=11).contains(&ran), "{ran}");
+    assert_eq!(w.s.filled_at(w.time(0)), Some(40));
+    // More than was used: the rest, at once and in the same period.
+    w.configure(0, 15, 100, 1).unwrap();
+    assert!(w.s.can_run(w.t[0]));
+    let left = w.s.left_of(w.time(0)).unwrap();
+    assert!((4..=5).contains(&left), "{left}");
+    assert_eq!((w.s.timer_of(0), w.s.timer_of(1)), (None, None));
+    // Less than was used: none, until that period ends, on the timer
+    // of the core the time is on now.
+    w.configure(0, 3, 100, 1).unwrap();
+    assert!(!w.s.can_run(w.t[0]));
+    assert_eq!(w.s.left_of(w.time(0)), Some(0));
+    assert_eq!((w.s.timer_of(0), w.s.timer_of(1)), (None, Some(40)));
+    w.s.check().unwrap();
+    // The period has ended, looked at or not: a budget is whole.
+    w.s.advance(40).unwrap();
+    w.configure(0, 4, 100, 1).unwrap();
+    assert_eq!(w.s.left_of(w.time(0)), Some(4));
+    assert_eq!(w.s.timer_of(1), None);
+    w.s.check().unwrap();
+}
+
 /// A budget above its period is refused, nought is a context with no
 /// time, and the same words again change nothing: what is left is
 /// not made whole by saying them twice.
@@ -117,12 +162,15 @@ fn a_budget_is_set_whole_and_the_same_words_again_change_nothing() {
     let before = w.s.clone();
     w.configure(0, 10, 40, 0).unwrap();
     assert!(w.s == before);
-    // Other words: whole again, and no period runs.
+    // Other words: what was used is used of these too.
     w.configure(0, 9, 40, 0).unwrap();
-    assert_eq!(w.s.left_of(w.time(0)), Some(9));
+    assert_eq!(w.s.left_of(w.time(0)), Some(5));
+    // Taking the time forgets the period.
     w.configure(0, 0, 40, 0).unwrap();
     assert!(!w.s.can_run(w.t[0]));
     assert_eq!(w.s.timer_of(0), None);
+    w.configure(0, 9, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(w.time(0)), Some(9));
     // Time without an end again, as before budgets.
     let sched = w.at(TIMES[0]);
     w.s.configure_sched(S::sched_control_slot(), sched, true)

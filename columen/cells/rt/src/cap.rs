@@ -473,21 +473,21 @@ impl Cap<Thread> {
         )
     }
 
-    /// `Thread.BindNotification`: the address, in the thread's own
-    /// root CNode, of the notification it also listens to in a
-    /// receive, or none.
+    /// `Thread.BindNotification`: the notification the thread also
+    /// listens to in a receive, or none. The thread gets a copy of its
+    /// own, to take bits with.
     ///
     /// # Errors
     /// The kernel's.
     pub fn bind_notification<G: Gate>(
         self,
         k: &Kernel<'_, G>,
-        theirs: Option<SlotAddr>,
+        notification: Option<Cap<Notification>>,
     ) -> Result<(), Error> {
         k.done(
             self.slot,
             Method::ThreadBindNotification,
-            &[Arg::Value(theirs.map_or(NO_SLOT, SlotAddr::raw))],
+            &[Arg::SlotOrNone(notification.map(|n| n.slot))],
         )
     }
 

@@ -65,7 +65,7 @@ pub const THREAD_BITS: u8 = 13;
 /// general registers while it does not run: bytes from the start of
 /// the object's body. The kernel zeroes them with the object and
 /// never reads or writes them otherwise.
-pub const THREAD_REGISTERS: u64 = 1024;
+pub const THREAD_REGISTERS: u64 = 2048;
 /// Where in a thread object the hardware layer keeps the thread's
 /// floating-point and vector registers: bytes from the start of the
 /// body, a page, at a multiple of 64 bytes as processors ask.

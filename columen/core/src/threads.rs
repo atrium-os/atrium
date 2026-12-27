@@ -96,6 +96,14 @@ impl<M: Mem> Kernel<M> {
                     _ => Ok(()),
                 }
             }
+            // A receive that listens to its notification ends as a
+            // wait there does when the notification is gone.
+            Some(thread) if node == SlotAt::in_thread(&self.mem, thread, thread::BOUND)? => {
+                match thread.listens(&self.mem, self.keys)? {
+                    Some(_) => self.cancel_wait(thread, Error::PeerGone),
+                    None => Ok(()),
+                }
+            }
             Some(thread) => {
                 self.give_up(thread)?;
                 self.cancel_wait(thread, Error::Cancelled)
@@ -168,10 +176,12 @@ impl<M: Mem> Kernel<M> {
                 let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
                 self.clear_leaf(space, fewer)?;
             }
-            let buffer = SlotAt::in_thread(&self.mem, h, thread::BUFFER)?;
-            if !buffer.is_empty(&self.mem)? {
-                let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
-                self.clear_leaf(buffer, fewer)?;
+            for index in [thread::BUFFER, thread::BOUND] {
+                let own = SlotAt::in_thread(&self.mem, h, index)?;
+                if !own.is_empty(&self.mem)? {
+                    let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
+                    self.clear_leaf(own, fewer)?;
+                }
             }
             for index in [thread::ROOT, thread::FAULT] {
                 let own = SlotAt::in_thread(&self.mem, h, index)?;
@@ -206,16 +216,16 @@ impl<M: Mem> Kernel<M> {
     /// step. Everything that could refuse the copy is checked first, as
     /// things will be once the earlier capability is gone: emptying the
     /// slot gives up the thread's revoke, and nothing else that the
-    /// checks read. Emptying the slot of the message buffer or of the
-    /// fault endpoint gives up nothing, and a new fault endpoint ends
-    /// no wait but that of a fault reported at the earlier one
-    /// ([`Kernel::bereave`]).
+    /// checks read. Emptying the slot of the message buffer, of the
+    /// fault endpoint or of the bound notification gives up nothing; a
+    /// new fault endpoint ends no wait but that of a fault reported at
+    /// the earlier one ([`Kernel::bereave`]), and a new notification
+    /// ends none.
     fn set_own(&mut self, t: Header, index: u32, src: SlotName, from: CapWord) -> Result<(), Stop> {
         let own = SlotAt::in_thread(&self.mem, t, index)?;
         let s = self.validate(src)?;
-        // Losing its buffer or its fault endpoint ends no revoke of
-        // the thread's.
-        let spared = index == thread::BUFFER || index == thread::FAULT;
+        // Losing one of these ends no revoke of the thread's.
+        let spared = matches!(index, thread::BUFFER | thread::FAULT | thread::BOUND);
         let ended = if spared || own.is_empty(&self.mem)? {
             None
         } else {
@@ -237,17 +247,20 @@ impl<M: Mem> Kernel<M> {
         // a wait it named from the slot's earlier content, or to run
         // where it no longer will: the wait ends (review finding
         // C47-1).
-        if index != thread::FAULT {
-            self.cancel_wait(t, Error::Cancelled)?;
+        match index {
+            thread::FAULT => {}
+            thread::BOUND => self.stop_listening(t)?,
+            _ => self.cancel_wait(t, Error::Cancelled)?,
         }
         if !own.is_empty(&self.mem)? {
             self.clear_leaf(own, LEAF_ROUNDS)?;
         }
-        // Faults are sent, never received, through the thread's own.
-        let mask = if index == thread::FAULT {
-            Rights::WRITE
-        } else {
-            Rights::READ.union(Rights::WRITE)
+        // Faults are sent through the thread's own, never received,
+        // and bits are taken, never signalled.
+        let mask = match index {
+            thread::FAULT => Rights::WRITE,
+            thread::BOUND => Rights::READ,
+            _ => Rights::READ.union(Rights::WRITE),
         };
         match self.derive_into(src, own, t, mask, None, None) {
             Ok(()) => Ok(()),
@@ -311,9 +324,6 @@ impl<M: Mem> Kernel<M> {
             };
         }
         self.set_own(t, thread::ROOT, cnode, ccap)?;
-        // An address chosen in the earlier root names nothing the
-        // owner chose in this one (review finding C-F-2).
-        self.bind_at(t, None)?;
         Ok(Progress::Done)
     }
 
@@ -359,6 +369,38 @@ impl<M: Mem> Kernel<M> {
             None => self.clear_leaf(own, LEAF_ROUNDS)?,
         }
         Ok(Progress::Done)
+    }
+
+    /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
+    /// while the thread waits to receive at an endpoint it also has
+    /// the waiter's place at this notification, and a signal there
+    /// ends the receive; `None` for none. Needs the write right on
+    /// the thread and the read right on the notification. The thread
+    /// gets a child copy of the capability, to take bits with, in
+    /// place of any earlier one, so what runs in it needs none. A
+    /// receive the thread waits in listens to no notification from
+    /// this call on: the place it had is free, in this one step, and
+    /// the receive goes on.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy.
+    pub fn bind_notification(
+        &mut self,
+        thread: SlotName,
+        notification: Option<SlotName>,
+    ) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        if let Some(name) = notification {
+            let cap = self.held(name, ObjectType::Notification, Rights::READ)?;
+            return self.set_own(t, thread::BOUND, name, cap);
+        }
+        self.stop_listening(t)?;
+        let own = SlotAt::in_thread(&self.mem, t, thread::BOUND)?;
+        if !own.is_empty(&self.mem)? {
+            self.clear_leaf(own, LEAF_ROUNDS)?;
+        }
+        Ok(())
     }
 
     /// The endpoint capability the thread's faults are reported
@@ -547,9 +589,19 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<(), Stop> {
         self.written(control, ObjectType::SchedControl)?;
         let s = self.written(sched, ObjectType::SchedContext)?.object;
+        self.time_stays(s, time)?;
         let was = self.endless_of(s)?;
         self.sched_time(s, time)?;
         Ok(self.endless_moved(s, was)?)
+    }
+    /// A SchedContext that is a thread's reserve keeps time in it:
+    /// whoever would take that time takes the reserve, with
+    /// `SchedContext.Unbind` (review finding C-L-16).
+    pub(crate) fn time_stays(&self, s: Header, time: bool) -> Result<(), Stop> {
+        if !time && s.reserve(&self.mem, self.keys)?.is_some() {
+            return Err(Error::AlreadyBound.into());
+        }
+        Ok(())
     }
 
     /// Time without an end in the SchedContext, or none, and its

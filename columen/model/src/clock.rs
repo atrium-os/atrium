@@ -160,10 +160,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// `SchedControl.Configure` with a budget (kernel spec §8.2): the
     /// SchedContext has `budget` counts of every `period` on `core`.
-    /// Nought takes its time. The budget is whole and no period runs
-    /// afterwards; the same words again change nothing, so that a
-    /// call cannot be used to keep a budget from running down
-    /// without the core that runs the thread hearing of it.
+    /// Nought takes its time. The same words again change nothing.
+    /// Other words are no new budget: a period that runs goes on to
+    /// where it was to end, and what was used of the earlier budget is
+    /// used of this one. With none of it left the context is out of
+    /// time until that end (review finding C-B-10). Where no period
+    /// runs the budget is whole: also after its time was taken, which
+    /// forgets the period, or where it had no end.
     ///
     /// # Errors
     /// As [`State::configure_sched`]; `BadArgument` for a budget
@@ -186,11 +189,43 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if same {
             return Ok(());
         }
-        self.configure_sched(control, sched, budget != 0)?;
+        if budget == 0 {
+            self.configure_sched(control, sched, false)?;
+            let s = self.obj_mut(scap.obj)?;
+            s.core = core;
+            s.slice = Some((0, period));
+            return Ok(());
+        }
+        let runs = s.period.filter(|end| self.time < *end);
+        let used = match (s.slice, runs) {
+            (Some((had, _)), Some(_)) => had.saturating_sub(s.left),
+            _ => 0,
+        };
+        let left = budget.saturating_sub(used);
+        let bound = s.sched;
+        let until = match runs {
+            Some(end) if left == 0 => {
+                let number = self.timed_waits;
+                self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
+                // Out of time as one whose budget ended while it ran
+                // (review finding C-B-3).
+                if let Some((t, _)) = bound {
+                    self.give_up(t)?;
+                }
+                Some((end, number))
+            }
+            _ => None,
+        };
         let s = self.obj_mut(scap.obj)?;
+        s.budget = true;
         s.core = core;
         s.slice = Some((budget, period));
-        s.left = budget;
+        s.left = left;
+        s.period = runs;
+        s.until = until;
+        if let Some((t, _)) = bound {
+            self.woke(t)?;
+        }
         Ok(())
     }
 

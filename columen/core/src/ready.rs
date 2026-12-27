@@ -272,6 +272,7 @@ impl<M: Mem> Kernel<M> {
         if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
             return Err(Error::BadArgument.into());
         }
+        self.time_stays(s, time)?;
         let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
         self.sched_time(s, time)?;

@@ -2458,7 +2458,7 @@ The review of part 1 found nothing High; its three points are built here.
 Then the part the step is named for.
 
 - **The thread object is two pages** (`THREAD_BITS` 13, model and kernel), with two
-  places the kernel zeroes and never reads: general registers at byte 1024
+  places the kernel zeroes and never reads: general registers at byte 2048
   (`THREAD_REGISTERS`) and the extended state at byte 4096 (`THREAD_EXTENDED`).
 - **`Hardware` methods are given the kernel's memory** (`mem: &M`) with every object
   they are given. The layer reads where a table or a thread's save area is through it
@@ -4700,7 +4700,7 @@ Kernel spec §4.3a, core spec §4j.
 ### 10zf. As built (a receiver bound to a notification, 2026-12-25)
 
 - Kernel spec §6.3a, core spec §4k. In the entries: `invoke` hands
-  `Thread.BindNotification` to the kernel proper (one word, the address or
+  `Thread.BindNotification` to the kernel proper (one word, the slot or
   all ones). The traps needed nothing: a receive answered by a notification
   leaves an answer and a message in the thread as a meeting does, and the way
   out writes status, badge register and header as for any message.

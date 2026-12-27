@@ -2,7 +2,10 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once]
+# Usage: sh scripts/columen-image.sh [--test | --test-cells | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once]
+#   --test-cells  the same without the lines a core says at every
+#            turn of a thread, one of them on that thread's time: for
+#            programs with budgets of their own.
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -93,22 +96,26 @@ for arg in "$@"; do
             NAME="smoke-window"
             ;;
         --test)
-            FEATURES="--features test"
+            FEATURES="--features test,turns"
             NAME="test"
+            ;;
+        --test-cells)
+            FEATURES="--features test"
+            NAME="test-cells"
             ;;
         --test-pins)
             # The test image whose boot unmasks the pins of PCI
             # devices once the IOMMUs are on: for the test of a pin
             # interrupt under a hypervisor.
-            FEATURES="--features test,pins"
+            FEATURES="--features test,turns,pins"
             NAME="test-pins"
             ;;
         --test-no-iommu)
             # The test image for an emulator that has no IOMMU.
-            FEATURES="--features no-iommu"
+            FEATURES="--features no-iommu,turns"
             NAME="test-no-iommu"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-cells | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once]" >&2; exit 2 ;;
     esac
 done
 
@@ -182,7 +189,7 @@ tested=$(grep -a -c 'TEST IMAGE, never a kernel to run' "$KERNEL" || true)
 bare=$(grep -a -c 'IMAGE FOR A MACHINE WITHOUT AN IOMMU' "$KERNEL" || true)
 case "$NAME" in
     "") want_marked=0; want_tested=0; want_bare=0 ;;
-    test | test-pins) want_marked=0; want_tested=1; want_bare=0 ;;
+    test | test-cells | test-pins) want_marked=0; want_tested=1; want_bare=0 ;;
     test-no-iommu) want_marked=0; want_tested=1; want_bare=1 ;;
     *) want_marked=1; want_tested=1; want_bare=1 ;;
 esac
@@ -267,7 +274,7 @@ bytes() { od -An -v -tx1 "$KERNEL" | tr '\n' ' ' | tr -s ' ' | grep -c -- "$1" |
 compacted=$(bytes ' 48 0f c7 1f ')
 standard=$(bytes ' 48 0f ae 2f ')
 case "$NAME" in
-    "" | test | test-pins | test-no-iommu) want_compacted=1; want_standard=0 ;;
+    "" | test | test-cells | test-pins | test-no-iommu) want_compacted=1; want_standard=0 ;;
     *) want_compacted=0; want_standard=1 ;;
 esac
 if [ "$( [ "$compacted" = 0 ] && echo 0 || echo 1 )" != "$want_compacted" ] \

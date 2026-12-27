@@ -465,7 +465,14 @@ impl<M: Mem> Kernel<M> {
                 self.set_block_word(own, cb::EARLY_FAR, by)?;
             }
         }
-        self.set_block_word(own, cb::FLOOR, 0)?;
+        // Set again since, for a later count: that count may pass
+        // before the timer is set anew below, and then a second
+        // interrupt is on its way, which is not early either (review
+        // finding C-T-18).
+        let armed = self.block_word(own, cb::ARMED)?;
+        let again = if armed == floor { 0 } else { armed };
+        self.set_block_word(own, cb::FLOOR, again)?;
+        self.set_block_word(own, cb::FLOOR_SET, self.time)?;
         self.set_block_word(own, cb::ARMED, 0)?;
         let mut ended = 0u8;
         while ended < MOST_EXPIRED {
@@ -653,16 +660,22 @@ impl<M: Mem> Kernel<M> {
 
     /// `SchedControl.Configure` with a budget (kernel spec §8.2): the
     /// SchedContext has `budget` counts of every `period` on `core`.
-    /// Nought takes its time. The budget is whole and no period runs
-    /// afterwards. The same words again change nothing. Other words
-    /// reach a core that runs the thread before the call is over:
-    /// that core stops running it, as for a `Suspend`, and takes it
-    /// again by the new words.
+    /// Nought takes its time. The same words again change nothing.
+    /// Other words are no new budget: a period that runs goes on to
+    /// where it was to end, and what was used of the earlier budget is
+    /// used of this one. With none of it left the context is out of
+    /// time until that end (review finding C-B-10). Where no period
+    /// runs the budget is whole: also after its time was taken, which
+    /// forgets the period, or where it had no end. Other words reach a
+    /// core that runs the thread before the call is over: that core
+    /// stops running it, as for a `Suspend`, and takes it again by the
+    /// new words.
     ///
     /// # Errors
     /// As [`Kernel::configure_sched`]; `BadArgument` for a budget
     /// above its period, a period above [`MOST_PERIOD`], and a core
-    /// there is not.
+    /// there is not; `AlreadyBound` for no time in a SchedContext
+    /// that is a thread's reserve.
     pub fn configure_budget(
         &mut self,
         control: SlotName,
@@ -685,15 +698,50 @@ impl<M: Mem> Kernel<M> {
         if same {
             return Ok(());
         }
+        self.time_stays(s, budget != 0)?;
         let was = self.endless_of(s)?;
+        if budget == 0 {
+            s.set_sched_core(&mut self.mem, core)?;
+            self.sched_time(s, false)?;
+            self.sched_store(s, sched::PERIOD, period)?;
+            self.set_sched_flag(s, sched::SLICED, true)?;
+            return Ok(self.endless_moved(s, was)?);
+        }
+        // The period that runs, if one does, and what is used of it.
+        // (A budget without a period and time without an end have
+        // none.)
+        let mut runs = None;
+        if self.sched_flag(s, sched::PERIOD_RUNS)? {
+            let end = self.sched_load(s, sched::UNTIL)?;
+            if self.time < end {
+                let had = self.sched_load(s, sched::BUDGET)?;
+                let used = had.saturating_sub(self.sched_load(s, sched::LEFT)?);
+                runs = Some((end, used));
+            }
+        }
+        let bound = s.sched(&self.mem, self.keys)?;
+        self.unslice(s)?;
         s.set_sched_core(&mut self.mem, core)?;
-        self.sched_time(s, budget != 0)?;
+        s.set_time(&mut self.mem, true)?;
         self.sched_store(s, sched::BUDGET, budget)?;
         self.sched_store(s, sched::PERIOD, period)?;
-        self.sched_store(s, sched::LEFT, budget)?;
         self.set_sched_flag(s, sched::SLICED, true)?;
+        let left = budget.saturating_sub(runs.map_or(0, |(_, used)| used));
+        self.sched_store(s, sched::LEFT, left)?;
+        if let Some((end, _)) = runs {
+            self.sched_store(s, sched::UNTIL, end)?;
+            self.set_sched_flag(s, sched::PERIOD_RUNS, true)?;
+        }
+        if left == 0 {
+            // Out of time as one whose budget ended while it ran
+            // (review finding C-B-3).
+            if let Some(t) = bound {
+                self.give_up(t)?;
+            }
+            self.wait_for_period(s)?;
+        }
         self.endless_moved(s, was)?;
-        if let Some(t) = s.sched(&self.mem, self.keys)? {
+        if let Some(t) = bound {
             self.requeue(t)?;
         }
         Ok(())
@@ -754,11 +802,7 @@ impl<M: Mem> Kernel<M> {
         }
         let runs = self.sched_flag(s, sched::PERIOD_RUNS)?;
         if runs && self.time < self.sched_load(s, sched::UNTIL)? {
-            let number = self.timed_waits;
-            self.timed_waits = number.checked_add(1).ok_or(Fault::Corrupt(s.at()))?;
-            self.sched_store(s, sched::UNTIL_NUMBER, number)?;
-            let core = s.sched_core(&self.mem)?;
-            self.timer_insert(core, s)?;
+            self.wait_for_period(s)?;
             // A thread bound to it cannot run from here on.
             // And gives its revoke up, as one that is suspended
             // does (review finding C-B-3).
@@ -776,6 +820,16 @@ impl<M: Mem> Kernel<M> {
             self.fill(s)?;
         }
         Ok(true)
+    }
+
+    /// The SchedContext is out of time until its period ends: that
+    /// count goes on the timer of the core its time is on.
+    fn wait_for_period(&mut self, s: Header) -> Result<(), Fault> {
+        let number = self.timed_waits;
+        self.timed_waits = number.checked_add(1).ok_or(Fault::Corrupt(s.at()))?;
+        self.sched_store(s, sched::UNTIL_NUMBER, number)?;
+        let core = s.sched_core(&self.mem)?;
+        self.timer_insert(core, s)
     }
 
     /// The SchedContext has its budget again; the next period starts
