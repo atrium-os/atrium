@@ -7,3 +7,17 @@
 - **Queue numbers alias** (`slot-check.txt`): at each of the 124 attaches whose
   slot check passed, selecting queue k + 4 read queue k's PQ_BASE on all 15
   slots.
+
+## Arm B's three failures
+
+- **turnsib-marked** (the control: a kill also marks jobs that wait). The
+  waiting job read done, 6 of 6. The driver marks a queue whose last written
+  job used the killed VMID, and the test's second queue had never had a job
+  written. So `turnsib` passed without being shown able to fail. The test now
+  runs one job on that queue first.
+- **turnshare, turncomporder** (whose turn is next). When the third client's 24
+  jobs were done the first two had 48, 48, 33 and 36, 48, 36 together; 18 to
+  30 was wanted. The jobs take under 100 us, and the count is read after the
+  waiter wakes, so jobs that ran meanwhile are counted. 73 handovers a run fit
+  the right order, and 33 and 36 rule out a plain round of three. But the runs
+  that read 48 prove nothing either way. The test's jobs now take about 5 ms.

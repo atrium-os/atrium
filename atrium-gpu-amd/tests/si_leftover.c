@@ -153,6 +153,14 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 #define DUW_OFF		8192u		/* case 8's shaders (256-byte aligned) */
 #define DUR_OFF		8448u
 #define DAR_OFF		8704u
+#define TIMED_OFF	8960u
+/*
+ * A job that takes about 12 million shader clocks (5 ms at 2.2 GHz):
+ * s_movk_i32 s4, 1500; L: s_sleep 127; s_sub_u32 s4, s4, 1;
+ * s_cmp_lg_u32 s4, 0; s_cbranch_scc1 L; s_endpgm.
+ */
+static const uint32_t left_timed[] = { 0xb00405dcu, 0xbf8e007fu, 0x80848104u,
+    0xbf078004u, 0xbf85fffcu, 0xbf810000u };
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -412,6 +420,8 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_loop),
 	    sizeof(left_loop), LOOP_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_timed),
+	    sizeof(left_timed), TIMED_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_duw),
 	    sizeof(left_duw), DUW_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
@@ -1133,6 +1143,11 @@ ap_control(struct cl *c, const char *when)
 /* A job that never ends: one workgroup of left_loop. */
 static const struct kind loopk = { "loop", left_loop, left_loop,
     sizeof(left_loop), sizeof(left_loop), LOOP_OFF, LOOP_OFF,
+    RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
+
+/* One workgroup of left_timed. */
+static const struct kind timedk = { "timed", left_timed, left_timed,
+    sizeof(left_timed), sizeof(left_timed), TIMED_OFF, TIMED_OFF,
     RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
 
 static int
@@ -2176,6 +2191,12 @@ turn_sib(void)
 		if ((r = tc_open(&a, UID_T + 94 + 2 * k)) == 0 &&
 		    (r = tc_open(&b, UID_T + 95 + 2 * k)) == 0)
 			r = sib_open(&a, &s, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+		/*
+		 * One job first: a kill finds a queue by the VMID of what was
+		 * written there, so a queue never used is never marked.
+		 */
+		if (r == 0)
+			r = cl_pass(&s, 1, 0x7a660002u, 1);
 		if (r == 0 && cl_clear(&a) != 0)
 			r = errno;
 		/* They share the IB: the endless job must have started. */
@@ -2252,9 +2273,12 @@ turn_share(int comp)
 	const char *name = comp ? "turncomporder" : "turnshare";
 	int n = 24, i, k, r, last = -1, got = -1, ok;
 	struct cl g, c[3];
+	struct timespec t0, t1;
+	double ms = 0;
 
-	K = &kinds[2];
-	nwg = 16;
+	/* Jobs long beside the wake and the counting, so few land meanwhile. */
+	K = &timedk;
+	nwg = 1;
 	cl_none(&g);
 	for (i = 0; i < 3; i++)
 		cl_none(&c[i]);
@@ -2272,7 +2296,11 @@ turn_share(int comp)
 			r = cl_pass(&c[i], 1, 0x7a330000u, 0);
 	tc_close(&g);
 	if (r == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
 		last = cl_wait(&c[2], 10000);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec -
+		    t0.tv_nsec) / 1e6;
 		got = tc_landed(&c[0], n) + tc_landed(&c[1], n);
 		r = cl_wait(&c[0], 10000);
 		r = r ? r : cl_wait(&c[1], 10000);
@@ -2281,7 +2309,8 @@ turn_share(int comp)
 		tc_close(&c[i]);
 	ok = r == 0 && last == 0 && got >= n - 6 && got <= n + 6;
 	printf("RESULT: %s: error %d; when the third client's %d jobs were done "
-	    "the first two had %d together\n", name, r ? r : last, n, got);
+	    "the first two had %d together, after %.0f ms\n", name,
+	    r ? r : last, n, got, ms);
 	check(ok, comp ? "turncomporder: the compositor goes after every app's "
 	    "turn" : "turnshare: two clients of one uid share one place in the "
 	    "round", "%d, want %d to %d", got, n - 6, n + 6);
