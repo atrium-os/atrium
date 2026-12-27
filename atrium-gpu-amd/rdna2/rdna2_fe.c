@@ -660,6 +660,7 @@ fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
 	mtx_lock(&sc->hq_mtx);
 	q->blame = blame;
 	q->blame_uid = uid;
+	q->made_at = ticks;
 	mtx_unlock(&sc->hq_mtx);
 }
 
@@ -748,7 +749,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = q->ring, *gone = NULL;
 	uint32_t seq, fence = 0;
-	bool killed = false;
+	bool killed = false, owed = false;
 
 	mtx_lock(&sc->hq_mtx);
 	if (!q->live) {
@@ -765,12 +766,14 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			device_printf(sc->dev, "fe: VMID %u closed with work "
 			    "the shared graphics ring will not finish\n",
 			    q->vmid);
-			(void)rdna2_hq_reset(sc, r);
+			owed = rdna2_hq_reset(sc, r) != 0;
 		}
 	}
 	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
 		fence = rdna2_hq_landed(r);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
+	if (killed && !owed)	/* a reset owed is charged by hq_mark_bad */
+		rdna2_kill_note(sc, q);
 	q->live = false;
 	/* The last client's stop frees the ring: q answers for itself now. */
 	KASSERT(q->ring_gen == sc->gq_gen, ("rdna2: stop: the shared ring was "
@@ -1694,6 +1697,12 @@ rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
 
 	FE_GATE(sc);
 	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
+	/* One that failed owes a GPU reset, which is charged (hq_mark_bad). */
+	if (err == 0) {
+		mtx_lock(&sc->hq_mtx);
+		rdna2_kill_note(sc, q);
+		mtx_unlock(&sc->hq_mtx);
+	}
 	FE_UNGATE(sc);
 	return (err);
 }

@@ -841,6 +841,36 @@ rdna2_attach(device_t dev)
 	    "what the hq self-test read of dead work (RDNA2_DEADCK_*)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hang_kills", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->hang_kills, 0,
+	    priv_uint_sysctl, "IU",
+	    "hung client queues killed, one a batch (rdna2_kill_note)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "kill_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->kill_charges, 0,
+	    priv_uint_sysctl, "IU",
+	    "of those, charged to an account");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "reset_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->reset_charges, 0,
+	    priv_uint_sysctl, "IU",
+	    "accounts charged a GPU reset");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "charge_uid", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->charge_uid, 0,
+	    priv_uint_sysctl, "IU",
+	    "the uid the last charge (reset or kill) went to");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gq_close", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->gq_close, 0,
+	    priv_uint_sysctl, "IU",
+	    "how the last graphics queue close with a wave kill went (RDNA2_GQCLOSE_*)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "copy_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charges, 0,
 	    priv_uint_sysctl, "IU", "copy-engine resets charged to an app");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),

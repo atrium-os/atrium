@@ -136,6 +136,69 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 		recover_ban(sc, uid_tag(uid));
 }
 
+/*
+ * q's waves had to be killed: its work hung (4 s), or would not end in the
+ * time a close gives it (1 s). The other clients wait that long, so an account gets
+ * RDNA2_KILL_FREE a minute and is banned at the next one, like one that owed
+ * a reset. The account is the person's uid, else the jail, so a new client of
+ * the same person does not start again at none.
+ *
+ * Only a queue made after the account's last counted kill counts: an app
+ * that exits with many busy queues, or a session that ends with several such
+ * apps, is one event, while a loop of hang and close has to make new queues.
+ * No minting pause: nobody else's work was lost. hq_mtx.
+ */
+void
+rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
+{
+	const u_int n = nitems(sc->kills), window = RDNA2_BAN_S * hz;
+	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
+	    q->blame;
+	u_int i, age, oldest = 0, pick = 0;
+	bool charge;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (q->blame == 0)		/* the kernel's or the client node's */
+		return;
+	/* Its entry, else a free one, else the one longest without a kill. */
+	for (i = 0; i < n; i++) {
+		if (sc->kills[i].who == who) {
+			pick = i;
+			break;
+		}
+		age = sc->kills[i].who == 0 ? ~0u :
+		    (u_int)(ticks - sc->kills[i].at[0]);
+		if (age > oldest) {
+			oldest = age;
+			pick = i;
+		}
+	}
+	if (sc->kills[pick].who != who) {
+		memset(&sc->kills[pick], 0, sizeof(sc->kills[pick]));
+		sc->kills[pick].who = who;
+	} else if ((u_int)(ticks - sc->kills[pick].at[0]) < window &&
+	    q->made_at - sc->kills[pick].at[0] < 0)
+		return;
+	charge = sc->kills[pick].n == RDNA2_KILL_FREE &&
+	    (u_int)(ticks - sc->kills[pick].at[RDNA2_KILL_FREE - 1]) < window;
+	for (i = RDNA2_KILL_FREE - 1; i > 0; i--)
+		sc->kills[pick].at[i] = sc->kills[pick].at[i - 1];
+	sc->kills[pick].at[0] = ticks;
+	if (sc->kills[pick].n < RDNA2_KILL_FREE)
+		sc->kills[pick].n++;
+	sc->hang_kills++;
+	if (!charge || (sc->inject & RDNA2_INJECT_NO_CHARGE) != 0)
+		return;
+	recover_ban_app(sc, q->blame, q->blame_uid);
+	sc->kill_charges++;
+	sc->charge_uid = q->blame_uid;
+	device_printf(sc->dev, "recover: more than %d hung queues killed in "
+	    "%d s, charged to jail %d (ban tag %d) uid %d: no queue "
+	    "or mint for %d s\n", RDNA2_KILL_FREE, RDNA2_BAN_S,
+	    q->blame < 0 ? 0 : q->blame, q->blame, (int)q->blame_uid,
+	    RDNA2_BAN_S);
+}
+
 /* A charged reset: ban its culprits; too many a minute pause minting. */
 static void
 recover_charge(struct rdna2_softc *sc)
@@ -155,8 +218,11 @@ recover_charge(struct rdna2_softc *sc)
 		if (!any_ran || sc->culprit[i].ran)
 			sc->culprit[k++] = sc->culprit[i];
 	sc->nculprits = k;
-	for (i = 0; i < sc->nculprits; i++)
+	for (i = 0; i < sc->nculprits; i++) {
 		recover_ban_app(sc, sc->culprit[i].jail, sc->culprit[i].uid);
+		sc->reset_charges++;
+		sc->charge_uid = sc->culprit[i].uid;
+	}
 	recover_tick(sc);
 }
 

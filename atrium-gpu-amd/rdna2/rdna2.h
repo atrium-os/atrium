@@ -278,6 +278,16 @@ struct rdna2_softc {
 	bool			recover_anon;
 	struct { int64_t who; int at; } banned[128];	/* hq_mtx */
 	int			charged_ticks[4];	/* RDNA2_CHARGED_MAX */
+	/*
+	 * Hung queues killed, by account (rdna2_kill_note): the last
+	 * RDNA2_KILL_FREE counted, newest first, n of them real. hq_mtx.
+	 */
+	struct { int64_t who; u_int n; int at[RDNA2_KILL_FREE]; } kills[64];
+	u_int			hang_kills;	/* counted in all */
+	u_int			kill_charges;	/* charged: past the free ones */
+	u_int			reset_charges;	/* accounts charged a GPU reset */
+	uint32_t		charge_uid;	/* the last of either's uid */
+	u_int			gq_close;	/* RDNA2_GQCLOSE_* */
 	int			mint_paused_at;		/* 0: not paused */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
@@ -415,6 +425,29 @@ struct rdna2_softc {
 #define RDNA2_INJECT_DEAD_RACE	0x400000
 #define RDNA2_INJECT_DEAD_LATE	0x800000
 /*
+ * A minted client's graphics queue closed with a hung job, once each: the
+ * ring counts as stuck after the wave kill, or its preempt as failed (not
+ * sent, so the queue is still mapped for RESET_QUEUES). Either way a GPU
+ * reset is owed by that client (si_leftover stuckclose).
+ */
+#define RDNA2_INJECT_CLOSE_STUCK 0x1000000
+#define RDNA2_INJECT_CLOSE_PREEMPT 0x2000000
+/* Nobody is charged for a stuck or a killed queue: the
+ * negative control for si_leftover stuckclose and killcharge. */
+#define RDNA2_INJECT_NO_CHARGE	0x4000000
+/*
+ * sysctl gq_close: how the last close of a graphics queue that had to kill
+ * waves went (rdna2_hq_stop). 0: none yet.
+ */
+#define RDNA2_GQCLOSE_KILLED	0x01
+#define RDNA2_GQCLOSE_STUCK	0x02	/* the ring did not reach its end */
+#define RDNA2_GQCLOSE_PREEMPT	0x04	/* the preempt failed */
+#define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
+#define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
+#define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
+/* Hung queues an account may have killed a minute, uncharged. */
+#define RDNA2_KILL_FREE		3
+/*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.
  */
@@ -507,6 +540,7 @@ struct rdna2_hq {
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
 	uint32_t	blame_uid;	/* and that app's person; RDNA2_NO_UID none */
+	int		made_at;	/* ticks when it was handed to its client */
 	/*
 	 * sc->gpu_resets + 1 when work was last submitted (fe_q_submit), 0
 	 * never: a queue that has run nothing since the last GPU reset can't
@@ -598,6 +632,9 @@ int	rdna2_clean_prepare(struct rdna2_softc *sc);
 /* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
+/* q's waves were killed (a hang, or its close) and no GPU reset is owed for
+ * it: counted, and past RDNA2_KILL_FREE a minute charged. hq_mtx. */
+void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
 /*
  * A copy queue's work hung the copy engine. Reset (wedged false): charged
  * now to the queue's jail and uid, if minted. Wedged: the GFX reset it
