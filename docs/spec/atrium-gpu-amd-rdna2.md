@@ -1180,8 +1180,12 @@ executor waits out for up to 70 s, while a held queue would not end in
 that time, so the executor fails at once and says another client holds
 the graphics queue. `gq_program` does the whole bring-up above and
 waits for the CP to read the preamble before the queue is handed out.
-Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
-VMID's waves and a reset unmap. Reset after a fault kills the waves, then
+Stop first lets the newest work land (1 s), else kills the VMID's waves
+and lets the CP run on to its end (200 ms), and only then unmaps with
+`UNMAP_QUEUES` preempt. If the ring stays stuck or the preempt fails, a
+reset unmap takes the queue off and its owner owes a GPU reset: an
+inactive HQD does not say that the CP can run the next queue (next29,
+27 Dec: the queue after a hung one lost its first job, 6 of 6). Reset after a fault kills the waves, then
 unmaps and remaps. A queue that will not stop or reset sets `gq_bad`, and
 `rdna2_recover_needed` then asks for a GPU reset. When the 9b check
 passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in

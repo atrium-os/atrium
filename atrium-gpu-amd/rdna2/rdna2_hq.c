@@ -922,14 +922,65 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	return (err);
 }
 
+#define	GQ_CLOSE_MS	1000	/* a closing graphics queue's work may finish */
+#define	GQ_KILL_MS	200	/* after its waves are killed */
+
+/* Did seq land, or a reset drop it, within ms? */
+static bool
+gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
+{
+	return (rdna2_hq_dead(sc, q, seq) ||
+	    rdna2_hq_wait(sc, q, seq, ms) == 0);
+}
+
+/*
+ * Before a graphics queue is unmapped: its newest work lands, else its
+ * waves are killed and the CP runs on to its end. An inactive HQD does not
+ * say that the CP can run the next queue, only a CP that got there does.
+ * True: it did. *killed: *fence is the last fence from before the kill.
+ */
+static bool
+gq_settle(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t *fence,
+    bool *killed)
+{
+	uint32_t seq;
+	bool ok;
+
+	mtx_lock(&sc->hq_mtx);
+	seq = q->seq;
+	ok = !sc->gq_bad;
+	mtx_unlock(&sc->hq_mtx);
+	/* A reset is owed already: it won't move, so don't wait for it. */
+	if (ok && gq_settled(sc, q, seq, GQ_CLOSE_MS))
+		return (true);
+	mtx_lock(&sc->hq_mtx);
+	if (!q->live) {			/* a GPU reset took it meanwhile */
+		mtx_unlock(&sc->hq_mtx);
+		return (true);
+	}
+	*fence = rdna2_hq_landed(q);	/* before the kill */
+	*killed = true;
+	(void)rdna2_rlc_safe_mode(sc, true);
+	sq_kill_vmid(sc, q->vmid);
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+	ok = ok && gq_settled(sc, q, seq, GQ_KILL_MS);
+	device_printf(sc->dev, "hq: the graphics queue closed with work on it "
+	    "(fence %u of %u): waves killed, the ring %s\n", *fence, seq,
+	    ok ? "ran on" : "is stuck");
+	return (ok);
+}
+
 /* Stop a queue (draining, then resetting its waves if it will not). */
 void
 rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t fence = 0;
-	bool killed = false;
-	int err = 0;
+	bool killed = false, settled = true;
+	int err = 0, unmap;
 
+	if (q->live && q->gfx)
+		settled = gq_settle(sc, q, &fence, &killed);
 	if (!q->live) {
 		if (q->gfx) {
 			mtx_lock(&sc->hq_mtx);
@@ -941,13 +992,22 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	mtx_lock(&sc->hq_mtx);
 	if (q->gfx) {
-		if ((err = gq_unmap(sc, q, 0)) != 0) {
-			fence = rdna2_hq_landed(q);	/* before the kill */
-			killed = true;
-			sq_kill_vmid(sc, q->vmid);
+		/* A stuck ring, or one RESET_QUEUES took off: its owner owes
+		 * a GPU reset, not the next queue made here. */
+		unmap = settled ? gq_unmap(sc, q, 0) : EBUSY;
+		if (unmap != 0)
 			err = gq_unmap(sc, q, 1);
-		}
-		if (err != 0)
+		grbm_select(sc, 0, 0, 0, 0);
+		if (killed || unmap != 0)
+			device_printf(sc->dev, "hq: graphics queue stop: ring "
+			    "%s, preempt %d, reset %d; HQD ACTIVE %#x "
+			    "DEQUEUE_REQUEST %#x CP_STAT %#x\n", settled ?
+			    "at its end" : "stuck", settled ? unmap : -1,
+			    unmap != 0 ? err : -1,
+			    gc_r(sc, CP_GFX_HQD_ACTIVE),
+			    gc_r(sc, CP_GFX_HQD_DEQUEUE_REQUEST),
+			    gc_r(sc, CP_STAT));
+		if (unmap != 0)
 			hq_mark_bad(sc, q, "would not stop", true);
 		goto out;
 	}
