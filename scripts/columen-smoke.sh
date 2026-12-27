@@ -10,7 +10,9 @@
 # processor does. Vaahana is found as scripts/lib/vaahana-env.sh
 # finds it (VAAHANA_BIN, VAAHANA_HOME, the sibling checkout), its
 # firmware by VAAHANA_UEFI_X86 or beside it. COLUMEN_ACCEL=kvm or =soft
-# chooses by hand.
+# chooses by hand. COLUMEN_VAAHANA_EXTRA is added to every boot's
+# command line, for one run that differs from another in one thing
+# of the machine (`--mem-prealloc`).
 #
 # There was a run under QEMU's translator before. It was taken out
 # with the step that delivers a device's interrupt, when it could no
@@ -109,7 +111,7 @@ boot() {
     # shellcheck disable=SC2086
     timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
         --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
-        --exit-port --no-reboot --timeout 150 --cpu="$CPU" $clock ${EXTRA:-} \
+        --exit-port --no-reboot --timeout 150 --cpu="$CPU" $clock ${EXTRA:-} ${COLUMEN_VAAHANA_EXTRA:-} \
         < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
     # The firmware colours its lines; the kernel does not.
     tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
@@ -276,11 +278,13 @@ check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST th
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
 # A register no processor has is refused, read and written, and the
 # kernel goes on from both; one that is there is read by the same way.
-check "a register that is not there was refused and gone on from" 1 "$(has '^COLUMEN-TEST refused-register ok')"
-# What a look at the register for the counter's adjustment costs an
-# entry is said, for the logs (a number under KVM is the hypervisor's).
-check "the cost of a look at the counter's adjustment was measured" 1 \
-    "$(has '^columen: TEST a look at the time counter.s adjustment took [0-9]* counts at least, [0-9]* on average$')"
+check "a register that is not there was refused and gone on from, by a kernel that said it may write it" 1,1 \
+    "$(has '^COLUMEN-TEST refused-register \(ok\|not refused \)'),$(has '^columen: TEST this kernel may write a register no processor has$')"
+# The register for the counter's adjustment is not watched under a
+# hypervisor, which both of this run's machines are: a look at it
+# leaves the guest, and only this kernel writes it there.
+check "the boot said the counter's adjustment is not watched where the kernel is hosted" 1,0 \
+    "$(has '^columen: a write of the time counter is not watched for: hosted, where only this kernel writes it$'),$(has 'a look at the time counter.s adjustment took')"
 # The ways in (step H3 c): the call entry is set.
 check "the call entry is set and the other two ways in are closed" 1 \
     "$(has '^columen: calls enter at 0xffffffff8[0-9a-f]*; 32-bit calls and SYSENTER are closed$')"
@@ -339,8 +343,8 @@ ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | s
 # and the header and slot of what it makes (kernel spec 3.4a).
 # Both are there: a step was zeroed (the largest frame is made in the
 # test), and most entries zero nothing.
-check "the longest hold is told apart: with a whole step zeroed, and with nothing zeroed" 1 \
-    "$(has '^columen: TEST the lock was held for at most [1-9][0-9]* counts by an entry that zeroed a whole step, and [1-9][0-9]* by one that zeroed nothing$')"
+check "the longest hold is told apart: with a whole step zeroed, and with nothing zeroed and by which entry" 1,1 \
+    "$(has '^columen: TEST the lock was held for at most [1-9][0-9]* counts by an entry that zeroed a whole step, and [1-9][0-9]* by one that zeroed nothing$'),$(has '^columen: TEST the one that zeroed nothing was \(trap 0x[0-9a-f]* with the message header\|a fault of the program.s, vector\|an interrupt, vector\) 0x[0-9a-f]*$')"
 check "no entry from the program had the kernel zero more than one step" 1 \
     "$(line '^columen: TEST no entry from the program had the kernel zero more than [0-9][0-9]* bytes$' | awk '{ n = $(NF-1); print (n >= 65536 && n <= 66560) ? 1 : 0 }')"
 check "the kernel says what it did in its longest hold of the lock" 1 \
@@ -632,8 +636,9 @@ for forward in forward forward-adjust; do
     check "a counter set forward after the start ($forward): the run ended through the exit port, stopped" 35 "$code"
     check "the core whose counter it was said so and stopped the machine, once" 1,1,1 \
         "$(has "^columen: STOP a processor's time counter was written after it started, on core 1$"),$(has '^columen: STOP'),$(has '^columen: the machine is stopped by core 1$')"
-    check "it watched the register, and every processor had started in step" 1,1,0 \
-        "$(has '^columen: a write of the time counter is watched for, by the register for its adjustment$'),$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out\|has no register for')"
+    # These images watch though hosted, and say what a look costs.
+    check "it watched the register, said what a look costs, and every processor had started in step" 1,1,1,0 \
+        "$(has '^columen: a write of the time counter is watched for, by the register for its adjustment$'),$(has '^columen: TEST a look at the time counter.s adjustment took [0-9]* counts at least, [0-9]* on average$'),$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out\|has no register for')"
 done
 
 # A fault before the kernel has made its own tables is taken through

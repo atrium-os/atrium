@@ -358,7 +358,13 @@ that address, and IH carries it from UTCL2 with VMID 2 and that page. SQ
 then raises source `0xef` twice for VMID 2: the wave stopped on the memory
 violation. The dispatch never ends, so neither does the fence, and the
 queue stays busy until the mode-2 reset at detach. A per-queue reset is
-5b's job. Six runs in one guest alternated clean and fault runs, each
+5b's job. VM A has a fence of its own before VM B's IB: the one behind the
+fault never lands, so without it nothing writes GL2 back, and the CPU can
+check VM A's stores (NC pages) while they are still in GL2. That is the
+likely cause of the two failed checks out of five in
+igpu-20261227T094046Z-deadrace, where VM A had no fence; with one it
+passed 40 of 40 (igpu-20261227T105637Z-cpcheck). Every client IB has a write-back behind it. Six runs in one guest
+alternated clean and fault runs, each
 followed by a reset, and all six passed.
 Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
 
@@ -438,7 +444,15 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   IH reports a UTCL2 fault for its VMID, or whose oldest work is older
   than 4 s: the queue is reset alone (5b), its work fails with `EIO`, and
   it refuses more. Closing a queue stops it; what landed is signalled, the
-  rest is cancelled (`ECANCELED`).
+  rest is cancelled (`ECANCELED`). A stopped queue answers from what the stop
+  recorded (`rdna2_hq_end`): its dead ranges and the last fence that landed
+  before any wave kill. Killing waves can let the CP run on to the killed
+  work's fence, which must not read as done; and with
+  `gfx_share` (off by default) the last graphics client's stop frees the
+  shared ring, so its fence can't be read after.
+  A KASSERT holds that: a graphics queue notes the ring's generation when it
+  joins (`gq_gen`, moved on when a ring is freed), and it is checked before
+  any read through the ring.
 - **Syncobjs** (`fe/syncobj.rs`): RDNA4's timeline syncobj (blocking wait
   and kqueue) without its MES spin and display watcher.
 - `QUERY_CAPS` reports ABI 2.3, a system heap, one compute family, bind
@@ -916,14 +930,62 @@ queues already had for an engine reset, and the front-end fails those with
 EIO (`rdna2_fe_q_state`, `QState::landed`). The queues take new work at
 once. A queue whose HQD will not take after the reset is the only one lost.
 
-`rdna2_recover` runs only from the front-end's service task (`fe_task`),
-with a service pass (`rdna2_rs_fe_service`) before it and another straight
-after it. That second pass retires every registered queue, so the work a
-reset dropped is failed before any later reset can happen. Until each
-queue keeps a dead range per reset (branch `rdna2-dead-range`), a second
-reset replaces the first one's range, and only this ordering keeps work the
-first reset dropped from reading done; calling `rdna2_recover` from
-anywhere else would break it.
+A dropped submission reads as failed from then on, never as done, whatever
+the fence says later. Each hardware queue keeps up to `RDNA2_HQ_DEAD_N` (4)
+dead ranges, one per reset that dropped work (`rdna2_hq_dead_add`): a GPU
+reset, a shared GFX ring reset, and a compute queue reset
+(`rdna2_hq_reset`, which moves the fence past the dropped work only after
+recording it). A compute queue reset takes the start of its range from the
+fence read before the hung waves are killed: killing them can let the CP
+reach the end-of-pipe write, so a fence read afterwards can name work that
+never finished (igpu-20261227T041943Z recorded no range at all). Work whose
+fence lands between that read and the kill reads failed too: EIO for work
+that may have finished, never done for work that did not. The hq self-test
+forces that case: inject 0x400000 writes the fence forward to the hung number
+between the read and the kill, and the hung work must still read failed; with
+0x800000 as well the reset reads the fence after the kill, the old order, and
+the self-test must fail with the hung work reading done. A range that touches
+the newest one joins it; otherwise it is a range of its own, so work that
+landed between two resets stays done.
+When the ranges run out, the two oldest merge, so the work between them
+reads failed (the safe side). A copy queue's single range is widened by a
+second engine reset, never replaced.
+
+When a compute queue's or the graphics ring's own reset fails, a GPU reset
+is owed, and the fence can still move until it runs. What had not landed
+before the failed reset's wave kill reads failed from then on (`hq_lost`),
+and the GPU reset makes it a dead range. It is kept apart from the dead
+ranges until then, since those decide whom the reset is charged to
+(`hq_mark_bad`). `si_leftover ringfail` checks it on the shared ring: A's
+endless job, B's behind it, the ring stuck (inject 0x8, the waves left) with the
+fence pushed past both (0x400000): B's work must read `EIO`. With 0x800000 as
+well B's reads done.
+
+**The VM's other queues** (run igpu-20261227T140435Z-killsib: without the marks the killed job read done every time). A
+wave kill hits every wave of the VMID, so another queue of the same VM has its
+running work killed too, and its fence still lands. Before each kill
+`hq_kill_mark` reads the fence of every live queue of that VMID and records
+what had not finished; that work reads `EIO` once its fence lands, never done.
+Not sooner, unlike a dead range: work still queued may yet run, so its memory
+must stay. Two kinds of work read `EIO` though they may have run whole, both
+deliberately, to never read done for killed work: work whose fence lands
+between that read and the kill, and work that was queued and not started.
+Marks are one range a kill, kept on the client's own queue (on the shared
+graphics ring the virtual one, so no other client's work is touched) and given
+up once the front end is past them. Work that finished between two kills stays
+done; only past four unretired ranges do the two oldest merge.
+`si_leftover killsib` checks it; with inject 0x40000000
+nothing is marked, the control.
+
+**RESET_QUEUES does nothing on this chip's graphics queue**, idle or hung: the
+KIQ lands its fence and the HQD stays active (18 of 18, runs
+igpu-20261227T132838Z-killcharge and igpu-20261227T140510Z-resetqprobe), while
+PREEMPT with the same fields works on an idle one. The driver no longer sends
+it: a ring the wave kill does not free goes straight to a GPU reset.
+
+**Before `gfx_share` goes on**, two tests must exist: the merge past four
+ranges, and another account's jobs interleaved on the shared ring during a
+kill (they must stay done).
 
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway
@@ -1139,9 +1201,29 @@ executor waits out for up to 70 s, while a held queue would not end in
 that time, so the executor fails at once and says another client holds
 the graphics queue. `gq_program` does the whole bring-up above and
 waits for the CP to read the preamble before the queue is handed out.
-Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
-VMID's waves and a reset unmap. Reset after a fault kills the waves, then
-unmaps and remaps. A queue that will not stop or reset sets `gq_bad`, and
+Stop first lets the newest work land (1 s), else kills the VMID's waves
+and lets the CP run on to its end (200 ms), and only then unmaps with
+`UNMAP_QUEUES` preempt. If the ring stays stuck or the preempt fails, its
+owner owes a GPU reset, for nothing else takes the queue off (below); an
+inactive HQD does not say that the CP can run the next queue (next29,
+27 Dec: the queue after a hung one lost its first job, 6 of 6). With this
+stop another account's first job ran 2 to 3 ms after the close, 3 of 3
+(igpu-20261227T122521Z-gfxclose); the stuck-ring path was not exercised. Reset after a hang or a fault kills the waves and waits up to 200 ms for
+the newest submission's end-of-pipe fence, not for the read pointer: once the
+work reads failed the client may reuse its memory, so its waves must be gone.
+Then the queue stays mapped and what had not finished is a dead range. The
+wait drops `hq_mtx`; `reset_sx`, held shared by every caller, keeps a GPU
+reset and a detach out. A fault of this VMID still latched is cleared before
+anything else runs on the ring (root sysctl `fault_left` counts any that
+stay); another VMID's is left for the service task (`fault_other`). A known narrow window:
+another VM's fault that latches between that read and the clear is wiped from
+the status register. The client's
+queue is lost either way and refuses new work. Without the fence a GPU reset
+is owed (run
+igpu-20261227T143511Z-gfxhang; before it every hung graphics queue the
+hang check found cost one, since the reset unmap never worked).
+`si_leftover gfxhang` checks it for a hang and a fault; its control is
+inject 0x8. A queue that will not stop or reset sets `gq_bad`, and
 `rdna2_recover_needed` then asks for a GPU reset. When the 9b check
 passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
 `QUERY_CAPS` and accepts it in queue create. On the iGPU the 9b check
@@ -1399,6 +1481,26 @@ node is not held. There is no other way to start client work (no
 doorbells or queue mappings are served), so submission is the gate. A
 reset that involves a kernel or client-node queue, or has no one to blame,
 counts as before.
+
+**Killed hung queues** (on main since 2026-12-27, run `igpu-20261227T132838Z-killcharge`). A hung
+queue whose waves can be killed needs no GPU reset, but the others wait 4 s
+for the hang check or 1 s for a close, so a loop of it must cost something.
+`rdna2_kill_note` counts each such kill, at a hang or a close, to the
+account: the app's uid (each app has its own for each person), else the jail,
+so a new client of the same app does not start at none. Three events a minute
+(`RDNA2_KILL_FREE`) are free; the next bans the jail and the uid for 60 s, as
+an owed reset does. Kills within 0.9 s (`RDNA2_KILL_EVENT`) of an event's
+first are that event, so an app that exits with several busy queues is one or
+two, while hung queues closed one after another count as time passes,
+whenever they were made. There is no minting pause, since nobody else lost
+work; before `gfx_share` goes on, a kill that drops other clients' work must
+be charged at once, never free. The windows are in `sbinuptime`, which does
+not wrap as `ticks` does. A kill that leaves a GPU reset owed is charged as the reset, not here.
+Counters (root): `hang_kills`, `kill_charges`, `reset_charges`,
+`charge_uid`; `gq_close` says how the last close with a kill went. Tests:
+`si_leftover killcharge`, and `stuckclose`, which forces the stuck-ring path
+(inject 0x1000000) and the failed preempt (0x2000000); 0x4000000 charges
+nobody, the control for both.
 
 Copy queues are tagged the same way. A copy-engine hang on a minted copy
 queue's work (the hang check, or work left unfinished at close) is
@@ -2389,6 +2491,12 @@ queue to stop. It then gets `EUSERS`, or `EBUSY` while a GPU reset is
 owed. The reset runs by itself from the service task, so `EBUSY` lasts
 for one recovery. The cleaner runs when the first queue is created after
 no client shader queue was live.
+
+**The cost of a clean (baseline, igpu-20261227T094046Z-deadrace):** 65 to
+90 us over 20 single handovers, median 74 us; the longest of the 60 cleans
+before those, 203 us. That is `clean_us_last` and `clean_us_max`
+(`sbinuptime`), `rdna2_clean_run` from start to landed. Making and stopping
+the cleaner's queue around it is not counted.
 
 `hw.atrium_rdna2.excl=0` at attach lets owners share. It is a diagnostic,
 and leftovers may then cross. `dev.atrium_gpu_amd_rdna2.0.excl_n` counts

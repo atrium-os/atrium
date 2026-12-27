@@ -1,0 +1,7 @@
+FAIL: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job Device busy after 4201 ms (want < 2000), its second queue's Device busy after 9990 ms; gpu_resets 0 -> 1)
+RESULT: hangother: A's close took 1 ms; B's first job had run 4201 ms after it returned, 4202 ms after it began
+GATE hang-other FAIL
+si_leftover hangother: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0

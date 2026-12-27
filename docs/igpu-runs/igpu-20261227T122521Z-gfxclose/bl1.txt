@@ -1,0 +1,7 @@
+PASS: lds-cu excl blame: the stuck shared ring was reset (gpu_resets 0 -> 1; A Input/output error, B Input/output error)
+PASS: lds-cu excl blame: closing A and B after the reset resets nothing more (work the reset dropped is finished) (gpu_resets 1 -> 1)
+PASS: lds-cu excl blame: charged to A, whose job stuck the ring, not B behind it (A's next queue Device busy, B's made; want EBUSY and made)
+si_leftover blame: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0

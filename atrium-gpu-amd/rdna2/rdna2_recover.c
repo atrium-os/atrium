@@ -30,7 +30,7 @@
  * client work is refused with EIO and GC is not touched again until
  * detach. A reset that only minted clients owed (their queues stuck,
  * nothing else wrong, however many) is not counted: each culprit's jail and
- * its person's uid are banned for a minute instead (no new queue, mint or
+ * its app's uid are banned for a minute instead (no new queue, mint or
  * submission, also on queues they already had), and past RDNA2_CHARGED_MAX
  * such resets a minute every minted client's submissions and mints wait a
  * minute (the client node's do not). So minted clients cost others at most
@@ -45,11 +45,21 @@
 
 #define RDNA2_CHARGED_MAX	4	/* charged resets a minute, then minting pauses */
 
+/* An event just inside, just past and long past a minute, with the uptime
+ * just past where a 1000 Hz ticks wraps (2^31, then 2^32). */
+#define RECENT_OK(up)							\
+	(RDNA2_RECENT((up) * SBT_1S, ((up) - 59) * SBT_1S, 60) &&	\
+	!RDNA2_RECENT((up) * SBT_1S, ((up) - 60) * SBT_1S, 60) &&	\
+	!RDNA2_RECENT((up) * SBT_1S, SBT_1S, 60) &&			\
+	!RDNA2_RECENT((up) * SBT_1S, (sbintime_t)0, 60))
+CTASSERT(RECENT_OK((sbintime_t)2147484));	/* 2^31 ms, in s, up */
+CTASSERT(RECENT_OK((sbintime_t)4294968));	/* 2^32 ms */
+
 static bool
 ban_live(struct rdna2_softc *sc, u_int i)
 {
 	return (sc->banned[i].who != 0 &&
-	    ticks - sc->banned[i].at < RDNA2_BAN_S * hz);
+	    RDNA2_RECENT(sbinuptime(), sc->banned[i].at, RDNA2_BAN_S));
 }
 
 /* A jail as itself, a uid with bit 32 set: one ban list for both. */
@@ -82,14 +92,13 @@ rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 bool
 rdna2_mint_paused(struct rdna2_softc *sc)
 {
-	return (sc->mint_paused_at != 0 &&
-	    ticks - sc->mint_paused_at < RDNA2_BAN_S * hz);
+	return (RDNA2_RECENT(sbinuptime(), sc->mint_paused_at, RDNA2_BAN_S));
 }
 
 /*
  * Ban `who`. When every entry is live (one reset can name 33 jails and
  * their uids, and a minute holds four), the oldest jail ban goes first:
- * uid bans are what bound one person, so they are kept longest.
+ * uid bans are what bound one app, so they are kept longest.
  */
 static void
 recover_ban(struct rdna2_softc *sc, int64_t who)
@@ -104,28 +113,28 @@ recover_ban(struct rdna2_softc *sc, int64_t who)
 	for (pass = 0; pass < 2 && pick == n; pass++)
 		for (i = 0; i < n; i++)
 			if (((sc->banned[i].who >> 32) != 0) == (pass == 1) &&
-			    (pick == n || sc->banned[i].at - sc->banned[pick].at < 0))
+			    (pick == n || sc->banned[i].at < sc->banned[pick].at))
 				pick = i;
 	sc->banned[pick].who = who;
-	sc->banned[pick].at = ticks != 0 ? ticks : 1;
+	sc->banned[pick].at = sbinuptime();
 }
 
 /* One charged event: four a minute (or one during a pause) pause minting. */
 static void
 recover_tick(struct rdna2_softc *sc)
 {
+	const sbintime_t now = sbinuptime();
 	u_int i, recent = 0;
 
-	for (i = nitems(sc->charged_ticks) - 1; i > 0; i--)
-		sc->charged_ticks[i] = sc->charged_ticks[i - 1];
-	sc->charged_ticks[0] = ticks != 0 ? ticks : 1;
-	for (i = 0; i < nitems(sc->charged_ticks); i++)
-		if (sc->charged_ticks[i] != 0 &&
-		    ticks - sc->charged_ticks[i] < RDNA2_BAN_S * hz)
+	for (i = nitems(sc->charged_at) - 1; i > 0; i--)
+		sc->charged_at[i] = sc->charged_at[i - 1];
+	sc->charged_at[0] = now;
+	for (i = 0; i < nitems(sc->charged_at); i++)
+		if (RDNA2_RECENT(now, sc->charged_at[i], RDNA2_BAN_S))
 			recent++;
 	/* >=: a charged event during a pause extends it. */
 	if (recent >= RDNA2_CHARGED_MAX || sc->culprits_more)
-		sc->mint_paused_at = ticks != 0 ? ticks : 1;
+		sc->mint_paused_at = now;
 }
 
 static void
@@ -134,6 +143,64 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 	recover_ban(sc, jail);
 	if (uid != RDNA2_NO_UID)
 		recover_ban(sc, uid_tag(uid));
+}
+
+/*
+ * q's waves had to be killed: its work hung (4 s), or would not end in the
+ * time a close gives it (1 s). The other clients wait that long, so an
+ * account gets RDNA2_KILL_FREE such events a minute and is banned at the
+ * next one, like one that owed a reset. The account is the app's uid, else
+ * the jail, so a new client of the same app does not start again at none.
+ *
+ * Kills within RDNA2_KILL_EVENT of an event's first are that event: an app
+ * that exits with several busy queues is one or two. The window is not
+ * moved on by them, so closing hung queues one after another is an event
+ * each time it is over, whenever the queues were made. No minting pause:
+ * with gfx_share off nobody else's work was lost (before it goes on, a kill
+ * that drops others' work must be charged at once). hq_mtx.
+ */
+void
+rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
+{
+	const sbintime_t now = sbinuptime();
+	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
+	    q->blame;
+	u_int i, pick = 0;
+	bool charge;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (q->blame == 0)		/* the kernel's or the client node's */
+		return;
+	/* Its entry, else the one longest without an event (0: a free one). */
+	for (i = 0; i < nitems(sc->kills); i++) {
+		if (sc->kills[i].who == who) {
+			pick = i;
+			break;
+		}
+		if (sc->kills[i].at[0] < sc->kills[pick].at[0])
+			pick = i;
+	}
+	if (sc->kills[pick].who != who) {
+		memset(&sc->kills[pick], 0, sizeof(sc->kills[pick]));
+		sc->kills[pick].who = who;
+	} else if (now - sc->kills[pick].at[0] < RDNA2_KILL_EVENT)
+		return;
+	charge = RDNA2_RECENT(now, sc->kills[pick].at[RDNA2_KILL_FREE - 1],
+	    RDNA2_BAN_S);
+	for (i = RDNA2_KILL_FREE - 1; i > 0; i--)
+		sc->kills[pick].at[i] = sc->kills[pick].at[i - 1];
+	sc->kills[pick].at[0] = now;
+	sc->hang_kills++;
+	if (!charge || (sc->inject & RDNA2_INJECT_NO_CHARGE) != 0)
+		return;
+	recover_ban_app(sc, q->blame, q->blame_uid);
+	sc->kill_charges++;
+	sc->charge_uid = q->blame_uid;
+	device_printf(sc->dev, "recover: hung queues killed more than %d times "
+	    "in %d s, charged to jail %d (ban tag %d) uid %d: no queue "
+	    "or mint for %d s\n", RDNA2_KILL_FREE, RDNA2_BAN_S,
+	    q->blame < 0 ? 0 : q->blame, q->blame, (int)q->blame_uid,
+	    RDNA2_BAN_S);
 }
 
 /* A charged reset: ban its culprits; too many a minute pause minting. */
@@ -155,8 +222,11 @@ recover_charge(struct rdna2_softc *sc)
 		if (!any_ran || sc->culprit[i].ran)
 			sc->culprit[k++] = sc->culprit[i];
 	sc->nculprits = k;
-	for (i = 0; i < sc->nculprits; i++)
+	for (i = 0; i < sc->nculprits; i++) {
 		recover_ban_app(sc, sc->culprit[i].jail, sc->culprit[i].uid);
+		sc->reset_charges++;
+		sc->charge_uid = sc->culprit[i].uid;
+	}
 	recover_tick(sc);
 }
 
@@ -300,11 +370,11 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	driver = sc->recover_driver;
 	sc->recover_driver = false;
 	mtx_unlock(&sc->hq_mtx);
-	for (i = 0; !charged && !driver && i < nitems(sc->reset_ticks); i++)
-		if (sc->reset_ticks[i] != 0 &&
-		    ticks - sc->reset_ticks[i] < RECOVER_WINDOW_S * hz)
+	for (i = 0; !charged && !driver && i < nitems(sc->reset_at); i++)
+		if (RDNA2_RECENT(sbinuptime(), sc->reset_at[i],
+		    RECOVER_WINDOW_S))
 			recent++;
-	if (recent == nitems(sc->reset_ticks)) {
+	if (recent == nitems(sc->reset_at)) {
 		device_printf(sc->dev, "recover: %s, but %u resets in the last "
 		    "%d s: giving up; client work fails until detach\n", why,
 		    recent, RECOVER_WINDOW_S);
@@ -369,9 +439,9 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		atomic_add_rel_int(&sc->gpu_resets_ok, 1);
 	sc->gpu_resets++;
 	if (!charged && !driver) {
-		for (i = nitems(sc->reset_ticks) - 1; i > 0; i--)
-			sc->reset_ticks[i] = sc->reset_ticks[i - 1];
-		sc->reset_ticks[0] = ticks != 0 ? ticks : 1;
+		for (i = nitems(sc->reset_at) - 1; i > 0; i--)
+			sc->reset_at[i] = sc->reset_at[i - 1];
+		sc->reset_at[0] = sbinuptime();
 	}
 	sc->recovering = false;
 	if (err == 0)

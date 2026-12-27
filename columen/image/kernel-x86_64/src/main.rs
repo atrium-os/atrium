@@ -159,8 +159,8 @@ impl Platform for Machine {
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         self.core.msr_if_there(number)
     }
-    fn set_msr_if_taken(&mut self, number: u32, value: u64) -> bool {
-        self.core.set_msr_if_taken(number, value)
+    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+        self.core.set_msr_if_taken(which, value)
     }
     #[cfg(feature = "smoke")]
     fn waived(&self) -> &'static [columen_hal::features::Feature] {
@@ -240,9 +240,8 @@ struct Local {
     /// from a program, in counts of the time counter, for a test
     /// image to say.
     held: u64,
-    /// Which entry that was: its trap number and its message header,
-    /// as the program had them.
-    held_by: (u64, u64),
+    /// Which entry that was.
+    held_by: By,
     /// What the kernel did for that entry up to the end of that
     /// hold: the words it zeroed, and how often the call looked
     /// whether other cores had answered. A long hold with the work
@@ -257,6 +256,10 @@ struct Local {
     /// the first touch, or runs something else).
     #[cfg(feature = "test")]
     held_split: (u64, u64),
+    /// The trap and the message header of the entry that zeroed
+    /// nothing and held the lock longest.
+    #[cfg(feature = "test")]
+    held_idle_by: By,
     /// The most words the kernel zeroed for any one entry from the
     /// program, whichever hold was the longest: a `Retype` zeroes a
     /// step a call (kernel spec §3.4a).
@@ -494,6 +497,42 @@ impl apic::Starter for Starting<'_> {
     }
     fn answered(&mut self) -> bool {
         self.wake.said.load(Ordering::Acquire) != 0
+    }
+}
+
+/// How a program entered the kernel, for what a test image says of
+/// the entry that held the lock longest. Only a test image says it.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "test"), allow(dead_code))]
+enum By {
+    /// A trap: its number and its message header, as the program
+    /// had them.
+    Trap(u64, u64),
+    /// An exception of the program's, by its vector.
+    Fault(u64),
+    /// An interrupt while the program ran, by its vector.
+    Interrupt(u64),
+}
+
+impl By {
+    #[cfg(feature = "test")]
+    fn say(self, serial: &mut Serial<Io>) {
+        match self {
+            By::Trap(number, header) => {
+                serial.text("trap ");
+                serial.hex(number);
+                serial.text(" with the message header ");
+                serial.hex(header);
+            }
+            By::Fault(vector) => {
+                serial.text("a fault of the program's, vector ");
+                serial.hex(vector);
+            }
+            By::Interrupt(vector) => {
+                serial.text("an interrupt, vector ");
+                serial.hex(vector);
+            }
+        }
     }
 }
 
@@ -749,11 +788,41 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
 /// adjustment, where the processor says it has one (CPUID leaf 7,
 /// EBX bit 1): a write of the counter is then seen by the core
 /// itself at its next entry (review finding C-T-17).
-fn watch(hw: &mut Hw) {
+///
+/// Not under a hypervisor: there nothing but the guest's own kernel
+/// writes that register, and a read of it leaves the guest (1.8 µs
+/// an entry under KVM). The smoke images that write the counter
+/// forward watch all the same, to show the stop.
+// The register no processor has is among those this kernel may write
+// in a test image and in no other (review finding C-K-3).
+const _: () = assert!(columen_hal::features::REFUSABLE_TEST == cfg!(feature = "test"));
+
+fn watch(hw: &mut Hw) -> Watch {
     let [_, has, ..] = hw.cpu().cpuid(7, 0);
-    if has & (1 << 1) != 0 {
+    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let forced = cfg!(any(
+        feature = "smoke-forward",
+        feature = "smoke-forward-adjust"
+    ));
+    if has & (1 << 1) == 0 {
+        Watch::NoRegister
+    } else if hosted && !forced {
+        Watch::Hosted
+    } else {
         hw.watch_counter();
+        Watch::Watched
     }
+}
+
+/// Whether a core watches the register for its counter's adjustment
+/// ([`watch`]), and why not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    Watched,
+    /// The processor says it runs under a hypervisor.
+    Hosted,
+    /// The processor has no such register.
+    NoRegister,
 }
 
 /// A started core's own state, made in its own pages.
@@ -782,7 +851,7 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
     };
     let memory = core.memory();
     Hw::new(core, &setup).and_then(|mut hw| {
-        watch(&mut hw);
+        let _ = watch(&mut hw);
         // SAFETY: the pages are the rest of this core's own of the
         // ones the boot took for the image: free memory given to
         // nothing else, and no other core is told of them.
@@ -798,11 +867,13 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     patience: wake.patience,
                     waited: 0,
                     held: 0,
-                    held_by: (0, 0),
+                    held_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     held_work: (0, 0),
                     #[cfg(feature = "test")]
                     held_split: (0, 0),
+                    #[cfg(feature = "test")]
+                    held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
                     #[cfg(feature = "test")]
@@ -977,7 +1048,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     serial.decimal(u64::from(apart.made()));
                     serial.text(" exchanges\n");
                 }
-                if !local.hw.counter_watched() {
+                let [_, has, ..] = local.hw.cpu().cpuid(7, 0);
+                if has & (1 << 1) == 0 {
                     serial.text("columen: processor ");
                     serial.decimal(u64::from(local.number));
                     serial.text(" has no register for its time counter's adjustment: a write of its counter is not watched for\n");
@@ -1520,14 +1592,19 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
-    watch(&mut hw);
+    if columen_hal::features::REFUSABLE_TEST {
+        serial.text("columen: TEST this kernel may write a register no processor has\n");
+    }
     let _ = writeln!(
         serial,
         "columen: {}",
-        if hw.counter_watched() {
-            "a write of the time counter is watched for, by the register for its adjustment"
-        } else {
-            "the processor has no register for its time counter's adjustment: a write of the counter is seen only by another core, after the fact"
+        match watch(&mut hw) {
+            Watch::Watched =>
+                "a write of the time counter is watched for, by the register for its adjustment",
+            Watch::Hosted =>
+                "a write of the time counter is not watched for: hosted, where only this kernel writes it",
+            Watch::NoRegister =>
+                "a write of the time counter is not watched for: the processor has no register for it",
         }
     );
     let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
@@ -1593,11 +1670,13 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 patience,
                 waited: 0,
                 held: 0,
-                held_by: (0, 0),
+                held_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 held_work: (0, 0),
                 #[cfg(feature = "test")]
                 held_split: (0, 0),
+                #[cfg(feature = "test")]
+                held_idle_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 most_zeroed: 0,
                 #[cfg(feature = "test")]
@@ -1704,17 +1783,22 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
     // refused, and the kernel goes on from both.
     #[cfg(feature = "test")]
     {
-        const NONE: u32 = 0x8000_0000;
-        let read = local.hw.cpu().msr_if_there(NONE);
-        let wrote = local.hw.cpu_mut().set_msr_if_taken(NONE, 0);
+        use columen_hal::features::Refusable;
+        let read = local.hw.cpu().msr_if_there(Refusable::Absent.number());
+        let wrote = local.hw.cpu_mut().set_msr_if_taken(Refusable::Absent, 0);
         let there = local
             .hw
             .cpu()
             .msr_if_there(columen_hal::features::control::EFER);
-        let result = if read.is_none() && !wrote && there.is_some() {
-            "ok"
-        } else {
-            "FAILED"
+        // That a processor refuses a register it does not have is
+        // the rule; that no hypervisor answers for this number is
+        // not: one that does is said, and fails nothing.
+        let result = match (read, wrote, there) {
+            (None, false, Some(_)) => "ok",
+            (Some(_), true, Some(_)) => {
+                "not refused (the hypervisor takes a register no processor has)"
+            }
+            _ => "FAILED",
         };
         let _ = writeln!(serial, "COLUMEN-TEST refused-register {result}");
     }
@@ -1969,10 +2053,16 @@ fn user(
             .copied()
             .unwrap_or(0)
     };
-    let entered_by = (
-        asked_for(columen_abi::x86_64::TRAP),
-        asked_for(columen_abi::x86_64::INFO),
-    );
+    // The registers of a trap's number and its message say what
+    // the program asked for only where it made a trap.
+    let entered_by = match entry {
+        Entry::Call => By::Trap(
+            asked_for(columen_abi::x86_64::TRAP),
+            asked_for(columen_abi::x86_64::INFO),
+        ),
+        Entry::Fault { vector, .. } => By::Fault(vector),
+        Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
+    };
     local.hw.arrive(taken);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     // An interrupt that asks this core may only have been to wake
@@ -2042,7 +2132,11 @@ fn user(
         #[cfg(feature = "test")]
         {
             local.most_zeroed = local.most_zeroed.max(zeroed);
+            let before = local.held_split.1;
             local.held_split = split(local.held_split, zeroed, now.wrapping_sub(since));
+            if local.held_split.1 > before {
+                local.held_idle_by = entered_by;
+            }
         }
         if now.wrapping_sub(since) > local.held {
             local.held = now.wrapping_sub(since);
@@ -2215,7 +2309,11 @@ fn user(
     #[cfg(feature = "test")]
     {
         local.most_zeroed = local.most_zeroed.max(zeroed);
+        let before = local.held_split.1;
         local.held_split = split(local.held_split, zeroed, held);
+        if local.held_split.1 > before {
+            local.held_idle_by = entered_by;
+        }
     }
     if held > local.held {
         local.held = held;
@@ -2339,10 +2437,8 @@ fn finish(local: &mut Local) -> ! {
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
-        serial.text("columen: TEST that entry was trap ");
-        serial.hex(local.held_by.0);
-        serial.text(" with the message header ");
-        serial.hex(local.held_by.1);
+        serial.text("columen: TEST that entry was ");
+        local.held_by.say(&mut serial);
         serial.text("\n");
         serial.text("columen: TEST for that entry the kernel had zeroed ");
         serial.decimal(local.held_work.0.saturating_mul(8));
@@ -2354,6 +2450,9 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" counts by an entry that zeroed a whole step, and ");
         serial.decimal(local.held_split.1);
         serial.text(" by one that zeroed nothing\n");
+        serial.text("columen: TEST the one that zeroed nothing was ");
+        local.held_idle_by.say(&mut serial);
+        serial.text("\n");
         serial.text("columen: TEST no entry from the program had the kernel zero more than ");
         serial.decimal(local.most_zeroed.saturating_mul(8));
         serial.text(" bytes\n");

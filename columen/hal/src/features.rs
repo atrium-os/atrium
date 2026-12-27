@@ -156,6 +156,38 @@ impl Feature {
     }
 }
 
+/// The registers the kernel writes where the processor may refuse
+/// the write: all of them, by name. The write that is gone on from
+/// when it is refused takes one of these and no number, so that no
+/// later caller can aim it at a register the kernel's own entries
+/// rest on (review finding C-K-3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusable {
+    /// The register of an AMD or Hygon processor that has the bit
+    /// which makes `LFENCE` order (0xc001_1029).
+    FenceSetting,
+    /// A register no processor has, for a test image.
+    #[cfg(any(test, feature = "refusable-test"))]
+    Absent,
+}
+
+/// Whether this build has the test image's register among
+/// [`Refusable`]. A kernel image holds this equal to its own test
+/// feature when it is compiled, and says so when it boots.
+pub const REFUSABLE_TEST: bool = cfg!(feature = "refusable-test");
+
+impl Refusable {
+    /// The register's number.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        match self {
+            Refusable::FenceSetting => 0xc001_1029,
+            #[cfg(any(test, feature = "refusable-test"))]
+            Refusable::Absent => 0x8000_0000,
+        }
+    }
+}
+
 /// Whether the processor says it runs under a hypervisor, which may
 /// take it away for longer than any machine does.
 #[must_use]

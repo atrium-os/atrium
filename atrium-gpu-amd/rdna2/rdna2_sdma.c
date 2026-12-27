@@ -610,8 +610,10 @@ sdma_void_unlanded(struct rdna2_softc *sc)
 		t = sc->cq_live[i];
 		if (t == NULL || !t->any || (int32_t)(seen - t->last) >= 0)
 			continue;
+		/* An earlier range is widened, never dropped: failed, not done. */
+		if (!t->dead)
+			t->dead_lo = seen + 1;
 		t->dead = true;
-		t->dead_lo = seen + 1;
 		t->dead_hi = t->last;
 	}
 }

@@ -137,9 +137,26 @@ pub trait Platform: Extended {
         let _ = number;
         None
     }
-    /// Write one, or `false` where the processor refuses the write.
-    fn set_msr_if_taken(&mut self, number: u32, value: u64) -> bool {
-        let _ = (number, value);
+    /// Write one of the registers the kernel may write and be
+    /// refused, or `false` where the processor refuses the write.
+    ///
+    /// The register is one of a closed list (review finding C-K-3):
+    ///
+    /// ```
+    /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
+    ///     p.set_msr_if_taken(columen_hal::features::Refusable::FenceSetting, 0)
+    /// }
+    /// ```
+    ///
+    /// and no number stands in for one, the entry of `SYSCALL` here:
+    ///
+    /// ```compile_fail,E0308
+    /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
+    ///     p.set_msr_if_taken(0xc000_0082_u32, 0)
+    /// }
+    /// ```
+    fn set_msr_if_taken(&mut self, which: features::Refusable, value: u64) -> bool {
+        let _ = (which, value);
         false
     }
     /// Whether the boot sets one page aside for the image's own
@@ -293,7 +310,10 @@ pub fn fenced<P: Platform>(p: &mut P) -> Fence {
     let how = fence(
         |leaf, subleaf| cell.borrow().cpuid(leaf, subleaf),
         || cell.borrow().msr_if_there(DE_CFG),
-        |value| cell.borrow_mut().set_msr_if_taken(DE_CFG, value),
+        |value| {
+            cell.borrow_mut()
+                .set_msr_if_taken(features::Refusable::FenceSetting, value)
+        },
     );
     if how == Fence::Other {
         p.order_otherwise();

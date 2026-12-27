@@ -5436,7 +5436,28 @@ Review of 2de36fe (no High). Asked for and built:
     overflow image (C48-3, H3-1; its C-K-2 on this was raised on a
     wrong note of mine and withdrawn). The budget is half of the
     16 KiB call stack, so 7,800 leaves 392 bytes before the build
-    refuses and 8,584 before the page below. Owed (Low): the
+    refuses and 8,584 before the page below. (2026-12-27, built,
+    not reviewed: the deepest path is 6,568 bytes in the test
+    image, was 7,848, and 6,280 in the ordinary one, was 7,560,
+    so 1,624 before the build refuses. Nothing does less: the
+    traps that carry a message (`Send`, `Recv`, `ReplyRecv`, a
+    call on an endpoint) and every method but the five that take
+    capabilities away are made by functions of their own that
+    are never built into their caller, so the room they keep
+    for a message is no part of the stack of the calls that go
+    deepest in the kernel proper. `COLUMEN_FRAMES_PATH=1` makes
+    the check print the deepest path from each entry, a function
+    a line; the largest frames left on it are the trap's own
+    664, `from_program` 568, `entered` and `run_unsettled` 408
+    each. Accepted by the reviewer (6795ae14), with two Lows,
+    built, not reviewed: one of the five methods handed on to
+    `invoke_other` by a slip stops the kernel and is no refusal
+    (planted: `CNodeRevoke` handed on, four of the kernel's host
+    tests fail); and the frame check warns where an entry's
+    deepest path is past seven eighths of what it may take, so
+    7,168 of the 8,192, not at the three quarters the reviewer
+    named, which the test image's 6,568 is already past.) Owed
+    (Low): the
     overflow plant on a second core's call stack and on one of the
     fault stacks; a walk world that makes a large object and then
     several small ones, for C-Z-2's rule.
@@ -5489,7 +5510,118 @@ Review of 2de36fe (no High). Asked for and built:
     step 14 to 21 µs (60,500 to 94,160 counts); nothing zeroed 26
     to 36 µs, 0.11 ms with the IOMMU on (owed: which entry); the
     longest still the `Retype` of a 4 KiB object at 0.13 to 0.19
-    ms, so not zeroing, and still not explained. One boot's longest
+    ms, so not zeroing, and still not explained. (2026-12-27: a
+    likely cause, not shown. Vaahana backs a KVM guest's memory
+    by an anonymous mapping with huge pages asked for, handed
+    over at first touch, so the first write to a fresh 2 MiB of
+    the guest's memory has the host zero 2 MiB, which is about
+    that time. The test is one variable: the same run with the
+    guest's memory handed over before the first processor runs,
+    Vaahana's `--mem-prealloc`, written and not yet merged.
+    **Shown the same day (Vaahana ce04db3, KVM, 100495a6, runs
+    alternating, host load 1.9 to 3.3, huge pages on request,
+    251 of 251 in all four):** without the option the longest
+    hold of every boot was that `Retype` (header 0x30100, 4,288
+    bytes zeroed), 590,832 and 659,120 counts in the main boot
+    and up to 781,660 in the others; with it 120,780 and 129,492
+    in the main boot, by entries that zeroed 448 bytes or
+    nothing, and the `Retype` is the longest in one boot of
+    sixteen. So the 0.13 to 0.19 ms was the host's first touch,
+    and the kernel's own longest hold there is about 0.03 ms.
+    Two boots of each run with the option still show about
+    480,000 counts by an entry that zeroed nothing, the one
+    named above as 0.11 ms with the IOMMU on: owed, which entry
+    (the candidates by the lines: trap 6, and the test image's
+    own trap that prints). The populate takes 28 to 34 ms for
+    768 MiB. Logs
+    `~/atrium-vm/columen-h4/committed-100495a6/` on the box.
+    The reviewer: settled in direction; a third run of each arm
+    is owed (the rule is three), with the entry that zeroed
+    nothing named, which the test image now says.
+    **The third run of each (d8b79cfc, load 0.4 before, up to
+    2.2 during, 251 of 251 both):** main boot 565,532 counts
+    without the option (the `Retype` again) and 167,728 with it
+    (a `Call` that zeroed nothing). Three of three each way, so
+    closed: 566 to 659 thousand counts against 121 to 168
+    thousand. The entry that zeroes nothing and holds about
+    0.11 ms is named, and is no matter of memory: in the boot
+    with the IOMMU on it is `DmaDomain.Attach` (header 0x10b00),
+    486,552 counts without the option and 495,704 with it; in
+    every other boot the longest such entry is 104 to 220
+    thousand. Attach writes the device's table entry and waits
+    for the unit to have taken its commands, and under an
+    emulator each of those register accesses leaves the guest;
+    how many it makes, and so how much of the time is the
+    emulator's, is not counted yet (owed, Low). The line's
+    "trap" is the register a trap's number would be in: for an
+    entry by a fault or an interrupt it is whatever the program
+    had there (0x5d519b99 in one boot). The reviewer's Low,
+    built: the two lines say how the entry came, a trap with its
+    number and header, a fault of the program's or an interrupt
+    with its vector. Its note on Attach: when the accesses are
+    counted, split them from the wait for the unit's completion;
+    if the wait is what holds the lock it will on a real machine
+    too, and the question is then whether Attach can post its
+    commands under the lock and wait without it, as records do.
+    A design note when it comes to that; owed.)
+    **C-W-2 (Medium, the reviewer's, open): nothing compares what
+    the traps make of a program's words with the model.** The
+    lockstep's operations call the kernel proper; `make`,
+    `invoke`, `invoke_other` and the reading of arguments
+    (`columen/kernel/src/call.rs`) are seen by host tests only,
+    and the plant above passed all 136 lockstep tests. Owed: a
+    walk that makes every method by its trap, with arguments at
+    random and bad slots, kinds and rights among them, and
+    compares each answer with the model's; an extension of the
+    walk that already goes through `Enters` where there is one.
+    The plant must then be found by it.
+    **First part built (2026-12-27, not reviewed).** In the walks
+    whose calls are made as traps, eleven methods now go by the
+    `Call` trap on their capability with the method as the label
+    and their slots as addresses in the words (`method_trap` in
+    the lockstep): `Frame.Unmap` and `Seal`, `PageTable.Unmap`,
+    `Thread.Resume`, `Suspend`, `SetSpace`, `SetIpcBuffer`,
+    `BindSchedContext`, `SetReserve` and `SetRoot`,
+    `SchedContext.Unbind`. One goes by trap where the thread has
+    an address for every slot by which the model lets it reach
+    the slot as the method's row says (its root CNode, or one
+    CNode capability there), and the capability is of the
+    method's kind; a few hundred a walk do, and one walk asserts
+    five of them by number. Planted: `Resume` made as `Suspend`,
+    and `BindSchedContext` with its two slots changed over; each
+    is found by eight walks, and neither by any test of the
+    lockstep before. What the walk found of the harness, not of
+    the kernel: a trap that waits looks once before it lets the
+    lock go, and a look answers the other cores first, so the
+    model is given the core's serve right after such a call
+    (asserted to happen). **Still owed:** the CNode's methods
+    (made on a CNode capability with indices, `Revoke` among them,
+    which the first plant needs), `Retype`, `Map` and the methods
+    with numbers; `SetRoot`, whose walk never asks for the trap
+    code's own count of steps; and a right that is missing, which
+    no walk world has (every capability there carries all).
+    **Second part built (2026-12-27, not reviewed): traps wrong on
+    purpose.** In the same walks, before about three calls in
+    ten, the thread that is to call first makes a `Call` trap
+    with any address, a label (mostly a method of the kind of
+    object found there, else any method or any number), a count
+    of words (mostly the one the method takes) and any words
+    (`probe` in the lockstep, drawing from a generator of its
+    own). What it must be refused for is worked out from the
+    model's lookup and the ABI's table of arguments in the order
+    of the kernel's specification §6.1.2, and compared with the
+    trap's status; one with nothing wrong is not made. It goes
+    as a step of the walk (the model is given a call that is
+    refused), so the core's timer and a thread stopped before
+    its trap are the model's too, and the whole state is
+    compared after it. One walk makes about 320 of them and
+    asserts three errors by name: a lookup that fails
+    (`WrongKind`), `BadMethod` and `BadArgument`. Planted: the
+    kind of the object checked after the message is read (found
+    by seven walks), and capabilities in a method's message no
+    longer refused (found by one). Not reached by these worlds:
+    an empty slot (none is empty there), `Unsupported`, and a
+    right missing. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
@@ -5728,8 +5860,45 @@ Review of 2de36fe (no High). Asked for and built:
     software machine 353 to 445; no number from a processor
     itself yet.) Under a hypervisor nothing but the guest's own
     ring 0 writes that register, so the look buys little there
-    and costs most; whether to leave it out where the processor
-    says it is hosted is put to the reviewer, not changed.
+    and costs most. The reviewer's answer, built (not
+    reviewed): where the processor says it is hosted the
+    register is not watched, and the boot says "not watched
+    for: hosted"; the two images that set the counter forward
+    watch all the same, so the smoke run still shows the core's
+    own stop on both machines, and they carry the line with the
+    cost. C-T-17 stays closed. Under Vaahana with KVM at
+    da78119a: 251 of 251 three times, the boot saying "not
+    watched for: hosted", the forward images stopping with a
+    look at 7,964 to 8,140 counts. The reviewer accepted it
+    (af0725b8) and closed C-K-3, with two Lows, both built (not
+    reviewed): a doctest on `Platform::set_msr_if_taken` that
+    must fail to compile shows that the number of the entry of
+    `SYSCALL` is no argument for it (beside one that compiles
+    with a name of the list); and the kernel image does not
+    compile unless the test register is in the list exactly
+    when the image is a test image
+    (`columen_hal::features::REFUSABLE_TEST`), and a kernel that
+    has it says "TEST this kernel may write a register no
+    processor has" when it boots, which the smoke run asserts
+    and which the gate for the first image that is no test
+    image is to find absent.
+    **C-K-3 (Low, the reviewer's; built, not reviewed).** The
+    write that is gone on from took any register's number and
+    any value: a wrong number in a later change (the entry of
+    `SYSCALL`, EFER) would have been a quiet way into the
+    kernel's own entries. It takes one of a closed list now
+    (`columen_hal::features::Refusable`: the fences' setting,
+    and for a test image a register no processor has, which is
+    there only with the feature test images build with); a write
+    of any other register through it does not compile. The read
+    still takes a number: a read changes nothing. The reviewer's
+    two other points: only vector 13 at exactly those two
+    addresses is gone on from (the host test tries every other
+    vector there, and an interrupt nothing holds back that lands
+    there goes its usual way); and a hypervisor that answers for
+    the register no processor has is said by the test line
+    ("not refused") and fails nothing, since that refusal is no
+    rule of the architecture.
     The exchanges are adaptive (the reviewer's answer to my
     question): they go on until they place the difference within
     half the bound or show a step past it, 64 at most, and the

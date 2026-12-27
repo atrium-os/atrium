@@ -795,23 +795,95 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   the memory limit when it makes the jail. At 100 the spawn check's program is refused
   memory at 208 MiB (`ERROR_NOT_ENOUGH_MEMORY`) and exits by itself; the check sets the
   value for its run and fails without it.
-  It is a mechanism that is off until a machine's policy sets it. Open before any machine
-  does (code review, 2026-12-27), none of it tested yet:
-  1. What `swapuse` counts: the swap reservation of private and anonymous memory and of
-     shared memory objects, charged to the jail of the credential that made them. It does
-     not count dirty pages of file-backed shared mappings, pipe and socket buffers or
-     kernel memory. Whether pages of a tmpfs or memory disk an app jail can reach are
-     charged has to be checked: if not, that is a way round the limit.
-  2. Fork reserves the parent's private writable memory a second time, so a program with
-     a large heap can be refused at fork well below its real use. The Windows engine's
-     way of starting a program, and one native app that forks, need a run.
-  3. A native Rust program aborts when an allocation fails (SIGABRT, not a clean error).
-     One worker started with a memory limit and one background app need a run with the
-     rule on so the failure is a known one.
-  4. The commit limit is fixed at the jail's permanent memory limit. When memfed lowers
-     `memoryuse` far below it, the old behaviour (ended up to a second late) is back for
-     that jail: the commit limit is an upper cap only, unless it is made to follow.
-  5. A jaild restart with live jails must neither duplicate nor lose the rule.
+  It is a mechanism that is off until a machine's policy sets it. What code review asked
+  to know first, as tested on 2026-12-27 in the cloud amd64 guest
+  (`scripts/commit-limit-vm-check.sh`, 9 checks, asks the kernel directly with a jail made
+  by hand; the rest by running existing checks with the value set to 100):
+  1. What `swapuse` counts. Heap and shared memory objects: counted, and refused at the
+     limit. Pages of a file on a tmpfs: **not counted** (512 MiB written under a 256 MiB
+     limit). An app jail's `/atrium` is a tmpfs, root-owned; that an app cannot write
+     there was read from the code, not tried. A service's tmpfs volume has its own size
+     cap. So a writable tmpfs is memory outside the limit, bounded by the mount's size.
+  2. Fork needs the parent's private memory a second time: a native program holding
+     96 MiB of heap (170 MiB reserved) is refused `fork` under 256 MiB and given it under
+     512. `posix_spawn` is not affected, and that is how the Windows engine starts
+     programs (the 7-Zip File Manager check, which starts `7zG.exe`, passes with the rule).
+  3. A native Rust program reserves more than it touches: 64 MiB of heap in use read as
+     129 MiB of `swapuse` (about 23 MiB of that before it allocates anything), so at 100
+     the probe was refused at 160 MiB of a 256 MiB limit. Refused, it aborts (signal 6,
+     "memory allocation of N bytes failed") unless it asks with `try_reserve`. The image
+     decoder's workers (256 MiB) pass their check, 16 of 16, at 100. The background-app
+     check could not run in this guest (its `_ostiarius` uid is taken by another
+     account), so no background app has run with the rule.
+  4. The commit limit is fixed at the jail's permanent memory limit and does not follow
+     when memfed lowers `memoryuse` (SetRctl only matches `memoryuse`; unit test). It is
+     an upper cap: below it, a jail whose `memoryuse` was lowered is still ended late.
+  5. jaild restarted while a limited jail was alive: the jail kept running with the same
+     three rules (`memoryuse`, `swapuse`, `maxproc`), none doubled, none lost.
+  What follows: 100 fits the Windows lane (about 45 MiB reserved per process before use)
+  but is tight for native programs, and any program that forks with a large heap needs
+  twice its size, so one percentage for every class is a blunt tool. Built the same day
+  (Shankar: per-class value): `[class_commit_percent]` in `etc/jaild.policy.toml` gives a
+  system call class its own share, and ships with `windows = 100` and
+  `windows-spawn = 100`. It says how much, not whether: only a machine whose
+  `[resource_control]` sets `commit_percent` gives any jail a commit limit. A class row
+  can only lower the share: the smaller of it and the machine's value applies, because a
+  manifest can name some classes (`windows` is one) without consent and must not gain
+  commit that way. A class with no row, and a jail made with no system call class at
+  all, takes the machine's value. A row whose name is no sysfil profile stops the policy
+  from loading. With the machine at 200 in the cloud guest, the
+  spawn check's jails got `swapuse:deny` equal to their limit (the 256 MiB program is
+  refused at 208 MiB) and an image decoder worker's 256 MiB jail got 512 MiB. No machine
+  sets `commit_percent` yet. Under KVM on girivs-ubuntu the same day (main 67f1d79c,
+  kernel.atrium f5c60bc84, 4 vCPU, 4 GiB, machine at 200): spawn check 20 of 20, the
+  256 MiB program refused at 208 MiB in 0.1 s in 4 of 4 launches (it took all 1024 MiB
+  there without the rule); `scripts/commit-limit-vm-check.sh` 9 of 9;
+  `scripts/vm-background-check.sh` 33 of 33 with its 96 MiB jails at `swapuse:deny=192M`.
+  An app cannot fill its `/atrium` tmpfs to dodge the count: the mount is 1 MiB,
+  root-owned 0755, and a create as the app's uid inside the jail fails with EACCES.
+  One fault showed there and in the cloud guest: a refused program did not leave by its
+  own `ExitProcess` code. The program and the runtime draw on one budget, and a program
+  refused at the very end of it left the runtime nothing: after a `VirtualAlloc` refusal
+  four launches of five died on a jemalloc assertion (`Failed assertion: "ret"`; this
+  16.0-CURRENT libc has jemalloc's assertions on, a production libc would return NULL and
+  Rust would abort on the allocation error all the same), and after a `HeapAlloc` refusal
+  every launch ended with the loader's `Out of memory`. Fixed in the engine (Vaahana PR
+  176, `rt/win/host.rs`): on FreeBSD the runtime holds 16 MiB back, the program gets
+  writable memory only while that spare is held, a refusal hands it to the runtime, and
+  the program's next request takes it back or is refused too. The shims' `malloc` for the
+  program asks the same gate. So a Windows process is refused 16 MiB short of its commit
+  limit. The size is measured: after the handover the runtime maps 7.3 to 11.3 MiB on the
+  way out (the loader's allocator, a thread stack, allocator extents for threads that
+  allocate for the first time). The spawn check's checks 21 and 22 launch a program
+  refused through `VirtualAlloc` and one refused through `HeapAlloc` five times each and
+  want the program's own exit code every time; on the engine before the fix both fail.
+  Two things about the kernel came out of it, both true for every app under the rule:
+  - An anonymous `mmap` refused by `swapuse:deny` fails with EINVAL, not ENOMEM.
+  - **Freeing the low part of a run of adjacent anonymous mappings gives nothing back to
+    the limit.** In a jail at `swapuse:deny=256M`, a program mapped 1 MiB blocks until
+    refused (233), unmapped the 100 lowest and could then map none; unmapping the highest
+    16 gave 16 back, and a mapping the kernel had not merged with its neighbours
+    (`MAP_NOCORE`) gave all of itself back (which is how the spare is mapped). So a
+    long-running program that frees memory out of order loses budget for good until the
+    whole run goes. This has to be understood in the kernel, or fixed there, before
+    `commit_percent` is set on any machine (probe: `scripts/commit-limit/unmap-credit.c`;
+    not yet a gate).
+    Cause, from `vm_map_entry_delete` (`sys/vm/vm_map.c`, stock FreeBSD): adjacent
+    anonymous mappings coalesce into one object that carries the swap charge, and the
+    charge is given back only when the object's tail is unmapped or the object dies.
+    A candidate kernel patch: for an object with one mapping, credit any removed range.
+    Not started (Shankar's call).
+  - **Freed heap is never given back either** (cloud guest, 2026-12-27,
+    `scripts/commit-limit/heap-credit.c` in a jail at `swapuse:deny=256M`): a native
+    program grew its heap to 150 MiB with `malloc`, freed all of it, and 15 s later the
+    jail's `swapuse` had not moved (195 MiB) and 150 MiB asked of the kernel directly
+    was refused; the heap itself could be grown again. The same with
+    `MALLOC_CONF=retain:false`, with decay times of 0, and with both (179 to 195 MiB
+    throughout). So under this rule `swapuse` bounds the most a program has ever
+    reserved, not what it uses now. With the allocator giving memory back by `munmap`
+    (`retain:false`) the unmap gap above still keeps the charge, so whether the kernel
+    patch plus that setting would be enough can only be tested with the patch; with the
+    default allocator the patch alone is not enough.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:

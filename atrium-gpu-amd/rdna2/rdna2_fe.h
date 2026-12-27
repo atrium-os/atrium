@@ -67,7 +67,7 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 
 /* gfx: the graphics queue (one per device, EBUSY while taken). */
 /*
- * blame, uid: the jail and person a reset this queue causes is charged to
+ * blame, uid: the jail and uid a reset this queue causes is charged to
  * (0 and 0xffffffff: none, a kernel or client-node queue).
  */
 /*
@@ -92,7 +92,7 @@ int	rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va,
 	    u_int dw, u_int vmid, uint32_t *seq);
 int	rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq);
 int	rdna2_fe_q_reset(struct rdna2_softc *sc, void *q);
-uint32_t rdna2_fe_q_rptr(void *q);
+uint32_t rdna2_fe_q_rptr(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
 
 /*

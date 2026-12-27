@@ -3411,6 +3411,12 @@ image and not assumed. It is now.
 
   The ordinary image: 5352, 1104, 6456. Measured in the smoke boot: see
   the `TEST the call stack was used` line, compared as before.
+  (The table is of the day it was written. At 2026-12-27: 6,568 for an
+  entry from a program in the test image and 6,280 in the ordinary one,
+  after the traps that carry a message and the methods that take no
+  capability away were made functions of their own; with
+  `COLUMEN_FRAMES_PATH=1` the check prints the deepest path from each
+  entry.)
 
 ### 10n. As built (H3 step (e): the window on the firmware's tables, 2026-12-22)
 
@@ -4858,7 +4864,10 @@ Kernel spec §4.3a, core spec §4j.
   (`Machine::counter_stands`). A write of the counter or of the register
   changes it; the kernel is then told no time, and the machine stops, said
   by that core, before a wait can end early. No tick is needed for it
-  (kernel spec §8). The boot says whether the register is watched. Not
+  (kernel spec §8). Not under a hypervisor: there only the guest's own
+  kernel writes the register and a read of it leaves the guest (1.8 µs an
+  entry under KVM), so a hosted kernel does not watch. The boot says
+  whether the register is watched, and why not. Not
   seen this way: a hypervisor that moves a virtual processor's counter, a
   processor without the register, a counter that drifts; the stop above
   stays for those. Smoke images `--smoke-forward` and

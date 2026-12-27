@@ -1,0 +1,10 @@
+# The commit-limit check's probe (scripts/commit-limit-vm-check.sh): takes memory in the
+# ways an app can, so the check can see which ways a jail's swapuse limit counts.
+[package]
+name = "commit-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+panic = "abort"

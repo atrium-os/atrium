@@ -503,7 +503,37 @@ fn retype<M: Mem>(
 
 /// Make the call of `method` on the capability in `on`, which is of
 /// the method's kind and was named by `at`, with its message.
+///
+/// The calls that take capabilities away go deepest in the kernel
+/// proper, and are made from here with nothing else on the stack:
+/// every other method is made by a function of its own, whose frame
+/// is then no part of theirs (design H3-1).
 fn invoke<M: Mem, H: Hardware>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    root: Header,
+    (on, at): (SlotName, SlotAddr),
+    method: Method,
+    m: &Message,
+    (stands, word): (impl FnOnce(&mut H, u16) -> bool, &mut Option<u64>),
+) -> Result<Progress, Stop> {
+    match method {
+        Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
+        Method::ThreadSetSpace => k
+            .set_space(on, m.slot(k, root, 0)?)
+            .map(|()| Progress::Done),
+        Method::ThreadSetIpcBuffer => k
+            .set_buffer(on, m.slot(k, root, 0)?)
+            .map(|()| Progress::Done),
+        Method::CNodeDelete => k.delete_at(root, m.index(0, Reach::Remove, at)?, STEPS),
+        Method::CNodeRevoke => k.revoke_at(root, m.index(0, Reach::Revoke, at)?, STEPS),
+        _ => invoke_other(k, hw, root, (on, at), method, m, (stands, word)),
+    }
+}
+
+/// The methods [`invoke`] does not make itself.
+#[inline(never)]
+fn invoke_other<M: Mem, H: Hardware>(
     k: &mut Kernel<M>,
     hw: &mut H,
     root: Header,
@@ -540,8 +570,6 @@ fn invoke<M: Mem, H: Hardware>(
             let table = m.slot(k, root, 0)?;
             k.map_table(table, on, m.value(1)?, m.small(2)?).map(done)
         }
-        Method::ThreadSetSpace => k.set_space(on, m.slot(k, root, 0)?).map(done),
-        Method::ThreadSetIpcBuffer => k.set_buffer(on, m.slot(k, root, 0)?).map(done),
         // The registers are in the caller's message buffer, read
         // once or written once the call has passed; a caller with no
         // buffer makes neither call.
@@ -576,7 +604,6 @@ fn invoke<M: Mem, H: Hardware>(
             };
             k.bind_notification(on, at).map(done)
         }
-        Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadSetReserve => k.set_reserve(on, Some(m.slot(k, root, 0)?)).map(done),
         Method::ThreadResume => k.resume(on).map(done),
@@ -616,8 +643,6 @@ fn invoke<M: Mem, H: Hardware>(
         Method::CNodeMove => k
             .move_at(root, m.addr(0, Reach::Take)?, m.index(1, Reach::Place, at)?)
             .map(done),
-        Method::CNodeDelete => k.delete_at(root, m.index(0, Reach::Remove, at)?, STEPS),
-        Method::CNodeRevoke => k.revoke_at(root, m.index(0, Reach::Revoke, at)?, STEPS),
         Method::ExecGrantBind => k
             .bind_grant(on, m.slot(k, root, 0)?, m.slot(k, root, 1)?)
             .map(done),
@@ -682,6 +707,14 @@ fn invoke<M: Mem, H: Hardware>(
             *word = Some(k.reply_lost(on)?);
             Ok(Progress::Done)
         }
+        // Made by `invoke` itself and never handed on to here: a
+        // slip in that is the kernel's own, and stops it, where a
+        // refusal could pass for one the caller had earned.
+        Method::ThreadSetRoot
+        | Method::ThreadSetSpace
+        | Method::ThreadSetIpcBuffer
+        | Method::CNodeDelete
+        | Method::CNodeRevoke => Err(Stop::Fault(Fault::BadAddress(at.raw()))),
         // A row in the table and no call here.
         _ => Err(MISREAD),
     }
@@ -793,6 +826,152 @@ fn sent_by<M: Mem>(
 /// The two lowest bits of the address word of `Frame.Map`: the access.
 const ACCESS_BITS: u64 = 3;
 
+/// A call on an endpoint: the message goes to a receiver or the
+/// thread joins the queue, and either way it waits for its answer,
+/// until the count in the timeout register at the latest (kernel
+/// spec §6.1, §8.1).
+///
+/// The traps that carry a message are functions of their own, never
+/// built into [`make`]: what they keep of a message is then no part
+/// of the stack of a call on another object, which is the deepest
+/// the kernel goes (design H3-1).
+#[inline(never)]
+fn call<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    r: &Registers,
+    thread: Header,
+    info: MessageInfo,
+) -> Result<Progress, Stop> {
+    let message = carried(info, r);
+    let via = SlotAddr::from_raw(register(r, CAPABILITY));
+    let (items, sent) = given(k, thread, info)?;
+    let (slots, named, accept) = taken(k, thread)?;
+    k.call_until(
+        thread,
+        via,
+        items.get(..sent).ok_or(MISREAD)?,
+        (slots.get(..named).ok_or(MISREAD)?, accept),
+        hw.steps(),
+        (register(r, TIMEOUT), Some(message)),
+    )
+}
+
+/// `Send`: only to a receiver that waits; the sender goes on.
+#[inline(never)]
+fn send<M: Mem, H: Enters>(k: &mut Kernel<M>, hw: &mut H, r: &Registers) -> Result<Progress, Stop> {
+    let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+    let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
+    let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
+    let message = carried(info, r);
+    let via = k.resolve(
+        root,
+        SlotAddr::from_raw(register(r, CAPABILITY)),
+        Reach::Use,
+    )?;
+    let (items, sent) = sent_by(k, thread, root, info)?;
+    let items = items.get(..sent).ok_or(MISREAD)?;
+    k.send_now(via, items, hw.steps(), (Some(message), Some(thread)))
+}
+
+/// `Recv`: a message that waits is taken now; otherwise the thread
+/// waits for one, as the timeout register says. The answer, the
+/// badge and the message's words are written when the thread is next
+/// on a core.
+#[inline(never)]
+fn recv<M: Mem, H: Enters>(k: &mut Kernel<M>, hw: &mut H, r: &Registers) -> Result<Progress, Stop> {
+    let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+    let at = SlotAddr::from_raw(register(r, CAPABILITY));
+    let reply = SlotAddr::from_raw(register(r, SECOND));
+    let (slots, named, accept) = taken(k, thread)?;
+    k.recv_until(
+        thread,
+        (at, reply),
+        (slots.get(..named).ok_or(MISREAD)?, accept),
+        hw.steps(),
+        register(r, TIMEOUT),
+    )
+}
+
+/// `ReplyRecv`: the answer through the Reply capability, then a
+/// receive at the endpoint with the same Reply object. An error of
+/// the first half has changed nothing, and but for `ReplyUsed` ends
+/// the trap. After an answer that went, it is out whatever the
+/// second half comes to, and the status says so
+/// ([`columen_abi::REPLIED`]).
+#[inline(never)]
+fn reply_recv<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    r: &Registers,
+    (replied, kept): (&mut bool, &mut bool),
+    late: &mut Option<Error>,
+) -> Result<Progress, Stop> {
+    let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+    let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
+    let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
+    let message = carried(info, r);
+    let by = SlotAddr::from_raw(register(r, CAPABILITY));
+    let at = SlotAddr::from_raw(register(r, SECOND));
+    let reply = k.resolve(root, by, Reach::Use)?;
+    // Everything the buffer says is read before the answer
+    // goes: what the receive half is made with is what the
+    // thread had written when it made the trap.
+    let (items, sent) = sent_by(k, thread, root, info)?;
+    let (slots, named, accept) = taken(k, thread)?;
+    let items = items.get(..sent).ok_or(MISREAD)?;
+    // An answer that finds nobody (the caller's call ended
+    // first) is the old caller's matter, not this thread's:
+    // the receive is made all the same, so a server whose
+    // request died does not have to notice (C-L-6). Any
+    // other error is the thread's own and refuses the whole.
+    match k.reply(reply, items, Some(message), Some(thread)) {
+        Ok(columen_core::Answered::Whole) => *replied = true,
+        // The caller could not take the answer as sent and
+        // was let go with the reason: what the answer named
+        // is the server's still. The receive is made all the
+        // same (a server on its caller's time has none now
+        // and must wait, C-L-6), and the server is told with
+        // how that receive ends (C-IPC-4, C-IPC-5).
+        Ok(columen_core::Answered::WithoutCapabilities) => {
+            *replied = true;
+            *kept = true;
+            k.say_kept(thread, true)?;
+        }
+        Err(Stop::Refused(Error::ReplyUsed)) => {}
+        Err(e) => return Err(e),
+    }
+    let received = k.recv_until(
+        thread,
+        (at, by),
+        (slots.get(..named).ok_or(MISREAD)?, accept),
+        hw.steps(),
+        register(r, TIMEOUT),
+    );
+    // A receive refused after an answer that went does not
+    // refuse the call: the answer may have taken lent time
+    // from a thread that another core runs, and only after
+    // a call that was made are the other cores told to stop
+    // what they can no longer run. The status still says
+    // what the receive was refused for (C-L-10).
+    // A receive that got as far as an answer or a wait says
+    // what was kept with that answer; any other end says it
+    // in this trap's status.
+    if *kept {
+        match received {
+            Ok(Progress::Done) => *kept = false,
+            _ => k.say_kept(thread, false)?,
+        }
+    }
+    match received {
+        Err(Stop::Refused(e)) if *replied => {
+            *late = Some(e);
+            Ok(Progress::Done)
+        }
+        other => other,
+    }
+}
+
 /// What a call that was judged one is, made on the kernel: the trap
 /// number, the capability and the message header are read from the
 /// registers once, here.
@@ -838,23 +1017,8 @@ fn make<M: Mem, H: Enters>(
             )?;
             let at = k.slot(name)?;
             let cap = k.cap(at)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
-            // On an endpoint: the message goes to a receiver or the
-            // thread joins the queue, and either way it waits for
-            // its answer, until the count in the timeout register
-            // at the latest (kernel spec §6.1, §8.1).
             if cap.kind == ObjectType::Endpoint {
-                let message = carried(info, r);
-                let via = SlotAddr::from_raw(register(r, CAPABILITY));
-                let (items, sent) = given(k, thread, info)?;
-                let (slots, named, accept) = taken(k, thread)?;
-                return k.call_until(
-                    thread,
-                    via,
-                    items.get(..sent).ok_or(MISREAD)?,
-                    (slots.get(..named).ok_or(MISREAD)?, accept),
-                    hw.steps(),
-                    (register(r, TIMEOUT), Some(message)),
-                );
+                return call(k, hw, r, thread, info);
             }
             let method = Method::from_raw(info.label())
                 .filter(|m| m.object() == cap.kind)
@@ -892,109 +1056,9 @@ fn make<M: Mem, H: Enters>(
             k.wait_until(thread, at, register(r, TIMEOUT))
                 .map(|_| Progress::Done)
         }
-        // Only to a receiver that waits; the sender goes on.
-        Trap::Send => {
-            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
-            let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
-            let message = carried(info, r);
-            let via = k.resolve(
-                root,
-                SlotAddr::from_raw(register(r, CAPABILITY)),
-                Reach::Use,
-            )?;
-            let (items, sent) = sent_by(k, thread, root, info)?;
-            let items = items.get(..sent).ok_or(MISREAD)?;
-            k.send_now(via, items, hw.steps(), (Some(message), Some(thread)))
-        }
-        // A message that waits is taken now; otherwise the thread
-        // waits for one, as the timeout register says. The answer,
-        // the badge and the message's words are written when the
-        // thread is next on a core.
-        Trap::Recv => {
-            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let at = SlotAddr::from_raw(register(r, CAPABILITY));
-            let reply = SlotAddr::from_raw(register(r, SECOND));
-            let (slots, named, accept) = taken(k, thread)?;
-            k.recv_until(
-                thread,
-                (at, reply),
-                (slots.get(..named).ok_or(MISREAD)?, accept),
-                hw.steps(),
-                register(r, TIMEOUT),
-            )
-        }
-        // The answer through the Reply capability, then a receive at
-        // the endpoint with the same Reply object. An error of the
-        // first half has changed nothing, and but for `ReplyUsed`
-        // ends the trap. After an answer that went, it is out
-        // whatever the second half comes to, and the status says so
-        // ([`columen_abi::REPLIED`]).
-        Trap::ReplyRecv => {
-            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
-            let root = k.thread_root(thread)?.ok_or(Error::NotConfigured)?;
-            let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
-            let message = carried(info, r);
-            let by = SlotAddr::from_raw(register(r, CAPABILITY));
-            let at = SlotAddr::from_raw(register(r, SECOND));
-            let reply = k.resolve(root, by, Reach::Use)?;
-            // Everything the buffer says is read before the answer
-            // goes: what the receive half is made with is what the
-            // thread had written when it made the trap.
-            let (items, sent) = sent_by(k, thread, root, info)?;
-            let (slots, named, accept) = taken(k, thread)?;
-            let items = items.get(..sent).ok_or(MISREAD)?;
-            // An answer that finds nobody (the caller's call ended
-            // first) is the old caller's matter, not this thread's:
-            // the receive is made all the same, so a server whose
-            // request died does not have to notice (C-L-6). Any
-            // other error is the thread's own and refuses the whole.
-            match k.reply(reply, items, Some(message), Some(thread)) {
-                Ok(columen_core::Answered::Whole) => *replied = true,
-                // The caller could not take the answer as sent and
-                // was let go with the reason: what the answer named
-                // is the server's still. The receive is made all the
-                // same (a server on its caller's time has none now
-                // and must wait, C-L-6), and the server is told with
-                // how that receive ends (C-IPC-4, C-IPC-5).
-                Ok(columen_core::Answered::WithoutCapabilities) => {
-                    *replied = true;
-                    *kept = true;
-                    k.say_kept(thread, true)?;
-                }
-                Err(Stop::Refused(Error::ReplyUsed)) => {}
-                Err(e) => return Err(e),
-            }
-            let received = k.recv_until(
-                thread,
-                (at, by),
-                (slots.get(..named).ok_or(MISREAD)?, accept),
-                hw.steps(),
-                register(r, TIMEOUT),
-            );
-            // A receive refused after an answer that went does not
-            // refuse the call: the answer may have taken lent time
-            // from a thread that another core runs, and only after
-            // a call that was made are the other cores told to stop
-            // what they can no longer run. The status still says
-            // what the receive was refused for (C-L-10).
-            // A receive that got as far as an answer or a wait says
-            // what was kept with that answer; any other end says it
-            // in this trap's status.
-            if *kept {
-                match received {
-                    Ok(Progress::Done) => *kept = false,
-                    _ => k.say_kept(thread, false)?,
-                }
-            }
-            match received {
-                Err(Stop::Refused(e)) if *replied => {
-                    *late = Some(e);
-                    Ok(Progress::Done)
-                }
-                other => other,
-            }
-        }
+        Trap::Send => send(k, hw, r),
+        Trap::Recv => recv(k, hw, r),
+        Trap::ReplyRecv => reply_recv(k, hw, r, (replied, kept), late),
     }
 }
 

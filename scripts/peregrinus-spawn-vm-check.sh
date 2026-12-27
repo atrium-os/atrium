@@ -20,7 +20,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 20
+gate_begin peregrinus-spawn 22
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -41,6 +41,7 @@ wait:512:run winspawn.exe sleep 15000
 many:4096:many 200
 leave:512:leave 2000
 hog:256:hog 1024
+heap:256:heap 1024
 big:8192:echo
 plain:-:run winspawn.exe sleep 10"
 
@@ -107,9 +108,11 @@ tar -C "$S" -czf "$W/stage.tgz" .
   # target's own answer); this guest's does, for the run.
   cp jaild.policy.toml /etc/atrium/jaild.policy.toml
   grep -q '^allow_rctl' /etc/atrium/jaild.policy.toml || printf '\n[resource_control]\nallow_rctl = true\n' >> /etc/atrium/jaild.policy.toml
-  # The commit limit is the memory limit (jaild adds swapuse:deny beside memoryuse:sigkill).
-  grep -q '^commit_percent' /etc/atrium/jaild.policy.toml || awk '{print} /^allow_rctl/{print \"commit_percent = 100\"}' /etc/atrium/jaild.policy.toml > jp.new && cp jp.new /etc/atrium/jaild.policy.toml
-  grep -c '^commit_percent = 100' /etc/atrium/jaild.policy.toml > commit.set
+  # The machine turns commit limits on at 200 (jaild adds swapuse:deny beside memoryuse:sigkill);
+  # the Windows classes' own share in [class_commit_percent] is 100, and that is what the
+  # hog check below sees. This file was just copied from the tree, so it has no value yet.
+  awk '{print} /^allow_rctl/{print \"commit_percent = 200\"}' /etc/atrium/jaild.policy.toml > jp.new && cp jp.new /etc/atrium/jaild.policy.toml
+  grep -c '^commit_percent = 200' /etc/atrium/jaild.policy.toml > commit.set
   service atrium-jaild restart >/dev/null 2>&1; sleep 3
   pgrep -x portcullisd >/dev/null || { mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock
       daemon -f -o $P/portcullisd.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4; }
@@ -150,8 +153,8 @@ install() {
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$IDP$1\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$IDP$1\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
 }
-for n in raw line home sleep wait many leave hog big plain; do install $n; done
-check "all ten installed by the package daemon" 10 "$(grep -c '"answer":"done"' "$W/install.log")"
+for n in raw line home sleep wait many leave hog heap big plain; do install $n; done
+check "all eleven installed by the package daemon" 11 "$(grep -c '"answer":"done"' "$W/install.log")"
 M=$(got "cat $P/app-raw/atrium.toml"); MP=$(got "cat $P/app-plain/atrium.toml")
 check "the manifest asks for the windows-spawn class with a memory limit; the plain one for windows with none" "1 1 1 0" \
     "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "512M"') $(has "$MP" '^syscalls = "windows"$') $(has "$MP" 'resources')"
@@ -173,7 +176,7 @@ R=$(got "mv /etc/atrium/developer-mode /etc/atrium/developer-mode.pgsp 2>/dev/nu
   mv /etc/atrium/developer-mode.pgsp /etc/atrium/developer-mode 2>/dev/null; id -u pgperson | sed 's/^/uid=/'")
 check "a person who is not root cannot skip the question with --no-prompt: refused by the daemon, nothing runs" "1 1 0 0 0" \
     "$(has "$R" '^uid=1977$') $(has "$R" 'no-prompt needs developer mode') $(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:')"
-for n in raw line home sleep wait many leave hog big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
+for n in raw line home sleep wait many leave hog heap big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
 
 R=$(launch raw)
 check "a started program runs, and its own system call instruction is trapped there too" "1 1 1 1" \
@@ -263,6 +266,22 @@ echo "    refused at: ${HN:-never} MiB; jaild logged both rules for the jail: ${
 # is then ended somewhere past its limit or not at all.
 check "a program that asks for 1 GiB under a 256 MiB limit is refused memory at the limit, not ended later" "1 1 1 1 0 0 1" \
     "$(got "cat $P/commit.set") $([ "${HRULE:-0}" -ge 1 ] && echo 1 || echo 0) $([ "${HN:-9999}" -le 256 ] && echo 1 || echo 0) $([ "${HT:-9999}" -le 256 ] && echo 1 || echo 0) $(has "$R" '^hog: all of it$') $(has "$R" '^rc=0$') $([ "$RT" -le 10 ] && echo 1 || echo 0)"
+
+# The program and the runtime share the jail's budget. A program refused at the very end
+# of it must still leave by its own ExitProcess(4): without a spare held back for the
+# runtime, most runs died in the allocator instead ("Failed assertion", another exit code).
+"$V" "cd $P; rm -f hogs.out; i=0; while [ \$i -lt 5 ]; do timeout 60 portcullis launch ${IDP}hog >> hogs.out 2>&1 < /dev/null; echo \"rc=\$?\" >> hogs.out; i=\$((i+1)); done" >/dev/null 2>&1
+R=$(got "cat $P/hogs.out")
+echo "    five more launches: $(printf '%s\n' "$R" | grep -c '^rc=4$') left with their own exit code, $(printf '%s\n' "$R" | grep -c 'Failed assertion') died in the allocator"
+check "a refused program still leaves with its own exit code, five launches of five" "5 5 5 0" \
+    "$(printf '%s\n' "$R" | grep -c '^rc=') $(printf '%s\n' "$R" | grep -c '^hog: no memory at [0-9]* MiB, error 8$') $(printf '%s\n' "$R" | grep -c '^rc=4$') $(printf '%s\n' "$R" | grep -c 'Failed assertion')"
+# The same through the process heap (HeapAlloc, what a C runtime's malloc ends in): those
+# blocks come from the runtime's allocator for the program and are held to the spare too.
+"$V" "cd $P; rm -f heaps.out; i=0; while [ \$i -lt 5 ]; do timeout 60 portcullis launch ${IDP}heap >> heaps.out 2>&1 < /dev/null; echo \"rc=\$?\" >> heaps.out; i=\$((i+1)); done" >/dev/null 2>&1
+R=$(got "cat $P/heaps.out")
+echo "    heap, five launches: refused at $(printf '%s\n' "$R" | sed -n 's/^heap: no memory at \([0-9]*\) MiB$/\1/p' | tr '\n' ' ')MiB; $(printf '%s\n' "$R" | grep -c '^rc=5$') left with their own exit code"
+check "a program refused memory from its heap leaves with its own exit code, five launches of five" "5 5 5 0 0" \
+    "$(printf '%s\n' "$R" | grep -c '^rc=') $(printf '%s\n' "$R" | sed -n 's/^heap: no memory at \([0-9]*\) MiB$/\1/p' | awk '$1 <= 256' | grep -c .) $(printf '%s\n' "$R" | grep -c '^rc=5$') $(printf '%s\n' "$R" | grep -c 'Failed assertion') $(printf '%s\n' "$R" | grep -c '^heap: all of it$')"
 
 R=$(launch big)
 check "a manifest that asks for more memory than the policy allows the class is refused, not clamped" "0 0 1" \

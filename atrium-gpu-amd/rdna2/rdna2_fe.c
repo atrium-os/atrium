@@ -716,9 +716,11 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 	else {
 		sc->gq_users++;
 		q->ring = sc->gq_ring;
+		q->ring_gen = sc->gq_gen;
 		q->gfx = true;
 		q->live = true;
 		q->seq = q->ring->seq;	/* nothing of its own yet: done */
+		LIST_INSERT_HEAD(&sc->gq_vqs, q, vq_link);
 	}
 	mtx_unlock(&sc->hq_mtx);
 	return (err);
@@ -732,7 +734,7 @@ static bool
 fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
     u_int ms)
 {
-	return (rdna2_hq_dead(sc, q->ring, seq) ||
+	return (rdna2_hq_dropped(sc, q->ring, seq) ||
 	    rdna2_hq_wait(sc, q->ring, seq, ms) == 0);
 }
 
@@ -746,7 +748,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = q->ring, *gone = NULL;
-	uint32_t seq;
+	uint32_t seq, fence = 0;
+	bool killed = false, owed = false;
 
 	mtx_lock(&sc->hq_mtx);
 	if (!q->live) {
@@ -756,19 +759,31 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	seq = q->seq;
 	mtx_unlock(&sc->hq_mtx);
 	if (r->live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
+		fence = rdna2_hq_landed(r);	/* before the kill */
+		killed = true;
 		rdna2_hq_kill_vmid(sc, q->vmid);
 		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
 			device_printf(sc->dev, "fe: VMID %u closed with work "
 			    "the shared graphics ring will not finish\n",
 			    q->vmid);
-			(void)rdna2_hq_reset(sc, r);
+			owed = rdna2_hq_reset(sc, r) != 0;
 		}
 	}
+	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
+		fence = rdna2_hq_landed(r);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
+	if (killed && !owed)	/* a reset owed is charged by hq_mark_bad */
+		rdna2_kill_note(sc, q);
 	q->live = false;
+	LIST_REMOVE(q, vq_link);
+	/* The last client's stop frees the ring: q answers for itself now. */
+	KASSERT(q->ring_gen == sc->gq_gen, ("rdna2: stop: the shared ring was "
+	    "freed under a live client (%u, now %u)", q->ring_gen, sc->gq_gen));
+	rdna2_hq_end(q, r, killed ? fence : rdna2_hq_landed(r));
 	if (--sc->gq_users == 0) {
 		gone = r;
 		sc->gq_ring = NULL;
+		sc->gq_gen++;		/* the ring is freed below */
 		sc->gq_making = true;	/* a new client waits for the stop */
 	}
 	mtx_unlock(&sc->hq_mtx);
@@ -828,9 +843,9 @@ fe_clean_limited(struct rdna2_softc *sc)
 {
 	u_int i;
 
-	for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-		if (sc->clean_fault_ticks[i] == 0 || ticks -
-		    sc->clean_fault_ticks[i] >= RDNA2_CLEAN_WINDOW_S * hz)
+	for (i = 0; i < nitems(sc->clean_fault_at); i++)
+		if (!RDNA2_RECENT(sbinuptime(), sc->clean_fault_at[i],
+		    RDNA2_CLEAN_WINDOW_S))
 			return (false);
 	return (true);
 }
@@ -954,16 +969,16 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 	if (err == 0) {
 		mtx_lock(&sc->hq_mtx);
 		sc->clean_owed = false;
-		for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-			sc->clean_fault_ticks[i] = 0;
+		for (i = 0; i < nitems(sc->clean_fault_at); i++)
+			sc->clean_fault_at[i] = 0;
 		mtx_unlock(&sc->hq_mtx);
 		return (0);
 	}
 	mtx_lock(&sc->hq_mtx);
 	n = ++sc->clean_faults;
-	for (i = nitems(sc->clean_fault_ticks) - 1; i > 0; i--)
-		sc->clean_fault_ticks[i] = sc->clean_fault_ticks[i - 1];
-	sc->clean_fault_ticks[0] = ticks != 0 ? ticks : 1;
+	for (i = nitems(sc->clean_fault_at) - 1; i > 0; i--)
+		sc->clean_fault_at[i] = sc->clean_fault_at[i - 1];
+	sc->clean_fault_at[0] = sbinuptime();
 	limited = fe_clean_limited(sc);
 	sc->clean_owed = true;
 	sc->clean_reset = true;
@@ -1089,28 +1104,6 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 	free(q, M_RDNA2FE);
 }
 
-/* A virtual queue's submission: on the ring, its fence the queue's seq. */
-static int
-fe_vq_submit(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *ib,
-    u_int n, uint32_t *seq)
-{
-	int err;
-
-	mtx_lock(&sc->hq_mtx);
-	if (!q->live) {
-		mtx_unlock(&sc->hq_mtx);
-		return (EIO);
-	}
-	mtx_unlock(&sc->hq_mtx);
-	if ((err = rdna2_hq_submit_own(sc, q->ring, ib, n, seq, q->blame,
-	    q->blame_uid)) != 0)
-		return (err);
-	mtx_lock(&sc->hq_mtx);
-	q->seq = *seq;
-	mtx_unlock(&sc->hq_mtx);
-	return (0);
-}
-
 /*
  * One IB of `dw` dwords at `va` under `vmid`, then a fence. Before it the
  * kernel's ACQUIRE_MEM drops every cached line, whatever the IB asks for:
@@ -1139,7 +1132,8 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
 	mtx_unlock(&sc->hq_mtx);
 	if (((struct rdna2_hq *)q)->ring != NULL)
-		return (fe_vq_submit(sc, q, ib, n, seq));
+		return (rdna2_hq_submit_own(sc, ((struct rdna2_hq *)q)->ring,
+		    ib, n, seq, q));
 	return (rdna2_hq_submit(sc, q, ib, n, seq));
 }
 
@@ -1151,26 +1145,37 @@ fe_q_reset(struct rdna2_softc *sc, void *q)
 	return (rdna2_hq_reset(sc, q));
 }
 
-/* The queue a fence, rptr or report is read from: a virtual queue's ring. */
+/*
+ * The queue a fence, rptr or report is read from: a virtual queue's ring,
+ * until it is stopped (the ring may be freed then).
+ */
 static struct rdna2_hq *
-fe_q_hw(void *q)
+fe_q_hw(struct rdna2_softc *sc, void *q)
 {
 	struct rdna2_hq *h = q;
 
-	return (h->ring != NULL ? h->ring : h);
+	if (h->ring == NULL || h->ended)
+		return (h);
+	/*
+	 * gq_gen without hq_mtx: it moves only when the last client leaves
+	 * the ring, and h, not stopped, is still a client.
+	 */
+	KASSERT(h->ring_gen == sc->gq_gen, ("rdna2: a graphics queue reads a "
+	    "shared ring that was freed (%u, now %u)", h->ring_gen, sc->gq_gen));
+	return (h->ring);
 }
 
 /* Did the CP stop moving on this queue? (rptr report, dwords) */
 uint32_t
-rdna2_fe_q_rptr(void *q)
+rdna2_fe_q_rptr(struct rdna2_softc *sc, void *q)
 {
-	return (rdna2_hq_rptr(fe_q_hw(q)));
+	return (rdna2_hq_rptr(fe_q_hw(sc, q)));
 }
 
 static void
 fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 {
-	rdna2_hq_report(sc, fe_q_hw(q), why);
+	rdna2_hq_report(sc, fe_q_hw(sc, q), why);
 }
 
 /*
@@ -1652,7 +1657,7 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	bool banned = false;
 
 	FE_GATE(sc);
-	/* A minted client's queue: its app or person banned, or all paused. */
+	/* A minted client's queue: its jail or uid banned, or all paused. */
 	if (h->blame != 0) {
 		mtx_lock(&sc->hq_mtx);
 		banned = rdna2_banned(sc, h->blame, h->blame_uid) ||
@@ -1672,6 +1677,12 @@ rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
 
 	FE_GATE(sc);
 	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
+	/* One that failed owes a GPU reset, which is charged (hq_mark_bad). */
+	if (err == 0) {
+		mtx_lock(&sc->hq_mtx);
+		rdna2_kill_note(sc, q);
+		mtx_unlock(&sc->hq_mtx);
+	}
 	FE_UNGATE(sc);
 	return (err);
 }
@@ -1687,8 +1698,9 @@ rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 
 /*
  * Submission `seq` of a compute queue: RDNA2_FE_CQ_DEAD if a GPU reset
- * dropped it (checked first: later work lands with higher sequences),
- * RDNA2_FE_CQ_DONE once its fence landed, else pending.
+ * dropped it (checked first: later work lands with higher sequences), or
+ * its fence landed but a wave kill for another queue of its VM took work of
+ * it; RDNA2_FE_CQ_DONE once its fence landed, else pending.
  */
 bool
 rdna2_fe_gfx_on(struct rdna2_softc *sc)
@@ -1699,10 +1711,14 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	if (rdna2_hq_dead(sc, fe_q_hw(q), seq))
+	struct rdna2_hq *hw = fe_q_hw(sc, q);
+
+	if (rdna2_hq_dead(sc, hw, seq))
 		return (RDNA2_FE_CQ_DEAD);
-	return (rdna2_hq_done(fe_q_hw(q), seq) ? RDNA2_FE_CQ_DONE :
-	    RDNA2_FE_CQ_PENDING);
+	if (!rdna2_hq_done(hw, seq))
+		return (RDNA2_FE_CQ_PENDING);
+	return (rdna2_hq_killed(sc, q, seq) ? RDNA2_FE_CQ_DEAD :
+	    RDNA2_FE_CQ_DONE);
 }
 
 void *
