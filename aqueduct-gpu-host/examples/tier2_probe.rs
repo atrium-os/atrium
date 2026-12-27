@@ -83,7 +83,7 @@ fn main() -> anyhow::Result<()> {
     let blob = aqueduct_gpu::Tier2ComputeStateBlob {
         local_size_x: 1, local_size_y: 1, local_size_z: 1,
         ssbo_binding_count: 1, workgroup_size: 0,
-        spec_overrides: vec![], uses_barrier: false, robust_buffer_access: false,
+        spec_overrides: vec![], uses_barrier: false,
     };
     let pipeline = c.create_pipeline(PipelineKind::Compute, vec![shader], postcard::to_allocvec(&blob)?)?;
     let buf = c.create_buffer(BufferCreatePayload {
