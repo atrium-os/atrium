@@ -1531,3 +1531,11 @@ terminal = 2
 usb-driver = 2
 windows = 2
 windows-spawn = 2
+
+# [resource_control] is each machine's own (scripts/jaild-policy-merge.sh keeps the live
+# section across a deploy), so it is not set here. Its keys:
+#   allow_reap = true      jaild may signal a jail's processes for the memory governor
+#   allow_rctl = true      jaild may move a jail's memoryuse limit (SetRctl)
+#   commit_percent = 100   a jail made with a memory limit also gets swapuse:deny at this
+#                          share of it (100..=1000): memory is refused at the limit instead
+#                          of the program being killed up to a second after passing it

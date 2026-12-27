@@ -790,7 +790,11 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   1024 MiB and exited normally in 7 of 7 runs of about 0.17 s; the limit only ends a program
   that stays over it for about a second. A `swapuse:deny` rule added by hand denied the
   allocation at once and the Windows program saw an ordinary out-of-memory error. The row
-  in docs/HANDOFF.md has the numbers and the open choice.
+  in docs/HANDOFF.md has the numbers. Built the same day: with `[resource_control]
+  commit_percent` in the machine's jaild policy, jaild adds `swapuse:deny` at that share of
+  the memory limit when it makes the jail. At 100 the spawn check's program is refused
+  memory at 208 MiB (`ERROR_NOT_ENOUGH_MEMORY`) and exits by itself; the check sets the
+  value for its run and fails without it.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:

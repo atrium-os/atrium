@@ -1193,6 +1193,16 @@ fn handle_create(
         if let Some(n) = fork_maxproc {
             rules.push(format!("jail:{}:maxproc:deny={n}", req.name));
         }
+        /* The commit limit, for a jail with a memory limit (not a build
+         * jail: a compiler's limits are Fabrica's own). */
+        if let (None, Some(mb)) = (&build_rctl, l.memoryuse_mb) {
+            let commit = policy.resource_control.commit_limit_mb(mb)
+                .map_err(|detail| JaildError::PolicyViolation { rule: "resource_control.commit_percent", detail })?;
+            if let Some(c) = commit {
+                rules.push(ffi::commit_rule(&req.name, c).map_err(|e| JaildError::PolicyViolation {
+                    rule: "rctl.name", detail: e.to_string() })?);
+            }
+        }
         /* A run that died may have left rules under this name: they would
          * otherwise stack with ours or outlive them. */
         let _ = ffi::remove_jail_rctl(&req.name);

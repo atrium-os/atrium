@@ -107,6 +107,9 @@ tar -C "$S" -czf "$W/stage.tgz" .
   # target's own answer); this guest's does, for the run.
   cp jaild.policy.toml /etc/atrium/jaild.policy.toml
   grep -q '^allow_rctl' /etc/atrium/jaild.policy.toml || printf '\n[resource_control]\nallow_rctl = true\n' >> /etc/atrium/jaild.policy.toml
+  # The commit limit is the memory limit (jaild adds swapuse:deny beside memoryuse:sigkill).
+  grep -q '^commit_percent' /etc/atrium/jaild.policy.toml || awk '{print} /^allow_rctl/{print \"commit_percent = 100\"}' /etc/atrium/jaild.policy.toml > jp.new && cp jp.new /etc/atrium/jaild.policy.toml
+  grep -c '^commit_percent = 100' /etc/atrium/jaild.policy.toml > commit.set
   service atrium-jaild restart >/dev/null 2>&1; sleep 3
   pgrep -x portcullisd >/dev/null || { mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock
       daemon -f -o $P/portcullisd.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4; }
@@ -250,11 +253,16 @@ i=0; while [ $i -lt 90 ] && [ "$(got "grep -c '^rc=' $P/hog.out")" != 1 ]; do sl
 R=$(got "cat $P/hog.out")
 HT=$(printf '%s\n' "$R" | sed -n 's/^hog: touched \([0-9]*\) MiB$/\1/p' | tail -1)
 echo "    last step: ${HT:-none} MiB of 1024 asked, limit 256 (guest answered in ${RT}s meanwhile); $(printf '%s\n' "$R" | grep '^rc=')"
-# The kernel enforces a memory limit by looking about once a second and ending the process
-# that is over: how far past the limit a program gets depends on how fast it touches memory
-# (here, translated, a few hundred MiB). What is checked is that it is ended, not where.
-check "a program that touches 1 GiB under a 256 MiB limit is ended before it gets there" "1 0 0 1" \
-    "$([ "${HT:-0}" -ge 16 ] && [ "${HT:-9999}" -lt 1024 ] && echo 1 || echo 0) $(has "$R" '^hog: all of it$') $(has "$R" '^rc=0$') $([ "$RT" -le 10 ] && echo 1 || echo 0)"
+HN=$(printf '%s\n' "$R" | sed -n 's/^hog: no memory at \([0-9]*\) MiB, error 8$/\1/p' | tail -1)
+HRULE=$(got "grep 'rctl for .*${IDP#org.atrium.peregrinus.}hog' /var/log/atrium/jaild.log | grep 'memoryuse:sigkill=256M' | grep -c 'swapuse:deny=256M'")
+echo "    refused at: ${HN:-never} MiB; jaild logged both rules for the jail: ${HRULE:-0}"
+# memoryuse:sigkill alone does not hold a fast program: the kernel refreshes resident memory
+# about once a second (on real hardware this program took all 1024 MiB in 0.17 s, HANDOFF).
+# The commit limit refuses the allocation itself, and the program sees an ordinary
+# out-of-memory error. Without commit_percent in the policy this check fails: the program
+# is then ended somewhere past its limit or not at all.
+check "a program that asks for 1 GiB under a 256 MiB limit is refused memory at the limit, not ended later" "1 1 1 1 0 0 1" \
+    "$(got "cat $P/commit.set") $([ "${HRULE:-0}" -ge 1 ] && echo 1 || echo 0) $([ "${HN:-9999}" -le 256 ] && echo 1 || echo 0) $([ "${HT:-9999}" -le 256 ] && echo 1 || echo 0) $(has "$R" '^hog: all of it$') $(has "$R" '^rc=0$') $([ "$RT" -le 10 ] && echo 1 || echo 0)"
 
 R=$(launch big)
 check "a manifest that asks for more memory than the policy allows the class is refused, not clamped" "0 0 1" \
