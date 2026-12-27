@@ -295,7 +295,8 @@ struct rdna2_softc {
 	 */
 	struct { int64_t who; sbintime_t at[RDNA2_KILL_FREE]; } kills[64];
 	u_int			hang_kills;	/* counted in all */
-	u_int			fault_left;	/* faults latched after a gfx reset */
+	u_int			fault_left;	/* its own fault latched after a gfx reset */
+	u_int			fault_other;	/* another VMID's, left to fe_task */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
 	uint32_t		charge_uid;	/* the last of either's uid */
@@ -512,6 +513,7 @@ int	rdna2_gfxhub_restore(struct rdna2_softc *sc);
 int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
+#define	GFXHUB_FAULT_VMID(st)	(((st) >> 20) & 0xf)
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
 uint64_t rdna2_hub_ctx_end(struct rdna2_softc *sc, bool gc, u_int vmid);
 int	rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc);
@@ -688,6 +690,7 @@ void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
 u_int	rdna2_pkt_ib(uint32_t *p, uint64_t va, u_int dw, u_int vmid);
 int	rdna2_hq_test(struct rdna2_softc *sc);
 void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);
+void	rdna2_gfxhub_fault_clear(struct rdna2_softc *sc);
 int	rdna2_sdma_up(struct rdna2_softc *sc);
 int	rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 	    u_int vmid, bool hang, struct rdna2_cq_track *t, uint32_t *seq);

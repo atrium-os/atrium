@@ -1213,8 +1213,9 @@ the newest submission's end-of-pipe fence, not for the read pointer: once the
 work reads failed the client may reuse its memory, so its waves must be gone.
 Then the queue stays mapped and what had not finished is a dead range. The
 wait drops `hq_mtx`; `reset_sx`, held shared by every caller, keeps a GPU
-reset and a detach out. A fault still latched is cleared before anything else
-runs on the ring (root sysctl `fault_left` counts any that stay); the client's
+reset and a detach out. A fault of this VMID still latched is cleared before
+anything else runs on the ring (root sysctl `fault_left` counts any that
+stay); another VMID's is left for the service task (`fault_other`). The client's
 queue is lost either way and refuses new work. Without the fence a GPU reset
 is owed (branch
 `rdna2-no-resetq`, not built yet; before it every hung graphics queue the

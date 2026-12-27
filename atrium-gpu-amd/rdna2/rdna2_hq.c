@@ -997,17 +997,27 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			 * After a VM fault: the VM's waves on this queue are
 			 * gone, so what they latched since the service task's
 			 * clear is unlatched before the next job runs here.
+			 * Another VM's fault is the service task's to clear.
 			 */
-			rdna2_gmc_fault_clear(sc);
-			for (i = 0; i < 10 &&
-			    (st = rdna2_gfxhub_fault(sc, &page)) != 0; i++)
-				DELAY(1);
-			if (st != 0) {
-				sc->fault_left++;
-				device_printf(sc->dev, "hq: a fault is latched "
-				    "after a graphics queue reset: %#x at "
-				    "%#jx\n", st, (uintmax_t)page);
+			if ((st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
+			    GFXHUB_FAULT_VMID(st) == q->vmid) {
+				rdna2_gfxhub_fault_clear(sc);
+				for (i = 0; i < 10 &&
+				    (st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
+				    GFXHUB_FAULT_VMID(st) == q->vmid; i++)
+					DELAY(1);
+				if (st != 0 &&
+				    GFXHUB_FAULT_VMID(st) == q->vmid) {
+					sc->fault_left++;
+					device_printf(sc->dev, "hq: VMID %u's "
+					    "fault stays latched after a "
+					    "graphics queue reset: %#x at "
+					    "%#jx\n", q->vmid, st,
+					    (uintmax_t)page);
+				}
 			}
+			if (st != 0 && GFXHUB_FAULT_VMID(st) != q->vmid)
+				sc->fault_other++;
 		} else {
 			hq_mark_bad(sc, q, "is stuck", true);
 			hq_lost(q, fence);

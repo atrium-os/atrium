@@ -850,7 +850,13 @@ rdna2_attach(device_t dev)
 	    "fault_left", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->fault_left, 0,
 	    priv_uint_sysctl, "IU",
-	    "GFX hub faults still latched after a graphics queue reset");
+	    "a queue's own GFX hub faults still latched after its reset");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "fault_other", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->fault_other, 0,
+	    priv_uint_sysctl, "IU",
+	    "another VMID's faults found latched there, left to be handled");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "kill_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,

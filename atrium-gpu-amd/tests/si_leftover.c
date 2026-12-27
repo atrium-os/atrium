@@ -1776,7 +1776,7 @@ gfx_hang(int fault)
 	const struct kind *k0 = K;
 	long r0 = dev_sysctl("gpu_resets"), n0 = dev_sysctl("hang_kills"), r1, n1;
 	long f0 = dev_sysctl("ih_faults"), l0 = dev_sysctl("fault_left"), f1, l1;
-	long words = 0, ms = -1;
+	long o0 = dev_sysctl("fault_other"), o1, words = 0, ms = -1;
 	int fd, r, nwg0 = nwg, ja = -1, jb = -1, jn = -1, ok;
 	struct timespec t0;
 	struct cl a, b, c;
@@ -1810,6 +1810,7 @@ gfx_hang(int fault)
 	n1 = dev_sysctl("hang_kills");
 	f1 = dev_sysctl("ih_faults");
 	l1 = dev_sysctl("fault_left");
+	o1 = dev_sysctl("fault_other");
 	cl_close(&b);
 	cl_close(&a);
 	if (r == 0) {
@@ -1822,11 +1823,12 @@ gfx_hang(int fault)
 	nwg = nwg0;
 	printf("RESULT: gfxhang %s: setup %s; the job reads %s after %ld ms; "
 	    "the other queue's %s; gpu_resets %ld -> %ld, hang_kills %ld -> %ld, "
-	    "ih_faults %ld -> %ld, fault_left %ld -> %ld; the next graphics "
+	    "ih_faults %ld -> %ld, fault_left %ld -> %ld (another VMID's "
+	    "%ld -> %ld); the next graphics "
 	    "queue's job %s (step %s), %ld of 1024 words right\n", arm,
 	    r ? strerror(r) : "ok", ja == -1 ? "(not run)" : ja ? strerror(ja) :
 	    "DONE", ms, jb == -1 ? "(not run)" : jb == ETIMEDOUT ? "still runs" :
-	    jb ? strerror(jb) : "DONE", r0, r1, n0, n1, f0, f1, l0, l1,
+	    jb ? strerror(jb) : "DONE", r0, r1, n0, n1, f0, f1, l0, l1, o0, o1,
 	    jn == -1 ? "(not run)" : jn ? strerror(jn) : "done", step, words);
 	ok = r == 0 && ja == EIO && (fault ? f1 > f0 && ms < 3000 : f1 == f0);
 	check(ok, "gfxhang: the graphics job reads EIO, for the reason meant",
@@ -2487,8 +2489,13 @@ excl_only(const char *mode)
 	} else if (strcmp(mode, "stuckclose") == 0) {
 		stuck_close();
 	} else if (strcmp(mode, "gfxhang") == 0) {
-		gfx_hang(0);
-		gfx_hang(1);
+		const char *arm = getenv("SI_GFXHANG");
+
+		/* SI_GFXHANG: hang or fault; both without it. */
+		if (arm == NULL || strcmp(arm, "fault") != 0)
+			gfx_hang(0);
+		if (arm == NULL || strcmp(arm, "hang") != 0)
+			gfx_hang(1);
 	} else if (strcmp(mode, "killsib") == 0) {
 		kill_siblings();
 	} else if (strcmp(mode, "killcharge") == 0) {
