@@ -254,6 +254,11 @@ the hashes in both programs against `sha256sum`.
 CNode looked at one by one by the cell itself. The memory manager's books are compared before
 and after each.
 
+**Planted faults**, each a boot of its own beside an unchanged copy that passed: 18 of 18 found, in
+what the loader is given, its list, the order of its accounts, what `End` leaves behind, the
+window laid over the stack, a second way to the parent in the cell's CNode, and a list with wrong
+hashes. A window at another free address is no fault, and passes.
+
 **Not known yet:** how large its reserve has to be. It is the memory manager's, and is to be
 measured on a real processor with a step of 256 KiB.
 
