@@ -11,12 +11,22 @@
 # It is named rust-lld so rustc keeps treating it as lld (it picks the flavour from the name).
 set -u
 
-self=$(cd "$(dirname "$0")" && pwd)
+# This file must never run itself: PATH may reach its directory under another spelling or
+# through a link. Directories are compared by their real path, and a marker in the
+# environment stops a second entry whatever the cause.
+if [ -n "${ATRIUM_CROSS_LINK:-}" ]; then
+    echo "cross-link/rust-lld: called by itself (PATH leads back to $0); the real rust-lld was not found" >&2
+    exit 127
+fi
+ATRIUM_CROSS_LINK=1; export ATRIUM_CROSS_LINK
+
+self=$(cd "$(dirname "$0")" && pwd -P)
 real=
 old_ifs=$IFS; IFS=:
 for d in $PATH; do
-    [ "$d" = "$self" ] && continue
-    if [ -x "$d/rust-lld" ]; then real="$d/rust-lld"; break; fi
+    [ -x "$d/rust-lld" ] || continue
+    [ "$(cd "$d" 2>/dev/null && pwd -P)" = "$self" ] && continue
+    real="$d/rust-lld"; break
 done
 IFS=$old_ifs
 if [ -z "$real" ]; then
@@ -36,6 +46,8 @@ done
 [ "$shared" = 1 ] || exec "$real" "$@"
 
 n=$#; i=0; tmp=
+trap '[ -z "$tmp" ] || rm -f "$tmp"' EXIT
+trap 'exit 130' INT TERM
 while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
     case "$a" in
@@ -47,6 +59,5 @@ while [ "$i" -lt "$n" ]; do
     esac
     set -- "$@" "$a"
 done
-"$real" "$@"; rc=$?
-[ -z "$tmp" ] || rm -f "$tmp"
-exit $rc
+"$real" "$@"
+exit $?

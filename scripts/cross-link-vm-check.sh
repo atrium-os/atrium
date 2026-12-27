@@ -11,10 +11,12 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin cross-link 6
+gate_begin cross-link 9
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
+# The start objects named for every link are the shared-library flavour (crtbeginS/crtendS):
+# only the program start file is wrong in a library.
 command -v llvm-readelf >/dev/null 2>&1 || gate_abort "llvm-readelf missing"
 
 set -- env   # dash passes no arguments to a sourced file
@@ -41,6 +43,24 @@ sym() {
 check "the library has no environ and no start routine of its own" "UND none" "$(sym "$F/libcrosslinkprobe.so" environ) $(sym "$F/libcrosslinkprobe.so" _start)"
 check "a program still has both" "defined defined" "$(sym "$F/crosslink-probe" environ) $(sym "$F/crosslink-probe" _start)"
 check "control: through the plain linker the library gets its own" "defined defined" "$(sym "$N/libcrosslinkprobe.so" environ) $(sym "$N/libcrosslinkprobe.so" _start)"
+
+# The wrapper by hand, with a stand-in for the real linker that prints what it was given.
+# rustc passes a response file only for very long links, so that branch is driven here.
+X="$ROOT/scripts/cross-link/rust-lld"
+mkdir -p "$W/fake" "$W/tmp"
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in @*) echo "file=${a#@}"; cat "${a#@}";; *) echo "$a";; esac; done\n' > "$W/fake/rust-lld"
+chmod 755 "$W/fake/rust-lld"
+printf '%s\n' '-flavor' 'gnu' '"-shared"' '"/s/usr/lib/Scrt1.o"' '/s/usr/lib/crti.o' '/s/usr/lib/crtbeginS.o' 'a.o' > "$W/rsp"
+R=$(PATH="$W/fake:$PATH" TMPDIR="$W/tmp" sh "$X" "@$W/rsp")
+check "a response file: the start file is dropped, the rest kept, the copy removed" "0 1 1 1 0" \
+    "$(echo "$R" | grep -c 'crt1') $(echo "$R" | grep -c 'crtbeginS') $(echo "$R" | grep -c '^a.o$') $(echo "$R" | grep -c '^file=') $(ls "$W/tmp" | wc -l | tr -d ' ')"
+R=$(PATH="$W/fake:$PATH" sh "$X" -flavor gnu /s/usr/lib/Scrt1.o a.o -pie | tr '\n' ' ')
+check "a program's link passes through unchanged" "-flavor gnu /s/usr/lib/Scrt1.o a.o -pie " "$R"
+# PATH reaching the wrapper's own directory through a link must not make it run itself.
+ln -s "$ROOT/scripts/cross-link" "$W/loop"
+R=$(PATH="$W/loop:$W/fake:/usr/bin:/bin" sh "$X" -shared /s/usr/lib/Scrt1.o a.o | tr '\n' ' ')
+R2=$(ATRIUM_CROSS_LINK=1 PATH="$W/fake:/usr/bin:/bin" sh "$X" a.o 2>/dev/null; echo "rc=$?")
+check "it never runs itself: a link to its own folder is skipped, and a second entry is refused" "-shared a.o  rc=127" "$R $R2"
 
 D=/var/tmp/crosslink
 "$V" "rm -rf $D && mkdir -p $D" >/dev/null 2>&1
