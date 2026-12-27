@@ -1215,7 +1215,9 @@ Then the queue stays mapped and what had not finished is a dead range. The
 wait drops `hq_mtx`; `reset_sx`, held shared by every caller, keeps a GPU
 reset and a detach out. A fault of this VMID still latched is cleared before
 anything else runs on the ring (root sysctl `fault_left` counts any that
-stay); another VMID's is left for the service task (`fault_other`). The client's
+stay); another VMID's is left for the service task (`fault_other`). A known narrow window:
+another VM's fault that latches between that read and the clear is wiped from
+the status register. The client's
 queue is lost either way and refuses new work. Without the fence a GPU reset
 is owed (branch
 `rdna2-no-resetq`, not built yet; before it every hung graphics queue the
