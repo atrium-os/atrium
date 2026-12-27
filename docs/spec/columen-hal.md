@@ -4597,8 +4597,9 @@ Kernel spec §4.3a, core spec §4j.
 - Nothing is delivered to a thread whose wait was a fault's: its answer is
   none, so `settle` writes no register, and the registers saved when it left
   the core are loaded as they were.
-- `Thread.SetFaultEndpoint` has its row of arguments (one value: the address,
-  or all ones) and is dispatched.
+- `Thread.SetFaultEndpoint` has its row of arguments (a slot of the caller's, or
+  all ones; until 2026-12-27 an address in the thread's root CNode) and is made in
+  the `STEPS` of a call that can answer `Preempted` (C-F-5).
 - Host test `a_fault_is_a_message_at_the_threads_fault_endpoint`
   (`kernel/tests/boot.rs`). 9 planted faults, 9 found: the processor's error
   code told for a kernel address; an earlier page fault's address left in;
@@ -4617,8 +4618,9 @@ Kernel spec §4.3a, core spec §4j.
 
 ### 10zd. As built (after the review of faults; the registers' calls, 2026-12-24)
 
-- **C-F-2.** `Kernel::set_root` forgets the thread's fault address in the step
-  that sets the new root (core spec §4j).
+- **C-F-2.** `Kernel::set_root` forgot the thread's fault address in the step
+  that sets the new root. Gone with C-F-5: the thread holds a capability, which a
+  new root does not touch (core spec §4j).
 - **C-F-3.** Nothing to change: `descriptors::gate` makes every gate for
   privilege level 0, the breakpoint's too, and a unit test says so
   (`every_gate_is_for_the_kernel_only_and_four_have_their_own_stack`). New in
@@ -4684,7 +4686,7 @@ Kernel spec §4.3a, core spec §4j.
 - **`Thread.ReadFaults`** (kernel spec §4.3a; mine, after the review).
   `Kernel::read_faults` in the kernel proper (the read right, not the
   owner's), and in `invoke` two words stored into the caller's buffer: the
-  count and the address the faults are reported through. Host test: in
+  count, and one or nought for whether it has a fault endpoint. Host test: in
   `a_threads_registers_are_read_and_written_through_the_callers_buffer`. Test
   program: `fault-nowhere` now reads the count (3) of a thread whose fault was
   reported nowhere. Not in the model or the lockstep comparison, as the

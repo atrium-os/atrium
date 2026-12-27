@@ -2811,7 +2811,7 @@ mod test {
                     let yielded = yields(kernel);
                     // Nothing was said of that fault but its count,
                     // which this thread reads into its own buffer
-                    // with the address the faults go to (none).
+                    // with whether they are reported (no).
                     let asked = kernel.method(thread, Method::ThreadReadFaults);
                     let counted = [read(image(0)), read(image(1))];
                     let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
@@ -2821,7 +2821,7 @@ mod test {
                         kernel,
                         "fault-nowhere",
                         [unset, resumed, yielded, asked, set, again] == [0; 6]
-                            && counted == [3, NO_SLOT]
+                            && counted == [3, 0]
                             && third[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
                             && third[3] == second[3]
                             && third[4..] == [0, 0, 6, 4],

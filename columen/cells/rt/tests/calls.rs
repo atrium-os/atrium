@@ -211,12 +211,8 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::ThreadSetRoot, &[s(2).raw()]);
     t.set_buffer(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::ThreadSetIpcBuffer, &[s(2).raw()]);
-    t.set_fault_endpoint(&k, Some(SlotAddr::root(5))).unwrap();
-    check(
-        &gate,
-        Method::ThreadSetFaultEndpoint,
-        &[SlotAddr::root(5).raw()],
-    );
+    t.set_fault_endpoint(&k, Some(Cap::at(s(2)))).unwrap();
+    check(&gate, Method::ThreadSetFaultEndpoint, &[s(2).raw()]);
     t.set_fault_endpoint(&k, None).unwrap();
     check(&gate, Method::ThreadSetFaultEndpoint, &[NO_SLOT]);
     seen.borrow_mut().pop();
@@ -243,10 +239,12 @@ fn every_wrapper_writes_what_the_table_says() {
         assert_eq!(words[n].load(Ordering::Relaxed), *word);
     }
     words[0].store(3, Ordering::Relaxed);
-    words[1].store(s(4).raw(), Ordering::Relaxed);
-    assert_eq!(t.read_faults(&k), Ok((3, Some(s(4)))));
-    words[1].store(NO_SLOT, Ordering::Relaxed);
-    assert_eq!(t.read_faults(&k), Ok((3, None)));
+    words[1].store(1, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok((3, true)));
+    words[1].store(0, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok((3, false)));
+    words[1].store(2, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Err(Error::BadAnswer(2)));
     check(&gate, Method::ThreadReadFaults, &[]);
 
     let sc: Cap<cap::Sched> = Cap::at(on);

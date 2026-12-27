@@ -51,7 +51,7 @@
 
 use crate::clock::FOREVER;
 use crate::ipc::{Accept, Give, Items, Slots, MAX_MESSAGE_CAPS};
-use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::state::{Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 use crate::{Reach, SlotAddr};
 
 /// A slot as a thread names it: an address from its root CNode (kernel
@@ -96,8 +96,9 @@ pub enum Wait {
         ep: (ObjId, u64),
         /// Its place in the queue: earlier is served first.
         since: u64,
-        /// The caller's endpoint capability.
-        via: Named,
+        /// The caller's endpoint capability; `None` for the thread's
+        /// own, through which its faults are reported.
+        via: Option<Named>,
         /// The capabilities offered, still in the caller's slots.
         items: NamedItems,
         /// Where the caller takes capabilities that come with the answer.
@@ -463,8 +464,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The sender's side of a message through `endpoint`: its capability
     /// must still name the endpoint and carry the rights. Returns the
     /// badge.
-    fn sender(&self, via: SlotRef, endpoint: ObjId, carries: bool) -> Result<u64, Error> {
-        let cap = self.cap(via)?.ok_or(Error::EmptySlot)?;
+    fn sender(cap: Cap, endpoint: ObjId, carries: bool) -> Result<u64, Error> {
         if cap.kind != Kind::Endpoint {
             return Err(Error::WrongKind);
         }
@@ -504,18 +504,32 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(slots)
     }
 
+    /// The endpoint capability a caller sends through: at the address
+    /// it named, or its own for a fault's report.
+    fn sends_through(&self, caller: ObjId, via: Option<Named>) -> Result<Cap, Error> {
+        let cap = match via {
+            Some(via) => self.cap(self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?)?,
+            None => {
+                let s = self.slot(Self::fault_slot(caller))?;
+                s.cap.filter(|_| !s.zombie)
+            }
+        };
+        cap.ok_or(Error::EmptySlot)
+    }
+
     /// The caller's side of a meeting, found again now: its endpoint
     /// capability, and each capability it offers reached with what
     /// moving or copying it needs. Returns the badge and the slots.
     fn caller_fit(
         &self,
-        via: Named,
+        caller: ObjId,
+        via: Option<Named>,
         endpoint: ObjId,
         items: &NamedItems,
     ) -> Result<(u64, Items), Error> {
-        let via = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
+        let via = self.sends_through(caller, via)?;
         let carries = items.iter().any(Option::is_some);
-        let badge = self.sender(via, endpoint, carries)?;
+        let badge = Self::sender(via, endpoint, carries)?;
         let mut given: Items = [None; MAX_MESSAGE_CAPS];
         for (place, item) in given.iter_mut().zip(items) {
             let Some((named, give)) = item else { continue };
@@ -637,10 +651,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// As [`State::may_block`], for a receive: a thread that lacks
-    /// nothing but a SchedContext may wait to receive, for it is by
-    /// waiting there that a passive server comes by time (kernel spec
-    /// §6.2). It is the receiving half of the call in which its
-    /// answer gave the caller's time back.
+    /// nothing but time may wait to receive, for it is by waiting
+    /// there that a passive server comes by time (kernel spec §6.2).
+    /// It is the receiving half of the call in which its answer gave
+    /// the caller's time back: it may be left with no SchedContext
+    /// or on its reserve, whatever is left in that (review finding
+    /// C-L-15).
     pub(crate) fn may_receive(&self, thread: ObjId) -> Result<u64, Error> {
         let t = self.obj(thread)?;
         let passive = t.kind == Some(Kind::Thread)
@@ -648,7 +664,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             && !t.dying
             && t.started
             && t.wait.is_none()
-            && t.sched.is_none();
+            && (t.sched.is_none() || self.on_reserve(thread)?);
         if !(passive || self.can_run(thread)) || self.thread_space(thread).is_none() {
             return Err(Error::NotConfigured);
         }
@@ -702,10 +718,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let via = self.name(via.cnode, own(via.index));
         self.call_named(
             caller,
-            via,
+            Some(via),
             named,
             (into, accept),
-            (budget, FOREVER, false, false),
+            (budget, FOREVER, false),
         )
     }
 
@@ -801,22 +817,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let via = self.name(root, via);
         self.call_named(
             caller,
-            via,
+            Some(via),
             named,
             (slots, accept),
-            (budget, deadline, long, false),
+            (budget, deadline, long),
         )
     }
 
+    /// A call, or (with `via` `None`) the report of a fault as one.
     fn call_named(
         &mut self,
         caller: ObjId,
-        via: Named,
+        via: Option<Named>,
         items: NamedItems,
         taking: (NamedSlots, Accept),
-        limits: (u32, u64, bool, bool),
+        limits: (u32, u64, bool),
     ) -> Result<Progress, Error> {
-        let (mut budget, until, long, fault) = limits;
+        let (mut budget, until, long) = limits;
+        let fault = via.is_none();
         let born = self.may_block(caller)?;
         // What does not fit in registers is sent from a buffer.
         if long && self.thread_buffer(caller).is_none() {
@@ -826,9 +844,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::TimedOut);
         }
         let (into, accept) = taking;
-        let own = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
-        let endpoint = self.cap(own)?.ok_or(Error::EmptySlot)?.obj;
-        let (badge, given) = self.caller_fit(via, endpoint, &items)?;
+        let endpoint = self.sends_through(caller, via)?.obj;
+        let (badge, given) = self.caller_fit(caller, via, endpoint, &items)?;
         self.receiving_slots(&into)?;
         self.may_wait_at(endpoint)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
@@ -917,20 +934,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.may_block(thread)?;
         let none: NamedItems = [None; MAX_MESSAGE_CAPS];
         let nowhere: NamedSlots = [None; MAX_MESSAGE_CAPS];
-        let heard = match (self.thread_root(thread), self.obj(thread)?.fault_at) {
-            (Some(root), Some(addr)) => {
-                let via = self.name(root, addr);
-                let limits = (budget, FOREVER, false, true);
-                // It takes nothing of the answer.
-                let accept = Accept {
-                    moved: false,
-                    owner: false,
-                    kinds: crate::ipc::Kinds::NONE,
-                };
-                self.call_named(thread, via, none, (nowhere, accept), limits)
-            }
-            _ => Err(Error::NotConfigured),
+        // It takes nothing of the answer.
+        let accept = Accept {
+            moved: false,
+            owner: false,
+            kinds: crate::ipc::Kinds::NONE,
         };
+        let limits = (budget, FOREVER, false);
+        let heard = self.call_named(thread, None, none, (nowhere, accept), limits);
         match heard {
             Ok(Progress::Preempted) => return Ok(Progress::Preempted),
             Ok(Progress::Done) => {}
@@ -1162,7 +1173,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // a receiver without one cannot take what is long. Either
             // way the caller has the error and the receiver looks on.
             let met = self
-                .caller_fit(via, ep.0, &items)
+                .caller_fit(caller, via, ep.0, &items)
                 .and_then(|(badge, given)| {
                     if long && self.thread_buffer(caller).is_none() {
                         return Err(Error::NotConfigured);
@@ -1406,7 +1417,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let items = pack_items(items)?;
         let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
         let carries = items.iter().any(Option::is_some);
-        let badge = self.sender(via, endpoint, carries)?;
+        let badge = Self::sender(self.cap(via)?.ok_or(Error::EmptySlot)?, endpoint, carries)?;
         if long.is_some_and(|sender| self.thread_buffer(sender).is_none()) {
             return Err(Error::NotConfigured);
         }

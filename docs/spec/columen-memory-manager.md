@@ -233,9 +233,10 @@ never used twice, and is checked when it is used.
 - **A trap page** is registered for good. If its frame goes, that address space can make
   no call again. **Trap pages never come from a chunk that can be taken back before the
   cell ends.**
-- **A fault endpoint and a bound notification's address** are numbers of slots in the
-  thread's root CNode, looked up each time. Nothing dangles, but whoever fills that slot
-  with something else redirects the thread's faults.
+- **A bound notification's address** is the number of a slot in the thread's root CNode,
+  looked up each time. Nothing dangles, but whoever fills that slot with something else
+  redirects what the thread hears. A thread's fault endpoint is a capability the thread
+  holds: a revoke takes it, and the thread's next fault stops it.
 - Threads, Reply objects, notifications, lent and reserve time and DMA domains hold
   capabilities or are let go when the object goes.
 - Still to be confirmed by the kernel thread, which writes the list into the kernel spec

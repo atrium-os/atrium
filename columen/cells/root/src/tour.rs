@@ -289,10 +289,7 @@ fn exchange<G: Gate>(
     said.check("second-fault-is-its-own", expected);
     if let Some(cell) = root.cell(NUMBER).copied() {
         let faults = cell.thread.read_faults(&k);
-        said.check(
-            "second-faults-read",
-            faults == Ok((1, Some(SlotAddr::root(1)))),
-        );
+        said.check("second-faults-read", faults == Ok((1, true)));
         // Its time was taken: there is nothing left to take.
         said.check(
             "second-has-no-time",
@@ -494,7 +491,7 @@ fn tour<G: Gate>(
     );
     said.check(
         "thread-had-no-fault",
-        thread.read_faults(&k) == Ok((0, None)),
+        thread.read_faults(&k) == Ok((0, false)),
     );
 
     let (_, bound_at) = spare(&mut slots)?;

@@ -160,8 +160,8 @@ pub fn start<G: Gate>(root: &mut Root<'_, G>, objects: &[Option<Object>]) -> Res
     let buffer: Cap<Frame> = memory.make(&k, &mut slots, 12)?;
     space.map(&k, &memory, &mut slots, buffer, BUFFER, Access::Write, None)?;
 
-    // The one capability it has: to call, and to be heard of when it
-    // faults, with its number on it.
+    // The one capability it has, to call with its number on it. Its
+    // faults carry the same number, through a copy of its thread's own.
     let way = root.grants.give(&k, NUMBER, root.endpoint, Rights::WRITE)?;
     cnode.mint(&k, way.slot(), PARENT, Rights::WRITE, NUMBER)?;
 
@@ -171,8 +171,10 @@ pub fn start<G: Gate>(root: &mut Root<'_, G>, objects: &[Option<Object>]) -> Res
         || thread.set_root(&k, cnode),
         || ipc::yield_now(&k),
     )?;
-    // After the CNode, which it is a slot of.
-    thread.set_fault_endpoint(&k, Some(SlotAddr::root(PARENT)))?;
+    let numbered = SlotAddr::within(cnode.slot().index(), PARENT)
+        .filter(|_| cnode.slot().cnode().is_none())
+        .ok_or(lacking)?;
+    thread.set_fault_endpoint(&k, Some(Cap::at(numbered)))?;
     thread.set_buffer(&k, buffer)?;
     let begin = Begin {
         entry: address_of(second),

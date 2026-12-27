@@ -1,15 +1,17 @@
 //! Threads and the right to run (kernel spec §3.2, §3.3, §6.2; the
 //! model's `threads.rs`), as far as the capability space knows them.
 //!
-//! A thread's body begins with three slots laid out as a CNode's are:
-//! the kernel's own, the slot of its address space and the slot of its
-//! root CNode. No name a cell can give reaches them. `SetSpace` and
-//! `SetRoot` put a child copy of the capability they were given there,
-//! so what the thread may use goes when that capability is revoked,
-//! and each such slot names its thread, so that whoever empties it can
-//! end what the thread can then no longer finish. A thread whose root
-//! slot holds the last capability to a CNode is destroyed in steps, as
-//! a CNode is, by the same code.
+//! A thread's body begins with slots laid out as a CNode's are: the
+//! kernel's own, and those of its address space, its root CNode, its
+//! message buffer and its fault endpoint. No name a cell can give
+//! reaches them. `SetSpace`, `SetRoot`, `SetIPCBuffer` and
+//! `SetFaultEndpoint` put a child copy of the capability they were
+//! given there, so what the thread may use goes when that capability
+//! is revoked, and each such slot names its thread, so that whoever
+//! empties it can end what the thread can then no longer finish. A
+//! thread whose own slot holds the last capability to a CNode, or to
+//! an endpoint threads wait at, is destroyed in steps, as a CNode is,
+//! by the same code.
 //!
 //! Three links have two ends here, and each is checked at both ends
 //! whenever it is followed: a thread and its SchedContext, a thread
@@ -23,6 +25,7 @@ use crate::kernel::{
 };
 use crate::layout::thread;
 use crate::mem::{Fault, Mem};
+use crate::object::Waiting;
 use columen_abi::{Access, Error, ObjectType, Rights};
 
 impl<M: Mem> Kernel<M> {
@@ -82,6 +85,17 @@ impl<M: Mem> Kernel<M> {
                     .ok_or(Fault::Corrupt(f.at()))?;
                 f.set_cpu_writers(&mut self.mem, fewer)
             }
+            // A fault that waits at the endpoint to be heard is no
+            // longer reported there: the thread runs its instruction
+            // again. One a handler holds is answered.
+            Some(thread) if node == SlotAt::in_thread(&self.mem, thread, thread::FAULT)? => {
+                match thread.wait(&self.mem, self.keys)? {
+                    Some(Waiting::Calling(_)) if self.fault_wait(thread)? => {
+                        self.cancel_wait(thread, Error::Cancelled)
+                    }
+                    _ => Ok(()),
+                }
+            }
             Some(thread) => {
                 self.give_up(thread)?;
                 self.cancel_wait(thread, Error::Cancelled)
@@ -90,27 +104,43 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    /// Whether emptying the thread's root slot takes more than one
-    /// step: it holds the last capability to its CNode, or the zombie
-    /// of one.
-    pub(crate) fn root_stays(&self, thread: Header) -> Result<bool, Fault> {
-        let at = SlotAt::in_thread(&self.mem, thread, thread::ROOT)?;
-        let Some(cap) = self.cap(at)? else {
+    /// Whether emptying one of a thread's own slots takes more than
+    /// one step: it holds the last capability to a CNode or to an
+    /// endpoint threads wait at, or the zombie of either.
+    fn slot_stays(&self, own: SlotAt) -> Result<bool, Fault> {
+        let Some(cap) = self.cap(own)? else {
             return Ok(false);
         };
-        Ok(cap.zombie || cap.object.caps(&self.mem)? == 1)
+        let steps = match cap.kind {
+            ObjectType::CNode => true,
+            ObjectType::Endpoint => cap.object.queue(&self.mem, self.keys)?.is_some(),
+            _ => false,
+        };
+        Ok(cap.zombie || (steps && cap.object.caps(&self.mem)? == 1))
+    }
+
+    /// Whether the thread cannot go in one step, because one of its
+    /// own slots cannot.
+    pub(crate) fn thread_stays(&self, thread: Header) -> Result<bool, Fault> {
+        for index in [thread::ROOT, thread::FAULT] {
+            if self.slot_stays(SlotAt::in_thread(&self.mem, thread, index)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The last capability to a thread or a SchedContext is gone, or a
     /// SchedContext is taken from its thread: the two let go of each
     /// other, and the thread's revoke is given up. A thread also lets
-    /// go of its address space, and of its root CNode unless that
-    /// takes steps: then it stays as a zombie until they are done.
+    /// go of its address space, and of its root CNode and its fault
+    /// endpoint unless that takes steps: then it stays as a zombie
+    /// until they are done.
     ///
     /// `rounds` is the count [`Kernel::clear_leaf`] was given: each of
     /// the thread's own slots that is emptied takes one from it, and
     /// with none left the kernel's memory is not what it must be,
-    /// since neither slot ever holds a thread.
+    /// since none of the slots ever holds a thread.
     pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
         // A SchedContext that is lent comes back first.
@@ -143,10 +173,12 @@ impl<M: Mem> Kernel<M> {
                 let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
                 self.clear_leaf(buffer, fewer)?;
             }
-            let root = SlotAt::in_thread(&self.mem, h, thread::ROOT)?;
-            if !root.is_empty(&self.mem)? && !self.root_stays(h)? {
-                let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
-                self.clear_leaf(root, fewer)?;
+            for index in [thread::ROOT, thread::FAULT] {
+                let own = SlotAt::in_thread(&self.mem, h, index)?;
+                if !own.is_empty(&self.mem)? && !self.slot_stays(own)? {
+                    let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
+                    self.clear_leaf(own, fewer)?;
+                }
             }
         }
         if let Some(o) = other {
@@ -174,13 +206,17 @@ impl<M: Mem> Kernel<M> {
     /// step. Everything that could refuse the copy is checked first, as
     /// things will be once the earlier capability is gone: emptying the
     /// slot gives up the thread's revoke, and nothing else that the
-    /// checks read. Emptying the slot of the message buffer gives up
-    /// nothing.
+    /// checks read. Emptying the slot of the message buffer or of the
+    /// fault endpoint gives up nothing, and a new fault endpoint ends
+    /// no wait but that of a fault reported at the earlier one
+    /// ([`Kernel::bereave`]).
     fn set_own(&mut self, t: Header, index: u32, src: SlotName, from: CapWord) -> Result<(), Stop> {
         let own = SlotAt::in_thread(&self.mem, t, index)?;
         let s = self.validate(src)?;
-        // Losing its buffer ends no revoke of the thread's.
-        let ended = if index == thread::BUFFER || own.is_empty(&self.mem)? {
+        // Losing its buffer or its fault endpoint ends no revoke of
+        // the thread's.
+        let spared = index == thread::BUFFER || index == thread::FAULT;
+        let ended = if spared || own.is_empty(&self.mem)? {
             None
         } else {
             match t.revoking(&self.mem, self.keys)? {
@@ -201,11 +237,18 @@ impl<M: Mem> Kernel<M> {
         // a wait it named from the slot's earlier content, or to run
         // where it no longer will: the wait ends (review finding
         // C47-1).
-        self.cancel_wait(t, Error::Cancelled)?;
+        if index != thread::FAULT {
+            self.cancel_wait(t, Error::Cancelled)?;
+        }
         if !own.is_empty(&self.mem)? {
             self.clear_leaf(own, LEAF_ROUNDS)?;
         }
-        let mask = Rights::READ.union(Rights::WRITE);
+        // Faults are sent, never received, through the thread's own.
+        let mask = if index == thread::FAULT {
+            Rights::WRITE
+        } else {
+            Rights::READ.union(Rights::WRITE)
+        };
         match self.derive_into(src, own, t, mask, None, None) {
             Ok(()) => Ok(()),
             Err(Stop::Refused(_)) => Err(Fault::Corrupt(own.at()).into()),
@@ -259,9 +302,9 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::NoRights.into());
         }
         let t = tcap.object;
-        if self.root_stays(t)? {
+        let own = SlotAt::in_thread(&self.mem, t, thread::ROOT)?;
+        if self.slot_stays(own)? {
             self.cancel_wait(t, Error::Cancelled)?;
-            let own = SlotAt::in_thread(&self.mem, t, thread::ROOT)?;
             return match self.remove_slot(own, &mut Budget(budget)) {
                 Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
                 Err(stop) => finish(Err(stop)),
@@ -270,9 +313,66 @@ impl<M: Mem> Kernel<M> {
         self.set_own(t, thread::ROOT, cnode, ccap)?;
         // An address chosen in the earlier root names nothing the
         // owner chose in this one (review finding C-F-2).
-        self.fault_at(t, None)?;
         self.bind_at(t, None)?;
         Ok(Progress::Done)
+    }
+
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): from now on the
+    /// thread's faults are reported at this endpoint; `None` for
+    /// nowhere. Needs the write right on the thread and on the
+    /// endpoint. The thread gets a child copy of the capability, to
+    /// send with and with its badge, in place of any earlier one, so
+    /// what runs in it needs no capability to its handler, and a
+    /// revoke of the one the copy came from leaves its faults unheard
+    /// (review finding C-F-5). A fault that waits to be heard through
+    /// the earlier one is reported afresh; no other wait ends.
+    ///
+    /// If the earlier one is the last capability to an endpoint
+    /// threads wait at, or what is left of one being destroyed, this
+    /// call only wakes them, a unit of `budget` each, and answers
+    /// `Preempted`, as [`Kernel::set_root`] does.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy.
+    pub fn set_fault_endpoint(
+        &mut self,
+        thread: SlotName,
+        endpoint: Option<SlotName>,
+        budget: u32,
+    ) -> Result<Progress, Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        let from = match endpoint {
+            Some(name) => Some((name, self.written(name, ObjectType::Endpoint)?)),
+            None => None,
+        };
+        let own = SlotAt::in_thread(&self.mem, t, thread::FAULT)?;
+        if self.slot_stays(own)? {
+            return match self.remove_slot(own, &mut Budget(budget)) {
+                Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
+                Err(stop) => finish(Err(stop)),
+            };
+        }
+        match from {
+            Some((name, cap)) => self.set_own(t, thread::FAULT, name, cap)?,
+            None if own.is_empty(&self.mem)? => {}
+            None => self.clear_leaf(own, LEAF_ROUNDS)?,
+        }
+        Ok(Progress::Done)
+    }
+
+    /// The endpoint capability the thread's faults are reported
+    /// through, with its badge, if there is one that is not being
+    /// destroyed.
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread's header; `NoMemory`.
+    pub(crate) fn fault_cap(&self, t: Header) -> Result<Option<(u64, CapWord)>, Fault> {
+        let own = SlotAt::in_thread(&self.mem, t, thread::FAULT)?;
+        match self.cap(own)?.filter(|c| !c.zombie) {
+            Some(cap) => Ok(Some((own.badge(&self.mem)?, cap))),
+            None => Ok(None),
+        }
     }
 
     /// `Thread.SetIPCBuffer` (kernel spec §6.1.3): the frame is the
@@ -1253,7 +1353,7 @@ mod tests {
             elsewhere.holder(&w.k.mem, KEYS),
             Err(Fault::Corrupt(elsewhere.at()))
         );
-        // The slots a thread has are three, and the first is the
+        // The slots a thread has are a few, and the first is the
         // kernel's own.
         assert_eq!(t1.slots(&w.k.mem), Ok(thread::SLOTS));
         assert_eq!(SlotAt::holding(&w.k.mem, t1, 0), Ok(None));

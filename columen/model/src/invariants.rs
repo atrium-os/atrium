@@ -280,12 +280,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 continue;
             };
             let holder = self.objs.get(usize::from(r.cnode.0));
-            // A thread holds three capabilities of its own, to its
-            // address space, to its root CNode and to its message
-            // buffer: plain leaves that a revoke from above reaches.
-            // The second may be the last to its CNode, and so a zombie.
-            // The third names ordinary memory of one page that nothing
-            // seals: the kernel writes it (kernel spec §6.1.3).
+            // A thread holds four capabilities of its own, to its
+            // address space, to its root CNode, to its message buffer
+            // and to its fault endpoint: plain leaves that a revoke
+            // from above reaches. The second and the fourth may be the
+            // last to their objects, and so zombies. The third names
+            // ordinary memory of one page that nothing seals: the
+            // kernel writes it (kernel spec §6.1.3). The fourth is to
+            // send with and no more (§4.3a).
             let own_kind = match r.index {
                 0 => cap.kind == Kind::AddressSpace && !s.zombie,
                 1 => cap.kind == Kind::CNode,
@@ -300,6 +302,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                                 && f.bits == crate::state::FRAME_BITS
                         })
                 }
+                3 => cap.kind == Kind::Endpoint && cap.rights == Rights::WRITE,
                 _ => false,
             };
             let in_thread = holder.and_then(|o| o.kind) == Some(Kind::Thread)
@@ -1016,29 +1019,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return bad;
         }
         // A thread being destroyed is one no longer: all that is left of
-        // it is the slot with its root CNode.
+        // it is the slots of its root CNode and its fault endpoint.
         if is_thread && o.dying {
-            let space = self
-                .slots
-                .get(usize::from(id.0))
-                .and_then(|row| row.first())
-                .is_some_and(|s| s.cap.is_some());
-            if o.sched.is_some() || o.wait.is_some() || o.revoking.is_some() || space {
+            let own = |index: u16| self.slot_at(SlotRef { cnode: id, index });
+            let gone = [0, 2]
+                .iter()
+                .any(|i| own(*i).is_some_and(|s| s.cap.is_some()));
+            if o.sched.is_some() || o.wait.is_some() || o.revoking.is_some() || gone {
                 return bad;
             }
-            // And that slot holds what kept it from going at once: the
-            // last capability to the CNode, or its zombie. Nothing is
-            // ever put there again.
-            let root = self.slot_at(SlotRef {
-                cnode: id,
-                index: 1,
-            });
-            if let Some(cap) = root.filter(|s| !s.zombie).and_then(|s| s.cap) {
-                let last = self
-                    .objs
-                    .get(usize::from(cap.obj.0))
-                    .is_some_and(|c| c.caps == 1);
-                if !last {
+            // And those hold what kept it from going at once: the last
+            // capability to the CNode or the endpoint, or its zombie.
+            // Nothing is ever put there again.
+            for index in [1, 3] {
+                let kept = own(index).filter(|s| !s.zombie).and_then(|s| s.cap);
+                let last = |cap: crate::Cap| {
+                    self.objs
+                        .get(usize::from(cap.obj.0))
+                        .is_some_and(|c| c.caps == 1)
+                };
+                if kept.is_some_and(|cap| !last(cap)) {
                     return bad;
                 }
             }
@@ -1048,8 +1048,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
-        if !is_thread && (o.fault_at.is_some() || o.faults != 0 || o.bound_at.is_some() || o.heard)
-        {
+        if !is_thread && (o.faults != 0 || o.bound_at.is_some() || o.heard) {
             return bad;
         }
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
@@ -1071,7 +1070,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         if let Some(wait) = o.wait {
             let sound = match wait {
-                Wait::Calling { ep, .. } => exists(ep, Kind::Endpoint),
+                // A call names its endpoint's capability by an address,
+                // a fault's report goes through the thread's own, which
+                // it does not outlive (review finding C-F-5).
+                Wait::Calling { ep, via, fault, .. } => {
+                    exists(ep, Kind::Endpoint)
+                        && via.is_none() == fault
+                        && (!fault || self.fault_endpoint(id) == Some(ep.0))
+                }
                 // A notification it listens to holds it, as one it
                 // waits at would.
                 Wait::Receiving {

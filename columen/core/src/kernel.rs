@@ -24,7 +24,7 @@ use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 pub const MAX_DEPTH: u16 = 64;
 
 /// How many more times `clear_leaf` may be reached from itself. Once:
-/// the last capability to a thread empties the thread's own two slots,
+/// the last capability to a thread empties the thread's own slots,
 /// and those hold an address space and a CNode, never a thread. The
 /// functions of that circle (`clear_leaf`, `detach`, `detach_thread`)
 /// pass the count on and stop as `Corrupt` when it is spent, so the
@@ -57,7 +57,7 @@ pub const PAGE_BITS: u8 = 12;
 /// page beside it (design decision C-D4).
 pub const PAGE_TABLE_BITS: u8 = 13;
 
-/// A thread object, as a power of two: its three slots, its links,
+/// A thread object, as a power of two: its slots, its links,
 /// and beyond them the two places below. Two pages: the extended
 /// state of a processor alone can be most of one.
 pub const THREAD_BITS: u8 = 13;
@@ -1276,7 +1276,7 @@ impl<M: Mem> Kernel<M> {
     ///
     /// `rounds` is how many more times this may be reached from
     /// itself: emptying a thread's last slot empties the thread's own
-    /// two slots the same way. Whoever is not part of that circle
+    /// slots the same way. Whoever is not part of that circle
     /// passes [`LEAF_ROUNDS`]; the circle passes on what it was given.
     pub(crate) fn clear_leaf(&mut self, node: SlotAt, rounds: u8) -> Result<(), Fault> {
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
@@ -1284,20 +1284,20 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(node.at()));
         }
         let o = cap.object;
-        let rooted = cap.kind == ObjectType::Thread && self.root_stays(o)?;
+        let stays = cap.kind == ObjectType::Thread && self.thread_stays(o)?;
         let waited_at =
             cap.kind == ObjectType::Endpoint && o.queue(&self.mem, self.keys)?.is_some();
-        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || rooted || waited_at) {
+        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || stays || waited_at) {
             // Stay in the slot and in the tree until the CNode is
-            // empty, the thread's root CNode has been dealt with, or
+            // empty, the thread's own slots have been dealt with, or
             // every thread waiting at the endpoint has been woken.
             self.end_revoke(node)?;
             node.set_zombie(&mut self.mem, true)?;
             o.set_dying(&mut self.mem, true)?;
             o.set_zombie_slot(&mut self.mem, Some(node))?;
-            // A thread stops being one at once: only its root slot is
-            // left to empty.
-            if rooted {
+            // A thread stops being one at once: only the slots that
+            // take steps are left to empty.
+            if stays {
                 self.detach_thread(o, rounds)?;
             }
             // And if this was a thread's root CNode, the thread has
@@ -1498,7 +1498,7 @@ impl<M: Mem> Kernel<M> {
         let mut scan = cur.scan(&self.mem)?;
         // The slots a user could name: all but the first.
         let limit = cur.slots(&self.mem)?.checked_sub(1).ok_or(corrupt)?;
-        // A thread's two slots are passed in the step that finds them
+        // A thread's slots are passed in the step that finds them
         // empty: a thread with nothing left in it goes in one step,
         // as one that was never a zombie does.
         if cur.kind(&self.mem)? == ObjectType::Thread {

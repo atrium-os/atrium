@@ -6929,7 +6929,7 @@ Review of 2de36fe (no High). Asked for and built:
   covered: a name by the address of a body and not of a header (the entries of
   page tables, and the top table a core has loaded, both walked by the
   harness's machine), and names by slot address (a bound notification, a fault
-  endpoint), which are looked up through the CNode each time.
+  endpoint until C-F-5), which are looked up through the CNode each time.
 - **The machine of the kernel's host tests is a module of its own**
   (`columen/kernel/tests/rig`), so that tests of the cells' crates run against
   the kernel and not against a kernel written for the test.
@@ -6949,6 +6949,35 @@ Review of 2de36fe (no High). Asked for and built:
   the smoke test asks for. The runtime of the cells (`Served::answer_lost`) knows the mark; its
   `hand_over` keeps its way. `ANSWERED_WITHOUT_CAPS`, which nothing used since
   C-IPC-4, is gone from the ABI.
+- **C-MM-2 and C-IPC-8 accepted by the reviewer** (2026-12-27).
+- **C-F-5 (Low), built:** the fault endpoint was a slot address looked up in the
+  faulting thread's own root CNode, so a cell had to hold a capability to its own
+  handler, could call it, and could stop its reports by emptying the slot. Now
+  the thread holds a child copy of the capability its owner named, in a slot of
+  its own (kernel spec §4.3a, core spec §4j). With it, C-F-2's rule (a new root
+  forgets the address) has no object and is gone. New directed tests: a thread
+  that holds the last capability to its fault endpoint, with callers waiting there,
+  lets go a step at a time by another choice, by its own deletion and by a revoke
+  of the endpoint's memory, in the model and side by side. 18 planted
+  faults, 18 found.
+- **C-L-15 (Medium, found by the cells' thread in its boots), built:** a passive
+  server whose reserve was used up answered with `ReplyRecv`; the answer gave the
+  lent time back, and the receive was refused with `NotConfigured`, though a
+  server with no SchedContext may wait there. It had to stand still for the
+  reserve's next period and call again, and its callers with it. `may_receive` lets
+  a thread on its reserve wait whatever is left in that. Directed lockstep test
+  (used up, and with no time in it at all), which fails without the change. A
+  thread that has used up time of its own needs nothing: a core counts at the
+  end of the call.
+- **Two things the longer reserves walk found** (it has eight times the worlds of
+  a plain walk now, as the new calls shifted its rolls and one case was met no
+  more). (i) In the kernel, older than C-F-5 and harmless: a lender whose time is
+  called back and taken in one step (`SchedContext.Unbind` on lent time) goes on
+  on its reserve; if that is another core's, the first core was interrupted for a
+  thread it does not have. `Kernel::out_of_time` takes the interrupt back for
+  a thread that went to any other queue, not only for one that went to none. (ii)
+  In the harness only: a thread deleted by another core just before its trap has
+  no saved registers to look at.
 
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)

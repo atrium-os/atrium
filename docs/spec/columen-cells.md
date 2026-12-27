@@ -243,7 +243,9 @@ derivation tree is the authority.
 ### 4.4 Faults of last resort
 
 Every thread the root task starts reports its faults at one endpoint of the root
-task's, through a capability minted with a badge that names the cell. The loop
+task's, through a capability minted with a badge that names the cell. The thread itself holds a
+copy of it (`Thread.SetFaultEndpoint`); the cell's CNode has none, so a cell can neither
+redirect its reports nor call the endpoint. The loop
 receives a fault report (kernel §4.3a), records it, suspends the thread and leaves it
 suspended: the first policy is "stop and say", and restart policy belongs to the
 supervisor. A fault of the root task's own thread stops the machine (kernel §4.3);

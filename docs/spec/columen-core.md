@@ -1226,17 +1226,27 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 
 ## 4j. Faults as messages (kernel spec §4.3a; built 2026-12-24)
 
-- **Two words of the thread.** `thread::FAULT_AT` is the slot address its
-  faults are reported through; `thread::FAULTS` has the count in its low 32
-  bits, a bit for "an address is set" and a bit for "the wait this thread is
-  in is a fault's". `Kernel::set_fault_endpoint` writes the first two and
-  looks nothing up; `faults_of` and `fault_wait` read them.
+- **A slot and a word of the thread** (C-F-5, 2026-12-27; a slot address before).
+  `thread::FAULT` is the thread's fifth slot, a child copy of the endpoint
+  capability its owner named, with the write right only and the badge kept.
+  `thread::FAULTS` has the count in its low 32 bits and a bit for "the wait
+  this thread is in is a fault's". `Kernel::set_fault_endpoint` empties the
+  slot and fills it; `fault_cap`, `faults_of` and `fault_wait` read them.
+- **Emptying the slot can take steps.** The copy may be the last capability to
+  an endpoint with waiters. `slot_stays` and `thread_stays` say which slots of a
+  thread its detaching leaves to the bounded part of the destruction (the root
+  CNode's and this one), as for a root CNode; `set_fault_endpoint` answers
+  `Preempted` and begins again from what is left.
+- **A fault's wait names no slot of the caller's CNode.** `call_as` takes the
+  thread's own slot, so a thread without a root CNode is heard; the names kept
+  for the wait have no root (nought for the object and its stamp). `bereave`
+  ends the report if it is in the queue when the slot is emptied, and leaves
+  one that a Reply object holds.
 - **`Kernel::faulted(thread, budget, message)`.** For a thread a core runs.
   It counts, writes the count into the message's fifth word, and makes a call
   for the thread through `call_as`, the body `call_until` shares, with no
-  deadline, nothing given and nothing accepted. A refusal of that call (no
-  root, nothing at the address, another kind, no send right, memory under a
-  revoke) stops the thread: its revoke is given up, it is no longer started,
+  deadline, nothing given and nothing accepted. A refusal of that call (an
+  empty slot, memory under a revoke) stops the thread: its revoke is given up, it is no longer started,
   it has no answer and no message. `Preempted` leaves it as it was, the count
   too.
 - **No answer on any end.** `cancel_wait`, the meeting in `recv_until` that
@@ -1247,17 +1257,15 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 - **How it is checked.** The model has the same step (`State::faulted`) and
   the mark on its two waits; its invariant says a fault's wait gives and
   takes nothing, is not long and has no deadline. The lockstep harness
-  compares address, count and mark of every thread after every step, and
+  compares slot, count and mark of every thread after every step, and
   that a thread which waits in nothing and is owed nothing carries no
   message. The walk `faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both`
-  mixes faults, resumes, changes of the address and a revoke of all memory a
+  mixes faults, resumes, changes of the endpoint and a revoke of all memory a
   step at a time into the walk of calls and receives. 17 planted faults
   found, after two lines that no test could tell from their absence were
   removed (a second refusal of capabilities in `reply`, a second clearing of
-  the address on detach).
-- **A new root forgets the address** (C-F-2): `set_root` clears it in the
-  step that sets the root, in the model too; the walk sets roots again and
-  must see an address forgotten. Two more planted faults found.
+  the address on detach). The walk revokes the capability the endpoint was set
+  from and must see threads that lost it by that.
 - **Registers** (kernel spec §4.3b): `read_registers` and `write_registers`
   take a thread that is not started or is in a fault's wait; the write drops
   the answer and the message of a thread that is not started (S-1f).
@@ -1393,6 +1401,9 @@ Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
 - **Off.** `reserve_rests` after `give_up` where a receive comes to wait, and
   in `lend` before a caller's time is bound. The thread's deadline stays on
   the reserve's core (`timer_stays`), as at any unbinding.
+- **Receiving with nothing left.** `may_receive` asks for no time from a thread
+  that is on its reserve (C-L-15): it may be used up when the answer in the same
+  call gives lent time back.
 - **Lending decided.** `lend_fit` and `lend` treat a receiver on its reserve
   as one without time (so the depth limit applies to it), and a caller on its
   reserve as one with nothing to lend: `NotConfigured` if the receiver has no
@@ -1403,7 +1414,8 @@ Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
   left in one entry must not count as gained, or an idle core is woken for
   nothing. The walk found this (the two sides disagreed on which core was
   told), and finds it again when the line is put back, at four times the
-  length the walks had: the walks that lend time are that long now.
+  length the walks had: the walks that lend time are that long now. The same
+  holds if the lender goes on on its reserve, in another core's queue.
 - **Longest hold.** Nothing here walks: each step is a fixed number of word
   writes. The step that takes a thread to run moves the deadlines of at most
   `MAX_LEND_DEPTH` (8) lenders to the core, a removal and an insertion in a
