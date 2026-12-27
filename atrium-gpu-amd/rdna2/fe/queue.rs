@@ -140,7 +140,10 @@ fn hang_ticks() -> c_int {
 
 impl QState {
     /// Has submission `seq` landed: Some(0), or Some(EIO) for work a reset dropped (an
-    /// engine reset for copy work, a GPU reset for any); None while it is pending.
+    /// engine reset for copy work, a GPU reset for any) or a wave kill took; None while it
+    /// is pending. Only retire() may call this, oldest first under the queue's state lock:
+    /// rdna2_hq_killed drops the marks older than `seq`, so asking about an earlier one after
+    /// a later one could read killed work as done.
     fn landed(&self, dev: Dev, seq: u32) -> Option<c_int> {
         // SAFETY: our live queue, of the kind `copy` says.
         let state = unsafe {
