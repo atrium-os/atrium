@@ -841,17 +841,33 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   `scripts/vm-background-check.sh` 33 of 33 with its 96 MiB jails at `swapuse:deny=192M`.
   An app cannot fill its `/atrium` tmpfs to dodge the count: the mount is 1 MiB,
   root-owned 0755, and a create as the app's uid inside the jail fails with EACCES.
-  One fault showed there and in the cloud guest: on about three launches of four, the
-  refused program did not leave by its own `ExitProcess(4)`; the process died on a
-  jemalloc assertion (`Failed assertion: "ret"`). The program and the runtime draw on
-  one budget, and a program refused at the very end of it left a runtime thread's next
-  allocation nothing. Fixed in the engine (Vaahana `claude/win-memory-spare`): on
-  FreeBSD the runtime holds 8 MiB back, the program gets writable memory only while that
-  spare is held, a refusal hands it to the runtime, and the program's next request takes
-  it back or is refused too. So a Windows app is refused 8 MiB short of its commit
-  limit. The spawn check's 21st check launches the refused program five more times and
-  wants exit code 4 each time. Not covered: memory the C shims take with `malloc`
-  for the program does not pass through the spare.
+  One fault showed there and in the cloud guest: a refused program did not leave by its
+  own `ExitProcess` code. The program and the runtime draw on one budget, and a program
+  refused at the very end of it left the runtime nothing: after a `VirtualAlloc` refusal
+  four launches of five died on a jemalloc assertion (`Failed assertion: "ret"`; this
+  16.0-CURRENT libc has jemalloc's assertions on, a production libc would return NULL and
+  Rust would abort on the allocation error all the same), and after a `HeapAlloc` refusal
+  every launch ended with the loader's `Out of memory`. Fixed in the engine (Vaahana PR
+  176, `rt/win/host.rs`): on FreeBSD the runtime holds 16 MiB back, the program gets
+  writable memory only while that spare is held, a refusal hands it to the runtime, and
+  the program's next request takes it back or is refused too. The shims' `malloc` for the
+  program asks the same gate. So a Windows process is refused 16 MiB short of its commit
+  limit. The size is measured: after the handover the runtime maps 7.3 to 11.3 MiB on the
+  way out (the loader's allocator, a thread stack, allocator extents for threads that
+  allocate for the first time). The spawn check's checks 21 and 22 launch a program
+  refused through `VirtualAlloc` and one refused through `HeapAlloc` five times each and
+  want the program's own exit code every time; on the engine before the fix both fail.
+  Two things about the kernel came out of it, both true for every app under the rule:
+  - An anonymous `mmap` refused by `swapuse:deny` fails with EINVAL, not ENOMEM.
+  - **Freeing the low part of a run of adjacent anonymous mappings gives nothing back to
+    the limit.** In a jail at `swapuse:deny=256M`, a program mapped 1 MiB blocks until
+    refused (233), unmapped the 100 lowest and could then map none; unmapping the highest
+    16 gave 16 back, and a mapping the kernel had not merged with its neighbours
+    (`MAP_NOCORE`) gave all of itself back (which is how the spare is mapped). So a
+    long-running program that frees memory out of order loses budget for good until the
+    whole run goes. This has to be understood in the kernel, or fixed there, before
+    `commit_percent` is set on any machine (probe: `scripts/commit-limit/unmap-credit.c`;
+    not yet a gate).
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:
