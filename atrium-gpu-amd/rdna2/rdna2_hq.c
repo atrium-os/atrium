@@ -644,6 +644,23 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 bool
 rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 {
+	bool lost;
+
+	mtx_lock(&sc->hq_mtx);
+	lost = q->lost && (int32_t)(seq - q->lost_lo) > 0 &&
+	    (int32_t)(q->lost_hi - seq) >= 0;
+	mtx_unlock(&sc->hq_mtx);
+	return (lost || rdna2_hq_dropped(sc, q, seq));
+}
+
+/*
+ * Is `seq` in a dead range: dropped by a reset that is over? (Work lost to
+ * a queue reset that failed is not, until the GPU reset: a close still
+ * waits for it and asks for that reset.)
+ */
+bool
+rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
 	bool dead = false;
 	u_int d;
 
@@ -653,6 +670,23 @@ rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 		    (int32_t)(q->dead[d].hi - seq) >= 0;
 	mtx_unlock(&sc->hq_mtx);
 	return (dead);
+}
+
+/*
+ * This queue's reset failed; `fence` is from before its wave kill. What had
+ * not landed by then never counts as done, though the fence can still move
+ * before the GPU reset. The first failure's fence stands. hq_mtx held.
+ */
+static void
+hq_lost(struct rdna2_hq *q, uint32_t fence)
+{
+	if (!q->lost) {
+		q->lost_lo = fence;
+		q->lost_hi = fence;
+	}
+	if ((int32_t)(q->seq - q->lost_hi) > 0)
+		q->lost_hi = q->seq;
+	q->lost = true;
 }
 
 /*
@@ -716,6 +750,9 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;
 		fence = hq_wb(q)[WB_FENCE / 4];
+		if (q->lost && (int32_t)(fence - q->lost_lo) > 0)
+			fence = q->lost_lo;
+		q->lost = false;
 		if ((int32_t)(q->seq - fence) > 0)
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 	}
@@ -762,6 +799,9 @@ void
 rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw, uint32_t fence)
 {
 	if (q != hw) {
+		q->lost = hw->lost;
+		q->lost_lo = hw->lost_lo;
+		q->lost_hi = hw->lost_hi;
 		q->ndead = hw->ndead;
 		memcpy(q->dead, hw->dead, sizeof(q->dead));
 	}
@@ -835,9 +875,10 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			    "reset fails\n");
 			err2 = ETIMEDOUT;
 		}
-		if (err2 != 0)
+		if (err2 != 0) {
 			hq_mark_bad(sc, q, "would not reset", true);
-		else {
+			hq_lost(q, fence);
+		} else {
 			/*
 			 * What had not landed never runs: a dead range, so
 			 * other clients of a shared ring see EIO, not done.
@@ -870,7 +911,8 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 		hq_wb(q)[WB_FENCE / 4] = q->seq;
 		err = hq_program(sc, q);
-	}
+	} else
+		hq_lost(q, fence);
 	mtx_unlock(&sc->hq_mtx);
 	q->resets++;
 	return (err);

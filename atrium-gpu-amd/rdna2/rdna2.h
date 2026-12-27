@@ -515,6 +515,14 @@ struct rdna2_hq {
 		uint32_t lo, hi;
 	}		dead[RDNA2_HQ_DEAD_N];
 	/*
+	 * A reset of this queue failed, so a GPU reset is owed: (lost_lo,
+	 * lost_hi] was dropped, whatever the fence says by then. Kept apart
+	 * from dead[], which hq_mark_bad skips when it looks for whom to
+	 * charge; rdna2_hq_restore makes it a dead range. hq_mtx.
+	 */
+	bool		lost;
+	uint32_t	lost_lo, lost_hi;
+	/*
 	 * The last rdna2_hq_reset's fence, read before the waves were killed
 	 * and again after (as the old code read it), for the self-test.
 	 */
