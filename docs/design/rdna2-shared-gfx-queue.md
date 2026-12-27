@@ -665,7 +665,7 @@ is memory that every owner shares, and the cleaner does not clear it. So:
   VMID given a size on purpose;
 - then the attach, and every GPU reset, zeroes the ranges for VMIDs 1 to 15,
   and the same test reads none of A's words.
-  As built (branch `rdna2-gds`, not run yet): `rdna2_gds_close`, called by
+  As built (branch `rdna2-gds`): `rdna2_gds_close`, called by
   `rdna2_vm_init` and `rdna2_vm_restore`, writes 0 to the four registers of
   VMIDs 1 to 15 and reads them back; one that is not 0 fails the attach (no
   client node) or the recovery. Offsets are from Linux 7.3's
@@ -679,6 +679,17 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
   pass means nothing;
 - without the inject, `gdsregs` checks the ranges are 0 as attached, after a
   GFXOFF exit and after a GPU reset, and `gds` that B reads none of A's words.
+- first run (igpu-20261227T190257Z-gds): **the gap was real.** The reset gives
+  every VMID all 64 KiB of GDS and 64 GWS entries, and B read 16352 of A's 16384
+  words, 3 of 3. With the fix every range reads 0 in all three states, and B
+  read none. That run's verdict is still FAIL, for the `gds` jobs did not
+  complete in either arm, which the checks asked for. The likely cause: a GDS
+  access out of range never returns, so its wave hangs (RADV has a note that
+  streamout hangs with too little GDS). Open, that was the one wave with the
+  last word, which the shader's M0 can't take in; closed, it is every wave, and
+  the job is killed as any endless one is, with no GPU reset. The test now
+  leaves the last 256 bytes out, expects that kill when closed (`gds-refused`),
+  and runs an ordinary job after it (`gds-next`).
 - not read back: `COMPUTE_TMPRING_SIZE` and `SPI_TMPRING_SIZE`. They are
   registers a client's own IB sets, and scratch is addressed in its own VM.
 

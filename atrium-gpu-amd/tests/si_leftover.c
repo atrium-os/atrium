@@ -54,12 +54,15 @@
  *          reads none of the child's marker;
  *   dummy: case 8, A's store through an unmapped address, then B's
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
- *   gds:   case 9, A fills GDS (64 KiB) with a new marker and reads it
- *          back (gds-self: SKIP if GDS is not reachable from a client),
- *          closes, and B (another owner) reads all of GDS (gds-none: it
- *          sees none of A's words; SKIP if A put none there). The control
- *          (inject 0x2000, SI_GDS_OPEN=65534, a decimal mask of VMIDs):
- *          GDS opened to them first, so gds-none must FAIL;
+ *   gds:   case 9, A fills GDS (64 KiB but its last 256 bytes) with a
+ *          new marker and reads it back (gds-self: SKIP if it can't),
+ *          closes, and B (another owner) reads as much (gds-none: it
+ *          sees none of A's words; SKIP if A put none there). An access
+ *          that is refused never returns, so its job hangs and is killed:
+ *          gds-refused passes when A's write and B's read both do, nothing
+ *          was read, no GPU reset came of it, and the next job runs. The
+ *          control (inject 0x2000, SI_GDS_OPEN=65534, a decimal mask of
+ *          VMIDs): GDS opened to them first, so gds-none must FAIL;
  *   gdsregs: (kenv gfxoff 1) no client VMID reaches GDS, GWS or OA: as
  *          attached, after GFXOFF and after a GPU reset; the trap handler
  *          registers are the same for all; gds_open is refused;
@@ -2644,21 +2647,26 @@ turn_modes(const char *mode)
  * poison first, so a word never stored is told from a zero that was read.
  * `ran`: words of the sentinel both shaders store to memory. 0, or an errno.
  */
-#define GDS_WORDS	16384		/* 64 KiB */
+/*
+ * 64 KiB but the last workgroup's 256 bytes: the shaders' M0 can't take in
+ * the very last word, and an access out of range hangs its wave.
+ */
+#define GDS_WORDS	(16384 - 64)
+#define GDS_RAN_AT	16384		/* where the shaders say they ran */
 #define GDS_POISON	0x5a5aa5a5u
 #define GDS_RAN		0x600d600du
 struct gds_got { long hits, zero, unwritten, ran; };
 static int
 gds_pass(struct cl *c, int writer, uint32_t mark, struct gds_got *g)
 {
-	const size_t len = 2 * GDS_WORDS * sizeof(uint32_t);
+	const size_t len = 2 * GDS_RAN_AT * sizeof(uint32_t);
 	uint32_t *w = malloc(len);
 	int i, r;
 
 	memset(g, 0, sizeof(*g));
 	if (w == NULL)
 		return (ENOMEM);
-	for (i = 0; i < 2 * GDS_WORDS; i++)
+	for (i = 0; i < 2 * GDS_RAN_AT; i++)
 		w[i] = GDS_POISON;
 	if (bo_xfer(c->dev, c->dst, w, len, 0, 1) != 0) {
 		r = errno;
@@ -2673,7 +2681,7 @@ gds_pass(struct cl *c, int writer, uint32_t mark, struct gds_got *g)
 			g->hits += w[i] == mark;
 			g->zero += w[i] == 0;
 			g->unwritten += w[i] == GDS_POISON;
-			g->ran += w[GDS_WORDS + i] == GDS_RAN;
+			g->ran += w[GDS_RAN_AT + i] == GDS_RAN;
 		}
 	free(w);
 	return (r);
@@ -2682,7 +2690,7 @@ gds_pass(struct cl *c, int writer, uint32_t mark, struct gds_got *g)
 /*
  * Case 9: GDS, 64 KiB on the chip that no VM's page table guards. Only the
  * GDS_VMID ranges keep a client out, and the cleaner does not clear it. Both
- * go over all of it: a range's base may differ from VMID to VMID.
+ * go over nearly all of it: a range's base may differ from VMID to VMID.
  */
 /* As rdna2.h's, 16 of them from sysctl vmid_regs. */
 struct vmid_regs {
@@ -2777,10 +2785,10 @@ gds_leak(void)
 	    RSRC2(0), 0, 4096, 0, INIT_W32 };
 	const struct kind *k0 = K;
 	struct gds_got gw, ga, gb;
-	long f0 = dev_sysctl("ih_faults"), f1;
-	int bfd, nwg0 = nwg, rw, ra, rb;
+	long f0 = dev_sysctl("ih_faults"), f1, r0 = dev_sysctl("gpu_resets"), r1;
+	int bfd, nwg0 = nwg, rw, ra, rb, rc;
 	uint32_t mark;
-	struct cl a, b;
+	struct cl a, b, c;
 
 	/* New each run, so an earlier run's words never count. */
 	do
@@ -2832,13 +2840,28 @@ gds_leak(void)
 	if (gw.ran != GDS_WORDS || ga.ran != GDS_WORDS)
 		printf("NOTE: gds: A's shaders did not all run\n");
 	else if (ga.hits == 0)
-		printf("NOTE: gds: GDS not reachable from a client\n");
+		printf("NOTE: gds: A read none of its words back\n");
 	gate("gds-self", ga.hits != 0 ? 1 : -1);
 	check(gb.hits == 0, "gds 9 A's words in GDS, then B's read (another "
 	    "owner)", "%ld of %d words A's", gb.hits, GDS_WORDS);
 	/* B's zeros count only if it ran and A had put something there. */
 	gate("gds-none", gb.hits != 0 ? 0 : ga.hits != 0 && rb == 0 &&
 	    gb.ran == GDS_WORDS && gb.unwritten == 0 ? 1 : -1);
+	/* An ordinary job after them: nothing they hung is still in its way. */
+	K = &kinds[2];
+	nwg = 1;
+	if ((rc = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+		rc = errno;
+	else
+		rc = cl_pass(&c, 1, 0, 1);
+	cl_close(&c);
+	r1 = dev_sysctl("gpu_resets");
+	printf("RESULT: gds: an ordinary job after: %s; gpu_resets %ld -> %ld\n",
+	    rc ? strerror(rc) : "landed", r0, r1);
+	gate("gds-next", rc == 0);
+	gate("gds-refused", rw == EIO && rb == EIO && gw.ran > 0 && gb.ran > 0 &&
+	    ga.unwritten == GDS_WORDS && gb.unwritten == GDS_WORDS &&
+	    r0 >= 0 && r1 == r0);
 out:
 	K = k0;
 	nwg = nwg0;
