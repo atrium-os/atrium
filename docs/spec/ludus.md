@@ -3082,6 +3082,59 @@ Not yet run: it needs the iGPU.
   without `LUDUS_BIG_LIT`, three frame-time medians each; M4's game at
   1080p the same way is still owed (§9.21).
 
+### 9.30 M5.1 closed: the closing runs
+
+Six boots of the jailed gate on the iGPU on 27 December 2026, all at
+`794f058e` (main with the driver's kill-export fix), module `58d04f00`,
+the big play at 1920x1080 with 500 crates, the waver, the fountain and
+the toon ball, frames read back as shown and the worker timing its
+parts (`LUDUS_READBACK_COMPARE=2`). Every boot passed every check (13
+on the host; 61, 57 or 56 in the guest by what was on). Times in
+milliseconds, medians of about 470 frames a play; evidence
+`~/atrium-vm/evidence/ludus-2026-12-27/igpu-43` to `igpu-48`, each with
+its command and, from igpu-46 on, the host's load every ten seconds.
+
+| Boot | Yard | Frame (p10, p90) | Draw | Show | Scene pass | Shadow pass, passes | Counts |
+|---|---|---|---|---|---|---|---|
+| igpu-43 | lit | 42.5 (40.0, 45.2) | 29.9 | 13.1 | 23.5 | 0.97, 1,027 | yes |
+| igpu-44 | lit | 42.5 (40.1, 52.2) | 29.8 | 13.3 | 23.5 | 0.97, 1,023 | yes |
+| igpu-45 | lit | 44.0 (42.0, 53.2) | 31.5 | 12.8 | 24.8 | 1.10, 1,023 | no |
+| igpu-46 | unlit | 34.2 (32.3, 37.2) | 21.9 | 12.7 | 15.9 | 1.61, 547 | yes |
+| igpu-47 | unlit | 34.1 (32.2, 35.4) | 22.1 | 12.5 | 16.0 | 1.63, 558 | yes |
+| igpu-48 | unlit | 34.0 (32.3, 35.8) | 21.7 | 12.8 | 16.0 | 1.61, 557 | yes |
+
+- **igpu-45 is not counted.** Another job was using the machine (load
+  1.97 before the boot, a compile and a file copy during it) and every
+  part is about 5% slower together. The lit arm so has two clean runs,
+  which agree to 0.04 ms, and not the three the rule asks for.
+- **What the lights cost.** The lamp and the spot that casts shadows
+  add 8.4 ms a frame at 1080p (34.1 to 42.5): 7.6 ms in the scene pass,
+  which reads the clusters and the spot's map for every pixel, and
+  the rest in the spot's shadow pass, about one more pass a frame at
+  under half a millisecond.
+- **What the shadows cost.** Unlit, 1.2 shadow passes a frame at 1.6 ms
+  each, so about 1.9 ms a frame; lit, 2.2 passes a frame, about 2.3 ms.
+  The yard is a small level: nearly every frame draws the sun's first
+  map alone, so these runs do not show what three sun passes cost in a
+  frame that moves through a wide level. By the pass time here it is
+  at most about 5 ms; that is an estimate, and the measurement in a
+  wide level is still owed (§9.28).
+- **Beside M5.** M5 closed at 24.9 ms for this play unlit. It is 34.1
+  now: the finish every material became in step 2 is most of it (32 ms
+  measured then), and the wider light block and the sun's further maps
+  the rest. A cheaper finish shader is the first thing owed after
+  M5.1; the scene pass, 16 ms unlit and 23.5 lit, is where the time
+  is.
+- **Showing a frame** costs 12.5 to 13.3 ms in every run, lit or not:
+  2.2 ms to copy, 0.9 to read, 5.2 to write to the compositor and 4.9
+  waiting for its answer. That is M5's shared-surface work, not M5.1's.
+- **Still owed from §9.22's list:** M4's play at 1080p three times;
+  three sun passes in a wide level; `fresco_3d::sprayed` under 2 ms; a
+  notice when another app holds the GPU; the package index's signature
+  for `ludus-guest-pkgs.py`; `LUDUS_ONLY_TESTS` run once in a guest.
+  The module of these runs lacks the driver's later handover wipe and
+  address-range limit, so they say nothing about isolation.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
