@@ -1423,7 +1423,84 @@ job_of(uint32_t uid, uint32_t family)
 }
 
 #define KILL_FREE	3	/* rdna2.h RDNA2_KILL_FREE */
-#define EXIT_QUEUES	4	/* past KILL_FREE, so counting each would ban */
+#define EXIT_QUEUES	5	/* past KILL_FREE, so counting each would ban */
+
+/*
+ * A new client of `uid`, minted with room for n queues (the default quota is
+ * eight): c its VM and objects, q[] its n idle queues. 0 or an errno; what
+ * was made is in *c, q and *fd either way.
+ */
+static int
+front_open(uint32_t uid, uint32_t family, struct cl *c, int *q, int n, int *fd)
+{
+	struct atrium_gpu_client_open co;
+	struct atrium_gpu_queue_create qc;
+	int i, ctl, r = 0;
+
+	*fd = -1;
+	for (i = 0; i < n; i++)
+		q[i] = -1;
+	memset(c, 0, sizeof(*c));
+	c->vm = c->q = c->so = c->code = c->ib = c->dst = -1;
+	memset(&co, 0, sizeof(co));
+	co.struct_size = sizeof(co);
+	co.flags = ATRIUM_GPU_CLIENT_OWNER_UID;
+	co.owner_uid = uid;
+	co.quota.max_queues = (uint32_t)n + 1;
+	co.out_device_fd = -1;
+	if ((ctl = open(getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl", O_RDWR)) < 0)
+		return (errno);
+	if (ioctl(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &co) != 0)
+		r = errno;
+	close(ctl);
+	if (r != 0)
+		return (r);
+	*fd = co.out_device_fd;
+	if (cl_open(c, *fd, family) != 0)
+		return (errno);
+	close(c->q);
+	c->q = -1;
+	for (i = 0; i < n; i++) {
+		memset(&qc, 0, sizeof(qc));
+		qc.struct_size = sizeof(qc);
+		qc.family_id = family;
+		if (ioctl(c->vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+			return (errno);
+		q[i] = qc.out_queue_fd;
+	}
+	return (0);
+}
+
+/*
+ * A process of its own, a client of `uid`, exits with n queues hung: the
+ * exit closes them. 0, the errno of its setup, or -1.
+ */
+static int
+exit_hung(uint32_t uid, uint32_t family, int n)
+{
+	struct cl c;
+	int q[EXIT_QUEUES], fd, i, r, st;
+	pid_t pid;
+
+	if (n > EXIT_QUEUES)
+		return (-1);
+	fflush(stdout);
+	if ((pid = fork()) < 0)
+		return (errno);
+	if (pid == 0) {
+		r = front_open(uid, family, &c, q, n, &fd);
+		for (i = 0; i < n && r == 0; i++) {
+			c.q = q[i];
+			r = cl_endless(&c);
+		}
+		usleep(100000);		/* they run */
+		_exit(r);
+	}
+	if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st))
+		return (-1);
+	return (WEXITSTATUS(st));
+}
 
 /*
  * FRONT_QUEUES queues of one client on one VM, opened before any kill, then
@@ -1437,44 +1514,11 @@ kill_front(uint32_t uid, uint32_t family, const char *name)
 {
 	long n0 = dev_sysctl("hang_kills"), c0 = dev_sysctl("kill_charges");
 	long c1 = c0, who;
-	struct atrium_gpu_client_open co;
-	struct atrium_gpu_queue_create qc;
-	int q[FRONT_QUEUES], i, r = 0, fd = -1, ctl, at = 0, rs = 0, ok;
+	int q[FRONT_QUEUES], i, r, fd, at = 0, rs = 0, ok;
 	struct cl c;
 	char tok[32];
 
-	for (i = 0; i < FRONT_QUEUES; i++)
-		q[i] = -1;
-	memset(&c, 0, sizeof(c));
-	c.vm = c.q = c.so = c.code = c.ib = c.dst = -1;
-	/* A mint of its own: the default quota is eight queues. */
-	memset(&co, 0, sizeof(co));
-	co.struct_size = sizeof(co);
-	co.flags = ATRIUM_GPU_CLIENT_OWNER_UID;
-	co.owner_uid = uid;
-	co.quota.max_queues = FRONT_QUEUES + 1;
-	co.out_device_fd = -1;
-	if ((ctl = open(getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
-	    "/dev/atrium-gpu0ctl", O_RDWR)) < 0 ||
-	    ioctl(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &co) != 0)
-		r = errno;
-	else if (cl_open(&c, fd = co.out_device_fd, family) != 0)
-		r = errno;
-	if (ctl >= 0)
-		close(ctl);
-	if (r == 0) {
-		close(c.q);
-		c.q = -1;
-	}
-	for (i = 0; i < FRONT_QUEUES && r == 0; i++) {
-		memset(&qc, 0, sizeof(qc));
-		qc.struct_size = sizeof(qc);
-		qc.family_id = family;
-		if (ioctl(c.vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
-			r = errno;
-		else
-			q[i] = qc.out_queue_fd;
-	}
+	r = front_open(uid, family, &c, q, FRONT_QUEUES, &fd);
 	for (i = 0; i < FRONT_QUEUES && r == 0 && at == 0; i++) {
 		c.q = q[i];
 		q[i] = -1;
@@ -1519,20 +1563,21 @@ kill_front(uint32_t uid, uint32_t family, const char *name)
 }
 
 /*
- * Accounts a to a + 4. The first two close KILL_FREE hung queues
+ * Accounts a to a + 5. The first two close KILL_FREE hung queues
  * each, by turns, a new client each time: free. One more is charged to the
- * first alone. The third closes EXIT_QUEUES hung queues at once: one event
- * (two if it takes longer than the driver's window), free. The fourth's hung
+ * first alone. The third's process exits with EXIT_QUEUES hung queues: one
+ * event, free. The fourth's hung
  * queue is left to the hang check, then closed: one event. The fifth opens
  * its queues up front and closes them, hung, more than a second apart: the
- * fourth close is charged.
+ * fourth close is charged. The sixth is four processes that each exit with
+ * one: the fourth is charged.
  */
 static void
 kill_charge(uint32_t a, uint32_t family, const char *name)
 {
 	long r0 = dev_sysctl("gpu_resets"), n0 = dev_sysctl("hang_kills");
 	long c0 = dev_sysctl("kill_charges"), n1, c1, uid, took;
-	struct cl c[EXIT_QUEUES];
+	struct cl c;
 	struct timespec t0;
 	char tok[32];
 	int i, r = 0, ja, jb, ma, fd, ok;
@@ -1581,35 +1626,25 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 
 	n0 = dev_sysctl("hang_kills");
 	c0 = dev_sysctl("kill_charges");
-	for (i = 0; i < EXIT_QUEUES; i++)
-		c[i].vm = c[i].q = c[i].so = c[i].code = c[i].ib = c[i].dst = -1;
-	r = (fd = mint_uid(a + 2)) < 0 ? errno : 0;
-	for (i = 0; i < EXIT_QUEUES && r == 0; i++)
-		r = cl_open(&c[i], fd, family) != 0 ? errno : cl_endless(&c[i]);
-	usleep(100000);
-	for (i = 0; i < EXIT_QUEUES; i++)
-		cl_close(&c[i]);
-	if (fd >= 0)
-		close(fd);
+	r = exit_hung(a + 2, family, EXIT_QUEUES);
 	n1 = dev_sysctl("hang_kills");
 	c1 = dev_sysctl("kill_charges");
 	ja = job_of(a + 2, family);
-	ok = r == 0 && n0 >= 0 && (n1 == n0 + 1 || n1 == n0 + 2) && c1 == c0 &&
-	    ja == 0;
-	check(ok, "killcharge: an exit with many hung queues is not charged",
+	ok = r == 0 && n0 >= 0 && n1 == n0 + 1 && c1 == c0 && ja == 0;
+	check(ok, "killcharge: an exit with many hung queues counts once",
 	    "%s: %d queues %s; hang_kills %ld -> %ld, kill_charges %ld -> "
-	    "%ld; its next job %s", name, EXIT_QUEUES, r ? strerror(r) : "ok",
-	    n0, n1, c0, c1, ja ? strerror(ja) : "ok");
+	    "%ld; its next job %s", name, EXIT_QUEUES, r < 0 ? "child lost" :
+	    r ? strerror(r) : "ok", n0, n1, c0, c1, ja ? strerror(ja) : "ok");
 	snprintf(tok, sizeof(tok), "kill-exit-%s", name);
 	gate(tok, ok);
 
 	n0 = n1;
 	r = (fd = mint_uid(a + 3)) < 0 ? errno : 0;
 	if (r == 0)
-		r = cl_open(&c[0], fd, family) != 0 ? errno : cl_endless(&c[0]);
+		r = cl_open(&c, fd, family) != 0 ? errno : cl_endless(&c);
 	if (r == 0) {
-		ja = cl_wait(&c[0], 20000);
-		cl_close(&c[0]);
+		ja = cl_wait(&c, 20000);
+		cl_close(&c);
 	}
 	if (fd >= 0)
 		close(fd);
@@ -1622,6 +1657,23 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	snprintf(tok, sizeof(tok), "kill-hung-%s", name);
 	gate(tok, ok);
 	kill_front(a + 4, family, name);
+
+	/* Exits do not merge: four processes, a hung queue each. */
+	c0 = dev_sysctl("kill_charges");
+	for (i = r = 0; i <= KILL_FREE && r == 0; i++) {
+		c1 = dev_sysctl("kill_charges");
+		r = exit_hung(a + 5, family, 1);
+		usleep(1100000);
+	}
+	n1 = dev_sysctl("kill_charges");
+	ma = mint_err(a + 5);
+	ok = r == 0 && c0 >= 0 && c1 == c0 && n1 == c0 + 1 && ma == EBUSY;
+	check(ok, "killcharge: the fourth exit with a hung queue is charged",
+	    "%s: exits %s; kill_charges %ld, before the fourth %ld, after %ld; "
+	    "its next mint: %s", name, r < 0 ? "lost" : r ? strerror(r) : "ok",
+	    c0, c1, n1, ma ? strerror(ma) : "made");
+	snprintf(tok, sizeof(tok), "kill-exits-%s", name);
+	gate(tok, ok);
 }
 
 static int

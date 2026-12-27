@@ -1454,9 +1454,10 @@ for the hang check or 1 s for a close, so a loop of it must cost something.
 account: the app's uid (each app has its own for each person), else the jail,
 so a new client of the same app does not start at none. Three events a minute
 (`RDNA2_KILL_FREE`) are free; the next bans the jail and the uid for 60 s, as
-an owed reset does. Kills within 0.9 s (`RDNA2_KILL_EVENT`) of an event's
-first are that event, so an app that exits with several busy queues is one or
-two, while hung queues closed one after another count as time passes,
+an owed reset does. All the kills of one process's exit are one event (branch
+`rdna2-kill-teardown`, not built yet), told by its pid and start time. Kills
+within 0.9 s (`RDNA2_KILL_EVENT`) of an event's first are that event too, while
+hung queues closed one after another count as time passes,
 whenever they were made. There is no minting pause, since nobody else lost
 work; before `gfx_share` goes on, a kill that drops other clients' work must
 be charged at once, never free. The windows are in `sbinuptime`, which does

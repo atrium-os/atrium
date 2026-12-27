@@ -38,6 +38,8 @@
  * pause began, never the device.
  */
 #include "rdna2.h"
+#include <sys/proc.h>
+#include <sys/resourcevar.h>
 #include "rdna2_gc.h"
 
 #define RECOVER_WINDOW_S	60	/* three resets in this window: dead */
@@ -146,14 +148,31 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 }
 
 /*
+ * The exit this thread is part of (its process is closing every file), 0:
+ * none. The start time tells a pid used again from the one before.
+ */
+static uint64_t
+kill_exit_id(void)
+{
+	const struct proc *p = curproc;
+	const struct timeval *t = &p->p_stats->p_start;
+
+	if ((p->p_flag & P_WEXIT) == 0)
+		return (0);
+	return (((uint64_t)t->tv_sec * 1000000 + t->tv_usec) << 20 |
+	    ((uint32_t)p->p_pid & 0xfffff));
+}
+
+/*
  * q's waves had to be killed: its work hung (4 s), or would not end in the
  * time a close gives it (1 s). The other clients wait that long, so an
  * account gets RDNA2_KILL_FREE such events a minute and is banned at the
  * next one, like one that owed a reset. The account is the app's uid, else
  * the jail, so a new client of the same app does not start again at none.
  *
- * Kills within RDNA2_KILL_EVENT of an event's first are that event: an app
- * that exits with several busy queues is one or two. The window is not
+ * All the kills of one process's exit are one event (every exit an event
+ * counts is remembered, so two that take turns are two). Kills within
+ * RDNA2_KILL_EVENT of an event's first are that event too. The window is not
  * moved on by them, so closing hung queues one after another is an event
  * each time it is over, whenever the queues were made. No minting pause:
  * with gfx_share off nobody else's work was lost (before it goes on, a kill
@@ -165,6 +184,7 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	const sbintime_t now = sbinuptime();
 	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
 	    q->blame;
+	const uint64_t eid = kill_exit_id();
 	u_int i, pick = 0;
 	bool charge;
 
@@ -183,13 +203,25 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	if (sc->kills[pick].who != who) {
 		memset(&sc->kills[pick], 0, sizeof(sc->kills[pick]));
 		sc->kills[pick].who = who;
-	} else if (now - sc->kills[pick].at[0] < RDNA2_KILL_EVENT)
-		return;
+	} else {
+		for (i = 0; eid != 0 && i < RDNA2_KILL_FREE; i++)
+			if (sc->kills[pick].exit[i] == eid)
+				return;
+		if (now - sc->kills[pick].at[0] < RDNA2_KILL_EVENT) {
+			/* The rest of this exit is that event as well. */
+			if (sc->kills[pick].exit[0] == 0)
+				sc->kills[pick].exit[0] = eid;
+			return;
+		}
+	}
 	charge = RDNA2_RECENT(now, sc->kills[pick].at[RDNA2_KILL_FREE - 1],
 	    RDNA2_BAN_S);
-	for (i = RDNA2_KILL_FREE - 1; i > 0; i--)
+	for (i = RDNA2_KILL_FREE - 1; i > 0; i--) {
 		sc->kills[pick].at[i] = sc->kills[pick].at[i - 1];
+		sc->kills[pick].exit[i] = sc->kills[pick].exit[i - 1];
+	}
 	sc->kills[pick].at[0] = now;
+	sc->kills[pick].exit[0] = eid;
 	sc->hang_kills++;
 	if (!charge || (sc->inject & RDNA2_INJECT_NO_CHARGE) != 0)
 		return;

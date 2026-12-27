@@ -282,7 +282,11 @@ struct rdna2_softc {
 	 * Hung queues killed, by account (rdna2_kill_note): the last
 	 * RDNA2_KILL_FREE events, newest first, 0 none. hq_mtx.
 	 */
-	struct { int64_t who; sbintime_t at[RDNA2_KILL_FREE]; } kills[64];
+	struct {
+		int64_t		who;
+		sbintime_t	at[RDNA2_KILL_FREE];
+		uint64_t	exit[RDNA2_KILL_FREE];	/* kill_exit_id, 0 none */
+	} kills[64];
 	u_int			hang_kills;	/* counted in all */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
@@ -447,8 +451,8 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
 /*
  * Events (rdna2_kill_note) in which an account's hung queues were killed
- * that are free a minute. Kills within RDNA2_KILL_EVENT of an event's first
- * are that event: less than a graphics queue's close gives its work
+ * that are free a minute. One process's exit is one event, however long it
+ * takes. Else kills within RDNA2_KILL_EVENT of an event's first are that event: less than a graphics queue's close gives its work
  * (GQ_CLOSE_MS), so two of those are never one.
  */
 #define RDNA2_KILL_FREE		3
