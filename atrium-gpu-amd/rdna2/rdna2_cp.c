@@ -724,7 +724,7 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    "%s, the hang %s (seq %u, fence at the stop %u)\n",
 	    rdna2_hq_done(qb, sb2) ? "done" : "NOT DONE",
 	    rdna2_hq_done(qb, sb) ? "DONE" : "not done", sb,
-	    rdna2_hq_fence(qb));
+	    rdna2_hq_landed(qb));
 	ok = ok && ea == 0 && eb == ETIMEDOUT && rdna2_hq_done(qb, sb2) &&
 	    !rdna2_hq_done(qb, sb);
 	return (ok ? 0 : EIO);

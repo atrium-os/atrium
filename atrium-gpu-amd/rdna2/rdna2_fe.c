@@ -716,6 +716,7 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 	else {
 		sc->gq_users++;
 		q->ring = sc->gq_ring;
+		q->ring_gen = sc->gq_gen;
 		q->gfx = true;
 		q->live = true;
 		q->seq = q->ring->seq;	/* nothing of its own yet: done */
@@ -757,7 +758,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	seq = q->seq;
 	mtx_unlock(&sc->hq_mtx);
 	if (r->live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
-		fence = rdna2_hq_fence(r);	/* before the kill */
+		fence = rdna2_hq_landed(r);	/* before the kill */
 		killed = true;
 		rdna2_hq_kill_vmid(sc, q->vmid);
 		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
@@ -768,14 +769,17 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		}
 	}
 	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
-		fence = rdna2_hq_fence(r);	/* the old order */
+		fence = rdna2_hq_landed(r);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
 	q->live = false;
 	/* The last client's stop frees the ring: q answers for itself now. */
-	rdna2_hq_end(q, r, killed ? fence : rdna2_hq_fence(r));
+	KASSERT(q->ring_gen == sc->gq_gen, ("rdna2: stop: the shared ring was "
+	    "freed under a live client (%u, now %u)", q->ring_gen, sc->gq_gen));
+	rdna2_hq_end(q, r, killed ? fence : rdna2_hq_landed(r));
 	if (--sc->gq_users == 0) {
 		gone = r;
 		sc->gq_ring = NULL;
+		sc->gq_gen++;		/* the ring is freed below */
 		sc->gq_making = true;	/* a new client waits for the stop */
 	}
 	mtx_unlock(&sc->hq_mtx);
@@ -1163,24 +1167,28 @@ fe_q_reset(struct rdna2_softc *sc, void *q)
  * until it is stopped (the ring may be freed then).
  */
 static struct rdna2_hq *
-fe_q_hw(void *q)
+fe_q_hw(struct rdna2_softc *sc, void *q)
 {
 	struct rdna2_hq *h = q;
 
-	return (h->ring != NULL && !h->ended ? h->ring : h);
+	if (h->ring == NULL || h->ended)
+		return (h);
+	KASSERT(h->ring_gen == sc->gq_gen, ("rdna2: a graphics queue reads a "
+	    "shared ring that was freed (%u, now %u)", h->ring_gen, sc->gq_gen));
+	return (h->ring);
 }
 
 /* Did the CP stop moving on this queue? (rptr report, dwords) */
 uint32_t
-rdna2_fe_q_rptr(void *q)
+rdna2_fe_q_rptr(struct rdna2_softc *sc, void *q)
 {
-	return (rdna2_hq_rptr(fe_q_hw(q)));
+	return (rdna2_hq_rptr(fe_q_hw(sc, q)));
 }
 
 static void
 fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 {
-	rdna2_hq_report(sc, fe_q_hw(q), why);
+	rdna2_hq_report(sc, fe_q_hw(sc, q), why);
 }
 
 /*
@@ -1709,9 +1717,9 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	if (rdna2_hq_dead(sc, fe_q_hw(q), seq))
+	if (rdna2_hq_dead(sc, fe_q_hw(sc, q), seq))
 		return (RDNA2_FE_CQ_DEAD);
-	return (rdna2_hq_done(fe_q_hw(q), seq) ? RDNA2_FE_CQ_DONE :
+	return (rdna2_hq_done(fe_q_hw(sc, q), seq) ? RDNA2_FE_CQ_DONE :
 	    RDNA2_FE_CQ_PENDING);
 }
 
