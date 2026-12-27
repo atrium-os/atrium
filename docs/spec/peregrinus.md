@@ -834,7 +834,17 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   from loading. With the machine at 200 in the cloud guest, the
   spawn check's jails got `swapuse:deny` equal to their limit (the 256 MiB program is
   refused at 208 MiB) and an image decoder worker's 256 MiB jail got 512 MiB. No machine
-  sets `commit_percent` yet.
+  sets `commit_percent` yet. Under KVM on girivs-ubuntu the same day (main 67f1d79c,
+  kernel.atrium f5c60bc84, 4 vCPU, 4 GiB, machine at 200): spawn check 20 of 20, the
+  256 MiB program refused at 208 MiB in 0.1 s in 4 of 4 launches (it took all 1024 MiB
+  there without the rule); `scripts/commit-limit-vm-check.sh` 9 of 9;
+  `scripts/vm-background-check.sh` 33 of 33 with its 96 MiB jails at `swapuse:deny=192M`.
+  An app cannot fill its `/atrium` tmpfs to dodge the count: the mount is 1 MiB,
+  root-owned 0755, and a create as the app's uid inside the jail fails with EACCES.
+  Open: when the Windows program is refused, the runtime then dies on a jemalloc
+  assertion (`Failed assertion: "ret"`) instead of exiting itself; the app is stopped
+  either way, but the engine's own allocations share the app's limit and need a
+  reserve or a clean exit path.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:
