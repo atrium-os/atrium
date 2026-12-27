@@ -29,7 +29,9 @@ use fresco_3d::{FinishParams, FINISH};
 use fresco_3d::{StageAssetParams, StagedParams, STAGED, STAGE_ASSET};
 pub use fresco_3d::STAGE_INTERFACE;
 use fresco_3d::{PoseParams, SkinnedParams, POSE, POSE_JOINT_BYTES, SKINNED};
-pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
+pub use fresco_3d::{
+    LightParams as Light, PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun,
+};
 use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
 
 /// Ask a long-lived worker for its counts.
@@ -97,7 +99,16 @@ pub struct Finish {
     pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<Texture>,
+    /// How much of the surface is there, 0..=1, times the alpha of the
+    /// material's texture; read as `alpha` says. A cut-out surface is
+    /// absent where that is under its cutoff; a blended one's colour
+    /// joins what is behind it, casts no shadow and is drawn after the
+    /// opaque scene, the farthest object first.
+    pub opacity: f32,
+    pub alpha: Alpha,
 }
+
+pub use index::Alpha;
 
 /// A game's own surface stage, from the title's assets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -189,6 +200,10 @@ impl Model {
     }
 }
 
+/// A point light or a spot in the scene ([`Scene::light`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Lamp(u32);
+
 /// A source of particles in the scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Emitter {
@@ -204,6 +219,14 @@ pub struct Stats {
     pub shown: u64,
     /// Vertex, index and texel bytes the worker has sent to its device.
     pub device_bytes: u64,
+    /// Lights the last frame's picture lacks: a cell of the view lit by
+    /// more than `fresco_3d::MAX_CELL_LIGHTS` keeps its strongest, and
+    /// this counts the rest over all cells. Spread the lights out, or
+    /// shorten their ranges, until it is 0.
+    pub lights_left_out: u64,
+    /// Blended objects the last frame's picture lacks, as more than
+    /// `fresco_3d::MAX_BLENDED`.
+    pub blended_left_out: u64,
 }
 
 /// How long the worker's recent frames took, in microseconds.
@@ -378,6 +401,16 @@ impl Scene {
             occlusion_strength: finish.occlusion_strength,
             emissive: finish.emissive,
             emissive_texture: named(finish.emissive_texture),
+            alpha: finish.opacity,
+            alpha_mode: match finish.alpha {
+                Alpha::Opaque => fresco_3d::ALPHA_OPAQUE,
+                Alpha::Cut(_) => fresco_3d::ALPHA_CUT,
+                Alpha::Blended => fresco_3d::ALPHA_BLENDED,
+            },
+            alpha_cutoff: match finish.alpha {
+                Alpha::Cut(cutoff) => cutoff,
+                _ => 0.0,
+            },
         };
         self.set(node, FINISH, &params)?;
         Ok(Material(node))
@@ -605,6 +638,20 @@ impl Scene {
         self.set(node, ENVIRONMENT, environment)
     }
 
+    /// Put a point light or a spot in the scene: at most
+    /// `fresco_3d::MAX_LIGHTS`, each within the record's limits, or the
+    /// frame that would show it is refused. It casts no shadow.
+    pub fn light(&mut self, light: &Light) -> Result<Lamp> {
+        let lamp = Lamp(self.node()?);
+        self.set_light(lamp, light)?;
+        Ok(lamp)
+    }
+
+    /// Move a light or change it.
+    pub fn set_light(&mut self, lamp: Lamp, light: &Light) -> Result<()> {
+        self.set(lamp.0, fresco_3d::LIGHT, light)
+    }
+
     pub fn set_sun(&mut self, sun: &Sun) -> Result<()> {
         let node = match self.sun {
             Some(node) => node,
@@ -638,8 +685,10 @@ impl Scene {
         let word = |at: usize| -> Option<u64> {
             Some(u64::from_le_bytes(reply.get(at..at + 8)?.try_into().ok()?))
         };
-        match (word(0), word(8), word(16)) {
-            (Some(frames), Some(shown), Some(device_bytes)) => Ok(Stats { frames, shown, device_bytes }),
+        match (word(0), word(8), word(16), word(24), word(32)) {
+            (Some(frames), Some(shown), Some(device_bytes), Some(lights_left_out), Some(blended_left_out)) => {
+                Ok(Stats { frames, shown, device_bytes, lights_left_out, blended_left_out })
+            }
             _ => Err(Error::Protocol("stats reply")),
         }
     }

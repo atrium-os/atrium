@@ -405,6 +405,12 @@ fn run() -> Result<(), String> {
         println!("waver 1");
     }
 
+    // The level's point lights and spots, and how many cast shadows.
+    if !index.lights.is_empty() {
+        println!("lights {}", index.lights.len());
+        println!("shadowed {}", index.lights.iter().filter(|light| light.shadow == 1).count());
+    }
+
     // What the level has drawn by a stage of the title's own.
     if !index.looks.is_empty() {
         println!("looks {}", index.looks.len());
