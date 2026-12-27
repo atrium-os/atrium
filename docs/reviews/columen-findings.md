@@ -5574,7 +5574,33 @@ Review of 2de36fe (no High). Asked for and built:
     random and bad slots, kinds and rights among them, and
     compares each answer with the model's; an extension of the
     walk that already goes through `Enters` where there is one.
-    The plant must then be found by it. One boot's longest
+    The plant must then be found by it.
+    **First part built (2026-12-27, not reviewed).** In the walks
+    whose calls are made as traps, eleven methods now go by the
+    `Call` trap on their capability with the method as the label
+    and their slots as addresses in the words (`method_trap` in
+    the lockstep): `Frame.Unmap` and `Seal`, `PageTable.Unmap`,
+    `Thread.Resume`, `Suspend`, `SetSpace`, `SetIpcBuffer`,
+    `BindSchedContext`, `SetReserve` and `SetRoot`,
+    `SchedContext.Unbind`. One goes by trap where the thread has
+    an address for every slot by which the model lets it reach
+    the slot as the method's row says (its root CNode, or one
+    CNode capability there), and the capability is of the
+    method's kind; a few hundred a walk do, and one walk asserts
+    five of them by number. Planted: `Resume` made as `Suspend`,
+    and `BindSchedContext` with its two slots changed over; each
+    is found by eight walks, and neither by any test of the
+    lockstep before. What the walk found of the harness, not of
+    the kernel: a trap that waits looks once before it lets the
+    lock go, and a look answers the other cores first, so the
+    model is given the core's serve right after such a call
+    (asserted to happen). **Still owed:** the CNode's methods
+    (made on a CNode capability with indices, `Revoke` among them,
+    which the first plant needs), `Retype`, `Map` and the methods
+    with numbers; `SetRoot`, whose walk never asks for the trap
+    code's own count of steps; and arguments that are wrong on
+    purpose (a slot not there, the wrong kind, a right missing),
+    with the answer the method's row and the model's lookup give. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.

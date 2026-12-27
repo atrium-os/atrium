@@ -259,6 +259,9 @@ enum TableAt {
 }
 
 type A = columen_model::SlotAddr;
+/// The steps the trap code gives a method that is made in steps
+/// (`STEPS` in `columen_kernel::call`).
+const TRAP_STEPS: u32 = 32;
 
 #[derive(Clone, Debug)]
 enum AtOp {
@@ -1013,6 +1016,7 @@ impl World {
                 traps: false,
                 trapped: [None; CORES],
                 by_trap: 0,
+                methods_by_trap: 0,
                 kept_said: false,
                 until: u64::MAX,
                 unfound: 0,
@@ -4566,6 +4570,9 @@ struct CoreSeen {
     yielded: u64,
     registers_saved: u64,
     stopped_at_entry: u64,
+    /// Traps that waited and answered another core's record in the
+    /// same entry.
+    served_in_trap: u64,
     stopped_by_record: u64,
     threads_named: u64,
     threads_held_dead: u64,
@@ -4652,6 +4659,9 @@ struct Cored {
     /// of it, the thread that made it and where.
     trapped: [Option<(columen_kernel::call::Pending, Header, u64)>; CORES],
     by_trap: u64,
+    /// How many of them were methods of an object, made by the
+    /// `Call` trap with the method's label (review finding C-W-2).
+    methods_by_trap: u64,
     /// Whether the last trap's status said that what the answer
     /// carried was kept.
     kept_said: bool,
@@ -5554,7 +5564,25 @@ impl World {
                 set(CAPABILITY, addr(at).raw());
                 set(TIMEOUT, deadline);
             }
-            ref other => panic!("{other:?} has no trap here"),
+            // A method of an object: the `Call` trap on its
+            // capability, the method as the label, and the slots it
+            // works on as addresses in the words.
+            ref other => {
+                let (method, on, slots) = self
+                    .method_trap(other)
+                    .unwrap_or_else(|| panic!("{other:?} has no trap here"));
+                let info = columen_abi::MessageInfo::new(method.raw(), slots.len() as u8, 0);
+                set(TRAP, Trap::Call.raw());
+                set(CAPABILITY, addr(on).raw());
+                set(TIMEOUT, until);
+                set(INFO, info.unwrap().raw());
+                for (i, which) in WORDS.into_iter().enumerate() {
+                    let stale = 0x5eed_0000 + i as u64;
+                    set(which, slots.get(i).map_or(stale, |a| addr(*a).raw()));
+                }
+                self.cored.as_deref_mut().unwrap().methods_by_trap += 1;
+                METHODS_SEEN.with_borrow_mut(|seen| *seen.entry(method.raw()).or_default() += 1);
+            }
         }
         // A thread with a message buffer says there what it accepts
         // and into which slots: everything, into none, as the calls
@@ -5621,6 +5649,76 @@ impl World {
         cored.hw.steps = 0;
         let went = went?;
         self.went(core, went, (thread, base))
+    }
+
+    /// The method `op` is when the thread that makes it makes it by
+    /// the `Call` trap, the address of the capability it is made on
+    /// and the addresses of the slots it names, in the order of the
+    /// method's words (`columen_abi::arguments`). None for an
+    /// operation that is no such method here, or that names a slot
+    /// the thread has no address for with the rights the method's
+    /// row asks, or whose capability is not of the method's kind: those are made as before, without the
+    /// trap code, since what the trap answers to them is the
+    /// lookup's matter and not the method's.
+    fn method_trap(&self, op: &Op) -> Option<(columen_abi::Method, A, Vec<A>)> {
+        use columen_abi::Method;
+        let actor = self.actor?;
+        let root = self.model.thread_root(actor)?;
+        let (method, on, slots): (Method, SlotRef, Vec<SlotRef>) = match *op {
+            Op::Unmap(f) => (Method::FrameUnmap, f, vec![]),
+            Op::Seal(f) => (Method::FrameSeal, f, vec![]),
+            Op::UnmapTable(t) => (Method::PageTableUnmap, t, vec![]),
+            Op::Resume(t) => (Method::ThreadResume, t, vec![]),
+            Op::Suspend(t) => (Method::ThreadSuspend, t, vec![]),
+            Op::UnbindSched(s) => (Method::SchedContextUnbind, s, vec![]),
+            Op::SetSpace(t, s) => (Method::ThreadSetSpace, t, vec![s]),
+            Op::SetBuffer(t, f) => (Method::ThreadSetIpcBuffer, t, vec![f]),
+            Op::BindSched(t, s) => (Method::ThreadBindSchedContext, t, vec![s]),
+            Op::SetReserve(t, Some(s)) => (Method::ThreadSetReserve, t, vec![s]),
+            // The trap code gives the call its own count of steps.
+            Op::SetRoot(t, c, TRAP_STEPS) => (Method::ThreadSetRoot, t, vec![c]),
+            _ => return None,
+        };
+        // An address the thread has for the slot, by which the model
+        // lets it reach the slot as the method's row says: in its
+        // root CNode, or through the first capability there that
+        // leads to the slot's CNode and carries the rights.
+        let here = |s: SlotRef, reach: columen_abi::arguments::Reach| {
+            use columen_abi::arguments::Reach as R;
+            let reach = match reach {
+                R::Use => columen_model::Reach::Use,
+                R::Place => columen_model::Reach::Place,
+                R::Own => columen_model::Reach::Own,
+                R::Remove => columen_model::Reach::Remove,
+                R::Revoke => columen_model::Reach::Revoke,
+                R::Take => columen_model::Reach::Take,
+            };
+            let ways = std::iter::once(None).chain((0..CN as u16).map(Some));
+            ways.map(|via| A {
+                via,
+                index: s.index,
+            })
+            .find(|a| self.model.resolve(root, *a, reach) == Ok(s))
+        };
+        let layout = columen_abi::arguments::layout(method)?;
+        let at = here(on, layout.on)?;
+        let slots: Option<Vec<A>> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| match layout.word(i) {
+                Some(columen_abi::arguments::Word::Slot(reach)) => here(s, reach),
+                _ => None,
+            })
+            .collect();
+        let k = &self.kernel;
+        let cap = k
+            .thread_root(self.headers[&actor.0])
+            .ok()
+            .flatten()
+            .and_then(|root| k.resolve(root, addr(at), columen_core::Reach::Use).ok())
+            .and_then(|name| k.slot(name).ok())
+            .and_then(|at| k.cap(at).ok().flatten())?;
+        (!cap.zombie && cap.kind == method.object()).then_some((method, at, slots?))
     }
 
     /// The address of the trap page of the thread `core` runs.
@@ -6002,11 +6100,14 @@ impl World {
             }
             _ => false,
         };
+        let method_by_trap = cored.traps && self.method_trap(op).is_some();
+        let cored = self.cored.as_deref_mut().unwrap();
         let by_trap = cored.traps
             && self.actor.is_some()
             && !method
             && (!carries || answer_by_trap)
             && (caps_by_trap
+                || method_by_trap
                 || matches!(
                     op,
                     Op::CallUntil(..)
@@ -6038,6 +6139,20 @@ impl World {
                 .run_with(core as u32, &mut cored.hw, kernel_side)
         };
         let cored = self.cored.as_deref_mut().unwrap();
+        // The trap code looks once at a call that waits before it
+        // lets the lock go, and a core that looks answers the others
+        // first (`retire`): in the model that is the core's serve,
+        // right after its call.
+        if by_trap && matches!(k, Ok(Ran::Waiting)) {
+            match cored.joined.step(JoinStep::Serve { core }) {
+                Ok(JoinOutcome::Stepped) => {
+                    cored.seen.served_in_trap += 1;
+                    trap_seen(32);
+                }
+                Err(JoinError::NotEnabled) => {}
+                other => panic!("{other:?} from the serve of a trap that waits"),
+            }
+        }
         let k_answer: Result<JoinOutcome, &'static str> = match k {
             Ok(Ran::Done) => Ok(JoinOutcome::Done),
             Ok(Ran::Preempted) => Ok(JoinOutcome::Preempted),
@@ -17312,7 +17427,10 @@ fn faults_where_time_is_lent_made_as_traps_go_alike_in_both() {
     deadline_walk(false, true, false, (true, false));
     deadline_walk(false, true, false, (true, true));
     let seen = TRAPS_SEEN.get();
-    assert!([0, 1, 12, 13, 14].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    assert!(
+        [0, 1, 12, 13, 14, 32].iter().all(|n| seen[*n] > 0),
+        "{seen:?}"
+    );
 }
 
 /// Capabilities in messages, by traps (kernel spec §6.1.3): the
@@ -17395,6 +17513,8 @@ std::thread_local! {
     /// calls refused because what they carry is not accepted; traps
     /// after which two more slots hold a capability, and three; and
     /// calls with two capabilities or more that were refused.
+    /// (32) traps that waited and answered another core's record in
+    /// the same entry.
     static TRAPS_SEEN: std::cell::Cell<[u64; 33]> = const { std::cell::Cell::new([0; 33]) };
 }
 
@@ -17438,6 +17558,13 @@ fn registers_seen(which: usize) {
     });
 }
 
+thread_local! {
+    /// How often each method of an object was made by its trap in
+    /// this thread's walks, by the method's number.
+    static METHODS_SEEN: std::cell::RefCell<std::collections::BTreeMap<u16, u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 fn trap_seen(which: usize) {
     TRAPS_SEEN.with(|seen| {
         let mut all = seen.get();
@@ -17455,6 +17582,22 @@ fn calls_and_receives_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
+    // Methods of objects went by their trap too, each by its own
+    // label (review finding C-W-2): mappings taken away, threads
+    // stopped and started, time bound and taken back.
+    let methods = METHODS_SEEN.with_borrow(Clone::clone);
+    for method in [
+        columen_abi::Method::FrameUnmap,
+        columen_abi::Method::ThreadBindSchedContext,
+        columen_abi::Method::ThreadResume,
+        columen_abi::Method::ThreadSuspend,
+        columen_abi::Method::SchedContextUnbind,
+    ] {
+        assert!(
+            methods.get(&method.raw()).is_some_and(|n| *n > 0),
+            "{method:?} in {methods:x?}"
+        );
+    }
     assert!(
         [0, 1, 2, 3, 7, 8, 9, 15].iter().all(|n| seen[*n] > 0),
         "{seen:?}"
