@@ -36,6 +36,8 @@ pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refus
 account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
 loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
+scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
+cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
@@ -90,10 +92,11 @@ root_task() { # features, where to
 }
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
-    -p columen-probe -p columen-memory --target x86_64-unknown-none >&2 \
+    -p columen-probe -p columen-memory -p columen-scheduler --target x86_64-unknown-none >&2 \
     || gate_abort "the root task's cells did not build"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-scheduler" "$RUN/scheduler"
 # The loader with a list of the probe, and of the probe with its first
 # segment to be written and run (the byte the tour changes); and the
 # loader to run, whose list is empty: there is no cell to load yet.
@@ -118,7 +121,7 @@ listed() { # loader
 }
 check "the loader holds the hashes of its two files, and the one to run holds neither" 2,0 \
     "$(listed "$RUN/loader"),$(listed "$RUN/loader-empty")"
-export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty" COLUMEN_CELL_SCHEDULER="$RUN/scheduler"
 # The same root tasks with something in the memory manager's place that
 # is late, says nothing, or stops.
 for how in late silent stops; do
@@ -138,11 +141,11 @@ COLUMEN_CELL_LOADER="$RUN/loader" root_task "--features test-kernel" "$RUN/test"
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0,0,0 \
-    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader")"
+check "no program has a trap instruction of its own" 0,0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \

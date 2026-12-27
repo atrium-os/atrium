@@ -182,9 +182,7 @@ impl<G: Gate> Root<'_, G> {
             new.cnode
                 .mint(&k, way.slot(), PARENT, Rights::WRITE, number)?;
             let (Time::Own(budget, period) | Time::Reserve(budget, period)) = time;
-            self.own
-                .sched_control
-                .configure(&k, sched, budget, period, self.own.core)?;
+            self.give_time(sched, (budget, period))?;
             new.thread(&k, &ready, sched, matches!(time, Time::Reserve(..)))?;
             new.thread.resume(&k)?;
             self.look_after(Cell {

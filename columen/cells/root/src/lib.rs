@@ -12,6 +12,7 @@ extern crate std;
 pub mod grants;
 pub mod loader;
 pub mod memory;
+pub mod scheduler;
 #[cfg(feature = "test-kernel")]
 pub mod second;
 pub mod starting;
@@ -20,7 +21,7 @@ mod tests;
 #[cfg(feature = "test-kernel")]
 pub mod tour;
 
-use columen_abi::boot::What;
+use columen_abi::boot::{Info, Processor, What};
 use columen_abi::FOREVER;
 use columen_rt::arch::x86_64::Seed;
 use columen_rt::cap::{
@@ -109,8 +110,6 @@ pub struct Own {
     pub root: Cap<CNode>,
     /// Its thread.
     pub thread: Cap<Thread>,
-    /// The right to give time.
-    pub sched_control: Cap<SchedControl>,
     /// The right to vouch for code.
     pub exec: Cap<ExecGrant>,
     /// The right to put devices behind domains.
@@ -122,6 +121,29 @@ pub struct Own {
     pub trap_page: Cap<Frame>,
     /// The core it runs on.
     pub core: u32,
+}
+
+/// The machine's cores, by the kernel's numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Cores {
+    /// How many there are: at most 64, the most that are used here.
+    pub count: u32,
+    /// A bit for each that does not run.
+    pub left: u64,
+}
+
+impl Cores {
+    /// The ones the boot information names.
+    fn of(info: &Info<'_>) -> Cores {
+        let mut cores = Cores { count: 0, left: 0 };
+        for processor in info.entries::<Processor>().take(64) {
+            if processor.left != 0 {
+                cores.left |= 1u64.checked_shl(cores.count).unwrap_or(0);
+            }
+            cores.count = cores.count.saturating_add(1);
+        }
+        cores
+    }
 }
 
 /// The root task.
@@ -138,6 +160,12 @@ pub struct Root<'a, G: Gate> {
     /// The machine's memory that is not its own, until the memory
     /// manager is started.
     rest: Option<Rest>,
+    /// The right to give time, until the scheduler is started: from
+    /// then on [`scheduler::Scheduler`] holds it, which can do nothing
+    /// with it but start the scheduler again.
+    pub(crate) control: Option<Cap<SchedControl>>,
+    /// The cores the kernel has.
+    pub(crate) cores: Cores,
     /// Its address space, likewise. Nothing is mapped at
     /// [`WINDOW_AT`] but by [`Root::start`].
     pub(crate) space: Space,
@@ -180,13 +208,14 @@ impl<'a, G: Gate> Root<'a, G> {
         let own = Own {
             root: Cap::at(slot(What::Root)?),
             thread: Cap::at(slot(What::Thread)?),
-            sched_control: Cap::at(slot(What::SchedControl)?),
             exec: Cap::at(slot(What::ExecGrant)?),
             iommu: Cap::at(slot(What::IommuControl)?),
             irq: Cap::at(slot(What::IrqControl)?),
             trap_page: Cap::at(slot(What::TrapPage)?),
             core: boot.info().header().boot_core,
         };
+        let control = Cap::at(slot(What::SchedControl)?);
+        let cores = Cores::of(boot.info());
         let space: Cap<SpaceKind> = Cap::at(slot(What::Space)?);
         let mut slots = Slots::of_boot(boot.info()).ok_or(lacking)?;
         let mut memory = Untypeds::of_boot(boot.info()).ok_or(lacking)?;
@@ -216,6 +245,8 @@ impl<'a, G: Gate> Root<'a, G> {
             slots,
             memory,
             rest: Some(Rest(rest)),
+            control: Some(control),
+            cores,
             space,
             grants,
             endpoint,
@@ -301,6 +332,22 @@ impl<'a, G: Gate> Root<'a, G> {
             .ok_or(Error::NoSlot)?;
         *place = Some(cell);
         Ok(())
+    }
+
+    /// Put time into a context, on the core the root task runs on.
+    ///
+    /// # Errors
+    /// `NoRights` once the scheduler is started: time comes from there
+    /// then. The kernel's.
+    pub(crate) fn give_time(
+        &self,
+        sched: Cap<Sched>,
+        (budget, period): (u64, u64),
+    ) -> Result<(), Error> {
+        let control = self
+            .control
+            .ok_or(Error::Kernel(columen_abi::Error::NoRights))?;
+        control.configure(&self.k, sched, budget, period, self.own.core)
     }
 
     /// Whether a cell with this number can be looked after.

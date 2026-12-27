@@ -8,6 +8,7 @@
 use crate::grants::{remove, What};
 use crate::loader::{Loader, LOADER};
 use crate::memory::{Memory, MANAGER, RESERVE};
+use crate::scheduler::SCHEDULER;
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
@@ -32,6 +33,8 @@ use columen_rt::memory::{Space, Untypeds};
 use columen_rt::record::Given;
 use columen_rt::slots::Slots;
 use columen_rt::{Error, Gate, Registers};
+use columen_scheduler::client::{No as NoTime, State as Times};
+use columen_scheduler::Class;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A gate that notes which methods and traps the kernel said yes to.
@@ -728,10 +731,7 @@ fn dry<G: Gate>(
     const LONG: u64 = RESERVE.1 << 3;
     let k = root.k;
     let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
-    let reserve = |period| {
-        let control = root.own.sched_control;
-        control.configure(&k, sched, RESERVE.0, period, root.own.core)
-    };
+    let reserve = |period| root.give_time(sched, (RESERVE.0, period));
     let before = it.opener.state(&k, soon()).map_err(no)?;
     reserve(LONG)?;
     let mut longest = 0u64;
@@ -919,9 +919,27 @@ struct Bench {
 }
 
 impl Bench {
-    /// The probe as a cell of the loader's, with a service and a chunk
-    /// of memory if it has no account: its account's number.
+    /// The probe as a cell of the loader's, on time that the root task
+    /// gives it: its account's number.
     fn start<G: Gate>(
+        &self,
+        root: &Root<'_, Noted<G>>,
+        account: bool,
+        soon: impl Fn() -> u64,
+    ) -> Result<u64, NoCell> {
+        let time: Cap<Sched> = self
+            .memory
+            .make_at(&root.k, self.time, 0)
+            .map_err(NoCell::Call)?;
+        root.give_time(time, (1 << 20, 1 << 21))
+            .map_err(NoCell::Call)?;
+        self.start_on(root, account, soon)
+    }
+
+    /// The probe as a cell of the loader's, with a service and a chunk
+    /// of memory if it has no account, on the time in slot `time`: its
+    /// account's number.
+    fn start_on<G: Gate>(
         &self,
         root: &Root<'_, Noted<G>>,
         account: bool,
@@ -936,15 +954,7 @@ impl Bench {
             asker.give(&k, LOADED, (Given::Service, 1), service, soon())?;
             asker.memory(&k, LOADED, soon())?;
         }
-        let time: Cap<Sched> = self
-            .memory
-            .make_at(&k, self.time, 0)
-            .map_err(NoCell::Call)?;
-        let configured =
-            root.own
-                .sched_control
-                .configure(&k, time, 1 << 20, 1 << 21, root.own.core);
-        configured.map_err(NoCell::Call)?;
+        let time = Cap::at(self.time);
         asker.start(&k, LOADED, (time, false), self.parent, &soon)?;
         // The loader has the time now, and nobody else.
         let deleted = root.own.root.delete(&k, self.time.index());
@@ -1110,6 +1120,11 @@ fn loading<G: Gate>(
     let cut = cut_short(root, &loader, soon, none);
     said.done("time-taken-in-the-middle", cut);
 
+    if let Err(e) = giving(root, said, &bench, soon) {
+        said.why(&e);
+        said.check("giving", false);
+    }
+
     // It stops, and what it started runs on, until the root task ends
     // that by its own way to the memory manager.
     let account = bench.start(root, false, soon).map_err(not)?;
@@ -1136,6 +1151,180 @@ fn loading<G: Gate>(
     }
     root.slots.give_back(time.index());
     Ok(())
+}
+
+/// The scheduler: cells the loader starts run on times it gives, on
+/// this core and on another; a time that ends is gone from a cell that
+/// runs; and what it gave is used also while it is stopped, until it
+/// is started again.
+fn giving<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    bench: &Bench,
+    soon: impl Fn() -> u64,
+) -> Result<(), Error> {
+    let k = root.k;
+    let here = root.own.core;
+    let rate = root.clock.and_then(|c| c.rate()).map(|r| r.hz);
+    let milli = rate.ok_or(Error::NoSlot)? / 1000;
+    let cores = u64::from(root.cores.count);
+    let started = root.start_scheduler();
+    let Some(it) = said.done("scheduler-started", started) else {
+        return Ok(());
+    };
+    said.check("scheduler-has-room", room(root, SCHEDULER));
+    let state = |k: &Kernel<'_, Noted<G>>, core| it.way.state(k, core, soon());
+    let free = |own, free, times| {
+        Ok(Times {
+            own,
+            free,
+            times,
+            more: 64u64.saturating_sub(times),
+            cores,
+        })
+    };
+    // Two eighths and a 32nd of this core are out, each rounded up.
+    let whole = free(0, 70, 0);
+    let refused_now = root.give_time(Cap::at(bench.time), (0, 0));
+    said.check(
+        "scheduler-state",
+        it.times == 64
+            && state(&k, here) == whole
+            && state(&k, root.cores.count) == Err(NoTime::Refused)
+            && refused(&refused_now, Status::NoRights),
+    );
+
+    // Five of twenty milliseconds, on this core.
+    let period = milli.saturating_mul(20);
+    let ask = |k: &Kernel<'_, Noted<G>>, n, core| {
+        let deadline = (n, Class::Deadline);
+        it.way.time(
+            k,
+            deadline,
+            (milli.saturating_mul(5), period),
+            core,
+            bench.time,
+            soon(),
+        )
+    };
+    let given = ask(&k, 1, Some(here));
+    // 46 parts are one more than there are, and a number is given
+    // once. Both answers would come into an empty slot.
+    let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let time = |n, budget, core| {
+        let deadline = (n, Class::Deadline);
+        it.way
+            .time(&k, deadline, (budget, milli), core, spare_at, soon())
+    };
+    let too_much = time(2, milli.saturating_mul(451) / 1000, Some(here));
+    let twice = time(1, milli / 10, None);
+    root.slots.give_back(spare);
+    said.check(
+        "time-is-given",
+        given == Ok(here)
+            && state(&k, here) == free(25, 45, 1)
+            && twice == Err(NoTime::Refused)
+            && too_much == Err(NoTime::Limit),
+    );
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    said.check(
+        "cell-on-a-given-time",
+        whole_probe(root, &heard, LOADED, 0b1110),
+    );
+    let quiet = |heard: Result<Event, Error>| refused(&heard, Status::TimedOut);
+    let stays = quiet(root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1)));
+    // It takes all it is given, and no more, before the change and
+    // after it.
+    // The least of three: a machine that has something else to do
+    // meanwhile only adds to it.
+    let part = |k: &Kernel<'_, Noted<G>>| {
+        let once = || away(k, milli.saturating_mul(200), milli / 2);
+        once().min(once()).min(once())
+    };
+    let some = part(&k);
+    let changed = it
+        .way
+        .change(&k, 1, (milli.saturating_mul(8), period), soon());
+    let more = part(&k);
+    let ended = it.way.end(&k, 1, &soon);
+    let none = part(&k);
+    let parts = |a, b, c| {
+        let line = Line::new().text("root away").hex(a).text(" then").hex(b);
+        line.text(" then").hex(c).text(" of 3e8").say(k.gate);
+    };
+    parts(some, more, none);
+    said.check("budget-is-kept", stays && (200..320).contains(&some));
+    said.check(
+        "time-is-changed",
+        changed == Ok(()) && (340..480).contains(&more),
+    );
+    said.check("time-is-taken", ended == Ok(()) && none < 50);
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    said.check("time-is-free-again", state(&k, here) == whole);
+
+    // The core with the most room is another.
+    let given = ask(&k, 2, None);
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    said.check(
+        "cell-on-another-core",
+        given.is_ok_and(|core| core != here && state(&k, core) == free(25, 50, 1))
+            && state(&k, here) == free(0, 70, 1)
+            && whole_probe(root, &heard, LOADED, 0b1110),
+    );
+    // It is ended by its time alone, before it is answered.
+    let ended = it.way.end(&k, 2, &soon);
+    let gone = bench.loader.asker.end(&k, LOADED, &soon);
+    said.check("ended-on-another-core", ended == Ok(()) && gone == Ok(()));
+
+    // It stops. What it gave goes on, until it is started again.
+    let given = ask(&k, 3, Some(here));
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    let whole_one = whole_probe(root, &heard, LOADED, 0b1110);
+    let stays = quiet(root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1)));
+    let thread = root.cell(SCHEDULER).map(|cell| cell.thread);
+    let stopped = thread.is_some_and(|thread| thread.suspend(&k).is_ok());
+    let at = root
+        .clock
+        .and_then(|c| c.after(counter(), 5_000_000))
+        .unwrap_or(FOREVER);
+    let deaf = it.way.state(&k, here, at).is_err();
+    let on = part(&k);
+    said.check(
+        "times-outlast-the-scheduler",
+        given == Ok(here) && whole_one && stays && stopped && deaf && (200..320).contains(&on),
+    );
+    let it = it.again(root)?;
+    let off = part(&k);
+    parts(on, off, 0);
+    let state = it.way.state(&k, here, soon());
+    said.check("scheduler-starts-again", state == whole && off < 50);
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    it.down(root)
+}
+
+/// How many parts in 1000 of the next `counts` this core does not run
+/// the root task, which does nothing but let others run. A `Yield`
+/// that takes less than `short` came back to it at once: this image's
+/// kernel says a line each time, which takes a tenth of a millisecond.
+fn away<G: Gate>(k: &Kernel<'_, G>, counts: u64, short: u64) -> u64 {
+    let begun = counter();
+    let end = begun.saturating_add(counts);
+    let mut away = 0u64;
+    let mut last = begun;
+    while last < end {
+        ipc::yield_now(k);
+        let now = counter();
+        let took = now.saturating_sub(last);
+        if took > short {
+            away = away.saturating_add(took);
+        }
+        last = now;
+    }
+    let all = last.saturating_sub(begun);
+    away.saturating_mul(1000).checked_div(all).unwrap_or(0)
 }
 
 /// A cell calls the loader over and over, and its time is taken away
@@ -1219,7 +1408,7 @@ fn cut_short<G: Gate>(
     let ended = matches!(ended, Ok(()) | Err(NoCell::Refused));
     // To begin, to send a part and to end were each done.
     const ALL: u64 = 1 << BEGIN | 1 << FILE | 1 << END;
-    if cut == 16 && odd == 0 && done > cut && labels == ALL && ended && none(&k) {
+    if cut >= 16 && odd == 0 && done > cut && labels == ALL && ended && none(&k) {
         Ok(())
     } else {
         Err(Error::BadAnswer(cut << 8 | odd))
@@ -1359,7 +1548,9 @@ fn tour<G: Gate>(
     said.done("grant-bind", own.exec.bind(&k, space, bound_at));
     said.done(
         "interrupt-time",
-        own.sched_control.interrupt_time(&k, own.core),
+        root.control
+            .ok_or(Error::NoSlot)
+            .and_then(|control| control.interrupt_time(&k, own.core)),
     );
 
     if let Some(group) = device.and_then(|d| d.group) {

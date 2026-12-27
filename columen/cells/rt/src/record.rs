@@ -66,6 +66,15 @@ pub enum Given {
     /// No capability of its own: how many counts of the time counter
     /// it is to wait at most for an answer from what is in this slot.
     Patience = 12,
+    /// What puts time into contexts, with the right to use it. The
+    /// number: how many counts of the time counter a second has.
+    Control = 13,
+    /// No capability: how many cores there are.
+    Cores = 14,
+    /// No capability: some of a core's time is out already. The
+    /// number: the parts in 100, and above bit 32 the core. A core
+    /// that is not named has none out.
+    Spoken = 15,
 }
 
 impl Given {
@@ -85,6 +94,9 @@ impl Given {
             10 => Given::Exec,
             11 => Given::TrapPage,
             12 => Given::Patience,
+            13 => Given::Control,
+            14 => Given::Cores,
+            15 => Given::Spoken,
             _ => return None,
         })
     }
@@ -105,6 +117,9 @@ impl Given {
             Given::Exec => 10,
             Given::TrapPage => 11,
             Given::Patience => 12,
+            Given::Control => 13,
+            Given::Cores => 14,
+            Given::Spoken => 15,
         }
     }
 }

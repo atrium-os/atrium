@@ -29,6 +29,11 @@ pub const END: u16 = 3;
 /// more there can be in all, and how many cores there are.
 pub const STATE: u16 = 4;
 
+/// What the scheduler says to whoever started it, once, in a call: it
+/// is there and serves when that is answered. Word: how many times
+/// there can be.
+pub const READY: u16 = 1;
+
 /// Whatever core has the most room.
 pub const ANY: u64 = u64::MAX;
 

@@ -70,6 +70,7 @@ dependencies = [
  "columen-memory",
  "columen-place",
  "columen-rt",
+ "columen-scheduler",
 ]
 
 [[package]]

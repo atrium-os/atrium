@@ -278,7 +278,7 @@ hashes. A window at another free address is no fault, and passes.
   spec §6.2): the loader goes on on its reserve, to the end of the step.
   **Checked on a boot** (`time-taken-in-the-middle`): a cell begins, fills and ends another through
   the loader over and over, and the root task takes its time away at ever other moments, asks the
-  loader something itself, and gives the time back. It ends when 16 calls were cut short: each ended
+  loader something itself, and gives the time back. It ends when 16 calls were cut short, and one of each kind was not: each ended
   with `Cancelled`, the loader answered the root task every time, and at the end every row and every
   chunk is back. This showed that a step which needs the memory manager cannot finish on the reserve,
   which §4 had wrong; the cell can then only be ended, and is.

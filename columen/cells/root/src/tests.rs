@@ -169,7 +169,6 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
         own: Own {
             root: Cap::at(at(10)),
             thread: Cap::at(at(11)),
-            sched_control: Cap::at(at(12)),
             exec: Cap::at(at(13)),
             iommu: Cap::at(at(14)),
             irq: Cap::at(at(15)),
@@ -179,6 +178,8 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
         slots,
         memory: Untypeds::of_record(&Record::read(&words).unwrap(), Given::Memory).unwrap(),
         rest: None,
+        control: Some(Cap::at(at(12))),
+        cores: crate::Cores { count: 1, left: 0 },
         space: Space::new(Cap::at(at(17))),
         grants: Grants::over(18).unwrap(),
         endpoint: Cap::at(at(19)),

@@ -174,7 +174,7 @@ impl<G: Gate> Root<'_, G> {
         &mut self,
         number: u64,
         (label, words): (u16, u8),
-        (budget, period): (u64, u64),
+        reserve: (u64, u64),
     ) -> Result<[u64; 6], Error> {
         let soon = || {
             let clock = self.clock.as_ref()?;
@@ -190,9 +190,7 @@ impl<G: Gate> Root<'_, G> {
             _ => return Err(gone),
         };
         let sched = self.cell(number).ok_or(gone)?.sched;
-        self.own
-            .sched_control
-            .configure(&self.k, sched, budget, period, self.own.core)?;
+        self.give_time(sched, reserve)?;
         match self.next(Some(&Message::empty(label)), NO_WAIT) {
             Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(said),
             Ok(_) => Err(gone),

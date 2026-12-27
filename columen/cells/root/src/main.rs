@@ -42,6 +42,9 @@ mod program {
         if let Err(e) = root.start_loader(&memory) {
             stop_saying(4, e.word())
         }
+        if let Err(e) = root.start_scheduler() {
+            stop_saying(5, e.word())
+        }
         stop_saying(3, root.serve().word())
     }
 

@@ -222,3 +222,41 @@ cut short, and counts from what the kernel was told, not from the books, what is
 its last period: never more than the core's or the asker's most, and never more than the books say. 39
 planted faults, all found, and the unchanged copy passes; one of them (a context that is still bound) was
 found only after a test was added for it, and another (a word too many in `Change`) likewise.
+
+## 13. Step 2 as built: it runs
+
+The scheduler is a cell, started by the root task after the memory manager and the loader. It is
+passive on a reserve of a 32nd of a core, and makes its 64 contexts when it starts.
+
+- **What it is told.** The start record has three new entries: `Control` (the `SchedControl`, with the
+  counts of the time counter in a second), `Cores` (how many), and `Spoken` (for a core: the parts out
+  already). The root task works out the last from the three servers' reserves: 13, 13 and 4 parts
+  of its own core, so 70 are left there and 75 on every other. A core that does not run is all out,
+  and nothing is given on it.
+- **The bounds,** from that rate: no budget under 20 microseconds, no period of a deadline over 100
+  milliseconds, slices of 10 milliseconds at most, or 2 in the background. Guesses, for §8 to correct.
+- **`SchedControl` leaves the root task's hands.** `start_scheduler` moves it into `Scheduler`, in a
+  field nobody else can name, and the one thing that can be done with it is `Scheduler::again`. The
+  root task can then give no time itself (`NoRights`) and so makes no more cells of its own: they come
+  from the loader, on time from the scheduler.
+- **When it stops,** what it gave goes on being used, with nobody to change it. **When it is started again,
+  every time it gave is gone,** because the contexts were made from its memory. The ways to it stay
+  good, since the endpoint is the root task's: whoever had a time asks again. To keep the times over a
+  restart, the contexts and the books would have to live outside the cell. That is not built, and
+  is a question for when there is a supervisor.
+- **The client** (`client.rs`) says `NoTime` for an answer whose context did not arrive, which is ended
+  like any other.
+
+Boot checks, twelve, on the software machine with three cores: it starts, and has room; its state is what the
+reserves leave; a time is given, 46 parts where 45 are free are not, and neither is a number twice;
+a cell the loader starts runs on it; with 25 parts it gets 26 to 28 of 100 (measured from outside,
+which counts the kernel's own work with it), changed to 40 it gets 41, and none after `End`; the parts are free
+again; a cell with a time on any core runs on another, where there is most room; what was given goes
+on while the scheduler is stopped, and is gone when it has started again. No number here is a timing of
+a product: §8 is that.
+
+Eight planted faults, each found by these checks: what is spoken for ignored, a clock that stands still, a copy
+that cannot be bound, an answer without its context, bounds from a wrong rate, a restart over what is left
+of the last run, a root task that keeps its right, and one core only.
+
+Not in yet: promises (stage 2), and the measurements.

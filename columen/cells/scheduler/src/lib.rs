@@ -22,13 +22,14 @@
 #![no_std]
 
 pub mod calls;
+pub mod client;
 #[cfg(test)]
 mod tests;
 
 use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, LIMIT, REFUSED, STATE};
-use columen_abi::{Error as Status, SlotAddr};
-use columen_rt::cap::{CNode, Cap, Kernel, Sched, SchedControl};
-use columen_rt::ipc;
+use columen_abi::{Error as Status, Rights, SlotAddr, Taking, Transfer, FOREVER};
+use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply, Sched, SchedControl};
+use columen_rt::ipc::{self, Heard, Incoming, Message};
 use columen_rt::memory::BUSY_TRIES;
 use columen_rt::{again, Error, Gate};
 
@@ -36,6 +37,10 @@ use columen_rt::{again, Error, Gate};
 pub const WHOLE: u32 = 100;
 /// The most parts of a core that go to deadlines, as in Laminar.
 pub const MOST_DEADLINE: u32 = 75;
+/// How many times there are at most, of all askers.
+pub const TIMES: usize = 64;
+/// How many cores there are at most.
+pub const CORES: usize = 64;
 /// How many words a request has at most.
 pub const WORDS: usize = 5;
 /// How many steps of a revoke one `END` makes.
@@ -178,6 +183,24 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// The ones there are, for a time counter of so many counts a
+    /// second: no budget under 20 microseconds, no period of a
+    /// deadline over 100 milliseconds, and slices of 10 milliseconds
+    /// at most, or 2 in the background.
+    #[must_use]
+    pub fn of(counts_in_a_second: u64) -> Bounds {
+        let micros = |n: u64| {
+            let counts = u128::from(counts_in_a_second).saturating_mul(u128::from(n));
+            u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        };
+        Bounds {
+            least: micros(20),
+            deadline: micros(100_000),
+            shared: micros(10_000),
+            background: micros(2_000),
+        }
+    }
+
     /// Whether these are words for the class.
     fn hold(&self, class: Class, budget: u64, period: u64) -> bool {
         let (longest, whole) = match class {
@@ -279,12 +302,17 @@ pub struct Own<'a> {
     pub root: Cap<CNode>,
     /// What puts time into a context.
     pub control: Cap<SchedControl>,
+    /// Where it is asked.
+    pub endpoint: Cap<Endpoint>,
+    /// What holds the asker.
+    pub reply: Cap<Reply>,
     /// The slot of the first row's context in the root CNode; the
     /// others follow. Each is the owner's capability, and nothing has
     /// been made from it.
     pub first: u32,
     /// For each core, the parts of it that are out already, which
     /// deadlines are not to have: the reserves of the servers there.
+    /// All of them for a core that does not run.
     pub spoken: &'a [u32],
     /// What a budget and a period can be.
     pub bounds: Bounds,
@@ -386,6 +414,65 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         }
     }
 
+    /// Serve for ever. Back only with an error that stays.
+    pub fn serve(&mut self) -> Error {
+        let mut answer: Option<Answer> = None;
+        let mut failed = 0u32;
+        loop {
+            match self.next(answer.take()) {
+                Ok(request) => {
+                    failed = 0;
+                    answer = request.map(|request| self.handle(&request));
+                }
+                Err(e) => {
+                    failed = failed.saturating_add(1);
+                    if failed >= SERVE_TRIES {
+                        return e;
+                    }
+                    // As the memory manager: refused for want of time,
+                    // it runs again only with its reserve filled.
+                    if e != Error::Kernel(Status::NotConfigured) {
+                        ipc::yield_now(&self.k);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Give the last answer and wait for the next request; nothing
+    /// for what is none.
+    fn next(&mut self, answer: Option<Answer>) -> Result<Option<Request>, Error> {
+        let k = self.k;
+        let Own {
+            endpoint, reply, ..
+        } = self.own;
+        // Nobody has a capability to send it.
+        let nothing = Taking::new(0, false, false, 0).ok_or(Error::NoSlot)?;
+        k.buffer.ok_or(Error::NoBuffer)?.take_into(&[], nothing)?;
+        let served = match answer {
+            None => ipc::recv(&k, endpoint, reply, FOREVER),
+            Some(answer) => {
+                // A copy that can be bound and lent. Whether it was
+                // taken is not asked: an asker that did not get it ends
+                // the time.
+                let rights = Rights::READ.union(Rights::WRITE);
+                let gift = answer.gift.map(|slot| [(slot, Transfer::Copy(rights))]);
+                let message = Message {
+                    label: answer.label,
+                    words: answer.words(),
+                    caps: gift.as_ref().map_or(&[], |g| g.as_slice()),
+                };
+                ipc::reply_recv(&k, reply, endpoint, &message, FOREVER)?
+            }
+        };
+        match served.heard? {
+            Heard::Message(message) => Ok(Some(request(&message))),
+            // Its endpoint is nobody's for faults and its thread
+            // listens to no notification.
+            Heard::Fault(_) | Heard::Notified(_) => Ok(None),
+        }
+    }
+
     fn done(&mut self, asker: Asker, request: &Request, now: u64) -> Result<Answer, Why> {
         let badge = request.badge;
         let [first, second, third, fourth, fifth] = request.words;
@@ -434,9 +521,12 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     }
 
     /// The most parts of `core` that go to deadlines, or none if there
-    /// is no such core.
+    /// is no such core or it has nothing to give: it does not run.
     fn most(&self, core: u32) -> Option<u32> {
         let spoken = self.own.spoken.get(usize::try_from(core).ok()?)?;
+        if *spoken >= WHOLE {
+            return None;
+        }
         Some(WHOLE.saturating_sub(*spoken).min(MOST_DEADLINE))
     }
 
@@ -469,7 +559,8 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             };
             self.rows.iter().filter(same).count()
         };
-        (0..cores).min_by_key(|core| here(*core))
+        let there = (0..cores).filter(|core| self.most(*core).is_some());
+        there.min_by_key(|core| here(*core))
     }
 
     fn ask(
@@ -647,6 +738,25 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             self.row(n)?.stage = Stage::Ending;
         }
         told
+    }
+}
+
+/// How often the server's own receive may fail, one time after the
+/// other, before that is its end.
+const SERVE_TRIES: u32 = 10_000;
+
+/// The request a message is. All words of a call to the scheduler are
+/// in registers: with more it is none.
+fn request(message: &Incoming) -> Request {
+    let mut words = [0; WORDS];
+    for (to, from) in words.iter_mut().zip(message.first) {
+        *to = from;
+    }
+    Request {
+        badge: message.badge,
+        label: message.label,
+        count: usize::from(message.words),
+        words,
     }
 }
 

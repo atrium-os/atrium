@@ -1,0 +1,219 @@
+//! The start of the scheduler, which says who has how much of each
+//! core (docs/spec/columen-scheduler.md §4, §13).
+
+use crate::memory::{bytes_for, STACK_BITS, START};
+use crate::starting::Plan;
+use crate::{loader, memory, Root, KEPT_BITS};
+use columen_abi::{Error as Status, Rights};
+use columen_place::Image;
+use columen_rt::cap::{Cap, Endpoint, SchedControl, Untyped};
+use columen_rt::record::{Entry, Given, MOST_GIVEN};
+use columen_rt::{Error, Gate};
+use columen_scheduler::calls::READY;
+use columen_scheduler::client::Way;
+use columen_scheduler::{parts, Asker, Class, CORES, MOST_DEADLINE, TIMES, WHOLE};
+
+include!(concat!(env!("OUT_DIR"), "/SCHEDULER_IMAGE.rs"));
+
+/// The scheduler's number among the cells.
+pub const SCHEDULER: u64 = 3;
+/// The root task's number as an asker.
+const ASKER: u32 = 1;
+
+/// The slots of its CNode for what it is started with; from [`FIRST`]
+/// on what is empty. Slot 1 is every cell's way to the root task.
+const ROOT: u32 = 2;
+const OWN: u32 = 3;
+const SERVES: u32 = 4;
+const CONTROL: u32 = 5;
+const FIRST: u32 = 6;
+/// How many slots there are: one for each time, and as many again for
+/// the rest.
+const SLOT_BITS: u8 = 7;
+const _: () = assert!(TIMES * 2 == 1 << SLOT_BITS);
+/// The memory for what it makes itself: every context there can be,
+/// and who it serves.
+const OWN_BITS: u8 = 14;
+/// Its time once it is ready, for what nobody lends it any: a 32nd.
+/// Its longest step is a small part of the memory manager's.
+const RESERVE: (u64, u64) = (1 << 20, 1 << 25);
+
+/// The scheduler, as the root task has it.
+#[derive(Debug)]
+pub struct Scheduler {
+    /// The way to it.
+    pub way: Way,
+    /// Its endpoint, without a badge and with the owner's right: other
+    /// askers' ways are made from it.
+    pub endpoint: Cap<Endpoint>,
+    /// How many times there can be.
+    pub times: u64,
+    control: Control,
+}
+
+/// The right to give time, while the scheduler has a copy of it. What
+/// holds this can start the scheduler again, and nothing else.
+#[derive(Debug)]
+struct Control(Cap<SchedControl>);
+
+impl Scheduler {
+    /// Start it again, after it stopped or in the middle of its work.
+    /// Every time it gave is gone: whoever had one asks again, through
+    /// the way it has.
+    ///
+    /// # Errors
+    /// As [`Root::start_scheduler`]. The root task can give time
+    /// again then, until it starts a scheduler.
+    pub fn again<G: Gate>(self, root: &mut Root<'_, G>) -> Result<Scheduler, Error> {
+        let (endpoint, way) = (self.endpoint, self.way);
+        self.stopped(root)?;
+        root.run_scheduler(endpoint, way)
+    }
+
+    /// Take it down: its memory goes, and with it every time.
+    fn stopped<G: Gate>(self, root: &mut Root<'_, G>) -> Result<(), Error> {
+        root.control = Some(self.control.0);
+        match root.take_down(SCHEDULER) {
+            Ok(_) | Err(Error::Kernel(Status::EmptySlot)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Take it down for good, which only a test does.
+    ///
+    /// # Errors
+    /// The kernel's.
+    #[cfg(feature = "test-kernel")]
+    pub fn down<G: Gate>(self, root: &mut Root<'_, G>) -> Result<(), Error> {
+        let slots = [self.way.0.slot(), self.endpoint.slot()];
+        self.stopped(root)?;
+        for slot in slots {
+            root.own.root.delete(&root.k, slot.index())?;
+            root.slots.give_back(slot.index());
+        }
+        Ok(())
+    }
+}
+
+impl<G: Gate> Root<'_, G> {
+    /// Start the scheduler, and wait until it is ready. After the
+    /// memory manager and the loader: from then on every time comes
+    /// from there, and the root task can make no cell with
+    /// [`Root::make_cell`] any more.
+    ///
+    /// # Errors
+    /// `NoMemory` if what the root task keeps is not enough, before
+    /// anything is made; as [`Root::make_cell`]; `PeerGone` if it
+    /// stopped, or [`Error::BadAnswer`] with what it said if it was
+    /// not that it is ready.
+    pub fn start_scheduler(&mut self) -> Result<Scheduler, Error> {
+        let k = self.k;
+        let endpoint: Cap<Endpoint> = self.memory.make(&k, &mut self.slots, 0)?;
+        let (way, way_at) = self.slots.take().ok_or(Error::NoSlot)?;
+        let ask = Rights::WRITE.union(Rights::GRANT);
+        let most = u8::try_from(TIMES).unwrap_or(u8::MAX);
+        let all = u8::try_from(MOST_DEADLINE).unwrap_or(0);
+        let badge = Asker::new(ASKER, &Class::ALL, most, all).badge();
+        self.own.root.mint(&k, endpoint.slot(), way, ask, badge)?;
+        self.run_scheduler(endpoint, Way(Cap::at(way_at)))
+    }
+
+    fn run_scheduler(&mut self, endpoint: Cap<Endpoint>, way: Way) -> Result<Scheduler, Error> {
+        let k = self.k;
+        let short = Error::Kernel(Status::NoMemory);
+        let bytes = bytes_for(&SCHEDULER_IMAGE, SLOT_BITS, STACK_BITS).ok_or(short)?;
+        let bytes = bytes.checked_add(1 << OWN_BITS).ok_or(short)?;
+        let whole = bytes.checked_next_power_of_two().ok_or(short)?;
+        if whole > 1 << (KEPT_BITS - 3) {
+            return Err(short);
+        }
+        let memory_bits = u8::try_from(whole.trailing_zeros()).map_err(|_| short)?;
+        let rate = self.clock.as_ref().and_then(|c| c.rate());
+        let rate = rate.map_or(1_000_000_000, |rate| rate.hz);
+        let control = self.control.ok_or(Error::Kernel(Status::NoRights))?;
+
+        let mut given: [Entry; MOST_GIVEN] = [(Given::Root, ROOT, 0); MOST_GIVEN];
+        let named = [
+            (Given::Root, ROOT, 0),
+            (Given::Memory, OWN, u64::from(OWN_BITS)),
+            (Given::Serves, SERVES, 0),
+            (Given::Control, CONTROL, rate),
+            (Given::Free, FIRST, 1 << SLOT_BITS),
+        ];
+        // What is out already, core by core, as far as there is room
+        // to say it: cores beyond that are not given out.
+        let (mut cores, mut count) = (0u32, named.len());
+        for core in 0..self.cores.count.min(u32::try_from(CORES).unwrap_or(0)) {
+            let out = self.out_on(core);
+            if out != 0 {
+                let Some(place) = given.get_mut(count).filter(|_| count < MOST_GIVEN - 2) else {
+                    break;
+                };
+                *place = (
+                    Given::Spoken,
+                    CONTROL,
+                    u64::from(core) << 32 | u64::from(out),
+                );
+                count = count.saturating_add(1);
+            }
+            cores = cores.saturating_add(1);
+        }
+        for (place, entry) in given.iter_mut().zip(named) {
+            *place = entry;
+        }
+        if let Some(place) = given.get_mut(count) {
+            *place = (Given::Cores, CONTROL, u64::from(cores));
+            count = count.saturating_add(1);
+        }
+        let given = given.get(..count).ok_or(Error::NoSlot)?;
+
+        self.make_cell(SCHEDULER, memory_bits, SLOT_BITS, |root, new| {
+            let cnode = new.cnode;
+            let change = Rights::READ.union(Rights::WRITE);
+            cnode.copy(&k, cnode.slot(), ROOT, change)?;
+            let block: Cap<Untyped> = new.memory.make(&k, &mut new.slots, OWN_BITS)?;
+            cnode.copy_owner(&k, block.slot(), OWN, Rights::ALL)?;
+            // Everything else is the root task's: a row in the ledger.
+            let grants = &mut root.grants;
+            let serves = grants.give(&k, SCHEDULER, endpoint, Rights::ALL)?;
+            cnode.copy_owner(&k, serves.slot(), SERVES, Rights::ALL)?;
+            let gives = grants.give(&k, SCHEDULER, control, Rights::WRITE)?;
+            cnode.copy(&k, gives.slot(), CONTROL, Rights::WRITE)?;
+            let plan = Plan {
+                number: SCHEDULER,
+                image: &SCHEDULER_IMAGE,
+                memory_bits,
+                stack_bits: STACK_BITS,
+                slot_bits: SLOT_BITS,
+                time: START,
+                given,
+            };
+            root.fill(new, &plan)
+        })?;
+        let [times, ..] = self.ready(SCHEDULER, (READY, 1), RESERVE)?;
+        self.control = None;
+        Ok(Scheduler {
+            way,
+            endpoint,
+            times,
+            control: Control(control),
+        })
+    }
+
+    /// The parts of a core that are out before the scheduler gives
+    /// any: the servers' reserves, all on the root task's core, and
+    /// the whole of a core that does not run.
+    fn out_on(&self, core: u32) -> u32 {
+        if self.cores.left.checked_shr(core).unwrap_or(0) & 1 == 1 {
+            return WHOLE;
+        }
+        if core != self.own.core {
+            return 0;
+        }
+        [memory::RESERVE, loader::RESERVE, RESERVE]
+            .iter()
+            .fold(0, |all, (budget, period)| {
+                parts(*budget, *period).saturating_add(all)
+            })
+    }
+}

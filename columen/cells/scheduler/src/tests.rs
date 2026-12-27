@@ -31,7 +31,8 @@ const BOUNDS: Bounds = Bounds {
     background: 100,
 };
 /// Two cores: a quarter of the first is out, and half of the second.
-const SPOKEN: [u32; 2] = [26, 50];
+/// There is a third, which does not run.
+const SPOKEN: [u32; 3] = [26, 50, 100];
 const ROOM: [u32; 2] = [74, 50];
 
 /// Words a context had, from when, and until when if it has them no
@@ -81,6 +82,8 @@ impl Bench {
         let own = Own {
             root: Cap::at(SlotAddr::root(HERE)),
             control: Cap::at(SlotAddr::root(CONTROL)),
+            endpoint: Cap::at(SlotAddr::root(3)),
+            reply: Cap::at(SlotAddr::root(4)),
             first: FIRST,
             spoken: &SPOKEN,
             bounds: BOUNDS,
@@ -239,6 +242,18 @@ fn a_badge_says_who_and_what_for() {
 }
 
 #[test]
+fn the_bounds_follow_the_counter() {
+    let b = Bounds::of(3_000_000_000);
+    assert_eq!((b.least, b.deadline), (60_000, 300_000_000));
+    assert_eq!((b.shared, b.background), (30_000_000, 6_000_000));
+    // Whatever rate is told, there are times that fit.
+    for rate in [1, 1000, u64::MAX] {
+        let b = Bounds::of(rate);
+        assert!(b.least != 0 && b.hold(Class::Background, b.least, b.least));
+    }
+}
+
+#[test]
 fn parts_are_rounded_up_and_never_wrap() {
     assert_eq!(parts(1, 100), 1);
     assert_eq!(parts(1, 101), 1);
@@ -264,8 +279,8 @@ fn a_time_is_asked_for_changed_and_ended() {
         bound,
     };
     assert_eq!(b.time(first), time(200, 1000, 1, 0));
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![20, 30, 1, 3, 2]));
-    assert_eq!(b.say(audio, STATE, &[0]), (DONE, vec![0, 74, 1, 3, 2]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![20, 30, 1, 3, 3]));
+    assert_eq!(b.say(audio, STATE, &[0]), (DONE, vec![0, 74, 1, 3, 3]));
 
     // The old one counts until its period has gone by.
     assert_eq!(b.say(audio, CHANGE, &[5, 250, 1000]), (DONE, vec![0]));
@@ -292,11 +307,11 @@ fn a_time_is_asked_for_changed_and_ended() {
     assert_eq!(b.say(audio, END, &[5]).0, REFUSED);
     assert_eq!(b.say(audio, CHANGE, &[5, 250, 1000]).0, REFUSED);
     // Its number is free, and what it had is not.
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![25, 25, 1, 3, 2]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![25, 25, 1, 3, 3]));
     assert_eq!(b.deadline(audio, 5, 250, 1000, 1), DONE);
     assert_eq!(b.deadline(audio, 6, 10, 1000, 0), LIMIT);
     b.now.set(b.now.get() + 1000);
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![25, 25, 1, 3, 2]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![25, 25, 1, 3, 3]));
 }
 
 /// The kernel gives a whole budget whenever the words change.
@@ -371,6 +386,7 @@ fn what_is_no_call_changes_nothing() {
         (audio, END, &[2]),
         (audio, END, &[1, 0]),
         (audio, STATE, &[2]),
+        (audio, STATE, &[3]),
         (audio, STATE, &[1 << 32]),
         (audio, STATE, &[]),
     ];
@@ -517,7 +533,7 @@ fn whatever_fails_the_time_can_be_ended() {
                 b.end(one, 1);
             }
             b.now.set(b.now.get() + 1000);
-            assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 2]));
+            assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 3]));
         }
         let hard = status == Status::NoRights;
         // Told what it has, told other words, told none, the revoke
@@ -580,7 +596,7 @@ fn random_calls_and_the_books_are_right() {
         b.now.set(b.now.get() + 2000);
         for (core, room) in ROOM.iter().enumerate() {
             let state = b.say(askers[0], STATE, &[core as u64]);
-            assert_eq!(state, (DONE, vec![0, u64::from(*room), 0, 9, 2]));
+            assert_eq!(state, (DONE, vec![0, u64::from(*room), 0, 9, 3]));
         }
     }
     // It did come to all of it.

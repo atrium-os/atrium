@@ -45,7 +45,7 @@ const OWN_BITS: u8 = 16;
 /// as the memory manager's, and at once enough for the longest step
 /// whose caller takes its time back in the middle (18 million counts
 /// in the software machine, docs/spec/columen-loader.md §8c).
-const RESERVE: (u64, u64) = (1 << 25, 1 << 28);
+pub(crate) const RESERVE: (u64, u64) = (1 << 25, 1 << 28);
 /// How long it waits for an answer of the memory manager's, in
 /// nanoseconds, and in counts if the clock's rate is not known.
 const PATIENCE: (u64, u64) = (1_000_000_000, 1 << 32);

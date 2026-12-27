@@ -121,7 +121,8 @@ mod program {
     /// The number of a service that is the loader, to be asked again
     /// and again.
     const PESTER: u64 = 2;
-    /// After so many calls that were cut short it says how it went.
+    /// After so many calls that were cut short, and one of each kind
+    /// that was not, it says how it went.
     const CUT: u64 = 16;
 
     /// Begin a cell with the loader, send a file that is none, and end
@@ -137,6 +138,7 @@ mod program {
         const FILE: u16 = 2;
         const END: u16 = 6;
         const FAILED: u16 = 4;
+        const ALL: u64 = 1 << BEGIN | 1 << FILE | 1 << END;
         const WORDS: usize = 200;
         const PARTS: u64 = 8;
         const BYTES: u64 = 1600;
@@ -157,7 +159,7 @@ mod program {
                 Err(columen_rt::Error::Kernel(Error::Cancelled)) => cut = cut.saturating_add(1),
                 _ => odd = odd.saturating_add(1),
             }
-            if cut == CUT || odd > CUT {
+            if cut >= CUT && labels == ALL || odd > CUT {
                 let say = Message {
                     label: 3,
                     words: &[done, cut, odd, labels],
