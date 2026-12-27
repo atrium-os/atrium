@@ -191,6 +191,8 @@ struct rdna2_softc {
 	 */
 	void			*switch_page;
 	u_int			switch_dw;
+	void			*ce_page;	/* rdna2_ce_prepare; ce_dw 0: none */
+	u_int			ce_dw;
 	u_int			switches;	/* sequences written */
 	bool			gq_valid;
 	uint32_t		gq_kind;
@@ -326,6 +328,7 @@ struct rdna2_softc {
 	 */
 	struct mtx		gl2_mtx;
 	struct sx		kiq_sx;		/* making the KIQ */
+	struct sx		gds_sx;		/* gds_job's page; after reset_sx */
 	u_int			gl2_started;
 	u_int			gl2_done;
 	bool			gl2_busy;
@@ -755,6 +758,7 @@ int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
 void	rdna2_gds_zero(struct rdna2_softc *sc, const char *when);
 void	rdna2_gds_retry(struct rdna2_softc *sc);
+int	rdna2_gds_word(struct rdna2_softc *sc, uint32_t *v, bool set);
 /*
  * With turns on two MEC slots are set aside: the cleaner's (pipe 3 queue 3),
  * and one only the client node, the compositor's, may take (pipe 2 queue 3),
@@ -774,12 +778,15 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_SW_CONTEXT 0x20
 #define RDNA2_TURN_TEST_SW_REGS	0x40
 #define RDNA2_TURN_TEST_SW_CP	0x80
-#define RDNA2_TURN_TEST_CE	0x100	/* the constant engine runs */
+#define RDNA2_TURN_TEST_CE	0x100	/* the constant engine's RAM is kept */
 #define RDNA2_TURN_TEST_LATCH	0x200	/* a virtual queue's fault stays */
 #define RDNA2_TURN_TEST_SW_HANG	0x400	/* one switch after an app's work hangs */
 #define RDNA2_TURN_TEST_PERF	0x800	/* a handover leaves the counters on */
 #define RDNA2_TURN_TEST_GDS_FAIL 0x1000	/* rdna2_gds_zero's job is not run */
 #define RDNA2_TURN_TEST_GDS_ONCE 0x2000	/* the first time only */
+#define RDNA2_TURN_TEST_CE_HALT	0x4000	/* the constant engine stays halted */
+int	rdna2_ce_prepare(struct rdna2_softc *sc);
+u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
 int	rdna2_switch_prepare(struct rdna2_softc *sc);
 void	rdna2_switch_free(struct rdna2_softc *sc);
 int	rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q);

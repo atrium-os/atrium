@@ -619,12 +619,42 @@ priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 /*
- * gds_word: GDS's first word by the kernel's own register access (root). For
- * si_leftover gdsreg: can a client reach the same registers, and is the word
- * zero after a handover?
+ * gds_word: GDS's first word, read and written by a kernel job (root).
+ * gds_word_reg: the same by the kernel's own register access, as a client's IB
+ * may try it. For si_leftover gdsreg: do the registers reach GDS, and is the
+ * word zero after a handover?
  */
 static int
 gds_word_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	uint32_t v = 0;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead || sc->ip.gc.nbase < 2)
+		return (ENXIO);
+	sx_slock(&sc->reset_sx);
+	rdna2_gfx_get(sc);
+	err = sc->gpu_dead ? ENXIO : rdna2_gds_word(sc, &v, false);
+	rdna2_gfx_put(sc);
+	sx_sunlock(&sc->reset_sx);
+	if (err != 0)
+		return (err);
+	err = sysctl_handle_32(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	sx_slock(&sc->reset_sx);
+	rdna2_gfx_get(sc);
+	err = sc->gpu_dead ? ENXIO : rdna2_gds_word(sc, &v, true);
+	rdna2_gfx_put(sc);
+	sx_sunlock(&sc->reset_sx);
+	return (err);
+}
+
+static int
+gds_word_reg_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	struct rdna2_softc *sc = arg1;
 	u_int v;
@@ -640,16 +670,7 @@ gds_word_sysctl(SYSCTL_HANDLER_ARGS)
 	v = gc1_r(sc, GDS_RD_DATA);
 	mtx_unlock(&sc->hq_mtx);
 	rdna2_gfx_put(sc);
-	err = sysctl_handle_int(oidp, &v, 0, req);
-	if (err != 0 || req->newptr == NULL)
-		return (err);
-	rdna2_gfx_get(sc);
-	mtx_lock(&sc->hq_mtx);
-	gc1_w(sc, GDS_WR_ADDR, 0);
-	gc1_w(sc, GDS_WR_DATA, v);
-	mtx_unlock(&sc->hq_mtx);
-	rdna2_gfx_put(sc);
-	return (0);
+	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
 static int
@@ -714,6 +735,8 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->gl2_mtx);
 	if (lock_initialized(&sc->kiq_sx.lock_object))
 		sx_destroy(&sc->kiq_sx);
+	if (lock_initialized(&sc->gds_sx.lock_object))
+		sx_destroy(&sc->gds_sx);
 	if (lock_initialized(&sc->smu_sx.lock_object))
 		sx_destroy(&sc->smu_sx);
 	return (0);
@@ -732,6 +755,7 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->sdma_mtx, "rdna2 sdma", NULL, MTX_DEF);
 	mtx_init(&sc->gl2_mtx, "rdna2 gl2", NULL, MTX_DEF);
 	sx_init(&sc->kiq_sx, "rdna2 kiq");
+	sx_init(&sc->gds_sx, "rdna2 gds");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
@@ -947,9 +971,13 @@ rdna2_attach(device_t dev)
 	    gds_word_sysctl, "IU", "GDS's first word (root; for the tests)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_word_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    gds_word_reg_sysctl, "IU", "the same by GDS_RD_DATA (root)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "me_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    me_cntl_sysctl, "IU",
-	    "CP_ME_CNTL: bit 24, the constant engine is halted");
+	    "CP_ME_CNTL: bit 24 set, the constant engine is halted");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "turn_overlap", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,

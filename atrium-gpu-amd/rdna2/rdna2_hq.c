@@ -1589,11 +1589,12 @@ gq_me_start(struct rdna2_softc *sc)
 	if (sc->me_on)
 		return (0);
 	/*
-	 * The constant engine stays halted: nothing of ours uses it, and its
-	 * RAM would pass from one owner's IBs to the next's.
+	 * The constant engine runs too, though nothing of ours uses it: with
+	 * it halted the CP does not read the ring at all. Its RAM is cleared
+	 * instead (rdna2_ce_put).
 	 */
 	v = gc_r(sc, CP_ME_CNTL) & ~CP_ME_HALTS;
-	if ((sc->turn_test & RDNA2_TURN_TEST_CE) == 0)
+	if ((sc->turn_test & RDNA2_TURN_TEST_CE_HALT) != 0)
 		v |= CP_CE_HALT;
 	gc_w(sc, CP_ME_CNTL, v);
 	/* gfx_v10_0_set_gfx_eop_interrupt_state: fences by interrupt. */
@@ -1822,6 +1823,7 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	ring[q->wptr++] = CE_PARTITION_BASE;
 	ring[q->wptr++] = 0x8000;
 	ring[q->wptr++] = 0x8000;
+	q->wptr += rdna2_ce_put(sc, ring + q->wptr);
 	hq_kick(sc, q);
 	/*
 	 * The preamble fills most of the ring: the first submission has room
@@ -1906,6 +1908,8 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    vtophys(sc->csb_page))) != 0)
 			goto fail;
 	}
+	if ((err = rdna2_ce_prepare(sc)) != 0)
+		goto fail;
 	if ((err = rdna2_hq_kiq_ensure(sc)) != 0)
 		goto fail;
 	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)

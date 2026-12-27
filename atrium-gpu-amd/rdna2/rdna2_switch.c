@@ -18,6 +18,10 @@
  *      streamout and pipeline statistics.
  * It relies on nothing an earlier job or a GFXOFF exit left.
  *
+ * Before it on the ring, and in every new ring's preamble (turns or not), goes
+ * an IB for the constant engine that zeroes that engine's RAM (rdna2_ce_put):
+ * a client's IB can write and read it, and it outlives the IB.
+ *
  * Not here: VGT_PRIMITIVE_TYPE and VGT_INDEX_TYPE, which take a packet of
  * their own and every draw needs set; the performance counters, which the
  * handover stops (rdna2_clean.c), for compute queues too.
@@ -49,6 +53,19 @@
 #define INDIRECT_BASE		1		/* SET_BASE's index */
 #define PIPELINESTAT_STOP	26
 #define VGT_STRMOUT_CONFIG	0x02e5		/* context; BUFFER_CONFIG next */
+
+/*
+ * The constant engine's RAM, the whole 64 KiB this chip reports, written in
+ * packets of 2 KiB.
+ */
+#define CE_GART			0x00640000ull
+#define CE_RAM_BYTES		0x10000u
+#define CE_CHUNK_DW		512u
+#define CE_CHUNKS		(CE_RAM_BYTES / 4 / CE_CHUNK_DW)
+#define CE_IB_DW		(CE_CHUNKS * (2 + CE_CHUNK_DW))
+#define CE_BYTES		roundup2(CE_IB_DW * 4, PAGE_SIZE)
+#define PACKET3_WRITE_CONST_RAM	0x81
+CTASSERT(CE_IB_DW % 8 == 0);
 
 struct sw_range {
 	uint16_t	reg, n;
@@ -242,6 +259,59 @@ rdna2_switch_prepare(struct rdna2_softc *sc)
 	return (0);
 }
 
+/*
+ * The constant engine's IB, made with the first graphics queue (at attach),
+ * before its preamble, and kept until detach. An error: no graphics queue.
+ */
+int
+rdna2_ce_prepare(struct rdna2_softc *sc)
+{
+	uint32_t *w;
+	u_int i;
+	int err = 0;
+
+	if (sc->ce_dw != 0)
+		return (0);
+	if (sc->ce_page == NULL)
+		sc->ce_page = contigmalloc(CE_BYTES, M_DEVBUF,
+		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+	w = sc->ce_page;
+	for (i = 0; i < CE_CHUNKS; i++, w += 2 + CE_CHUNK_DW) {
+		w[0] = PACKET3(PACKET3_WRITE_CONST_RAM, CE_CHUNK_DW);
+		w[1] = i * CE_CHUNK_DW * 4;	/* the values are 0 */
+	}
+	wmb();
+	for (i = 0; i < CE_BYTES / PAGE_SIZE && err == 0; i++)
+		err = rdna2_gart_map(sc, CE_GART + i * PAGE_SIZE,
+		    vtophys((char *)sc->ce_page + i * PAGE_SIZE));
+	if (err == 0)
+		err = rdna2_gart_flush(sc);
+	if (err != 0) {
+		device_printf(sc->dev, "switch: the constant engine's IB was "
+		    "not mapped (%d)\n", err);
+		return (err);
+	}
+	sc->ce_dw = CE_IB_DW;
+	return (0);
+}
+
+/*
+ * The packet that runs it, into `p`: 4 dwords, or none for the control. The
+ * engine reads the ring in order and by itself, so it is after every IB of the
+ * owner before and before every IB of the next; no wait for the ME is needed.
+ */
+u_int
+rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p)
+{
+	if ((sc->turn_test & RDNA2_TURN_TEST_CE) != 0)
+		return (0);
+	p[0] = PACKET3(PACKET3_INDIRECT_BUFFER_CNST, 2);
+	p[1] = (uint32_t)CE_GART;
+	p[2] = 0;
+	p[3] = sc->ce_dw;		/* VMID 0 */
+	return (4);
+}
+
 /* After bus mastering is off. */
 void
 rdna2_switch_free(struct rdna2_softc *sc)
@@ -250,6 +320,10 @@ rdna2_switch_free(struct rdna2_softc *sc)
 	if (sc->switch_page != NULL)
 		contigfree(sc->switch_page, SWITCH_BYTES, M_DEVBUF);
 	sc->switch_page = NULL;
+	sc->ce_dw = 0;
+	if (sc->ce_page != NULL)
+		contigfree(sc->ce_page, CE_BYTES, M_DEVBUF);
+	sc->ce_page = NULL;
 }
 
 /*
@@ -263,19 +337,22 @@ int
 rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q)
 {
 	struct rdna2_hq_own *o;
-	uint32_t p[7 + 4], seq;
+	uint32_t p[4 + 7 + 4], seq;
 	u_int n = 0;
+	bool hang = false;
 	int err;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	if (sc->gq_valid && sc->gq_kind == q->owner_kind &&
 	    sc->gq_state_owner == q->owner)
 		return (0);
-	if (sc->switch_dw == 0)
+	if (sc->switch_dw == 0 || sc->ce_dw == 0)
 		return (EIO);
+	n = rdna2_ce_put(sc, p);
 	if ((sc->turn_test & RDNA2_TURN_TEST_SW_HANG) != 0 &&
 	    sc->gq_blame != 0 && sc->switch_dw < SWITCH_DW) {
 		/* The page's last word is 0 for good: wait for it to be 1. */
+		hang = true;
 		p[n++] = PACKET3(PACKET3_WAIT_REG_MEM, 5);
 		p[n++] = 3u | 1u << 4;		/* ==, memory, ME */
 		p[n++] = (uint32_t)(SWITCH_GART + SWITCH_BYTES - 4);
@@ -289,7 +366,7 @@ rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	if ((err = rdna2_hq_submit_locked(sc, q->ring, p, n + 4, &seq,
 	    NULL)) != 0)
 		return (err);
-	if (n != 0) {
+	if (hang) {
 		sc->turn_test &= ~RDNA2_TURN_TEST_SW_HANG;
 		device_printf(sc->dev, "switch: turns_test: this one hangs\n");
 	}
@@ -308,7 +385,7 @@ rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	return (0);
 }
 
-/* CP_ME_CNTL, for sysctl me_cntl: is the constant engine halted? GFX is on. */
+/* CP_ME_CNTL, for sysctl me_cntl: does the constant engine run? GFX is on. */
 uint32_t
 rdna2_me_cntl(struct rdna2_softc *sc)
 {

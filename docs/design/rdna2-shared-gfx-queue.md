@@ -684,7 +684,10 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   gdsreg` probes it. The kernel puts nothing in GDS: no kernel job or register
   write stores there, and only VMID 0 has a range. What was in it before
   attach or a GPU reset is zeroed at attach and in each recovery
-  (`rdna2_gds_zero`). A failure is logged and counted (`gds_zero_failed`) and
+  (`rdna2_gds_zero`), and its first and last KiB are read back by the same job:
+  on next40 the job landed, yet the registers read all ones before and after, so
+  they can't tell whether it worked. `gds_word` is a kernel job now too, and
+  `gds_word_reg` the registers. A failure is logged and counted (`gds_zero_failed`) and
   tried once more at the next handover; if that fails too, GDS keeps what it held
   and work goes on (controls: `turns_test` 0x1000, and
   0x2000, where only the first try fails). With `clean_gds` on, the
@@ -694,16 +697,28 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   default if the probe shows that clients reach GDS; if the CP refuses them, it
   stays off and that is recorded here.
 - `turns_test` leaves a part out: 0x20 the context registers, 0x40 the SH and
-  uconfig registers, 0x80 the CP state. 0x100 lets the constant engine run,
+  uconfig registers, 0x80 the CP state. 0x100 leaves the constant engine's RAM
+  as it is, 0x4000 halts that engine,
   0x200 leaves a virtual queue's fault latched, 0x400 hangs one sequence that
   follows an app's work, 0x800 leaves the performance counters on. Root's sysctls: `switches`,
   the sequences written, and `me_cntl`, `CP_ME_CNTL` read back.
-- The constant engine is halted whether or not `turns` is on (`gq_me_start`).
+- The constant engine runs, and a kernel IB for it zeroes all 64 KiB of its RAM
+  in every new graphics ring's preamble (so with `turns` off too) and before
+  every switch sequence (`rdna2_ce_prepare`, `rdna2_ce_put`). It needs no wait for the ME: the engine reads the ring in order.
 - An owner's own next job does not get the sequence, so a client may rely on
   its own state from job to job only while it is alone. Our executor sets its
   state in every IB; the ICD's notes must say it.
 
-**The constant engine.** Its microcode is loaded and `gq_me_start` clears its
+**The constant engine, halted: tried, and it can't be.** Boot next40
+(2026-12-27, run igpu-20261227T211842Z-vgq): with `CP_ME_CNTL` bit 24 set the
+CP never read the first graphics ring (rptr 0 of 953), so there was no graphics
+queue at all, and the kit stopped at its first test. The same preamble was read
+at all 15 attaches of the boot before, with the engine running. So the second
+way of section 3: it runs, and the kernel clears its RAM. `turns_test` 0x4000 halts it
+again, to show that this alone was the cause. What follows is the proposal as it
+was reviewed.
+
+*The proposal.* Its microcode is loaded and `gq_me_start` clears its
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
 today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses
 it. *Not known:* whether the ME and PFP run with it halted, and whether the
@@ -786,7 +801,9 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
 - `turnstate` (item 5): eight registers and predication, first within one
   account (what does not stay there is reported as not shown), then across.
   Controls: `turns_test` 0x20, 0x40 and 0x80.
-- `turnce`: the four constant engine cases above. Control: `turns_test` 0x100.
+- `turnce`: the constant engine from a client: A's words in its RAM stay for A
+  and read zero for B; counters left unlike, and an endless wait, cost only A.
+  Control: `turns_test` 0x100.
 - `turnring` (item 1, inject 8), `turnfree` (1b), `turnabab` (4), and
   `turnlost`, which is `ringfail` for one owner's two clients. `ringfail`'s
   control has no counterpart: a virtual queue's fence is no longer the ring's.
@@ -794,13 +811,14 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
   is charged to the client before it), `turnbase` (`SET_BASE` left by another
   owner; control 0x80), `turndummy` (item 6, a draw as the writer; control
   inject 0x100), `perfleft` (control 0x800), `gdsreg` (with and without
-  `clean_gds`), and `drawexcl`, drawing with turns off and the constant engine
-  halted.
+  `clean_gds`), and `drawexcl`, drawing with turns off, and the constant
+  engine's RAM from one owner to the next there.
 - *Not written:* item 3, since the fourth kill bans the account, so five need
   the driver's self-test. It can wait (review). `SET_BASE` for dispatches on the
   graphics ring is put back but not tested.
 
-**Settled in review:** the constant engine is halted, on the test above. An
+**Settled in review:** the constant engine was to be halted, on the test above;
+it failed (above), so its RAM is cleared. An
 idle mapped ring is normal for GFXOFF; check that the sequence assumes no
 state survives a GFXOFF exit, and that a doorbell wakes it. The switch
 sequence is where no client can write or skip it, and runs before the new

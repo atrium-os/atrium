@@ -79,6 +79,13 @@ CTASSERT(sizeof(clean_sgpr) <= PAGE_SIZE);
 #define DMA_DATA_SRC_DATA	(2u << 29)
 #define DMA_DATA_DST_GDS	(1u << 20)
 #define DMA_DATA_RAW_WAIT	(1u << 30)
+#define DMA_DATA_SRC_GDS	(1u << 29)
+#define DMA_DATA_DST_L2		(3u << 20)
+/* What gds_get brings back, in the counters' page past the counters. */
+#define GDS_WAS_OFF		0x400u		/* 1 word */
+#define GDS_NOW_OFF		0x800u		/* 2 KiB */
+#define GDS_UNREAD		0x6d5a6d5au	/* nothing came back */
+CTASSERT(GDS_NOW_OFF + 2048 <= PAGE_SIZE);
 struct clean_ib {
 	uint32_t	w[CLEAN_IB_DW];
 	u_int		n;
@@ -430,31 +437,42 @@ clean_slot(struct rdna2_softc *sc)
 	return (slot);
 }
 
-/* One job that zeroes GDS, on a queue of its own. */
+/*
+ * GDS from `from` to the cleaner's data page at `off`, by the CP as VMID 0. The
+ * registers (gds_word_reg) are not trusted for this: they read all ones.
+ */
+static void
+gds_get(struct clean_ib *ib, uint32_t from, uint32_t off, uint32_t bytes)
+{
+	ib_put(ib, PACKET3(PACKET3_DMA_DATA, 5));
+	ib_put(ib, DMA_DATA_CP_SYNC | DMA_DATA_SRC_GDS | DMA_DATA_DST_L2);
+	ib_put(ib, from);
+	ib_put(ib, 0);
+	ib_put(ib, (uint32_t)(CLEAN_CODE_GART + CLEAN_DATA_OFF + off));
+	ib_put(ib, 0);
+	ib_put(ib, DMA_DATA_RAW_WAIT | bytes);
+}
+
+/* Run a GDS job on a compute queue of its own and wait. gds_sx held. */
 static int
-gds_zero_run(struct rdna2_softc *sc)
+gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 {
 	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
-	struct clean_ib ib;
 	struct rdna2_hq *q;
 	uint32_t seq;
 	u_int slot;
 	int err;
 
-	if ((sc->turn_test & (RDNA2_TURN_TEST_GDS_FAIL |
-	    RDNA2_TURN_TEST_GDS_ONCE)) != 0) {
-		sc->turn_test &= ~RDNA2_TURN_TEST_GDS_ONCE;
-		return (EIO);
-	}
+	sx_assert(&sc->gds_sx, SX_XLOCKED);
+	if (ib->over)
+		return (ENOSPC);
 	if ((slot = clean_slot(sc)) == n)
 		return (EBUSY);
-	memset(&ib, 0, sizeof(ib));
-	clean_gds_put(sc, &ib);
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
 	err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
 	if (err == 0 &&
-	    (err = rdna2_hq_submit(sc, q, ib.w, ib.n, &seq)) == 0)
+	    (err = rdna2_hq_submit(sc, q, ib->w, ib->n, &seq)) == 0)
 		err = rdna2_hq_wait(sc, q, seq, CLEAN_MS);
 	rdna2_hq_stop(sc, q);		/* no-op when it was not made */
 	rdna2_hq_free(q);
@@ -462,19 +480,90 @@ gds_zero_run(struct rdna2_softc *sc)
 	mtx_lock(&sc->hq_mtx);
 	sc->hq_slots &= ~(1u << slot);	/* hq_bad keeps it if it stuck */
 	mtx_unlock(&sc->hq_mtx);
+	rmb();
 	return (err);
 }
 
-static uint32_t
-gds_first(struct rdna2_softc *sc)
+/*
+ * Zero GDS and read its first and last KiB back: 0 only when both are zero.
+ * `was`: its first word before.
+ */
+static int
+gds_zero_run(struct rdna2_softc *sc, uint32_t *was)
 {
-	uint32_t v;
+	struct clean_ib ib;
+	uint32_t *d;
+	u_int i;
+	int err;
 
-	mtx_lock(&sc->hq_mtx);
-	gc1_w(sc, GDS_RD_ADDR, 0);
-	v = gc1_r(sc, GDS_RD_DATA);
-	mtx_unlock(&sc->hq_mtx);
-	return (v);
+	*was = GDS_UNREAD;
+	if ((sc->turn_test & (RDNA2_TURN_TEST_GDS_FAIL |
+	    RDNA2_TURN_TEST_GDS_ONCE)) != 0) {
+		sc->turn_test &= ~RDNA2_TURN_TEST_GDS_ONCE;
+		return (EIO);
+	}
+	if (sc->clean_page[2] == NULL)	/* not mapped at attach */
+		return (ENXIO);
+	d = (uint32_t *)sc->clean_page[2];
+	memset(&ib, 0, sizeof(ib));
+	gds_get(&ib, 0, GDS_WAS_OFF, 4);
+	clean_gds_put(sc, &ib);
+	gds_get(&ib, 0, GDS_NOW_OFF, 1024);
+	gds_get(&ib, GDS_BYTES - 1024, GDS_NOW_OFF + 1024, 1024);
+	sx_xlock(&sc->gds_sx);
+	d[GDS_WAS_OFF / 4] = GDS_UNREAD;
+	for (i = 0; i < 512; i++)
+		d[GDS_NOW_OFF / 4 + i] = GDS_UNREAD;
+	wmb();
+	if ((err = gds_job(sc, &ib)) == 0) {
+		*was = d[GDS_WAS_OFF / 4];
+		for (i = 0; i < 512 && err == 0; i++)
+			if (d[GDS_NOW_OFF / 4 + i] != 0) {
+				device_printf(sc->dev, "gds: after the zeroing "
+				    "job word %u of its first and last KiB "
+				    "reads %#x\n", i, d[GDS_NOW_OFF / 4 + i]);
+				err = EIO;
+			}
+	}
+	sx_xunlock(&sc->gds_sx);
+	return (err);
+}
+
+/*
+ * GDS's first word, by the CP as VMID 0: read, or `set` and read back. For
+ * sysctl gds_word. The caller holds reset_sx shared and GFX on.
+ */
+int
+rdna2_gds_word(struct rdna2_softc *sc, uint32_t *v, bool set)
+{
+	struct clean_ib ib;
+	uint32_t *d;
+	int err;
+
+	if (sc->clean_page[2] == NULL)
+		return (ENXIO);
+	d = (uint32_t *)sc->clean_page[2];
+	memset(&ib, 0, sizeof(ib));
+	gc_w(sc, GDS_VMID_BASE(0), 0);
+	gc_w(sc, GDS_VMID_SIZE(0), GDS_BYTES);
+	if (set) {
+		ib_put(&ib, PACKET3(PACKET3_DMA_DATA, 5));
+		ib_put(&ib, DMA_DATA_CP_SYNC | DMA_DATA_SRC_DATA |
+		    DMA_DATA_DST_GDS);
+		ib_put(&ib, *v);
+		ib_put(&ib, 0);
+		ib_put(&ib, 0);
+		ib_put(&ib, 0);
+		ib_put(&ib, DMA_DATA_RAW_WAIT | 4);
+	}
+	gds_get(&ib, 0, GDS_WAS_OFF, 4);
+	sx_xlock(&sc->gds_sx);
+	d[GDS_WAS_OFF / 4] = GDS_UNREAD;
+	wmb();
+	if ((err = gds_job(sc, &ib)) == 0)
+		*v = d[GDS_WAS_OFF / 4];
+	sx_xunlock(&sc->gds_sx);
+	return (err);
 }
 
 /*
@@ -492,14 +581,13 @@ rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
 
 	if (sc->ip.gc.nbase < 2 || sc->gds_owed || sc->gds_zero_bad)
 		return;
-	was = gds_first(sc);
-	if ((err = gds_zero_run(sc)) != 0) {
+	if ((err = gds_zero_run(sc, &was)) != 0) {
 		sc->gds_owed = true;
 		sc->gds_zero_failed++;
 	}
-	device_printf(sc->dev, "gds: %s: %s (%d); its first word %#x, then "
-	    "%#x\n", when, err == 0 ? "zeroed" : "NOT ZEROED, tried again at "
-	    "the next handover", err, was, gds_first(sc));
+	device_printf(sc->dev, "gds: %s: %s (%d); its first word was %#x\n",
+	    when, err == 0 ? "zeroed" : "NOT ZEROED, tried again at the next "
+	    "handover", err, was);
 }
 
 /*
@@ -510,12 +598,13 @@ rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
 void
 rdna2_gds_retry(struct rdna2_softc *sc)
 {
+	uint32_t was;
 	int err;
 
 	if (!sc->gds_owed || sc->clean_gds)
 		return;
 	sc->gds_owed = false;
-	if ((err = gds_zero_run(sc)) != 0) {
+	if ((err = gds_zero_run(sc, &was)) != 0) {
 		sc->gds_zero_bad = true;
 		sc->gds_zero_failed++;
 	}

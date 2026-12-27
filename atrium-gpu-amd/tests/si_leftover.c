@@ -4793,32 +4793,93 @@ turn_state(void)
 	gate("turnstate-exact", ok);
 }
 
+#define G_NEVER		0x77777777u	/* a word no job wrote */
+
 /*
- * The constant engine's packets from a client, an account a case, each with
- * another account's draw after. The job may land or be killed; a GPU reset it
- * needs is charged to it, never to nobody; the engine reads halted after, and
- * the next draw is exact. Case "ram" writes the engine's RAM and dumps it to
- * memory: the dump must not come (turnce-ran: the control, turns_test 0x100).
+ * The constant engine's RAM: `mark` (not 0) into its first and last 16 bytes,
+ * then both dumped to the client's dst, 8 words. A dump can land after the job
+ * does, so the caller waits, runs another job (its fence writes the caches
+ * back) and reads then. The words are G_NEVER before.
+ */
+#define CE_TOP		0xfff0u
+static int
+ce_job(struct gx *g, uint32_t mark, int *ja)
+{
+	uint32_t ib[8], ce[40], w[8];
+	struct g_pm4 p = { ib, 0, 8 }, q = { ce, 0, 40 };
+	static const uint32_t at[2] = { 0, CE_TOP };
+	uint64_t to;
+	int i, k, r;
+
+	for (i = 0; i < 8; i++)
+		w[i] = G_NEVER;
+	if (bo_xfer(g->c.dev, g->c.dst, w, sizeof(w), 0, 1) != 0)
+		return (errno);
+	for (i = 0; i < 2 && mark != 0; i++) {
+		g_put(&q, G_PKT3(0x81u, 5));		/* WRITE_CONST_RAM */
+		g_put(&q, at[i]);
+		for (k = 0; k < 4; k++)
+			g_put(&q, mark);
+	}
+	for (i = 0; i < 2; i++) {
+		to = g->c.dst_va + 16 * (uint64_t)i;
+		g_put(&q, G_PKT3(0x83u, 4));		/* DUMP_CONST_RAM */
+		g_put(&q, at[i]);
+		g_put(&q, 4);
+		g_put(&q, (uint32_t)to);
+		g_put(&q, (uint32_t)(to >> 32));
+	}
+	while (q.n % 8 != 0)
+		g_put(&q, 0xffff1000u);
+	/* After the shaders in the code BO, which end sooner. */
+	if (bo_xfer(g->c.dev, g->gcode, ce, q.n * 4, G_CODE - 256, 1) != 0)
+		return (errno);
+	to = g->gcode_va + G_CODE - 256;
+	g_put(&p, G_PKT3(0x33u, 3));		/* INDIRECT_BUFFER_CONST */
+	g_put(&p, (uint32_t)to);
+	g_put(&p, (uint32_t)(to >> 32) & 0xffff);
+	g_put(&p, q.n);
+	while (p.n % 8 != 0)
+		g_put(&p, 0xffff1000u);
+	if ((r = gx_ib(g, ib, p.n)) != 0)
+		return (r);
+	*ja = cl_wait(&g->c, 15000);
+	usleep(300000);
+	return (0);
+}
+
+static int
+ce_same(const uint32_t *w, uint32_t v)
+{
+	return (w[0] == v && w[1] == v && w[2] == v && w[3] == v);
+}
+
+/*
+ * The constant engine from a client, an account a case, each with another
+ * account after. "ram": A writes the engine's RAM and dumps it (turnce-ran);
+ * its next job, a dump alone, still finds it (turnce-stays); B's dump, before
+ * any write of its own, reads zeros (turnce-clear; the control, turns_test
+ * 0x100, reads A's mark: turnce-left). The other cases leave the engines' two
+ * counters unlike, or wait for good: the job may land or be killed, a GPU reset
+ * it needs is charged to it, never to nobody. The next draw is always exact.
  */
 static void
 turn_ce(void)
 {
 	static const char *name[4] = { "ram", "wait", "count", "both" };
-	int i, r, ja, ok, ran = 0, halted = 1;
-	uint32_t ib[G_IB_DW], ce[16], got[4];
+	uint32_t ga[8] = { 0 }, gs[8] = { 0 }, gb[8] = { 0 }, ib[8];
 	const uint32_t mark = 0x4ce00001u;
-	struct g_pm4 p = { ib, 0, G_IB_DW }, q = { ce, 0, 16 };
+	struct g_pm4 p = { ib, 0, 8 };
+	int i, r, ja, js, jb, ok, ran = 0, stays = 0, clear = 0, left = 0;
 	long r0, r1, c0, c1, m;
 	struct g_seen ref, n;
 	struct gx a, b;
-	uint64_t to;
 	char tok[32];
 
 	for (i = 0; i < 4; i++) {
 		const uint32_t uid = UID_T + 130 + 2 * (uint32_t)i;
 
-		ja = -1;
-		memset(got, 0, sizeof(got));
+		ja = js = jb = -1;
 		memset(&n, 0, sizeof(n));
 		cl_none(&b.c);
 		if ((r = tg_open(&a, uid)) == 0)
@@ -4827,31 +4888,18 @@ turn_ce(void)
 			r = tg_blank(&a);
 		r0 = dev_sysctl("gpu_resets");
 		c0 = dev_sysctl("reset_charges");
-		p.n = q.n = 0;
+		p.n = 0;
 		if (r == 0 && i == 0) {
-			to = a.gdst_va + G_READ_OFF;
-			g_put(&q, G_PKT3(0x81u, 5));	/* WRITE_CONST_RAM */
-			g_put(&q, 0);
-			g_put(&q, mark);
-			g_put(&q, mark);
-			g_put(&q, mark);
-			g_put(&q, mark);
-			g_put(&q, G_PKT3(0x83u, 4));	/* DUMP_CONST_RAM */
-			g_put(&q, 0);
-			g_put(&q, 4);
-			g_put(&q, (uint32_t)to);
-			g_put(&q, (uint32_t)(to >> 32));
-			while (q.n % 8 != 0)
-				g_put(&q, 0xffff1000u);
-			/* After the shaders in the code BO, which end sooner. */
-			if (bo_xfer(a.c.dev, a.gcode, ce, q.n * 4, G_CODE - 256,
-			    1) != 0)
+			if ((r = ce_job(&a, mark, &ja)) == 0 &&
+			    (r = gx_draw(&a, 'q', 0x1e730020u)) == 0 &&
+			    bo_xfer(a.c.dev, a.c.dst, ga, sizeof(ga), 0, 0) != 0)
 				r = errno;
-			to = a.gcode_va + G_CODE - 256;
-			g_put(&p, G_PKT3(0x33u, 3));	/* INDIRECT_BUFFER_CONST */
-			g_put(&p, (uint32_t)to);
-			g_put(&p, (uint32_t)(to >> 32) & 0xffff);
-			g_put(&p, q.n);
+			if (r == 0 && (r = ce_job(&a, 0, &js)) == 0 &&
+			    (r = gx_draw(&a, 'q', 0x1e730040u)) == 0 &&
+			    bo_xfer(a.c.dev, a.c.dst, gs, sizeof(gs), 0, 0) != 0)
+				r = errno;
+			if (r == 0)
+				r = ce_job(&b, 0, &jb);
 		}
 		if (i == 1 || i == 3) {
 			g_put(&p, G_PKT3(0x86u, 1));	/* WAIT_ON_CE_COUNTER */
@@ -4861,7 +4909,7 @@ turn_ce(void)
 			g_put(&p, G_PKT3(0x85u, 1));	/* INCREMENT_DE_COUNTER */
 			g_put(&p, 0);
 		}
-		if (r == 0) {
+		if (r == 0 && i != 0) {
 			while (p.n % 8 != 0)
 				g_put(&p, 0xffff1000u);
 			if ((r = gx_ib(&a, ib, p.n)) == 0) {
@@ -4869,22 +4917,30 @@ turn_ce(void)
 				usleep(300000);	/* a reset it owes is done */
 			}
 		}
-		if (r == 0 && i == 0 && bo_xfer(a.c.dev, a.gdst, got,
-		    sizeof(got), G_READ_OFF, 0) != 0)
-			r = errno;
 		if (r == 0 && (r = tg_blank(&b)) == 0 &&
 		    (r = gx_draw(&b, 'q', 0x1e730100u)) == 0)
 			r = tg_seen(&b, 0x1e730100u, &n);
+		if (r == 0 && i == 0 && bo_xfer(b.c.dev, b.c.dst, gb,
+		    sizeof(gb), 0, 0) != 0)
+			r = errno;
 		r1 = dev_sysctl("gpu_resets");
 		c1 = dev_sysctl("reset_charges");
 		m = dev_sysctl("me_cntl");
 		tg_close(&a);
 		tg_close(&b);
-		halted = halted && m >= 0 && (m & 1 << 24) != 0;
-		ran += got[0] == mark && got[3] == mark;
-		printf("RESULT: turnce %s: error %d, A's job %d, dumped %#x; "
-		    "gpu_resets +%ld, reset_charges +%ld; me_cntl %#lx; B's draw "
-		    "%s\n", name[i], r, ja, got[0], r1 - r0, c1 - c0, m,
+		if (i == 0) {
+			ran = r == 0 && ja == 0 && ce_same(ga, mark);
+			stays = r == 0 && js == 0 && ce_same(gs, mark);
+			clear = r == 0 && jb == 0 && ce_same(gb, 0) &&
+			    ce_same(gb + 4, 0);
+			left = r == 0 && jb == 0 && ce_same(gb, mark);
+			printf("RESULT: turnce ram: A dumped %#x, top %#x; at its "
+			    "next job %#x, %#x; B (job %d) dumped %#x, %#x\n",
+			    ga[0], ga[4], gs[0], gs[4], jb, gb[0], gb[4]);
+		}
+		printf("RESULT: turnce %s: error %d, A's job %d; gpu_resets +%ld, "
+		    "reset_charges +%ld; me_cntl %#lx; B's draw %s\n", name[i],
+		    r, ja, r1 - r0, c1 - c0, m,
 		    r == 0 && tg_exact(&n, &ref) ? "exact" : "WRONG");
 		ok = r == 0 && (ja == 0 || ja == EIO) && r0 >= 0 && c0 >= 0 &&
 		    r1 - r0 == c1 - c0 && (r1 == r0 ||
@@ -4895,10 +4951,11 @@ turn_ce(void)
 		snprintf(tok, sizeof(tok), "turnce-%s", name[i]);
 		gate(tok, ok);
 	}
-	check(halted && ran == 0, "turnce: the engine is halted and ran "
-	    "nothing", NULL);
-	gate("turnce-halted", halted && ran == 0);
-	gate("turnce-ran", ran != 0);		/* the control's */
+	gate("turnce-ran", ran);
+	gate("turnce-stays", stays);
+	check(clear, "turnce: B finds the engine's RAM at zero", NULL);
+	gate("turnce-clear", clear);
+	gate("turnce-left", left);		/* the control's */
 }
 
 /*
@@ -5102,7 +5159,6 @@ g_mem(struct g_pm4 *p, uint64_t va, uint32_t v)
 #define R_GRBM_PERF0_LO		0x34100u
 #define R_GRBM_PERF0_SELECT	0x36100u
 #define R_CP_PERFMON_CNTL	0x36020u
-#define G_NEVER			0x77777777u	/* a word no job wrote */
 
 /* An IB on `c` that ends at dst: words 0..3, G_NEVER where nothing came. */
 static int
@@ -5135,8 +5191,9 @@ gds_word(const uint32_t *set)
 /*
  * gdsreg: GDS's registers (GDS_RD_ADDR, GDS_WR_DATA and their pairs) are in the
  * uconfig range a client's IB may set, and no VMID's range is asked for there.
- * Root's own access (sysctl gds_word) says that this way works at all. Then A
- * reads root's word and writes its own; then B, another account, reads.
+ * Root plants and reads by a kernel job (sysctl gds_word), and says whether the
+ * kernel's own register read finds the word (gds_word_reg). Then A reads root's
+ * word and writes its own; then B, another account, reads.
  *   gdsreg-method  root writes the word and reads it back
  *   gdsreg-reach   A read root's word, or root read A's: reachable
  *   gdsreg-crossed B, or root after the handover to B, read what was there
@@ -5147,7 +5204,7 @@ gds_reg(void)
 {
 	uint32_t ib[256], ga[4], gb[4], x, y, v, left, after;
 	struct g_pm4 p = { ib, 0, 256 };
-	long r0 = dev_sysctl("gpu_resets"), r1;
+	long r0 = dev_sysctl("gpu_resets"), r1, regs;
 	int r, ra = -1, rb = -1, method, reach, crossed;
 	struct cl a, b;
 
@@ -5166,6 +5223,7 @@ gds_reg(void)
 	(void)gds_word(&x);
 	v = gds_word(NULL);
 	method = v == x;
+	regs = dev_sysctl("gds_word_reg");
 	if (r == 0) {
 		g_mem(&p, a.dst_va, 0xa1);
 		v = 0;
@@ -5198,11 +5256,12 @@ gds_reg(void)
 	r1 = dev_sysctl("gpu_resets");
 	crossed = left != 0 && left != G_NEVER &&
 	    (after == left || gb[1] == left);
-	printf("RESULT: gdsreg: setup %d; root's word %s; A's job %d: began %d, "
+	printf("RESULT: gdsreg: setup %d; root's word %s, by the kernel's "
+	    "registers %#lx; A's job %d: began %d, "
 	    "read %#x (root's %#x), went on %d, then root read %#x (A's %#x); "
 	    "after the handover root read %#x; B's job %d read %#x, went on %d; "
 	    "gpu_resets +%ld\n", r, method ? "reads back" : "does NOT read back",
-	    ra, ga[0] == 0xa1, ga[1], x, ga[2] == 0xa2, left, y, after, rb,
+	    regs, ra, ga[0] == 0xa1, ga[1], x, ga[2] == 0xa2, left, y, after, rb,
 	    gb[1], gb[2] == 0xb2, r1 - r0);
 	if (r != 0 || !method)
 		inconclusive = 1;
@@ -5471,8 +5530,9 @@ turn_dummy(void)
 
 /*
  * drawexcl (turns off): three accounts draw, each opening after the one before
- * has closed, on a graphics queue of its own as before turns, with the constant
- * engine halted: every draw exact.
+ * has closed, on a graphics queue of its own as before turns: every draw exact.
+ * The first leaves a mark in the constant engine's RAM; the second finds zeros
+ * there (drawexcl-ce; the control, turns_test 0x100: drawexcl-ce-left).
  */
 static void
 draw_excl(void)
@@ -5480,13 +5540,17 @@ draw_excl(void)
 	int rounds = env_int("SI_TURN_DRAWS", 10), i, j, r = 0, exact = 0, all = 0;
 	struct g_seen ref, n;
 	struct gx g;
-	uint32_t mark;
+	uint32_t mark, ga[8] = { 0 }, gb[8] = { 0 };
+	int ja = -1, jb = -1, ok;
 
 	memset(&ref, 0, sizeof(ref));
 	for (i = 0; i < 6 && r == 0; i++) {
 		if ((r = tg_open(&g, UID_T + 160 + (uint32_t)(i % 3))) == 0 &&
 		    i == 0)
 			r = tg_ref(&g, 0x1e770000u, &ref);
+		if (r == 0 && i < 2)
+			r = ce_job(&g, i == 0 ? 0x4ce00002u : 0,
+			    i == 0 ? &ja : &jb);
 		for (j = 0; j < rounds && r == 0; j++, all++) {
 			mark = 0x1e770000u | (uint32_t)(all + 1) << 5;
 			if ((r = tg_blank(&g)) == 0 &&
@@ -5494,6 +5558,9 @@ draw_excl(void)
 			    (r = tg_seen(&g, mark, &n)) == 0)
 				exact += tg_exact(&n, &ref);
 		}
+		if (r == 0 && i < 2 && bo_xfer(g.c.dev, g.c.dst, i == 0 ? ga :
+		    gb, sizeof(ga), 0, 0) != 0)
+			r = errno;
 		tg_close(&g);
 	}
 	printf("RESULT: drawexcl: error %d, %d of %d draws exact (%ld pixels)\n",
@@ -5501,6 +5568,14 @@ draw_excl(void)
 	check(r == 0 && exact == 6 * rounds, "drawexcl: one owner after another, "
 	    "every draw exact", NULL);
 	gate("drawexcl", r == 0 && exact == 6 * rounds);
+	printf("RESULT: drawexcl: the constant engine's RAM: the first (job %d) "
+	    "dumped %#x, top %#x; the second (job %d) %#x, %#x\n", ja, ga[0],
+	    ga[4], jb, gb[0], gb[4]);
+	ok = r == 0 && ja == 0 && jb == 0 && ce_same(ga, 0x4ce00002u);
+	check(ok && ce_same(gb, 0) && ce_same(gb + 4, 0), "drawexcl: the next "
+	    "owner finds the constant engine's RAM at zero", NULL);
+	gate("drawexcl-ce", ok && ce_same(gb, 0) && ce_same(gb + 4, 0));
+	gate("drawexcl-ce-left", ok && ce_same(gb, 0x4ce00002u));
 }
 
 /* 0: not one of these modes. */
