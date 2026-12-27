@@ -10,7 +10,9 @@
 # processor does. Vaahana is found as scripts/lib/vaahana-env.sh
 # finds it (VAAHANA_BIN, VAAHANA_HOME, the sibling checkout), its
 # firmware by VAAHANA_UEFI_X86 or beside it. COLUMEN_ACCEL=kvm or =soft
-# chooses by hand.
+# chooses by hand. COLUMEN_VAAHANA_EXTRA is added to every boot's
+# command line, for one run that differs from another in one thing
+# of the machine (`--mem-prealloc`).
 #
 # There was a run under QEMU's translator before. It was taken out
 # with the step that delivers a device's interrupt, when it could no
@@ -109,7 +111,7 @@ boot() {
     # shellcheck disable=SC2086
     timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
         --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
-        --exit-port --no-reboot --timeout 150 --cpu="$CPU" $clock ${EXTRA:-} \
+        --exit-port --no-reboot --timeout 150 --cpu="$CPU" $clock ${EXTRA:-} ${COLUMEN_VAAHANA_EXTRA:-} \
         < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
     # The firmware colours its lines; the kernel does not.
     tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"

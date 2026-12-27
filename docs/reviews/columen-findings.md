@@ -5449,7 +5449,15 @@ Review of 2de36fe (no High). Asked for and built:
     the check print the deepest path from each entry, a function
     a line; the largest frames left on it are the trap's own
     664, `from_program` 568, `entered` and `run_unsettled` 408
-    each.) Owed (Low): the
+    each. Accepted by the reviewer (6795ae14), with two Lows,
+    built, not reviewed: one of the five methods handed on to
+    `invoke_other` by a slip stops the kernel and is no refusal
+    (planted: `CNodeRevoke` handed on, four of the kernel's host
+    tests fail); and the frame check warns where an entry's
+    deepest path is past seven eighths of what it may take, so
+    7,168 of the 8,192, not at the three quarters the reviewer
+    named, which the test image's 6,568 is already past.) Owed
+    (Low): the
     overflow plant on a second core's call stack and on one of the
     fault stacks; a walk world that makes a large object and then
     several small ones, for C-Z-2's rule.

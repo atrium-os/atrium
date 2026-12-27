@@ -707,8 +707,15 @@ fn invoke_other<M: Mem, H: Hardware>(
             *word = Some(k.reply_lost(on)?);
             Ok(Progress::Done)
         }
-        // Made by `invoke` itself, or a row in the table and no
-        // call here.
+        // Made by `invoke` itself and never handed on to here: a
+        // slip in that is the kernel's own, and stops it, where a
+        // refusal could pass for one the caller had earned.
+        Method::ThreadSetRoot
+        | Method::ThreadSetSpace
+        | Method::ThreadSetIpcBuffer
+        | Method::CNodeDelete
+        | Method::CNodeRevoke => Err(Stop::Fault(Fault::BadAddress(at.raw()))),
+        // A row in the table and no call here.
         _ => Err(MISREAD),
     }
 }
