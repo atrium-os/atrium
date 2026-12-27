@@ -35,7 +35,9 @@ fn scale(old_form: bool, unsized_uniform: bool) -> Vec<u8> {
     let four = b.type_array(f32_t, c4);
     b.decorate(four, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
     let buf_t = b.type_struct([many]);
-    let uni_t = b.type_struct([if unsized_uniform { many } else { four }]);
+    // Its own id: the builder would give an equal struct the buffer's.
+    let uni_id = b.id();
+    let uni_t = b.type_struct_id(Some(uni_id), [if unsized_uniform { many } else { four }]);
     for t in [buf_t, uni_t] {
         b.member_decorate(t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
     }
