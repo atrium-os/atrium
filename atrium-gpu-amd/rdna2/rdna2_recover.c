@@ -238,6 +238,8 @@ kill_exit(struct rdna2_softc *sc, const struct rdna2_hq *q, sbintime_t now)
 {
 	uint64_t id = 0;
 
+	if ((sc->inject & RDNA2_INJECT_NO_EXIT) != 0)
+		return (0);
 	mtx_lock(&sc->own_mtx);
 	if (q->maker != 0 && !q->other_ran && now < q->maker_exit)
 		id = q->maker;

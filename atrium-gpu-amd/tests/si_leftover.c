@@ -96,8 +96,10 @@
  *          queues, and a queue the hang check killed, are not charged; of
  *          ten opened up front and closed one by one, the fourth is
  *          (control: inject 0x4000000);
- *   killpre: (inject 0x8000000) queues a child process hung before their
- *          maker's exit are charged at the fourth close;
+ *   killpre: (inject 0x8000000) hung queues, a VM each, that a child closes
+ *          after their maker's exit: charged at the fourth if the child
+ *          submitted the work, one event if the maker did (control for
+ *          that: 0x20000000 as well);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1545,23 +1547,25 @@ hang_each(struct cl *c, int *q, int n, long c0, int *at, int *rs)
  * A process opens queues and exits; its child, which inherited them, lives
  * on. LEFT_HUNG: the maker gives every queue an endless job before its exit,
  * and the child closes them from 2 s on. LEFT_PRE: the child gives them the
- * jobs, still before that exit, and closes them at once, until one is
- * charged. Both 0.95 s apart; with LEFT_HUNG the hang check, at 4 s, may take
- * the last one first. LEFT_IDLE: the
- * queues are idle, and the child hangs and closes one after another
- * (hang_each). The child's result comes through a pipe, whose end says that
- * it is gone too; *at is the close after which kill_charges had left c0
- * (0: none). 0, an errno, or -1: no result.
+ * jobs, still before that exit, and closes them at once. Both LEFT_VMS
+ * queues, 0.95 s apart, until one is charged; each on a VM of its own, since
+ * a kill ends the work of every queue of its VMID, and what is closed after
+ * it would be idle. They need inject 0x8000000, or the hang check, at 4 s,
+ * takes the later ones together. LEFT_IDLE: six idle queues on one VM, which
+ * the child hangs and closes one after another (hang_each). The child's
+ * result comes through a pipe, whose end says that it is gone too; *at is
+ * the close after which kill_charges had left c0 (0: none). 0, an errno, or
+ * -1: no result.
  */
 enum left { LEFT_HUNG, LEFT_PRE, LEFT_IDLE };
-#define LEFT_N(how)	((how) == LEFT_HUNG ? 3 : 6)
+#define LEFT_VMS	(KILL_FREE + 1)	/* an account's VM quota is 4 */
+#define LEFT_QUEUES	6
 static int
 left_behind(uint32_t uid, uint32_t family, enum left how, long c0, int *at,
     int *rs)
 {
-	int q[6], p[2], go[2], res[3] = { -1, 0, 0 }, fd, i, st;
-	const int n = LEFT_N(how);
-	struct cl c;
+	int q[LEFT_QUEUES], p[2], go[2], res[3] = { -1, 0, 0 }, fd, i, st;
+	struct cl c, vm[LEFT_VMS];
 	pid_t pid;
 	char b;
 
@@ -1570,30 +1574,35 @@ left_behind(uint32_t uid, uint32_t family, enum left how, long c0, int *at,
 		return (errno);
 	if (pid == 0) {
 		close(p[0]);
-		res[0] = front_open(uid, family, &c, q, n, &fd);
-		for (i = 0; how == LEFT_HUNG && i < n && res[0] == 0; i++) {
-			c.q = q[i];
-			res[0] = cl_endless(&c);
+		if (how == LEFT_IDLE)
+			res[0] = front_open(uid, family, &c, q, LEFT_QUEUES,
+			    &fd);
+		else {
+			res[0] = (fd = mint_uid(uid)) < 0 ? errno : 0;
+			for (i = 0; i < LEFT_VMS && res[0] == 0; i++)
+				if (cl_open(&vm[i], fd, family) != 0)
+					res[0] = errno;
 		}
-		c.q = -1;
+		for (i = 0; how == LEFT_HUNG && i < LEFT_VMS && res[0] == 0;
+		    i++)
+			res[0] = cl_endless(&vm[i]);
 		if (res[0] == 0 && (pid = fork()) != 0) {
 			/* The maker: it exits once the child says so. */
 			close(go[1]);
 			(void)read(go[0], &b, 1);
 			_exit(pid < 0);		/* no result if it failed */
 		}
-		for (i = 0; how == LEFT_PRE && i < n && res[0] == 0; i++) {
-			c.q = q[i];
-			res[0] = cl_endless(&c);
-		}
-		c.q = -1;
+		for (i = 0; how == LEFT_PRE && i < LEFT_VMS && res[0] == 0; i++)
+			res[0] = cl_endless(&vm[i]);
 		close(go[0]);
 		close(go[1]);
 		usleep(how == LEFT_HUNG ? 2000000 : 200000);	/* it is gone */
 		if (res[0] == 0 && how == LEFT_IDLE)
-			res[0] = hang_each(&c, q, n, c0, &res[1], &res[2]);
-		else for (i = 0; i < n && res[0] == 0 && res[1] == 0; i++) {
-			close(q[i]);
+			res[0] = hang_each(&c, q, LEFT_QUEUES, c0, &res[1],
+			    &res[2]);
+		else for (i = 0; i < LEFT_VMS && res[0] == 0 && res[1] == 0;
+		    i++) {
+			cl_close(&vm[i]);
 			if (dev_sysctl("kill_charges") != c0)
 				res[1] = i + 1;
 			usleep(950000);
@@ -1653,15 +1662,15 @@ kill_front(uint32_t uid, uint32_t family, const char *name)
 }
 
 /*
- * Accounts a to a + 7. The first two close KILL_FREE hung queues
+ * Accounts a to a + 6. The first two close KILL_FREE hung queues
  * each, by turns, a new client each time: free. One more is charged to the
  * first alone. The third's process exits with EXIT_QUEUES hung queues: one
  * event, free. The fourth's hung
  * queue is left to the hang check, then closed: one event. The fifth opens
  * its queues up front and closes them, hung, more than a second apart: the
  * fourth close is charged. The sixth is four processes that each exit with
- * one: the fourth is charged. The last two: a process makes queues and
- * exits, and its child closes them (left_behind).
+ * one: the fourth is charged. The last: a process makes queues and exits, and
+ * its child hangs and closes them (left_behind).
  */
 static void
 kill_charge(uint32_t a, uint32_t family, const char *name)
@@ -1766,27 +1775,11 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	snprintf(tok, sizeof(tok), "kill-exits-%s", name);
 	gate(tok, ok);
 
-	/* The maker of hung queues exits; its child closes them later. */
-	n0 = dev_sysctl("hang_kills");
-	c0 = dev_sysctl("kill_charges");
-	r = left_behind(a + 6, family, LEFT_HUNG, c0, &at, &rs);
-	n1 = dev_sysctl("hang_kills");
-	c1 = dev_sysctl("kill_charges");
-	ja = job_of(a + 6, family);
-	ok = r == 0 && n0 >= 0 && n1 == n0 + 1 && c1 == c0 && ja == 0;
-	check(ok, "killcharge: hung queues a child closes after their maker's "
-	    "exit count once", "%s: %d queues %s; hang_kills %ld -> %ld, "
-	    "kill_charges %ld -> %ld; its next job %s", name, LEFT_N(LEFT_HUNG),
-	    r < 0 ? "lost" : r ? strerror(r) : "ok", n0, n1, c0, c1,
-	    ja ? strerror(ja) : "ok");
-	snprintf(tok, sizeof(tok), "kill-inherit-%s", name);
-	gate(tok, ok);
-
 	/* The maker of idle queues exits; its child hangs them one by one. */
 	c0 = dev_sysctl("kill_charges");
-	r = left_behind(a + 7, family, LEFT_IDLE, c0, &at, &rs);
+	r = left_behind(a + 6, family, LEFT_IDLE, c0, &at, &rs);
 	c1 = dev_sysctl("kill_charges");
-	ma = mint_err(a + 7);
+	ma = mint_err(a + 6);
 	ok = r == 0 && rs == 0 && c0 >= 0 && c1 == c0 + 1 &&
 	    at == KILL_FREE + 1 && ma == EBUSY;
 	check(ok, "killcharge: queues a child hangs after their maker's exit "
@@ -1799,9 +1792,11 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 }
 
 /*
- * inject 0x8000000 (the hang check at 30 s, not 4: it would kill the later
- * queues all at once, as one event). A child hangs six queues before their
- * maker's exit, then closes them one by one: three free, the fourth charged.
+ * inject 0x8000000 (the hang check at 30 s). Four hung queues, closed by a
+ * child after their maker's exit. The maker submitted the work: its exit is
+ * one event, nothing is charged (with 0x20000000, no exit rule: the fourth
+ * close is). The child submitted it, before that exit: three free, the
+ * fourth charged.
  */
 static void
 kill_pre(uint32_t uid, uint32_t family, const char *name)
@@ -1824,6 +1819,23 @@ kill_pre(uint32_t uid, uint32_t family, const char *name)
 	    ma ? strerror(ma) : "made");
 	snprintf(tok, sizeof(tok), "kill-presubmit-%s", name);
 	gate(tok, ok);
+
+	n0 = dev_sysctl("hang_kills");
+	c0 = dev_sysctl("kill_charges");
+	r = left_behind(uid + 1, family, LEFT_HUNG, c0, &at, &rs);
+	n1 = dev_sysctl("hang_kills");
+	c1 = dev_sysctl("kill_charges");
+	ma = mint_err(uid + 1);
+	ok = r == 0 && n0 >= 0 && n1 == n0 + 1 && c1 == c0 && ma == 0;
+	check(ok, "killpre: hung queues a child closes after their maker's exit "
+	    "count once", "%s: %d queues, a VM each, %s; charged at close %d; "
+	    "hang_kills %ld -> %ld, kill_charges %ld -> %ld; its next mint: %s",
+	    name, LEFT_VMS, r < 0 ? "lost" : r ? strerror(r) : "ok", at, n0, n1,
+	    c0, c1, ma ? strerror(ma) : "made");
+	snprintf(tok, sizeof(tok), "kill-inherit-%s", name);
+	gate(tok, ok);
+	printf("RESULT: kill-inherit-%s: events %ld, charged at close %d\n",
+	    name, n1 - n0, at);
 }
 
 static int

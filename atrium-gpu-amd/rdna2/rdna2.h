@@ -470,6 +470,9 @@ struct rdna2_softc {
 /* The hang check waits 30 s, so hung queues are killed by their closes alone
  * (si_leftover killpre). */
 #define RDNA2_INJECT_HANG_LONG	0x8000000
+/* 0x10000000: the UNMAP_QUEUES probe (branch rdna2-resetq-probe). */
+/* A maker's exit joins no kills (the control for that rule). */
+#define RDNA2_INJECT_NO_EXIT	0x20000000
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
  * waves went (rdna2_hq_stop). 0: none yet.

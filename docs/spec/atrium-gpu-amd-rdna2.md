@@ -1458,7 +1458,9 @@ an owed reset does. The kills of work a process left on its queues when it began
 event (branch `rdna2-kill-teardown`, not built yet). A queue remembers the
 process that made it (pid and start time), and a `process_exit` handler marks
 that process's queues, so it does not matter who drops the last reference: a
-child that inherited the file, a socket's teardown, another thread. A queue to
+child that inherited the file, a socket's teardown, another thread. (A wave
+kill ends the work of every queue of its VMID, so hung queues of one VM are one
+event anyway; the rule matters for an app with several VMs.) A queue to
 which any other process ever submitted is never part of it, so a child can't
 hang and close its parent's queues for free, before that exit or after. The
 submitter is the ioctl's caller, the only way to submit today: this must be
