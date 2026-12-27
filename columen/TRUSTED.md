@@ -79,7 +79,7 @@ memory cap (`COLUMEN_KANI_MEM_KB`, default 12 GB) and a time limit for each harn
 
 ## Unsafe code
 
-Four crates may hold `unsafe` (the architecture crate, the two images of the kernel's side, and the first program, which runs in user mode); every other crate forbids it by lint. The check
+Four crates of the kernel may hold `unsafe` (the architecture crate, the two images of the kernel's side, and the first program, which runs in user mode); every other crate of the kernel's forbids it by lint. The check
 script counts the lines outside comments that hold the word, crate by crate, against
 the numbers below, and fails if the word stands anywhere else under `columen/`. In
 these crates an unsafe block without a `SAFETY:` comment, or one that does two unsafe
@@ -90,6 +90,13 @@ things, does not build (`clippy::undocumented_unsafe_blocks`,
 **Unsafe in `columen/image/boot-x86_64`: 26** lines.
 **Unsafe in `columen/image/kernel-x86_64`: 16** lines.
 **Unsafe in `columen/image/root-x86_64`: 20** lines (15 of them only in the test program).
+
+What runs above the kernel is not part of what is trusted here: a wrong line in it
+harms the cell it runs in. It is counted all the same, by the same rule, over the
+whole directory of the crate, tests included:
+
+**Unsafe in `columen/cells/rt`: 32** lines (2 of them in its tests).
+**Unsafe in `columen/cells/root`: 2** lines.
 
 Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
 shares a value between cores (`unsafe impl Sync`) and makes a reference to it from
