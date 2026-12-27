@@ -2412,7 +2412,11 @@ pub struct Varying {
 /// v7: a fragment stage's `discard` writes [`FS_DISCARD_DEPTH_BITS`] to
 /// `out_depth` and returns; a v6 blob only returned, and the host drew
 /// the fragment.
-pub const TIER2_SHADER_ABI_VERSION: u32 = 7;
+///
+/// v8: `ImageSampleBias` adds the bias to `TexDesc::implicit_lod`; a v7
+/// blob read the bias as the level.  A shader that writes `gl_SampleMask`
+/// is refused; a v7 blob wrote it over the colour.
+pub const TIER2_SHADER_ABI_VERSION: u32 = 8;
 
 /// What a CPU-tier fragment stage leaves in `out_depth` when it discards
 /// (`OpKill` / `OpTerminateInvocation`): a NaN no arithmetic produces

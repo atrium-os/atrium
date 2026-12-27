@@ -319,20 +319,34 @@ impl Queue {
             return;
         }
         let vmid = self.vm.vmid();
+        let head = st.head_seq().unwrap_or(0);
+        // SAFETY: our live compute or graphics queue.
+        let waiting = !st.copy && unsafe { sys::rdna2_fe_q_waiting(self.dev.raw(), st.hw.as_ptr(), head) };
+        // SAFETY: as above.
+        let overrun = !st.copy && unsafe { sys::rdna2_fe_q_overrun(self.dev.raw(), st.hw.as_ptr()) };
+        if waiting {
+            // Its turn has not come (rdna2_turn.c): the hang clock starts when it does.
+            st.head_since = ticks();
+        }
         if !st.copy && fault_vmids & (1u32 << (vmid & 31)) != 0 {
             st.lose(self.dev, &self.vm, "its VM faulted");
         } else if ticks().wrapping_sub(st.head_since) > hang_ticks() {
             // A copy queue waiting behind another queue's hung work is not the one
             // stuck (EBUSY): it waits for that queue's check to reset the engine.
-            let head = st.head_seq().unwrap_or(0);
             // SAFETY: our live copy queue.
             let r = if st.copy { unsafe { sys::rdna2_fe_cq_hang(self.dev.raw(), st.hw.as_ptr(), head) } } else { 0 };
             if r == 0 {
                 st.retire(self.dev, &self.vm); // a copy queue: it landed, its trap unseen
             }
             if r != EBUSY.as_c_type() && !st.lost && st.len != 0 {
+                if !st.copy {
+                    // SAFETY: our live compute or graphics queue.
+                    unsafe { sys::rdna2_fe_q_hung(self.dev.raw(), st.hw.as_ptr()) };
+                }
                 st.lose(self.dev, &self.vm, "its oldest work hung");
             }
+        } else if overrun {
+            st.lose(self.dev, &self.vm, "its work ran past its turn while others waited");
         }
         drop(st);
         self.vm.idle();
@@ -524,7 +538,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
     // SAFETY: plain calls, `vm` held for the queue's life; NULL with err set on failure.
     let hw = NonNull::new(unsafe {
-        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), blame, uid, &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, blame, uid, vm.owner.0, vm.owner.1, &mut err) }
+        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), blame, uid, &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, vm.vmid(), blame, uid, vm.owner.0, vm.owner.1, &mut err) }
     })
     .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
     let q = Box::new(

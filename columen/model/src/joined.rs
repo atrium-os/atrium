@@ -104,6 +104,7 @@
 use crate::ipc::{Accept, Give};
 use crate::irq::MOST_CORES;
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, ABOVE};
+use crate::wait::Answered;
 use crate::{Reach, SlotAddr};
 
 /// Translations a core can hold.
@@ -125,8 +126,8 @@ const ROOM: usize = FULL + STEP_MOST - 1;
 pub const RECORD_FULL: usize = FULL;
 /// What a record has room for: the step that fills it may add more.
 pub const RECORD_ROOM: usize = ROOM;
-/// The most steps of a `Delete`, `Revoke` or `SetRoot` that the model
-/// follows one by one. A call with a larger budget that has not ended
+/// The most steps of a `Delete`, `Revoke`, `SetRoot` or
+/// `SetFaultEndpoint` that the model follows one by one. A call with a larger budget that has not ended
 /// by then is more than the model says anything about (`Internal`):
 /// taking the rest as one step would run past the step that fills the
 /// record, where the kernel stops.
@@ -521,7 +522,8 @@ pub enum KernelCall {
     /// `Thread.SetFaultEndpoint` (kernel spec §4.3a).
     SetFaultEndpoint {
         thread: SlotRef,
-        at: Option<SlotAddr>,
+        endpoint: Option<SlotRef>,
+        budget: u32,
     },
     /// `Thread.BindNotification` (kernel spec §6.3a).
     BindNotification {
@@ -2025,9 +2027,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
-            KernelCall::SetFaultEndpoint { thread, at } => {
-                done(caps.set_fault_endpoint(thread, at))
-            }
+            KernelCall::SetFaultEndpoint {
+                thread,
+                endpoint,
+                budget,
+            } => caps.set_fault_endpoint(thread, endpoint, budget),
             KernelCall::BindNotification { thread, at } => done(caps.bind_notification(thread, at)),
             KernelCall::Faulted { budget } => {
                 let thread = by.ok_or(Error::NotConfigured)?;
@@ -2999,8 +3003,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// Run the call on a copy, a step at a time, and write the record
     /// as the kernel does (columen-core.md §4c): each step adds what it
     /// takes away, what the call has named so far counts like a record
-    /// some party has yet to answer, and a `Delete`, `Revoke` or
-    /// `SetRoot` stops after the step that fills the record. Any other
+    /// some party has yet to answer, and a `Delete`, `Revoke`,
+    /// `SetRoot` or `SetFaultEndpoint` stops after the step that fills
+    /// the record. Any other
     /// call is one step and must fit.
     fn attempt(
         &self,
@@ -3016,12 +3021,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 cnode,
                 budget: b,
             }),
+            KernelCall::SetFaultEndpoint {
+                thread, endpoint, ..
+            } => Some(KernelCall::SetFaultEndpoint {
+                thread,
+                endpoint,
+                budget: b,
+            }),
             _ => None,
         };
         let budget = match call {
             KernelCall::Delete { budget, .. }
             | KernelCall::Revoke { budget, .. }
-            | KernelCall::SetRoot { budget, .. } => budget,
+            | KernelCall::SetRoot { budget, .. }
+            | KernelCall::SetFaultEndpoint { budget, .. } => budget,
             _ => 0,
         };
         let mut named = Naming::EMPTY;
@@ -3087,16 +3100,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     Err(e) => return Ok(JoinOutcome::Refused(e)),
                 };
                 let answer = KernelCall::Reply { reply, item, long };
-                // How the answer goes, asked of a copy: whole, or
-                // without what it carries.
+                // How the answer goes, asked of a copy: whole,
+                // without what it carries, or to nobody.
                 let server = self.running(core);
                 let from = if long { server } else { None };
                 let carried = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
-                let kept = self
+                let answered = match self
                     .caps
                     .clone()
                     .reply_from(from, reply, carried.as_slice())
-                    == Ok(crate::wait::Answered::WithoutCapabilities);
+                {
+                    Err(Error::ReplyUsed) => Answered::Nobody,
+                    other => other.unwrap_or(Answered::Whole),
+                };
                 let first = self.call_as_made(core, answer)?;
                 let went = matches!(first, JoinOutcome::Done | JoinOutcome::Waiting);
                 if !went && first != JoinOutcome::Refused(Error::ReplyUsed) {
@@ -3104,13 +3120,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
                 // A caller that could not take the answer as sent was
                 // let go with the reason. The receive is made all the
-                // same, and the server is told with how it ends: with
-                // the answer it is handed, or, of a receive that is
-                // refused or preempted here, in the trap's status,
-                // which this model does not carry (C-IPC-4, C-IPC-5).
-                let kept = (went && kept).then_some(server).flatten();
-                if let Some(server) = kept {
-                    let said = self.caps.say_kept(server, true);
+                // same, as after an answer that found nobody, and the
+                // server is told with how it ends: with the answer it
+                // is handed, or, of a receive that is refused or
+                // preempted here, in the trap's status, which this
+                // model does not carry (C-IPC-4, C-IPC-5, C-IPC-8).
+                let tells = server.filter(|_| answered != Answered::Whole);
+                if let Some(server) = tells {
+                    let said = self.caps.tell_later(server, answered);
                     said.map_err(|_| JoinError::Internal)?;
                 }
                 let receive = KernelCall::RecvUntil {
@@ -3126,9 +3143,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // record, if there is one, is the answer's, and says
                 // how the whole call ended.
                 let second = self.call_as_made(core, receive)?;
-                if let Some(server) = kept {
+                if let Some(server) = tells {
                     if !matches!(second, JoinOutcome::Done | JoinOutcome::Waiting) {
-                        let said = self.caps.say_kept(server, false);
+                        let said = self.caps.tell_later(server, Answered::Whole);
                         said.map_err(|_| JoinError::Internal)?;
                     }
                 }

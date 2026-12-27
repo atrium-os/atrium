@@ -987,6 +987,102 @@ Found and not changed:
 - frescod's headless picture can lag a second or two behind a burst of keys: the check
   waits 5 s before the picture of the typed text.
 
+### 10.16 The network for a Windows app (first step as built 2026-12-27)
+
+A Windows class says how a program runs, not what it reaches. A manifest that names
+`windows` or `windows-spawn` and has a `network` capability other than `none` used to get
+the named class alone, which has no socket families, so no Windows app could use the
+network. Now:
+
+- `etc/jaild.policy.toml` has `windows-networked` and `windows-spawn-networked`: the
+  Windows class plus `networked-sockets`, with `need:network`
+  ([jail-sysfil.md §5.4](jail-sysfil.md)). `networked-sockets` is the part of `networked`
+  that is the network itself: the socket families, the interface ioctls and the socket
+  options, and no system call. `windows-spawn-networked` has the same
+  ceilings row as `windows-spawn`.
+- A manifest does not name them. `portcullis_jail::sysfil_class` picks the variant when
+  the manifest names a Windows class and has the network capability; the person is asked
+  for the network as for any app, and for "start other programs" as before. jaild gives
+  the variant only to a jail that has a network, whoever asks.
+- `peregrinus-pack app --network none|loopback|full` writes the capability.
+- What it does not add (code review, 2026-12-27): the rest of `networked`. That class
+  also carries `pdfork` and `setsid` (for the fetchers' libcasper) and the kernel module
+  queries (`modfind`, `kldstat` and the like). With them a Windows app that asked only
+  for the network could have made a process with no memory limit, which is the condition
+  `windows-spawn` exists to enforce, and could have learned which modules are loaded.
+  A profile that allows no system call is such a part and not a class: jaild refuses a
+  jail that names one (`sysfil.part`), so no manifest gets `networked-sockets` by name.
+  `windows-networked` has exactly the system calls of `windows`;
+  `windows-spawn-networked` exactly those of `windows-spawn`. The other `networked` apps
+  keep the module queries for now; narrowing that is a question for that class.
+- jaild sets up a jail's interfaces with `ifconfig -n -j`: `ifconfig` runs inside the
+  jail, under its filter, and without `-n` asks which modules are loaded and tries to
+  load one. A jail can load nothing, so nothing is lost, and the class need not allow
+  the questions.
+
+Checked in the cloud amd64 guest (`scripts/peregrinus-spawn-vm-check.sh`, now 25
+checks; `WINSOCK` = Vaahana's `tests/windows/winsock.exe`): with `network = "loopback"`
+the Windows Sockets test passes 60 of 60 inside the jail (TCP and UDP over the jail's own
+loopback, name lookups, select, events); the same program without the capability gets no
+socket (33 checks fail, the kernel logs `denied family inet`). With `network = "full"`
+the same test passes 60 of 60 in a routed jail (its own stack and address, pf between it
+and the host; pf's Atrium rules do load on `kernel.atrium` for amd64), and no call of
+the jail's setup is refused by the filter. Thirty more launches, fifteen of each kind,
+all passed in full. jaild's tests cover the refusal of the class for a jail without a
+network.
+
+One engine fault came out: on FreeBSD a datagram socket's pending error (a port
+unreachable) fired FD_READ without its error code, because FreeBSD's poll reports that
+as readable, not POLLERR. And FreeBSD now and then ends a non-blocking loopback connect
+inside the call, made or refused, where Windows always answers "would block" and then
+reports through FD_CONNECT; about one launch in ten lost that event. Both fixed in
+Vaahana (PR 177).
+
+Reaching outside the machine (2026-12-27; spawn check now 28, `WINFETCH` = Vaahana's
+`tests/windows/winfetch.exe`): with `network = "full"` a Windows program in its jail looks
+up a public name and downloads 300 000 fresh random bytes from a server outside the guest,
+and the sum matches; the machine it runs on stays out of reach (its sshd answers the guest
+itself, and is silent to the app). With `network = "loopback"` the same steps look nothing
+up, get "network unreachable", and the server sees no request.
+
+Five more engine faults came out (Vaahana PR 178): a failed non-blocking connect's error
+was used up by the runtime, so the program's own `getsockopt(SO_ERROR)` said the connect
+had worked; `WSAPoll` on a non-blocking connect hung, and about one time in six called a
+refused one made; a socket whose connect was refused could not connect again, which
+Windows allows; and PR 177 had made a connect with no
+route wait instead of failing in the call.
+
+Not done yet: HTTPS for programs that leave it to Windows (§10.17); IPv6 from a routed jail.
+
+### 10.17 A real networked Windows app: curl (as built 2026-12-27)
+
+`scripts/peregrinus-curl-vm-check.sh` runs an unmodified curl 8.24.0 for Windows
+(conda-forge's build, with its own libssh2, OpenSSL, zlib, libpsl and ICU) as signed,
+installed apps of the `windows-networked` class: one process, no memory limit, no files,
+no graphics. In the cloud amd64 guest, 15 of 15:
+
+- HTTP and SFTP downloads from servers outside the guest arrive byte for byte. For SFTP the
+  program checks the server's key and signs in with one of its own; with another key
+  expected it refuses before signing in.
+- The machine the app runs on stays out of reach, and with `network = "loopback"` the
+  download fails and the server sees no request. The filter refuses none of its calls.
+
+The guest holds a key to the test's SFTP server on the host, so that server is closed to all
+but the download, and the check proves it: an unprivileged user in a chroot with the one file,
+read-only, no forwarding of any kind, fresh keys and a random port each run, and no copy of
+the key left in the guest or on the host afterwards.
+
+The engine lacked one call, `_wsopen_s` (Vaahana PR 179).
+
+Two things it showed:
+
+- **HTTPS does not work with this build.** It leaves TLS to Windows (Schannel), and the
+  engine answers that there are no credentials (`sspi.rs`). Programs that bring their own
+  TLS library are not affected by that. A Schannel in the engine is not designed yet.
+- An app starts in the root of its bundle, not in the program's folder (`/guest`), so a
+  relative file name on its command line is not found there. On Windows a shortcut usually
+  starts a program in its own folder.
+
 ## 11. If Columen replaces FreeBSD
 
 Asked by Shankar 2026-12-26: scope now what changes if Columen

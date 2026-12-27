@@ -1,0 +1,224 @@
+#!/bin/sh
+# Boot Columen with its root task (columen/cells/root) in Vaahana's
+# software machine and hold what it says against what it must say.
+#
+# Usage: sh scripts/columen-cells-smoke.sh
+#   VAAHANA_BIN, VAAHANA_UEFI_X86   the emulator and its firmware
+#                          (else found by scripts/lib/vaahana-env.sh)
+#   COLUMEN_ACCEL=kvm      under KVM (default: soft)
+#   COLUMEN_CELLS_DIR      where it builds (default /tmp/columen-cells)
+#   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
+#                          root task from, for a planted fault; it
+#                          stands where its paths to ../abi hold
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
+#                          takes about five)
+#   COLUMEN_CELLS_LOG      where the serial port's lines go
+#
+# The kernel and the loader are the tree's, unchanged: a test image's
+# kernel, the only one with a way for a program to say a line, and
+# the loader built once more around it with the root task in place of
+# the kernel's own test program. Not part of the regular Atrium build.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+
+# What the root task must say, each once, in this order: every line
+# is a check of its own (columen/cells/root/src/tour.rs).
+WANTED="begun seed
+second-started clock second-sent second-heard second-held second-called second-asked late-gift-is-not-given second-faulted
+gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-has-no-time
+second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
+memory-started memory-has-room memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
+pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
+account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
+loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
+other-time-though-cut-short
+scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
+cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
+cell-goes-on-with-another-time
+cells-outlast-the-loader ended-without-the-loader
+cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
+half-a-cell-leaves-nothing
+frame-unmap frame-seal sealed-is-not-written table-unmap
+no-table-no-map map-with-tables copy-owner mint no-second-badge move copy signal wait
+wait-is-over a-copy-owns-nothing revoke revoked delete deleted
+send-to-nobody reply-holds-nobody thread-space thread-root
+thread-listens thread-reserve thread-registers thread-registers-read
+thread-had-no-fault grant-bind interrupt-time domain-made
+device-issued domain-table device-attached device-detached
+handler-issued handler-bell handler-ack tour-taken-back every-method
+every-trap"
+COUNT=$(printf '%s\n' $WANTED | wc -l)
+gate_begin columen-cells-smoke $((COUNT + 13))
+
+ACCEL="${COLUMEN_ACCEL:-soft}"
+case "$ACCEL" in
+    kvm | soft) ;;
+    *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;;
+esac
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
+[ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
+VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}" \
+    || gate_abort "no vaahana-uefi-x86.fd found (VAAHANA_UEFI_X86, VAAHANA_UEFI_DIR)"
+[ -f "$VAAHANA_UEFI_X86" ] || gate_abort "no firmware at $VAAHANA_UEFI_X86"
+
+# A build directory of its own: the kernel's scripts have theirs and
+# hold one run at a time to it.
+export CARGO_TARGET_DIR="${COLUMEN_CELLS_DIR:-${TMPDIR:-/tmp}/columen-cells}"
+SOURCE="${COLUMEN_CELLS_SOURCE:-$ROOT/columen/cells}"
+LOG="${COLUMEN_CELLS_LOG:-${TMPDIR:-/tmp}/columen-cells-smoke.log}"
+mkdir -p "$CARGO_TARGET_DIR"
+LOCK="$CARGO_TARGET_DIR.lock"
+mkdir "$LOCK" 2>/dev/null || gate_abort "another run holds $LOCK (remove it if none runs)"
+RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-cells-smoke.XXXXXX")"
+trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+
+COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test > /dev/null 2> "$RUN/image.log" \
+    || { cat "$RUN/image.log" >&2; gate_abort "the kernel's test image did not build"; }
+KERNEL="$CARGO_TARGET_DIR/columen-kernel-test.inside"
+[ -f "$KERNEL" ] || gate_abort "no kernel at $KERNEL"
+
+cd "$RUN"
+columen_toolchain || gate_abort "no toolchain"
+root_task() { # features, where to
+    # shellcheck disable=SC2086
+    RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+        -p columen-root-task --target x86_64-unknown-none $1 >&2 \
+        || gate_abort "the root task did not build ($1)"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root-task" "$2"
+}
+RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+    -p columen-probe -p columen-memory -p columen-scheduler --target x86_64-unknown-none >&2 \
+    || gate_abort "the root task's cells did not build"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-scheduler" "$RUN/scheduler"
+# The loader with a list of the probe, and of the probe with its first
+# segment to be written and run (the byte the tour changes); and the
+# loader to run, whose list is empty: there is no cell to load yet.
+cp "$RUN/probe" "$RUN/both"
+printf '\007' | dd of="$RUN/both" bs=1 seek=68 conv=notrunc 2>/dev/null
+cells_loader() { # the files on its list, where to
+    COLUMEN_LOADER_FILES="$1" RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+        -p columen-loader --target x86_64-unknown-none >&2 \
+        || gate_abort "the cells' loader did not build"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-loader" "$2"
+}
+cells_loader "" "$RUN/loader-empty"
+cells_loader "$RUN/probe:$RUN/both" "$RUN/loader"
+bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+listed() { # loader
+    n=0
+    for file in probe both; do
+        bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && n=$((n + 1))
+    done
+    echo "$n"
+}
+check "the loader holds the hashes of its two files, and the one to run holds neither" 2,0 \
+    "$(listed "$RUN/loader"),$(listed "$RUN/loader-empty")"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty" COLUMEN_CELL_SCHEDULER="$RUN/scheduler"
+# The same root tasks with something in the memory manager's place that
+# is late, says nothing, or stops.
+for how in late silent stops; do
+    COLUMEN_STAND_IN=$how RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+        -p columen-probe --bin columen-stand-in --target x86_64-unknown-none >&2 \
+        || gate_abort "the stand-in did not build ($how)"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-stand-in" "$RUN/$how"
+done
+COLUMEN_CELL_MEMORY="$RUN/late" root_task "--features test-kernel" "$RUN/root-late"
+COLUMEN_CELL_MEMORY="$RUN/silent" root_task "" "$RUN/root-silent"
+COLUMEN_CELL_MEMORY="$RUN/stops" root_task "" "$RUN/root-stops"
+root_task "" "$RUN/ordinary"
+COLUMEN_CELL_LOADER="$RUN/loader" root_task "--features test-kernel" "$RUN/test"
+
+# The trap instruction is in the trap page and nowhere in a program;
+# the test kernel's trap number is in no root task to run.
+calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
+says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
+check "no program has a trap instruction of its own" 0,0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler")"
+check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
+check "no part of it is both written and run" 0 \
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+
+loader() { # root task, where to
+    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \
+        cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-boot-x86_64 --target x86_64-unknown-uefi >&2 \
+        || gate_abort "the loader did not build"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi" "$2"
+}
+loader "$RUN/ordinary" "$RUN/ordinary.efi"
+loader "$RUN/test" "$RUN/test.efi"
+for how in late silent stops; do loader "$RUN/root-$how" "$RUN/$how.efi"; done
+# The loader's build wrote down what it took in.
+held=0
+for pair in "$KERNEL $RUN/test.efi" "$RUN/test $RUN/test.efi" "$KERNEL $RUN/ordinary.efi" "$RUN/ordinary $RUN/ordinary.efi"; do
+    sum=$(sha256sum "${pair% *}" | cut -d' ' -f1)
+    [ "${#sum}" = 64 ] && grep -a -q "$sum" "${pair#* }" && held=$((held + 1))
+done
+check "each loader holds this kernel and its root task" 4 "$held"
+
+# Boot a loader for so many seconds at most; the serial port's lines
+# go to a file, the way the run ended beside it.
+boot() { # loader, seconds, lines
+    code=0
+    timeout $(($2 + 10)) "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
+        --pci --smp 3 --mem "${COLUMEN_CELLS_MEM:-768M}" --serial stdio --esp "$1" --exit-port --no-reboot \
+        --timeout "$2" --cpu=max,-la57 --amd-iommu=pins --edu dma_mask=0xffffffff \
+        < /dev/null > "$3.raw" 2>&1 || code=$?
+    tr -d '\r' < "$3.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$3"
+    echo "$code" > "$3.code"
+}
+boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log" &
+OTHER=$!
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+wait "$OTHER"
+code=$(cat "$RUN/test.log.code")
+cp "$RUN/test.log" "$LOG"
+cp "$RUN/ordinary.log" "$LOG.ordinary"
+grep -a '^COLUMEN-TEST root' "$LOG" || true
+
+check "the run ended through the exit port, the root task gone from its core" 33 "$code"
+for name in $WANTED; do
+    check "$name" 1 "$(grep -a -c "^COLUMEN-TEST root $name ok\$" "$LOG" || true)"
+done
+# Nothing it said failed, nothing was said that is not in the list,
+# and what was said came in the list's order.
+check "nothing failed" "0,1" \
+    "$(grep -a -c '^COLUMEN-TEST root .* FAILED' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root failed 0$' "$LOG" || true)"
+printf '%s\n' $WANTED > "$RUN/wanted"
+sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
+if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
+# The root task to run starts the memory manager and the loader, and waits. It has no way to
+# say so: were it to give up, its fault would stop the machine, and
+# were it to leave its core, the run would end through the exit port.
+trouble='^columen.*\(STOP\|PANIC\|is stopped by\|left the core\)'
+check "the root task to run, with nobody to serve, waits" 124,1,0 \
+    "$(cat "$RUN/ordinary.log.code"),$(grep -a -c '^columen: leaving for the first program' "$LOG.ordinary" || true),$(grep -a -c "$trouble" "$LOG.ordinary" || true)"
+# It has five seconds to say that it is ready, and the root task does
+# not go on without it.
+for how in late silent stops; do boot "$RUN/$how.efi" 12 "$RUN/$how.log" & done
+wait
+cp "$RUN/silent.log" "$LOG.silent"
+cp "$RUN/stops.log" "$LOG.stops"
+says_that() { grep -a -c "$2" "$RUN/$1.log" || true; }
+check "a memory manager that needs four and a half seconds is waited for" 1 "$(says_that late '^COLUMEN-TEST root memory-started ok$')"
+# The root task's step and error are the registers the kernel writes
+# down: 2, the start, and TimedOut; 3, serving, and PeerGone.
+stopped() { # which
+    says_that "$1" "^columen: STOP the first program's fault, and nobody to hear of it"
+    sed -n 's/^columen:   *rax .* rsi \(0x[0-9a-f]*\) rdi \(0x[0-9a-f]*\).*/\2 \1/p' "$RUN/$1.log"
+}
+check "one that says nothing is not: the machine stops, and says that time ran out" "1 0x2 0x13" "$(stopped silent | tr '\n' ' ' | sed 's/ $//')"
+check "when it stops, the machine stops, and says that it is gone" "1 0x3 0x16" "$(stopped stops | tr '\n' ' ' | sed 's/ $//')"
+gate_end

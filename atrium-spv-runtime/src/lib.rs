@@ -237,7 +237,17 @@ pub struct TexDesc {
     /// Conventionally `height * stride_bytes`; ignored when
     /// `depth == 1`.
     pub slice_bytes:  u32,
+    /// The implicit level of detail of the pixel being shaded, worked out
+    /// by the rasterizer from the coordinate's derivatives and not clamped;
+    /// 0 where it has none. The implicit helpers read the nearest level to
+    /// it, and compiled code adds it to `ImageSampleBias`'s bias.
+    pub implicit_lod: f32,
 }
+
+/// Byte offset of [`TexDesc::implicit_lod`], for the code generators.
+pub const TEX_DESC_IMPLICIT_LOD_OFFSET: usize = 48;
+const _: () = assert!(std::mem::offset_of!(TexDesc, implicit_lod)
+    == TEX_DESC_IMPLICIT_LOD_OFFSET);
 
 /// A sampler binding. Independent of any specific image,
 /// per the Vulkan combined-image-sampler model.
@@ -948,7 +958,7 @@ pub unsafe extern "C" fn atrium_tex_sample_2d(
     u: f32, v: f32,
     out_rgba: *mut f32,
 ) {
-    let t = &*tex;
+    let t = implicit_level(&*tex);
     let s = &*samp;
     let rgba = sample_2d_impl(t, s, u, v);
     let out = std::slice::from_raw_parts_mut(out_rgba, 4);
@@ -969,6 +979,16 @@ unsafe fn pick_tex_mip<'a>(tex: &'a TexDesc, lod: i32) -> &'a TexDesc {
     // SAFETY: `mip_descs` holds `mip_count` descriptors (TexDesc's
     // contract) and `l < mip_count`.
     &*tex.mip_descs.add(l as usize)
+}
+
+/// The level an implicit-LOD read takes: the nearest to the pixel's
+/// implicit LOD (level 0 when it is magnified, or has none).
+///
+/// # Safety
+/// As for [`pick_tex_mip`].
+#[inline]
+unsafe fn implicit_level(tex: &TexDesc) -> &TexDesc {
+    pick_tex_mip(tex, tex.implicit_lod.round() as i32)
 }
 
 /// A read at an explicit LOD: the sampler's clamp, then the nearest level
@@ -1157,7 +1177,7 @@ pub unsafe extern "C" fn atrium_tex_sample_cube(
     x: f32, y: f32, z: f32,
     out_rgba: *mut f32,
 ) {
-    let t_base = &*tex;
+    let t_base = implicit_level(&*tex);
     let ax = x.abs();
     let ay = y.abs();
     let az = z.abs();
@@ -1203,7 +1223,7 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_array(
     u: f32, v: f32, layer: f32,
     out_rgba: *mut f32,
 ) {
-    let t_base = &*tex;
+    let t_base = implicit_level(&*tex);
     let layers = t_base.depth.max(1);
     let l_idx = (layer.round() as i32)
         .clamp(0, (layers as i32) - 1) as u32;
@@ -1784,7 +1804,7 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_dref(
     u: f32, v: f32, dref: f32,
     out_rgba: *mut f32,
 ) {
-    let frac = sample_2d_dref_impl(&*tex, &*samp, u, v, dref);
+    let frac = sample_2d_dref_impl(implicit_level(&*tex), &*samp, u, v, dref);
     let out = std::slice::from_raw_parts_mut(out_rgba, 4);
     out.copy_from_slice(&[frac, frac, frac, frac]);
 }
@@ -2007,6 +2027,7 @@ mod tests {
             255, 255, 255, 255,   // (1,1) white
         ];
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 2, height: 2, stride_bytes: 8,
             format: TexFormat::Rgba8Unorm as u32,
@@ -2083,6 +2104,7 @@ compare_enable: 0, compare_op: 0,
             255, 255, 255, 255,
         ];
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 2, height: 2, stride_bytes: 8,
             format: TexFormat::Bgra8Unorm as u32,
@@ -2160,6 +2182,7 @@ compare_enable: 0, compare_op: 0,
             255, 255, 255, 255,   // (1, 1) white
         ];
         let tex = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 2, height: 2, stride_bytes: 8,
             format: TexFormat::Rgba8Unorm as u32,
@@ -2209,6 +2232,7 @@ compare_enable: 0, compare_op: 0,
             255,   0, 255, 255,   // -Z magenta
         ];
         let tex = TexDesc {
+            implicit_lod: 0.0,
             data: face_pixels.as_ptr(),
             width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Unorm as u32,
@@ -2256,6 +2280,7 @@ compare_enable: 0, compare_op: 0,
         let mip1_pixels: Vec<u8> = vec![0, 0, 255, 255];
         let mip_array: Vec<TexDesc> = vec![
             TexDesc {
+                implicit_lod: 0.0,
                 data: mip0_pixels.as_ptr(),
                 width: 1, height: 1, stride_bytes: 4,
                 format: TexFormat::Rgba8Unorm as u32,
@@ -2263,6 +2288,7 @@ compare_enable: 0, compare_op: 0,
                 mip_count: 0, mip_descs: std::ptr::null(),
             },
             TexDesc {
+                implicit_lod: 0.0,
                 data: mip1_pixels.as_ptr(),
                 width: 1, height: 1, stride_bytes: 4,
                 format: TexFormat::Rgba8Unorm as u32,
@@ -2271,6 +2297,7 @@ compare_enable: 0, compare_op: 0,
             },
         ];
         let base = TexDesc {
+            implicit_lod: 0.0,
             data: mip0_pixels.as_ptr(),
             width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Unorm as u32,
@@ -2427,6 +2454,7 @@ compare_enable: 0, compare_op: 0,
     fn r8_replicates_to_red_alpha_one() {
         let pixels: Vec<u8> = vec![128, 200, 50, 255];
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 4, height: 1, stride_bytes: 4,
             format: TexFormat::R8Unorm as u32,
@@ -2449,6 +2477,7 @@ compare_enable: 0, compare_op: 0,
                 pixels.as_ptr() as *const u8, pixels.len() * 4)
         };
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: bytes.as_ptr(),
             width: 4, height: 1, stride_bytes: 16,
             format: TexFormat::R32Float as u32,
@@ -2471,6 +2500,7 @@ compare_enable: 0, compare_op: 0,
         // 2×1 image; texel (0,0) = (128, 64), (1,0) = (255, 0).
         let pixels: Vec<u8> = vec![128, 64, 255, 0];
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 2, height: 1, stride_bytes: 4,
             format: TexFormat::Rg8Unorm as u32,
@@ -2502,6 +2532,7 @@ compare_enable: 0, compare_op: 0,
                 pixels.as_ptr() as *const u8, pixels.len() * 2)
         };
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: bytes.as_ptr(),
             width: 1, height: 1, stride_bytes: 8,
             format: TexFormat::Rgba16Float as u32,
@@ -2522,6 +2553,7 @@ compare_enable: 0, compare_op: 0,
         // 1×1 texel with R=G=B=128 (mid-grey in sRGB), A=200.
         let pixels: Vec<u8> = vec![128, 128, 128, 200];
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Srgb as u32,
@@ -2552,6 +2584,7 @@ compare_enable: 0, compare_op: 0,
         // linear part of the curve).
         let pixels: Vec<u8> = vec![10, 128, 200, 255];
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: pixels.as_ptr(),
             width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Bgra8Srgb as u32,
@@ -2582,6 +2615,7 @@ compare_enable: 0, compare_op: 0,
                 pixels.as_ptr() as *const u8, pixels.len() * 2)
         };
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: bytes.as_ptr(),
             width: 2, height: 1, stride_bytes: 4,
             format: TexFormat::R16Float as u32,
@@ -2603,6 +2637,7 @@ compare_enable: 0, compare_op: 0,
                 pixels.as_ptr() as *const u8, pixels.len() * 2)
         };
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: bytes.as_ptr(),
             width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rg16Float as u32,
@@ -2757,6 +2792,7 @@ compare_enable: 0, compare_op: 0,
                 pixels.as_ptr() as *const u8, pixels.len() * 2)
         };
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: bytes.as_ptr(),
             width: 3, height: 1, stride_bytes: 6,
             format: TexFormat::R16Unorm as u32,
@@ -2811,6 +2847,7 @@ compare_enable: 0, compare_op: 0,
                 pixels.as_ptr() as *const u8, pixels.len() * 4)
         };
         let desc = TexDesc {
+            implicit_lod: 0.0,
             data: bytes.as_ptr(),
             width: 1, height: 1, stride_bytes: 16,
             format: TexFormat::Rgba32Float as u32,
@@ -3055,17 +3092,20 @@ compare_enable: 0, compare_op: 0,
         m1[0..4].copy_from_slice(&[0x40, 0, 0, 0xFF]);
         m1[4..8].copy_from_slice(&[0x80, 0, 0, 0xFF]);
         let mip0 = TexDesc {
+            implicit_lod: 0.0,
             data: m0.as_ptr(), width: 2, height: 2, stride_bytes: 8,
             format: TexFormat::Rgba8Unorm as u32, depth: 2,
             slice_bytes: 16, mip_count: 0, mip_descs: std::ptr::null(),
         };
         let mip1 = TexDesc {
+            implicit_lod: 0.0,
             data: m1.as_ptr(), width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Unorm as u32, depth: 2,
             slice_bytes: 4, mip_count: 0, mip_descs: std::ptr::null(),
         };
         let mips = [mip0, mip1];
         let tex = TexDesc {
+            implicit_lod: 0.0,
             data: m0.as_ptr(), width: 2, height: 2, stride_bytes: 8,
             format: TexFormat::Rgba8Unorm as u32, depth: 2,
             slice_bytes: 16, mip_count: 2, mip_descs: mips.as_ptr(),
@@ -3109,17 +3149,20 @@ compare_enable: 0, compare_op: 0,
                 .copy_from_slice(&[(f as u8) * 32, 0, 0, 0xFF]);
         }
         let mip0 = TexDesc {
+            implicit_lod: 0.0,
             data: m0.as_ptr(), width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Unorm as u32, depth: 6,
             slice_bytes: 4, mip_count: 0, mip_descs: std::ptr::null(),
         };
         let mip1 = TexDesc {
+            implicit_lod: 0.0,
             data: m1.as_ptr(), width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Unorm as u32, depth: 6,
             slice_bytes: 4, mip_count: 0, mip_descs: std::ptr::null(),
         };
         let mips = [mip0, mip1];
         let tex = TexDesc {
+            implicit_lod: 0.0,
             data: m0.as_ptr(), width: 1, height: 1, stride_bytes: 4,
             format: TexFormat::Rgba8Unorm as u32, depth: 6,
             slice_bytes: 4, mip_count: 2, mip_descs: mips.as_ptr(),
@@ -3252,6 +3295,7 @@ mod w18_tests {
         assert_eq!(checked_texel_coords(0, 0, 4, 0, 16), None);
         assert_eq!(checked_texel_coords(99, 99, 4, 4, 16), Some((3, 3, 48)));
         let empty_tex = TexDesc {
+            implicit_lod: 0.0,
             data: std::ptr::null(),
             width: 4,
             height: 4,

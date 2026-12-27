@@ -2905,15 +2905,13 @@ fn rasterize_stripe(
     // would require a `Send + Sync` wrapper around the raw
     // `*const u8`; deriving them here from the (Sync)
     // slices is simpler.
-    // Implicit-LOD setup.  When enabled + a multi-mip
-    // texture is bound at binding 0, clone the uniforms
-    // buffer per stripe (so per-pixel descriptor-pointer
-    // rewrites don't race other stripes) and read the mip
-    // chain off the base TexDesc.  `lod_ctx` carries the
-    // descriptor-slot offset + the mip array pointer/count +
-    // base texel dims used to scale the gradient into texels.
+    // Implicit-LOD setup. With a multi-mip texture at binding 0, this
+    // stripe's copy of the uniforms points that binding at `lod_tex`, its
+    // own copy of the base TexDesc, whose `implicit_lod` is set for every
+    // pixel. The rest of the descriptor stays the base level's, so an
+    // explicit level, a size query or a gather is not affected.
     let mut uni_local: Vec<u8> = Vec::new();
-    let mut lod_ctx: Option<(usize, *const TexDesc, u32, f32, f32)> = None;
+    let mut lod_tex: Option<Box<std::cell::UnsafeCell<TexDesc>>> = None;
     if draw.compute_implicit_lod
         && !draw.uniforms.is_empty()
         && setup.n >= 2
@@ -2926,18 +2924,18 @@ fn rasterize_stripe(
             // SAFETY: the daemon built this TexDesc + its mip
             // array and keeps them alive for the whole draw
             // (named-bound `tex_descs` / `mip_desc_arrays`).
-            let base = unsafe { &*(tex_ptr as *const TexDesc) };
+            let base = unsafe { *(tex_ptr as *const TexDesc) };
             if base.mip_count > 1 && !base.mip_descs.is_null() {
+                let own = Box::new(std::cell::UnsafeCell::new(base));
                 uni_local = draw.uniforms.to_vec();
-                lod_ctx = Some((
-                    desc_off, base.mip_descs, base.mip_count,
-                    base.width as f32, base.height as f32,
-                ));
+                uni_local[desc_off..desc_off + 8]
+                    .copy_from_slice(&(own.get() as u64).to_le_bytes());
+                lod_tex = Some(own);
             }
         }
     }
 
-    let uni_ptr = if let Some(_) = lod_ctx {
+    let uni_ptr = if lod_tex.is_some() {
         uni_local.as_ptr()
     } else if draw.uniforms.is_empty() {
         std::ptr::null()
@@ -3153,18 +3151,17 @@ fn rasterize_stripe(
                     }
                 }
 
-                // Implicit-LOD mip selection.  Finite-
-                // difference the perspective-correct UV
-                // varying (lanes 0,1) across the pixel quad
-                // to get screen-space derivatives, scale by
-                // the texel dims, take log2 of the larger
-                // footprint as the LOD, round to a mip level,
-                // and redirect the binding-0 descriptor's
-                // tex_desc pointer to that mip in the per-
-                // stripe uniforms copy.  Magnified textures
-                // (LOD <= 0) keep mip 0, so 1:1 / upscaled
-                // rungs are unchanged.
-                if let Some((desc_off, mip_descs, mip_count, tw, th)) = lod_ctx {
+                // Implicit LOD. Finite-difference the perspective-correct
+                // UV varying (lanes 0,1) across the pixel quad to get
+                // screen-space derivatives, scale by the texel dims, and
+                // take log2 of the larger footprint. The sampling helpers
+                // pick the level, after any bias.
+                if let Some(own) = &lod_tex {
+                    // SAFETY: only this stripe reaches `own`, and no
+                    // shader call is running, so nothing else reads it.
+                    let (tw, th) = unsafe {
+                        ((*own.get()).width as f32, (*own.get()).height as f32)
+                    };
                     // Perspective-correct (u, v) at an
                     // arbitrary screen point.
                     let uv_at = |x: f32, y: f32| -> (f32, f32) {
@@ -3187,15 +3184,8 @@ fn rasterize_stripe(
                         .max(dudy * dudy + dvdy * dvdy);
                     // lod = log2(sqrt(rho2)) = 0.5*log2(rho2).
                     let lod = if rho2 > 0.0 { 0.5 * rho2.log2() } else { 0.0 };
-                    let mip = (lod.round() as i32)
-                        .clamp(0, (mip_count as i32) - 1) as usize;
-                    // Redirect the descriptor's tex_desc ptr
-                    // to mip_descs[mip] (mip 0 = base dup).
-                    // SAFETY: `mip` is clamped to `0..mip_count` and `mip_descs`
-                    // points to `mip_count` contiguous `TexDesc` values alive for the draw.
-                    let chosen = unsafe { mip_descs.add(mip) } as u64;
-                    uni_local[desc_off..desc_off + 8]
-                        .copy_from_slice(&chosen.to_le_bytes());
+                    // SAFETY: as above.
+                    unsafe { (*own.get()).implicit_lod = lod; }
                 }
 
                 // MRT: out_color holds 4 f32 per colour
@@ -3998,8 +3988,8 @@ pub struct DrawTriangle<'a> {
 
     /// When true, the rasterizer computes a per-pixel mip
     /// LOD from the screen-space gradient of the UV varying
-    /// (lanes 0,1) and redirects the binding-0 texture
-    /// descriptor to the selected mip level for that pixel
+    /// (lanes 0,1) and puts it in the binding-0 texture
+    /// descriptor's `implicit_lod` for that pixel
     /// (implicit-LOD sampling).  Only takes effect when a
     /// texture with `mip_count > 1` is bound; single-mip
     /// textures are untouched.  Set by the dispatcher when
@@ -4709,6 +4699,7 @@ mod srgb_tests {
     #[test]
     fn rasterize_textured_rect_ignores_zero_dim_or_null_tex() {
         let tex = TexDesc {
+            implicit_lod: 0.0,
             data: std::ptr::null(),
             width: 0,
             height: 0,

@@ -29,8 +29,14 @@
 
 #include "rdna2_fe.h"
 
+/*
+ * MEC1's pipes, and the most queues a pipe any GC in rdna2_hq_queues' table
+ * has. gfx10.3 has 4, not gfx10.1's 8: with pipe 0 queue 4 the HQD would not
+ * drain, and pipe 3 queue 7 never took ACTIVE (runs igpu-20261225T080932Z and
+ * igpu-20261227T154730Z-turns).
+ */
 #define RDNA2_HQ_PIPES	4
-#define RDNA2_HQ_QUEUES	8
+#define RDNA2_HQ_QUEUES	4
 /* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
 #define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
 #define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
@@ -93,6 +99,16 @@ struct rdna2_cq_track {
  */
 #define RDNA2_KILL_FREE		3
 #define RDNA2_KILL_EVENT	(900 * SBT_1MS)
+
+/* A client's job that waits for its turn (rdna2_turn.c). */
+#define RDNA2_WAIT_N		32	/* as fe/queue.rs MAX_PENDING */
+struct rdna2_wait {
+	uint64_t	va;
+	uint32_t	dw;
+	u_int		vmid;
+	sbintime_t	at;		/* when it began to wait */
+	uint64_t	no;		/* its place in the order of arrival */
+};
 
 struct rdna2_softc {
 	device_t		dev;
@@ -165,6 +181,35 @@ struct rdna2_softc {
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
 	 */
 	bool			excl;
+	/*
+	 * Turns (rdna2_turn.c; kenv hw.atrium_rdna2.turns at attach, off by
+	 * default): every owner may hold queues, one owner's work runs at a
+	 * time. turn_valid: the cores hold turn_kind, turn_owner's leftovers
+	 * only. hq_mtx.
+	 */
+	bool			turns;
+	u_int			turn_ms, turn_comp_ms;	/* the limits */
+	u_int			turn_test;	/* RDNA2_TURN_TEST_* */
+	bool			turn_valid;
+	uint32_t		turn_kind;
+	uint64_t		turn_owner;
+	uint64_t		turn_acct;	/* whose the last turn was */
+	uint64_t		turn_no, turn_jobs;
+	sbintime_t		turn_since;	/* this holder's work began */
+	sbintime_t		turn_moved;	/* and last moved on */
+	uint32_t		turn_landed;
+	u_int			turn_handovers, turn_us_last, turn_us_max;
+	u_int			turn_overruns;	/* queues past the limit */
+	u_int			turn_overlap;	/* two owners' work at once */
+	u_int			turn_foreign;	/* kills with others' work on */
+	/* The last jobs written, slot turn_no % RDNA2_TURN_LOG (turn_log). */
+	struct rdna2_turn_ent {
+		uint64_t	no;		/* turn_no: from 1, no gaps */
+		uint64_t	acct;		/* turn_acct() */
+		uint32_t	slot, seq;	/* the queue, its submission */
+	}			turn_log[256];
+#define RDNA2_TURN_LOG		256
+	struct rdna2_hq		*clean_q;	/* the cleaner's, kept (task) */
 	/*
 	 * A clean that failed with the last owner's queues all stopped
 	 * cleanly is the driver's fault, not the new owner's. clean_owed:
@@ -341,6 +386,8 @@ struct rdna2_softc {
 	uint32_t		sdma_seen;	/* fence at the last trap seen */
 	bool			hub_wedged;	/* a flush timed out: EIO after */
 	uint32_t		hq_bad;		/* fe slots whose HQD is stuck */
+	u_int			slot_check;	/* 0 passed, else the slot */
+#define RDNA2_SLOT_CHECK_NONE	255		/* not run, or no table entry */
 	struct timeval		ih_fault_last;
 	int			ih_fault_pps;
 	u_int			ih_fault_quiet;	/* fault lines not printed */
@@ -399,8 +446,10 @@ struct rdna2_softc {
  * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
  * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
 #define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
-/* 0x2000: free. A shared ring that is stuck always owes a GPU reset now;
- * si_leftover blame and ringfail still pass it. */
+/* The clients' GDS, GWS and OA ranges keep what the reset gave them, and
+ * sysctl gds_open works (EPERM without this bit): the control for
+ * si_leftover gds. */
+#define RDNA2_INJECT_GDS_OPEN	0x2000
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
@@ -447,7 +496,9 @@ struct rdna2_softc {
 /* Nobody is charged for a stuck or a killed queue: the
  * negative control for si_leftover stuckclose and killcharge. */
 #define RDNA2_INJECT_NO_CHARGE	0x4000000
-/* 0x8000000 to 0x20000000: branches rdna2-kill-teardown, rdna2-resetq-probe. */
+/* 0x10000000 and 0x20000000: branches rdna2-resetq-probe, rdna2-kill-teardown. */
+/* The attach's slot check fails at its last slot: no client node. */
+#define RDNA2_INJECT_SLOT_FAIL	0x8000000
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
@@ -522,6 +573,15 @@ void	rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo,
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
+/* What each VMID may reach, as read back: sysctl vmid_regs, 16 of these. */
+struct rdna2_vmid_regs {
+	uint32_t	gds_base, gds_size, gws, oa;
+	uint32_t	sh_mem_config, sh_mem_bases;
+	uint32_t	tba[2], tma[2];
+};
+int	rdna2_gds_close(struct rdna2_softc *sc);
+void	rdna2_gds_open(struct rdna2_softc *sc, u_int vmids);
+void	rdna2_vmid_regs(struct rdna2_softc *sc, struct rdna2_vmid_regs *r);
 
 /*
  * Who each submission on the shared graphics ring belongs to, by fence
@@ -580,6 +640,16 @@ struct rdna2_hq {
 	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
 	uint64_t	owner;
 	bool		held;
+	/*
+	 * With turns: jobs not written yet, oldest first. They have the
+	 * numbers after seq. stopping: takes no more. overrun: others waited
+	 * past the limit behind its work. hung: the hang check found it with
+	 * others waiting. served: turn_no at its account's last turn. hq_mtx.
+	 */
+	struct rdna2_wait wait[RDNA2_WAIT_N];
+	u_int		wait_head, nwait;
+	bool		stopping, overrun, hung;
+	uint64_t	served;
 	bool		kiq;
 	/*
 	 * Submissions a reset dropped, oldest first: each [lo, hi] reads as
@@ -651,7 +721,43 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
+/*
+ * With turns on two MEC slots are set aside: the cleaner's (pipe 3 queue 3),
+ * and one only the client node, the compositor's, may take (pipe 2 queue 3),
+ * so that apps can't use up every slot before it.
+ */
+#define RDNA2_CLEAN_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES - 1)
+#define RDNA2_NODE_SLOT		(RDNA2_CLEAN_SLOT - 1)
+int	rdna2_clean_turn(struct rdna2_softc *sc);
+void	rdna2_clean_turn_free(struct rdna2_softc *sc);
+/* kenv hw.atrium_rdna2.turns_test: the negative controls. */
+#define RDNA2_TURN_TEST_OVERLAP	0x1	/* written with others' work on */
+#define RDNA2_TURN_TEST_CLOCK	0x2	/* the hang clock runs while it waits */
+#define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
+#define RDNA2_TURN_TEST_STUCK	0x8	/* one app's close that kills is stuck */
+#define RDNA2_TURN_TEST_ORDER	0x10	/* the oldest job next, whoever's */
+u_int	rdna2_turn_log(struct rdna2_softc *sc, struct rdna2_turn_ent *out);
+void	rdna2_turn_check(struct rdna2_softc *sc);
+void	rdna2_turn_run(struct rdna2_softc *sc);
+int	rdna2_turn_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint64_t va, uint32_t dw, u_int vmid, uint32_t *seq);
+bool	rdna2_turn_state(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t seq, int *state);
+void	rdna2_turn_drop(struct rdna2_softc *sc, struct rdna2_hq *q, bool stop);
+void	rdna2_turn_release(struct rdna2_softc *sc, const struct rdna2_hq *q);
+bool	rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q);
+int	rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
+	    uint32_t dw, u_int vmid, uint32_t *seq);		/* hq_mtx */
+int	rdna2_fe_handover(struct rdna2_softc *sc);
+bool	rdna2_fe_clean_limited(struct rdna2_softc *sc);		/* hq_mtx */
+bool	rdna2_hq_busy(const struct rdna2_hq *q);		/* hq_mtx */
+bool	rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n);
+u_int	rdna2_hq_queues(const struct rdna2_softc *sc);
+int	rdna2_hq_slots_check(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    const uint32_t *dw, u_int n, uint32_t *seq,
+	    struct rdna2_hq *vq);
+int	rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq,
 	    struct rdna2_hq *vq);
 bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,

@@ -1,0 +1,30 @@
+# Columen's cells: what runs above the kernel. A workspace of its own,
+# because its programs build for a bare x86-64 machine in user mode
+# and its libraries are also tested on a host. Nothing here is part of
+# the kernel or its trusted base: a wrong line harms the cell it runs
+# in. Design: docs/spec/columen-cells.md.
+[workspace]
+resolver = "2"
+members = ["loader", "memory", "place", "probe", "root", "rt", "scheduler", "sha256", "small"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+# The model test of the memory manager is a long random run: ten times
+# as far in the same time, with every check still on.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

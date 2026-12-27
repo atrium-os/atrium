@@ -16,6 +16,13 @@ default page.
        (glc dlc) and stores it at dst + the same offset: a probe of
        whether a client context reaches an address the hubs' system
        aperture covers.
+  gdw: stores the marker in GDS (all clients' VMIDs share the one GDS, if
+       their GDS_VMID ranges let them in), at 256 * workgroup + 4 * lane, so
+       256 workgroups cover its 64 KiB; M0 is the range the instruction may
+       use (its low 16 bits: the last word may be out of it).
+  gdr: loads from there and stores it at dst + the same offset.
+       Both first store 0x600d600d at dst + 64 KiB + that offset: they ran,
+       whatever GDS did.
 """
 import os, subprocess, sys, tempfile
 
@@ -24,6 +31,15 @@ ADDR = '''	s_lshl_b32 s8, s5, 8
 	v_add_nc_u32 v1, s8, v1
 	s_add_u32 s6, s2, 0x40000000
 	s_addc_u32 s7, s3, 0
+'''
+GDS = '''	s_mov_b32 m0, 0xffff
+	s_lshl_b32 s8, s5, 8
+	v_lshlrev_b32 v1, 2, v0
+	v_add_nc_u32 v1, s8, v1
+	s_add_u32 s6, s2, 0x10000
+	s_addc_u32 s7, s3, 0
+	v_mov_b32 v3, 0x600d600d
+	global_store_dword v1, v3, s[6:7]
 '''
 SHADERS = {
     'duw': ADDR + '''	v_mov_b32 v2, s4
@@ -44,6 +60,18 @@ SHADERS = {
 	s_mov_b32 s7, s4
 	global_load_dword v2, v1, s[6:7] glc dlc
 	s_waitcnt vmcnt(0)
+	global_store_dword v1, v2, s[2:3]
+	s_waitcnt_vscnt null, 0x0
+	s_endpgm
+''',
+    'gdw': GDS + '''	v_mov_b32 v2, s4
+	ds_write_b32 v1, v2 gds
+	s_waitcnt 0
+	s_waitcnt_vscnt null, 0x0
+	s_endpgm
+''',
+    'gdr': GDS + '''	ds_read_b32 v2, v1 gds
+	s_waitcnt 0
 	global_store_dword v1, v2, s[2:3]
 	s_waitcnt_vscnt null, 0x0
 	s_endpgm

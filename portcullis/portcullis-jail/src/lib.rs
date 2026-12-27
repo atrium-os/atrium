@@ -111,17 +111,26 @@ pub struct BuildOpts {
 }
 
 /// The system call filter class for a manifest (jail-sysfil.md §5.2): the
-/// `syscalls` capability if it names one, else `networked` for an app with
-/// a `network` capability other than `none`, else `app`.
+/// `syscalls` capability if it names one (its `-networked` variant where
+/// one exists and the app has a `network` capability other than `none`),
+/// else `networked` for an app with such a capability, else `app`.
 pub fn sysfil_class(caps: &portcullis_toml::Capabilities) -> String {
-    if let Some(c) = &caps.syscalls {
-        return c.clone();
-    }
-    match caps.network.as_ref().map(|n| n.mode()) {
-        Some(portcullis_toml::NetworkCap::Loopback) | Some(portcullis_toml::NetworkCap::Full) => "networked".into(),
-        _ => "app".into(),
+    let network = matches!(
+        caps.network.as_ref().map(|n| n.mode()),
+        Some(portcullis_toml::NetworkCap::Loopback) | Some(portcullis_toml::NetworkCap::Full)
+    );
+    match &caps.syscalls {
+        /* A Windows class says how the program runs, not what it reaches:
+         * with a network grant it is that class plus the network's calls. */
+        Some(c) if network && NETWORKED_VARIANT.contains(&c.as_str()) => format!("{c}-networked"),
+        Some(c) => c.clone(),
+        None if network => "networked".into(),
+        None => "app".into(),
     }
 }
+
+/// The named classes that have a `-networked` variant in jaild's policy.
+const NETWORKED_VARIANT: [&str; 2] = ["windows", "windows-spawn"];
 
 pub(crate) fn sanitize_jail_tag_char(c: char) -> char {
     if c.is_ascii_alphanumeric() { c } else { '_' }

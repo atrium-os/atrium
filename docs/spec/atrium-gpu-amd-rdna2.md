@@ -433,6 +433,19 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   has none, or with the VM, which outlives every queue and binding.
 - **Queues** (`fe/queue.rs`): `QUEUE_CREATE` on a VM fd takes a free MEC1
   slot (5b; slot k is pipe k mod 4, queue k / 4) and gives a queue fd.
+  There are 15: gfx10.3's MEC1 has 4 pipes of 4 queues, and slot 0 is the
+  KIQ's. The driver took it for 8 a pipe until 2026-12-27, so a 16th queue
+  failed and cost a GPU reset charged to no one; now it gets `EBUSY`. The
+  number comes from a table by GC version (`rdna2_hq_queues`). At attach each
+  slot must take a queue (`rdna2_hq_slots_check`), or the client node is not
+  made (inject 0x8000000 fails the last one); root's sysctl
+  `slot_check` reads 0 if all did, else the first slot that failed. Test: `si_leftover slots`.
+  Selecting queue k + 4 reads queue k's registers, on all 15 slots (run
+  igpu-20261227T164012Z-turns), so a queue number past the table's can reach a
+  live queue. That fits the first failure seen, "pipe 0 queue 4 would not
+  drain before programming" (igpu-20261225T080932Z): pipe 0 queue 0 is the
+  KIQ's. It does not explain why pipe 3 queue 7 never read ACTIVE while pipe 3
+  queue 3 was idle (igpu-20261227T154730Z).
   Compute family, priority 0, kernel mode only (`USER_MODE` is
   `EOPNOTSUPP`: no MES). `QUEUE_SUBMIT` runs one IB under the VM's VMID,
   then a fence, with up to 16 out-syncobj points; in-dependencies are
@@ -1429,7 +1442,7 @@ field it asks takes the lower of the two); a jail's mints must name one
 nothing is charged, so a jail id handed out again starts clean (FreeBSD
 hands jail ids out in increasing order, so a reuse within the minute a ban
 lasts needs the id space to wrap). Over a limit the call fails `EDQUOT`.
-With a zero quota the limits are 1 GiB of BO pages, 8 of the 32 queue slots,
+With a zero quota the limits are 1 GiB of BO pages, 8 queues,
 4 of the 15 VMIDs and 4096 objects. A broker may ask other limits in
 `CLIENT_OPEN`'s quota: `system_bytes` + `vram_bytes` (one pool on the APU),
 `max_queues` (at most 32), `max_vms` (at most 15) and `max_syncobjs`, which
@@ -2491,6 +2504,45 @@ queue to stop. It then gets `EUSERS`, or `EBUSY` while a GPU reset is
 owed. The reset runs by itself from the service task, so `EBUSY` lasts
 for one recovery. The cleaner runs when the first queue is created after
 no client shader queue was live.
+
+**Turns between owners** (`rdna2_turn.c`, branch `rdna2-turns`, not built
+yet; `kenv hw.atrium_rdna2.turns=1` at attach, off by default; design note
+§9). Every owner may hold queues, and one owner's work is on the hardware at
+a time, with the cleaner between owners.
+- While one owner has queues, submissions go straight to the ring, as before.
+  While two or more have, one job runs at a time; the rest wait on their
+  queue (`q->wait`) and the service task writes the next when a fence lands.
+  The graphics queue still has one owner at a time (`EUSERS` for another),
+  and its jobs take turns with compute.
+- `q->seq` is the last number *written*, so kill marks, dead ranges and stops
+  never touch a job that waits. The hang clock starts when a job is written.
+- Round robin is by account (the uid); work through the client node, which
+  is the compositor's, goes after every app's turn.
+- With another account waiting a job has `turn_ms` (250; `turn_comp_ms`, 100,
+  while the compositor waits), checked every 100 ms. Past it its queue is
+  killed, which is one of the three free events a minute (`rdna2_kill_note`);
+  so is a close that kills. Only a 4 s hang found with another account waiting
+  is charged at once. With the default limits that is rare: the other must
+  have begun to wait within the hang's last 0.35 s or so.
+- A job is dropped unwritten (`rdna2_hq_skip`) only while its queue is idle
+  and no GPU reset is owed, for a stuck ring's old fence can still land.
+- Root's sysctl `turn_log` gives the last 256 jobs written (number, account,
+  queue, submission), oldest first; the order tests read it.
+- GDS, GWS and OA are closed to every client VMID (`rdna2_gds_close`, at
+  attach and after every GPU reset). The cleaner does not wipe them, so if GDS
+  is ever opened to clients, the cleaner must wipe it at each handover.
+- Two of the 15 compute slots are set aside: the cleaner keeps a queue of its
+  own on pipe 3 queue 3, and only the client node (the compositor) may take
+  pipe 2 queue 3. So apps have 13 between them, and can't keep it out.
+- `turns` is refused, with a line in the log, with `excl=0`, `gfx_share=1` or
+  copy queues on.
+- Sysctls: `turns`, and for root `turn_handovers`, `turn_us_last`,
+  `turn_us_max`, `turn_overruns`, and two that must stay 0, `turn_overlap`
+  and `turn_foreign`. `kenv hw.atrium_rdna2.turns_test`: 1 writes a job under
+  another owner's, 2 runs the hang clock while a job waits, 4 marks waiting
+  jobs as killed with their VM's (the controls); 8 leaves one app's queue
+  stuck at a close that kills, so a GPU reset is owed.
+- Tests: `si_leftover` modes `turn*`.
 
 **The cost of a clean (baseline, igpu-20261227T094046Z-deadrace):** 65 to
 90 us over 20 single handovers, median 74 us; the longest of the 60 cleans

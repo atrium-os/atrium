@@ -3287,9 +3287,13 @@ picture as it was, which the reference tests hold it to.
   where it was 543 to 563 (igpu-44, igpu-46 to 48), all of it in the
   draw. That is most likely the first frame shown, which now makes the
   pipelines that keep one target beside those that keep three; which
+<<<<<<< HEAD
   frame it was is not recorded. A measurement now says so: the worker
   prints `longest-draws`, the three longest frames, their numbers and
   how many pipelines were made in each. Owed: make pipelines while a level
+=======
+  frame it was is not recorded. Owed: make pipelines while a level
+>>>>>>> origin/main
   loads, not in a frame, which would take off the older half second too.
 - **Where the time is now.** Of 30.4 ms unlit: the scene pass 12.1, the
   shadow passes about 1.9, and showing the frame 12.6, which no shader

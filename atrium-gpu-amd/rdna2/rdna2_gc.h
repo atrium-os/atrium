@@ -51,6 +51,17 @@
 #define GRBM_GFX_INDEX_BCAST	0xe0000000u	/* SE, SA, instance */
 #define SH_MEM_BASES		0x10aa
 #define SH_MEM_CONFIG		0x10ad
+/* By GRBM_GFX_CNTL's VMID, as SH_MEM_* are: the trap handler and its data. */
+#define SQ_SHADER_TBA_LO	0x10b2
+#define SQ_SHADER_TBA_HI	0x10b3
+#define SQ_SHADER_TMA_LO	0x10b4
+#define SQ_SHADER_TMA_HI	0x10b5
+/* What a VMID may reach of GDS (bytes), GWS and OA (gc_10_3_0_offset.h). */
+#define GDS_VMID_BASE(v)	(0x20a0 + 2 * (v))
+#define GDS_VMID_SIZE(v)	(0x20a1 + 2 * (v))
+#define GDS_GWS_VMID(v)		(0x20c0 + (v))
+#define GDS_OA_VMID(v)		(0x20d0 + (v))
+#define GDS_BYTES		0x10000
 #define CP_CPC_STATUS		0x0e24
 #define CP_CPC_BUSY_STAT	0x0e25
 #define CP_CPC_STALLED_STAT1	0x0e26
@@ -174,11 +185,19 @@ gc1_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
 	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
 }
 
-/* nv_grbm_select: the HQD / SH_MEM registers that follow are this one's. */
+/*
+ * nv_grbm_select: the HQD / SH_MEM registers that follow are this one's. One
+ * selection for the whole GC, so hq_mtx is held from the select to the one
+ * that puts it back to 0.
+ */
 static inline void
 grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue,
     u_int vmid)
 {
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	/* A queue the MEC does not have selects one it has (queue & 3). */
+	KASSERT(pipe < RDNA2_HQ_PIPES && queue < RDNA2_HQ_QUEUES,
+	    ("rdna2: select of pipe %u queue %u", pipe, queue));
 	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) |
 	    ((vmid & 0xf) << 4) | ((queue & 7) << 8));
 }

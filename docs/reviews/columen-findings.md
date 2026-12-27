@@ -5619,9 +5619,28 @@ Review of 2de36fe (no High). Asked for and built:
     (`WrongKind`), `BadMethod` and `BadArgument`. Planted: the
     kind of the object checked after the message is read (found
     by seven walks), and capabilities in a method's message no
-    longer refused (found by one). Not reached by these worlds:
-    an empty slot (none is empty there), `Unsupported`, and a
-    right missing. One boot's longest
+    longer refused (found by one). **Third part built
+    (2026-12-27, not reviewed): rights missing, empty slots, bad
+    headers.** Each walk by traps has a third more worlds (nine
+    at least; the others are as they were), in which one
+    capability lacks one of read, write and revoke, each alone
+    in some world: the capability to a CNode in the threads'
+    root, so what they reach through it they reach with less, or
+    a second capability to a thread, on which half of that
+    thread's calls are then made, by trap. The probe now also
+    names empty slots and slots through such a CNode capability
+    on purpose, sends a header with a bit turned or any word
+    (refused before the capability is looked for), and carries a
+    capability in one of four. One walk asserts refusals by
+    probe for `WrongKind`, `BadMethod`, `BadArgument`,
+    `EmptySlot` and `NoRights`, and `NoRights` for a method made
+    by its trap. Planted: `Thread.Suspend` without its write
+    right (found by four walks by trap), the lookup's read right
+    not asked of the CNode capability (ten), capabilities in a
+    method's message not refused (nine, where it was one). Not
+    built: a zombie a thread can name (the model holds none in
+    such a slot; the kernel is asked), and `Unsupported` is met
+    by chance only. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
@@ -6872,6 +6891,93 @@ Review of 2de36fe (no High). Asked for and built:
 - A fault of the first program's own thread with nowhere to report it stops
   the machine (kernel spec §4.3a): accepted, the root task is in the critical
   set.
+
+
+## Memory taken back, and the cells' workspace in the gate (2026-12-27, not reviewed)
+
+- **C-MM-1 (Medium, from the memory manager's note), the kernel's side:**
+  which names lead into memory that was revoked. The list is kernel spec
+  §3.4b, made by reading each link and then by test: 23 cases in four lockstep
+  tests, each of which makes the link, revokes the range, checks that all of it
+  can be handed out again and makes the same kind in the same place. No link
+  survives. Planted, one at a time: the birth stamp not compared for a ticket,
+  a bound grant and a trap page; the caller of a dying Reply object, the waiter
+  of a dying notification, the handler that loses its notification, a reserve
+  and lent time left as they were; a record retired without the IOMMU's answer.
+  Nine of nine found. Three things the design above the kernel has to know: a
+  trap page or a handler's notification must not come from memory that is lent,
+  and a dead ticket is its holder's to delete.
+- **The gate covers `columen/cells`** (`columen-rt` and the root task, on main
+  since 1916702): format, lints, docs, tests, the three lints on unsafe code,
+  and a count of its own in `columen/TRUSTED.md`, apart from the kernel's.
+  The reviewer accepted the kernel's side of C-MM-1 (608c1dd9).
+- **C-MM-2 (Low, the reviewer's), built another way than it asked:** the list
+  in §3.4b was made by reading. The review asked for every stored name of an
+  address and a birth stamp to be of one type, with a check of each such name.
+  A type covers the links that use it; a link stored as a bare word is the one
+  to fear. So the lockstep harness reads the kernel's memory itself, after every
+  step of every walk: headers, CNode slots, the bodies of threads, spaces,
+  endpoints, notifications, Reply objects, SchedContexts and handlers, and the
+  cores' blocks. A word that has the address of a header whose object is gone
+  is allowed at a listed place only (`STAMPED`), and each of those has the birth
+  stamp beside it. About 300,000 such names are met in a run, at eight of the
+  ten places listed (the other two are the second and third entry of a core's
+  record). Three were missing from §3.4b's reading, all of them stamped: who
+  took the caller a Reply object holds, and two of a core's own, whose time it
+  counts and whose it last ran on. Planted: a thread that also remembers its SchedContext
+  in a spare word, which the model does not know. 33 tests fail by it. Not
+  covered: a name by the address of a body and not of a header (the entries of
+  page tables, and the top table a core has loaded, both walked by the
+  harness's machine), and names by slot address (a bound notification, a fault
+  endpoint until C-F-5), which are looked up through the CNode each time.
+- **The machine of the kernel's host tests is a module of its own**
+  (`columen/kernel/tests/rig`), so that tests of the cells' crates run against
+  the kernel and not against a kernel written for the test.
+- **C-IPC-8 (Low, the reviewer's), built:** a `ReplyRecv` whose receive
+  succeeded looked the same after an answer that went and after one whose
+  caller had left. Now the status says `ANSWER_LOST` (bit 34, never beside
+  `REPLIED`) with whatever the receive ends with, at once or after a wait,
+  once; what the answer named stays the server's. The two things a server may
+  have yet to hear are one value of the thread, `Answered` (`tell_later`,
+  `untold_of`), alike in kernel and model. The walks of three cores compare,
+  for every `ReplyRecv` made as a trap, how the model let the caller go with
+  what the thread is told and where, and meet a lost answer both beside an
+  error and with a later message. Host tests: beside an error, with a caller
+  that already waits, and with a message long after. Nine planted faults, nine
+  found. In the root test image a server that answers nobody is told so once,
+  with the next call (cases `reserve-serves-a-message`, on both cores), which
+  the smoke test asks for. The runtime of the cells (`Served::answer_lost`) knows the mark; its
+  `hand_over` keeps its way. `ANSWERED_WITHOUT_CAPS`, which nothing used since
+  C-IPC-4, is gone from the ABI.
+- **C-MM-2 and C-IPC-8 accepted by the reviewer** (2026-12-27).
+- **C-F-5 (Low), built:** the fault endpoint was a slot address looked up in the
+  faulting thread's own root CNode, so a cell had to hold a capability to its own
+  handler, could call it, and could stop its reports by emptying the slot. Now
+  the thread holds a child copy of the capability its owner named, in a slot of
+  its own (kernel spec §4.3a, core spec §4j). With it, C-F-2's rule (a new root
+  forgets the address) has no object and is gone. New directed tests: a thread
+  that holds the last capability to its fault endpoint, with callers waiting there,
+  lets go a step at a time by another choice, by its own deletion and by a revoke
+  of the endpoint's memory, in the model and side by side. 18 planted
+  faults, 18 found.
+- **C-L-15 (Medium, found by the cells' thread in its boots), built:** a passive
+  server whose reserve was used up answered with `ReplyRecv`; the answer gave the
+  lent time back, and the receive was refused with `NotConfigured`, though a
+  server with no SchedContext may wait there. It had to stand still for the
+  reserve's next period and call again, and its callers with it. `may_receive` lets
+  a thread on its reserve wait whatever is left in that. Directed lockstep test
+  (used up, and with no time in it at all), which fails without the change. A
+  thread that has used up time of its own needs nothing: a core counts at the
+  end of the call.
+- **Two things the longer reserves walk found** (it has eight times the worlds of
+  a plain walk now, as the new calls shifted its rolls and one case was met no
+  more). (i) In the kernel, older than C-F-5 and harmless: a lender whose time is
+  called back and taken in one step (`SchedContext.Unbind` on lent time) goes on
+  on its reserve; if that is another core's, the first core was interrupted for a
+  thread it does not have. `Kernel::out_of_time` takes the interrupt back for
+  a thread that went to any other queue, not only for one that went to none. (ii)
+  In the harness only: a thread deleted by another core just before its trap has
+  no saved registers to look at.
 
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)

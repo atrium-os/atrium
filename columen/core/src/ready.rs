@@ -20,6 +20,7 @@ use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
 use crate::layout::{core_block as cb, thread};
 use crate::mem::{Fault, Mem, Phys};
+use crate::wait::Answered;
 
 /// How many threads with nowhere to run one look at a queue stops:
 /// each is work under the kernel's lock that a program can line up
@@ -207,7 +208,11 @@ impl<M: Mem> Kernel<M> {
         };
         let fresh = was.is_some() && self.thread_load(t, thread::JOINED)? == self.entry;
         self.requeue(t)?;
-        if let (Some(core), true, None) = (was, fresh, t.ready_on(&self.mem)?) {
+        // The same if it went to another queue: a lender whose time is
+        // called back and taken in one step goes on on its reserve,
+        // which may be another core's.
+        let left = t.ready_on(&self.mem)? != was;
+        if let (Some(core), true, true) = (was, fresh, left) {
             let n = usize::try_from(core)
                 .ok()
                 .and_then(|c| self.joined.get_mut(c))
@@ -395,7 +400,7 @@ impl<M: Mem> Kernel<M> {
                         // The words of a message come with it, read
                         // from the thread by the hardware layer.
                         hw.deliver(&self.mem, core, t, answer);
-                        t.set_kept(&mut self.mem, false)?;
+                        t.set_untold(&mut self.mem, Answered::Whole)?;
                         t.set_message(&mut self.mem, None)?;
                     }
                 }

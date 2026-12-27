@@ -32,6 +32,10 @@ fn the_class_comes_from_the_manifest_then_the_network_capability() {
     assert_eq!(sysfil_class(&manifest("network = \"loopback\"").capabilities), "networked");
     assert_eq!(sysfil_class(&manifest("network = \"full\"").capabilities), "networked");
     assert_eq!(sysfil_class(&manifest("syscalls = \"renderer\"\nnetwork = \"full\"").capabilities), "renderer");
+    assert_eq!(sysfil_class(&manifest("syscalls = \"windows\"").capabilities), "windows");
+    assert_eq!(sysfil_class(&manifest("syscalls = \"windows\"\nnetwork = \"none\"").capabilities), "windows");
+    assert_eq!(sysfil_class(&manifest("syscalls = \"windows\"\nnetwork = \"full\"").capabilities), "windows-networked");
+    assert_eq!(sysfil_class(&manifest("syscalls = \"windows-spawn\"\nnetwork = \"loopback\"").capabilities), "windows-spawn-networked");
 }
 
 #[test]

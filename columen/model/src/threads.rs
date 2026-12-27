@@ -41,10 +41,11 @@
 //! No slot reference a cell can name reaches the thread's own slot.
 
 use crate::state::{Budget, Cap, Error, Halt, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::wait::Answered;
 
 /// The slots inside a thread: its address space, its root CNode and
 /// the frame that is its message buffer.
-pub(crate) const THREAD_SLOTS: u16 = 3;
+pub(crate) const THREAD_SLOTS: u16 = 4;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
@@ -97,13 +98,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if o.kind == Some(Kind::Thread) && self.slot(Self::buffer_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::buffer_slot(id))?;
         }
-        // Its root CNode capability goes too, unless that takes steps:
-        // then the thread stays as a zombie until they are done.
-        if o.kind == Some(Kind::Thread)
-            && self.slot(Self::root_slot(id))?.cap.is_some()
-            && !self.root_stays(id)?
-        {
-            self.clear_leaf(Self::root_slot(id))?;
+        // Its capabilities to its root CNode and its fault endpoint go
+        // too, unless that takes steps: then the thread stays as a
+        // zombie until they are done.
+        if o.kind == Some(Kind::Thread) {
+            for own in [Self::root_slot(id), Self::fault_slot(id)] {
+                if self.slot(own)?.cap.is_some() && !self.slot_stays(own)? {
+                    self.clear_leaf(own)?;
+                }
+            }
         }
         if let Some((other, _)) = o.sched {
             // A thread that waits with a deadline keeps it on the
@@ -151,16 +154,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
     }
 
-    /// Whether emptying the thread's root slot takes more than one
-    /// step: it holds the last capability to its CNode, or the zombie of
-    /// one. A thread that loses its last capability in that state is
-    /// destroyed in steps, like a CNode.
-    pub(crate) fn root_stays(&self, thread: ObjId) -> Result<bool, Error> {
-        let s = *self.slot(Self::root_slot(thread))?;
+    /// The slot inside a thread that holds the capability to its fault
+    /// endpoint.
+    pub(crate) fn fault_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 3,
+        }
+    }
+
+    /// Whether emptying a thread's own slot takes more than one step: it
+    /// holds the last capability to a CNode or to an endpoint threads
+    /// wait at, or the zombie of either.
+    fn slot_stays(&self, own: SlotRef) -> Result<bool, Error> {
+        let s = *self.slot(own)?;
         let Some(cap) = s.cap else {
             return Ok(false);
         };
-        Ok(s.zombie || self.obj(cap.obj)?.caps == 1)
+        let steps = match cap.kind {
+            Kind::CNode => true,
+            Kind::Endpoint => self.any_waiter(cap.obj)?.is_some(),
+            _ => false,
+        };
+        Ok(s.zombie || (steps && self.obj(cap.obj)?.caps == 1))
+    }
+
+    /// Whether the thread cannot go in one step, because one of its own
+    /// slots cannot. A thread that loses its last capability in that
+    /// state is destroyed in steps, like a CNode.
+    pub(crate) fn thread_stays(&self, thread: ObjId) -> Result<bool, Error> {
+        Ok(self.slot_stays(Self::root_slot(thread))?
+            || self.slot_stays(Self::fault_slot(thread))?)
     }
 
     /// `Thread.SetRoot`: from now on the slot addresses the thread
@@ -203,7 +227,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let own = Self::root_slot(tcap.obj);
-        if self.root_stays(tcap.obj)? {
+        if self.slot_stays(own)? {
             self.cancel_wait(tcap.obj, Error::Cancelled)?;
             let mut b = Budget::new(budget);
             return match self.remove_slot(own, &mut b) {
@@ -221,7 +245,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         next.derive_into(cnode, own, mask, None, None, None)?;
         // An address chosen in the earlier root names nothing the
         // owner chose in this one (review finding C-F-2).
-        next.obj_mut(tcap.obj)?.fault_at = None;
         next.obj_mut(tcap.obj)?.bound_at = None;
         *self = next;
         Ok(Progress::Done)
@@ -317,22 +340,65 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): from now on the
-    /// thread's faults are reported through the capability at this
-    /// address from its root CNode, followed when a fault comes and
-    /// again where a handler meets it; `None` for nowhere. Needs
-    /// WRITE on the thread. Nothing is looked up now, and no wait
-    /// ends.
+    /// thread's faults are reported at this endpoint; `None` for
+    /// nowhere. Needs WRITE on the thread and WRITE on the endpoint.
+    /// The thread gets a child copy of the capability, to send with and
+    /// with its badge, in a slot of its own, in place of any earlier
+    /// one: what runs in the thread needs no capability to its handler,
+    /// and a revoke of the one the copy came from leaves its faults
+    /// unheard (review finding C-F-5). A fault that waits to be heard
+    /// through the earlier one is reported afresh; no other wait of the
+    /// thread's ends.
+    ///
+    /// The earlier copy may have been the last capability to its
+    /// endpoint. While threads wait there this call only wakes them, a
+    /// unit of `budget` each, and answers `Preempted`, as
+    /// [`State::set_root`] does over the last capability to a CNode.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
+    /// changes nothing.
     pub fn set_fault_endpoint(
         &mut self,
         thread: SlotRef,
-        at: Option<crate::SlotAddr>,
-    ) -> Result<(), Error> {
+        endpoint: Option<SlotRef>,
+        budget: u32,
+    ) -> Result<Progress, Error> {
         let tcap = self.written(thread, Kind::Thread)?;
-        self.obj_mut(tcap.obj)?.fault_at = at;
-        Ok(())
+        if let Some(endpoint) = endpoint {
+            self.written(endpoint, Kind::Endpoint)?;
+        }
+        let own = Self::fault_slot(tcap.obj);
+        if self.slot_stays(own)? {
+            let mut b = Budget::new(budget);
+            return match self.remove_slot(own, &mut b) {
+                Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
+                Err(Halt::Fault(e)) => Err(e),
+            };
+        }
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
+        }
+        if let Some(endpoint) = endpoint {
+            next.derive_into(endpoint, own, Rights::WRITE, None, None, None)?;
+        }
+        *self = next;
+        Ok(Progress::Done)
+    }
+
+    /// The endpoint the thread's faults are reported at, if there is one
+    /// that is not being destroyed.
+    #[must_use]
+    pub fn fault_endpoint(&self, thread: ObjId) -> Option<ObjId> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let s = self.slot(Self::fault_slot(thread)).ok()?;
+        s.cap.filter(|_| !s.zombie).map(|c| c.obj)
     }
 
     /// The thread named by the capability in `thread`, held with the
@@ -388,18 +454,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let t = self.obj_mut(id)?;
         if !t.started {
             t.answer = None;
-            t.kept = false;
+            t.untold = Answered::Whole;
         }
         Ok(id)
     }
 
-    /// `Thread.ReadFaults` (kernel spec §4.3a): where the thread
-    /// named by the capability reports its faults, and how many it
-    /// has had. Needs READ.
+    /// `Thread.ReadFaults` (kernel spec §4.3a): whether the thread
+    /// named by the capability has an endpoint its faults are reported
+    /// at, and how many it has had. Needs READ.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn read_faults(&self, thread: SlotRef) -> Result<(Option<crate::SlotAddr>, u32), Error> {
+    pub fn read_faults(&self, thread: SlotRef) -> Result<(bool, u32), Error> {
         let cap = self.cap(thread)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Thread {
             return Err(Error::WrongKind);
@@ -452,36 +518,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .is_some_and(|t| t.kind == Some(Kind::Thread) && t.heard)
     }
 
-    /// Whether the thread has yet to be told that the answer of its
-    /// last `ReplyRecv` went without what it carried. For checkers.
+    /// How the answer of the thread's last `ReplyRecv` went, where it
+    /// has yet to be told: `Whole` is nothing to tell. For checkers.
     #[must_use]
-    pub fn kept_of(&self, thread: ObjId) -> bool {
+    pub fn untold_of(&self, thread: ObjId) -> Answered {
         self.objs
             .get(usize::from(thread.0))
-            .is_some_and(|t| t.kind == Some(Kind::Thread) && t.kept)
+            .filter(|t| t.kind == Some(Kind::Thread))
+            .map_or(Answered::Whole, |t| t.untold)
     }
 
-    /// The thread's answer went without what it carried and its
-    /// receive follows: it is told with how that receive ends, when
-    /// that is delivered. `false` takes it back, for a receive
-    /// refused at once.
+    /// The thread's answer went as `answered` says and its receive
+    /// follows: it is told with how that receive ends, when that is
+    /// delivered. `Whole` takes it back, for a receive refused at
+    /// once.
     ///
     /// # Errors
     /// `WrongKind` if `thread` is not a thread.
-    pub fn say_kept(&mut self, thread: ObjId, kept: bool) -> Result<(), Error> {
+    pub fn tell_later(&mut self, thread: ObjId, answered: Answered) -> Result<(), Error> {
         if self.obj(thread)?.kind != Some(Kind::Thread) {
             return Err(Error::WrongKind);
         }
-        self.obj_mut(thread)?.kept = kept;
+        self.obj_mut(thread)?.untold = answered;
         Ok(())
     }
 
-    /// Where the thread's faults are reported, and how many it has
-    /// had. For checkers.
+    /// Whether the thread's faults are reported anywhere, and how many
+    /// it has had. For checkers.
     #[must_use]
-    pub fn faults_of(&self, thread: ObjId) -> Option<(Option<crate::SlotAddr>, u32)> {
+    pub fn faults_of(&self, thread: ObjId) -> Option<(bool, u32)> {
         let t = self.objs.get(usize::from(thread.0))?;
-        (t.kind == Some(Kind::Thread)).then_some((t.fault_at, t.faults))
+        (t.kind == Some(Kind::Thread)).then(|| (self.fault_endpoint(thread).is_some(), t.faults))
     }
 
     /// The frame that is the thread's message buffer. For checkers.

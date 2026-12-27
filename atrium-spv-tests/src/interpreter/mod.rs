@@ -1601,6 +1601,7 @@ impl Interpreter {
                 // sharing the *exact* sampler implementation
                 // the production backends will FFI-call.
                 let tex_desc = atrium_spv_runtime::TexDesc {
+                    implicit_lod: 0.0,
                     data:         std::ptr::null(),
                     width:        tex.width,
                     height:       tex.height,
@@ -1717,6 +1718,7 @@ impl Interpreter {
                     .ok_or_else(|| InterpError::UnsupportedOpcode(format!(
                         "ImageFetch: no TextureBinding for (set={set}, binding={binding})")))?;
                 let tex_desc = atrium_spv_runtime::TexDesc {
+                    implicit_lod: 0.0,
                     data:         std::ptr::null(),
                     width:        tex.width,
                     height:       tex.height,

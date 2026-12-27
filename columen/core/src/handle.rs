@@ -462,9 +462,9 @@ impl SlotAt {
                 .checked_sub(SLOT_BITS)
                 .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
                 .ok_or(corrupt)?,
-            // A thread's body begins like a CNode of four slots: the
+            // A thread's body begins like a CNode of five slots: the
             // kernel's own, its address space, its root CNode, its
-            // message buffer.
+            // message buffer, its fault endpoint.
             ObjectType::Thread => u64::from(thread::SLOTS),
             // An endpoint's body begins with the kernel's own slot and
             // has no other.
@@ -488,8 +488,8 @@ impl SlotAt {
             .ok_or(corrupt)
     }
 
-    /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`
-    /// or `thread::BUFFER`. The index is the kernel's, never a user's.
+    /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`,
+    /// `thread::BUFFER` or `thread::FAULT`. The index is the kernel's, never a user's.
     ///
     /// # Errors
     /// `Corrupt` if `thread` is not a thread's header or has no such
@@ -983,7 +983,7 @@ impl SlotAt {
 
 impl SlotAt {
     /// The thread or the interrupt handler this slot is one of the
-    /// two own slots of; `None` for a slot of a CNode. Both ends are
+    /// own slots of; `None` for a slot of a CNode. Both ends are
     /// checked: the word names a thread or a handler, the capability
     /// is of a kind such a slot holds, and this slot lies where that
     /// object's slots are.
@@ -1009,7 +1009,10 @@ impl SlotAt {
         } else {
             raw
         };
-        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode) || buffer;
+        let of_thread = is(ObjectType::AddressSpace)
+            || is(ObjectType::CNode)
+            || is(ObjectType::Endpoint)
+            || buffer;
         let of_handler = is(ObjectType::Device) || is(ObjectType::Notification);
         if cap == 0 || !(of_thread || of_handler) {
             return Ok(None);
@@ -1022,6 +1025,7 @@ impl SlotAt {
             ObjectType::Thread if buffer => thread::BUFFER,
             ObjectType::Thread if is(ObjectType::AddressSpace) => thread::SPACE,
             ObjectType::Thread if is(ObjectType::CNode) => thread::ROOT,
+            ObjectType::Thread if is(ObjectType::Endpoint) => thread::FAULT,
             ObjectType::IrqHandler if is(ObjectType::Device) => handler::DEVICE,
             ObjectType::IrqHandler if is(ObjectType::Notification) => handler::NOTIFICATION,
             _ => return Err(corrupt),

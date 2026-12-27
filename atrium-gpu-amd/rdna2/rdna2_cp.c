@@ -185,6 +185,85 @@ rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid)
 	mtx_unlock(&sc->hq_mtx);
 }
 
+/*
+ * No client VMID reaches GDS, GWS or OA (gfx_v10_0_init_gds_vmid): they are
+ * outside every page table and the cleaner does not clear them, so what one
+ * owner put there the next would read. At attach and after every GPU reset,
+ * before a client can run. A range that does not read back closed fails the
+ * caller. The registers are not selected by GRBM_GFX_CNTL.
+ */
+int
+rdna2_gds_close(struct rdna2_softc *sc)
+{
+	uint32_t base, size, gws, oa;
+	u_int v;
+	int err = 0;
+
+	if ((sc->inject & RDNA2_INJECT_GDS_OPEN) != 0) {
+		device_printf(sc->dev, "gds: inject: clients' ranges left as "
+		    "the reset gave them\n");
+		return (0);
+	}
+	for (v = 1; v < 16; v++) {
+		gc_w(sc, GDS_VMID_BASE(v), 0);
+		gc_w(sc, GDS_VMID_SIZE(v), 0);
+		gc_w(sc, GDS_GWS_VMID(v), 0);
+		gc_w(sc, GDS_OA_VMID(v), 0);
+	}
+	for (v = 1; v < 16; v++) {
+		base = gc_r(sc, GDS_VMID_BASE(v));
+		size = gc_r(sc, GDS_VMID_SIZE(v));
+		gws = gc_r(sc, GDS_GWS_VMID(v));
+		oa = gc_r(sc, GDS_OA_VMID(v));
+		if ((base | size | gws | oa) == 0)
+			continue;
+		device_printf(sc->dev, "gds: VMID %u is not closed: base %#x "
+		    "size %#x gws %#x oa %#x\n", v, base, size, gws, oa);
+		err = EIO;
+	}
+	return (err);
+}
+
+/* All of GDS to each client VMID in `vmids`: the control. GFX held on. */
+void
+rdna2_gds_open(struct rdna2_softc *sc, u_int vmids)
+{
+	u_int v;
+
+	for (v = 1; v < 16; v++) {
+		if ((vmids & (1u << v)) == 0)
+			continue;
+		gc_w(sc, GDS_VMID_BASE(v), 0);
+		gc_w(sc, GDS_VMID_SIZE(v), GDS_BYTES);
+	}
+}
+
+/* r[16], VMID 0 included. GFX held on. */
+void
+rdna2_vmid_regs(struct rdna2_softc *sc, struct rdna2_vmid_regs *r)
+{
+	u_int v;
+
+	for (v = 0; v < 16; v++) {
+		r[v].gds_base = gc_r(sc, GDS_VMID_BASE(v));
+		r[v].gds_size = gc_r(sc, GDS_VMID_SIZE(v));
+		r[v].gws = gc_r(sc, GDS_GWS_VMID(v));
+		r[v].oa = gc_r(sc, GDS_OA_VMID(v));
+	}
+	mtx_lock(&sc->hq_mtx);
+	for (v = 0; v < 16; v++) {
+		grbm_select(sc, 0, 0, 0, v);
+		r[v].sh_mem_config = gc_r(sc, SH_MEM_CONFIG);
+		r[v].sh_mem_bases = gc_r(sc, SH_MEM_BASES);
+		r[v].tba[0] = gc_r(sc, SQ_SHADER_TBA_LO);
+		r[v].tba[1] = gc_r(sc, SQ_SHADER_TBA_HI);
+		r[v].tma[0] = gc_r(sc, SQ_SHADER_TMA_LO);
+		r[v].tma[1] = gc_r(sc, SQ_SHADER_TMA_HI);
+	}
+	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
+}
+
 /* Build both VMs, each with a clean IB and one storing to a hole. */
 static int
 vmt_setup(struct rdna2_softc *sc)
@@ -285,6 +364,7 @@ vmt_teardown(struct rdna2_softc *sc, bool free_pages)
 static void
 mec_report(struct rdna2_softc *sc, const char *when)
 {
+	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	device_printf(sc->dev, "mec: %s: CP_MEC_CNTL %#x MEC1 ip %#x; CPC "
 	    "status %#x busy %#x stalled %#x; HQD active %#x rptr %#x wptr "
@@ -294,6 +374,7 @@ mec_report(struct rdna2_softc *sc, const char *when)
 	    gc_r(sc, CP_HQD_ACTIVE), gc_r(sc, CP_HQD_PQ_RPTR),
 	    gc_r(sc, CP_HQD_PQ_WPTR_LO), gc_r(sc, CP_HQD_PQ_CONTROL));
 	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
 }
 
 static int
@@ -422,6 +503,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
 
 	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
+	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
 	    ~CP_PQ_WPTR_POLL_EN);
@@ -460,6 +542,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	    ~0x3ff00u) | (0x53u << 8));
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
 
 	/* gfx_v10_0_set_compute_eop_interrupt_state(1, 0, enable). */
 	if (level >= 3)
@@ -485,9 +568,11 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	mtx_unlock(&sc->ih_mtx);
 	data[CP_WPTR_POLL / 4] = w;
 	wmb();
+	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	gc_w(sc, CP_HQD_PQ_WPTR_LO, w);
 	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) |
 	    CP_PQ_WPTR_POLL_EN);
 	for (i = 0; i < 1000; i++) {

@@ -1,0 +1,44 @@
+[package]
+name = "columen-probe"
+description = "A cell for tests: started by the root task from an image of its own, it says what it finds and ends by a fault. Never in a system to run."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-probe"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "columen-stand-in"
+path = "src/stand_in.rs"
+test = false
+bench = false
+
+# As the runtime's.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+# It is an empty program anywhere else.
+[target.'cfg(target_os = "none")'.dependencies]
+columen-abi = { path = "../../abi" }
+columen-memory = { path = "../memory" }
+columen-rt = { path = "../rt" }

@@ -654,10 +654,11 @@ static void	fe_cq_stop(struct rdna2_softc *sc, void *p, bool charge);
  * (creating it clears the queue) and before any work is submitted to it.
  */
 static void
-fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
-    uint32_t uid)
+fe_q_made(struct rdna2_softc *sc, struct rdna2_hq *q, u_int vmid,
+    int32_t blame, uint32_t uid)
 {
 	mtx_lock(&sc->hq_mtx);
+	q->vmid = vmid;
 	q->blame = blame;
 	q->blame_uid = uid;
 	mtx_unlock(&sc->hq_mtx);
@@ -867,6 +868,11 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
 		mtx_unlock(&sc->hq_mtx);
 		return (EBUSY);
 	}
+	/* With turns every owner may hold queues: rdna2_turn.c cleans. */
+	if (sc->turns) {
+		*handover = false;
+		goto hold;
+	}
 	/*
 	 * The wait holds reset_sx shared (FE_GATE): a reset owed meanwhile ends
 	 * it at once, so a recovery waits for no more than one poll.
@@ -897,6 +903,7 @@ fe_q_hold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
 	*handover = sc->excl_n == 0;
 	sc->excl_kind = kind;
 	sc->excl_owner = owner;
+hold:
 	sc->excl_n++;
 	q->owner_kind = kind;
 	q->owner = owner;
@@ -928,6 +935,7 @@ fe_q_rehold(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t kind,
 	mtx_lock(&sc->hq_mtx);
 	q->owner_kind = kind;
 	q->owner = owner;
+	q->served = sc->turn_no;	/* a new account goes last, not first */
 	q->held = true;
 	mtx_unlock(&sc->hq_mtx);
 }
@@ -940,8 +948,12 @@ fe_q_release(struct rdna2_softc *sc, struct rdna2_hq *q)
 		q->held = false;
 		if (--sc->excl_n == 0)
 			wakeup(&sc->excl_n);
+		if (sc->turns)
+			rdna2_turn_release(sc, q);
 	}
 	mtx_unlock(&sc->hq_mtx);
+	if (sc->turns)
+		rdna2_fe_kick(sc, 0);	/* whoever waited behind its work */
 }
 
 /*
@@ -961,7 +973,9 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 
 	if (!handover)
 		return (0);
-	if ((sc->inject & RDNA2_INJECT_CLEAN_ON_GQ) != 0 && (q->gfx ||
+	if (sc->turns)
+		err = rdna2_clean_turn(sc);
+	else if ((sc->inject & RDNA2_INJECT_CLEAN_ON_GQ) != 0 && (q->gfx ||
 	    q->ring != NULL))
 		err = rdna2_clean_run(sc, q->ring != NULL ? q->ring : q);
 	else
@@ -993,9 +1007,22 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 	return (EIO);
 }
 
+/* rdna2_turn.c: clean the cores for the next owner's turn (no queue of it). */
+int
+rdna2_fe_handover(struct rdna2_softc *sc)
+{
+	return (fe_q_clean(sc, NULL, true));
+}
+
+bool
+rdna2_fe_clean_limited(struct rdna2_softc *sc)
+{
+	return (fe_clean_limited(sc));
+}
+
 static void *
-fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    uint32_t kind, uint64_t owner, int *err)
+fe_q_new(struct rdna2_softc *sc, bool gfx, u_int vmid, int32_t blame,
+    uint32_t uid, uint32_t kind, uint64_t owner, int *err)
 {
 	struct rdna2_hq *q;
 	bool handover;
@@ -1023,15 +1050,17 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			fe_q_free(sc, q);
 			return (NULL);
 		}
-		fe_q_blame(sc, q, blame, uid);
+		fe_q_made(sc, q, vmid, blame, uid);
 		return (q);
 	}
 	mtx_lock(&sc->hq_mtx);
 	/* A slot whose HQD would not stop (hq_bad) waits for the reset. */
-	for (slot = 1; slot < RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES; slot++)
-		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0)
+	for (slot = 1; slot < RDNA2_HQ_PIPES * rdna2_hq_queues(sc); slot++)
+		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0 &&
+		    !(sc->turns && slot == RDNA2_NODE_SLOT &&
+		    kind != RDNA2_FE_EXCL_NODE))
 			break;
-	if (slot == RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES) {
+	if (slot == RDNA2_HQ_PIPES * rdna2_hq_queues(sc)) {
 		mtx_unlock(&sc->hq_mtx);
 		fe_q_release(sc, q);
 		free(q, M_RDNA2FE);
@@ -1066,7 +1095,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 		fe_q_free(sc, q);
 		return (NULL);
 	}
-	fe_q_blame(sc, q, blame, uid);
+	fe_q_made(sc, q, vmid, blame, uid);
 	return (q);
 }
 
@@ -1074,6 +1103,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 static void
 fe_q_stop(struct rdna2_softc *sc, void *q)
 {
+	rdna2_turn_drop(sc, q, true);
 	if (((struct rdna2_hq *)q)->ring != NULL)
 		fe_vq_stop(sc, q);
 	else
@@ -1086,6 +1116,7 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 	struct rdna2_hq *q = p;
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
 
+	rdna2_turn_drop(sc, q, true);
 	if (q->ring != NULL) {
 		fe_vq_stop(sc, q);
 		fe_q_release(sc, q);	/* its work landed or its waves are gone */
@@ -1111,13 +1142,17 @@ fe_q_free(struct rdna2_softc *sc, void *p)
  * the IB could read another client's data from a page since given to this
  * one, or miss what the CPU wrote since the last IB.
  */
-static int
-fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
-    u_int vmid, uint32_t *seq)
+int
+rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
+    uint32_t dw, u_int vmid, uint32_t *seq)
 {
 	uint32_t buf[ACQUIRE_MEM_DW + 4], *ib = buf;
 	u_int n = nitems(buf);
 
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	/* A kill finds the VMID's queues by it (hq_kill_mark). */
+	KASSERT(q->vmid == vmid, ("rdna2: VMID %u's work on VMID %u's queue",
+	    vmid, q->vmid));
 	rdna2_pkt_acquire_all(buf);
 	if ((sc->inject & RDNA2_INJECT_NO_CACHE) != 0) {
 		ib += ACQUIRE_MEM_DW;	/* the negative control: none */
@@ -1125,16 +1160,26 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	}
 	rdna2_pkt_ib(buf + ACQUIRE_MEM_DW, va, dw, vmid);
 	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
-	if (((struct rdna2_hq *)q)->gfx)
+	if (q->gfx)
 		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
-	((struct rdna2_hq *)q)->vmid = vmid;
+	q->ran_gen = sc->gpu_resets + 1;
+	if (q->ring != NULL)
+		return (rdna2_hq_submit_locked(sc, q->ring, ib, n, seq, q));
+	return (rdna2_hq_submit_locked(sc, q, ib, n, seq, NULL));
+}
+
+static int
+fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
+    u_int vmid, uint32_t *seq)
+{
+	int err;
+
+	if (sc->turns)
+		return (rdna2_turn_submit(sc, q, va, dw, vmid, seq));
 	mtx_lock(&sc->hq_mtx);
-	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
+	err = rdna2_fe_q_put(sc, q, va, dw, vmid, seq);
 	mtx_unlock(&sc->hq_mtx);
-	if (((struct rdna2_hq *)q)->ring != NULL)
-		return (rdna2_hq_submit_own(sc, ((struct rdna2_hq *)q)->ring,
-		    ib, n, seq, q));
-	return (rdna2_hq_submit(sc, q, ib, n, seq));
+	return (err);
 }
 
 static int
@@ -1613,8 +1658,8 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 }
 
 void *
-rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    uint32_t kind, uint64_t owner, int *err)
+rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, uint32_t vmid, int32_t blame,
+    uint32_t uid, uint32_t kind, uint64_t owner, int *err)
 {
 	void *r = NULL;
 
@@ -1626,7 +1671,7 @@ rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	else if ((*err = rdna2_hq_kiq_ensure(sc)) != 0)
 		*err = EIO;	/* no GL2 flushes: no client queues */
 	else
-		r = fe_q_new(sc, gfx, blame, uid, kind, owner, err);
+		r = fe_q_new(sc, gfx, vmid, blame, uid, kind, owner, err);
 	FE_UNGATE(sc);
 	return (r);
 }
@@ -1675,6 +1720,7 @@ rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
 {
 	int err;
 
+	rdna2_turn_drop(sc, q, false);	/* the queue is lost: the rest never runs */
 	FE_GATE(sc);
 	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
 	/* One that failed owes a GPU reset, which is charged (hq_mark_bad). */
@@ -1711,11 +1757,25 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	struct rdna2_hq *hw = fe_q_hw(sc, q);
+	struct rdna2_hq *hw;
+	int state;
+	bool done;
 
+	if (sc->turns && rdna2_turn_state(sc, q, seq, &state))
+		return (state);
+	hw = fe_q_hw(sc, q);
+	/*
+	 * The fence is read first and dead wins: jobs that are dropped get
+	 * their dead range before the fence passes them (rdna2_hq_skip), so
+	 * the other order could miss the range and then see the fence. No lock
+	 * is held here: the order rests on rdna2_hq_landed's
+	 * atomic_load_acq_32 of the fence word, which pairs with the store
+	 * release in rdna2_hq_skip.
+	 */
+	done = rdna2_hq_done(hw, seq);
 	if (rdna2_hq_dead(sc, hw, seq))
 		return (RDNA2_FE_CQ_DEAD);
-	if (!rdna2_hq_done(hw, seq))
+	if (!done)
 		return (RDNA2_FE_CQ_PENDING);
 	return (rdna2_hq_killed(sc, q, seq) ? RDNA2_FE_CQ_DEAD :
 	    RDNA2_FE_CQ_DONE);
@@ -1834,12 +1894,14 @@ fe_task(void *arg, int pending __unused)
 		rdna2_gmc_fault_clear(sc);
 		rdna2_gfx_put(sc);
 	}
+	rdna2_turn_check(sc);
 	rdna2_rs_fe_service(sc, faults);
 	/* A reset is owed: do it, then fail what it dropped at once. */
 	if (rdna2_recover_needed(sc, &why)) {
 		(void)rdna2_recover(sc, why);
 		rdna2_rs_fe_service(sc, 0);
 	}
+	rdna2_turn_run(sc);
 	if (!sc->recovering)
 		fe_gl2_drain(sc);
 }
@@ -1877,13 +1939,37 @@ rdna2_fe_start(struct rdna2_softc *sc)
 
 	if (!sc->gmc_on)
 		return (ENXIO);
-	if ((err = rdna2_vm_init(sc)) != 0)
+	if ((err = rdna2_hq_slots_check(sc)) != 0 ||
+	    (err = rdna2_vm_init(sc)) != 0)
 		return (err);
 	/*
 	 * The cleaner's pages, before any client can open the node. If they
 	 * are not mapped, every handover's clean fails (closed: no queue).
 	 */
 	(void)rdna2_clean_prepare(sc);
+	/*
+	 * Turns share the cores in time only: owners at once (excl 0), a ring
+	 * several clients' work is on (gfx_share) and the copy engine, which
+	 * runs beside a turn and shares its fault-default page, are not
+	 * covered.
+	 */
+	if (sc->turns && rdna2_hq_queues(sc) != RDNA2_HQ_QUEUES) {
+		device_printf(sc->dev, "turns: refused: the slots set aside are "
+		    "for %d queues a pipe: off\n", RDNA2_HQ_QUEUES);
+		sc->turns = false;
+	}
+	if (sc->turns && (!sc->excl || sc->gq_share || sc->copy_on)) {
+		device_printf(sc->dev, "turns: refused with excl %d, gfx_share "
+		    "%d, copy queues %d: off\n", sc->excl, sc->gq_share,
+		    sc->copy_on);
+		sc->turns = false;
+	}
+	if (sc->turns) {
+		sc->hq_slots |= 1u << RDNA2_CLEAN_SLOT;
+		device_printf(sc->dev, "turns: on, %u ms a job while others "
+		    "wait, %u ms while the compositor does\n", sc->turn_ms,
+		    sc->turn_comp_ms);
+	}
 	sx_init(&sc->vm_sx, "rdna2 vm");
 	sx_init(&sc->reset_sx, "rdna2 reset");
 	sc->fe_state = rdna2_rs_fe_new(sc);
@@ -1971,6 +2057,7 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 	taskqueue_drain(sc->fe_tq, &sc->fe_task);
 	taskqueue_free(sc->fe_tq);
 	sc->fe_tq = NULL;
+	rdna2_clean_turn_free(sc);	/* the task that used it is gone */
 	/* Last parked pages: one more flush, or no more bus mastering. */
 	if (sc->gl2_parked != NULL) {
 		if (sc->gpu_dead || fe_gl2_sync(sc) != 0)

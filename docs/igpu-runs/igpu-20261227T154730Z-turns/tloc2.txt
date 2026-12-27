@@ -1,0 +1,18 @@
+RESULT: turnlong: setup 0, B's job 5 after 648 ms
+FAIL: gpr turnlong: a job that waited past the hang check's time for its turn is not killed (5, 648 ms)
+GATE turnlong FAIL
+GATE turnlong-lost PASS
+si_leftover turnlong: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

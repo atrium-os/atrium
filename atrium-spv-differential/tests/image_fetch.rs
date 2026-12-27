@@ -150,6 +150,7 @@ fn image_fetch_const_offset_at_one_zero() {
         255, 255, 255, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -224,6 +225,7 @@ fn image_fetch_at_one_zero() {
         255, 255, 255, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,

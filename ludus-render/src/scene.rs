@@ -1134,7 +1134,10 @@ impl<D: Device> Renderer<D> {
             far_radii: [None; 2],
             shadow_passes: (0, 0),
             probe: None,
+<<<<<<< HEAD
             longest: None,
+=======
+>>>>>>> origin/main
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
             shadow_cut: 0,
@@ -1695,6 +1698,7 @@ impl<D: Device> Renderer<D> {
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+<<<<<<< HEAD
         let made = self.device.pipelines_made();
         let began = std::time::Instant::now();
         let drawn = self.render_as_asked(snapshot)?;
@@ -1709,6 +1713,8 @@ impl<D: Device> Renderer<D> {
     }
 
     fn render_as_asked(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+=======
+>>>>>>> origin/main
         if let Some(mut probe) = self.probe.take() {
             let drawn = self.draw_probing(&mut probe, snapshot);
             self.probe = Some(probe);

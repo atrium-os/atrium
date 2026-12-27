@@ -565,10 +565,8 @@ pub(crate) struct Obj {
     pub(crate) sched: Option<(ObjId, u64)>,
     /// Thread: resumed and not suspended since.
     pub(crate) started: bool,
-    /// Thread: where its faults are reported, as an address from its
-    /// root CNode (kernel spec §4.3a), and how many it has had that
-    /// were reported or stopped it.
-    pub(crate) fault_at: Option<crate::SlotAddr>,
+    /// Thread: how many faults it has had that were reported or stopped
+    /// it (kernel spec §4.3a).
     pub(crate) faults: u32,
     /// Thread: the notification it also listens to while it waits to
     /// receive at an endpoint, as an address from its root CNode
@@ -578,10 +576,10 @@ pub(crate) struct Obj {
     /// bound notification: the next takes a caller that waits first
     /// (kernel spec §6.3a, review finding C-N-3).
     pub(crate) heard: bool,
-    /// Thread: the answer of its last `ReplyRecv` went without what
-    /// it carried, and it is told with the next answer delivered to
-    /// it (review finding C-IPC-5).
-    pub(crate) kept: bool,
+    /// Thread: how the answer of its last `ReplyRecv` went, told with
+    /// the next answer delivered to it; `Whole` is nothing to tell
+    /// (review findings C-IPC-5, C-IPC-8).
+    pub(crate) untold: crate::wait::Answered,
     /// SchedContext: the `SchedControl` has put time in it.
     pub(crate) budget: bool,
     /// SchedContext: the core its time is on. The thread bound to it
@@ -707,11 +705,10 @@ impl Obj {
         adrift: false,
         sched: None,
         started: false,
-        fault_at: None,
         faults: 0,
         bound_at: None,
         heard: false,
-        kept: false,
+        untold: crate::wait::Answered::Whole,
         budget: false,
         core: 0,
         queued: None,
@@ -1600,7 +1597,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     #[must_use]
     pub fn slots_to_scan(&self, cnode: ObjId) -> usize {
         self.obj(cnode).map_or(0, |o| {
-            // A thread is destroyed the same way, with two slots.
+            // A thread is destroyed the same way, with its own few.
             let all = if o.kind == Some(Kind::Thread) {
                 usize::from(crate::threads::THREAD_SLOTS)
             } else {

@@ -273,8 +273,8 @@ normative statement of them; the kernel is checked against it
     whoever else lets go (review finding C29-1). A thread without the capability
     has nowhere to return to: it gives up its revoke in the step that takes the
     capability away, and is suspended when it is next about to run, with a fault
-    to its fault endpoint if it has one. **This and the root slot below are the only capability slots outside
-    a CNode.** In the kernel it is a field of the thread and a real entry of the
+    to its fault endpoint if it has one. **This, the root slot below, the message buffer's (§6.1.3) and the
+    fault endpoint's (§4.3a) are a thread's capability slots outside a CNode.** In the kernel it is a field of the thread and a real entry of the
     derivation tree, with its links, so that a revoke's walk reaches it; `Retype`
     zeroes it with the rest of the thread, so a thread made in reused memory never
     starts with a stale entry. Deleting the thread's last capability removes that
@@ -609,6 +609,64 @@ ahead. The review's three Lows on the build are closed with it: the field's
 width is tied to the largest call at compile time and a pair that does not
 fit is refused where it is stored; a written test resets memory with clean
 standing over 400 times; the proof.
+
+### 3.4b Taking memory back: what still names an object that is gone
+
+As built, 2026-12-27 (asked by the memory manager's design, review finding
+C-MM-1). A holder of an untyped capability lends the range, ends everything made
+from it with one `Revoke` of that capability, and lends it again. Every
+capability to an object of the range descends from the revoked one, so none is
+left. This section is about what is **not** such a capability and names an object
+of the range from outside. One rule covers all of it: **a link that is not a
+capability is cut when the last capability to its object goes, or it carries the
+object's birth stamp and is compared where it is used.** A stamp is a count that
+never repeats, so an object made later in the same place is not the one named.
+
+| What names it | What happens when the object goes |
+|---|---|
+| A ticket names a frame; a bound grant names an address space | Stamp, compared at `Map`: `NoRights`. The dead ticket stays in its slot, good for nothing; its holder deletes it. A mapping that is run goes with the frame's capability |
+| The trap page of an address space names a frame | Stamp, compared at `Map`. The registration is for the life of the space: no other frame is ever mapped in its place, so **the space can make no call again**. Trap pages do not come from memory that is lent and taken back while the space lives |
+| A thread's address space, root CNode, message buffer | The thread holds a child capability in a slot of its own, which the revoke empties. Without a space the thread is stopped when a core would run it; without a root it runs on and its calls answer `NotConfigured`; losing either ends its wait (`Cancelled`). Without a buffer it runs on |
+| A thread that waits at an endpoint or a notification | The wait ends (`PeerGone`) |
+| A Reply object that holds a caller | The call ends (`PeerGone`). A receiver that named the Reply object when it began to wait is given no caller with it: the name is looked up again at the meeting |
+| A caller in the range that an outside Reply object holds, or that waits at an outside endpoint | It is taken off; the Reply object is free |
+| A SchedContext bound to a thread, or its reserve | Both sides are cleared: the thread has none |
+| A SchedContext lent over calls | Called back first: the first lender's call ends (`Cancelled`), and neither it nor the server has the time |
+| A thread's fault endpoint | The thread holds a child capability in a slot of its own, which the revoke empties: its next fault stops it. A report that waits in the queue ends and the thread runs its instruction again; one a handler holds stays with the handler |
+| A thread's bound notification | Not a link to an object: a slot address, looked up at each use. Whatever is in the slot then is meant, so whoever refills the slot decides who hears |
+| An interrupt handler's notification, and its device | Child capabilities in the handler's own slots. **Without either the handler is bound to nothing, for good**; its entry and vector are free. A notification that a long-lived handler signals does not come from memory that is lent |
+| A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
+| A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
+| Whoever took the caller a Reply object holds | Stamp, compared before the hint is written (§6.2d) |
+| A DMA domain with a device behind it | The device is attached to nothing and blocked |
+| A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
+
+**When the range is whole.** `Revoke` answers done only when every core and the
+IOMMU have answered the record of what it took. After that one thing can keep a
+piece of the range: the record of a call that another core has not finished.
+`Retype` answers `Busy` then, not `NoMemory`. It ends without the help of any
+cell: a core that runs a program is interrupted and answers in the kernel, and
+the IOMMU answers a command. The kernel has no answer to hardware that never
+answers: the call that waits does not end, and where no other core runs the
+machine stops.
+
+Tests (model and kernel side by side, `columen/lockstep/tests/lockstep.rs`):
+`no_thread_keeps_a_name_into_memory_that_was_taken_back`,
+`no_mapping_or_grant_…`, `no_interrupt_reaches_memory_…`,
+`a_range_taken_back_among_cores_is_busy_until_all_have_answered_and_then_whole`.
+Each makes the link, takes the range back, checks that all of it can be handed
+out, and makes an object of the same kind in the same place. The two slot
+addresses are in the random walks of faults and of bound receivers. The set-aside
+zombie is in `columen/model/tests/park.rs`.
+
+That the table is whole is checked too: after every step of every walk the harness
+reads the kernel's memory word by word, and a word that has the address of the header
+of an object that is gone is a fault unless it is at one of the places that keep a
+stamp, listed there. A link added later that is neither cut nor stamped fails
+those tests. Outside it are names by slot address (the two above), and page tables,
+which name bodies and not headers and are walked entry by entry. A core keeps two such
+stamped names of its own, whose time it counts and whose it last ran on, and its last
+record's; they lead to nothing a cell can use.
 
 ### 3.5 Executable memory
 
@@ -976,7 +1034,7 @@ Every blocking trap takes a timeout.
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
-| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
+| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
 | SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
@@ -1100,7 +1158,7 @@ grow, and wrap.
 | `Thread.Configure` | | not laid out yet |
 | `Thread.SetSpace` | `use` | `slot use` the address space |
 | `Thread.SetIPCBuffer` | `use` | `slot use` the frame (§6.1.3) |
-| `Thread.SetFaultEndpoint` | `use` | `value` the address, from the thread's own root CNode, of the endpoint capability its faults are reported through, or all ones for none (§4.3a) |
+| `Thread.SetFaultEndpoint` | `use` | `slot use or none` the endpoint capability its faults are reported through a copy of (§4.3a) |
 | `Thread.SetTimeoutEndpoint` | | not laid out yet |
 | `Thread.SetPriority` | | not laid out yet |
 | `Thread.BindSchedContext` | `use` | `slot use` the SchedContext |
@@ -1183,9 +1241,9 @@ The kernel never kills anything by policy.
 
 **Decided (Shankar, 2026-12-27): the report carries no registers.** It stays the five
 words below. Whoever handles the fault reads the thread's registers with
-`Thread.ReadRegisters`, which asks for the owner's right on the thread's capability: a
-thread names its own fault endpoint, so the report goes to whoever the thread points at,
-and registers go only to a holder of the thread. A page fault's handler needs the address
+`Thread.ReadRegisters`, which asks for the owner's right on the thread's capability: the
+report goes to whoever the thread's fault endpoint was set to, which takes only the write
+right on the thread, and registers go only to its owner. A page fault's handler needs the address
 and the error code and nothing more. Trap dispatch for personalities (§5.2) is designed
 apart and may carry registers on its own terms.
 
@@ -1193,35 +1251,36 @@ Built for the processor's faults and the two faults of a trap; the timeout
 endpoint is not part of it. Reviewed as a design before it was built (the
 review's answers are at the end).
 
-**The fault endpoint is a name.** `Thread.SetFaultEndpoint(address)` needs the write
-right on the thread capability. It stores a slot address (all ones for none), and
-nothing is looked up then. At each fault the kernel follows the address from the
-thread's own root CNode, exactly as it would for a `Call` the thread made: the
-slot has to hold an endpoint capability with the write (send) right, and the
-badge of that capability is the badge the handler sees. The thread holds no
-capability of its own for this (an earlier draft gave it a fifth slot; a slot that
-could hold the last capability to an endpoint with waiters would have needed a
-second way to destroy a thread, and a name needs none). Setting the address ends
-no wait. `Thread.SetRoot` forgets the address: a number chosen in one root CNode
-names nothing its owner chose in the next (review finding C-F-2), so whoever
-gives a thread a new root sets the address again.
+**The fault endpoint is a capability the thread holds** (review finding C-F-5,
+2026-12-27; until then it was a slot address looked up in the thread's root CNode at
+each fault). `Thread.SetFaultEndpoint` names a slot of its *caller's*, as
+`Thread.SetSpace` does, and needs the write right on the thread and on the endpoint.
+The thread gets a copy in a slot of its own that no slot address reaches: a child of
+the capability named, with the same badge and the write (send) right only. That badge
+is what the handler sees.
 
-Two things follow from "a name", and a system above the kernel has to know both:
+- *The faulting cell needs no capability to its handler*, and cannot redirect or
+  silence its reports by what it does to its own CNode. Whoever holds the thread with
+  the write right can; a supervisor keeps that right.
+- *It is withdrawn like any other capability.* Revoking the capability it came from,
+  the endpoint or the memory beneath empties the slot. A report that is still in the
+  endpoint's queue then ends and the thread runs its instruction again; a report a
+  handler already holds stays with that handler until it answers. The thread's next
+  fault has nowhere to go and stops it.
+- *Setting it ends no wait the thread made itself*, only a fault report of its own
+  that is still in the queue. All ones for the slot takes the endpoint away.
+- *The endpoint lives while a thread holds it.* If the thread's copy is the last
+  capability, taking it away destroys the endpoint and sends away whoever waits
+  there, a bounded number of threads in one call: `SetFaultEndpoint` and the deletion
+  of the thread answer `Preempted` until that is done. A deleted thread whose endpoint
+  came from other memory sets it aside there (§3.3).
+- *`Thread.SetRoot` leaves it alone* (until 2026-12-27 it forgot the address, review
+  finding C-F-2): a capability means the same in every CNode.
 
-- *The kernel's mark says "a fault", never "whose".* Whoever may write a thread can
-  aim its faults at any endpoint the thread's root CNode has a send capability
-  for, also at an endpoint of some other service. That service then receives a
-  real fault message with the badge it gave that client. So a handler tells who
-  faulted by the badge and by nothing else, as for a call.
-- *Where the name must not be changed by the cell itself*, a supervisor keeps the
-  cell from writing that slot: it holds the cell's thread capabilities with the
-  write right itself, and gives the cell a root CNode whose slot with the fault
-  capability the cell cannot reach to replace (a CNode capability without the
-  write right for that level). A cell that can rewrite the slot can only send its
-  own faults elsewhere or nowhere, which stops its own thread. The passive
-  server's timeout endpoint (§6.2) is different: there the kernel acts for one
-  thread on another's budget, and when it is built it takes a slot of the thread,
-  not a name.
+*The kernel's mark says "a fault", never "whose".* Whoever can write a thread and
+send to an endpoint can aim the thread's faults there, also at a service's own
+endpoint, with the badge of the capability it used. So a handler tells who faulted by
+the badge and by nothing else, as for a call.
 
 **What is a fault.** Every entry from a program that is not a trap the ABI knows,
 made from the trap page: a processor exception, a trap from outside the trap page,
@@ -1293,22 +1352,21 @@ the trap again).
   found no room (C-K4-1). A handler that wants the thread to go on elsewhere
   writes its registers before it answers (§4.3b).
 - *The wait is cancelled* (`SetSpace`, `SetRoot`, `SetIPCBuffer` on the thread; the
-  endpoint or the Reply object goes away; the capability the address names is gone
-  when a receiver meets the thread). The thread is ready again, untold. Whether
+  endpoint or the Reply object goes away; the thread's own capability is revoked or
+  set anew while the report is still in the queue). The thread is ready again, untold. Whether
   it faults again is decided afresh.
 - *The thread is suspended or destroyed.* As for any waiting thread.
 
 So a handler that does not want the thread to run does not answer, or suspends it.
 
-**Nowhere to report it.** A thread that faults with no address set, or whose
-address leads to nothing it could call (no root CNode, an empty slot, another
-kind, no send right, an endpoint whose memory is under a revoke), is stopped as
+**Nowhere to report it.** A thread that faults with no fault endpoint (none was
+set, or the capability was revoked), or with one whose memory is under a revoke, is stopped as
 `Thread.Suspend` stops it, and gives up a revoke of its own. The fault is counted;
 its message is not kept. Resumed, it runs the instruction again.
 
 **The handler of last resort.** If the thread the kernel made at boot is stopped
 this way, the machine stops with a line on the serial port: nothing is left to
-decide. (A root task may give its own first thread an address it serves from
+decide. (A root task may give its own first thread an endpoint it serves from
 another thread; then the rule never fires.) Any other thread is just stopped.
 
 **Bounds.** A thread has one fault outstanding, because it does not run while it
@@ -1326,7 +1384,7 @@ with faults, receives, answers, resumes and a revoke under way, where the
 counters for "met from the queue", "met at once", "gone on untold", "stopped"
 and "a revoker's fault" must all be above nought; 17 planted faults there, all
 found. Host test by the entries (`a_fault_is_a_message_at_the_threads_fault_endpoint`):
-each exception to its kind, the two trap faults, the badge following the address,
+each exception to its kind, the two trap faults, the badge of the capability it was set from,
 the registers after an answer equal to those of the fault, C-F-1 with four
 addresses of the kernel's half and the last address a program has; 9 planted
 faults, all found. Boot test on the same core and on another: a thread writes
@@ -1348,15 +1406,15 @@ of last resort beyond the serial line.
 - The kernel's bit; run again on every end, with a count of faults; the answer's
   label and words ignored, said in the ABI; one flag for the boot thread.
 - The endpoint as a name in the thread's root CNode instead of a slot of the
-  thread: accepted for this version with the two conditions written above (the
-  mark says nothing about who faulted; where the name must be tamper-proof and
-  how).
+  thread: accepted for that version. Replaced on 2026-12-27 by the capability
+  described above (review finding C-F-5).
 
 **The count by a call.** `Thread.ReadFaults` takes no message words and needs
 the read right on the thread capability, not the owner's. It writes two words at
 the start of the message area of the caller's message buffer (`NotConfigured`
-without one): how many faults the thread has had, and the address its faults
-are reported through (all ones for none). A fault that was reported nowhere
+without one): how many faults the thread has had, and one if it has a
+fault endpoint, nought if not. It does not say which: the thread's capability has
+no address to give. A fault that was reported nowhere
 left no message; the count is what tells whoever started the thread why it
 stands still. The count stops at the largest value its field holds (2^32 - 1)
 and stays there: a reader must not take that value standing still for "no new
@@ -2164,8 +2222,15 @@ several cores, and without timeouts or priorities).
   `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does
   not answer again. An answer that finds nobody, because the caller's call
   ended first, is not the server's error: the receive half is made all the
-  same and the status is the receive's, without the flag (review finding
-  C-L-6). A server's loop so needs no case for a caller that has gone.
+  same (review finding C-L-6). The server is told with `ANSWER_LOST` (bit
+  34), never beside `REPLIED`, in the status of whatever that receive answers
+  it with, as `CAPS_KEPT` below; every capability the answer named is in the
+  server's slot still. So after a `ReplyRecv` a status with none of the three
+  bits and no error says that the answer was delivered whole, and an error
+  with none of them is the reply half's, which changed nothing (as built
+  2026-12-27, review finding C-IPC-8: before, a receive that succeeded looked
+  the same after a delivered answer and after a lost one). A server for which
+  neither matters masks the bits off.
 - An answer the caller cannot take as it was sent (its capabilities, or words
   beyond the registers) lets the caller go with the reason (C-K4-1). The
   server is told with `CAPS_KEPT` (bit 33), always beside `REPLIED`: every
@@ -2181,8 +2246,9 @@ several cores, and without timeouts or priorities).
   server returned to user mode there would have none to run on, for good if
   it has no reserve (as built 2026-12-25, review finding C-IPC-5; the first
   build returned at once without the receive). The thread carries the flag
-  while it waits (one bit beside its fault count); the hardware layer reads
-  it where it hands the thread an answer.
+  while it waits (two bits beside its fault count say which of the two it has
+  yet to hear, or neither); the hardware layer reads it where it hands the
+  thread an answer.
 - Inside the kernel a `ReplyRecv` whose answer went is a call that was made,
   whatever its receive comes to (as built 2026-12-25, finding C-L-10): the
   answer may have taken lent time from a server that another core runs, and
@@ -2471,6 +2537,10 @@ both, and it needs no message.
   runs behind the threads already waiting there, its timed-out caller among
   them on a single core, and a reserve never keeps a core that only lent
   time put its thread on.
+- **Used up, it still lets the thread wait.** The answer that gives a caller's time
+  back can leave the server on a reserve with nothing left in it for this period. The
+  receive that follows waits all the same, as for a thread with no SchedContext
+  at all, and the next caller's time serves it (review finding C-L-15).
 - **Never lent.** A reserve is not lent and is not counted as time a receiver
   has when lending is decided. A `Call` by a thread that runs on its reserve,
   meeting a receiver with no time at all, is refused at the meeting with the
@@ -2584,11 +2654,9 @@ rate.
   one request at a time needs only "not 0".
 - **`Reply.Lost`.** Needs the read right and answers one word: how many
   callers the Reply object held and let go without an answer. That is what
-  sizing a reserve needs. The review asked for a flag in the status of a
-  `ReplyRecv` whose answer found nobody; a count is built instead, because a
-  receive that succeeds answers 0 at once or is answered later by the
-  hardware layer when a caller comes, and neither has room for a flag
-  without changing what success looks like.
+  sizing a reserve needs. The status of the `ReplyRecv` itself says
+  `ANSWER_LOST` too (§6.1.2, since 2026-12-27); the count also has the callers
+  a server never tried to answer.
 - **Why a question and not a message.** It is authoritative and per request:
   it names the Reply object of the request and nobody can forge it. A timeout
   message (§6.2) needs an endpoint, a thread to hear it and a way to

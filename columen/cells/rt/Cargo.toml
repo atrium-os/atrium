@@ -1,0 +1,37 @@
+[package]
+name = "columen-rt"
+description = "The runtime of a Columen cell: the one crate that knows trap numbers, registers and layouts, all taken from columen-abi. Traps, the message buffer, typed capabilities, errors, and the helpers every cell needs. Safe code tested on a host, except src/arch."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Say lines through a test image's kernel
+# (columen_abi::test_image::SAY). Never in a cell to run: a kernel to
+# run answers that trap number with a fault.
+test-kernel = []
+
+# Not the kernel workspace's lints: those forbid unsafe code, and
+# src/arch holds the few lines the compiler does not write. The same
+# list otherwise, and the three that hold unsafe code to its rule.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }

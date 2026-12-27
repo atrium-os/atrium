@@ -300,10 +300,13 @@ pub trait Device {
     fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         None
     }
+<<<<<<< HEAD
     /// How many pipelines were made so far, in a frame or before the first.
     fn pipelines_made(&self) -> u64 {
         0
     }
+=======
+>>>>>>> origin/main
     /// How long the last scene pass timed took, in microseconds; `None`
     /// if nothing is timed or none has run.
     fn last_scene(&self) -> Option<u64> {

@@ -1,0 +1,28 @@
+atrium_gpu_amd_rdna20: turns: on, 250 ms a job while others wait, 100 ms while the compositor does
+atrium_gpu_amd_rdna20: clean: the cleaner's queue was not made (5)
+atrium_gpu_amd_rdna20: clean: FAILED (5), a driver fault (1 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 3 open compute queue(s)
+atrium_gpu_amd_rdna20: recover: done in 307 ms (reset 1); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: clean: the cleaner's queue was not made (5)
+atrium_gpu_amd_rdna20: clean: FAILED (5), a driver fault (2 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 3 open compute queue(s)
+atrium_gpu_amd_rdna20: recover: done in 306 ms (reset 2); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna20: clean: the cleaner's queue was not made (5)
+atrium_gpu_amd_rdna20: clean: FAILED (5), a driver fault (3 since attach): not charged to the new owner; no handover until a GPU reset and a clean that lands; 3 in 60 s, so none is tried for up to 60 s
+atrium_gpu_amd_rdna20: recover: asked for (sysctl recover); resetting GFX under 2 open compute queue(s)
+atrium_gpu_amd_rdna20: recover: done in 306 ms (reset 3); unlanded work fails with EIO, queues run on
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x3 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x3 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x3 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x1 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x3 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed

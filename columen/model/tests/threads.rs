@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use columen_model::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use columen_model::{Answered, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
 const CN: usize = 16;
 type S = State<20, CN>;
@@ -639,7 +639,7 @@ fn registers_are_the_owners_and_only_of_a_thread_that_does_not_run() {
     s.copy(root(A), copy, Rights::ALL).unwrap();
     assert_eq!(s.read_registers(copy), Err(Error::NoRights));
     assert_eq!(s.write_registers(copy), Err(Error::NoRights));
-    assert_eq!(s.read_faults(copy), Ok((None, 0)));
+    assert_eq!(s.read_faults(copy), Ok((false, 0)));
     s.delete(copy, BIG).unwrap();
     s.copy_owner(root(A), copy, Rights::REVOKE.union(Rights::READ))
         .unwrap();
@@ -660,10 +660,10 @@ fn registers_are_the_owners_and_only_of_a_thread_that_does_not_run() {
     assert_eq!(s.read_faults(copy), Err(Error::EmptySlot));
     // What it had yet to be told is not for the program it is made
     // into; a read leaves it.
-    s.say_kept(a, true).unwrap();
+    s.tell_later(a, Answered::Nobody).unwrap();
     assert_eq!(s.read_registers(root(A)), Ok(a));
-    assert!(s.kept_of(a));
+    assert_eq!(s.untold_of(a), Answered::Nobody);
     assert_eq!(s.write_registers(root(A)), Ok(a));
-    assert!(!s.kept_of(a));
+    assert_eq!(s.untold_of(a), Answered::Whole);
     s.check().unwrap();
 }

@@ -120,7 +120,8 @@ always set by our executor before use:
 - Streamout: not offered to clients; the kernel writes the streamout
   enables off at the switch.
 - GDS, GWS and OA: clients get none (`GDS_VMID*_SIZE` 0 and an empty OA
-  mask for client VMIDs). The audit checks the module sets them so.
+  mask for client VMIDs): `rdna2_gds_close`, at attach and after every GPU
+  reset, read back (9.8, "GDS").
 - Active queries (occlusion, pipeline statistics): the kernel stops them
   at the switch.
 - `SET_BASE` (index buffer and draw-indirect base): the executor sets
@@ -182,7 +183,7 @@ reading them. Two ways, checked in this order:
   parameters (SPI puts them in its LDS) leaves 1278 of 32768 words, and
   one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
   without it 11678 and 163840 of 327680 leak (the same run).
-  GDS does not apply (clients get none).
+  GDS has its own test: see 9.8, "GDS".
 - Cost, not counting making and stopping its queue: 65 to 90 us a clean over
   20 single handovers, median 74 us; the longest of 60 more 203 us
   (igpu-20261227T094046Z-deadrace; `clean_us_last`, `clean_us_max`). The
@@ -338,7 +339,8 @@ exist, and the review. Each boot needs Shankar's yes.
 ## 9. Two accounts at once: taking turns on every queue (proposal, rewritten 2026-12-27)
 
 Reviewed 2026-12-27 and sound as a first step; its answers are folded in
-(9.7). Nothing of it is built. Where it differs from §2 to §5 and §7,
+(9.7). Step (b) is built and on main, off by default (run
+igpu-20261227T173743Z-turns). Step (c) is designed in 9.8, not built. Where it differs from §2 to §5 and §7,
 this section holds. An **owner** is whom the cleaner separates: a jail and
 its uid, or the client node's opener. An **account** is whom turns are shared
 among: the app's uid (each app has its own for each person), or the owner
@@ -379,7 +381,7 @@ the client's to set (from the register's meaning, not measured).
 - **The turn's limit: 250 ms, only while another account waits** (100 ms
   while the compositor does). It runs from the later of two moments: the
   holder's work last moved on, or the other's job began to wait. Past it the
-  job is killed and counts as a hang. An app alone has no limit but the 4 s
+  job is killed, as one of the free kills (9.4). An app alone has no limit but the 4 s
   hang check. Both numbers are kenvs, and the check runs on the 100 ms tick,
   so a kill comes up to 100 ms late. The work an account wrote while it was
   alone gets this limit for each job once somebody waits, and 4 s in all.
@@ -424,7 +426,7 @@ wait without a bound.
 ### 9.2 What must change in the driver
 
 - **`q->seq` stays the last number written; listed jobs have the numbers after
-  it.** Today the last number given out and the last written are the same,
+  it.** Without turns every number is written as it is given out,
   and dead ranges, kill marks and the wait after a wave kill all go up to it.
   They must keep meaning *written*. Otherwise a reset or a kill marks as lost
   jobs that never started, and the wait after a kill waits for a fence nobody
@@ -487,10 +489,16 @@ hardware can lose them. They wait.
 | **Exit or close mid-job** | the job has 1 s, then the kill; its listed jobs are cancelled at once | a wait of up to 1.2 s |
 | **Banned while it has jobs listed** | they fail with `EIO`; none is written | nothing |
 
-**A hang that others waited behind is charged at once**: the app is banned for
-60 s, not given one of the three free kills a minute. A kill at the turn's
-limit is always one of these. A hang with nobody waiting, a VM fault and a
-close mid-job still count as free ones first.
+**A 4 s hang found with another account waiting is charged at once**: the app
+is banned for 60 s, not given one of the three free kills a minute. With the
+default limits this hardly ever happens, because the limit kills the job
+first: the other must have begun to wait within the hang's last 0.35 s or so.
+It matters when `turn_ms` is raised. A kill at the turn's limit is a free one
+first, since the job may only be slow, and so are a hang with nobody waiting,
+a VM fault and a close mid-job. All of them count in one counter, so closing
+the queue before the limit gains nothing. Kills within 0.9 s count as one, so
+an app that keeps at it holds the others up for about 3 s before the fourth
+bans it.
 
 **The compositor needs a fallback, in frescod**: when its job is killed or
 fails with `EIO`, or a GPU reset is running (about 0.3 s), it shows the last
@@ -511,17 +519,34 @@ Turns remove the cause of several of these. Each still gets its test, because
 | 4 | **Another client's jobs interleaved on the ring during a kill** must stay done | the fence and marks are per virtual queue | A, B, A, B on one ring in one account, A's last job hung and killed: B's jobs all read done with the right pixels. The same with two accounts, where B's are listed. Control: marks kept on the ring, B's read `EIO` |
 | 5 | **State left on the graphics ring** (context registers, predication, `SET_BASE`, CE RAM) | the switch sequence of §3 | A leaves each one bad, B's draw stays exact, and B reads zeros from CE RAM. Control: the sequence off, each fails |
 | 6 | **The shared dummy page** | under turns one account runs at a time, and it is zeroed at every handover. Draws were never measured as writers | case 8c, a faulting draw as the writer, B reads zeros. Control: the zeroing off |
-| 7 | **VMIDs and queue slots run out.** There are 15 client VMIDs, and one account may hold 4 VMs and 8 queues, so four accounts can shut out a fifth | not a leak, and it exists today; an account beyond the limit gets an error, not a wait | the refusal is clean, and a slot freed is usable at once. A fairer limit is a later choice |
+| 7 | **VMIDs and queue slots run out.** There are 15 client VMIDs and 13 compute slots for apps with turns on, one more kept for the compositor (15 without turns), and one account may hold 4 VMs and 8 queues, so two accounts can use up the queues and four the VMIDs | not a leak, and it exists today; an account beyond the limit gets an error, not a wait | the refusal is clean, and a slot freed is usable at once. A fairer limit is a later choice |
 
 Also needed before `turns` goes on, from the review:
 
 | # | Item | Test, and its control |
 |---|---|---|
-| 8 | **The turn's limit** (9.1) | A's endless job with B waiting is killed within 0.6 s, charged at once, and B's job lands; the same job alone runs to the 4 s check. Control: a limit of 4 s, B waits that long |
+| 8 | **The turn's limit** (9.1) | A's endless job with B waiting is killed within 0.6 s, as a free kill, and B's job lands; closes that kill count with it, the fourth bans; the same job alone runs to the 4 s check. Control: a limit of 4 s, B waits that long |
 | 9 | **The compositor next, after every app's turn, with the short limit** (9.1) | two apps and a node client all with work: every second turn is the node's. A minted client asking for it is refused. Behind A's endless job the node waits under 0.45 s |
 | 10 | **frescod's fallback** (9.4) | a GPU reset and a killed job under a running frescod: the last frame stays up, then new ones come |
 | 11 | **Round robin by account** (9.1) | two clients of uid A and one of uid B, all always with work: B gets half the turns, not a third |
 | 12 | **The limit written down for app authors**, and Shankar's choice of its value | the ICD's notes say to split long compute |
+| 13 | **The limit for a queue being closed.** Today a close gives the job up to 1 s to finish whoever waits, and one that finishes in it is not counted. While another account waits, the grace must be what is left of the 250 ms, and a job that runs over is killed and counted as a kill at the limit | a loop of open, 0.9 s of work and close, with B waiting: each is killed at the limit and counted, and the fourth bans. Control: today's grace, none is counted |
+
+**The bound, accepted in review:** an account whose jobs keep running over the
+limit holds the others up for about 3 s a minute, since its fourth such event
+bans it for 60 s (kills within 0.9 s are one event). Until item 13 is in,
+closes that finish within their 1 s are outside it.
+
+**A hang that fills the cores.** A dispatch of hung waves can take every wave
+slot: in igpu-20261227T190257Z-gds, 128 waves (4096 lanes) of a refused GDS job
+started, of the 512 it asked for, and none ended. With owners at once
+(`excl` 0) everyone else would then wait for a slot until the kill at 4 s,
+whatever the waves hang on: a loop, a GDS access, anything that never returns.
+This is read from the lane count, not measured with a second account.
+`si_leftover gdshang` hangs one workgroup only, so it shows that the GDS block
+holds no one up, not this. With turns the turn's limit bounds it. A later limit
+of wave slots per account, for owners at once, must cover this case too, and
+its test is a full-size hang beside another account's job.
 
 ### 9.6 Steps and boots
 
@@ -558,8 +583,149 @@ numbers and decides whether `turns` goes on by default.
 
 - One job a turn to start with. Later a turn could be every job an account had
   ready when it began, within the limit. Measure first.
-- A hang that others waited behind is charged at once.
+- A 4 s hang with another account waiting is charged at once; a kill at the
+  turn's limit is one of the three free ones. With the limit in force the
+  first can hardly ever happen (9.4).
+- The compositor is whoever opened the client node (`NODE`). The only way
+  round that is a descriptor of that node passed on by frescod or by root,
+  and both are trusted.
 - The compute step lands alone, behind the bit, with its own boot.
 - **Shankar's to choose when `turns` is to go on by default:** the turn's
-  limit, since it kills slow jobs that work, and whether such a kill should
-  ban the app at once.
+  limit, since it kills slow jobs that work (the fourth such kill in a
+  minute bans the app for 60 s).
+
+### 9.8 Step (c) in detail: virtual graphics queues (proposal, 2026-12-27)
+
+Reviewed 2026-12-27 and sound; its answers are folded in. Nothing built. From
+reading the driver; what is not known is said.
+
+**The virtual queue becomes a queue with its own numbers.** Today's
+(`gfx_share`) borrows the shared ring's: its `seq` is a ring number, and its
+fence, dead ranges and "busy" are read from the ring. A waiting job has no
+ring number, and a skipped one (`rdna2_hq_skip`) would move the ring's fence.
+So:
+- It gets a writeback page of its own, mapped in the GART in a window after
+  the hardware slots', and its own `seq` from 0. `rdna2_hq_landed`, `_busy`,
+  `_dead`, `_dropped`, `_killed` and `_skip` then read it like any queue, and
+  the `q->ring` cases in them go.
+- Each job ends with two `RELEASE_MEM`s: the virtual queue's fence first, with
+  no interrupt, then the ring's with one. Whoever sees the ring's fence sees
+  the queue's.
+- `turn_q()` walks the virtual queues after `hq_live[]`. The list becomes an
+  array of 16, the most there can be; the 17th client gets `EBUSY`. The ring
+  itself is never an owner's: it is not `held`, so turns do not see it.
+- A GPU reset gives every virtual queue its dead range from its own fence, as
+  `rdna2_hq_restore` does for a hardware queue, before the ring is programmed.
+- The ring is made for the first client and kept until detach. Making it for
+  each first client and stopping it after the last costs a KIQ round trip and
+  the preamble, and it is the only reason for `gq_gen` and `gq_making`.
+- With `turns` on, graphics clients get virtual queues. `gfx_share` alone (no
+  turns) goes: nothing uses it, and it would double every test. Its two
+  tests (`blame`, `ringfail`) move to turns.
+
+**Kill, hang and close** act on the virtual queue: kill its VMID's waves, wait
+200 ms for its last written number, then a dead range on the queue. If the
+ring does not get there, `hq_mark_bad` charges the holder of the turn, which
+is the queue itself: `rdna2_hq_own` goes as well, since under turns the oldest
+unlanded job on the ring is always the holder's.
+
+**The switch sequence** is written at the first graphics job after a
+handover, and after a GPU reset. It is about 950 dwords and the ring has
+1024, so it goes in a kernel page and the ring gets one `INDIRECT_BUFFER` in
+VMID 0:
+1. The clear-state buffer as at queue creation (`gfx10_csb`: `CONTEXT_CONTROL`,
+   every context register, `CLEAR_STATE`).
+2. `SET_PREDICATION` off, both `SET_BASE`s to 0, `NUM_INSTANCES` 1, streamout
+   enables 0, and queries stopped.
+3. The SH and uconfig registers our executor relies on without setting them.
+   The list comes from an audit of its preamble, and is part of the review.
+The wait for the previous owner's work is not needed in it: the driver writes
+the next job only after the ring's fence landed.
+- *Not known:* whether this chip takes the clear-state buffer from an IB. It
+  is written straight to the ring today. If not, the graphics ring grows to
+  16 KiB and the sequence goes there.
+- An owner's own next job does not get the sequence, so a client may rely on
+  its own state from job to job only while it is alone. Our executor sets its
+  state in every IB; the ICD's notes must say it.
+
+**The constant engine.** Its microcode is loaded and `gq_me_start` clears its
+halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
+today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses
+it. *Not known:* whether the ME and PFP run with it halted, and whether the
+preamble's `SET_BASE` for the CE partition then matters. The kernel can't refuse
+a client's CE packets, since it does not parse IBs, so a test covers them.
+It passes only if all of these hold; if one fails, the CE stays on and the
+switch clears its RAM with a kernel CE IB:
+- draws are exact with it halted, after a GFXOFF exit and after a GPU reset;
+- a client sends `INDIRECT_BUFFER_CONST` on the graphics ring, and
+  `WAIT_ON_CE_COUNTER` and `INCREMENT_DE_COUNTER` from the ME side: it ends in
+  the kill, or in a reset charged to that client, never an uncharged one;
+- the CE is still halted after that recovery (`CP_ME_CNTL` read back);
+- the next owner's draw is exact.
+
+**GDS: a gap that exists today, turns or not.** Section 3 says clients get no
+GDS, GWS or OA, and that an audit checks it. The module writes none of those
+registers, and nothing tests it. If the reset values let a client VMID in, GDS
+is memory that every owner shares, and the cleaner does not clear it. So:
+- first a test, `si_leftover` mode `gds` (branch `rdna2-gds`), on today's
+  module: A fills GDS and reads it back, then B, another owner, reads all of
+  it. The attach also reads back, for each client VMID, its GDS, GWS and OA
+  ranges, `SH_MEM_CONFIG` and `SH_MEM_BASES`, the trap handler's TBA and TMA
+  (nothing sets them; 0 or the same for all is fine, since a client's trap
+  only jumps inside its own VM) and the scratch setup. Positive control: one
+  VMID given a size on purpose;
+- then the attach, and every GPU reset, zeroes the ranges for VMIDs 1 to 15,
+  and the same test reads none of A's words.
+  As built (branch `rdna2-gds`): `rdna2_gds_close`, called by
+  `rdna2_vm_init` and `rdna2_vm_restore`, writes 0 to the four registers of
+  VMIDs 1 to 15 and reads them back; one that is not 0 fails the attach (no
+  client node) or the recovery. Offsets are from Linux 7.3's
+  `gc_10_3_0_offset.h`, the values from `gfx_v10_0_init_gds_vmid`.
+Both arms go in one kit, ahead of the rest of step (c). One module does both:
+- as attached with inject 0x2000 it leaves the ranges as the reset gave them,
+  which is today's behaviour; root's sysctl `vmid_regs` reads all 16 VMIDs'
+  registers back (`si_leftover gds` and `gdsregs` print them);
+- the control: with that inject, `gds_open` gives VMIDs all of GDS, and then
+  B must read A's words. If it does not, the test can't see a leak and its
+  pass means nothing;
+- without the inject, `gdsregs` checks the ranges are 0 as attached, after a
+  GFXOFF exit and after a GPU reset, and `gds` that B reads none of A's words.
+- first run (igpu-20261227T190257Z-gds): **the gap was real.** The reset gives
+  every VMID all 64 KiB of GDS and 64 GWS entries, and B read 16352 of A's 16384
+  words, 3 of 3. With the fix every range reads 0 in all three states, and B
+  read none. That run's verdict is still FAIL, for the `gds` jobs did not
+  complete in either arm, which the checks asked for. The likely cause: a GDS
+  access out of range never returns, so its wave hangs (RADV has a note that
+  streamout hangs with too little GDS). Open, that was the one wave with the
+  last word, which the shader's M0 can't take in; closed, it is every wave, and
+  the job is killed as any endless one is, with no GPU reset. The test now
+  leaves the last 256 bytes out, expects that kill when closed (`gds-refused`),
+  and runs an ordinary job after it (`gds-next`).
+- `gdshang` (kenv `excl` 0): while a client's one-workgroup job hangs, first in
+  a loop, then on a refused GDS read, a third account's jobs on another queue
+  must take no longer than before.
+- second run (igpu-20261227T194004Z-gds): **PASS, 7 of 7**, 3 runs a case, the
+  same module. Control: every job landed and B read all 16320 of A's words, so
+  leaving the last 256 bytes out did end the hang there. Fixed: the accesses
+  are refused, B reads nothing, there is no GPU reset, and an ordinary job runs
+  after. The third account's slowest job took under 1 ms alone, beside the loop
+  and beside the hung GDS read.
+- not read back: `COMPUTE_TMPRING_SIZE` and `SPI_TMPRING_SIZE`. They are
+  registers a client's own IB sets, and scratch is addressed in its own VM.
+
+**Commits, each reviewed:**
+1. GDS closed, with its test. Worth having on its own.
+2. The virtual queue's own fence and numbers, the kept ring, and turns over
+   them; `turns` still refuses graphics clients.
+3. The switch sequence and the constant engine, with an inject that leaves
+   each part out; then graphics clients are let in.
+4. The tests of 9.5 items 1, 1b, 3 to 7, and three accounts drawing
+   interleaved.
+1 has a kit of its own, first; 2 to 4 share a boot, each with its own verdict.
+
+**Settled in review:** the constant engine is halted, on the test above. An
+idle mapped ring is normal for GFXOFF; check that the sequence assumes no
+state survives a GFXOFF exit, and that a doorbell wakes it. The switch
+sequence is where no client can write or skip it, and runs before the new
+owner's first job. `gfx_share` goes once drawing by turns passes, after its
+two tests have moved. GDS comes first.

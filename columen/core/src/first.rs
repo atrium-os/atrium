@@ -20,6 +20,7 @@ use crate::cores::Hardware;
 use crate::handle::Header;
 use crate::kernel::{has, Kernel, SlotName, Stop, THREAD_EXTENDED, THREAD_REGISTERS};
 use crate::mem::{Fault, Mem, Phys};
+use crate::wait::Answered;
 use columen_abi::{Access, Error, ObjectType, Rights};
 
 /// The words of a thread's body that are for its general registers.
@@ -195,7 +196,7 @@ impl<M: Mem> Kernel<M> {
             // Nor is it told, with a later answer, of what the
             // program it was had yet to hear (review finding
             // C-IPC-6).
-            t.set_kept(&mut self.mem, false)?;
+            t.set_untold(&mut self.mem, Answered::Whole)?;
         }
         Ok(())
     }
@@ -240,6 +241,7 @@ mod tests {
     use crate::handle::Header;
     use crate::kernel::{Boot, Kernel, SlotName, Stop, BOOT_UNTYPED_INDEX};
     use crate::mem::{ArrayMem, Mem, Phys};
+    use crate::wait::Answered;
     use columen_abi::{Access, Error, ObjectType, Rights};
 
     const BASE: u64 = 0x10_0000;
@@ -617,10 +619,10 @@ mod tests {
         // answer goes with the owner's write: the program it is made
         // into is told nothing of it (review finding C-IPC-6).
         let t = w.object(THREAD);
-        w.k.say_kept(t, true).unwrap();
+        w.k.tell_later(t, Answered::Nobody).unwrap();
         w.k.read_registers(&mut Any, thread, &mut out).unwrap();
-        assert!(w.k.kept_of(t).unwrap());
+        assert_eq!(w.k.untold_of(t), Ok(Answered::Nobody));
         w.k.write_registers(&mut Any, thread, &[3, 4]).unwrap();
-        assert!(!w.k.kept_of(t).unwrap());
+        assert_eq!(w.k.untold_of(t), Ok(Answered::Whole));
     }
 }

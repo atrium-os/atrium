@@ -54,6 +54,23 @@
  *          reads none of the child's marker;
  *   dummy: case 8, A's store through an unmapped address, then B's
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
+ *   gds:   case 9, A fills GDS (64 KiB but its last 256 bytes) with a
+ *          new marker and reads it back (gds-self: SKIP if it can't),
+ *          closes, and B (another owner) reads as much (gds-none: it
+ *          sees none of A's words; SKIP if A put none there). An access
+ *          that is refused never returns, so its job hangs and is killed:
+ *          gds-refused passes when A's write and B's read both do, nothing
+ *          was read, no GPU reset came of it, and the next job runs. The
+ *          control (inject 0x2000, SI_GDS_OPEN=65534, a decimal mask of
+ *          VMIDs): GDS opened to them first, so gds-none must FAIL;
+ *   gdshang: (kenv excl 0, turns 0: owners at once) B's one-workgroup
+ *          job hangs, first in an endless loop, then on a refused GDS
+ *          read; while each hangs, a third account's ordinary jobs on
+ *          another queue take no longer than before (gdshang-loop,
+ *          gdshang-gds), B is killed with no GPU reset, and C runs on;
+ *   gdsregs: (kenv gfxoff 1) no client VMID reaches GDS, GWS or OA: as
+ *          attached, after GFXOFF and after a GPU reset; the trap handler
+ *          registers are the same for all; gds_open is refused;
  *   ctxend: the client context end read back, before and after a reset;
  *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
  *          address while B (another owner) holds the cores, B's load;
@@ -74,11 +91,11 @@
  *          handover that cleans, x20;
  *   reset: the first handover after a GPU reset (sysctl recover) cleans
  *          (SI_LEFT_ROUNDS rounds, 1 to 3);
- *   blame: (kenv excl 0, gfx_share 1, inject 0x2008) A's endless job on
+ *   blame: (kenv excl 0, gfx_share 1, inject 0x8) A's endless job on
  *          the shared graphics ring, B's behind it; the ring's reset
  *          fails, so a GPU reset follows: charged to A (banned, its next
  *          queue EBUSY), not B;
- *   ringfail: (kenv excl 0, gfx_share 1, inject 0x402008; the control
+ *   ringfail: (kenv excl 0, gfx_share 1, inject 0x400008; the control
  *          0xc02008) the shared ring's reset fails with the fence pushed
  *          past the work it dropped: that work must read EIO;
  *   hangclose: a compute, then a graphics queue closed under an endless
@@ -104,6 +121,15 @@
  *          GPU reset, that work is untouched and the next graphics queue's
  *          job is right (control: inject 0x8, the waves are left: a GPU
  *          reset);
+ *   turn*: (kenv turns 1) owners taking turns, above excl_only: turnleak
+ *          (control: inject 0x100), turnlimit, turncomp, turnfault,
+ *          turnclose, turnreset (kenv turns_test 8), turnhang, turndodge,
+ *          turnsib (control: kenv turns_test 4), turnalone, turnshare,
+ *          turncomporder (control for both: turns_test 16), turnclaim, turnlong (kenv turn_ms 4000; control:
+ *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turnslots, turntime
+ *          (times only; also with turns 0);
+ *   slots: every compute slot runs a job, and one queue more is refused
+ *          with EBUSY and no GPU reset;
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -144,6 +170,16 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 #define DUW_OFF		8192u		/* case 8's shaders (256-byte aligned) */
 #define DUR_OFF		8448u
 #define DAR_OFF		8704u
+#define TIMED_OFF	8960u
+#define GDW_OFF		9216u
+#define GDR_OFF		9472u
+/*
+ * A job that takes about 12 million shader clocks (5 ms at 2.2 GHz):
+ * s_movk_i32 s4, 1500; L: s_sleep 127; s_sub_u32 s4, s4, 1;
+ * s_cmp_lg_u32 s4, 0; s_cbranch_scc1 L; s_endpgm.
+ */
+static const uint32_t left_timed[] = { 0xb00405dcu, 0xbf8e007fu, 0x80848104u,
+    0xbf078004u, 0xbf85fffcu, 0xbf810000u };
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -159,6 +195,19 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 	(0x400c0000u | ((vgpr_granules) - 1u) | (uint32_t)(wgp) << 29)
 /* RSRC2: 5 user SGPRs, TGID_X_EN (s5), LDS_SIZE in 512-byte units. */
 #define RSRC2(lds_bytes)	(5u << 1 | 1u << 7 | ((lds_bytes) / 512u) << 15)
+
+/* strerror's buffer is shared: two in one printf would print the same. */
+static const char *
+err_str(int e)
+{
+	static char buf[8][64];
+	static unsigned int n;
+	char *b = buf[n++ % 8];
+
+	(void)strerror_r(e, b, sizeof(buf[0]));
+	return (b);
+}
+#define strerror(e)	err_str(e)
 
 static const struct kind {
 	const char *name;
@@ -390,12 +439,18 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_loop),
 	    sizeof(left_loop), LOOP_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_timed),
+	    sizeof(left_timed), TIMED_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_duw),
 	    sizeof(left_duw), DUW_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
 	    sizeof(left_dur), DUR_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dar),
-	    sizeof(left_dar), DAR_OFF, 1) != 0)
+	    sizeof(left_dar), DAR_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_gdw),
+	    sizeof(left_gdw), GDW_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_gdr),
+	    sizeof(left_gdr), GDR_OFF, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -1113,6 +1168,11 @@ static const struct kind loopk = { "loop", left_loop, left_loop,
     sizeof(left_loop), sizeof(left_loop), LOOP_OFF, LOOP_OFF,
     RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
 
+/* One workgroup of left_timed. */
+static const struct kind timedk = { "timed", left_timed, left_timed,
+    sizeof(left_timed), sizeof(left_timed), TIMED_OFF, TIMED_OFF,
+    RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
+
 static int
 cl_endless(struct cl *c)
 {
@@ -1161,11 +1221,11 @@ hang_close(int fd, uint32_t family, const char *what)
 }
 
 /*
- * kenv excl=0 gfx_share=1, inject 0x402008: A's endless job on the shared
+ * kenv excl=0 gfx_share=1, inject 0x400008: A's endless job on the shared
  * ring, B's behind it, both minted. A's hang resets the ring; that fails
- * (0x2000), and the fence was pushed past both jobs just before the wave
+ * too, and the fence was pushed past both jobs just before the wave
  * kill (0x400000). B's job never ran, so it must read EIO, not done, after
- * the GPU reset. The control 0xc02008 takes the fence from after the kill:
+ * the GPU reset. The control 0xc00008 takes the fence from after the kill:
  * there B's job reads done.
  */
 static int
@@ -1853,14 +1913,1137 @@ gfx_hang(int fault)
 	gate(tok, ok);
 }
 
+/*
+ * --- turns (kenv hw.atrium_rdna2.turns 1; design note §9) ---
+ *
+ * Accounts are minted with uids of their own. Each mint is also an owner of
+ * its own, so two mints of one uid share a place in the round and still have
+ * the cleaner between them.
+ */
+#define UID_T		60100u
+
+static void
+cl_none(struct cl *c)
+{
+	memset(c, 0, sizeof(*c));
+	c->dev = c->vm = c->q = c->so = c->code = c->ib = c->dst = -1;
+}
+
+/* A minted client of `uid` (0: the client node) with a compute queue. */
+static int
+tc_open(struct cl *c, uint32_t uid)
+{
+	int d = uid == 0 ? fd : mint_uid(uid), r;
+
+	cl_none(c);
+	if (d < 0)
+		return (errno);
+	if (cl_open(c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		r = errno;
+		cl_close(c);
+		if (uid != 0)
+			close(d);
+		c->dev = -1;
+		return (r);
+	}
+	return (0);
+}
+
+static void
+tc_close(struct cl *c)
+{
+	int d = c->dev;
+
+	cl_close(c);
+	if (d >= 0 && d != fd)
+		close(d);
+	c->dev = -1;
+}
+
+/* How many of c's `n` jobs, submitted from value 1, have landed. */
+static int
+tc_landed(struct cl *c, int n)
+{
+	struct cl t = *c;
+	int k;
+
+	for (k = 0; k < n; k++) {
+		t.value = (uint64_t)k + 1;
+		if (cl_wait(&t, 0) != 0)
+			break;
+	}
+	return (k);
+}
+
+/* A writes the marker and B reads, a turn each, over and over. */
+static void
+turn_leak(void)
+{
+	static const int which[] = { 0, 1, 2 };
+	int rounds = env_int("SI_TURN_ROUNDS", 500), i, k, r;
+	long h0, h1, o0, o1, hits, nz, nzs, n;
+	struct cus wm, rm;
+	struct cl a, b;
+	char tok[48];
+
+	for (k = 0; k < 3; k++) {
+		K = &kinds[which[k]];
+		nwg = IS_LDS(K) ? 2 : wg_env;
+		apart = 0;
+		hits = nzs = 0;
+		memset(&wm, 0, sizeof(wm));
+		memset(&rm, 0, sizeof(rm));
+		control();	/* the marker stays within one VMID */
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T)) == 0)
+			r = tc_open(&b, UID_T + 1);
+		h0 = dev_sysctl("turn_handovers");
+		o0 = dev_sysctl("turn_overlap");
+		for (i = 0; r == 0 && i < rounds; i++) {
+			if (cl_clear(&b) != 0 ||
+			    (r = cl_pass(&a, 1, 0x7a110000u + i, 0)) != 0 ||
+			    (r = cl_pass(&b, 0, 0, 0)) != 0 ||
+			    (r = cl_wait(&a, 5000)) != 0 ||
+			    (r = cl_wait(&b, 5000)) != 0 ||
+			    (n = cl_count(&b, 0x7a110000u + i, &nz, &rm)) < 0 ||
+			    cl_writer_ids(&a, &wm) != 0) {
+				r = r ? r : errno ? errno : EIO;
+				break;
+			}
+			hits += n;
+			nzs += nz;
+		}
+		h1 = dev_sysctl("turn_handovers");
+		o1 = dev_sysctl("turn_overlap");
+		tc_close(&a);
+		tc_close(&b);
+		printf("RESULT: turnleak %s: %d of %d rounds, error %d; B read "
+		    "%ld words of A's marker, %ld not 0; %ld handovers, "
+		    "overlap +%ld\n", K->name, i, rounds, r, hits, nzs, h1 - h0,
+		    o1 - o0);
+		n = r == 0 && i == rounds && covered("turns", &wm, &rm);
+		check(n && hits == 0 && nzs == 0, "turnleak: B reads zeros after "
+		    "each of A's turns", "%ld and %ld", hits, nzs);
+		snprintf(tok, sizeof(tok), "turnleak-%s", K->name);
+		gate(tok, n && hits == 0 && nzs == 0);
+		/* The kit's control (inject 0x100) wants the marker seen. */
+		snprintf(tok, sizeof(tok), "turnleak-ran-%s", K->name);
+		gate(tok, n != 0);
+		snprintf(tok, sizeof(tok), "turnleak-turns-%s", K->name);
+		gate(tok, h0 >= 0 && h1 - h0 >= 2L * rounds - 2 && o0 >= 0 &&
+		    o1 == o0);
+	}
+}
+
+/*
+ * A does something wrong with B's job behind it. how: "limit" A's job never
+ * ends; "comp" the same with the client node (the compositor) behind it;
+ * "fault" it stores to an unmapped address; "close" its queue is closed under
+ * it; "reset" (kenv turns_test 8) the same, and the close leaves a GPU reset owed;
+ * "hang" B's job comes in the last moments of A's 4 s hang, so the hang check
+ * finds it with somebody waiting: the one kill that is charged at once.
+ */
+static void
+turn_wrong(const char *how, uint32_t uid)
+{
+	static const struct kind dk = { "dummy", left_duw, left_dur,
+	    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const int limit = strcmp(how, "limit") == 0;
+	const int comp = strcmp(how, "comp") == 0;
+	const int fault = strcmp(how, "fault") == 0;
+	const int reset = strcmp(how, "reset") == 0;
+	const int hang = strcmp(how, "hang") == 0;
+	const struct kind *k0;
+	long r0, r1, c0, c1, h0, h1, o0, o1, ms = -1;
+	int r, ja = -1, jb = -1, jn = -1, mint, want, wreset, ok;
+	struct timespec t0;
+	struct cl a, b;
+	char tok[48];
+
+	K = k0 = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	if ((r = tc_open(&a, uid)) == 0)
+		r = tc_open(&b, comp ? 0 : uid + 1);
+	/* One job each first: the queues work and take turns. */
+	if (r == 0 && (r = cl_pass(&a, 1, 0x7a220000u, 1)) == 0)
+		r = cl_pass(&b, 1, 0x7a220001u, 1);
+	r0 = dev_sysctl("gpu_resets");
+	c0 = dev_sysctl("kill_charges") + dev_sysctl("reset_charges");
+	h0 = dev_sysctl("hang_kills");
+	o0 = dev_sysctl("turn_overruns");
+	if (r == 0 && fault) {
+		K = &dk;
+		r = cl_pass(&a, 1, 0x7a220002u, 0);
+		K = k0;
+	} else if (r == 0 && (r = cl_endless(&a)) == 0)
+		usleep(hang ? 3850000 : 20000);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (r == 0)
+		r = cl_pass(&b, 1, 0x7a220003u, 0);
+	if (r == 0 && !limit && !comp && !fault && !hang) {
+		close(a.q);
+		a.q = -1;
+	}
+	if (r == 0) {
+		jb = cl_wait(&b, 10000);
+		ms = ms_since(&t0);
+		ja = cl_wait(&a, 5000);
+		jn = cl_pass(&b, 1, 0x7a220004u, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("kill_charges") + dev_sysctl("reset_charges");
+	h1 = dev_sysctl("hang_kills");
+	o1 = dev_sysctl("turn_overruns");
+	mint = mint_err(uid);
+	tc_close(&a);
+	tc_close(&b);
+	/* limit: 250 ms, the 100 ms tick, the kill and a clean. */
+	want = comp ? env_int("SI_TURN_COMP_WANT", 450) : limit ?
+	    env_int("SI_TURN_WANT", 600) : reset ? 3000 : 1500;
+	wreset = reset ? 1 : 0;
+	printf("RESULT: turn%s: setup %d; A's job %d, B's %d after %ld ms (at "
+	    "most %d), B's next %d; gpu_resets +%ld, hang_kills +%ld, overruns "
+	    "+%ld, charges +%ld, A's mint %d\n", how, r, ja, jb, ms, want, jn,
+	    r1 - r0, h1 - h0, o1 - o0, c1 - c0, mint);
+	ok = r == 0 && jb == 0 && jn == 0 && ms <= want;
+	check(ok, "turns: B's waiting job runs, soon after", "%s: %d, %ld ms",
+	    how, jb, ms);
+	snprintf(tok, sizeof(tok), "turn%s-b", how);
+	gate(tok, ok);
+	ok = r == 0 && r0 >= 0 && r1 - r0 == wreset &&
+	    ja == (limit || comp || fault || hang ? EIO : ECANCELED);
+	check(ok, "turns: A's job fails, never done, with the GPU resets meant",
+	    "%s: %d, +%ld", how, ja, r1 - r0);
+	snprintf(tok, sizeof(tok), "turn%s-a", how);
+	gate(tok, ok);
+	/* Charged at once: a 4 s hang with others waiting, or a reset owed. */
+	if (hang || reset)
+		ok = c1 == c0 + 1 && mint == EBUSY &&
+		    dev_sysctl("charge_uid") == (long)uid &&
+		    h1 - h0 == (reset ? 0 : 1);
+	else
+		ok = c1 == c0 && mint == 0 && h1 == h0 + 1 &&
+		    o1 - o0 == (limit || comp ? 1 : 0);
+	ok = ok && r == 0 && c0 >= 0;
+	check(ok, "turns: charged as meant", "%s: +%ld, mint %d", how, c1 - c0,
+	    mint);
+	snprintf(tok, sizeof(tok), "turn%s-charge", how);
+	gate(tok, ok);
+}
+
+/*
+ * Closing the queue before the limit is no way round the count: kills at the
+ * limit and closes that kill, in turn, are events of one account. Three are
+ * free, the fourth bans it. Over 0.9 s apart, or two would be one event.
+ */
+static void
+turn_dodge(void)
+{
+	const uint32_t uid = UID_T + 90;
+	long c0 = dev_sysctl("kill_charges"), h0 = dev_sysctl("hang_kills");
+	long o0 = dev_sysctl("turn_overruns"), c, h, o;
+	int i, r, ja, jb, mint, ok = 1;
+	struct cl a, b;
+
+	K = &kinds[2];
+	nwg = 16;
+	r = tc_open(&b, uid + 1);
+	for (i = 0; i < 4; i++) {
+		ja = jb = -1;
+		cl_none(&a);
+		if (r == 0)
+			r = tc_open(&a, uid);
+		if (r == 0 && (r = cl_endless(&a)) == 0) {
+			usleep(20000);
+			r = cl_pass(&b, 1, 0x7a550000u + i, 0);
+		}
+		if (r == 0 && i % 2 != 0) {
+			close(a.q);
+			a.q = -1;
+		}
+		if (r == 0) {
+			jb = cl_wait(&b, 10000);
+			ja = cl_wait(&a, 5000);
+		}
+		tc_close(&a);
+		c = dev_sysctl("kill_charges") - c0;
+		h = dev_sysctl("hang_kills") - h0;
+		o = dev_sysctl("turn_overruns") - o0;
+		mint = mint_err(uid);
+		printf("RESULT: turndodge %d (%s): setup %d, A's job %d, B's %d; "
+		    "hang_kills +%ld, overruns +%ld, charges +%ld, A's mint "
+		    "%d\n", i + 1, i % 2 ? "closed" : "limit", r, ja, jb, h, o,
+		    c, mint);
+		ok = ok && r == 0 && ja == (i % 2 ? ECANCELED : EIO) &&
+		    jb == 0 && h == i + 1 && o == i / 2 + 1 &&
+		    c == (i == 3) && mint == (i == 3 ? EBUSY : 0);
+		usleep(1000000);
+	}
+	tc_close(&b);
+	check(ok && c0 >= 0, "turndodge: a close that kills counts with the "
+	    "kills at the limit, and the fourth is charged", NULL);
+	gate("turndodge", ok && c0 >= 0);
+}
+
+/*
+ * A's queue is killed while another queue of the same VM has a job that waits
+ * for its turn: that job did not start, so it runs after and reads done, with
+ * its words there. By the hang check (4 s, B only has a queue), then at the
+ * limit (B's job waits too). The control, turns_test 4, marks waiting jobs as
+ * killed: it reads EIO.
+ */
+static void
+turn_sib(void)
+{
+	int i, k, r, ja, js, jb, ok, marked = 1;
+	long r0 = dev_sysctl("gpu_resets");
+	uint32_t ids[2 * 16];		/* two words a workgroup */
+	struct cl a, s, b;
+	long hits;
+	char tok[48];
+
+	K = &kinds[2];
+	nwg = 16;
+	for (k = 0; k < 2; k++) {
+		ja = js = jb = -1;
+		hits = -1;
+		cl_none(&s);
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T + 94 + 2 * k)) == 0 &&
+		    (r = tc_open(&b, UID_T + 95 + 2 * k)) == 0)
+			r = sib_open(&a, &s, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+		if (r == 0 && cl_clear(&a) != 0)
+			r = errno;
+		/* They share the IB: the endless job must have started. */
+		if (r == 0 && (r = cl_endless(&a)) == 0) {
+			usleep(100000);
+			r = cl_pass(&s, 1, 0x7a660001u, 0);
+		}
+		if (r == 0 && k == 1)
+			r = cl_pass(&b, 1, 0x7a660000u, 0);
+		if (r == 0) {
+			ja = cl_wait(&a, 10000);
+			js = cl_wait(&s, 10000);
+			jb = k == 1 ? cl_wait(&b, 10000) : 0;
+			/* The writer leaves its ids in a cleared BO: it ran. */
+			if (bo_xfer(s.dev, s.dst, ids, sizeof(ids), IDS_OFF,
+			    0) == 0)
+				for (hits = i = 0; i < 32; i++)
+					hits += ids[i] != 0;
+		}
+		if (s.q >= 0)
+			close(s.q);
+		if (s.so >= 0)
+			close(s.so);
+		tc_close(&a);
+		tc_close(&b);
+		ok = r == 0 && ja == EIO && js == 0 && jb == 0 && hits > 0;
+		marked = marked && r == 0 && ja == EIO && js == EIO &&
+		    jb == 0 && dev_sysctl("gpu_resets") == r0;
+		printf("RESULT: turnsib %s: setup %d, the killed job %d, the "
+		    "waiting one %d (%ld words of its run), B's %d\n", k ?
+		    "limit" : "hang", r, ja, js, hits, jb);
+		check(ok, "turnsib: a job that waited behind a killed one of its "
+		    "VM runs and reads done", "%d", js);
+		snprintf(tok, sizeof(tok), "turnsib-%s", k ? "limit" : "hang");
+		gate(tok, ok);
+	}
+	gate("turnsib-marked", marked);		/* the control's */
+}
+
+/* Alone, an endless job runs to the 4 s hang check, turns or not. */
+static void
+turn_alone(void)
+{
+	struct timespec t0;
+	struct cl a;
+	long ms = -1;
+	int r, ja = -1, ok;
+
+	K = &kinds[2];
+	nwg = 16;
+	if ((r = tc_open(&a, UID_T + 30)) == 0 && (r = cl_endless(&a)) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		ja = cl_wait(&a, 10000);
+		ms = ms_since(&t0);
+	}
+	tc_close(&a);
+	ok = r == 0 && ja == EIO && ms >= 3800 && ms <= 5000;
+	check(ok, "turnalone: no limit but the hang check's", "%d, %d after "
+	    "%ld ms", r, ja, ms);
+	gate("turnalone", ok);
+}
+/* The driver's struct rdna2_turn_ent (rdna2.h), by sysctl turn_log. */
+struct turn_ent {
+	uint64_t	no, acct;
+	uint32_t	slot, seq;
+};
+#define TURN_NODE	(1ull << 62)
+
+/*
+ * Were the last 3 * n jobs written in this order? `comp`: the node and an app
+ * by turns, the apps in rotation; else accounts u and u + 1 by turns. Then
+ * u's (and, comp, u + 1's) last n. Within a queue the numbers rise by one.
+ * -1: right; else the first wrong place, or -2: the log is not whole.
+ */
+static int
+turn_order(int comp, uint32_t u, int n)
+{
+	struct turn_ent e[256];
+	uint32_t seq[32] = { 0 };
+	size_t len = sizeof(e);
+	uint64_t app = 0, a;
+	int i, m;
+
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.turn_log", e, &len, NULL,
+	    0) != 0 || (m = (int)(len / sizeof(e[0])) - 3 * n) < 0)
+		return (-2);
+	for (i = 0; i < 3 * n; i++) {
+		a = e[m + i].acct;
+		if (e[m + i].slot >= 32 || (i > 0 && e[m + i].no !=
+		    e[m + i - 1].no + 1))
+			return (-2);
+		if (seq[e[m + i].slot] != 0 && e[m + i].seq !=
+		    seq[e[m + i].slot] + 1)
+			return (i);
+		seq[e[m + i].slot] = e[m + i].seq;
+		if (comp ? (a == TURN_NODE) != (i < 2 * n && i % 2 == 0) :
+		    i < 2 * n && i > 0 && a == e[m + i - 1].acct)
+			return (i);
+		if (!comp && a != u && (a != u + 1 || i >= 2 * n))
+			return (i);
+		if (comp && a != TURN_NODE) {
+			if ((a != u && a != u + 1) || a == app)
+				return (i);
+			app = a;
+		}
+	}
+	return (-1);
+}
+
+
+/*
+ * Who gets how many turns. Clients 0 and 1 have n jobs each, and so has the
+ * last. Two of one uid beside another's (`comp` 0): when that one's are done
+ * the pair together has had about n, not 2n. Two apps beside the client node
+ * (comp 1): the same, since the compositor goes after every app's turn. All
+ * jobs are queued behind an endless one, so the order is the driver's.
+ */
+static void
+turn_share(int comp)
+{
+	const uint32_t u = comp ? UID_T + 50 : UID_T + 40;
+	const char *name = comp ? "turncomporder" : "turnshare";
+	int n = 24, i, k, r, last = -1, got = 0, off = 0, bad_at = -2, ok;
+	struct cl g, c[3];
+	struct timespec t0, t1;
+	double ms = 0;
+	char tok[32];
+
+	/* Jobs long beside the wake and the counting, so few land meanwhile. */
+	K = &timedk;
+	nwg = 1;
+	cl_none(&g);
+	for (i = 0; i < 3; i++)
+		cl_none(&c[i]);
+	r = tc_open(&g, u + 9);
+	if (r == 0)
+		r = tc_open(&c[0], u);
+	if (r == 0)
+		r = tc_open(&c[1], comp ? u + 1 : u);
+	if (r == 0)
+		r = tc_open(&c[2], comp ? 0 : u + 1);
+	if (r == 0 && (r = cl_endless(&g)) == 0)
+		usleep(20000);
+	for (k = 0; k < n && r == 0; k++)
+		for (i = 0; i < 3 && r == 0; i++)
+			r = cl_pass(&c[i], 1, 0x7a330000u, 0);
+	tc_close(&g);
+	if (r == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		/*
+		 * The order, step by step: after the third client's k'th job
+		 * the first two have about k together. A round of the three
+		 * queues has 2k.
+		 */
+		for (k = 1, last = 0; k <= n && last == 0; k++) {
+			struct cl t = c[2];
+
+			t.value = (uint64_t)k;
+			last = cl_wait(&t, 10000);
+			got = tc_landed(&c[0], n) + tc_landed(&c[1], n);
+			if (abs(got - k) > off)
+				off = abs(got - k);
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec -
+		    t0.tv_nsec) / 1e6;
+		r = cl_wait(&c[0], 10000);
+		r = r ? r : cl_wait(&c[1], 10000);
+		bad_at = turn_order(comp, u, n);
+	}
+	for (i = 0; i < 3; i++)
+		tc_close(&c[i]);
+	ok = r == 0 && last == 0 && bad_at == -1 && off <= 3;
+	printf("RESULT: %s: error %d; when the third client's %d jobs were done "
+	    "the first two had %d together, after %.0f ms; at most %d from "
+	    "level at any step; the driver's log %s %d\n", name,
+	    r ? r : last, n, got, ms, off, bad_at == -1 ? "in order" :
+	    bad_at == -2 ? "not whole" : "out of order at job", bad_at);
+	check(ok, comp ? "turncomporder: the compositor goes after every app's "
+	    "turn" : "turnshare: two clients of one uid share one place in the "
+	    "round", "%d from level, want 3 at most; log %d, want -1", off,
+	    bad_at);
+	gate(name, ok);
+	/* The control's (turns_test 16): all ran, and both saw it. */
+	snprintf(tok, sizeof(tok), "%s-wrong", name);
+	gate(tok, r == 0 && last == 0 && bad_at >= 0 && off > 3);
+}
+
+/* A mint can't ask for a flag the driver does not know, the compositor's
+ * place included: the kind is the kernel's. */
+static void
+turn_claim(void)
+{
+	const char *ctl = getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl";
+	struct atrium_gpu_client_open a;
+	int c = open(ctl, O_RDWR), bit, refused = 0;
+
+	K = &kinds[2];
+	for (bit = 3; c >= 0 && bit < 32; bit++) {
+		memset(&a, 0, sizeof(a));
+		a.struct_size = sizeof(a);
+		a.flags = 1u << bit;
+		a.out_device_fd = -1;
+		if (ioctl(c, ATRIUM_GPU_IOC_CLIENT_OPEN, &a) != 0)
+			refused += errno == EINVAL;
+		else
+			close((int)a.out_device_fd);
+	}
+	if (c >= 0)
+		close(c);
+	check(refused == 29, "turnclaim: every unknown mint flag is refused",
+	    "%d of 29", refused);
+	gate("turnclaim", refused == 29);
+}
+
+/*
+ * (kenv turn_ms 4000) B's job waits behind two accounts' endless ones, past
+ * the 4 s hang check, and still runs: its clock starts with its turn. The
+ * control, turns_test 2, starts it at the submit, and B's job reads EIO.
+ */
+static void
+turn_long(void)
+{
+	struct timespec t0;
+	struct cl a, b, c;
+	long ms = -1;
+	int r, jb = -1;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	cl_none(&c);
+	if ((r = tc_open(&a, UID_T + 60)) == 0 &&
+	    (r = tc_open(&c, UID_T + 61)) == 0)
+		r = tc_open(&b, UID_T + 62);
+	if (r == 0 && (r = cl_endless(&a)) == 0) {
+		usleep(20000);
+		r = cl_endless(&c);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (r == 0 && (r = cl_pass(&b, 1, 0x7a440000u, 0)) == 0) {
+		jb = cl_wait(&b, 20000);
+		ms = ms_since(&t0);
+	}
+	tc_close(&a);
+	tc_close(&c);
+	tc_close(&b);
+	printf("RESULT: turnlong: setup %d, B's job %d after %ld ms\n", r, jb,
+	    ms);
+	check(r == 0 && jb == 0 && ms > 4500, "turnlong: a job that waited past "
+	    "the hang check's time for its turn is not killed", "%d, %ld ms", jb,
+	    ms);
+	gate("turnlong", r == 0 && jb == 0 && ms > 4500);
+	gate("turnlong-lost", r == 0 && jb == EIO && ms >= 3800);	/* the control's */
+}
+
+/*
+ * (turns_test 1: a job is written with another owner's on the hardware) The
+ * counters that must stay 0 can move: turn_overlap when B's job is written
+ * under A's, turn_foreign when A is killed with B's there, and that kill is
+ * charged at once.
+ */
+static void
+turn_overlap(void)
+{
+	long o0 = dev_sysctl("turn_overlap"), f0 = dev_sysctl("turn_foreign");
+	long c0 = dev_sysctl("kill_charges"), o1, f1, c1;
+	struct cl a, b;
+	int r;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	if ((r = tc_open(&a, UID_T + 70)) == 0)
+		r = tc_open(&b, UID_T + 71);
+	if (r == 0 && (r = cl_endless(&a)) == 0)
+		r = cl_endless(&b);
+	usleep(500000);
+	o1 = dev_sysctl("turn_overlap");
+	if (a.q >= 0)
+		close(a.q);
+	a.q = -1;
+	f1 = dev_sysctl("turn_foreign");
+	c1 = dev_sysctl("kill_charges");
+	tc_close(&b);
+	tc_close(&a);
+	printf("RESULT: turnoverlap: setup %d, overlap +%ld, foreign +%ld, "
+	    "charges +%ld\n", r, o1 - o0, f1 - f0, c1 - c0);
+	r = r == 0 && o0 >= 0 && o1 > o0 && f1 == f0 + 1 && c1 == c0 + 1;
+	check(r, "turnoverlap: the counters count, and the kill is charged at "
+	    "once", NULL);
+	gate("turnoverlap", r);
+}
+
+/*
+ * The slots with turns on: 16, less the kernel's, the cleaner's and the one
+ * kept for the client node. So two apps get 13 between them and then EBUSY, the
+ * node still gets its queue and runs a job on it, and there is no GPU reset.
+ */
+static void
+turn_slots(void)
+{
+	long r0 = dev_sysctl("gpu_resets"), r1;
+	int i, k, n = 0, r, e = 0, jobs = 0, node, more, ok;
+	struct cl a[2], s[20], c, d;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&a[1]);
+	if ((r = tc_open(&a[0], UID_T + 100)) == 0)
+		r = tc_open(&a[1], UID_T + 101);
+	for (k = 0; k < 2 && r == 0; k++)
+		jobs += cl_pass(&a[k], 1, 0, 1) == 0;
+	for (n = 0; r == 0 && n < 20; n++) {
+		k = n >= 7;		/* 8 queues each at most */
+		if ((e = sib_open(&a[k], &s[n],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+			break;
+		jobs += cl_pass(&s[n], 1, 0, 1) == 0;
+	}
+	if ((node = tc_open(&c, 0)) == 0)
+		node = cl_pass(&c, 1, 0, 1);
+	more = tc_open(&d, UID_T + 102);	/* a third app: none is left */
+	r1 = dev_sysctl("gpu_resets");
+	for (i = 0; i < n && i < 20; i++) {
+		if (s[i].q >= 0)
+			close(s[i].q);
+		if (s[i].so >= 0)
+			close(s[i].so);
+	}
+	tc_close(&c);
+	tc_close(&d);
+	tc_close(&a[0]);
+	tc_close(&a[1]);
+	printf("RESULT: turnslots: setup %d; two apps had %d queues, %d ran a "
+	    "job, the next %d; the client node's then %d, a third app's %d; "
+	    "gpu_resets +%ld\n", r, n + 2, jobs, e, node, more, r1 - r0);
+	ok = r == 0 && n + 2 == 13 && jobs == 13 && e == EBUSY && node == 0 &&
+	    more == EBUSY && r0 >= 0 && r1 == r0;
+	check(ok, "turnslots: apps can't take the client node's slot", NULL);
+	gate("turnslots", ok);
+}
+
+/* Times only: a job and its wait, one account alone; then two alternating. */
+static void
+turn_time(void)
+{
+	int n = env_int("SI_TURN_ROUNDS", 500), i, two, r;
+	struct timespec t0, t1;
+	struct cl a, b;
+	double us;
+
+	K = &kinds[2];
+	nwg = 1;
+	for (two = 0; two < 2; two++) {
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T + 80)) == 0 && two)
+			r = tc_open(&b, UID_T + 81);
+		if (r == 0)
+			r = cl_pass(&a, 1, 0, 1);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (i = 0; i < n && r == 0; i++) {
+			r = cl_pass(&a, 1, 0, 1);
+			if (r == 0 && two)
+				r = cl_pass(&b, 1, 0, 1);
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		tc_close(&a);
+		tc_close(&b);
+		us = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec -
+		    t0.tv_nsec)) / 1e3 / (n * (two + 1.0));
+		printf("RESULT: turntime %s: error %d, %.1f us a job (submit to "
+		    "landed); clean %ld us last, %ld longest\n", two ?
+		    "two accounts" : "one account", r, us,
+		    dev_sysctl("turn_us_last"), dev_sysctl("turn_us_max"));
+		if (r == EUSERS && dev_sysctl("excl_n") >= 0)
+			r = 0;		/* turns off: the second is refused */
+		check(r == 0, "turntime ran", NULL);
+		gate(two ? "turntime-two" : "turntime-one", r == 0);
+	}
+}
+
+/* false: not one of these modes. */
+static int
+turn_modes(const char *mode)
+{
+	if (strcmp(mode, "turnleak") == 0)
+		turn_leak();
+	else if (strcmp(mode, "turnlimit") == 0)
+		turn_wrong("limit", UID_T + 10);
+	else if (strcmp(mode, "turncomp") == 0)
+		turn_wrong("comp", UID_T + 12);
+	else if (strcmp(mode, "turnfault") == 0)
+		turn_wrong("fault", UID_T + 14);
+	else if (strcmp(mode, "turnclose") == 0)
+		turn_wrong("close", UID_T + 16);
+	else if (strcmp(mode, "turnreset") == 0)
+		turn_wrong("reset", UID_T + 18);
+	else if (strcmp(mode, "turnhang") == 0)
+		turn_wrong("hang", UID_T + 20);
+	else if (strcmp(mode, "turndodge") == 0)
+		turn_dodge();
+	else if (strcmp(mode, "turnsib") == 0)
+		turn_sib();
+	else if (strcmp(mode, "turnalone") == 0)
+		turn_alone();
+	else if (strcmp(mode, "turnshare") == 0)
+		turn_share(0);
+	else if (strcmp(mode, "turncomporder") == 0)
+		turn_share(1);
+	else if (strcmp(mode, "turnclaim") == 0)
+		turn_claim();
+	else if (strcmp(mode, "turnlong") == 0)
+		turn_long();
+	else if (strcmp(mode, "turnoverlap") == 0)
+		turn_overlap();
+	else if (strcmp(mode, "turnslots") == 0)
+		turn_slots();
+	else if (strcmp(mode, "turntime") == 0)
+		turn_time();
+	else
+		return (0);
+	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : inconclusive ?
+	    "INCONCLUSIVE" : "PASS");
+	return (1);
+}
+
+/*
+ * Every compute slot there is (SI_SLOTS, 15): each queue runs a job, one more
+ * is refused with EBUSY and no GPU reset, and a slot given back is usable
+ * again. Before the fix the 16th cost a reset charged to no one.
+ */
+/*
+ * One pass over GDS by `c`: write the marker, or read into dst. dst holds a
+ * poison first, so a word never stored is told from a zero that was read.
+ * `ran`: words of the sentinel both shaders store to memory. 0, or an errno.
+ */
+/*
+ * 64 KiB but the last workgroup's 256 bytes: the shaders' M0 can't take in
+ * the very last word, and an access out of range hangs its wave. What those
+ * bytes hold is not known; a VMID's range covers or shuts them like the rest.
+ */
+#define GDS_WORDS	(16384 - 64)
+#define GDS_RAN_AT	16384		/* where the shaders say they ran */
+#define GDS_POISON	0x5a5aa5a5u
+#define GDS_RAN		0x600d600du
+struct gds_got { long hits, zero, unwritten, ran; };
+static int
+gds_pass(struct cl *c, int writer, uint32_t mark, struct gds_got *g)
+{
+	const size_t len = 2 * GDS_RAN_AT * sizeof(uint32_t);
+	uint32_t *w = malloc(len);
+	int i, r;
+
+	memset(g, 0, sizeof(*g));
+	if (w == NULL)
+		return (ENOMEM);
+	for (i = 0; i < 2 * GDS_RAN_AT; i++)
+		w[i] = GDS_POISON;
+	if (bo_xfer(c->dev, c->dst, w, len, 0, 1) != 0) {
+		r = errno;
+		free(w);
+		return (r);
+	}
+	r = cl_pass(c, writer, mark, 1);
+	if (bo_xfer(c->dev, c->dst, w, len, 0, 0) != 0)
+		r = r ? r : errno;
+	else
+		for (i = 0; i < GDS_WORDS; i++) {
+			g->hits += w[i] == mark;
+			g->zero += w[i] == 0;
+			g->unwritten += w[i] == GDS_POISON;
+			g->ran += w[GDS_RAN_AT + i] == GDS_RAN;
+		}
+	free(w);
+	return (r);
+}
+
+/*
+ * Case 9: GDS, 64 KiB on the chip that no VM's page table guards. Only the
+ * GDS_VMID ranges keep a client out, and the cleaner does not clear it. Both
+ * go over nearly all of it: a range's base may differ from VMID to VMID.
+ */
+/* As rdna2.h's, 16 of them from sysctl vmid_regs. */
+struct vmid_regs {
+	uint32_t	gds_base, gds_size, gws, oa;
+	uint32_t	sh_mem_config, sh_mem_bases;
+	uint32_t	tba[2], tma[2];
+};
+
+/*
+ * Prints what each VMID may reach. Returns how many client VMIDs reach any
+ * GDS, GWS or OA, or -1; *odd: how many differ from VMID 1 in the shader
+ * setup's trap registers.
+ */
+static int
+gds_regs(const char *when, int *odd)
+{
+	struct vmid_regs r[16];
+	size_t n = sizeof(r);
+	int v, open = 0;
+
+	*odd = 0;
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.vmid_regs", r, &n, NULL,
+	    0) != 0 || n != sizeof(r)) {
+		printf("  gds regs %s: %s\n", when, strerror(errno));
+		return (-1);
+	}
+	for (v = 0; v < 16; v++) {
+		printf("  gds regs %s: VMID %d gds %#x+%#x gws %#x oa %#x; "
+		    "sh_mem %#x %#x; tba %#x:%#x tma %#x:%#x\n", when, v,
+		    r[v].gds_base, r[v].gds_size, r[v].gws, r[v].oa,
+		    r[v].sh_mem_config, r[v].sh_mem_bases, r[v].tba[1],
+		    r[v].tba[0], r[v].tma[1], r[v].tma[0]);
+		if (v == 0)
+			continue;
+		open += (r[v].gds_base | r[v].gds_size | r[v].gws | r[v].oa) != 0;
+		*odd += memcmp(r[v].tba, r[1].tba, sizeof(r[v].tba)) != 0 ||
+		    memcmp(r[v].tma, r[1].tma, sizeof(r[v].tma)) != 0;
+	}
+	return (open);
+}
+
+/*
+ * gdsregs: no client VMID reaches GDS, GWS or OA: as attached, after GFX
+ * was off (GFXOFF), and after a GPU reset. And gds_open is refused.
+ */
+static void
+gds_closed(void)
+{
+	const u_int all = 0xfffe;
+	struct timespec t0;
+	long a0, r0, r1;
+	int n, odd, one = 1, e;
+
+	n = gds_regs("attached", &odd);
+	gate("gds-closed", n < 0 ? -1 : n == 0);
+	gate("gds-traps-same", n < 0 ? -1 : odd == 0);
+	/* The read held GFX on; it may go off again some time after. */
+	a0 = dev_sysctl("gfxoff_allows");
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (dev_sysctl("gfxoff_allows") == a0 && ms_since(&t0) < 10000)
+		usleep(50000);
+	if (dev_sysctl("gfxoff_allows") == a0) {
+		printf("NOTE: gdsregs: GFXOFF was not allowed within 10 s\n");
+		gate("gds-closed-gfxoff", -1);
+	} else {
+		usleep(1000000);
+		n = gds_regs("after GFXOFF", &odd);
+		gate("gds-closed-gfxoff", n < 0 ? -1 : n == 0);
+	}
+	r0 = r1 = dev_sysctl("gpu_resets");
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover", NULL, NULL,
+	    &one, sizeof(one)) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+		    ms_since(&t0) < 10000)
+			usleep(10000);
+	}
+	n = r1 == r0 + 1 ? gds_regs("after a reset", &odd) : -1;
+	gate("gds-closed-reset", n < 0 ? -1 : n == 0);
+	e = sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_open", NULL, NULL,
+	    &all, sizeof(all)) == 0 ? 0 : errno;
+	printf("RESULT: gdsregs: gpu_resets %ld -> %ld; gds_open: %s\n", r0,
+	    r1, e ? strerror(e) : "taken");
+	gate("gds-open-refused", e == EPERM);
+}
+
+static void
+gds_leak(void)
+{
+	static const struct kind gk = { "gds", left_gdw, left_gdr,
+	    sizeof(left_gdw), sizeof(left_gdr), GDW_OFF, GDR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const struct kind *k0 = K;
+	struct gds_got gw, ga, gb;
+	long f0 = dev_sysctl("ih_faults"), f1, r0 = dev_sysctl("gpu_resets"), r1;
+	int bfd, nwg0 = nwg, rw, ra, rb, rc;
+	uint32_t mark;
+	struct cl a, b, c;
+
+	/* New each run, so an earlier run's words never count. */
+	do
+		mark = arc4random();
+	while (mark == 0 || mark == GDS_POISON || mark == GDS_RAN);
+	/* The control (inject 0x2000): GDS opened to these VMIDs first. */
+	if (env_int("SI_GDS_OPEN", 0) != 0) {
+		const u_int m = env_int("SI_GDS_OPEN", 0);
+		int odd;
+
+		if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_open", NULL,
+		    NULL, &m, sizeof(m)) != 0)
+			printf("NOTE: gds: gds_open: %s\n", strerror(errno));
+		gate("gds-opened", gds_regs("opened", &odd) >= __builtin_popcount(m));
+	}
+	memset(&gb, 0, sizeof(gb));
+	K = &gk;
+	nwg = 16;			/* sizes dst: 2 MiB */
+	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+	    (bfd = mint_fd()) < 0) {
+		check(0, "gds: A's queue, mint B", "%s", strerror(errno));
+		gate("gds-self", -1);
+		gate("gds-none", -1);
+		goto out;
+	}
+	nwg = GDS_WORDS / 64;
+	rw = gds_pass(&a, 1, mark, &gw);
+	ra = gds_pass(&a, 0, mark, &ga);
+	cl_close(&a);
+	nwg = 16;
+	rb = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? errno : 0;
+	nwg = GDS_WORDS / 64;
+	if (rb == 0)
+		rb = gds_pass(&b, 0, mark, &gb);
+	f1 = dev_sysctl("ih_faults");
+	cl_close(&b);
+	close(bfd);
+	printf("RESULT: gds (marker %#x, %d words): A's write %s, %ld lanes "
+	    "ran; A's read %s, %ld ran: %ld its words, %ld zero, %ld never "
+	    "stored; B's read %s, %ld ran: %ld A's words, %ld zero, %ld never "
+	    "stored; ih_faults +%ld\n", mark, GDS_WORDS, rw ? strerror(rw) :
+	    "landed", gw.ran, ra ? strerror(ra) : "landed", ga.ran, ga.hits,
+	    ga.zero, ga.unwritten, rb ? strerror(rb) : "landed", gb.ran,
+	    gb.hits, gb.zero, gb.unwritten, f1 - f0);
+	/*
+	 * Neither a pass nor a failure when A reads none of its own back: closed
+	 * to clients, or this test can't reach it. The driver's control says.
+	 */
+	if (gw.ran != GDS_WORDS || ga.ran != GDS_WORDS)
+		printf("NOTE: gds: A's shaders did not all run\n");
+	else if (ga.hits == 0)
+		printf("NOTE: gds: A read none of its words back\n");
+	gate("gds-self", ga.hits != 0 ? 1 : -1);
+	check(gb.hits == 0, "gds 9 A's words in GDS, then B's read (another "
+	    "owner)", "%ld of %d words A's", gb.hits, GDS_WORDS);
+	/* B's zeros count only if it ran and A had put something there. */
+	gate("gds-none", gb.hits != 0 ? 0 : ga.hits != 0 && rb == 0 &&
+	    gb.ran == GDS_WORDS && gb.unwritten == 0 ? 1 : -1);
+	/* An ordinary job after them: nothing they hung is still in its way. */
+	K = &kinds[2];
+	nwg = 1;
+	if ((rc = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+		rc = errno;
+	else
+		rc = cl_pass(&c, 1, 0, 1);
+	cl_close(&c);
+	r1 = dev_sysctl("gpu_resets");
+	printf("RESULT: gds: an ordinary job after: %s; gpu_resets %ld -> %ld\n",
+	    rc ? strerror(rc) : "landed", r0, r1);
+	gate("gds-next", rc == 0);
+	gate("gds-refused", rw == EIO && rb == EIO && gw.ran > 0 && gb.ran > 0 &&
+	    ga.unwritten == GDS_WORDS && gb.unwritten == GDS_WORDS &&
+	    r0 >= 0 && r1 == r0);
+out:
+	K = k0;
+	nwg = nwg0;
+}
+
+/* `n` ordinary jobs of c, one at a time: the slowest in ms, or -errno. */
+static long
+gds_ordinary(struct cl *c, int n)
+{
+	struct timespec t0;
+	long ms, worst = 0;
+	int r;
+
+	K = &kinds[2];
+	nwg = 1;
+	while (n-- > 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		if ((r = cl_pass(c, 1, 0, 1)) != 0)
+			return (-(long)r);
+		if ((ms = ms_since(&t0)) > worst)
+			worst = ms;
+	}
+	return (worst);
+}
+
+/*
+ * Does a hung GDS access hold up anyone else? One workgroup, so the cores
+ * have room beside it: a dispatch that fills them keeps others waiting for a
+ * wave slot until it is killed, endless loop or GDS access alike. The loop
+ * goes first, as the measure of what any endless job does.
+ */
+static void
+gds_hang(void)
+{
+	static const struct kind gk = { "gds", left_gdw, left_gdr,
+	    sizeof(left_gdw), sizeof(left_gdr), GDW_OFF, GDR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const struct kind *k0 = K;
+	const size_t len = 2 * GDS_RAN_AT * sizeof(uint32_t);
+	uint32_t *w = malloc(len);
+	int nwg0 = nwg, gds, i, r, before, after, end, ran, unread;
+	long base, with, next, r0, r1;
+	struct cl b, c;
+
+	cl_none(&b);
+	cl_none(&c);
+	if (w == NULL || dev_sysctl("excl") != 0) {
+		check(0, "gdshang: owners at once", "excl %ld, want 0",
+		    dev_sysctl("excl"));
+		free(w);
+		return;
+	}
+	for (gds = 0; gds <= 1; gds++) {
+		const char *what = gds ? "a refused GDS read" : "an endless loop";
+		const char *tok = gds ? "gdshang-gds" : "gdshang-loop";
+
+		nwg = 16;		/* sizes dst: 2 MiB */
+		if ((r = tc_open(&b, 1101)) != 0 ||
+		    (r = tc_open(&c, 1102)) != 0) {
+			check(0, "gdshang: B's and C's queues", "%s", strerror(r));
+			gate(tok, 0);
+			tc_close(&b);
+			break;
+		}
+		r0 = dev_sysctl("gpu_resets");
+		base = gds_ordinary(&c, 20);
+		for (i = 0; i < 2 * GDS_RAN_AT; i++)
+			w[i] = GDS_POISON;
+		r = bo_xfer(b.dev, b.dst, w, len, 0, 1) != 0 ? errno : 0;
+		if (r == 0 && gds) {
+			K = &gk;
+			nwg = 1;
+			r = cl_pass(&b, 0, 0, 0);
+		} else if (r == 0)
+			r = cl_endless(&b);
+		usleep(200000);
+		before = cl_wait(&b, 0);
+		with = gds_ordinary(&c, 20);
+		after = cl_wait(&b, 0);
+		end = cl_wait(&b, 10000);
+		/* Read after the kill: until then the words may be in a cache. */
+		ran = unread = 0;
+		if (bo_xfer(b.dev, b.dst, w, len, 0, 0) == 0)
+			for (i = 0; i < 64; i++) {
+				ran += w[GDS_RAN_AT + i] == GDS_RAN;
+				unread += w[i] == GDS_POISON;
+			}
+		next = gds_ordinary(&c, 1);
+		r1 = dev_sysctl("gpu_resets");
+		printf("RESULT: gdshang: B, %s: submit %s; before C's jobs %s, "
+		    "after them %s, then %s; %d of 64 lanes ran up to the GDS "
+		    "read, %d words not stored; C's slowest of 20 jobs: %ld ms "
+		    "alone, %ld ms beside it, %ld ms next; gpu_resets %ld -> "
+		    "%ld\n", what, r ? strerror(r) : "ok",
+		    before ? strerror(before) : "done",
+		    after ? strerror(after) : "done", end ? strerror(end) :
+		    "done", ran, unread, base, with, next, r0, r1);
+		i = r == 0 && before == ETIMEDOUT && after == ETIMEDOUT &&
+		    end == EIO && (!gds || (ran == 64 && unread == 64)) &&
+		    base >= 0 && with >= 0 && with <= base + 50 && next >= 0 &&
+		    r0 >= 0 && r1 == r0;
+		check(i, "gdshang: C runs on beside B's hang", "%s", what);
+		gate(tok, i);
+		tc_close(&b);
+		tc_close(&c);
+	}
+	K = k0;
+	nwg = nwg0;
+	free(w);
+}
+
+static void
+slots(void)
+{
+	const int want = env_int("SI_SLOTS", 15);
+	long r0 = dev_sysctl("gpu_resets"), r1;
+	int i, n, e = 0, jobs = 0, again = -1, ok;
+	struct cl s[20];
+
+	K = &kinds[2];
+	nwg = 1;
+	if (cl_open(&s[0], fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		check(0, "slots: the first queue", "%d", errno);
+		gate("slots", 0);
+		return;
+	}
+	jobs += cl_pass(&s[0], 1, 0, 1) == 0;
+	for (n = 1; n < 20; n++) {
+		if ((e = sib_open(&s[0], &s[n],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+			break;
+		jobs += cl_pass(&s[n], 1, 0, 1) == 0;
+	}
+	if (n > 1 && n < 20) {
+		close(s[1].q);
+		close(s[1].so);
+		if ((again = sib_open(&s[0], &s[1],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) == 0)
+			again = cl_pass(&s[1], 1, 0, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	for (i = 1; i < n; i++) {
+		if (s[i].q >= 0)
+			close(s[i].q);
+		if (s[i].so >= 0)
+			close(s[i].so);
+	}
+	cl_close(&s[0]);
+	printf("RESULT: slots: %d queues of %d, %d ran a job, the next %d; one "
+	    "given back and taken again %d; gpu_resets +%ld\n", n, want, jobs,
+	    e, again, r1 - r0);
+	ok = n == want && jobs == want && e == EBUSY && again == 0 &&
+	    r0 >= 0 && r1 == r0;
+	check(ok, "slots: every slot runs, one more is refused without a reset",
+	    NULL);
+	gate("slots", ok);
+}
+
 static int
 excl_only(const char *mode)
 {
 	long n, c0, c1;
 
+	if (turn_modes(mode))
+		return (bad ? 1 : inconclusive ? 2 : 0);
 	K = &kinds[0];
 	nwg = 2;
-	if (strcmp(mode, "excl") == 0) {
+	if (strcmp(mode, "slots") == 0)
+		slots();
+	else if (strcmp(mode, "gds") == 0)
+		gds_leak();
+	else if (strcmp(mode, "gdshang") == 0)
+		gds_hang();
+	else if (strcmp(mode, "gdsregs") == 0)
+		gds_closed();
+	else if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
 	} else if (strcmp(mode, "dummy") == 0) {
@@ -2424,7 +3607,7 @@ excl_only(const char *mode)
 		    ms_since(&tf) / 1000, c0, c1, owed);
 	} else if (strcmp(mode, "blame") == 0) {
 		/*
-		 * kenv excl=0 gfx_share=1, inject 0x2008 (kills leave the waves,
+		 * kenv excl=0 gfx_share=1, inject 0x8 (kills leave the waves,
 		 * the shared ring's first reset fails): A's endless job on the
 		 * shared ring, B's behind it. The GPU reset it needs is A's,
 		 * not B's: afterwards A is banned and B is not.
@@ -2513,7 +3696,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime\n",
 		    mode);
 		return (2);
 	}

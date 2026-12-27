@@ -494,6 +494,74 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* What each VMID may reach, read back: struct rdna2_vmid_regs[16]. Root. */
+static int
+vmid_regs_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	struct rdna2_vmid_regs *r;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	r = malloc(16 * sizeof(*r), M_TEMP, M_WAITOK | M_ZERO);
+	rdna2_gfx_get(sc);
+	rdna2_vmid_regs(sc, r);
+	rdna2_gfx_put(sc);
+	err = SYSCTL_OUT(req, r, 16 * sizeof(*r));
+	free(r, M_TEMP);
+	return (err);
+}
+
+/*
+ * sysctl gds_open (root, and only with inject RDNA2_INJECT_GDS_OPEN set at
+ * attach, else EPERM): write a mask of VMIDs, and each reaches all of GDS.
+ * The control of si_leftover gds: then a leak must show.
+ */
+static int
+gds_open_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((sc->inject & RDNA2_INJECT_GDS_OPEN) == 0)
+		return (EPERM);
+	if ((v & ~0xfffeu) != 0)
+		return (EINVAL);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	rdna2_gds_open(sc, v);
+	rdna2_gfx_put(sc);
+	device_printf(sc->dev, "gds: opened to VMIDs %#x (sysctl gds_open)\n",
+	    v);
+	return (0);
+}
+
+/* The last turns, for the tests: struct rdna2_turn_ent, oldest first. Root. */
+static int
+turn_log_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	struct rdna2_turn_ent *v;
+	u_int n;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = malloc(RDNA2_TURN_LOG * sizeof(*v), M_TEMP, M_WAITOK | M_ZERO);
+	n = rdna2_turn_log(sc, v);
+	err = SYSCTL_OUT(req, v, n * sizeof(*v));
+	free(v, M_TEMP);
+	return (err);
+}
+
 /*
  * priv_canary: SDMA0_PUB_DUMMY_REG0, a dummy register outside every range a
  * client IB may write. Read it; root may write it, to show a landed write
@@ -705,6 +773,16 @@ rdna2_attach(device_t dev)
 	    "ctx_end_bad", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    ctx_end_bad_sysctl, "I",
 	    "live client VMIDs whose context end is not as made (-1: none live)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "vmid_regs", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    vmid_regs_sysctl, "S,rdna2_vmid_regs",
+	    "what each VMID may reach of GDS, GWS and OA, and its shader setup");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_open", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    gds_open_sysctl, "IU",
+	    "write a VMID mask: GDS opened to them (inject 0x2000 only)");
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "fb_mc", CTLFLAG_RD, &sc->fb_mc, 0,
@@ -743,12 +821,75 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.excl", &excl);
 		sc->excl = excl != 0;
 	}
+	{
+		int on = 0, ms = 250, comp = 100;
+
+		/* Owners take turns (rdna2_turn.c). At attach only. */
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns", &on);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_ms", &ms);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
+		sc->turns = on != 0;
+		if (sc->turn_test != 0)
+			device_printf(dev, "turns_test %#x: TEST BEHAVIOUR\n",
+			    sc->turn_test);
+		sc->turn_ms = MIN(MAX(ms, 10), 4000);
+		sc->turn_comp_ms = MIN(MAX(comp, 10), 4000);
+	}
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_log", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    turn_log_sysctl, "S,rdna2_turn_ent",
+	    "turns: the last 256 jobs written: number, account, queue, seq");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turns", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->turns, 0,
+	    "1: every owner may hold shader queues and their work takes turns "
+	    "(off by default; kenv hw.atrium_rdna2.turns at attach only)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_handovers", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_handovers, 0, priv_uint_sysctl, "IU",
+	    "turns: the cores cleaned for another owner's turn");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_us_last", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_us_last, 0, priv_uint_sysctl, "IU",
+	    "turns: the last handover's clean, dummy-page check included, in microseconds");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_us_max", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_us_max, 0, priv_uint_sysctl, "IU",
+	    "turns: the longest");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_overruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_overruns, 0, priv_uint_sysctl, "IU",
+	    "turns: queues killed past the limit with others waiting");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_overlap", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_overlap, 0, priv_uint_sysctl, "IU",
+	    "turns: jobs written with another owner's on the hardware (never)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_foreign", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_foreign, 0, priv_uint_sysctl, "IU",
+	    "turns: kills with another owner's work on the hardware (never)");
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->excl, 0,
 	    "1 (the default; kenv hw.atrium_rdna2.excl at attach): one owner's "
 	    "shader queues at a time, the cleaner between owners; 0 lets owners "
 	    "share, and leftovers may cross");
+	sc->slot_check = RDNA2_SLOT_CHECK_NONE;
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "slot_check", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->slot_check, 0,
+	    priv_uint_sysctl, "IU",
+	    "attach: 0 every compute slot took a queue, 255 not checked, else "
+	    "the first slot that failed (no client node)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_faults", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,

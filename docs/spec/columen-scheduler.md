@@ -1,0 +1,267 @@
+# The scheduler cell
+
+Design note, 2026-12-27; reviewed the same day before any code (§11). Shankar agreed the direction the same day:
+Laminar's style, the policy in a cell, audio and the compositor first, and a measurement before
+anything for ordinary programs goes into the kernel. Background: the kernel's budgets (kernel spec
+§8.2), Laminar's classes ([federation notes](atrium-scheduler-federation.md) §1.1, §3).
+
+## 1. What it is
+
+The kernel enforces, the cell decides. A thread runs only while its `SchedContext` has budget in the
+current period; `SchedControl.Configure` is the only way time gets into one. After the start the
+scheduler cell is who uses it. It is in no wake-up and no switch: if it stops, everything that has
+time goes on with what it has, and only new wishes go unanswered.
+
+It does not guess. Laminar's rule stays: a program that needs time by a deadline says so through a
+service that is allowed to, and all others share.
+
+## 2. What the kernel has today, and what follows
+
+Each core has one queue. Threads with budget left take turns in it, and there are no priorities.
+So a budget is a **ceiling, not a guarantee**: a thread that becomes ready waits for all that are in
+front of it, each until its budget ends or it waits. The longest wait is the sum of what those can
+still use, whatever the class of the thread.
+
+The kernel thread's proposal for priorities, to be reviewed there: 64 levels, on the thread, round
+robin within a level, a higher one takes the core at once, no change of level by a lend.
+
+So this is built in two stages, and the first promises less:
+
+- **Stage 1, budgets only.** The books, the classes, each asker's most, and the way of a cell's time
+  from the scheduler through the loader. A deadline class gets its part of a core and **no
+  promise**, and the answer to `Ask` says so, so that nobody builds on a bound that is not there.
+- **Stage 2, with priorities.** Deadline classes are above the rest, and the bound comes from their
+  own class alone.
+
+## 3. Classes
+
+| class | who | budget and period | level (stage 2) |
+|---|---|---|---|
+| **deadline** | what an audio or compositor service vouches for | what is asked, if it is admitted; at the end of the budget the thread waits for the next period | above all others, the shorter period the higher |
+| **shared** | every program that says nothing | the budget is the period: a slice, then the back of the queue. It is never held off an idle core | one level |
+| **background** | what may be late | as shared, a short slice | the lowest |
+
+**Shares without a picker in the kernel.** Among threads of one level that always have work, round
+robin gives each a part in proportion to its slice. A weight can therefore be the length of the
+slice. That is coarser than Laminar in three ways: a thread that sleeps gets no credit for it; a
+short wait depends on how many others are ready and not on what the thread has used; and weight
+and waiting are tied together, since a thread with a large weight has a long slice, and everybody
+else on that core waits for it. The last is the real cost, and §8's second load is what shows it. Whether that
+is good enough is the question of §8.
+
+At most 75 of 100 parts of a core go to deadlines, as in Laminar, and the reserves of the memory
+manager and the loader (an eighth each) count against the rest.
+
+## 4. Whose is what
+
+- **`SchedContext`s are the scheduler's.** It makes a fixed number at its start, from memory of its
+  own, and gives an asker a copy without the owner's right. So what it has given out is what its
+  books say: nobody can destroy one behind its back, or keep one after `End`, which revokes every
+  copy and takes the time out.
+- **An asker is a badge**, as for the memory manager and the loader. The badge says which classes it
+  may ask for and is made by whoever hands out the way. How many
+  contexts and how much of a core an asker may have at most are numbers the root task sets for it, or
+  one asker could take every row; later the program's manifest says it.
+- **A cell's time.** Whoever starts a cell asks the scheduler for time and gives the copy to the
+  loader with `Start`. The loader does not change.
+- **The root task** starts the memory manager, the loader and the scheduler by itself, with fixed
+  words, and tells the scheduler what they have. It keeps the first `SchedControl`, since a
+  scheduler that stopped can only be started again with it. That it uses it for nothing else is a
+  rule of the types: once the scheduler runs, what holds it has one method, to start the scheduler
+  again.
+
+- **A server's level** (stage 2). A lend carries time and no level. So a passive server's thread
+  is started at a level at least as high as that of the highest class it serves, or an audio thread
+  that calls the memory manager waits behind every busy shared thread. What a server does for a deadline client
+  is on that client's budget, so whoever asks for the budget has to count its calls in it.
+
+## 5. The interface
+
+| call | with | answer |
+|---|---|---|
+| `Ask` | a number of the asker's choice, a class, budget and period in counts, a core or any | the core, whether there is a promise (never in stage 1), and a copy of the `SchedContext` |
+| `Change` | the number, budget and period | whether there is a promise; refused with nothing changed if it does not fit |
+| `End` | the number | how much is left to take back, nought when it is gone |
+| `State` | | the asker's part of each core, and what is free |
+
+The rules are the loader's: the asker names its own things, so an answer that is lost leaves
+nothing nobody can name; `Refused` means nothing changed; one call does a bounded amount of work;
+it runs on its caller's time, with a reserve for what a caller that goes away leaves half done.
+
+`Change` that makes one smaller takes effect in the kernel first and in the books after; one that
+makes it larger, the other way round. So the books never say less than what is out.
+
+## 6. Admission
+
+All in whole numbers, over a fixed number of rows, with every loop bounded.
+
+A deadline thread with budget `C` and period `T` is admitted if, for every deadline thread of that
+core with the new one included, the longest time **from the moment it becomes ready to the moment
+its budget is used** is no longer than its period. The kernel's own periods say nothing about that
+moment: one starts when the thread next runs, not when it became ready (kernel spec §8.2, point 4),
+so a thread that has waited still "has its budget in its period" and is late. In stage 2 it is
+the usual analysis of fixed priorities, with what is added for this kernel:
+
+- a thread can use the end of one budget and the start of the next back to back, so each higher
+  thread counts for one budget more than its period says. That covers a start that is late by up
+  to `T - C`;
+- a constant, to be measured on a real processor: the longest hold of the kernel's lock, the
+  lateness of the timer, and the time that interrupts take, which is in nobody's budget.
+
+In stage 1 admission is only this: the parts of a core (budget by period, rounded up) that are out
+in the deadline class are at most 75 of 100 together, and each asker's at most its own number. The
+analysis above comes with stage 2.
+
+## 7. What is asked of the kernel thread
+
+1. **Priorities**, as in §2, with a most that each thread may set (seL4's maximum controlled
+   priority): a level is set only by a thread whose own most is at least that level, the
+   scheduler's is high and nobody else's, and a cell can never raise itself above what it was
+   given. That leaves one thing open: the scheduler still has to name the thread, and the write right
+   on it also allows suspending it. It should do with less.
+2. **`SchedContext.Consumed`**, which has a number and is not laid out: without it the scheduler
+   cannot see what a thread uses, and nothing can be adjusted by measurement.
+3. **Where does a thread go that a higher one put off its core**: to the front of its queue, with
+   what is left of its slice, or to the back? §3's shares need the front, and the reviewer says the same.
+4. **Periods with a fixed phase** for deadline contexts, that start on time whether or not the
+   thread ran. Without them the bound of §6 holds as an analysis from outside; with them the kernel
+   would enforce it too.
+5. `Configure` on a context that is lent, or whose thread waits: as it is today, or is there more to
+   know?
+
+## 8. What is measured, and what it decides
+
+The same three loads on Laminar and here, with at least three runs each, on a real processor:
+
+1. An audio thread (a period of 2.7 ms) beside twice as many busy threads as there are cores: how
+   many periods are missed, and the longest wait.
+2. A program that wakes for a moment, as one does for a key, among busy shared ones: half of its
+   waits, the 99th of 100, and the longest.
+3. Busy threads with weights 1, 2 and 4: how near their parts come to that.
+
+If 2 or 3 is clearly worse than Laminar's, the shared class gets a small picker in the kernel, with
+the numbers for it. If not, the kernel stays as it is.
+
+## 9. How it is checked
+
+- **On a host:** the books against a second, plain count after random calls, with lost answers and
+  each trap failing once. Admission against a simulation of the core, count by count, with the kernel's
+  rules: what was admitted is never late, for all small cases and random larger ones (with stage 2,
+  since stage 1 admits no promise).
+- **On a boot:** a thread gets no more than its budget; `End` takes time from one that runs; the
+  scheduler stops, and the others run on; more is asked for than there is, and refused; and in
+  stage 2 a deadline thread among busy ones is never late, by the counter.
+- Planted faults for each, with an unchanged copy that must pass.
+
+## 10. Order
+
+1. The books, the classes and admission as a library with its tests.
+2. The program, its start by the root task, and cells that get their time from it.
+3. Stage 2, when the kernel has priorities.
+4. The measurements of §8.
+
+Not in here: moving threads between cores by load, the energy budget across processor and GPU,
+and Moderamen's modes. They set the same words later.
+
+## 11. The review
+
+2026-12-27, on ed07a811f. Two Medium, both taken in, and the order of building stands.
+
+| finding or question | answer | taken |
+|---|---|---|
+| C-SC-1, Medium: a deadline was counted from the start of the kernel's period | from the moment the thread is ready to the moment it is done | §6, §7 |
+| C-SC-2, Medium: no change of level by a lend leaves a deadline thread waiting at a passive server | the server's level is at least that of its highest client | §4 |
+| the seam of two periods | one budget more for each higher thread is enough | §6 |
+| weight by the length of a slice | works for busy threads, and costs everybody on the core waiting time | §3 |
+| S1, the scheduler owns every context | yes: the books must be the truth. Each asker has a most | §4 |
+| S2, the root task keeps `SchedControl` | yes, as a type that can only start the scheduler again | §4 |
+| S3, stage 1 on its own | yes: all of it is needed in stage 2. `Ask` says that there is no promise | §2, §5 |
+
+## 12. Step 1 as built: the books
+
+`columen/cells/scheduler`, a library with no unsafe code. `handle` takes a request and says what to
+answer; there is no program yet. What was decided on the way:
+
+- **The badge says it all.** Bits 0 to 2 are the classes an asker may ask for, bits 8 to 15 how many
+  times it has at most, bits 16 to 23 its most parts of any one core, the upper half its number. This
+  rests on two things the kernel does. It refuses a second badge on a capability that has one
+  (`NotBadgeable`, `core/src/kernel.rs`; tried on a boot as `no-second-badge`), so an asker cannot raise its
+  own numbers. And a copy keeps the badge, so whoever is given a copy of an asker's way shares that
+  asker's books and its most. So
+  the scheduler keeps no list of askers, and whoever hands out the way decides. Two badges are two
+  askers, also with the same number.
+- **What was given back is not free at once.** The kernel fills a budget whenever its words change.
+  An asker that toggled between two budgets, or ended its time and asked again, would have a whole one
+  each time, and with it the core. So what a time had stays taken, from the core and from its asker,
+  until its period has gone by: after `End`, and after `Change`, when old and new both count and a
+  second `Change` is told `Limit`. **The cost:** on a full core a time cannot be made smaller in place.
+  If the kernel took what was used of the old budget off the new one, that would go; it was told.
+- **`Change`, both ways.** Since old and new both count from before the kernel is told, the order of
+  §5 is one order. If the kernel fails, which of the two is out is not known: both stay counted and the
+  time can only be ended.
+- **`End`** takes the time out first, so that a thread on it stops at once, then every copy, then the
+  context from whatever thread still has it: bound, lent or as a reserve. Without the last, the next
+  one to get the context could not bind it. Only then is it nobody's. A holder cannot stop this by
+  lending the context to a server that never answers: the kernel ends the first lender's call
+  (`Cancelled`) and the context is back within the same `Unbind` (`recall`, `core/src/lend.rs`; the
+  loader's boot check does this 16 times). Were the kernel ever to say otherwise, each `End` would
+  still be bounded and answer that something is left, and the parts would stay taken in `State`.
+- **Bounds for every word:** a least budget, a longest period for deadlines and a longest slice for each
+  other class, given at the start. Without a longest period, 75 of 100 parts could be seven seconds in ten.
+- **The reserves of servers** are a number for each core that the scheduler is given at its start. The
+  deadlines get 75 parts or what those leave, whichever is less. Two eighths are 26 parts, rounded up,
+  so 74 are left.
+- **Any core:** for a deadline the one with the most room, for the others the one with the fewest of
+  their class.
+- **`Limit` is another answer than `Refused`:** it may fit later. Neither changes anything.
+- An asker learns from `State` and `Limit` how much of a core others have. That is accepted: whoever
+  shares a core can measure it.
+
+Tests: eleven, on a host. The random one makes 36,000 calls with a clock that moves, traps that fail and revokes that are
+cut short, and counts from what the kernel was told, not from the books, what is out and was within
+its last period: never more than the core's or the asker's most, and never more than the books say. 39
+planted faults, all found, and the unchanged copy passes; one of them (a context that is still bound) was
+found only after a test was added for it, and another (a word too many in `Change`) likewise.
+
+## 13. Step 2 as built: it runs
+
+The scheduler is a cell, started by the root task after the memory manager and the loader. It is
+passive on a reserve of a 32nd of a core, and makes its 64 contexts when it starts.
+
+- **What it is told.** The start record has three new entries: `Control` (the `SchedControl`, with the
+  counts of the time counter in a second), `Cores` (how many), and `Spoken` (for a core: the parts out
+  already). The root task works out the last from the three servers' reserves: 13, 13 and 4 parts
+  of its own core, so 70 are left there and 75 on every other. A core that does not run is all out,
+  and nothing is given on it.
+- **The bounds,** from that rate: no budget under 20 microseconds, no period of a deadline over 100
+  milliseconds, slices of 10 milliseconds at most, or 2 in the background. Guesses, for §8 to correct.
+- **`SchedControl` leaves the root task's hands.** `start_scheduler` moves it into `Scheduler`, in a
+  field nobody else can name (its type is not copied, and is the root task's from the start), and the one thing that can be done with it is `Scheduler::again`. The
+  root task can then give no time itself (`NoRights`) and so makes no more cells of its own: they come
+  from the loader, on time from the scheduler.
+- **When it stops,** what it gave goes on being used, with nobody to change it. **When it is started again,
+  every time it gave is gone,** because the contexts were made from its memory. The ways to it stay
+  good, since the endpoint is the root task's. **A cell cannot ask for itself then, because it stands still:**
+  its context is gone, and its thread with it from every queue. Whoever started it gets a new time
+  and gives it to the cell with the loader's `Retime` (the reviewer's C-SC-4, Medium). Until that is
+  done for a cell, it does not run; the root task, the memory manager and the loader go on, on reserves
+  that are not the scheduler's. Nobody does it by itself yet: that is the supervisor's. To keep the times over a
+  restart, the contexts and the books would have to live outside the cell. That is not built, and
+  is a question for when there is a supervisor.
+- **The client** (`client.rs`) says `NoTime` for an answer whose context did not arrive, which is ended
+  like any other.
+
+Boot checks, fourteen, on the software machine with three cores: it starts, and has room; its state is what the
+reserves leave; a time is given, 46 parts where 45 are free are not, and neither is a number twice;
+a cell the loader starts runs on it; with 25 parts it gets 26 to 28 of 100 (measured from outside,
+which counts the kernel's own work with it), changed to 40 it gets 41, and none after `End`; the parts are free
+again; a cell with a time on any core runs on another, where there is most room; what was given goes
+on while the scheduler is stopped, and is gone when it has started again; the cell then stands still, and runs
+on with the same part of the core once it has another time by `Retime`. No number here is a timing of
+a product: §8 is that.
+
+Eight planted faults, each found by these checks: what is spoken for ignored, a clock that stands still, a copy
+that cannot be bound, an answer without its context, bounds from a wrong rate, a restart over what is left
+of the last run, a root task that keeps its right, and one core only.
+
+Not in yet: promises (stage 2), and the measurements.

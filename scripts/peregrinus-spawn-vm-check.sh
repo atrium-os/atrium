@@ -7,10 +7,11 @@
 # against the jail's process and memory limits, which this check runs into on
 # purpose.
 #
-#   ARCH=amd64 WINSPAWN=<winspawn.exe> WINRAWSYS=<winrawsys.exe> WINHOMEAS=<winhomeas.exe> HOSPES_TRAP_KO=<hospes_trap.ko> \
+#   ARCH=amd64 WINSPAWN=<winspawn.exe> WINRAWSYS=<winrawsys.exe> WINHOMEAS=<winhomeas.exe> WINSOCK=<winsock.exe> WINFETCH=<winfetch.exe> \
+#       HOSPES_TRAP_KO=<hospes_trap.ko> \
 #       sh scripts/peregrinus-spawn-vm-check.sh [out-dir]
 #
-# WINSPAWN, WINRAWSYS and WINHOMEAS are Vaahana's test programs (tests/windows/build.sh).
+# WINSPAWN, WINRAWSYS, WINHOMEAS, WINSOCK and WINFETCH are Vaahana's test programs (tests/windows/build.sh).
 #
 # Needs the guest of scripts/peregrinus-window-vm-check.sh (which should pass
 # first): amd64, kernel.atrium with systrap(2) and resource limits on
@@ -20,10 +21,10 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 22
+gate_begin peregrinus-spawn 28
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
-: "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
+: "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${WINSOCK:?winsock.exe}" "${WINFETCH:?winfetch.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
 has() { printf '%s\n' "$1" | grep -c -- "$2"; }
 T=x86_64-unknown-freebsd
@@ -32,7 +33,12 @@ P=/var/tmp/pgsp
 # A new set of app ids each run: an app's data cannot simply be removed for a rerun
 # (peregrinus-7zfm-vm-check.sh says why).
 IDP=org.atrium.peregrinus.sp$(date +%s)
-# name:memory limit in MiB (- = the plain windows class):fixed arguments of winspawn.exe
+# A web server on the host, outside the guest: its loopback is what the guest reaches at the
+# test network's gateway address. FETCH_NAME is any public name; it is only looked up.
+FETCH_PORT="${FETCH_PORT:-18431}"; FETCH_GW="${FETCH_GW:-10.0.2.2}"; FETCH_NAME="${FETCH_NAME:-pypi.org}"
+GUEST_IP=$(got "ifconfig vtnet0 inet | awk '/inet /{print \$2; exit}'")
+REACH="lookup=$FETCH_NAME get=$FETCH_GW:$FETCH_PORT/body.bin try=$GUEST_IP:22"
+# name:memory limit in MiB (- = the plain windows class; +loopback = with that network capability):fixed arguments of winspawn.exe
 APPS="raw:512:run winrawsys.exe
 line:512:run winspawn.exe echo a|b x
 home:512:run winhomeas.exe
@@ -43,13 +49,20 @@ leave:512:leave 2000
 hog:256:hog 1024
 heap:256:heap 1024
 big:8192:echo
+net:512+loopback:run winsock.exe
+netfull:512+full:run winsock.exe
+nonet:512:run winsock.exe
+outfull:512+full:run winfetch.exe $REACH
+outloop:512+loopback:run winfetch.exe $REACH
 plain:-:run winspawn.exe sleep 10"
 
 [ "$(got 'test -f /etc/atrium-disposable-guest && echo yes')" = yes ] \
     || gate_abort "the guest is not marked disposable (/etc/atrium-disposable-guest): this gate changes its trust list"
 [ "$(got 'sysctl -n kern.racct.enable')" = 1 ] || gate_abort "the guest booted without kern.racct.enable=1: no limit can be enforced"
 # Whatever happens below, the throwaway key leaves the guest's trust list.
-trap 'got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pw userdel pgperson -r; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_sp | cut -d\" \" -f1); do pkill -9 -j \$j; done" >/dev/null 2>&1' EXIT
+cleanup_guest() { got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pw userdel pgperson -r; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_sp | cut -d\" \" -f1); do pkill -9 -j \$j; done" >/dev/null 2>&1; }
+trap cleanup_guest EXIT
+atleast1() { [ "$1" -ge 1 ] && echo 1 || echo 0; }
 
 set -- env   # dash passes no arguments to a sourced file
 . "$ROOT/scripts/cloud-vm.sh" >/dev/null 2>&1
@@ -91,11 +104,12 @@ int main(int c, char **v) {
 EOF
 "$CC_x86_64_unknown_freebsd" --target=$T --sysroot="$SYSROOT" -fuse-ld=lld -static -O1 -o "$S/shmprobe" "$W/shmprobe.c" \
     >"$W/build.log" 2>&1 || gate_abort "the shared memory probe did not build ($W/build.log)"
-cp "$WINSPAWN" "$S/win/winspawn.exe"; cp "$WINRAWSYS" "$S/win/winrawsys.exe"; cp "$WINHOMEAS" "$S/win/winhomeas.exe"
+cp "$WINSPAWN" "$S/win/winspawn.exe"; cp "$WINRAWSYS" "$S/win/winrawsys.exe"; cp "$WINHOMEAS" "$S/win/winhomeas.exe"; cp "$WINSOCK" "$S/win/winsock.exe"; cp "$WINFETCH" "$S/win/winfetch.exe"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
 # One line per app for the guest: id suffix, pack options.
 printf '%s\n' "$APPS" | while IFS=: read -r name mem args; do
-    opts=; [ "$mem" = - ] || opts="--start-programs $mem"
+    net=; case "$mem" in *+*) net="--network ${mem#*+}"; mem="${mem%%+*}";; esac
+    opts=$net; [ "$mem" = - ] || opts="$opts --start-programs $mem"
     for a in $args; do opts="$opts --arg $(printf '%s' "$a" | tr '|' ' ' | sed "s/.*/'&'/")"; done
     printf '%s %s\n' "$name" "$opts"
 done > "$S/apps.txt"
@@ -153,8 +167,8 @@ install() {
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$IDP$1\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$IDP$1\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/install.log"
 }
-for n in raw line home sleep wait many leave hog heap big plain; do install $n; done
-check "all eleven installed by the package daemon" 11 "$(grep -c '"answer":"done"' "$W/install.log")"
+for n in raw line home sleep wait many leave hog heap big net netfull nonet outfull outloop plain; do install $n; done
+check "all sixteen installed by the package daemon" 16 "$(grep -c '"answer":"done"' "$W/install.log")"
 M=$(got "cat $P/app-raw/atrium.toml"); MP=$(got "cat $P/app-plain/atrium.toml")
 check "the manifest asks for the windows-spawn class with a memory limit; the plain one for windows with none" "1 1 1 0" \
     "$(has "$M" '^syscalls = "windows-spawn"') $(has "$M" '^memory = "512M"') $(has "$MP" '^syscalls = "windows"$') $(has "$MP" 'resources')"
@@ -176,7 +190,7 @@ R=$(got "mv /etc/atrium/developer-mode /etc/atrium/developer-mode.pgsp 2>/dev/nu
   mv /etc/atrium/developer-mode.pgsp /etc/atrium/developer-mode 2>/dev/null; id -u pgperson | sed 's/^/uid=/'")
 check "a person who is not root cannot skip the question with --no-prompt: refused by the daemon, nothing runs" "1 1 0 0 0" \
     "$(has "$R" '^uid=1977$') $(has "$R" 'no-prompt needs developer mode') $(has "$R" '^rc=0$') $(has "$R" 'rawsys') $(has "$R" 'spawn:')"
-for n in raw line home sleep wait many leave hog heap big plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
+for n in raw line home sleep wait many leave hog heap big net netfull nonet outfull outloop plain; do got "portcullis policy grant $IDP$n" >> "$W/install.log"; done
 
 R=$(launch raw)
 check "a started program runs, and its own system call instruction is trapped there too" "1 1 1 1" \
@@ -288,6 +302,25 @@ check "a manifest that asks for more memory than the policy allows the class is 
     "$(has "$R" '^rc=0$') $(has "$R" '^line:') $(has "$R" '4096 MiB')"
 printf '%s\n' "$R" | grep -v '^rc=' | grep . | head -1 | cut -c1-160 | sed 's/^/    /'
 
+# The network comes with the app's network grant, not with the class it names: portcullisd
+# gives a Windows class's -networked variant when the manifest has a network capability, and
+# jaild gives that only to a jail with a network (peregrinus.md §10.16). Vaahana's Windows
+# Sockets test (TCP and UDP over the jail's own loopback, name lookups, select, events) is
+# the program; it prints "all ok" and exits with its number of failures.
+R=$(launch net 180); MN=$(got "cat $P/app-net/atrium.toml")
+echo "    sockets test with the loopback grant: $(printf '%s\n' "$R" | grep -c '^ok ') ok, $(printf '%s\n' "$R" | grep -c '^FAIL') failed; $(printf '%s\n' "$R" | grep '^spawn: child exit')"
+check "a Windows app granted the loopback network passes the sockets test" "1 1 1 1 1" \
+    "$(has "$MN" '^syscalls = "windows-spawn"$') $(has "$MN" '^network = "loopback"$') $(has "$R" '^all ok$') $(has "$R" '^spawn: child exit 0$') $(has "$R" '^rc=0$')"
+
+# The same with network = "full": a routed jail (its own stack, an address, pf between it and
+# the host). The program still talks to itself over loopback; what this adds is that the
+# jail's network is set up under the Windows variant's filter, which has the sockets part of
+# `networked` and none of its process or module calls.
+R=$(launch netfull 180)
+echo "    sockets test with the full grant: $(printf '%s\n' "$R" | grep -c '^ok ') ok, $(printf '%s\n' "$R" | grep -c '^FAIL') failed; $(printf '%s\n' "$R" | grep '^spawn: child exit'); $(got "grep -c 'netfull' /var/log/atrium/jaild.log") jaild log lines"
+check "a Windows app granted the full network runs in a routed jail and passes the sockets test" "1 1 1" \
+    "$(has "$R" '^all ok$') $(has "$R" '^spawn: child exit 0$') $(has "$R" '^rc=0$')"
+
 D=$(got "dmesg | grep 'sysfil:.*denied'")
 check "none of the launches so far had a call refused by the filter" 0 "$(printf '%s' "$D" | grep -c denied)"
 printf '%s\n' "$D" | grep . | sort | uniq -c | head -5 | sed 's/^/    /'
@@ -298,7 +331,38 @@ R=$(launch plain)
 D=$(got "dmesg | grep 'sysfil:.*denied'")
 check "in the plain windows class the same CreateProcess fails, and the kernel logs the refused fork" "1 0 1" \
     "$(has "$R" '^spawn: could not start') $(has "$R" 'child exit') $([ "$(printf '%s' "$D" | grep -c 'fork')" -gt 0 ] && echo 1 || echo 0)"
+
+# The control: the same sockets program without the grant has no socket to open.
+got 'dmesg -c' >/dev/null
+R=$(launch nonet 180)
+D=$(got "dmesg | grep 'sysfil:.*denied'")
+echo "    sockets test without the grant: $(printf '%s\n' "$R" | grep -c '^ok ') ok, $(printf '%s\n' "$R" | grep -c '^FAIL') failed; $(printf '%s\n' "$R" | grep '^spawn: child exit')"
+check "without a network grant the same program gets no socket, and the kernel logs the refusal" "0 0 1 1" \
+    "$(has "$R" '^all ok$') $(has "$R" '^spawn: child exit 0$') $(has "$R" '^spawn: child exit') $([ "$(printf '%s' "$D" | grep -c denied)" -gt 0 ] && echo 1 || echo 0)"
 printf '%s\n' "$D" | grep . | sort | uniq -c | head -3 | sed 's/^/    /'
+
+# Outside the machine: the same program and steps with the full network and with loopback only.
+# The body is fresh random bytes, so its sum can only come from this server on this run.
+mkdir -p "$W/web"; head -c 300000 /dev/urandom > "$W/web/body.bin"
+SUM=$(python3 -I -c 'import sys
+h = 2166136261
+for b in open(sys.argv[1], "rb").read(): h = ((h ^ b) * 16777619) & 0xffffffff
+print("%x" % h)' "$W/web/body.bin")
+python3 -I -m http.server "$FETCH_PORT" --bind 127.0.0.1 --directory "$W/web" >"$W/web.log" 2>&1 & WEB=$!
+trap 'kill $WEB 2>/dev/null; cleanup_guest' EXIT
+sleep 1
+check "controls: the guest itself reaches the server outside and its own sshd" "1 1" \
+    "$(got "fetch -qo - http://$FETCH_GW:$FETCH_PORT/body.bin | wc -c" | grep -c '300000') $(got "nc -z -w 3 $GUEST_IP 22 && echo open" | grep -c open)"
+N0=$(grep -c 'GET /body.bin' "$W/web.log")
+R=$(launch outfull 180); N1=$(grep -c 'GET /body.bin' "$W/web.log")
+printf '%s\n' "$R" | grep -E '^(lookup|address|get|try)' | sed 's/^/    full: /'
+check "with the full network a Windows app looks a name up and downloads from outside the machine, but cannot reach the machine it runs on" "1 1 1 1 1 1" \
+    "$(has "$R" "^lookup $FETCH_NAME ok$") $(atleast1 "$(has "$R" '^address ')") $(has "$R" "^get 200 300000 $SUM$") $(has "$R" "^try $GUEST_IP:22 silent$") $(has "$R" '^spawn: child exit 0$') $((N1 - N0))"
+R=$(launch outloop 180); N2=$(grep -c 'GET /body.bin' "$W/web.log")
+printf '%s\n' "$R" | grep -E '^(lookup|address|get|try)' | sed 's/^/    loopback: /'
+check "with loopback only the same steps reach nothing, and the server sees no request" "0 0 1 1 0" \
+    "$(has "$R" "^lookup $FETCH_NAME ok$") $(has "$R" '^get 200') $(has "$R" "^try $GUEST_IP:22 error 10051$") $(has "$R" '^spawn: child exit 2$') $((N2 - N1))"
+kill $WEB 2>/dev/null
 
 check "the throwaway key is out of the guest's trust list" 0 "$(got 'rm -f /etc/atrium/publishers/peregrinus-gate.pem; ls /etc/atrium/publishers | grep -c peregrinus-gate')"
 gate_end
