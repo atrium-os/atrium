@@ -40,6 +40,12 @@
 /* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
 #define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
 #define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
+/*
+ * Virtual graphics queues (rdna2_fe.c), numbered after the hardware's slots:
+ * more than there are client VMIDs is no use.
+ */
+#define RDNA2_VQ_N		16
+#define RDNA2_HQ_ALL		(RDNA2_HQ_SLOTS + RDNA2_VQ_N)
 
 #define RDNA2_IP_NBASE	8
 /* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
@@ -156,7 +162,7 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
-	struct rdna2_hq		*hq_live[RDNA2_HQ_SLOTS];
+	struct rdna2_hq		*hq_live[RDNA2_HQ_ALL];
 	/*
 	 * The graphics side (rdna2_hq.c): the ME runs (me_on), the KIQ that
 	 * maps its queue, the clear-state page RLC_CSIB names (kept until
@@ -171,11 +177,12 @@ struct rdna2_softc {
 	/*
 	 * Sharing (kenv hw.atrium_rdna2.gfx_share at attach only, read-only
 	 * sysctl gfx_share; off by default, untested): client graphics queues are virtual queues on one kernel
-	 * ring, gq_ring, made for the first and stopped after the last
-	 * (gq_users); gq_making while it is made. hq_mtx.
+	 * ring, gq_ring, made for the first client and kept until detach;
+	 * gq_making while it is made. gq_vslots: the virtual queues' slots in
+	 * use, bit 0 slot RDNA2_HQ_SLOTS. hq_mtx.
 	 */
 	bool			gq_share;
-	u_int			gq_gen;	/* shared rings given up so far; hq_mtx */
+	uint32_t		gq_vslots;
 	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
@@ -245,8 +252,6 @@ struct rdna2_softc {
 	u_int			excl_n;
 	bool			gq_making;
 	struct rdna2_hq		*gq_ring;
-	u_int			gq_users;
-	LIST_HEAD(, rdna2_hq)	gq_vqs;	/* its virtual queues; hq_mtx */
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -254,7 +259,7 @@ struct rdna2_softc {
 	 * in the slot's GART window on its first use and kept until detach,
 	 * so the window never points at freed memory (rdna2_hq.c).
 	 */
-	void			*hq_page[RDNA2_HQ_SLOTS][4];
+	void			*hq_page[RDNA2_HQ_ALL][4];
 	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
 	bool			fe_on;
 	struct cdev		*fe_cdev;
@@ -631,12 +636,10 @@ struct rdna2_hq {
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
 	/*
 	 * A client's virtual graphics queue (sc->gq_share): the kernel ring
-	 * its work runs on, else NULL. Its seq is the ring fence of its newest
-	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
+	 * its work runs on, else NULL. Its fence page, numbers and dead ranges
+	 * are its own, as a hardware queue's are; it has no ring page or HQD.
 	 */
 	struct rdna2_hq	*ring;
-	u_int		ring_gen;	/* sc->gq_gen when it joined the ring */
-	LIST_ENTRY(rdna2_hq) vq_link;	/* sc->gq_vqs, while live */
 	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
 	uint64_t	owner;
 	bool		held;
@@ -661,9 +664,7 @@ struct rdna2_hq {
 	 * Submissions not finished when another queue's stop or reset killed
 	 * the waves of their VMID: their fences still land, and then they read
 	 * failed, never done. Not before: until its fence lands the GPU may
-	 * still run one, and its memory must stay. A virtual queue keeps its
-	 * own, never on the ring: a range may span other clients' numbers. One
-	 * range a kill, given up once older than the job asked about; past
+	 * still run one, and its memory must stay. One range a kill, given up once older than the job asked about; past
 	 * RDNA2_HQ_DEAD_N of them the two oldest merge, which can only fail
 	 * this queue's landed work the front end has not retired. hq_mtx.
 	 */
@@ -686,14 +687,14 @@ struct rdna2_hq {
 	 * Stopped: the last fence that landed by itself. The queue's state is
 	 * read from here and its own dead range, not from the hardware queue:
 	 * a wave kill at the stop can push the fence past work that never
-	 * finished, and the shared ring may be gone. hq_mtx.
+	 * finished. hq_mtx.
 	 */
 	bool		ended;
 	uint32_t	end_fence;
 };
 uint32_t rdna2_hq_landed(const struct rdna2_hq *q);
-void	rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw,
-	    uint32_t fence);
+void	rdna2_hq_end(struct rdna2_hq *q, uint32_t fence);
+int	rdna2_vq_page(struct rdna2_softc *sc, struct rdna2_hq *q, u_int slot);
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t lo, uint32_t hi);

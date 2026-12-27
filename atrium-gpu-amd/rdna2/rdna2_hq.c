@@ -144,16 +144,12 @@ hq_kill_mark(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
 		return;
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		q = sc->hq_live[i];
-		/* The shared ring (own) is no one VM's: its clients follow. */
+		/* The shared ring (own) is no one VM's; its clients are here too. */
 		if (q != NULL && q != self && q->own == NULL && q->vmid == vmid)
 			hq_range_add(&q->nkilled, q->killed,
 			    rdna2_hq_landed(q) + 1, q->seq + ((sc->turn_test &
 			    RDNA2_TURN_TEST_MARK) != 0 ? q->nwait : 0));
 	}
-	LIST_FOREACH(q, &sc->gq_vqs, vq_link)
-		if (q->vmid == vmid)
-			hq_range_add(&q->nkilled, q->killed,
-			    rdna2_hq_landed(q->ring) + 1, q->seq);
 }
 
 /*
@@ -305,7 +301,7 @@ static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *);
 static void	gq_report(struct rdna2_softc *, struct rdna2_hq *, const char *);
 static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *);
 static void	hq_put(struct rdna2_softc *, struct rdna2_hq *, const uint32_t *,
-		    u_int);
+		    u_int, struct rdna2_hq *);
 
 /* The MEC runs (gfx_v10_0_cp_compute_enable) once a queue exists. */
 void
@@ -611,6 +607,40 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 }
 
 /*
+ * A virtual graphics queue's fence page, for slot RDNA2_HQ_SLOTS or later: made
+ * once and mapped until detach, as hq_create's. The caller owns the slot, and
+ * nothing the ring still runs writes its fence: a queue leaves its slot only
+ * once its work landed, and with a GPU reset owed no new queue is made.
+ */
+int
+rdna2_vq_page(struct rdna2_softc *sc, struct rdna2_hq *q, u_int slot)
+{
+	void **pg;
+	int err;
+
+	KASSERT(slot >= RDNA2_HQ_SLOTS && slot < RDNA2_HQ_ALL,
+	    ("rdna2: virtual queue slot %u", slot));
+	pg = &sc->hq_page[slot][HQ_WB];
+	q->slot = slot;
+	if (*pg == NULL) {
+		*pg = contigmalloc(PAGE_SIZE, M_DEVBUF, M_WAITOK | M_ZERO, 0,
+		    ~(vm_paddr_t)0, PAGE_SIZE, 0);
+		if ((err = rdna2_gart_map(sc, hq_gart(q, HQ_WB),
+		    vtophys(*pg))) != 0) {
+			contigfree(*pg, PAGE_SIZE, M_DEVBUF);
+			*pg = NULL;
+			return (err);
+		}
+	} else
+		memset(*pg, 0, PAGE_SIZE);
+	/* Every time, as hq_create: the flush for a new page may have failed. */
+	if ((err = rdna2_gart_flush(sc)) != 0)
+		return (err);
+	q->page[HQ_WB] = *pg;
+	return (0);
+}
+
+/*
  * MEC1's queues a pipe, by GC version: no register is known to say it. 0: not
  * in the table, and no queue is made.
  */
@@ -731,7 +761,8 @@ rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
  * ENOSPC when the ring has no room (the caller waits on an earlier fence).
  */
 /* Every submission in flight on a ring has a slot of q->own (n >= 1). */
-CTASSERT(HQ_RING_DW / 9 < RDNA2_HQ_OWN);
+#define HQ_FENCE_DW	8		/* hq_fence_pkt */
+CTASSERT(HQ_RING_DW / (HQ_FENCE_DW + 1) < RDNA2_HQ_OWN);
 
 int
 rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -742,8 +773,8 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 
 /*
  * The same, on the shared graphics ring for its virtual queue `vq`: under the
- * lock that numbers it, the submission is recorded as vq's owner's and as
- * vq's newest (so a wave kill's marks, hq_kill_mark, can't miss it).
+ * lock that numbers it on both, the submission is recorded as vq's owner's.
+ * *seq is vq's number (a wave kill's marks, hq_kill_mark, can't miss it).
  */
 int
 rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -773,12 +804,13 @@ rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 		return (EIO);	/* stopped, or lost to a GPU reset */
 	wb = hq_wb(q);
 	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
-	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW)
+	if (n > HQ_RING_DW / 2 ||
+	    used + n + (vq != NULL ? 2 : 1) * HQ_FENCE_DW >= HQ_RING_DW)
 		return (ENOSPC);
 	if (n == 0)
 		return (EINVAL);
-	hq_put(sc, q, dw, n);
-	*seq = q->seq;
+	hq_put(sc, q, dw, n, vq);
+	*seq = vq != NULL ? vq->seq : q->seq;
 	if (q->own != NULL) {
 		struct rdna2_hq_own *o = &q->own[q->seq % RDNA2_HQ_OWN];
 
@@ -786,8 +818,6 @@ rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 		o->blame = vq != NULL ? vq->blame : 0;
 		o->uid = vq != NULL ? vq->blame_uid : RDNA2_NO_UID;
 	}
-	if (vq != NULL)
-		vq->seq = q->seq;
 	return (0);
 }
 
@@ -822,31 +852,50 @@ rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n)
 	return (true);
 }
 
-/* Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. */
+/*
+ * The end-of-pipe write of `q`'s fence `seq`, caches written back first;
+ * `irq`: with an interrupt once it is in memory.
+ */
+static void
+hq_fence_pkt(uint32_t *f, const struct rdna2_hq *q, uint32_t seq, bool irq)
+{
+	uint64_t fence = hq_gart(q, HQ_WB) + WB_FENCE;
+
+	f[0] = PACKET3(PACKET3_RELEASE_MEM, 6);
+	f[1] = RELEASE_MEM_GCR | CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
+	f[2] = RELEASE_MEM_DATA32 | (irq ? RELEASE_MEM_INT_CONFIRM : 0);
+	f[3] = (uint32_t)fence;
+	f[4] = (uint32_t)(fence >> 32);
+	f[5] = seq;
+	f[6] = 0;
+	f[7] = 0;
+}
+
+/*
+ * Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. For a
+ * virtual queue `vq` its own fence goes first, with no interrupt: whoever sees
+ * the ring's sees the queue's.
+ */
 static void
 hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
-    u_int n)
+    u_int n, struct rdna2_hq *vq)
 {
 	uint32_t *ring = q->page[HQ_RING];
-	uint64_t fence = hq_gart(q, HQ_WB) + WB_FENCE;
-	uint32_t f[8];
-	u_int i;
+	uint32_t f[2 * HQ_FENCE_DW];
+	u_int i, nf = 0;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	for (i = 0; i < n; i++)
 		ring[(q->wptr + i) & (HQ_RING_DW - 1)] = dw[i];
-	q->seq++;
-	f[0] = PACKET3(PACKET3_RELEASE_MEM, 6);
-	f[1] = RELEASE_MEM_GCR | CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
-	f[2] = RELEASE_MEM_DATA32 | RELEASE_MEM_INT_CONFIRM;
-	f[3] = (uint32_t)fence;
-	f[4] = (uint32_t)(fence >> 32);
-	f[5] = q->seq;
-	f[6] = 0;
-	f[7] = 0;
-	for (i = 0; i < nitems(f); i++)
+	if (vq != NULL) {
+		hq_fence_pkt(f, vq, ++vq->seq, false);
+		nf = HQ_FENCE_DW;
+	}
+	hq_fence_pkt(f + nf, q, ++q->seq, true);
+	nf += HQ_FENCE_DW;
+	for (i = 0; i < nf; i++)
 		ring[(q->wptr + n + i) & (HQ_RING_DW - 1)] = f[i];
-	q->wptr += n + nitems(f);
+	q->wptr += n + nf;
 	hq_kick(sc, q);
 }
 
@@ -977,6 +1026,14 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;
+		if (q->ring != NULL) {
+			/* The ring's slot comes first: it took, or did not. */
+			if (!q->ring->live) {
+				sc->hq_live[i] = NULL;
+				q->live = false;
+			}
+			continue;
+		}
 		if (hq_program(sc, q) != 0) {
 			hq_mark_bad(sc, q, "would not take after the GPU reset", false);
 			sc->hq_live[i] = NULL;
@@ -1008,20 +1065,12 @@ rdna2_hq_landed(const struct rdna2_hq *q)
 }
 
 /*
- * `q` ran on `hw` (itself, or the shared graphics ring) and is stopped:
- * work up to `fence` landed, the rest did not, whatever hw's fence says
- * from now on. hq_mtx held.
+ * `q` is stopped: work up to `fence` landed, the rest did not, whatever its
+ * fence page says from now on. hq_mtx held.
  */
 void
-rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw, uint32_t fence)
+rdna2_hq_end(struct rdna2_hq *q, uint32_t fence)
 {
-	if (q != hw) {
-		q->lost = hw->lost;
-		q->lost_lo = hw->lost_lo;
-		q->lost_hi = hw->lost_hi;
-		q->ndead = hw->ndead;
-		memcpy(q->dead, hw->dead, sizeof(q->dead));
-	}
 	q->end_fence = fence;
 	q->ended = true;
 }
@@ -1160,6 +1209,18 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		} else {
 			hq_mark_bad(sc, q, "is stuck", true);
 			hq_lost(q, fence);
+			/*
+			 * The shared ring's clients lose what has not landed
+			 * by now. What the kill took of its own client is in
+			 * that queue's killed range already.
+			 */
+			for (i = 0; i < nitems(sc->hq_live); i++) {
+				struct rdna2_hq *vq = sc->hq_live[i];
+
+				if (vq != NULL && vq->ring == q &&
+				    rdna2_hq_busy(vq))
+					hq_lost(vq, rdna2_hq_landed(vq));
+			}
 			err = ETIMEDOUT;
 		}
 		mtx_unlock(&sc->hq_mtx);
@@ -1336,7 +1397,7 @@ out:
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
 	q->live = false;
-	rdna2_hq_end(q, q, killed ? fence : rdna2_hq_landed(q));
+	rdna2_hq_end(q, killed ? fence : rdna2_hq_landed(q));
 	mtx_unlock(&sc->hq_mtx);
 }
 
@@ -1526,7 +1587,7 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
 	if (used + n + 8 >= HQ_RING_DW)
 		return (ENOSPC);
-	hq_put(sc, k, dw, n);
+	hq_put(sc, k, dw, n, NULL);
 	for (us = 0; us < 100000; us += 10) {
 		if (rdna2_hq_done(k, k->seq))
 			return (0);
@@ -1586,7 +1647,7 @@ rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
 		mtx_unlock(&sc->hq_mtx);
 		return (ETIMEDOUT);	/* the KIQ is not moving */
 	}
-	hq_put(sc, k, p, nitems(p));
+	hq_put(sc, k, p, nitems(p), NULL);
 	seq = k->seq;
 	mtx_unlock(&sc->hq_mtx);
 	return (rdna2_hq_wait(sc, k, seq, 1000));

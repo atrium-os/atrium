@@ -55,7 +55,10 @@ turn_acct(const struct rdna2_hq *q)
 	return (1ull << 61 | q->owner >> 32);
 }
 
-/* The i'th live client queue, or NULL. */
+/*
+ * The i'th live client queue, or NULL: hardware queues, then virtual ones. The
+ * ring those run on is no owner's (not held).
+ */
 static struct rdna2_hq *
 turn_q(struct rdna2_softc *sc, u_int i)
 {
@@ -450,7 +453,7 @@ rdna2_turn_run(struct rdna2_softc *sc)
 	rdna2_gfx_get(sc);
 	mtx_lock(&sc->hq_mtx);
 	/* Each round writes or drops a job, or cleans for the next round's. */
-	for (n = 0; n < 2 * RDNA2_HQ_SLOTS * RDNA2_WAIT_N; n++) {
+	for (n = 0; n < 2 * RDNA2_HQ_ALL * RDNA2_WAIT_N; n++) {
 		if (turn_shut(sc))
 			break;
 		turn_look(sc, &v);

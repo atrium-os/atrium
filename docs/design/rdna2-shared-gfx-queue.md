@@ -623,6 +623,17 @@ So:
   turns) goes: nothing uses it, and it would double every test. Its two
   tests (`blame`, `ringfail`) move to turns.
 
+As built (branch `rdna2-vgq`, not compiled or run yet): a virtual queue has a
+slot after the hardware's in `hq_live[]` (`RDNA2_VQ_N`, 16), so kills, turns and
+the reset walk it like any queue. Three things wait for `gfx_share` to go: the
+`own[]` list, since without turns several clients' work is on the ring at once;
+`gq_making`, which only covers making the ring; and the refusal of `turns` with
+it. If the ring does not take after a GPU reset, its queues read as lost, and
+it is made again once the last of them is gone.
+Still to do before graphics clients are let into turns: a virtual queue's kill
+after a VM fault must unlatch that fault, as `rdna2_hq_reset` does for a queue
+with a ring of its own.
+
 **Kill, hang and close** act on the virtual queue: kill its VMID's waves, wait
 200 ms for its last written number, then a dead range on the queue. If the
 ring does not get there, `hq_mark_bad` charges the holder of the turn, which
