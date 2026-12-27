@@ -58,6 +58,11 @@
 #            stack that runs over, the first again before the kernel
 #            has tables of its own. Each must stop and say where.
 #
+# COLUMEN_ROOT_PROGRAM=<path to an ELF file> in the environment puts
+# that program in as the first one in place of this tree's (it must
+# hold no call instruction: calls go through the trap page), and the
+# loader is then named columen-boot[-KIND]-own.efi.
+#
 # Not part of the regular Atrium build. Needs the Rust targets
 # x86_64-unknown-none and x86_64-unknown-uefi for the toolchain the
 # tree pins in rust-toolchain.toml (rustup target add --toolchain ...).
@@ -123,11 +128,19 @@ case "$NAME" in
     "") ROOT_FEATURES="" ;;
     *) ROOT_FEATURES="--features test" ;;
 esac
-# shellcheck disable=SC2086
-RUSTFLAGS="-D warnings -C relocation-model=static" \
-    cargo build --quiet --release --manifest-path "$MANIFEST" \
-    -p columen-image-root-x86_64 --target x86_64-unknown-none $ROOT_FEATURES >&2
-PROGRAM="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root"
+# COLUMEN_ROOT_PROGRAM names a first program built elsewhere (an ELF
+# file for x86_64-unknown-none): it is taken in place of this tree's,
+# and the loader with it inside gets a name of its own.
+OWN="${COLUMEN_ROOT_PROGRAM:-}"
+if [ -n "$OWN" ]; then
+    PROGRAM="$OWN"
+else
+    # shellcheck disable=SC2086
+    RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --manifest-path "$MANIFEST" \
+        -p columen-image-root-x86_64 --target x86_64-unknown-none $ROOT_FEATURES >&2
+    PROGRAM="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root"
+fi
 [ -f "$PROGRAM" ] || { echo "no first program at $PROGRAM" >&2; exit 1; }
 # A program makes its calls through the trap page and nowhere else:
 # only the test program has the instruction itself, twice, to show
@@ -137,6 +150,8 @@ case "$NAME" in
     "") want_calls=0 ;;
     *) want_calls=2 ;;
 esac
+# A program from elsewhere never has it, whatever the kernel.
+[ -z "$OWN" ] || want_calls=0
 if [ "$calls" != "$want_calls" ]; then
     echo "the first program at $PROGRAM has the call instruction $calls times, not $want_calls" >&2; exit 1
 fi
@@ -188,6 +203,10 @@ numbers() {
 }
 for file in "$KERNEL" "$PROGRAM"; do
     found=$(numbers "$file")
+    # A program from elsewhere may use a test image's traps or none.
+    if [ -n "$OWN" ] && [ -n "$NAME" ] && [ "$file" = "$PROGRAM" ]; then
+        continue
+    fi
     case "$NAME" in
         "") [ "$found" = 0 ] || { echo "$file has a test image's trap numbers and is no test image" >&2; exit 1; } ;;
         *) [ "$found" != 0 ] || { echo "$file is a test image without its trap numbers: the check for them reads nothing" >&2; exit 1; } ;;
@@ -265,7 +284,7 @@ fi
 INSIDE="$CARGO_TARGET_DIR/columen-kernel${NAME:+-$NAME}.inside"
 cp "$KERNEL" "$INSIDE"
 KERNEL="$INSIDE"
-PROGRAM_INSIDE="$CARGO_TARGET_DIR/columen-root${NAME:+-$NAME}.inside"
+PROGRAM_INSIDE="$CARGO_TARGET_DIR/columen-root${NAME:+-$NAME}${OWN:+-own}.inside"
 cp "$PROGRAM" "$PROGRAM_INSIDE"
 PROGRAM="$PROGRAM_INSIDE"
 # shellcheck disable=SC2086
@@ -294,5 +313,13 @@ if [ -n "$FEATURES" ]; then
     rm -f "$SMOKE"
     mv "$LOADER" "$SMOKE"
     LOADER="$SMOKE"
+fi
+if [ -n "$OWN" ]; then
+    # Under its own name too: never the file a boot disk gets, and
+    # never taken for the loader that holds this tree's program.
+    THEIRS="${LOADER%.efi}-own.efi"
+    rm -f "$THEIRS"
+    mv "$LOADER" "$THEIRS"
+    LOADER="$THEIRS"
 fi
 echo "$LOADER"
