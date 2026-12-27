@@ -35,7 +35,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 245; else gate_begin columen-smoke 239; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 249; else gate_begin columen-smoke 243; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -582,6 +582,20 @@ check "core 1 said it stops the machine, for a double fault" 1,1 \
 check "the fault was at the unmapped page below that core's stack, not the boot core's" 1,0 \
     "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec002[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0020[0-9a-f][0-9a-f][0-9a-f] '),$(has ' address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
 check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a started core.s stack that runs over')" = 1 ] && has 'TEST FAILED' || echo missing)"
+
+# The same on a stack an exception has for itself (owed from the
+# review of the stacks): this image raises the debug exception from
+# the kernel and has its entry run the stack over. That stack is the
+# highest of the boot core's four, and the page below it is not
+# mapped either; the double fault is taken on another of the four.
+OVERFLOW_OWN="$(sh "$ROOT/scripts/columen-image.sh" --smoke-overflow-own)" || gate_abort "the images did not build"
+boot "$OVERFLOW_OWN" "$LOG.overflow-own"
+check "an exception's own stack that runs over: the run ended through the exit port, stopped" 35 "$code"
+check "the kernel said it was a double fault" 1 \
+    "$(has '^columen: STOP kernel fault: vector 8 (double fault), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+check "the fault was at the unmapped page below the debug exception's stack, not the call stack's" 1,0 \
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec000[ef][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec000e[0-9a-f][0-9a-f][0-9a-f] '),$(has ' address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
+check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, an exception.s own stack that runs over')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
 
 # A time counter that falls out of step after the processors started
 # (review finding C-T-14): this image has the first started core set

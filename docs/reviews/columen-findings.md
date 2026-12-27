@@ -5706,7 +5706,20 @@ Review of 2de36fe (no High). Asked for and built:
     `--smoke-back` has a started core write its counter back by a
     hundredth of a second and the machine stops, said by that
     core (Vaahana honours the write from its PR 174 on, made for
-    this). Not reviewed.
+    this). Reviewed at 1cf9cc77 (2026-12-27): accepted; twice
+    the bound is the least that does not stop a healthy machine.
+    **C-T-17 (Low, the reviewer's; open, written down).** The
+    stop comes after the fact. A core whose counter steps
+    *forward* fires its own deadlines early and runs what they
+    wake, and nothing sees it until another core enters the
+    kernel after it; on a machine whose other cores sleep that
+    can be long. A core set back is harmless until it enters
+    (late deadlines) and seen when it does. The reviewer's cure
+    is an entry on some core every 10 ms or so while more than
+    one core runs, which bounds what escapes to that stretch. It
+    is not built: the kernel has no tick by an accepted decision
+    (kernel spec §8), so the cure is Shankar's to choose. The
+    hardware layer's spec says the stop is after the fact.
     Under KVM (three boots at 34c12a05, Vaahana aea4980, load
     under 1.5): the counter set back stopped the machine in all
     three, said by core 1. Two runs 239 of 239; the third missed
@@ -5724,12 +5737,25 @@ Review of 2de36fe (no High). Asked for and built:
     first run): in the main boot the host's clock ran 11 parts in
     a million against the unslewed one, steadily, no step.
     **The stack of a started core (owed Low from the review of
-    the stacks; built, not reviewed).** `--smoke-overflow-other`:
+    the stacks; built; reviewed at 1cf9cc77 and closed).** `--smoke-overflow-other`:
     the first started core runs its stack over. A double fault on
     that core's own stack for it, at an address in the page below
     that core's call stack (0xfffffffec0020...), not the boot
-    core's; core 1 says it stops the machine. Still owed: the
-    same on one of the stacks an interrupt switches to.
+    core's; core 1 says it stops the machine.
+    **The same on a stack an exception has for itself (owed from
+    the same review; built 2026-12-27, not reviewed).**
+    `--smoke-overflow-own`: the kernel raises the debug exception
+    from its own code (`INT1`, one more `unsafe` line in the
+    architecture crate, test builds only) and the entry runs the
+    stack over. The double fault names an address in the page
+    below the debug exception's stack (0xfffffffec000e...; that
+    stack is the highest of the four, so the page below it is the
+    one above the machine check's), and is taken on its own
+    stack. Shown for the debug exception's stack only, on the
+    boot core only: the three others have the same shape by the
+    same loop (`columen-kernel` `own.rs`), and a stack overrun
+    inside the double fault's own entry is a reset, which nothing
+    can say.
     The bound is in the ABI (`COUNTER_STEP_PART`).
     **The row that claimed what was not built (Low, the kernel's
     own slip, found by the reviewer's question; fixed).** The

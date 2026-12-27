@@ -65,6 +65,10 @@ smoke-left = ["smoke"]
 # below a started core's stack is not mapped either, and the double
 # fault is taken on that core's own stack for it.
 smoke-overflow-other = ["smoke"]
+# The kernel raises the debug exception and its entry runs the stack
+# over: the stack that exception has for itself ends at a page that is
+# not mapped, and the double fault is taken on another.
+smoke-overflow-own = ["smoke"]
 # The first started core sets its time counter back by a hundredth of
 # a second once it runs: the kernel sees a count below an earlier one
 # and the machine must stop (review finding C-T-14).

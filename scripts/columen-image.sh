@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-open | --smoke-once]
+# Usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-open | --smoke-once]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -29,6 +29,10 @@
 #   --smoke-overflow-other
 #            a smoke build whose first started core runs its stack
 #            over once it runs: a double fault on that core.
+#   --smoke-overflow-own
+#            a smoke build that raises the debug exception from the
+#            kernel and runs that exception's own stack over: a
+#            double fault, on another stack.
 #   --smoke-back
 #            a smoke build whose first started core sets its time
 #            counter back once it runs: the machine must stop.
@@ -66,7 +70,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-open | --smoke-once)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-open | --smoke-once)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -94,7 +98,7 @@ for arg in "$@"; do
             FEATURES="--features no-iommu"
             NAME="test-no-iommu"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-open | --smoke-once]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-open | --smoke-once]" >&2; exit 2 ;;
     esac
 done
 

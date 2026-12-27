@@ -1620,6 +1620,18 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
         let depth = sink(0);
         let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
     }
+    // A smoke image raises the debug exception from the kernel and
+    // has its entry run the stack over: the exception has a stack
+    // of its own, and that ends at a page that is not mapped too.
+    #[cfg(feature = "smoke-overflow-own")]
+    {
+        let _ = writeln!(
+            serial,
+            "columen: TEST next, an exception's own stack that runs over"
+        );
+        local.hw.cpu_mut().debug_trap();
+        let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
+    }
     first_program(local, &mut serial);
     idle(local, &mut serial)
 }
@@ -2316,7 +2328,11 @@ fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
 
 /// Calls itself until the stack is used up. A smoke image shows with
 /// it that below the stack is a page that is not mapped.
-#[cfg(any(feature = "smoke-overflow", feature = "smoke-overflow-other"))]
+#[cfg(any(
+    feature = "smoke-overflow",
+    feature = "smoke-overflow-other",
+    feature = "smoke-overflow-own"
+))]
 #[inline(never)]
 fn sink(depth: u64) -> u64 {
     let mut room = [depth; 64];
@@ -2337,6 +2353,10 @@ fn sink(depth: u64) -> u64 {
 // function runs.
 #[unsafe(no_mangle)]
 extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
+    #[cfg(feature = "smoke-overflow-own")]
+    if frame.vector == u64::from(vector::DEBUG) {
+        let _ = sink(0);
+    }
     // SAFETY: only the entry code calls this function (its name is
     // used nowhere else), and the value is dropped when it returns.
     let mut entered = unsafe { Entered::take() };
