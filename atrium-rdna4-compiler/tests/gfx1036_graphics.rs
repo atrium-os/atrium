@@ -18,6 +18,18 @@ fn attr(location: u32, format: u32, offset: u32, stride: u32) -> VertexAttribute
     VertexAttribute { location, binding: 0, format, offset, stride, per_instance: false, divisor: 1 }
 }
 
+/// Varyings (vertex stage) or colour targets (fragment stage).
+fn locations(g: &atrium_gir::Function) -> usize {
+    g.outputs.iter().filter(|o| matches!(o.kind, atrium_gir::OutputKind::Location(_))).count()
+}
+
+fn components(ty: &atrium_gir::Ty) -> usize {
+    match ty {
+        atrium_gir::Ty::V(_, n) => *n as usize,
+        _ => 1,
+    }
+}
+
 const R32G32B32_SFLOAT: u32 = 106;
 const R32G32_SFLOAT: u32 = 103;
 
@@ -27,7 +39,7 @@ fn ludus_shaders_compile_for_gfx1036() {
     let mut seen = 0;
     for (name, attrs) in [
         ("shadow.vert", vec![attr(0, R32G32B32_SFLOAT, 0, 12)]),
-        ("scene.vert", vec![attr(0, R32G32B32_SFLOAT, 0, 20), attr(1, R32G32_SFLOAT, 12, 20)]),
+        ("scene.vert", vec![attr(0, R32G32B32_SFLOAT, 0, 32), attr(1, R32G32_SFLOAT, 12, 32), attr(8, R32G32B32_SFLOAT, 20, 32)]),
         ("scene.frag", vec![]),
     ] {
         let Some(g) = gir(name) else { continue };
@@ -46,14 +58,18 @@ fn ludus_shaders_compile_for_gfx1036() {
         let exps = ops.iter().filter(|o| **o == "EXP").count();
         if name.ends_with(".vert") {
             // Primitive, position, then one parameter per varying.
-            let params = if name == "scene.vert" { 2 } else { 0 };
+            let params = locations(&g);
+            assert_eq!(params > 0, name == "scene.vert", "{name}: varyings");
             assert_eq!(exps, 2 + params, "{name}: exports");
             assert!(ops.contains(&"S_SENDMSG"), "{name}: no GS_ALLOC_REQ");
         } else {
-            // Two colour targets, five input components interpolated in two steps.
-            assert_eq!(exps, 2, "{name}: exports");
-            assert_eq!(ops.iter().filter(|o| **o == "V_INTERP_P1_F32").count(), 5, "{name}: P1");
-            assert_eq!(ops.iter().filter(|o| **o == "V_INTERP_P2_F32").count(), 5, "{name}: P2");
+            // One export a colour target; every smooth input component is
+            // interpolated in two steps.
+            let lanes: usize = g.inputs.iter().filter(|i| i.interp == atrium_gir::Interp::Smooth).map(|i| components(&i.ty)).sum();
+            assert!(lanes > 0 && locations(&g) > 0, "{name}: {lanes} smooth components");
+            assert_eq!(exps, locations(&g), "{name}: exports");
+            assert_eq!(ops.iter().filter(|o| **o == "V_INTERP_P1_F32").count(), lanes, "{name}: P1");
+            assert_eq!(ops.iter().filter(|o| **o == "V_INTERP_P2_F32").count(), lanes, "{name}: P2");
             assert!(ops.iter().any(|o| o.starts_with("IMAGE_SAMPLE")), "{name}: no texture sample");
         }
         if let Some(text) = llvm_mc(&b.code) {
@@ -111,7 +127,7 @@ fn fp16_colour_exports_are_compressed_on_gfx1036() {
         .filter(|&i| RDNA2.decode(&b.code[i..]).is_ok_and(|d| d.inst == "EXP" && d.words == 2))
         .map(|i| &b.code[i..i + 2])
         .collect();
-    assert_eq!(ops.iter().filter(|o| **o == "EXP").count(), 2);
+    assert_eq!(ops.iter().filter(|o| **o == "EXP").count(), locations(&g));
     let compr: Vec<bool> = exps.iter().map(|w| w[0] & 1 << 10 != 0).collect();
     assert!(compr.contains(&true) && compr.contains(&false), "one compressed export: {compr:?}");
     for w in &exps {
