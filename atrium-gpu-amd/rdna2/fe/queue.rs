@@ -319,12 +319,22 @@ impl Queue {
             return;
         }
         let vmid = self.vm.vmid();
+        let head = st.head_seq().unwrap_or(0);
+        // SAFETY: our live compute or graphics queue.
+        let waiting = !st.copy && unsafe { sys::rdna2_fe_q_waiting(self.dev.raw(), st.hw.as_ptr(), head) };
+        // SAFETY: as above.
+        let overrun = !st.copy && unsafe { sys::rdna2_fe_q_overrun(self.dev.raw(), st.hw.as_ptr()) };
+        if waiting {
+            // Its turn has not come (rdna2_turn.c): the hang clock starts when it does.
+            st.head_since = ticks();
+        }
         if !st.copy && fault_vmids & (1u32 << (vmid & 31)) != 0 {
             st.lose(self.dev, &self.vm, "its VM faulted");
+        } else if overrun {
+            st.lose(self.dev, &self.vm, "its work ran past its turn while others waited");
         } else if ticks().wrapping_sub(st.head_since) > hang_ticks() {
             // A copy queue waiting behind another queue's hung work is not the one
             // stuck (EBUSY): it waits for that queue's check to reset the engine.
-            let head = st.head_seq().unwrap_or(0);
             // SAFETY: our live copy queue.
             let r = if st.copy { unsafe { sys::rdna2_fe_cq_hang(self.dev.raw(), st.hw.as_ptr(), head) } } else { 0 };
             if r == 0 {

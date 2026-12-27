@@ -104,6 +104,12 @@
  *          GPU reset, that work is untouched and the next graphics queue's
  *          job is right (control: inject 0x8, the waves are left: a GPU
  *          reset);
+ *   turn*: (kenv turns 1) owners taking turns, above excl_only: turnleak
+ *          (control: inject 0x100), turnlimit, turncomp, turnfault,
+ *          turnclose, turnreset (inject 0x2), turnalone, turnshare,
+ *          turncomporder, turnclaim, turnlong (kenv turn_ms 4000; control:
+ *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turntime
+ *          (times only; also with turns 0);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -159,6 +165,19 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 	(0x400c0000u | ((vgpr_granules) - 1u) | (uint32_t)(wgp) << 29)
 /* RSRC2: 5 user SGPRs, TGID_X_EN (s5), LDS_SIZE in 512-byte units. */
 #define RSRC2(lds_bytes)	(5u << 1 | 1u << 7 | ((lds_bytes) / 512u) << 15)
+
+/* strerror's buffer is shared: two in one printf would print the same. */
+static const char *
+err_str(int e)
+{
+	static char buf[8][64];
+	static unsigned int n;
+	char *b = buf[n++ % 8];
+
+	(void)strerror_r(e, b, sizeof(buf[0]));
+	return (b);
+}
+#define strerror(e)	err_str(e)
 
 static const struct kind {
 	const char *name;
@@ -1853,11 +1872,485 @@ gfx_hang(int fault)
 	gate(tok, ok);
 }
 
+/*
+ * --- turns (kenv hw.atrium_rdna2.turns 1; design note §9) ---
+ *
+ * Accounts are minted with uids of their own. Each mint is also an owner of
+ * its own, so two mints of one uid share a place in the round and still have
+ * the cleaner between them.
+ */
+#define UID_T		60100u
+
+static void
+cl_none(struct cl *c)
+{
+	memset(c, 0, sizeof(*c));
+	c->dev = c->vm = c->q = c->so = c->code = c->ib = c->dst = -1;
+}
+
+/* A minted client of `uid` (0: the client node) with a compute queue. */
+static int
+tc_open(struct cl *c, uint32_t uid)
+{
+	int d = uid == 0 ? fd : mint_uid(uid), r;
+
+	cl_none(c);
+	if (d < 0)
+		return (errno);
+	if (cl_open(c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		r = errno;
+		cl_close(c);
+		if (uid != 0)
+			close(d);
+		c->dev = -1;
+		return (r);
+	}
+	return (0);
+}
+
+static void
+tc_close(struct cl *c)
+{
+	int d = c->dev;
+
+	cl_close(c);
+	if (d >= 0 && d != fd)
+		close(d);
+	c->dev = -1;
+}
+
+/* How many of c's `n` jobs, submitted from value 1, have landed. */
+static int
+tc_landed(struct cl *c, int n)
+{
+	struct cl t = *c;
+	int k;
+
+	for (k = 0; k < n; k++) {
+		t.value = (uint64_t)k + 1;
+		if (cl_wait(&t, 0) != 0)
+			break;
+	}
+	return (k);
+}
+
+/* A writes the marker and B reads, a turn each, over and over. */
+static void
+turn_leak(void)
+{
+	static const int which[] = { 0, 1, 2 };
+	int rounds = env_int("SI_TURN_ROUNDS", 500), i, k, r;
+	long h0, h1, o0, o1, hits, nz, nzs, n;
+	struct cus wm, rm;
+	struct cl a, b;
+	char tok[48];
+
+	for (k = 0; k < 3; k++) {
+		K = &kinds[which[k]];
+		nwg = IS_LDS(K) ? 2 : wg_env;
+		apart = 0;
+		hits = nzs = 0;
+		memset(&wm, 0, sizeof(wm));
+		memset(&rm, 0, sizeof(rm));
+		control();	/* the marker stays within one VMID */
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T)) == 0)
+			r = tc_open(&b, UID_T + 1);
+		h0 = dev_sysctl("turn_handovers");
+		o0 = dev_sysctl("turn_overlap");
+		for (i = 0; r == 0 && i < rounds; i++) {
+			if (cl_clear(&b) != 0 ||
+			    (r = cl_pass(&a, 1, 0x7a110000u + i, 0)) != 0 ||
+			    (r = cl_pass(&b, 0, 0, 0)) != 0 ||
+			    (r = cl_wait(&a, 5000)) != 0 ||
+			    (r = cl_wait(&b, 5000)) != 0 ||
+			    (n = cl_count(&b, 0x7a110000u + i, &nz, &rm)) < 0 ||
+			    cl_writer_ids(&a, &wm) != 0) {
+				r = r ? r : errno ? errno : EIO;
+				break;
+			}
+			hits += n;
+			nzs += nz;
+		}
+		h1 = dev_sysctl("turn_handovers");
+		o1 = dev_sysctl("turn_overlap");
+		tc_close(&a);
+		tc_close(&b);
+		printf("RESULT: turnleak %s: %d of %d rounds, error %d; B read "
+		    "%ld words of A's marker, %ld not 0; %ld handovers, "
+		    "overlap +%ld\n", K->name, i, rounds, r, hits, nzs, h1 - h0,
+		    o1 - o0);
+		n = r == 0 && i == rounds && covered("turns", &wm, &rm);
+		check(n && hits == 0 && nzs == 0, "turnleak: B reads zeros after "
+		    "each of A's turns", "%ld and %ld", hits, nzs);
+		snprintf(tok, sizeof(tok), "turnleak-%s", K->name);
+		gate(tok, n && hits == 0 && nzs == 0);
+		/* The kit's control (inject 0x100) wants the marker seen. */
+		snprintf(tok, sizeof(tok), "turnleak-ran-%s", K->name);
+		gate(tok, n != 0);
+		snprintf(tok, sizeof(tok), "turnleak-turns-%s", K->name);
+		gate(tok, h0 >= 0 && h1 - h0 >= 2L * rounds - 2 && o0 >= 0 &&
+		    o1 == o0);
+	}
+}
+
+/*
+ * A does something wrong with B's job behind it. how: "limit" A's job never
+ * ends; "comp" the same with the client node (the compositor) behind it;
+ * "fault" it stores to an unmapped address; "close" its queue is closed under
+ * it; "reset" (inject 0x2) the same, and the close leaves a GPU reset owed.
+ */
+static void
+turn_wrong(const char *how, uint32_t uid)
+{
+	static const struct kind dk = { "dummy", left_duw, left_dur,
+	    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const int limit = strcmp(how, "limit") == 0;
+	const int comp = strcmp(how, "comp") == 0;
+	const int fault = strcmp(how, "fault") == 0;
+	const int reset = strcmp(how, "reset") == 0;
+	const struct kind *k0;
+	long r0, r1, c0, c1, h0, h1, o0, o1, ms = -1;
+	int r, ja = -1, jb = -1, jn = -1, mint, want, wreset, ok;
+	struct timespec t0;
+	struct cl a, b;
+	char tok[48];
+
+	K = k0 = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	if ((r = tc_open(&a, uid)) == 0)
+		r = tc_open(&b, comp ? 0 : uid + 1);
+	/* One job each first: the queues work and take turns. */
+	if (r == 0 && (r = cl_pass(&a, 1, 0x7a220000u, 1)) == 0)
+		r = cl_pass(&b, 1, 0x7a220001u, 1);
+	r0 = dev_sysctl("gpu_resets");
+	c0 = dev_sysctl("kill_charges") + dev_sysctl("reset_charges");
+	h0 = dev_sysctl("hang_kills");
+	o0 = dev_sysctl("turn_overruns");
+	if (r == 0 && fault) {
+		K = &dk;
+		r = cl_pass(&a, 1, 0x7a220002u, 0);
+		K = k0;
+	} else if (r == 0 && (r = cl_endless(&a)) == 0)
+		usleep(20000);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (r == 0)
+		r = cl_pass(&b, 1, 0x7a220003u, 0);
+	if (r == 0 && !limit && !comp && !fault) {
+		close(a.q);
+		a.q = -1;
+	}
+	if (r == 0) {
+		jb = cl_wait(&b, 10000);
+		ms = ms_since(&t0);
+		ja = cl_wait(&a, 5000);
+		jn = cl_pass(&b, 1, 0x7a220004u, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("kill_charges") + dev_sysctl("reset_charges");
+	h1 = dev_sysctl("hang_kills");
+	o1 = dev_sysctl("turn_overruns");
+	mint = mint_err(uid);
+	tc_close(&a);
+	tc_close(&b);
+	/* limit: 250 ms, the 100 ms tick, the kill and a clean. */
+	want = comp ? env_int("SI_TURN_COMP_WANT", 450) : limit ?
+	    env_int("SI_TURN_WANT", 600) : reset ? 3000 : 1500;
+	wreset = reset ? 1 : 0;
+	printf("RESULT: turn%s: setup %d; A's job %d, B's %d after %ld ms (at "
+	    "most %d), B's next %d; gpu_resets +%ld, hang_kills +%ld, overruns "
+	    "+%ld, charges +%ld, A's mint %d\n", how, r, ja, jb, ms, want, jn,
+	    r1 - r0, h1 - h0, o1 - o0, c1 - c0, mint);
+	ok = r == 0 && jb == 0 && jn == 0 && ms <= want;
+	check(ok, "turns: B's waiting job runs, soon after", "%s: %d, %ld ms",
+	    how, jb, ms);
+	snprintf(tok, sizeof(tok), "turn%s-b", how);
+	gate(tok, ok);
+	ok = r == 0 && r0 >= 0 && r1 - r0 == wreset &&
+	    ja == (limit || comp || fault ? EIO : ECANCELED);
+	check(ok, "turns: A's job fails, never done, with the GPU resets meant",
+	    "%s: %d, +%ld", how, ja, r1 - r0);
+	snprintf(tok, sizeof(tok), "turn%s-a", how);
+	gate(tok, ok);
+	/* Charged at once only when others waited to the limit, or a reset. */
+	if (limit || comp || reset)
+		ok = c1 == c0 + 1 && mint == EBUSY &&
+		    dev_sysctl("charge_uid") == (long)uid &&
+		    o1 - o0 == (reset ? 0 : 1);
+	else
+		ok = c1 == c0 && mint == 0 && h1 == h0 + 1 && o1 == o0;
+	ok = ok && r == 0 && c0 >= 0;
+	check(ok, "turns: charged as meant", "%s: +%ld, mint %d", how, c1 - c0,
+	    mint);
+	snprintf(tok, sizeof(tok), "turn%s-charge", how);
+	gate(tok, ok);
+}
+
+/* Alone, an endless job runs to the 4 s hang check, turns or not. */
+static void
+turn_alone(void)
+{
+	struct timespec t0;
+	struct cl a;
+	long ms = -1;
+	int r, ja = -1, ok;
+
+	K = &kinds[2];
+	nwg = 16;
+	if ((r = tc_open(&a, UID_T + 30)) == 0 && (r = cl_endless(&a)) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		ja = cl_wait(&a, 10000);
+		ms = ms_since(&t0);
+	}
+	tc_close(&a);
+	ok = r == 0 && ja == EIO && ms >= 3800 && ms <= 5000;
+	check(ok, "turnalone: no limit but the hang check's", "%d, %d after "
+	    "%ld ms", r, ja, ms);
+	gate("turnalone", ok);
+}
+
+/*
+ * Who gets how many turns. Clients 0 and 1 have n jobs each, and so has the
+ * last. Two of one uid beside another's (`comp` 0): when that one's are done
+ * the pair together has had about n, not 2n. Two apps beside the client node
+ * (comp 1): the same, since the compositor goes after every app's turn. All
+ * jobs are queued behind an endless one, so the order is the driver's.
+ */
+static void
+turn_share(int comp)
+{
+	const uint32_t u = comp ? UID_T + 50 : UID_T + 40;
+	const char *name = comp ? "turncomporder" : "turnshare";
+	int n = 24, i, k, r, last = -1, got = -1, ok;
+	struct cl g, c[3];
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&g);
+	for (i = 0; i < 3; i++)
+		cl_none(&c[i]);
+	r = tc_open(&g, u + 9);
+	if (r == 0)
+		r = tc_open(&c[0], u);
+	if (r == 0)
+		r = tc_open(&c[1], comp ? u + 1 : u);
+	if (r == 0)
+		r = tc_open(&c[2], comp ? 0 : u + 1);
+	if (r == 0 && (r = cl_endless(&g)) == 0)
+		usleep(20000);
+	for (k = 0; k < n && r == 0; k++)
+		for (i = 0; i < 3 && r == 0; i++)
+			r = cl_pass(&c[i], 1, 0x7a330000u, 0);
+	tc_close(&g);
+	if (r == 0) {
+		last = cl_wait(&c[2], 10000);
+		got = tc_landed(&c[0], n) + tc_landed(&c[1], n);
+		r = cl_wait(&c[0], 10000);
+		r = r ? r : cl_wait(&c[1], 10000);
+	}
+	for (i = 0; i < 3; i++)
+		tc_close(&c[i]);
+	ok = r == 0 && last == 0 && got >= n - 6 && got <= n + 6;
+	printf("RESULT: %s: error %d; when the third client's %d jobs were done "
+	    "the first two had %d together\n", name, r ? r : last, n, got);
+	check(ok, comp ? "turncomporder: the compositor goes after every app's "
+	    "turn" : "turnshare: two clients of one uid share one place in the "
+	    "round", "%d, want %d to %d", got, n - 6, n + 6);
+	gate(name, ok);
+}
+
+/* A mint can't ask for a flag the driver does not know, the compositor's
+ * place included: the kind is the kernel's. */
+static void
+turn_claim(void)
+{
+	const char *ctl = getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl";
+	struct atrium_gpu_client_open a;
+	int c = open(ctl, O_RDWR), bit, refused = 0;
+
+	K = &kinds[2];
+	for (bit = 3; c >= 0 && bit < 32; bit++) {
+		memset(&a, 0, sizeof(a));
+		a.struct_size = sizeof(a);
+		a.flags = 1u << bit;
+		a.out_device_fd = -1;
+		if (ioctl(c, ATRIUM_GPU_IOC_CLIENT_OPEN, &a) != 0)
+			refused += errno == EINVAL;
+		else
+			close((int)a.out_device_fd);
+	}
+	if (c >= 0)
+		close(c);
+	check(refused == 29, "turnclaim: every unknown mint flag is refused",
+	    "%d of 29", refused);
+	gate("turnclaim", refused == 29);
+}
+
+/*
+ * (kenv turn_ms 4000) B's job waits behind two accounts' endless ones, past
+ * the 4 s hang check, and still runs: its clock starts with its turn. The
+ * control, turns_test 2, starts it at the submit, and B's job reads EIO.
+ */
+static void
+turn_long(void)
+{
+	struct timespec t0;
+	struct cl a, b, c;
+	long ms = -1;
+	int r, jb = -1;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	cl_none(&c);
+	if ((r = tc_open(&a, UID_T + 60)) == 0 &&
+	    (r = tc_open(&c, UID_T + 61)) == 0)
+		r = tc_open(&b, UID_T + 62);
+	if (r == 0 && (r = cl_endless(&a)) == 0) {
+		usleep(20000);
+		r = cl_endless(&c);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (r == 0 && (r = cl_pass(&b, 1, 0x7a440000u, 0)) == 0) {
+		jb = cl_wait(&b, 20000);
+		ms = ms_since(&t0);
+	}
+	tc_close(&a);
+	tc_close(&c);
+	tc_close(&b);
+	printf("RESULT: turnlong: setup %d, B's job %d after %ld ms\n", r, jb,
+	    ms);
+	check(r == 0 && jb == 0 && ms > 4500, "turnlong: a job that waited past "
+	    "the hang check's time for its turn is not killed", "%d, %ld ms", jb,
+	    ms);
+	gate("turnlong", r == 0 && jb == 0 && ms > 4500);
+	gate("turnlong-lost", r == 0 && jb == EIO);	/* the control's */
+}
+
+/*
+ * (turns_test 1: a job is written with another owner's on the hardware) The
+ * counters that must stay 0 can move: turn_overlap when B's job is written
+ * under A's, turn_foreign when A is killed with B's there, and that kill is
+ * charged at once.
+ */
+static void
+turn_overlap(void)
+{
+	long o0 = dev_sysctl("turn_overlap"), f0 = dev_sysctl("turn_foreign");
+	long c0 = dev_sysctl("kill_charges"), o1, f1, c1;
+	struct cl a, b;
+	int r;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	if ((r = tc_open(&a, UID_T + 70)) == 0)
+		r = tc_open(&b, UID_T + 71);
+	if (r == 0 && (r = cl_endless(&a)) == 0)
+		r = cl_endless(&b);
+	usleep(500000);
+	o1 = dev_sysctl("turn_overlap");
+	if (a.q >= 0)
+		close(a.q);
+	a.q = -1;
+	f1 = dev_sysctl("turn_foreign");
+	c1 = dev_sysctl("kill_charges");
+	tc_close(&b);
+	tc_close(&a);
+	printf("RESULT: turnoverlap: setup %d, overlap +%ld, foreign +%ld, "
+	    "charges +%ld\n", r, o1 - o0, f1 - f0, c1 - c0);
+	r = r == 0 && o0 >= 0 && o1 > o0 && f1 == f0 + 1 && c1 == c0 + 1;
+	check(r, "turnoverlap: the counters count, and the kill is charged at "
+	    "once", NULL);
+	gate("turnoverlap", r);
+}
+
+/* Times only: a job and its wait, one account alone; then two alternating. */
+static void
+turn_time(void)
+{
+	int n = env_int("SI_TURN_ROUNDS", 500), i, two, r;
+	struct timespec t0, t1;
+	struct cl a, b;
+	double us;
+
+	K = &kinds[2];
+	nwg = 1;
+	for (two = 0; two < 2; two++) {
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T + 80)) == 0 && two)
+			r = tc_open(&b, UID_T + 81);
+		if (r == 0)
+			r = cl_pass(&a, 1, 0, 1);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (i = 0; i < n && r == 0; i++) {
+			r = cl_pass(&a, 1, 0, 1);
+			if (r == 0 && two)
+				r = cl_pass(&b, 1, 0, 1);
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		tc_close(&a);
+		tc_close(&b);
+		us = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec -
+		    t0.tv_nsec)) / 1e3 / (n * (two + 1.0));
+		printf("RESULT: turntime %s: error %d, %.1f us a job (submit to "
+		    "landed); clean %ld us last, %ld longest\n", two ?
+		    "two accounts" : "one account", r, us,
+		    dev_sysctl("turn_us_last"), dev_sysctl("turn_us_max"));
+		if (r == EUSERS && dev_sysctl("excl_n") >= 0)
+			r = 0;		/* turns off: the second is refused */
+		check(r == 0, "turntime ran", NULL);
+		gate(two ? "turntime-two" : "turntime-one", r == 0);
+	}
+}
+
+/* false: not one of these modes. */
+static int
+turn_modes(const char *mode)
+{
+	if (strcmp(mode, "turnleak") == 0)
+		turn_leak();
+	else if (strcmp(mode, "turnlimit") == 0)
+		turn_wrong("limit", UID_T + 10);
+	else if (strcmp(mode, "turncomp") == 0)
+		turn_wrong("comp", UID_T + 12);
+	else if (strcmp(mode, "turnfault") == 0)
+		turn_wrong("fault", UID_T + 14);
+	else if (strcmp(mode, "turnclose") == 0)
+		turn_wrong("close", UID_T + 16);
+	else if (strcmp(mode, "turnreset") == 0)
+		turn_wrong("reset", UID_T + 18);
+	else if (strcmp(mode, "turnalone") == 0)
+		turn_alone();
+	else if (strcmp(mode, "turnshare") == 0)
+		turn_share(0);
+	else if (strcmp(mode, "turncomporder") == 0)
+		turn_share(1);
+	else if (strcmp(mode, "turnclaim") == 0)
+		turn_claim();
+	else if (strcmp(mode, "turnlong") == 0)
+		turn_long();
+	else if (strcmp(mode, "turnoverlap") == 0)
+		turn_overlap();
+	else if (strcmp(mode, "turntime") == 0)
+		turn_time();
+	else
+		return (0);
+	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : inconclusive ?
+	    "INCONCLUSIVE" : "PASS");
+	return (1);
+}
+
 static int
 excl_only(const char *mode)
 {
 	long n, c0, c1;
 
+	if (turn_modes(mode))
+		return (bad ? 1 : inconclusive ? 2 : 0);
 	K = &kinds[0];
 	nwg = 2;
 	if (strcmp(mode, "excl") == 0) {
@@ -2513,7 +3006,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turntime\n",
 		    mode);
 		return (2);
 	}

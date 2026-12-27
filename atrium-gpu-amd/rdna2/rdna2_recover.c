@@ -157,7 +157,9 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
  * moved on by them, so closing hung queues one after another is an event
  * each time it is over, whenever the queues were made. No minting pause:
  * with gfx_share off nobody else's work was lost (before it goes on, a kill
- * that drops others' work must be charged at once). hq_mtx.
+ * that drops others' work must be charged at once). With turns, a kill that
+ * others waited behind past the limit is charged at once
+ * (rdna2_turn_charge_now). hq_mtx.
  */
 void
 rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
@@ -166,9 +168,10 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
 	    q->blame;
 	u_int i, pick = 0;
-	bool charge;
+	bool charge, now_due;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	now_due = rdna2_turn_charge_now(sc, q);
 	if (q->blame == 0)		/* the kernel's or the client node's */
 		return;
 	/* Its entry, else the one longest without an event (0: a free one). */
@@ -183,10 +186,10 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	if (sc->kills[pick].who != who) {
 		memset(&sc->kills[pick], 0, sizeof(sc->kills[pick]));
 		sc->kills[pick].who = who;
-	} else if (now - sc->kills[pick].at[0] < RDNA2_KILL_EVENT)
+	} else if (!now_due && now - sc->kills[pick].at[0] < RDNA2_KILL_EVENT)
 		return;
-	charge = RDNA2_RECENT(now, sc->kills[pick].at[RDNA2_KILL_FREE - 1],
-	    RDNA2_BAN_S);
+	charge = now_due || RDNA2_RECENT(now,
+	    sc->kills[pick].at[RDNA2_KILL_FREE - 1], RDNA2_BAN_S);
 	for (i = RDNA2_KILL_FREE - 1; i > 0; i--)
 		sc->kills[pick].at[i] = sc->kills[pick].at[i - 1];
 	sc->kills[pick].at[0] = now;
@@ -196,9 +199,13 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	recover_ban_app(sc, q->blame, q->blame_uid);
 	sc->kill_charges++;
 	sc->charge_uid = q->blame_uid;
-	device_printf(sc->dev, "recover: hung queues killed more than %d times "
-	    "in %d s, charged to jail %d (ban tag %d) uid %d: no queue "
-	    "or mint for %d s\n", RDNA2_KILL_FREE, RDNA2_BAN_S,
+	if (now_due)
+		device_printf(sc->dev, "recover: a hung queue killed with "
+		    "others waiting behind it\n");
+	device_printf(sc->dev, "recover: %s, charged to jail %d (ban tag %d) "
+	    "uid %d: no queue or mint for %d s\n", now_due ? "one hung kill" :
+	    "hung queues killed more than " __XSTRING(RDNA2_KILL_FREE)
+	    " times in " __XSTRING(RDNA2_BAN_S) " s",
 	    q->blame < 0 ? 0 : q->blame, q->blame, (int)q->blame_uid,
 	    RDNA2_BAN_S);
 }

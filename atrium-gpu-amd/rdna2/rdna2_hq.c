@@ -647,27 +647,34 @@ int
 rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
     const uint32_t *dw, u_int n, uint32_t *seq, struct rdna2_hq *vq)
 {
-	volatile uint32_t *wb = hq_wb(q);
-	u_int used;
+	int err;
 
 	/*
 	 * hq_mtx: rdna2_hq_idle sees wptr, seq and polling agree, and two
 	 * clients of the shared graphics ring check room and write in turn.
 	 */
 	mtx_lock(&sc->hq_mtx);
-	if (!q->live || (vq != NULL && !vq->live)) {
-		mtx_unlock(&sc->hq_mtx);
+	err = rdna2_hq_submit_locked(sc, q, dw, n, seq, vq);
+	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
+int
+rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
+    const uint32_t *dw, u_int n, uint32_t *seq, struct rdna2_hq *vq)
+{
+	volatile uint32_t *wb;
+	u_int used;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (!q->live || (vq != NULL && !vq->live))
 		return (EIO);	/* stopped, or lost to a GPU reset */
-	}
+	wb = hq_wb(q);
 	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
-	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW) {
-		mtx_unlock(&sc->hq_mtx);
+	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW)
 		return (ENOSPC);
-	}
-	if (n == 0) {
-		mtx_unlock(&sc->hq_mtx);
+	if (n == 0)
 		return (EINVAL);
-	}
 	hq_put(sc, q, dw, n);
 	*seq = q->seq;
 	if (q->own != NULL) {
@@ -679,8 +686,32 @@ rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	}
 	if (vq != NULL)
 		vq->seq = q->seq;
-	mtx_unlock(&sc->hq_mtx);
 	return (0);
+}
+
+/* Is work written to the queue that neither landed nor was dropped? hq_mtx. */
+bool
+rdna2_hq_busy(const struct rdna2_hq *q)
+{
+	return (q->live && (int32_t)(rdna2_hq_landed(q) - q->seq) < 0 &&
+	    !hq_range_has(q->ndead, q->dead, q->seq));
+}
+
+/*
+ * The next `n` numbers are never written: they read failed, and the fence
+ * moves past them. Only while the queue is idle, or the CP would write an
+ * older number after. hq_mtx held.
+ */
+void
+rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n)
+{
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	KASSERT(!rdna2_hq_busy(q), ("rdna2: jobs skipped on a busy queue"));
+	if (n == 0)
+		return;
+	hq_range_add(&q->ndead, q->dead, q->seq + 1, q->seq + n);
+	q->seq += n;
+	atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
 }
 
 /* Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. */

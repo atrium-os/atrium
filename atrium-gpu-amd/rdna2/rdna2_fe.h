@@ -73,7 +73,10 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 /*
  * owner_kind, owner: who the queue's work is for (fe/vm.rs Vm::owner). With exclusivity
  * on (sc->excl), only one owner's shader queues are live at once: another
- * owner waits up to RDNA2_EXCL_WAIT_MS, then gets EUSERS.
+ * owner waits up to RDNA2_EXCL_WAIT_MS, then gets EUSERS. With turns on
+ * (sc->turns) every owner's may be, and their work takes turns. The kind is
+ * the kernel's word for how the client came in, never the client's: turns
+ * take EXCL_NODE for the compositor.
  */
 void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame,
 	    uint32_t uid, uint32_t owner_kind, uint64_t owner, int *err);
@@ -94,6 +97,13 @@ int	rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq);
 int	rdna2_fe_q_reset(struct rdna2_softc *sc, void *q);
 uint32_t rdna2_fe_q_rptr(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
+/*
+ * Turns (rdna2_turn.c). waiting: submission `seq` was not written yet, so it
+ * can't hang. overrun: the queue's work ran past its turn's limit while
+ * others waited, and is to be killed as hung. false with turns off.
+ */
+bool	rdna2_fe_q_waiting(struct rdna2_softc *sc, void *q, uint32_t seq);
+bool	rdna2_fe_q_overrun(struct rdna2_softc *sc, void *q);
 
 /*
  * Copy queues (SDMA0). The IB windows sit below the client arena; one per
