@@ -5734,7 +5734,10 @@ Review of 2de36fe (no High). Asked for and built:
     for: hosted"; the two images that set the counter forward
     watch all the same, so the smoke run still shows the core's
     own stop on both machines, and they carry the line with the
-    cost. C-T-17 stays closed.
+    cost. C-T-17 stays closed. Under Vaahana with KVM at
+    da78119a: 251 of 251 three times, the boot saying "not
+    watched for: hosted", the forward images stopping with a
+    look at 7,964 to 8,140 counts.
     **C-K-3 (Low, the reviewer's; built, not reviewed).** The
     write that is gone on from took any register's number and
     any value: a wrong number in a later change (the entry of
