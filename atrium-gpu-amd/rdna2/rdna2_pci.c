@@ -844,7 +844,7 @@ rdna2_attach(device_t dev)
 	    "hang_kills", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->hang_kills, 0,
 	    priv_uint_sysctl, "IU",
-	    "hung client queues killed, one a batch (rdna2_kill_note)");
+	    "events in which hung client queues were killed (rdna2_kill_note)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "kill_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,

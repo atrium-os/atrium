@@ -93,7 +93,8 @@
  *          SI_BAN_END=1: also wait for A's ban to end;
  *   killcharge: two accounts close hung queues: three each are free, the
  *          fourth is charged to its account alone; an exit with many hung
- *          queues, and a queue the hang check killed, count once each
+ *          queues, and a queue the hang check killed, are not charged; of
+ *          ten opened up front and closed one by one, the fourth is
  *          (control: inject 0x4000000);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
@@ -1425,11 +1426,106 @@ job_of(uint32_t uid, uint32_t family)
 #define EXIT_QUEUES	4	/* past KILL_FREE, so counting each would ban */
 
 /*
- * Accounts a, a + 1 and a + 2. The first two close KILL_FREE hung queues
+ * FRONT_QUEUES queues of one client on one VM, opened before any kill, then
+ * each given an endless job and closed, more than a second apart: the
+ * KILL_FREE + 1st is charged, though every queue is older than the first
+ * kill. The rest get no work (the account is banned).
+ */
+#define FRONT_QUEUES	10
+static void
+kill_front(uint32_t uid, uint32_t family, const char *name)
+{
+	long n0 = dev_sysctl("hang_kills"), c0 = dev_sysctl("kill_charges");
+	long c1 = c0, who;
+	struct atrium_gpu_client_open co;
+	struct atrium_gpu_queue_create qc;
+	int q[FRONT_QUEUES], i, r = 0, fd = -1, ctl, at = 0, rs = 0, ok;
+	struct cl c;
+	char tok[32];
+
+	for (i = 0; i < FRONT_QUEUES; i++)
+		q[i] = -1;
+	memset(&c, 0, sizeof(c));
+	c.vm = c.q = c.so = c.code = c.ib = c.dst = -1;
+	/* A mint of its own: the default quota is eight queues. */
+	memset(&co, 0, sizeof(co));
+	co.struct_size = sizeof(co);
+	co.flags = ATRIUM_GPU_CLIENT_OWNER_UID;
+	co.owner_uid = uid;
+	co.quota.max_queues = FRONT_QUEUES + 1;
+	co.out_device_fd = -1;
+	if ((ctl = open(getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl", O_RDWR)) < 0 ||
+	    ioctl(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &co) != 0)
+		r = errno;
+	else if (cl_open(&c, fd = co.out_device_fd, family) != 0)
+		r = errno;
+	if (ctl >= 0)
+		close(ctl);
+	if (r == 0) {
+		close(c.q);
+		c.q = -1;
+	}
+	for (i = 0; i < FRONT_QUEUES && r == 0; i++) {
+		memset(&qc, 0, sizeof(qc));
+		qc.struct_size = sizeof(qc);
+		qc.family_id = family;
+		if (ioctl(c.vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+			r = errno;
+		else
+			q[i] = qc.out_queue_fd;
+	}
+	for (i = 0; i < FRONT_QUEUES && r == 0 && at == 0; i++) {
+		c.q = q[i];
+		q[i] = -1;
+		if ((rs = cl_endless(&c)) != 0)
+			break;		/* banned, or broken: judged below */
+		usleep(100000);		/* it runs */
+		close(c.q);
+		c.q = -1;
+		if ((c1 = dev_sysctl("kill_charges")) != c0)
+			at = i + 1;
+		/* The syncobj of a cancelled job takes no more: a new one. */
+		if (at == 0) {
+			struct atrium_gpu_syncobj_create sc;
+
+			close(c.so);
+			c.so = -1;
+			c.value = 0;
+			memset(&sc, 0, sizeof(sc));
+			if (ioctl(c.dev, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc) != 0)
+				r = errno;
+			else
+				c.so = (int)sc.out_fd;
+			usleep(1100000);
+		}
+	}
+	who = dev_sysctl("charge_uid");
+	ok = r == 0 && rs == 0 && c0 >= 0 && c1 == c0 + 1 &&
+	    at == KILL_FREE + 1 && who == (long)uid && mint_err(uid) == EBUSY;
+	check(ok, "killcharge: hung queues opened up front and closed one by one "
+	    "are charged at the fourth", "%s: setup %s, submit %s; charged at "
+	    "close %d; hang_kills %ld -> %ld, kill_charges %ld -> %ld, uid %ld",
+	    name, r ? strerror(r) : "ok", rs ? strerror(rs) : "ok", at, n0,
+	    dev_sysctl("hang_kills"), c0, c1, who);
+	for (i = 0; i < FRONT_QUEUES; i++)
+		if (q[i] >= 0)
+			close(q[i]);
+	cl_close(&c);
+	if (fd >= 0)
+		close(fd);
+	snprintf(tok, sizeof(tok), "kill-front-%s", name);
+	gate(tok, ok);
+}
+
+/*
+ * Accounts a to a + 4. The first two close KILL_FREE hung queues
  * each, by turns, a new client each time: free. One more is charged to the
- * first alone. The third closes EXIT_QUEUES hung queues that were all made
- * before: one event, free. The fourth's hung queue is left to the hang
- * check, then closed: one event too.
+ * first alone. The third closes EXIT_QUEUES hung queues at once: one event
+ * (two if it takes longer than the driver's window), free. The fourth's hung
+ * queue is left to the hang check, then closed: one event. The fifth opens
+ * its queues up front and closes them, hung, more than a second apart: the
+ * fourth close is charged.
  */
 static void
 kill_charge(uint32_t a, uint32_t family, const char *name)
@@ -1442,8 +1538,10 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	int i, r = 0, ja, jb, ma, fd, ok;
 
 	clock_gettime(CLOCK_MONOTONIC, &t0);
-	for (i = 0; i < 2 * KILL_FREE && r == 0; i++)
+	for (i = 0; i < 2 * KILL_FREE && r == 0; i++) {
 		r = kill_one(a + (uint32_t)(i & 1), family);
+		usleep(600000);	/* an account's next is an event of its own */
+	}
 	n1 = dev_sysctl("hang_kills");
 	c1 = dev_sysctl("kill_charges");
 	ja = job_of(a, family);
@@ -1496,8 +1594,9 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	n1 = dev_sysctl("hang_kills");
 	c1 = dev_sysctl("kill_charges");
 	ja = job_of(a + 2, family);
-	ok = r == 0 && n0 >= 0 && n1 == n0 + 1 && c1 == c0 && ja == 0;
-	check(ok, "killcharge: an exit with many hung queues counts once",
+	ok = r == 0 && n0 >= 0 && (n1 == n0 + 1 || n1 == n0 + 2) && c1 == c0 &&
+	    ja == 0;
+	check(ok, "killcharge: an exit with many hung queues is not charged",
 	    "%s: %d queues %s; hang_kills %ld -> %ld, kill_charges %ld -> "
 	    "%ld; its next job %s", name, EXIT_QUEUES, r ? strerror(r) : "ok",
 	    n0, n1, c0, c1, ja ? strerror(ja) : "ok");
@@ -1522,6 +1621,7 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	    r ? strerror(r) : "ok", ja ? strerror(ja) : "DONE", n0, n1);
 	snprintf(tok, sizeof(tok), "kill-hung-%s", name);
 	gate(tok, ok);
+	kill_front(a + 4, family, name);
 }
 
 static int

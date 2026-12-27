@@ -660,7 +660,6 @@ fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
 	mtx_lock(&sc->hq_mtx);
 	q->blame = blame;
 	q->blame_uid = uid;
-	q->made_at = ticks;
 	mtx_unlock(&sc->hq_mtx);
 }
 
@@ -842,9 +841,8 @@ fe_clean_limited(struct rdna2_softc *sc)
 {
 	u_int i;
 
-	for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-		if (sc->clean_fault_ticks[i] == 0 ||
-		    !rdna2_within(sc->clean_fault_ticks[i],
+	for (i = 0; i < nitems(sc->clean_fault_at); i++)
+		if (!RDNA2_RECENT(sbinuptime(), sc->clean_fault_at[i],
 		    RDNA2_CLEAN_WINDOW_S))
 			return (false);
 	return (true);
@@ -969,16 +967,16 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 	if (err == 0) {
 		mtx_lock(&sc->hq_mtx);
 		sc->clean_owed = false;
-		for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-			sc->clean_fault_ticks[i] = 0;
+		for (i = 0; i < nitems(sc->clean_fault_at); i++)
+			sc->clean_fault_at[i] = 0;
 		mtx_unlock(&sc->hq_mtx);
 		return (0);
 	}
 	mtx_lock(&sc->hq_mtx);
 	n = ++sc->clean_faults;
-	for (i = nitems(sc->clean_fault_ticks) - 1; i > 0; i--)
-		sc->clean_fault_ticks[i] = sc->clean_fault_ticks[i - 1];
-	sc->clean_fault_ticks[0] = ticks != 0 ? ticks : 1;
+	for (i = nitems(sc->clean_fault_at) - 1; i > 0; i--)
+		sc->clean_fault_at[i] = sc->clean_fault_at[i - 1];
+	sc->clean_fault_at[0] = sbinuptime();
 	limited = fe_clean_limited(sc);
 	sc->clean_owed = true;
 	sc->clean_reset = true;
@@ -1678,7 +1676,7 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	bool banned = false;
 
 	FE_GATE(sc);
-	/* A minted client's queue: its app or person banned, or all paused. */
+	/* A minted client's queue: its jail or uid banned, or all paused. */
 	if (h->blame != 0) {
 		mtx_lock(&sc->hq_mtx);
 		banned = rdna2_banned(sc, h->blame, h->blame_uid) ||

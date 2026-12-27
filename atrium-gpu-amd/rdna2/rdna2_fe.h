@@ -67,7 +67,7 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 
 /* gfx: the graphics queue (one per device, EBUSY while taken). */
 /*
- * blame, uid: the jail and person a reset this queue causes is charged to
+ * blame, uid: the jail and uid a reset this queue causes is charged to
  * (0 and 0xffffffff: none, a kernel or client-node queue).
  */
 /*

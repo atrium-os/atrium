@@ -162,13 +162,13 @@ struct rdna2_softc {
 	 * (a reset wipes neither LDS nor the register files), and every
 	 * handover runs the cleaner anyway. clean_reset: the failed clean's
 	 * reset is not done yet, so no handover (EIO); recover_driver keeps
-	 * that reset off the give-up count. clean_fault_ticks: the last
+	 * that reset off the give-up count. clean_fault_at: the last
 	 * RDNA2_CLEAN_FAULTS_MAX faults; that many within
 	 * RDNA2_CLEAN_WINDOW_S refuses handovers (EIO) until the oldest is
 	 * older; a clean that lands clears them. hq_mtx.
 	 */
 	u_int			clean_faults;	/* since attach, for the log */
-	int			clean_fault_ticks[3];
+	sbintime_t		clean_fault_at[3];
 	bool			clean_owed;
 	bool			clean_reset;
 	bool			recover_driver;
@@ -255,10 +255,10 @@ struct rdna2_softc {
 	struct sx		gfx_sx;
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
-	int			reset_ticks[3];	/* the last three, for the limit */
+	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
-	 * minted client whose queue stuck (its jail and its person's uid), or
+	 * minted client whose queue stuck (its jail and its app's uid), or
 	 * anon when a kernel or client-node queue is involved. A charged
 	 * reset does not count toward giving up; its jails and uids are
 	 * banned for RDNA2_BAN_S instead (new queues, mints and submissions),
@@ -276,19 +276,19 @@ struct rdna2_softc {
 	 */
 	bool			sdma_charged, sdma_anon;
 	bool			recover_anon;
-	struct { int64_t who; int at; } banned[128];	/* hq_mtx */
-	int			charged_ticks[4];	/* RDNA2_CHARGED_MAX */
+	struct { int64_t who; sbintime_t at; } banned[128];	/* hq_mtx */
+	sbintime_t		charged_at[4];	/* RDNA2_CHARGED_MAX */
 	/*
 	 * Hung queues killed, by account (rdna2_kill_note): the last
-	 * RDNA2_KILL_FREE counted, newest first, n of them real. hq_mtx.
+	 * RDNA2_KILL_FREE events, newest first, 0 none. hq_mtx.
 	 */
-	struct { int64_t who; u_int n; int at[RDNA2_KILL_FREE]; } kills[64];
+	struct { int64_t who; sbintime_t at[RDNA2_KILL_FREE]; } kills[64];
 	u_int			hang_kills;	/* counted in all */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
 	uint32_t		charge_uid;	/* the last of either's uid */
 	u_int			gq_close;	/* RDNA2_GQCLOSE_* */
-	int			mint_paused_at;		/* 0: not paused */
+	sbintime_t		mint_paused_at;	/* 0: not paused */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
@@ -445,8 +445,14 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
 #define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
-/* Hung queues an account may have killed a minute, uncharged. */
+/*
+ * Events (rdna2_kill_note) in which an account's hung queues were killed
+ * that are free a minute. Kills within RDNA2_KILL_EVENT of an event's first
+ * are that event: less than a graphics queue's close gives its work
+ * (GQ_CLOSE_MS), so two of those are never one.
+ */
 #define RDNA2_KILL_FREE		3
+#define RDNA2_KILL_EVENT	(900 * SBT_1MS)
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.
@@ -539,8 +545,7 @@ struct rdna2_hq {
 	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
-	uint32_t	blame_uid;	/* and that app's person; RDNA2_NO_UID none */
-	int		made_at;	/* ticks when it was handed to its client */
+	uint32_t	blame_uid;	/* and that app's own uid; RDNA2_NO_UID none */
 	/*
 	 * sc->gpu_resets + 1 when work was last submitted (fe_q_submit), 0
 	 * never: a queue that has run nothing since the last GPU reset can't
@@ -629,7 +634,13 @@ bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 void	rdna2_clean_free(struct rdna2_softc *sc);
 int	rdna2_clean_prepare(struct rdna2_softc *sc);
 #define RDNA2_NO_UID	0xffffffffu
-bool	rdna2_within(int at, u_int s);	/* at (ticks) in the last s seconds */
+/*
+ * Was `at` (0: never) less than `s` seconds before `now`? Both sbinuptime():
+ * 64 bits, seconds in the top 32, so it does not wrap in the 68 years an
+ * uptime may last, as ticks does (2^31 at 1000 Hz is 25 days).
+ */
+#define RDNA2_RECENT(now, at, s) \
+	((at) != 0 && (now) - (at) < (sbintime_t)(s) * SBT_1S)
 /* Banned: the jail or the uid was charged in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
