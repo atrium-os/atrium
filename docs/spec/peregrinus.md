@@ -1211,7 +1211,7 @@ Two choices that differ from Windows:
 
 #### Step 1 as built
 
-- **Engine** (Vaahana PR 180, feature `win-tls`): crate `vaahana-tls` (no unsafe code) holds
+- **Engine** (Vaahana PR 180, merged as 842db8c8; feature `win-tls`): crate `vaahana-tls` (no unsafe code) holds
   the TLS session, the record cutter, the roots under their caps (4 MiB, 2000 certificates) and
   the reading of a stapled answer. `rt/win/schannel.rs` puts Windows' calls over it. `trust.rs`:
   the chain and policy calls fail and write a failing status.
