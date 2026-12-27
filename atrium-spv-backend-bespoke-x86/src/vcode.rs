@@ -2083,7 +2083,9 @@ impl<'f> Lower<'f> {
                 let table = self.arg(Arg::FsUniforms);
                 self.call_helper(table, 72, vec![CArg::V(v[0]), CArg::Imm(site), CArg::Imm(*axis as i32)], Some(d[0]));
             }
+            // An implicit level is always 0 here, so a bias is the level.
             Op::ImageSampleImplicitLod { sampled_image, coord }
+            | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
                 if is_subpass_ty(&sampled_image.ty) {
                     return unsupported("SubpassData image sample");
@@ -2094,7 +2096,8 @@ impl<'f> Lower<'f> {
                 let is_cube = matches!(sampled_image.ty, Type::SampledImage(ImageDimensionality::Cube));
                 let is_array = !is_cube && c.len() >= 3;
                 let lod = match &inst.op {
-                    Op::ImageSampleExplicitLod { lod, .. } => Some(self.lanes_class(lod, Class::X, 1, &name)?[0]),
+                    Op::ImageSampleExplicitLod { lod, .. }
+                    | Op::ImageSampleBias { bias: lod, .. } => Some(self.lanes_class(lod, Class::X, 1, &name)?[0]),
                     _ => None,
                 };
                 let fn_off = match (is_cube, is_array, lod.is_some()) {
@@ -2121,8 +2124,8 @@ impl<'f> Lower<'f> {
                 self.call_helper(table, fn_off, args, None);
                 self.out_buf_result(inst, 4)?;
             }
-            Op::ImageSampleBias { .. } | Op::ImageSampleDrefExplicitLod { .. } => {
-                return unsupported("ImageSampleBias / ImageSampleDrefExplicitLod");
+            Op::ImageSampleDrefExplicitLod { .. } => {
+                return unsupported("ImageSampleDrefExplicitLod");
             }
             Op::ImageSampleDref { sampled_image, coord, dref } => {
                 if is_subpass_ty(&sampled_image.ty) {

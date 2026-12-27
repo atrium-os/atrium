@@ -1534,7 +1534,7 @@ fn texture_sample_proj_implicit_lod() {
 /// three runners must still agree on the bilinear-centre
 /// average.  Exercises the frontend's new Bias→ExplicitLod
 /// translation.
-fn build_sample_centre_bias_shader() -> Vec<u8> {
+fn build_sample_centre_bias_shader(bias: f32) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::spirv::{
         AddressingModel, Capability, Decoration, Dim, ExecutionMode,
@@ -1573,7 +1573,7 @@ fn build_sample_centre_bias_shader() -> Vec<u8> {
 
     let c_half = b.constant_bit32(f32_ty, 0.5f32.to_bits());
     let uv = b.constant_composite(vec2_f32, vec![c_half, c_half]);
-    let c_zero = b.constant_bit32(f32_ty, 0.0f32.to_bits());
+    let c_bias = b.constant_bit32(f32_ty, bias.to_bits());
 
     let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
     b.begin_block(None).unwrap();
@@ -1581,7 +1581,7 @@ fn build_sample_centre_bias_shader() -> Vec<u8> {
     let pixel = b.image_sample_implicit_lod(
         vec4_f32, None, sampled, uv,
         Some(ImageOperands::BIAS),
-        vec![rspirv::dr::Operand::IdRef(c_zero)]).unwrap();
+        vec![rspirv::dr::Operand::IdRef(c_bias)]).unwrap();
     b.store(out, pixel, None, vec![]).unwrap();
     b.ret().unwrap();
     b.end_function().unwrap();
@@ -1648,7 +1648,7 @@ fn texture_sample_implicit_lod_with_bias() {
         ..ShaderInputs::default()
     };
 
-    let spirv = build_sample_centre_bias_shader();
+    let spirv = build_sample_centre_bias_shader(0.0);
     let runners: [Box<dyn ShaderRunner>; 3] = [
         Box::new(InterpreterRunner),
         Box::new(CraneliftRunner::default()),
@@ -1666,4 +1666,59 @@ fn texture_sample_implicit_lod_with_bias() {
     for k in 0..3 { assert!((p[k] - 0.5).abs() < 1e-6,
         "lane {k}: expected 0.5, got {} (full {:?})", p[k], p); }
     assert!((p[3] - 1.0).abs() < 1e-6);
+}
+
+/// The CPU renderer's implicit level is 0, so a bias of 1 reads level 1 and a
+/// negative one still reads level 0. (The interpreter has no mip levels.)
+#[test]
+fn texture_sample_bias_picks_the_mip_level() {
+    let level0: Vec<u8> = [255, 0, 0, 255].repeat(4);
+    let level1: Vec<u8> = vec![0, 0, 255, 255];
+    let desc = |data: &[u8], side: u32, mips: &[TexDesc]| TexDesc {
+        data: data.as_ptr(),
+        width: side, height: side, stride_bytes: side * 4,
+        format: TexFormat::Rgba8Unorm as u32,
+        depth: 1, slice_bytes: 0,
+        mip_count: mips.len() as u32,
+        mip_descs: if mips.is_empty() { std::ptr::null() } else { mips.as_ptr() },
+    };
+    let mips = [desc(&level0, 2, &[]), desc(&level1, 1, &[])];
+    let tex_desc = desc(&level0, 2, &mips);
+    let samp_desc = SamplerDesc {
+        mip_linear: 0,
+        mag_filter: FilterMode::Linear as u32,
+        min_filter: FilterMode::Linear as u32,
+        wrap_s: WrapMode::ClampToEdge as u32,
+        wrap_t: WrapMode::ClampToEdge as u32,
+        compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
+    };
+    let mut uniforms = descriptor_table_buffer(1);
+    unsafe {
+        write_helper_pointers(&mut uniforms,
+            atrium_spv_runtime::atrium_tex_sample_2d,
+            atrium_spv_runtime::atrium_tex_fetch_2d,
+            atrium_spv_runtime::atrium_tex_sample_2d_lod,
+            atrium_spv_runtime::atrium_tex_sample_2d_array,
+            atrium_spv_runtime::atrium_tex_sample_cube,
+            atrium_spv_runtime::atrium_tex_gather_2d,
+            atrium_spv_runtime::atrium_tex_sample_2d_array_lod,
+            atrium_spv_runtime::atrium_tex_sample_cube_lod,
+            atrium_spv_runtime::atrium_tex_sample_2d_dref,
+            atrium_spv_runtime::atrium_deriv);
+        write_descriptor_slot(&mut uniforms, 0,
+            &tex_desc as *const _, &samp_desc as *const _);
+    }
+    let inputs = ShaderInputs { uniforms, ..ShaderInputs::default() };
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    for (bias, want) in [(0.0, red), (1.0, blue), (-1.0, red)] {
+        let spirv = build_sample_centre_bias_shader(bias);
+        let runners: [&dyn ShaderRunner; 2] = [&CraneliftRunner, &BespokeRunner];
+        for runner in runners {
+            let out = runner.run(&spirv, &inputs)
+                .unwrap_or_else(|e| panic!("bias {bias}: {}: {e}", runner.name()));
+            assert_eq!(out.pixels[0], want, "bias {bias}: {}", runner.name());
+        }
+    }
 }

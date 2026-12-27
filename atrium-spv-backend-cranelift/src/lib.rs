@@ -455,6 +455,10 @@ fn emit_function(
     clif_module: &mut ObjectModule,
     func: &atrium_spv_ir::Function,
 ) -> Result<(), BackendError> {
+    if func.sample_mask_output.is_some() {
+        // There is no argument for it: the store would land in colour output 0.
+        return Err(BackendError::Unsupported("gl_SampleMask output".into()));
+    }
     let pointer_type = clif_module.target_config().pointer_type();
     let sig = build_signature(func.stage, pointer_type)?;
     let symbol_name = exported_symbol_name(func);
@@ -2634,9 +2638,9 @@ impl FnTranslator {
                 self.scalars.insert(result.id, res);
                 Ok(())
             }
-            Op::ImageSampleBias { .. } | Op::ImageSampleDrefExplicitLod { .. } => {
+            Op::ImageSampleDrefExplicitLod { .. } => {
                 return Err(BackendError::Unsupported(
-                    "ImageSampleBias / ImageSampleDrefExplicitLod not supported in cranelift backend".to_string(),
+                    "ImageSampleDrefExplicitLod not supported in cranelift backend".to_string(),
                 ));
             }
             Op::ImageSampleDref { sampled_image, coord, dref } => {
@@ -2700,7 +2704,9 @@ impl FnTranslator {
                 self.scalars.insert(result.id, res);
                 Ok(())
             }
+            // An implicit level is always 0 here, so a bias is the level.
             Op::ImageSampleImplicitLod { sampled_image, coord }
+            | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
                 if is_subpass_ty(&sampled_image.ty) {
                     return Err(BackendError::Unsupported(
@@ -2742,7 +2748,8 @@ impl FnTranslator {
                 //   #48 sample_2d_array_lod  (ExplicitLod, 2DArray)
                 //   #56 sample_cube_lod      (ExplicitLod, Cube)
                 let explicit_lod: Option<ClifValue> = match &inst.op {
-                    Op::ImageSampleExplicitLod { lod, .. } => {
+                    Op::ImageSampleExplicitLod { lod, .. }
+                    | Op::ImageSampleBias { bias: lod, .. } => {
                         let lv = *self.scalars.get(&lod.id).ok_or_else(||
                             BackendError::Internal(format!(
                                 "ImageSampleExplicitLod lod {:?} not \
@@ -3921,6 +3928,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                sample_mask_output: None,
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
@@ -4006,6 +4014,7 @@ mod tests {
                     output_varying_byte_offset: HashMap::new(),
                     input_varying_byte_offset: HashMap::new(),
                     frag_depth_output: None,
+                    sample_mask_output: None,
                     ubo_bindings: HashMap::new(),
                     varying_output_bytes: 0,
                     scratch_bytes: 0,
@@ -4058,6 +4067,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                sample_mask_output: None,
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
@@ -4106,6 +4116,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                sample_mask_output: None,
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
@@ -4424,6 +4435,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                sample_mask_output: None,
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,

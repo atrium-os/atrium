@@ -1432,10 +1432,12 @@ specifically supports:
   uv, bias)` lowers to `OpImageSampleImplicitLod` with the
   `Bias` image-operand.  Tier-2's implicit-LOD collapses to
   mip 0 (no 2×2 quad), so the bias *is* the effective LOD.
-  Frontend translates Bias to an `Op::ImageSampleExplicitLod`
-  carrying the bias as the lod operand; the existing
-  `sample_2d_lod` (#16) helper handles the rest.  No new
-  helpers; no backend changes.
+  The frontend keeps the bias (`Op::ImageSampleBias`; the GPU
+  compilers use it as one) and each CPU backend samples it as
+  an `Op::ImageSampleExplicitLod` at that level, with the
+  existing `sample_2d_lod` (#16) helper.  A shader that writes
+  `gl_SampleMask` is refused: the CPU backends have no
+  argument for it.
   Projective texturing (Arc 37): `OpImageSampleProjImplicitLod`
   / `OpImageSampleProjExplicitLod` lower at the frontend with
   `Op::VectorExtract` (per-lane peel) + `Op::FDiv` (per-lane

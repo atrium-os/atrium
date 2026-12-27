@@ -219,6 +219,10 @@ fn exported_symbol_name(func: &Function) -> String {
 /// Lower one function. Returns its machine code and the PC-map entries
 /// `(body offset, SPIR-V offset)`.
 fn emit_function(func: &Function) -> Result<(Vec<u8>, Vec<(u32, u32)>), BackendError> {
+    if func.sample_mask_output.is_some() {
+        // There is no argument for it: the store would land in colour output 0.
+        return Err(BackendError::Unsupported("gl_SampleMask output".into()));
+    }
     let mut vc = vcode::lower(func)?;
     vcode::thread_jumps(&mut vc);
     vcode::fold_immediates(&mut vc);

@@ -293,6 +293,10 @@ pub fn compile_blob(module: &Module, target: Target)
 fn emit_function_auto(
     func: &Function,
 ) -> Result<(Vec<u8>, Vec<(u32, u32)>), BackendError> {
+    if func.sample_mask_output.is_some() {
+        // There is no argument for it: the store would land in colour output 0.
+        return Err(BackendError::Unsupported("gl_SampleMask output".into()));
+    }
     // Testing lever: force spill mode so SMALL kernels (the
     // whole differential suite) exercise the spill machinery.
     if std::env::var("ATRIUM_SPV_FORCE_SPILL").is_ok() {
@@ -4667,10 +4671,9 @@ fn emit_function(
             // cranelift backend, which lowers it through the
             // `atrium_tex_sample_2d_dref` helper (#64).
             Op::ImageSampleDref { .. }
-            | Op::ImageSampleDrefExplicitLod { .. }
-            | Op::ImageSampleBias { .. } => {
+            | Op::ImageSampleDrefExplicitLod { .. } => {
                 return Err(BackendError::Unsupported(
-                    "ImageSampleDref / ImageSampleBias -- not handled by bespoke".into()));
+                    "ImageSampleDref -- not handled by bespoke".into()));
             }
             Op::Derivative { .. } => {
                 // Screen-space derivatives need the 2x2-quad
@@ -4680,7 +4683,9 @@ fn emit_function(
                 return Err(BackendError::Unsupported(
                     "Derivative (dFdx/dFdy/fwidth) -- handled by cranelift".into()));
             }
+            // An implicit level is always 0 here, so a bias is the level.
             Op::ImageSampleImplicitLod { sampled_image, coord }
+            | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
                 if is_subpass_ty(&sampled_image.ty) {
                     return Err(BackendError::Unsupported(
@@ -4792,7 +4797,8 @@ fn emit_function(
                 //   #48 sample_2d_array_lod  (ExplicitLod, 2DArray)
                 //   #56 sample_cube_lod      (ExplicitLod, Cube)
                 let explicit_lod_v: Option<asm::Vreg> = match &inst.op {
-                    Op::ImageSampleExplicitLod { lod, .. } => {
+                    Op::ImageSampleExplicitLod { lod, .. }
+                    | Op::ImageSampleBias { bias: lod, .. } => {
                         let lv = *scalars.get(&lod.id).ok_or_else(||
                             BackendError::Internal(format!(
                                 "ImageSampleExplicitLod lod {:?} not \
@@ -7294,7 +7300,8 @@ fn compute_last_use_flat(
                     for lid in &lane_ids { mark(*lid); }
                 }
             }
-            Op::ImageSampleExplicitLod { sampled_image, coord, lod } => {
+            Op::ImageSampleExplicitLod { sampled_image, coord, lod }
+            | Op::ImageSampleBias { sampled_image, coord, bias: lod } => {
                 mark(sampled_image.id);
                 mark(coord.id);
                 mark(lod.id);
@@ -7967,6 +7974,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                sample_mask_output: None,
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
@@ -8019,6 +8027,7 @@ mod tests {
                     output_varying_byte_offset: HashMap::new(),
                     input_varying_byte_offset: HashMap::new(),
                     frag_depth_output: None,
+                    sample_mask_output: None,
                     ubo_bindings: HashMap::new(),
                     varying_output_bytes: 0,
                     scratch_bytes: 0,
