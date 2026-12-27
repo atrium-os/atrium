@@ -35,8 +35,12 @@ mod program {
             Ok(root) => root,
             Err(e) => stop_saying(1, e.word()),
         };
-        if let Err(e) = root.start_memory_manager() {
-            stop_saying(2, e.word())
+        let memory = match root.start_memory_manager() {
+            Ok(memory) => memory,
+            Err(e) => stop_saying(2, e.word()),
+        };
+        if let Err(e) = root.start_loader(&memory) {
+            stop_saying(4, e.word())
         }
         stop_saying(3, root.serve().word())
     }

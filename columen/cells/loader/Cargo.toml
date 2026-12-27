@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "columen-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -27,6 +33,9 @@ columen-hal = { path = "../../hal" }
 columen-memory = { path = "../memory" }
 columen-place = { path = "../place" }
 columen-rt = { path = "../rt" }
+columen-sha256 = { path = "../sha256" }
+
+[build-dependencies]
 columen-sha256 = { path = "../sha256" }
 
 [dev-dependencies]

@@ -10,7 +10,11 @@
 /// A new cell. Words: its number, how many bytes its file has, the
 /// limit of its account in chunks of the memory manager's, the slots
 /// of its CNode and the bytes of its stack, each as a power of two,
-/// and whether it gets a way to its account (1 or 0).
+/// and whether it gets a way to its account (1 or 0). Answer: the
+/// numbers of the two accounts with the memory manager that it is
+/// made from, its own and that of its file's copy, for whoever has a
+/// way there that reaches every account: to end the cell when the
+/// loader is gone.
 pub const BEGIN: u16 = 1;
 /// The next part of its file. Words: the cell, how many bytes went
 /// before, and the bytes, eight to a word with the first the lowest,
@@ -43,6 +47,11 @@ pub const STATE: u16 = 7;
 
 /// The most words of a file in one message.
 pub const MOST_PART: usize = columen_rt::buffer::MOST_WORDS + 6 - 2;
+
+/// What the loader says to whoever started it, once, in a call: it is
+/// there and serves when that is answered. Word: for how many cells
+/// it has room.
+pub const READY: u16 = 1;
 
 /// The answer: done, with the words above.
 pub const DONE: u16 = 0;

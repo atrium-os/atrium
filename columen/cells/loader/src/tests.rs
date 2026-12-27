@@ -303,6 +303,16 @@ impl Bench {
             words: all,
             caps: caps.len() as u8,
         });
+        // What came with it is gone or went where it was to, or the
+        // next message could bring nothing.
+        if self.gate.fails.get().is_none() && self.gate.failed.get().is_none() {
+            assert_eq!(self.loader.landed, 0);
+        }
+        // What failed can only be ended.
+        if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
+            let stage = self.row(badge, *name).stage;
+            assert!(matches!(stage, Stage::Broken | Stage::Ending), "{stage:?}");
+        }
         (answer.label, answer.words().to_vec())
     }
 
@@ -316,7 +326,13 @@ impl Bench {
 
     fn begin(&mut self, badge: u64, name: u64, file: &[u8], limit: u64, account: u64) -> u16 {
         let words = [name, file.len() as u64, limit, 5, 14, account];
-        self.ask(badge, BEGIN, &words, &[]).0
+        let (label, words) = self.ask(badge, BEGIN, &words, &[]);
+        if label == DONE {
+            let row = self.row(badge, name);
+            assert_eq!(words, [row.account, row.copy]);
+            assert!(row.account != 0 && row.copy != 0 && row.account != row.copy);
+        }
+        label
     }
 
     /// The part of the file from `sent` on, of at most so many words.
@@ -470,7 +486,12 @@ impl Bench {
             there.resize(s.pages() as usize * 4096, 0);
             for (page, want) in (s.at..).step_by(4096).zip(there.chunks(4096)) {
                 let (is, found) = pages.remove(&page).expect("a page is missing");
-                assert_eq!(is, access(s.to));
+                let want_access = match s.to {
+                    Use::Read => Access::Read,
+                    Use::Write => Access::Write,
+                    Use::Run => Access::Exec,
+                };
+                assert_eq!(is, want_access);
                 let found = found.unwrap_or_else(|| vec![0; 4096]);
                 assert!(found == want, "other bytes at {page:#x}");
             }
@@ -1071,6 +1092,43 @@ fn when_it_is_full_one_ends_and_one_more_begins() {
     for name in (0..24).filter(|n| *n != 11) {
         b.end(1, name);
     }
+    b.nothing_left(&before);
+}
+
+/// It is given things until there is no more room for their names; the
+/// next is refused, changes nothing, and the cell runs.
+#[test]
+fn what_there_is_no_room_to_name_is_not_taken() {
+    let file = small_file();
+    let mut b = Bench::new(4, 2, core::slice::from_ref(&file));
+    let before = b.shared.state.get();
+    let bell = b.thing(ObjectType::Notification);
+    let (parent, time) = (
+        b.thing(ObjectType::Endpoint),
+        b.thing(ObjectType::SchedContext),
+    );
+    assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+    assert_eq!(b.send(1, 1, &file), DONE);
+    let words = [1, u64::from(Given::Service.raw()), 3];
+    for _ in 0..MOST_ENTRIES - 2 {
+        assert_eq!(b.ask(1, GIVE, &words, &[bell]).0, DONE);
+    }
+    assert_eq!(b.ask(1, GIVE, &words, &[bell]).0, REFUSED);
+    assert_eq!(b.run(1, 1, 0, time, parent), DONE);
+    let cell = Cell_ {
+        badge: 1,
+        name: 1,
+        file: 0,
+        sent: 0,
+        account: false,
+        reserve: false,
+        given: vec![(Given::Service, Some(bell), 3); MOST_ENTRIES - 2],
+        time,
+        parent,
+        how: How::Running,
+    };
+    b.runs(1, 1, &file, &cell);
+    b.end(1, 1);
     b.nothing_left(&before);
 }
 

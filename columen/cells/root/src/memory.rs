@@ -30,12 +30,12 @@ const FIRST: u32 = 5;
 /// five.
 const BLOCKS: usize = MOST_GIVEN - 5;
 
-/// How long it has to be ready, in nanoseconds.
+/// How long a server has to be ready, in nanoseconds.
 const READY_WITHIN: u64 = 5_000_000_000;
 /// Its stack.
 pub(crate) const STACK_BITS: u8 = 16;
 /// Its time until it is ready: every other count.
-const START: Time = Time::Reserve(1 << 21, 1 << 22);
+pub(crate) const START: Time = Time::Reserve(1 << 21, 1 << 22);
 /// Its time from then on, for what nobody lends it any: an eighth.
 const RESERVE: (u64, u64) = (1 << 20, 1 << 23);
 
@@ -153,30 +153,7 @@ impl<G: Gate> Root<'_, G> {
             root.fill(new, &plan)
         })?;
 
-        let soon = || {
-            let clock = self.clock.as_ref()?;
-            clock.after(counter(), READY_WITHIN)
-        };
-        let deadline = soon().unwrap_or(FOREVER);
-        let gone = Error::Kernel(Status::PeerGone);
-        let (chunks, beyond) = match self.next(None, deadline)? {
-            Event::Called(m) if m.badge == MANAGER && m.label == READY && m.words == 2 => {
-                let [chunks, beyond, ..] = m.first;
-                (chunks, beyond)
-            }
-            Event::Called(m) => return Err(Error::BadAnswer(u64::from(m.label))),
-            _ => return Err(gone),
-        };
-        let sched = self.cell(MANAGER).ok_or(gone)?.sched;
-        let (budget, period) = RESERVE;
-        self.own
-            .sched_control
-            .configure(&k, sched, budget, period, self.own.core)?;
-        match self.next(Some(&Message::empty(READY)), NO_WAIT) {
-            Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => {}
-            Ok(_) => return Err(gone),
-            Err(e) => return Err(e),
-        }
+        let [chunks, beyond, ..] = self.ready(MANAGER, READY, 2)?;
         Ok(Memory {
             opener: Opener(Cap::at(master_at)),
             endpoint,
@@ -184,5 +161,38 @@ impl<G: Gate> Root<'_, G> {
             beyond,
             left_out,
         })
+    }
+
+    /// Wait until server `number`, which was just started, says with
+    /// `label` and so many words that it is ready; then it has only
+    /// its reserve, and is answered.
+    ///
+    /// # Errors
+    /// The kernel's, `TimedOut` among them; `PeerGone` if it stopped,
+    /// or [`Error::BadAnswer`] with what it said if it was not that.
+    pub(crate) fn ready(&mut self, number: u64, label: u16, words: u8) -> Result<[u64; 6], Error> {
+        let soon = || {
+            let clock = self.clock.as_ref()?;
+            clock.after(counter(), READY_WITHIN)
+        };
+        let deadline = soon().unwrap_or(FOREVER);
+        let gone = Error::Kernel(Status::PeerGone);
+        let said = match self.next(None, deadline)? {
+            Event::Called(m) if m.badge == number && m.label == label && m.words == words => {
+                m.first
+            }
+            Event::Called(m) => return Err(Error::BadAnswer(u64::from(m.label))),
+            _ => return Err(gone),
+        };
+        let sched = self.cell(number).ok_or(gone)?.sched;
+        let (budget, period) = RESERVE;
+        self.own
+            .sched_control
+            .configure(&self.k, sched, budget, period, self.own.core)?;
+        match self.next(Some(&Message::empty(label)), NO_WAIT) {
+            Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(said),
+            Ok(_) => Err(gone),
+            Err(e) => Err(e),
+        }
     }
 }

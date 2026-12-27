@@ -10,6 +10,7 @@
 extern crate std;
 
 pub mod grants;
+pub mod loader;
 pub mod memory;
 #[cfg(feature = "test-kernel")]
 pub mod second;

@@ -6,6 +6,7 @@
 //! in a build for one.
 
 use crate::grants::{remove, What};
+use crate::loader::{Loader, LOADER};
 use crate::memory::{Memory, MANAGER};
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
 use crate::starting::{Plan, Time};
@@ -15,6 +16,7 @@ use columen_abi::{
     Access, Error as Status, Fault, Method, ObjectType, Rights, SlotAddr, Transfer, Trap, FOREVER,
     NO_WAIT,
 };
+use columen_loader::client::{New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
@@ -398,6 +400,29 @@ fn once_more<G: Gate>(
 
 include!(concat!(env!("OUT_DIR"), "/PROBE.rs"));
 
+/// Whether this is the probe's call with everything of it as it is to
+/// be: `number` twice, and in these slots of its CNode something and
+/// in no other.
+fn whole_probe<G: Gate>(
+    root: &Root<'_, Noted<G>>,
+    heard: &Result<Event, Error>,
+    number: u64,
+    slots: u64,
+) -> bool {
+    // The constants of the program, worked out here once more.
+    let mut word = 1u64;
+    let mut read = 0u64;
+    for n in 0..700u32 {
+        word = word.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        read = read.wrapping_add(word.rotate_left(n & 63));
+    }
+    matches!(heard, Ok(Event::Called(m)) if m.badge == number
+        && m.label == 1
+        && m.words == 7
+        && m.first == [number, 0x1234, 0x1235, 0, read, 1]
+        && m.word(&root.k, 6) == Some(slots))
+}
+
 /// A cell with a program of its own (`columen-probe`): it finds its
 /// record, its constants, its data and its noughts as they are to
 /// be, in a second life as in the first; and a cell that cannot be
@@ -422,13 +447,6 @@ fn own_program<G: Gate>(
             .and_then(|c| c.after(counter(), 2_000_000_000))
             .unwrap_or(FOREVER)
     };
-    // The constants of the program, worked out here once more.
-    let mut word = 1u64;
-    let mut read = 0u64;
-    for n in 0..700u32 {
-        word = word.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-        read = read.wrapping_add(word.rotate_left(n & 63));
-    }
     let free = root.slots.free();
     for (started, whole, ended) in [
         ("cell-started", "cell-is-whole", "cell-ends"),
@@ -442,13 +460,7 @@ fn own_program<G: Gate>(
             return Ok(());
         }
         let heard = root.next(None, soon());
-        said.check(
-            whole,
-            matches!(heard, Ok(Event::Called(m)) if m.badge == CELL
-                && m.label == 1
-                && m.words == 6
-                && m.first == [CELL, 0x1234, 0x1235, 0, read, 1]),
-        );
+        said.check(whole, whole_probe(root, &heard, CELL, 0b10));
         let end = root.next(Some(&Message::empty(1)), soon());
         let own = matches!(end, Ok(Event::Stopped(r)) if r.badge == CELL
             && r.fault == Some(Fault::UndefinedInstruction)
@@ -517,7 +529,7 @@ fn memory<G: Gate>(
     let Some(it) = said.done("memory-started", started) else {
         return Ok(());
     };
-    said.check("memory-has-room", room(root));
+    said.check("memory-has-room", room(root, MANAGER));
     let clock = root.clock;
     let soon = || {
         clock
@@ -663,17 +675,20 @@ fn memory<G: Gate>(
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;
     said.check("all-is-back", after == whole);
+    if let Err(e) = loading(root, said, &it) {
+        said.why(&e);
+        said.check("loading", false);
+    }
     root.slots.give_back(way_slot);
     root.slots.give_back(chunk_slot);
     Ok(())
 }
 
-/// How much of the memory the memory manager's cell is made from is
-/// left: it is all taken here, piece by piece, and each piece let go
+/// How much of the memory cell `number` is made from is left: it is all taken here, piece by piece, and each piece let go
 /// at once, which gives none of it back.
-fn room<G: Gate>(root: &mut Root<'_, Noted<G>>) -> bool {
+fn room<G: Gate>(root: &mut Root<'_, Noted<G>>, number: u64) -> bool {
     let k = root.k;
-    let memory = root.grants.of(MANAGER).find_map(|row| match row.what {
+    let memory = root.grants.of(number).find_map(|row| match row.what {
         What::Memory(bits) => Some((root.grants.at(&row)?, bits)),
         _ => None,
     });
@@ -692,7 +707,9 @@ fn room<G: Gate>(root: &mut Root<'_, Noted<G>>) -> bool {
     }
     root.slots.give_back(index);
     Line::new()
-        .text("root memory room")
+        .text("root room of")
+        .hex(number)
+        .text(" left")
         .hex(left)
         .text(" of")
         .hex(1u64.checked_shl(u32::from(bits)).unwrap_or(0))
@@ -797,6 +814,250 @@ fn taken_from<G: Gate>(
     said.check("pages-are-taken-from-it", closed == Ok(()) && lost && down);
     Ok(())
 }
+
+include!(concat!(env!("OUT_DIR"), "/PROBE_FILE.rs"));
+
+/// The number of the cells the loader starts, as the root task names
+/// them and as their calls are badged.
+const LOADED: u64 = 6;
+/// The answer after which the probe goes on for ever.
+const STAY: u16 = 9;
+/// What the loader is told of each.
+const NEW: New = New {
+    limit: 2,
+    slot_bits: 5,
+    stack_bits: 14,
+    account: false,
+};
+
+/// What the root task starts cells through the loader with: their
+/// time's memory, slots for the time and for their way back.
+struct Bench {
+    loader: Loader,
+    memory: Untypeds,
+    time: SlotAddr,
+    parent: Cap<Endpoint>,
+}
+
+impl Bench {
+    /// The probe as a cell of the loader's, with a service and a chunk
+    /// of memory if it has no account: its account's number.
+    fn start<G: Gate>(
+        &self,
+        root: &Root<'_, Noted<G>>,
+        account: bool,
+        soon: impl Fn() -> u64,
+    ) -> Result<u64, NoCell> {
+        let (k, asker) = (root.k, self.loader.asker);
+        let new = New { account, ..NEW };
+        let (number, _) = asker.begin(&k, LOADED, PROBE_FILE.len(), &new, soon())?;
+        asker.file(&k, LOADED, PROBE_FILE, &soon)?;
+        if !account {
+            let service = (self.parent.slot(), Rights::WRITE);
+            asker.give(&k, LOADED, (Given::Service, 1), service, soon())?;
+            asker.memory(&k, LOADED, soon())?;
+        }
+        let time: Cap<Sched> = self
+            .memory
+            .make_at(&k, self.time, 0)
+            .map_err(NoCell::Call)?;
+        let configured =
+            root.own
+                .sched_control
+                .configure(&k, time, 1 << 20, 1 << 21, root.own.core);
+        configured.map_err(NoCell::Call)?;
+        asker.start(&k, LOADED, (time, false), self.parent, &soon)?;
+        // The loader has the time now, and nobody else.
+        let deleted = root.own.root.delete(&k, self.time.index());
+        deleted.map_err(NoCell::Call)?;
+        Ok(number)
+    }
+
+    /// The probe's file with byte `at` another, as far as the loader
+    /// takes it.
+    fn damaged<G: Gate>(
+        &self,
+        root: &Root<'_, Noted<G>>,
+        (at, byte): (usize, u8),
+        soon: impl Fn() -> u64,
+    ) -> Result<(), NoCell> {
+        let (k, asker) = (root.k, self.loader.asker);
+        asker.begin(&k, LOADED, PROBE_FILE.len(), &NEW, soon())?;
+        let mut before = 0usize;
+        for part in PROBE_FILE.chunks(PART) {
+            let mut bytes = [0u8; PART];
+            for (n, (to, from)) in bytes.iter_mut().zip(part).enumerate() {
+                *to = if before.checked_add(n) == Some(at) {
+                    byte
+                } else {
+                    *from
+                };
+            }
+            let part = bytes.get(..part.len()).unwrap_or(&[]);
+            let went = u64::try_from(before).unwrap_or(0);
+            asker.part(&k, LOADED, went, part, soon())?;
+            before = before.saturating_add(part.len());
+        }
+        Ok(())
+    }
+}
+
+/// An error of the loader's client as one of the runtime's.
+fn not(e: NoCell) -> Error {
+    match e {
+        NoCell::Call(e) => e,
+        NoCell::Answer(label) => Error::BadAnswer(u64::from(label)),
+        NoCell::Refused => Error::BadAnswer(1),
+        NoCell::Limit => Error::BadAnswer(2),
+        NoCell::NotAllowed => Error::BadAnswer(3),
+        NoCell::NoEnd => Error::BadAnswer(5),
+        NoCell::Failed(e) => Error::BadAnswer(e << 8 | 4),
+    }
+}
+
+/// The loader: it starts the probe from its file, ends it, refuses
+/// what is not on its list or is no program, and what it started
+/// outlasts it.
+fn loading<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    it: &Memory,
+) -> Result<(), Error> {
+    let k = root.k;
+    let started = root.start_loader(it);
+    let Some(loader) = said.done("loader-started", started) else {
+        return Ok(());
+    };
+    said.check("loader-has-room", room(root, LOADER));
+    let clock = root.clock;
+    let within = |ns| {
+        let at = clock.and_then(|c| c.after(counter(), ns));
+        at.unwrap_or(FOREVER)
+    };
+    let soon = || within(2_000_000_000);
+    let asker = loader.asker;
+    let memory: Cap<Untyped> = root.memory.make(&k, &mut root.slots, 12)?;
+    let (_, time) = root.slots.take().ok_or(Error::NoSlot)?;
+    let (parent, parent_at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let ask = Rights::WRITE.union(Rights::GRANT);
+    root.own
+        .root
+        .mint(&k, root.endpoint.slot(), parent, ask, LOADED)?;
+    let bench = Bench {
+        loader,
+        memory: Untypeds::of(memory, 12),
+        time,
+        parent: Cap::at(parent_at),
+    };
+    let before = it.opener.state(&k, soon()).map_err(no)?;
+    let none = |k: &Kernel<'_, Noted<G>>| {
+        asker.state(k, soon()) == Ok((0, 64)) && it.opener.state(k, soon()) == Ok(before)
+    };
+    said.check("loader-state", loader.cells == 64 && none(&k));
+
+    let began = bench.start(root, false, soon).map_err(not);
+    if said.done("program-loaded", began).is_none() {
+        let _ = asker.end(&k, LOADED, soon);
+        return Ok(());
+    }
+    let heard = root.next(None, soon());
+    // Its way back, the service and the chunk.
+    said.check(
+        "loaded-cell-is-whole",
+        whole_probe(root, &heard, LOADED, 0b1110),
+    );
+    let end = root.next(Some(&Message::empty(1)), soon());
+    said.check(
+        "loaded-cells-fault-is-heard",
+        matches!(end, Ok(Event::Stranger(r)) if r.badge == LOADED
+            && r.fault == Some(Fault::UndefinedInstruction)),
+    );
+    let there = asker.state(&k, soon()) == Ok((1, 63));
+    let ended = asker.end(&k, LOADED, soon);
+    said.check("loaded-cell-ended", there && ended == Ok(()) && none(&k));
+
+    let account = bench.start(root, true, soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    said.check(
+        "loaded-cell-has-pages",
+        matches!(heard, Ok(Event::Called(m)) if m.badge == LOADED && m.label == 2
+            && m.first[0] >= columen_memory::REGION && m.first[1] == 3 && m.first[2] == 1),
+    );
+    let heard = root.next(Some(&Message::empty(1)), soon());
+    let whole = whole_probe(root, &heard, LOADED, 0b110);
+    // It goes on: neither a call nor a fault comes.
+    let quiet = |heard: Result<Event, Error>| refused(&heard, Status::TimedOut);
+    let on = quiet(root.next(Some(&Message::empty(STAY)), within(5_000_000)));
+    let ended = asker.end(&k, LOADED, soon);
+    let gone = quiet(root.next(None, within(5_000_000)));
+    said.check(
+        "ended-while-it-runs",
+        account != 0 && whole && on && ended == Ok(()) && gone && none(&k),
+    );
+
+    let last = PROBE_FILE.len().saturating_sub(1);
+    let bit = PROBE_FILE.last().map_or(0, |b| b ^ 1);
+    let changed = bench.damaged(root, (last, bit), soon);
+    let ended = asker.end(&k, LOADED, soon);
+    said.check(
+        "one-bit-changed-is-refused",
+        changed == Err(NoCell::NotAllowed) && ended == Ok(()) && none(&k),
+    );
+    // On the list, with its first segment to be written and run.
+    let both = bench.damaged(root, WRITTEN_AND_RUN, soon);
+    let ended = asker.end(&k, LOADED, soon);
+    said.check(
+        "written-and-run-is-refused",
+        both == Err(NoCell::NotAllowed) && ended == Ok(()) && none(&k),
+    );
+
+    // More than it has rows for: ended with half a file, or running.
+    let mut fine = 0u32;
+    for n in 0..300u32 {
+        let one = if n.checked_rem(15) == Some(0) {
+            let began = bench.start(root, false, soon);
+            let heard = root.next(None, soon());
+            began.is_ok() && whole_probe(root, &heard, LOADED, 0b1110)
+        } else {
+            let began = asker.begin(&k, LOADED, PROBE_FILE.len(), &NEW, soon());
+            let part = PROBE_FILE.get(..PART).unwrap_or(&[]);
+            began.is_ok() && asker.part(&k, LOADED, 0, part, soon()).is_ok()
+        };
+        let ended = asker.end(&k, LOADED, soon);
+        fine = fine.saturating_add(u32::from(one && ended == Ok(())));
+    }
+    said.check("loaded-cells-come-and-go", fine == 300 && none(&k));
+
+    // It stops, and what it started runs on, until the root task ends
+    // that by its own way to the memory manager.
+    let account = bench.start(root, false, soon).map_err(not)?;
+    let thread = root.cell(LOADER).map(|cell| cell.thread);
+    let stopped = thread.is_some_and(|thread| thread.suspend(&k).is_ok());
+    let deaf = asker.state(&k, within(5_000_000)).is_err();
+    let heard = root.next(None, soon());
+    let whole = whole_probe(root, &heard, LOADED, 0b1110);
+    let on = quiet(root.next(Some(&Message::empty(STAY)), within(5_000_000)));
+    said.check("cells-outlast-the-loader", stopped && deaf && whole && on);
+    let ended = it.opener.end(&k, account, soon());
+    let back = it.opener.state(&k, soon()) == Ok(before);
+    let had = root.grants.of(LOADER).count();
+    let down = had > 5 && root.take_down(LOADER) == Ok(had);
+    said.check("ended-without-the-loader", ended == Ok(()) && back && down);
+    for slot in [
+        asker.0.slot(),
+        loader.endpoint.slot(),
+        parent_at,
+        memory.slot(),
+    ] {
+        root.own.root.delete(&k, slot.index())?;
+        root.slots.give_back(slot.index());
+    }
+    root.slots.give_back(time.index());
+    Ok(())
+}
+
+/// Where the first program header has its flags, and all of them.
+const WRITTEN_AND_RUN: (usize, u8) = (68, 7);
 
 /// The rest of what is offered, on objects made for it.
 fn tour<G: Gate>(

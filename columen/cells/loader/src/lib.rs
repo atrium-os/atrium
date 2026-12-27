@@ -23,6 +23,7 @@
 #![no_std]
 
 pub mod calls;
+pub mod client;
 #[cfg(test)]
 mod tests;
 
@@ -271,6 +272,9 @@ pub struct Request {
     pub caps: u8,
 }
 
+/// For how many cells the loader's program has room.
+pub const CELLS: usize = 64;
+
 /// The most words of a message.
 pub const WORDS: usize = MOST_PART + 2;
 
@@ -390,9 +394,14 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             return match (row, free, rest) {
                 (None, Some(n), [length, limit, slot_bits, stack_bits, account]) => {
                     let asked = [*length, *limit, *slot_bits, *stack_bits, *account];
-                    self.on(n, 0, |own, at, row| {
+                    let mut answer = self.on(n, 0, |own, at, row| {
                         own.begin(at, row, (asker, *name), asked).map(|()| 0)
-                    })
+                    });
+                    if let (DONE, Some(row)) = (answer.label, self.rows.get(n)) {
+                        answer.words = [row.account, row.copy];
+                        answer.count = 2;
+                    }
+                    answer
                 }
                 _ => refused,
             };
@@ -646,8 +655,8 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         let sheets = length.div_ceil(SHEET).saturating_add(1);
         let chunks = sheets.div_ceil(SHEETS_IN_CHUNK);
         let limit = u64::try_from(chunks).map_err(|_| Why::Refused)?;
+        // The way to it stays where it is, and goes with it.
         row.copy = self.account(limit, way)?;
-        self.drop_way(way)?;
         for (_, n) in (0..chunks).zip(COPY_CHUNK..) {
             let into = SlotAddr::root(slot(n));
             let bits = self.chunk(row.copy, into)?;

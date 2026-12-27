@@ -53,6 +53,17 @@ pub enum Given {
     /// The number says of which: whoever starts the cell and the cell
     /// agree on it.
     Service = 8,
+    /// Its own address space, to map into. Nothing is mapped in the
+    /// `2^`[`crate::window::WINDOW_BITS`] bytes from
+    /// [`crate::start::WINDOW_AT`] on.
+    Space = 9,
+    /// The right to vouch for code: to endorse, and no more.
+    Exec = 10,
+    /// The trap page, to be read, for the cells it starts.
+    TrapPage = 11,
+    /// No capability of its own: how many counts of the time counter
+    /// it is to wait at most for an answer from what is in this slot.
+    Patience = 12,
 }
 
 impl Given {
@@ -68,6 +79,10 @@ impl Given {
             6 => Given::Free,
             7 => Given::Account,
             8 => Given::Service,
+            9 => Given::Space,
+            10 => Given::Exec,
+            11 => Given::TrapPage,
+            12 => Given::Patience,
             _ => return None,
         })
     }
@@ -84,6 +99,10 @@ impl Given {
             Given::Free => 6,
             Given::Account => 7,
             Given::Service => 8,
+            Given::Space => 9,
+            Given::Exec => 10,
+            Given::TrapPage => 11,
+            Given::Patience => 12,
         }
     }
 }

@@ -21,9 +21,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("cargo:rerun-if-changed=../program.ld");
     take_in("MEMORY", "COLUMEN_CELL_MEMORY", machine)?;
+    take_in("LOADER_IMAGE", "COLUMEN_CELL_LOADER", machine)?;
     if env::var_os("CARGO_FEATURE_TEST_KERNEL").is_some() {
         take_in("PROBE", "COLUMEN_CELL_PROBE", machine)?;
+        whole("PROBE_FILE", "COLUMEN_CELL_PROBE")?;
     }
+    Ok(())
+}
+
+/// Write `$OUT_DIR/<name>.rs`, the bytes of the file the variable
+/// names, or none.
+fn whole(name: &str, variable: &str) -> Result<(), Box<dyn Error>> {
+    let bytes = match env::var(variable) {
+        Ok(path) => format!("include_bytes!({:?})", fs::canonicalize(path)?),
+        Err(_) => "&[]".to_owned(),
+    };
+    let text = format!(
+        "/// The file of {variable}, as it was when this was built.\n\
+         pub static {name}: &[u8] = {bytes};\n"
+    );
+    fs::write(
+        Path::new(&env::var("OUT_DIR")?).join(format!("{name}.rs")),
+        text,
+    )?;
     Ok(())
 }
 

@@ -10,10 +10,10 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod program {
-    use columen_abi::FOREVER;
+    use columen_abi::{Error, ObjectType, SlotAddr, FOREVER};
     use columen_memory::client::Account;
     use columen_rt::arch::x86_64::{nought_then, stop, touch};
-    use columen_rt::cap::{Cap, Endpoint, Kernel};
+    use columen_rt::cap::{Cap, Endpoint, Kernel, Untyped};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message};
     use columen_rt::record::Given;
@@ -78,15 +78,41 @@ mod program {
             nought,
             read,
             u64::from((stack..end).contains(&on_the_stack)),
+            full(&k),
         ];
         let say = Message {
             label: 1,
             words: &words,
             caps: &[],
         };
-        // The answer says it was heard. A fault of its own ends it.
-        let _ = ipc::call(&k, Cap::at(parent), &say, FOREVER);
+        // The answer says it was heard, and whether it is to go on
+        // for ever. Else a fault of its own ends it.
+        let answer = ipc::call(&k, Cap::at(parent), &say, FOREVER);
+        while answer.is_ok_and(|a| a.label == STAY) {
+            core::hint::spin_loop();
+        }
         stop()
+    }
+
+    /// The label of the answer after which it goes on for ever.
+    const STAY: u16 = 9;
+
+    /// Which of the first 64 slots of its CNode have something in
+    /// them, a bit for each: what is asked of each is refused, and
+    /// why says it.
+    fn full<G: Gate>(k: &Kernel<'_, G>) -> u64 {
+        let mut full = 0u64;
+        for n in 0..64u32 {
+            let slot = SlotAddr::root(n);
+            // Into the slot itself, which is not empty if this is
+            // something frames can be made from.
+            let made = Cap::<Untyped>::at(slot).retype(k, ObjectType::Frame, 12, &[slot]);
+            let empty = [Error::EmptySlot, Error::InvalidSlot].map(columen_rt::Error::Kernel);
+            if !made.is_err_and(|e| empty.contains(&e)) {
+                full |= 1 << n;
+            }
+        }
+        full
     }
 
     /// Get pages, write them, say so, and touch them once more after

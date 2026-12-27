@@ -5,12 +5,14 @@ use crate::buffer::{Buffer, IMAGE};
 use crate::cap::{self, Cap, Kernel};
 use crate::clock::Clock;
 use crate::memory::{Space, Untypeds};
-use crate::record::Record;
+use crate::record::{Given, Record};
 use crate::slots::Slots;
+use crate::window::Window;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
 use columen_abi::x86_64::Register;
 use columen_abi::{Access, SlotAddr};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// What the kernel gave the root task.
 pub struct Boot {
@@ -215,8 +217,8 @@ impl Started {
     /// # Safety
     /// `at` is the address whoever built the cell handed this
     /// program's entry, with a sealed page mapped there, and what a
-    /// record in it says of the trap page and the buffer is so; this
-    /// is called once, there.
+    /// record in it says of the trap page, the buffer and the address
+    /// space ([`Given::Space`]) is so; this is called once, there.
     #[must_use]
     pub unsafe fn take(at: u64) -> Option<Started> {
         // SAFETY: by the contract.
@@ -228,6 +230,51 @@ impl Started {
             gate,
             buffer,
         })
+    }
+
+    /// The program's own address space, for whoever asks first.
+    /// Nothing for the next, or if the cell was not given it.
+    #[must_use]
+    pub fn own_space(&self) -> Option<OwnSpace<'_>> {
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        let (space, _) = self.record.given(Given::Space)?;
+        if TAKEN.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(OwnSpace {
+            started: self,
+            space: Space::new(Cap::at(space)),
+        })
+    }
+}
+
+/// Where a cell that writes frames for others has its window: beside
+/// what whoever built it put there, and with nothing mapped.
+pub const WINDOW_AT: u64 = 0x6006_0000;
+
+/// The address space the program runs in. There is one of these in a
+/// program at most, so there is one window at [`WINDOW_AT`].
+pub struct OwnSpace<'a> {
+    started: &'a Started,
+    space: Space,
+}
+
+impl OwnSpace<'_> {
+    /// The window. The tables on the way to it, if any are missing,
+    /// are made from `memory` into `slots`.
+    #[must_use]
+    pub fn window<'w, const N: usize, const S: usize>(
+        &'w mut self,
+        memory: &'w Untypeds<N>,
+        slots: &'w mut Slots<S>,
+    ) -> Option<Window<'w, TrapPage, N, S>> {
+        let k = Kernel::new(&self.started.gate).with(self.started.buffer);
+        // SAFETY: the gate and the address space are this cell's own,
+        // by the contract of `Started::take`. Nothing is mapped at
+        // `WINDOW_AT` when the cell begins (`Given::Space`), a cell
+        // with this has no other use for it, and the borrow of the
+        // only `OwnSpace` lets one window be there at a time.
+        unsafe { Window::over(k, WINDOW_AT, &mut self.space, memory, slots) }
     }
 }
 

@@ -11,7 +11,7 @@ use columen_rt::cap::{CNode, Cap, Frame, Kernel, Sched, Thread, Ticket};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
 use columen_rt::record::{self, Entry, Given, Places, MOST_GIVEN};
 use columen_rt::slots::{Slots, WORDS};
-use columen_rt::start::Begin;
+use columen_rt::start::{Begin, WINDOW_AT};
 use columen_rt::window::Fill;
 use columen_rt::{again, ipc, Error, Gate};
 
@@ -27,6 +27,8 @@ pub const BUFFER: u64 = 0x6002_0000;
 pub const RECORD: u64 = 0x6003_0000;
 /// Its trap page, likewise.
 pub const TRAP_PAGE: u64 = 0x6004_0000;
+// What a cell maps itself is beyond all of it.
+const _: () = assert!(TRAP_PAGE + PAGE_SIZE <= WINDOW_AT);
 
 /// Where in its CNode a cell's way to the root task is.
 pub const PARENT: u32 = 1;

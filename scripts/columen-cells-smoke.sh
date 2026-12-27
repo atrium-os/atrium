@@ -34,6 +34,9 @@ second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-ow
 memory-started memory-has-room memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
 pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
 account-closed accounts-come-and-go cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
+loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go
+cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
 frame-unmap frame-seal sealed-is-not-written table-unmap
@@ -46,7 +49,7 @@ device-issued domain-table device-attached device-detached
 handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
-gate_begin columen-cells-smoke $((COUNT + 12))
+gate_begin columen-cells-smoke $((COUNT + 13))
 
 ACCEL="${COLUMEN_ACCEL:-soft}"
 case "$ACCEL" in
@@ -91,7 +94,31 @@ RUSTFLAGS="-D warnings -C relocation-model=static" \
     || gate_abort "the root task's cells did not build"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
-export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory"
+# The loader with a list of the probe, and of the probe with its first
+# segment to be written and run (the byte the tour changes); and the
+# loader to run, whose list is empty: there is no cell to load yet.
+cp "$RUN/probe" "$RUN/both"
+printf '\007' | dd of="$RUN/both" bs=1 seek=68 conv=notrunc 2>/dev/null
+cells_loader() { # the files on its list, where to
+    COLUMEN_LOADER_FILES="$1" RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+        -p columen-loader --target x86_64-unknown-none >&2 \
+        || gate_abort "the cells' loader did not build"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-loader" "$2"
+}
+cells_loader "" "$RUN/loader-empty"
+cells_loader "$RUN/probe:$RUN/both" "$RUN/loader"
+bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+listed() { # loader
+    n=0
+    for file in probe both; do
+        bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && n=$((n + 1))
+    done
+    echo "$n"
+}
+check "the loader holds the hashes of its two files, and the one to run holds neither" 2,0 \
+    "$(listed "$RUN/loader"),$(listed "$RUN/loader-empty")"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty"
 # The same root tasks with something in the memory manager's place that
 # is late, says nothing, or stops.
 for how in late silent stops; do
@@ -105,17 +132,17 @@ COLUMEN_CELL_MEMORY="$RUN/late" root_task "--features test-kernel" "$RUN/root-la
 COLUMEN_CELL_MEMORY="$RUN/silent" root_task "" "$RUN/root-silent"
 COLUMEN_CELL_MEMORY="$RUN/stops" root_task "" "$RUN/root-stops"
 root_task "" "$RUN/ordinary"
-root_task "--features test-kernel" "$RUN/test"
+COLUMEN_CELL_LOADER="$RUN/loader" root_task "--features test-kernel" "$RUN/test"
 
 # The trap instruction is in the trap page and nowhere in a program;
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0,0 \
-    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory")"
+check "no program has a trap instruction of its own" 0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \
@@ -167,7 +194,7 @@ printf '%s\n' $WANTED > "$RUN/wanted"
 sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
 if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
-# The root task to run starts the memory manager and waits. It has no way to
+# The root task to run starts the memory manager and the loader, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
 # were it to leave its core, the run would end through the exit port.
 trouble='^columen.*\(STOP\|PANIC\|is stopped by\|left the core\)'

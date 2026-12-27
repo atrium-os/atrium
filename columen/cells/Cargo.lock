@@ -66,6 +66,7 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-hal",
+ "columen-loader",
  "columen-memory",
  "columen-place",
  "columen-rt",
