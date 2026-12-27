@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use libc::{c_char, c_int};
 #[cfg(feature = "vaahana-engine")]
 use peregrinus_manifest::Target;
-use peregrinus_manifest::{IsolationMode, Mode, PeregrinusManifest, MAX_MANIFEST_BYTES};
+use peregrinus_manifest::{
+    AppearancePolicy, IsolationMode, Mode, PeregrinusManifest, MAX_MANIFEST_BYTES,
+};
 
 const MAX_FFI_PATH_BYTES: usize = 4096;
 const MAX_FFI_ARGC: usize = 4096;
@@ -61,6 +63,39 @@ pub(crate) fn theme_from_env() -> Option<&'static str> {
                 .ok()
                 .and_then(|v| validate_theme_name(&v))
         })
+}
+
+/// Map a Fresco appearance scheme (`fresco_protocol::APPEARANCE_*` /
+/// `peregrinus_wire::appearance_scheme::*`) to an allowlisted Atrium theme name.
+pub fn theme_from_appearance_scheme(scheme: u32) -> &'static str {
+    if scheme == peregrinus_wire::appearance_scheme::DARK {
+        "atrium-dark"
+    } else {
+        "atrium-light"
+    }
+}
+
+/// Resolve the startup Atrium theme per `docs/spec/peregrinus.md` §12.6 precedence:
+/// 1. `AppearancePolicy::LightOnly` -> `"atrium-light"` (overrides env and `frescod`).
+/// 2. Valid `env_override` (e.g. `PEREGRINUS_THEME` / `ATRIUM_THEME`) -> honored.
+/// 3. Live `frescod` `OP_APPEARANCE` query -> `"atrium-dark"` on `DARK (1)`, else `"atrium-light"`.
+pub fn resolve_theme(
+    policy: AppearancePolicy,
+    env_override: Option<&str>,
+    fresco: Option<&mut fresco_client::Connection>,
+) -> &'static str {
+    if policy == AppearancePolicy::LightOnly {
+        return "atrium-light";
+    }
+    if let Some(theme) = env_override.and_then(validate_theme_name) {
+        return theme;
+    }
+    if let Some(conn) = fresco {
+        if let Ok(app) = conn.appearance() {
+            return theme_from_appearance_scheme(app.scheme);
+        }
+    }
+    "atrium-light"
 }
 
 pub(crate) fn build_windows_env_with_theme(
@@ -303,29 +338,50 @@ fn run_vaahana_engine(
     bundle_root: &Path,
     extra_args: &[String],
 ) -> Result<i32, String> {
-    let theme = theme_from_env();
     match manifest.mode {
-        Mode::Cli => run_vaahana_engine_cli(manifest, bundle_root, extra_args, theme),
+        Mode::Cli => {
+            let theme = if manifest.appearance == AppearancePolicy::LightOnly {
+                Some("atrium-light")
+            } else {
+                theme_from_env()
+            };
+            run_vaahana_engine_cli(manifest, bundle_root, extra_args, theme)
+        }
         Mode::Gui => {
             let overlay_base =
                 rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
             let (_rootfs_guard, entry, combined_args, parent_line) =
                 resolve_launch(manifest, bundle_root, &overlay_base, extra_args)?;
-            let fresco = fresco_client::Connection::connect_default()
+            let mut fresco = fresco_client::Connection::connect_default()
                 .map_err(|e| format!("connect frescod: {e}"))?;
+            let theme = resolve_theme(manifest.appearance, theme_from_env(), Some(&mut fresco));
             let tabula = peregrinus_bridge::TabulaClient::connect(
                 &peregrinus_bridge::default_tabula_socket(),
             )
             .ok();
+            let forum_menu = peregrinus_bridge::ForumMenuClient::try_connect_default();
             let config = peregrinus_bridge::FrescoBridgeConfig {
                 title: manifest.entrypoint.clone(),
                 client_decorations: manifest.display.client_decorations,
                 hidpi_aware: manifest.display.hidpi_aware,
                 translate_hid_to_evdev: manifest.target == Target::WindowsX86_64,
             };
-            let bridge =
-                bridge_server::FenestraBridgeServer::start(&overlay_base, fresco, tabula, config)?;
-            let mut env = build_vaahana_env_with_theme(manifest.target, Some(bridge.sock_path()), theme);
+            let bridge = bridge_server::FenestraBridgeServer::start_with_options(
+                &overlay_base,
+                fresco,
+                config,
+                bridge_server::BridgeServerOptions {
+                    tabula,
+                    forum_menu,
+                    force_light_only: manifest.appearance == AppearancePolicy::LightOnly,
+                    push_initial_appearance: true,
+                },
+            )?;
+            let mut env = build_vaahana_env_with_theme(
+                manifest.target,
+                Some(bridge.sock_path()),
+                Some(theme),
+            );
             env.extend(parent_line.map(|l| ("VAAHANA_CMDLINE".to_owned(), l)));
             let run_res = run_vaahana_target(manifest.target, &entry, &combined_args, &env);
             let finish_res = bridge.finish();
@@ -369,7 +425,7 @@ pub fn run_bundle_path(toml_path: &Path, extra_args: &[String]) -> Result<i32, S
 
     #[cfg(feature = "mock-guest")]
     {
-        return match manifest.mode {
+        match manifest.mode {
             Mode::Cli => {
                 let mut backend = peregrinus_bridge::MockCliGuestBackend;
                 let mut stdout = io::stdout();
@@ -390,7 +446,7 @@ pub fn run_bundle_path(toml_path: &Path, extra_args: &[String]) -> Result<i32, S
                 peregrinus_bridge::run_mock_gui_bundle(fresco, &manifest, None)
                     .map_err(|e| e.to_string())
             }
-        };
+        }
     }
 
     #[cfg(not(feature = "mock-guest"))]

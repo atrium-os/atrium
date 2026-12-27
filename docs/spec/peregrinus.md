@@ -1,6 +1,6 @@
 # Peregrinus — Windows & Linux Foreign-App Runtime on Atrium
 
-Status: proposed design specification (2026-12-06); **revision 2 accepted 2026-12-26** (Shankar; §10). Where §10 and an earlier section differ, §10 wins.
+Status: proposed design specification (2026-12-06); **revision 2 accepted 2026-12-26** (Shankar; §10). Where §10 and an earlier section differ, §10 wins. Section 12 (2026-12-27) supersedes §1's pixel-only UI non-goal for opt-in Windows Fresco scenegraph translation while preserving §10.1 Invariants I1–I6 in full.
 
 Applies to:
 - Atrium integration layer (`~/src/bsd/peregrinus/`): `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-input`, `peregrinus-bridge`, `peregrinus-runtime` (`libperegrinus.so.1`), `peregrinus-launch`, `peregrinus-pack`, `peregrinus-wrap`
@@ -1337,3 +1337,74 @@ What the answers add to the rules above:
 8. **Count faults that change registers.** Each costs four kernel entries on Columen
    until C4 is settled. Windows exception dispatch and thread suspension are the two
    users; neither should grow new fault-driven tricks in the native lane.
+
+---
+
+## 12. Windows Native Scenegraph & Atrium Look-and-Feel
+
+### 12.1 Scope & Supersession of §1
+
+Section 1's pixel-only UI non-goal ("No Pergola translation of foreign UIs") is superseded specifically for Windows PE32+ GUI applications running under Vaahana's user-mode Windows runtime (`vaahana-x86-user/src/rt/win/`).
+
+- **No in-guest Pergola synthesis:** Peregrinus still does not embed Pergola inside the guest or synthesize Win32/GTK/Qt Pergola widget trees. Instead, `vaahana-x86-user` emits native **Fresco scenegraph operations** over opt-in **FEN1 v2** wire extensions, styled with Atrium Visual Language (`docs/design/atrium-visual-language.md` §14, §17) Light and Dark `Semantic` tokens.
+- **Zero privileged-daemon churn:** Every extension stays inside `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-bridge`, `peregrinus-runtime`, and `vaahana-x86-user`. Zero changes are made to `portcullisd`, `jaild`, `frescod`, or `forum-wm`.
+- **Invariants preserved:** §10.1 Invariants I1–I6 hold unchanged (see §12.7).
+
+### 12.2 FEN1 v2 Feature Gating & Backward Compatibility
+
+FEN1 v2 extends `BEGIN.features` (`u32`) behind explicit opt-in bits alongside the existing v1/Vaahana feature flags:
+
+| Bit | Constant | Meaning |
+| --- | --- | --- |
+| `1 << 0` | `FEATURE_MESH_VIEW` | Existing retained 2D/3D triangle mesh nodes (`0x0012`) |
+| `1 << 1` | `FEATURE_SHM_SURFACE` | Existing local-VM scatter-gather `ShmSurface` (`tag = 7`) |
+| `1 << 2` | `FEATURE_GPU_RESOURCE` | Existing zero-copy exported host GPU blob (`tag = 13`, reserved in `peregrinus-wire`) |
+| `1 << 3` | `FEATURE_SCENE_V2` | Scene ops `0x0014..=0x001A` and font/text RPC tags `16..=18`, `0x85..=0x86` |
+| `1 << 4` | `FEATURE_APPEARANCE` | Host→guest `TAG_APPEARANCE` (`0x84`) live scheme/contrast/accent/text-scale updates |
+| `1 << 5` | `FEATURE_APP_MENU` | Top-level `HMENU` lifting via `TAG_APP_MENU` (`22`) ↔ `TAG_APP_MENU_PICKED` (`0x88`) |
+| `1 << 6` | `FEATURE_POPUPS` | Fresco-placed popups via `TAG_POPUP_OPEN/PLACE/CLOSE` (`19..=21`) ↔ `TAG_POPUP_EVENT` (`0x87`) |
+
+Exact byte-offset tables, sizes, and validation rules for scene ops `0x0014..=0x001A`, guest→host tags `16..=22`, host→guest tags `0x84..=0x88`, and the backward-compatible 7th byte of `TAG_INPUT` `Focus` (`kind = 5`) are specified in `vaahana/docs/fenestra-wire-vaahana.md` and enforced in `peregrinus/peregrinus-wire`.
+
+**Host-gated activation rule:** `vaahana-virt/src/fenestra.rs` rejects unknown tags and scene ops and is intentionally left untouched. `vaahana-x86-user` therefore stays on FEN1 v1 by default and enables each FEN1 v2 feature bit only after receiving `TAG_APPEARANCE` (`0x84`) from `peregrinus-bridge` whose `host_features` bitmask advertises that feature bit (or under an explicit test override such as `VAAHANA_FENESTRA_SCENE_V2=1`).
+
+### 12.3 Hybrid `Win.z` Compositing & `TEXTURE_XF` Fallback
+
+- **Single compositing chokepoint (`user.rs::flush`):** `vaahana-x86-user/src/rt/win/user.rs::flush` snapshots the window and child `HWND` hierarchy under `st()`, releases `st()`, snapshots control state without nesting locks, and walks the tree in back-to-front `Win.z` order (`scene.rs`) to emit Fresco `GROUP` (`0x0015`) and `PLACE` (`0x0016`) records with zero locks held.
+- **Native vector controls:** Standard `user32` controls (`BUTTON`, `STATIC`, `EDIT`, `LISTBOX`, `COMBOBOX`, `SCROLLBAR`, `#32770` dialogs) and `comctl32` controls (`SysListView32`, `SysTreeView32`, `SysTabControl32`, `ToolbarWindow32`, `SysHeader32`, `msctls_statusbar32`, `msctls_progress32`, `msctls_trackbar32`, `msctls_updown32`, `tooltips_class32`, `ReBarWindow32`, `SysDateTimePick32`/`SysMonthCal32`) emit native rounded rects (`0x0014`), filled paths (`0x0017`/`0x0018`), and server-shaped text runs (`0x001A` backed by `FONT_OPEN` / `TEXT_MEASURE`).
+- **Automatic `TEXTURE_XF` fallback:** Any custom-painted (`WM_PAINT` / `custom_painted`) or owner-drawn (`BS_OWNERDRAW`, `LBS_OWNERDRAW*`, `CBS_OWNERDRAW*`, `MFT_OWNERDRAW`, `NM_CUSTOMDRAW`) `HWND` continues to rasterize into `w.surface` and is composited at its exact `Win.z` position above or below native controls via `NODE_SET_TEXTURE_XF` (`0x0019`) referencing a normalized `uv_rect` slice of the base surface slot (zero extra pixel buffers). `ToolbarWindow32` and `ImageList` icons use `NODE_SET_TEXTURE_XF` the same way.
+- **Frame bracketing & geometry conventions:** `peregrinus-bridge` brackets FEN1 v2 scene frames with explicit `scene_frame_begin` / `scene_frame_end` calls on `fresco-client`. All clip rectangles (`0x0015`, `0x0017`, `0x0018`, `0x0019`) use half-open `[x0, y0, x1, y1)` corners matching `fresco-protocol` (with `x0 <= x1`, `y0 <= y1`, `|c[i]| <= 32768.0`). `NODE_SET_TEXTURE_XF` enforces `fresco-protocol::TextureXfParams` transform limits (`MAX_LINEAR = 64.0`, `MAX_COORD = 32768.0`, `|det| >= MIN_DET = 1.0 / 4096.0` in `f64`).
+
+### 12.4 Color Space & Atrium Token Parity
+
+- **Wire sRGB RGBA8, Fresco linear RGBA `f32`:** Every `[u8; 4]` color on the FEN1 v2 wire is straight-alpha **sRGB RGBA8**. When translating into `fresco-client`, `peregrinus-bridge` converts `[r, g, b]` through the IEC 61966-2-1 transfer function (`srgb_to_linear`, matching `pergola/src/color.rs`: `v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055)^2.4`, alpha `a / 255.0`) for `RectParams`, `FillPaint::Solid`, and `TextRunInstallPayload`.
+- **`GradientStop` sRGB exception:** `fresco-protocol` interpolates linear and radial gradient stops in sRGB space; `peregrinus-bridge` therefore maps `GradientStop.rgba` via `channel / 255.0` without linearization.
+- **Token & metric parity:** Vaahana's Atrium Light/Dark palette (`theme_draw.rs`, `scene.rs`) pins exact `Semantic` tokens from `pergola/src/theme/tokens.rs` and §14 control metrics (`4/6/8/12/9999` radii, `1px` borders, `1.5px` `accent-fg` caret, `<= 1` `accent_fill` CTA per window, disabled controls drawn with dedicated muted tokens rather than whole-control alpha fade), verified by an automated parity test against `pergola`.
+
+### 12.5 Popups, Top-Level `HMENU` Lifting & Coordinate Consistency
+
+- **Popups in parent logical points:** `POPUP_OPEN` (`19`), `POPUP_PLACE` (`20`), and `POPUP_CLOSE` (`21`) translate to `fresco-client` `popup_create`, `popup_place`, and `window_destroy`. `anchor = [x, y, w, h]` (zero `w, h` permitted for pointer-anchored context menus) and `(width, height)` travel in **parent logical points**. `peregrinus-bridge` preserves `default_window` across `popup_create` and forwards `Event::PopupPlaced` / `Event::PopupDismissed` back to the guest via `TAG_POPUP_EVENT` (`0x87`).
+- **Top-level `HMENU` lifting:** `ForumMenuClient` (`peregrinus-bridge/src/forum_menu.rs`) connects to `forum_ctl::status_socket_path()` (`/atrium/sockets/forum-status/forum-status.sock`) using a persistent stream (`ToStatus::SetAppMenu` ↔ `FromStatus::AppMenuPicked`). `peregrinus-bridge` sets `FEATURE_APP_MENU` in `TAG_APPEARANCE.host_features` only when that connection is open and accepted (requires `status-item = true` in the bundle's `atrium.toml`).
+- **Graceful fallback:** When `forum-status.sock` is absent (`ENOENT`), returns `Denied`, or a Win32 menu contains nested cascading submenus that exceed flat `AppMenuSection`s (`<= 8` sections, `<= 32` items), the guest falls back seamlessly to an Atrium-styled in-window menu bar plus Fresco popups.
+- **Coordinate invariant:** Whenever a top-level `HMENU` is lifted to `forum-bar`, `user.rs::menu_h(hwnd)` MUST return `0` so `GetClientRect`, `WM_SIZE`, rendering, and pointer hit-testing agree; when the in-window fallback bar is active, `menu_h(hwnd)` returns the in-window bar height uniformly.
+
+### 12.6 Live Appearance, Manifest Override & Keyboard-Only Focus Rings
+
+- **Live appearance push:** On guest connection, `peregrinus-bridge` queries `fresco.appearance()` and immediately sends `TAG_APPEARANCE` (`0x84`) carrying `scheme`, `high_contrast`, `accent`, `text_size_milli`, and `host_features`. Subsequent `Event::Appearance` updates from `frescod` are forwarded live as `TAG_APPEARANCE`; `vaahana-x86-user` updates its live `ThemeMode` and broadcasts `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`, and `WM_SETTINGCHANGE` to top-level windows.
+- **Manifest `appearance` override:** `peregrinus.toml` (`peregrinus-manifest`) accepts an optional top-level key preserving `#[serde(deny_unknown_fields)]`:
+  - `appearance = "follow-system"` (default when omitted) — follows `frescod` `OP_APPEARANCE` live.
+  - `appearance = "light-only"` — clamps reported `scheme` to `APPEARANCE_LIGHT` (`0`) for legacy Windows apps that assume a light canvas.
+  - `PEREGRINUS_THEME` remains supported strictly as a test/debug override.
+- **Keyboard-only focus rings (§14.1):** `peregrinus-bridge` forwards `Event::FocusChanged.cause` to the guest on the backward-compatible 7th byte of `TAG_INPUT` `Focus` (`kind = 5`, `focus_cause::KEYBOARD = 2`; omitted when `cause == 0` so legacy 6-byte parsers stay compatible). `vaahana-x86-user` tracks `UISF_HIDEFOCUS` (`WM_CHANGEUISTATE` / `WM_UPDATEUISTATE`) and emits the Atrium `+1px focus-ring` / `+3px accent-bg` halo strictly on keyboard focus (`cause == KEYBOARD` or Tab/mnemonic navigation), never on pointer clicks.
+
+### 12.7 Bounds & Invariants I1–I6 Verification Table
+
+| Invariant (§10.1) | How §12 Preserves It |
+| --- | --- |
+| **I1** (No capability outside manifest) | Runtime holds only manifest-granted sockets (`frescod`, plus optional `forum-status.sock` only when `atrium.toml` grants `status-item = true`); `forum-wm` denies unauthorized callers via `getpeereid(2)`. |
+| **I2** (No security boundary in-process; server enforces authority) | Wire & bridge caps (`MAX_V2_NODES_PER_WINDOW = 16_384`, `MAX_V2_GROUPS_PER_WINDOW = 4_096`, `MAX_V2_GROUP_DEPTH = 32`, `MAX_V2_FONTS_PER_CONN = 64`, `MAX_V2_POPUPS_PER_CONN = 16`, `MAX_FILL_VERBS = 65_536`, `MAX_TEXT_RUN_BYTES = 16_384`) are convenience guards; `fresco-scene-server` (`MAX_NODES = 262_144`, `GROUP_MAX_COUNT = 4_096`, `GROUP_MAX_DEPTH = 32`, `FILL_MAX_VERBS = 262_144`, `MAX_ATLAS_PAGES = 32`, `POPUP_MAX_DEPTH = 8`) and `forum-wm` (`APP_MENU_MAX_MENUS = 8`, `APP_MENU_MAX_ITEMS = 32`) enforce authority server-side. |
+| **I3** (Zero app-specific code in `portcullisd`/`jaild`) | Zero lines modified in `portcullisd`, `jaild`, `jaild.policy.toml`, or `portcullis-toml`. |
+| **I4** (Strict per-(persona, app) isolation) | Scene state, font/measure caches, and `ForumMenuClient` live inside each jailed app's private process/connection with zero cross-app writable sharing. |
+| **I5** (Persona data stays in persona key group) | Zero new on-disk persistence; all scenegraph, font, appearance, and menu state is in-memory only. |
+| **I6** (No new kernel ABI / syscalls) | Zero kernel or kmod changes; operates purely over existing AF_UNIX / Aqueduct IPC. |
+

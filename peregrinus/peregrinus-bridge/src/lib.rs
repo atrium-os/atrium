@@ -5,18 +5,26 @@
 
 pub mod cli;
 pub mod error;
+pub mod forum_menu;
 pub mod fresco;
 pub mod lyra;
 pub mod mock_guest;
 pub mod monstrator;
 pub mod pixel;
+pub mod scene_v2;
 pub mod shm;
 pub mod tabula;
+pub mod text;
 
 pub use cli::{run_cli_bundle, CliGuestBackend};
 pub use error::BridgeError;
+pub use forum_menu::{default_socket_path as default_forum_menu_socket, ForumMenuClient};
 pub use fresco::{
     ClipboardOutcome, FrescoBridge, FrescoBridgeConfig, GuestMemoryReader, SliceGuestMemory,
+};
+pub use scene_v2::{
+    MAX_V2_FONTS_PER_CONN, MAX_V2_GROUPS_PER_WINDOW, MAX_V2_GROUP_DEPTH,
+    MAX_V2_NODES_PER_WINDOW, MAX_V2_POPUPS_PER_CONN,
 };
 pub use lyra::{
     default_lyra_socket, encode_vaud, open_lyra_sink_if_granted, pump_vaud_stream,

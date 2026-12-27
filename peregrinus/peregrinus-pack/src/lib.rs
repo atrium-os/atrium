@@ -387,6 +387,7 @@ pub fn render_peregrinus_toml_with_args(spec: &AppPackSpec, args: &[String]) -> 
         target: spec.target,
         mode: spec.mode,
         isolation: spec.isolation,
+        appearance: Default::default(),
         entrypoint: spec.entrypoint.clone(),
         guest_image: spec.guest_image.clone(),
         args: args.to_vec(),

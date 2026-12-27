@@ -67,6 +67,15 @@ pub enum IsolationMode {
     Worker,
 }
 
+/// Appearance policy for GUI applications (`docs/spec/peregrinus.md` §12.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppearancePolicy {
+    #[default]
+    FollowSystem,
+    LightOnly,
+}
+
 /// Resource ceilings under `[limits]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -223,6 +232,8 @@ pub struct PeregrinusManifest {
     pub mode: Mode,
     #[serde(default)]
     pub isolation: IsolationMode,
+    #[serde(default)]
+    pub appearance: AppearancePolicy,
     pub entrypoint: String,
     #[serde(default)]
     pub guest_image: Option<String>,
@@ -385,6 +396,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.isolation, IsolationMode::Worker);
+        assert_eq!(m.appearance, AppearancePolicy::FollowSystem);
 
         assert!(matches!(
             PeregrinusManifest::parse(
