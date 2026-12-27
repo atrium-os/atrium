@@ -5619,9 +5619,28 @@ Review of 2de36fe (no High). Asked for and built:
     (`WrongKind`), `BadMethod` and `BadArgument`. Planted: the
     kind of the object checked after the message is read (found
     by seven walks), and capabilities in a method's message no
-    longer refused (found by one). Not reached by these worlds:
-    an empty slot (none is empty there), `Unsupported`, and a
-    right missing. One boot's longest
+    longer refused (found by one). **Third part built
+    (2026-12-27, not reviewed): rights missing, empty slots, bad
+    headers.** Each walk by traps has a third more worlds (nine
+    at least; the others are as they were), in which one
+    capability lacks one of read, write and revoke, each alone
+    in some world: the capability to a CNode in the threads'
+    root, so what they reach through it they reach with less, or
+    a second capability to a thread, on which half of that
+    thread's calls are then made, by trap. The probe now also
+    names empty slots and slots through such a CNode capability
+    on purpose, sends a header with a bit turned or any word
+    (refused before the capability is looked for), and carries a
+    capability in one of four. One walk asserts refusals by
+    probe for `WrongKind`, `BadMethod`, `BadArgument`,
+    `EmptySlot` and `NoRights`, and `NoRights` for a method made
+    by its trap. Planted: `Thread.Suspend` without its write
+    right (found by four walks by trap), the lookup's read right
+    not asked of the CNode capability (ten), capabilities in a
+    method's message not refused (nine, where it was one). Not
+    built: a zombie a thread can name (the model holds none in
+    such a slot; the kernel is asked), and `Unsupported` is met
+    by chance only. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.

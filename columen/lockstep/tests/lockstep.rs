@@ -247,10 +247,9 @@ enum Op {
     /// `SchedControl.Configure` with a budget, a period and a core.
     ConfigureBudget(SlotRef, SlotRef, u64, u64, u8),
     /// A `Call` trap that is wrong on purpose ([`World::probe`]):
-    /// the address of its capability, its label, its counts of
-    /// words and of capabilities, its words, and the error it must
-    /// be refused with.
-    Probe(A, u16, (u8, u8), [u64; 6], &'static str),
+    /// the address of its capability, the word for its header, its
+    /// words, and the error it must be refused with.
+    Probe(A, u64, [u64; 6], &'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -578,6 +577,11 @@ struct World {
     /// Among cores: the thread the calling core ran when the step
     /// began, which is the caller or receiver of a thread's call.
     actor: Option<ObjId>,
+    /// A slot that holds a capability to a thread with a right
+    /// taken away, and the slot of the capability it was copied
+    /// from: a call on the second is now and then made on the first
+    /// where calls are made as traps.
+    lesser: Option<(SlotRef, SlotRef)>,
     /// While a trap that is wrong on purpose is made
     /// ([`World::probe`]): none is made within it.
     probing: bool,
@@ -1004,6 +1008,7 @@ impl World {
             hints: 0,
             actor: None,
             probing: false,
+            lesser: None,
             acting: None,
             cored: None,
             used: HashSet::new(),
@@ -5597,12 +5602,11 @@ impl World {
                 set(CAPABILITY, addr(at).raw());
                 set(TIMEOUT, deadline);
             }
-            Op::Probe(on, label, (count, caps), words, _) => {
-                let info = columen_abi::MessageInfo::new(label, count, caps);
+            Op::Probe(on, info, words, _) => {
                 set(TRAP, Trap::Call.raw());
                 set(CAPABILITY, addr(on).raw());
                 set(TIMEOUT, until);
-                set(INFO, info.unwrap().raw());
+                set(INFO, info);
                 for (which, word) in WORDS.into_iter().zip(words) {
                     set(which, word);
                 }
@@ -5724,7 +5728,40 @@ impl World {
             via: rng.chance(25).then(|| rng.below(CN) as u16),
             index: rng.below(CN) as u16,
         };
-        let on = any(rng);
+        let mut on = any(rng);
+        // Now and then a slot the thread can name that has nothing
+        // in it, if there is one.
+        if rng.chance(12) {
+            let ways = std::iter::once(None).chain((0..CN as u16).map(Some));
+            let named = ways.flat_map(|via| (0..CN as u16).map(move |index| A { via, index }));
+            let empty: Vec<A> = named
+                .filter(|a| {
+                    let slot = self.model.resolve(root, *a, columen_model::Reach::Use);
+                    slot.is_ok_and(|slot| self.model.cap(slot) == Ok(None))
+                })
+                .collect();
+            if !empty.is_empty() {
+                on = empty[rng.below(empty.len())];
+            }
+        }
+        // And now and then a slot through a CNode capability that
+        // has not every right, if the root holds one.
+        if rng.chance(12) {
+            let lesser: Vec<u16> = (0..CN as u16)
+                .filter(|index| {
+                    let held = self.model.slot_view(SlotRef {
+                        cnode: root,
+                        index: *index,
+                    });
+                    held.ok()
+                        .and_then(|v| v.cap)
+                        .is_some_and(|c| c.kind == Kind::CNode && c.rights != Rights::ALL)
+                })
+                .collect();
+            if !lesser.is_empty() {
+                on.via = Some(lesser[rng.below(lesser.len())]);
+            }
+        }
         // Mostly a method of the kind of object the capability is
         // of, with the count of words it takes: what is wrong is
         // then further in.
@@ -5752,7 +5789,7 @@ impl World {
             Some(count) if rng.chance(70) => count,
             _ => rng.below(WORDS.len() + 1) as u8,
         };
-        let caps = u8::from(rng.chance(10));
+        let caps = u8::from(rng.chance(25));
         let words: Vec<u64> = (0..WORDS.len())
             .map(|_| match rng.below(4) {
                 0 | 1 => addr(any(rng)).raw(),
@@ -5763,6 +5800,17 @@ impl World {
         let Some(info) = columen_abi::MessageInfo::new(label, count, caps) else {
             return;
         };
+        // Now and then a word for the header with a bit turned, or
+        // any word: no header if a reserved bit is set in it or a
+        // count is over its limit, and then that is what is wrong
+        // with the trap, before its capability is looked for.
+        let raw = match rng.below(12) {
+            0 => info.raw() ^ (1 << rng.below(64)),
+            1 => rng.next(),
+            _ => info.raw(),
+        };
+        let info = columen_abi::MessageInfo::from_raw(raw);
+        let (label, count, caps) = info.map_or((0, 0, 0), |i| (i.label(), i.words(), i.caps()));
         let model_reach = |reach: R| match reach {
             R::Use => columen_model::Reach::Use,
             R::Place => columen_model::Reach::Place,
@@ -5773,6 +5821,9 @@ impl World {
         };
         // What the trap must be refused for, or none.
         let expected: Option<&'static str> = (|| {
+            let Some(info) = info else {
+                return Some("BadArgument");
+            };
             let slot = match self.model.resolve(root, on, columen_model::Reach::Use) {
                 Ok(slot) => slot,
                 Err(e) => return Some(model_error_name(e)),
@@ -5838,7 +5889,7 @@ impl World {
         // stopped before it trapped) is the model's too.
         let seen = TRAPS_SEEN.get();
         self.probing = true;
-        let answer = self.call_on(core, &Op::Probe(on, label, (count, caps), words, expected));
+        let answer = self.call_on(core, &Op::Probe(on, raw, words, expected));
         self.probing = false;
         // The counts of what the walk's own traps came to are not
         // this trap's to raise.
@@ -5852,6 +5903,23 @@ impl World {
             }
             other => panic!("core {core}: a trap wrong on purpose came to {other:?}"),
         }
+    }
+
+    /// `op` on the capability with a right taken away, if it is on
+    /// the thread that capability is of, some of the time.
+    fn lesser(&mut self, op: &Op) -> Option<Op> {
+        let (lesser, full) = self.lesser?;
+        let swap = |t: SlotRef| (t == full).then_some(lesser);
+        let op = match *op {
+            Op::Resume(t) => Op::Resume(swap(t)?),
+            Op::Suspend(t) => Op::Suspend(swap(t)?),
+            Op::SetSpace(t, s) => Op::SetSpace(swap(t)?, s),
+            Op::SetBuffer(t, f) => Op::SetBuffer(swap(t)?, f),
+            Op::BindSched(t, s) => Op::BindSched(swap(t)?, s),
+            Op::SetReserve(t, s) => Op::SetReserve(swap(t)?, s),
+            _ => return None,
+        };
+        self.cored.as_deref_mut()?.probe.chance(50).then_some(op)
     }
 
     /// The method `op` is when the thread that makes it makes it by
@@ -6196,6 +6264,12 @@ impl World {
             }
             self.actor = self.cored().joined.running(core);
             self.actor?;
+            if let Some(lesser) = self.lesser(op) {
+                self.probing = true;
+                let answer = self.call_on(core, &lesser);
+                self.probing = false;
+                return answer;
+            }
         }
         // Among cores the calls that may be long are those the
         // joined model can be told so of.
@@ -6383,6 +6457,9 @@ impl World {
             (JoinOutcome::Refused(e), _) => Err(model_error_name(e)),
             (other, _) => Ok(other),
         };
+        if let (true, Err(refused)) = (by_trap && method_by_trap, k_answer) {
+            METHODS_REFUSED.with_borrow_mut(|seen| *seen.entry(refused).or_default() += 1);
+        }
         // Also for a capability that is not found: the trap, the
         // kernel proper and the model have one order of errors
         // (C-L-13).
@@ -17786,6 +17863,10 @@ thread_local! {
     /// because nothing the probe judges was wrong.
     static PROBES_SEEN: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// How often a method made by its trap was refused, by the
+    /// error's name.
+    static METHODS_REFUSED: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 fn trap_seen(which: usize) {
@@ -17813,9 +17894,22 @@ fn calls_and_receives_made_as_traps_go_alike_in_both() {
     // not found, for a label that is no method of the object, and
     // for the shape of the message.
     let probes = PROBES_SEEN.with_borrow(Clone::clone);
-    for refused in ["WrongKind", "BadMethod", "BadArgument"] {
+    for refused in [
+        "WrongKind",
+        "BadMethod",
+        "BadArgument",
+        "EmptySlot",
+        "NoRights",
+    ] {
         assert!(probes.get(refused).is_some_and(|n| *n > 0), "{probes:?}");
     }
+    // And methods made by their trap on a capability with a right
+    // missing were refused for it, as the model says.
+    let refused = METHODS_REFUSED.with_borrow(Clone::clone);
+    assert!(
+        refused.get("NoRights").is_some_and(|n| *n > 0),
+        "{refused:?}"
+    );
     for method in [
         columen_abi::Method::FrameUnmap,
         columen_abi::Method::ThreadBindSchedContext,
@@ -17902,7 +17996,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // one: at all, after which another slot held a capability, and
     // those that let the caller go with an error.
     let mut answered_with = [0u64; 3];
-    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+    // Where calls are made as traps, worlds more in which a
+    // capability has one right fewer: the others are as they were
+    // before there were these.
+    let more = if BY_TRAPS.get() {
+        (worlds / 3).max(9)
+    } else {
+        0
+    };
+    for seed in (1..=worlds + more).filter(|s| only.is_none_or(|o| o == *s)) {
+        let less = seed > worlds;
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
         // Reply objects where the walk with time has its
@@ -17914,6 +18017,23 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         if BY_TRAPS.get() {
             trap_page(&mut w, a, d, Some(false));
             w.cored_mut().traps = true;
+        }
+        // One right fewer: each right alone is the one missing in
+        // some world.
+        let fewer = [Rights::READ, Rights::WRITE, Rights::REVOKE][(seed / 3 % 3) as usize];
+        let fewer = Rights::from_bits(Rights::ALL.bits() & !fewer.bits());
+        // On the capability to the fourth CNode in the threads' root
+        // (a copy put where the first was): what the threads reach
+        // through it they reach with less.
+        if less && seed % 3 == 0 {
+            let (through, room) = (slot(b, 5), slot(c, 5));
+            for op in [
+                Op::Copy(through, room, fewer),
+                Op::Delete(through, 64),
+                Op::Move(room, through),
+            ] {
+                assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+            }
         }
         let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
             (0..8)
@@ -18010,6 +18130,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     w.apply(&Op::BindNotification(thread, Some(bell.1))),
                     Ok(true)
                 );
+            }
+        }
+        // And on a second capability to one of the two threads that
+        // the others' root does not hold, in the slot the fourth
+        // CNode has left where the walk has not used it.
+        if less && seed % 3 != 0 {
+            let (full, room) = (slot(a, (seed % 3 - 1) as u16), slot(d, 6));
+            if w.model.slot_view(room).is_ok_and(|v| v.cap.is_none()) {
+                assert_eq!(w.apply(&Op::Copy(full, room, fewer)), Ok(true));
+                w.lesser = Some((room, full));
             }
         }
         w.cored_mut().serve_first = seed % 2 == 0;
