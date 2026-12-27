@@ -143,6 +143,13 @@ reading them. Two ways, checked in this order:
    with zeros. Test it like the cleaner: A writes CE RAM, B dumps it and
    must see zeros, with an inject-off control.
 
+As built (`rdna2_ce.c`; compiled, not run yet): the second way. Halted, the CP
+reads no graphics ring at all (boot next40), so the first is out. A kernel IB
+for the engine zeroes all 64 KiB in every new graphics ring's preamble, so
+between owners who each get a ring of their own, as today. Control:
+`turns_test` 0x100. **Not covered:** `gfx_share` (off by default), where
+owners share one ring and no new preamble comes between them.
+
 **Leftover LDS and registers (the LeftoverLocals class of leak).**
 - A wave can read LDS and VGPRs that a previous wave, possibly from
   another VMID, left behind.
