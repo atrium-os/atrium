@@ -1,0 +1,154 @@
+# The scheduler cell
+
+Design note, 2026-12-27, before any code; not reviewed. Shankar agreed the direction the same day:
+Laminar's style, the policy in a cell, audio and the compositor first, and a measurement before
+anything for ordinary programs goes into the kernel. Background: the kernel's budgets (kernel spec
+§8.2), Laminar's classes ([federation notes](atrium-scheduler-federation.md) §1.1, §3).
+
+## 1. What it is
+
+The kernel enforces, the cell decides. A thread runs only while its `SchedContext` has budget in the
+current period; `SchedControl.Configure` is the only way time gets into one. After the start the
+scheduler cell is who uses it. It is in no wake-up and no switch: if it stops, everything that has
+time goes on with what it has, and only new wishes go unanswered.
+
+It does not guess. Laminar's rule stays: a program that needs time by a deadline says so through a
+service that is allowed to, and all others share.
+
+## 2. What the kernel has today, and what follows
+
+Each core has one queue. Threads with budget left take turns in it, and there are no priorities.
+So a budget is a **ceiling, not a guarantee**: a thread that becomes ready waits for all that are in
+front of it, each until its budget ends or it waits. The longest wait is the sum of what those can
+still use, whatever the class of the thread.
+
+The kernel thread's proposal for priorities, to be reviewed there: 64 levels, on the thread, round
+robin within a level, a higher one takes the core at once, no change of level by a lend.
+
+So this is built in two stages, and the first promises less:
+
+- **Stage 1, budgets only.** The books, the classes and admission. What a deadline class gets is a
+  bound that is worked out from everybody's budget on that core, and told to the asker as it is.
+- **Stage 2, with priorities.** Deadline classes are above the rest, and the bound comes from their
+  own class alone.
+
+## 3. Classes
+
+| class | who | budget and period | level (stage 2) |
+|---|---|---|---|
+| **deadline** | what an audio or compositor service vouches for | what is asked, if it is admitted; at the end of the budget the thread waits for the next period | above all others, the shorter period the higher |
+| **shared** | every program that says nothing | the budget is the period: a slice, then the back of the queue. It is never held off an idle core | one level |
+| **background** | what may be late | as shared, a short slice | the lowest |
+
+**Shares without a picker in the kernel.** Among threads of one level that always have work, round
+robin gives each a part in proportion to its slice. A weight can therefore be the length of the
+slice. That is coarser than Laminar in two ways: a thread that sleeps gets no credit for it, and a
+short wait depends on how many others are ready and not on what the thread has used. Whether that
+is good enough is the question of §8.
+
+At most 75 of 100 parts of a core go to deadlines, as in Laminar, and the reserves of the memory
+manager and the loader (an eighth each) count against the rest.
+
+## 4. Whose is what
+
+- **`SchedContext`s are the scheduler's.** It makes a fixed number at its start, from memory of its
+  own, and gives an asker a copy without the owner's right. So what it has given out is what its
+  books say: nobody can destroy one behind its back, or keep one after `End`, which revokes every
+  copy and takes the time out.
+- **An asker is a badge**, as for the memory manager and the loader. The badge says which classes it
+  may ask for and is made by whoever hands out the way. How much an asker may have at most is
+  a number the root task sets for it; later the program's manifest says it.
+- **A cell's time.** Whoever starts a cell asks the scheduler for time and gives the copy to the
+  loader with `Start`. The loader does not change.
+- **The root task** starts the memory manager, the loader and the scheduler by itself, with fixed
+  words, and tells the scheduler what they have. It keeps the first `SchedControl`, since a
+  scheduler that stopped can only be started again with it, and uses it for nothing else.
+
+## 5. The interface
+
+| call | with | answer |
+|---|---|---|
+| `Ask` | a number of the asker's choice, a class, budget and period in counts, a core or any | the core, the bound on its wait, and a copy of the `SchedContext` |
+| `Change` | the number, budget and period | the new bound; refused with nothing changed if it does not fit |
+| `End` | the number | how much is left to take back, nought when it is gone |
+| `State` | | the asker's part of each core, and what is free |
+
+The rules are the loader's: the asker names its own things, so an answer that is lost leaves
+nothing nobody can name; `Refused` means nothing changed; one call does a bounded amount of work;
+it runs on its caller's time, with a reserve for what a caller that goes away leaves half done.
+
+`Change` that makes one smaller takes effect in the kernel first and in the books after; one that
+makes it larger, the other way round. So the books never say less than what is out.
+
+## 6. Admission
+
+All in whole numbers, over a fixed number of rows, with every loop bounded.
+
+A deadline thread with budget `C` and period `T` is admitted if every deadline thread of that core,
+the new one included, still has its budget within its own period. In stage 2 that is the usual
+analysis of fixed priorities, with two things added that are this kernel's:
+
+- a thread can use the end of one budget and the start of the next back to back (kernel spec §8.2,
+  point 4), so each higher thread counts for one budget more than its period says;
+- the longest hold of the kernel's lock and the lateness of the timer are added as a constant,
+  to be measured on a real processor.
+
+In stage 1 every thread of the core counts, the shared ones with a whole slice each. The number of
+ready threads is therefore what the bound depends on, and a core with many has none to give: `Ask`
+says `Refused` and does not promise.
+
+## 7. What is asked of the kernel thread
+
+1. **Priorities**, as in §2. `SetPriority` needs the write right on the thread, which also allows
+   suspending it and more. The scheduler should not be able to stop every cell. Could the right to
+   set a level be a thing of its own, or the level be a word that only a holder of `SchedControl`
+   can write?
+2. **`SchedContext.Consumed`**, which has a number and is not laid out: without it the scheduler
+   cannot see what a thread uses, and nothing can be adjusted by measurement.
+3. **Where does a thread go that a higher one put off its core**: to the front of its queue, with
+   what is left of its slice, or to the back? §3's shares need the front.
+4. `Configure` on a context that is lent, or whose thread waits: as it is today, or is there more to
+   know?
+
+## 8. What is measured, and what it decides
+
+The same three loads on Laminar and here, with at least three runs each, on a real processor:
+
+1. An audio thread (a period of 2.7 ms) beside twice as many busy threads as there are cores: how
+   many periods are missed, and the longest wait.
+2. A program that wakes for a moment, as one does for a key, among busy shared ones: half of its
+   waits, the 99th of 100, and the longest.
+3. Busy threads with weights 1, 2 and 4: how near their parts come to that.
+
+If 2 or 3 is clearly worse than Laminar's, the shared class gets a small picker in the kernel, with
+the numbers for it. If not, the kernel stays as it is.
+
+## 9. How it is checked
+
+- **On a host:** the books against a second, plain count after random calls, with lost answers and
+  each trap failing once. Admission against a simulation of the core, count by count, with the kernel's
+  rules: what was admitted is never late, for all small cases and random larger ones.
+- **On a boot:** a thread gets no more than its budget; `End` takes time from one that runs; the
+  scheduler stops, and the others run on; more is asked for than there is, and refused; and in
+  stage 2 a deadline thread among busy ones is never late, by the counter.
+- Planted faults for each, with an unchanged copy that must pass.
+
+## 10. Order
+
+1. The books, the classes and admission as a library with its tests.
+2. The program, its start by the root task, and cells that get their time from it.
+3. Stage 2, when the kernel has priorities.
+4. The measurements of §8.
+
+Not in here: moving threads between cores by load, the energy budget across processor and GPU,
+and Moderamen's modes. They set the same words later.
+
+## 11. For the reviewer
+
+- **S1.** Is it right that the scheduler owns every `SchedContext`? The other way, the asker makes it
+  and gives a copy to be configured, costs the asker's memory and not the scheduler's, but one that
+  is destroyed leaves the books wrong until somebody says so.
+- **S2.** The root task keeps `SchedControl`, where kernel spec §8.2 says that it hands it on. Is the
+  chance to start the scheduler again worth that?
+- **S3.** Is a stage 1 that mostly refuses deadlines worth having on its own, or should the
+  program wait for priorities?

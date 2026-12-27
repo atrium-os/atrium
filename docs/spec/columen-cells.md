@@ -394,7 +394,8 @@ with slice 3. So the order is:
    interface). Design note: [columen-memory-manager.md](columen-memory-manager.md).
 4. The loader cell, which gets its memory from the memory manager. Design note:
    [columen-loader.md](columen-loader.md).
-5. The first service cells.
+5. The first service cells, beginning with the scheduler (Shankar, 2026-12-27). Design note:
+   [columen-scheduler.md](columen-scheduler.md).
 
 The root task then never hands memory to an ordinary cell itself, and §4.1's
 "for now" shrinks to starting the memory manager and the loader.
