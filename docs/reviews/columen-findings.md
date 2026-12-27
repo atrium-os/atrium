@@ -5555,7 +5555,15 @@ Review of 2de36fe (no High). Asked for and built:
     emulator's, is not counted yet (owed, Low). The line's
     "trap" is the register a trap's number would be in: for an
     entry by a fault or an interrupt it is whatever the program
-    had there (0x5d519b99 in one boot).)
+    had there (0x5d519b99 in one boot). The reviewer's Low,
+    built: the two lines say how the entry came, a trap with its
+    number and header, a fault of the program's or an interrupt
+    with its vector. Its note on Attach: when the accesses are
+    counted, split them from the wait for the unit's completion;
+    if the wait is what holds the lock it will on a real machine
+    too, and the question is then whether Attach can post its
+    commands under the lock and wait without it, as records do.
+    A design note when it comes to that; owed.)
     **C-W-2 (Medium, the reviewer's, open): nothing compares what
     the traps make of a program's words with the model.** The
     lockstep's operations call the kernel proper; `make`,

@@ -344,7 +344,7 @@ ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | s
 # Both are there: a step was zeroed (the largest frame is made in the
 # test), and most entries zero nothing.
 check "the longest hold is told apart: with a whole step zeroed, and with nothing zeroed and by which entry" 1,1 \
-    "$(has '^columen: TEST the lock was held for at most [1-9][0-9]* counts by an entry that zeroed a whole step, and [1-9][0-9]* by one that zeroed nothing$'),$(has '^columen: TEST the one that zeroed nothing was trap 0x[0-9a-f]* with the message header 0x[0-9a-f]*$')"
+    "$(has '^columen: TEST the lock was held for at most [1-9][0-9]* counts by an entry that zeroed a whole step, and [1-9][0-9]* by one that zeroed nothing$'),$(has '^columen: TEST the one that zeroed nothing was \(trap 0x[0-9a-f]* with the message header\|a fault of the program.s, vector\|an interrupt, vector\) 0x[0-9a-f]*$')"
 check "no entry from the program had the kernel zero more than one step" 1 \
     "$(line '^columen: TEST no entry from the program had the kernel zero more than [0-9][0-9]* bytes$' | awk '{ n = $(NF-1); print (n >= 65536 && n <= 66560) ? 1 : 0 }')"
 check "the kernel says what it did in its longest hold of the lock" 1 \

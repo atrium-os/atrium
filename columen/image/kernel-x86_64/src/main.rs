@@ -240,9 +240,8 @@ struct Local {
     /// from a program, in counts of the time counter, for a test
     /// image to say.
     held: u64,
-    /// Which entry that was: its trap number and its message header,
-    /// as the program had them.
-    held_by: (u64, u64),
+    /// Which entry that was.
+    held_by: By,
     /// What the kernel did for that entry up to the end of that
     /// hold: the words it zeroed, and how often the call looked
     /// whether other cores had answered. A long hold with the work
@@ -260,7 +259,7 @@ struct Local {
     /// The trap and the message header of the entry that zeroed
     /// nothing and held the lock longest.
     #[cfg(feature = "test")]
-    held_idle_by: (u64, u64),
+    held_idle_by: By,
     /// The most words the kernel zeroed for any one entry from the
     /// program, whichever hold was the longest: a `Retype` zeroes a
     /// step a call (kernel spec §3.4a).
@@ -498,6 +497,42 @@ impl apic::Starter for Starting<'_> {
     }
     fn answered(&mut self) -> bool {
         self.wake.said.load(Ordering::Acquire) != 0
+    }
+}
+
+/// How a program entered the kernel, for what a test image says of
+/// the entry that held the lock longest. Only a test image says it.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "test"), allow(dead_code))]
+enum By {
+    /// A trap: its number and its message header, as the program
+    /// had them.
+    Trap(u64, u64),
+    /// An exception of the program's, by its vector.
+    Fault(u64),
+    /// An interrupt while the program ran, by its vector.
+    Interrupt(u64),
+}
+
+impl By {
+    #[cfg(feature = "test")]
+    fn say(self, serial: &mut Serial<Io>) {
+        match self {
+            By::Trap(number, header) => {
+                serial.text("trap ");
+                serial.hex(number);
+                serial.text(" with the message header ");
+                serial.hex(header);
+            }
+            By::Fault(vector) => {
+                serial.text("a fault of the program's, vector ");
+                serial.hex(vector);
+            }
+            By::Interrupt(vector) => {
+                serial.text("an interrupt, vector ");
+                serial.hex(vector);
+            }
+        }
     }
 }
 
@@ -832,13 +867,13 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     patience: wake.patience,
                     waited: 0,
                     held: 0,
-                    held_by: (0, 0),
+                    held_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     held_work: (0, 0),
                     #[cfg(feature = "test")]
                     held_split: (0, 0),
                     #[cfg(feature = "test")]
-                    held_idle_by: (0, 0),
+                    held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
                     #[cfg(feature = "test")]
@@ -1635,13 +1670,13 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 patience,
                 waited: 0,
                 held: 0,
-                held_by: (0, 0),
+                held_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 held_work: (0, 0),
                 #[cfg(feature = "test")]
                 held_split: (0, 0),
                 #[cfg(feature = "test")]
-                held_idle_by: (0, 0),
+                held_idle_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 most_zeroed: 0,
                 #[cfg(feature = "test")]
@@ -2018,10 +2053,16 @@ fn user(
             .copied()
             .unwrap_or(0)
     };
-    let entered_by = (
-        asked_for(columen_abi::x86_64::TRAP),
-        asked_for(columen_abi::x86_64::INFO),
-    );
+    // The registers of a trap's number and its message say what
+    // the program asked for only where it made a trap.
+    let entered_by = match entry {
+        Entry::Call => By::Trap(
+            asked_for(columen_abi::x86_64::TRAP),
+            asked_for(columen_abi::x86_64::INFO),
+        ),
+        Entry::Fault { vector, .. } => By::Fault(vector),
+        Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
+    };
     local.hw.arrive(taken);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     // An interrupt that asks this core may only have been to wake
@@ -2396,10 +2437,8 @@ fn finish(local: &mut Local) -> ! {
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
-        serial.text("columen: TEST that entry was trap ");
-        serial.hex(local.held_by.0);
-        serial.text(" with the message header ");
-        serial.hex(local.held_by.1);
+        serial.text("columen: TEST that entry was ");
+        local.held_by.say(&mut serial);
         serial.text("\n");
         serial.text("columen: TEST for that entry the kernel had zeroed ");
         serial.decimal(local.held_work.0.saturating_mul(8));
@@ -2411,10 +2450,8 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" counts by an entry that zeroed a whole step, and ");
         serial.decimal(local.held_split.1);
         serial.text(" by one that zeroed nothing\n");
-        serial.text("columen: TEST the one that zeroed nothing was trap ");
-        serial.hex(local.held_idle_by.0);
-        serial.text(" with the message header ");
-        serial.hex(local.held_idle_by.1);
+        serial.text("columen: TEST the one that zeroed nothing was ");
+        local.held_idle_by.say(&mut serial);
         serial.text("\n");
         serial.text("columen: TEST no entry from the program had the kernel zero more than ");
         serial.decimal(local.most_zeroed.saturating_mul(8));
