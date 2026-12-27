@@ -43,7 +43,7 @@ use columen_rt::{again, retype_tries, Error, Gate};
 /// A chunk's size, as a power of two of bytes.
 pub const CHUNK_BITS: u8 = 21;
 /// The most chunks there can be: the slots of a CNode of
-/// `2^`[`CHUNKS_BITS`], but the kernel's own and [`FEW`], since a
+/// `2^`[`CHUNKS_BITS`], but the kernel's own and `FEW`, since a
 /// chunk of pages takes one of the root CNode too. 32 GiB, less 194 MiB.
 pub const MOST_CHUNKS: usize = 16287;
 /// The slots of the root CNode that are not for chunks: the kernel's
@@ -65,7 +65,7 @@ const CALLS: u32 = 1;
 /// In `held`: from here on the address spaces.
 const SPACES: u32 = 257;
 /// In `held`: a chunk on its way to a cell.
-const HANDOUT: u32 = 513;
+pub const HANDOUT: u32 = 513;
 /// In `held`: what a chunk that comes back is tried with.
 const TRIAL: u32 = 514;
 const _: () = assert!(MOST_ACCOUNTS == 256 && TRIAL < 1 << HELD_BITS);
@@ -291,6 +291,14 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// Whether it hands a capability over, which is in slot
+    /// [`HANDOUT`] of the CNode `held` then: for whoever carries
+    /// messages without [`Manager::serve`].
+    #[must_use]
+    pub const fn gives(&self) -> bool {
+        self.gift.is_some()
+    }
+
     fn of(label: u16) -> Answer {
         Answer {
             label,

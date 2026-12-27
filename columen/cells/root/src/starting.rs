@@ -7,11 +7,12 @@
 use crate::grants::Grants;
 use crate::{Cell, Root};
 use columen_abi::{Error as Status, Rights};
-use columen_place::making::{Making, Program, Ready, Shares, PARENT};
+use columen_place::making::{Making, Program, Ready, Shares, PARENT, PARTS_BITS};
 use columen_place::Image;
 use columen_rt::cap::{Cap, ExecGrant, Frame, Kernel, Sched, Ticket};
 use columen_rt::memory::Untypeds;
 use columen_rt::record::Entry;
+use columen_rt::slots::Slots;
 use columen_rt::window::Window;
 use columen_rt::{Error, Gate};
 
@@ -67,11 +68,21 @@ pub struct Ledger<'a> {
 }
 
 impl<G: Gate> Shares<G> for Ledger<'_> {
-    fn share(&mut self, k: &Kernel<'_, G>, frame: Cap<Frame>) -> Result<Cap<Frame>, Error> {
+    fn share<const S: usize>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        _: &mut Slots<S>,
+        frame: Cap<Frame>,
+    ) -> Result<Cap<Frame>, Error> {
         self.grants.give(k, self.cell, frame, Rights::READ)
     }
 
-    fn vouch(&mut self, k: &Kernel<'_, G>, frame: Cap<Frame>) -> Result<Ticket, Error> {
+    fn vouch<const S: usize>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        _: &mut Slots<S>,
+        frame: Cap<Frame>,
+    ) -> Result<Ticket, Error> {
         self.grants.give_ticket(k, self.cell, self.exec, frame)
     }
 }
@@ -161,7 +172,7 @@ impl<G: Gate> Root<'_, G> {
                 .grants
                 .give_memory(&k, number, &self.memory, memory_bits)?;
             let memory = Untypeds::of(block, memory_bits);
-            let mut new = Making::begin(&k, memory, parts, own, slot_bits)?;
+            let mut new = Making::begin(&k, memory, (parts, PARTS_BITS), (own, slot_bits))?;
             let sched: Cap<Sched> = new.memory.make(&k, &mut new.slots, 0)?;
             let (ready, time) = fill(self, &mut new)?;
             // The one capability it begins with: to call the root

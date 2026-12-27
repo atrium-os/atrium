@@ -10,11 +10,14 @@ use columen_abi::{Access, Error as Status, SlotAddr, PAGE_SIZE};
 use columen_rt::cap::{CNode, Cap, Frame, Kernel, Sched, Thread, Ticket};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
 use columen_rt::record::{self, Entry, Given, Places, MOST_GIVEN};
-use columen_rt::slots::Slots;
+use columen_rt::slots::{Slots, WORDS};
 use columen_rt::start::Begin;
 use columen_rt::window::Fill;
 use columen_rt::{again, ipc, Error, Gate};
 
+/// Where a program's segments are: from the first address up to, not
+/// including, the second.
+pub const ROOM: (u64, u64) = (0x20_0000, 0x4000_0000);
 /// Where a cell's first thread's stack is: above every program, with
 /// nothing mapped below it.
 pub const STACK: u64 = 0x6000_0000;
@@ -27,23 +30,34 @@ pub const TRAP_PAGE: u64 = 0x6004_0000;
 
 /// Where in its CNode a cell's way to the root task is.
 pub const PARENT: u32 = 1;
-/// The slots for a cell's parts, as a power of two.
+/// The slots for a small cell's parts, as a power of two.
 pub const PARTS_BITS: u8 = 7;
 
 /// How whoever builds a cell gives it what is not made from its
-/// memory.
+/// memory. The capability goes into a slot of the cell's parts, or
+/// wherever the builder keeps account of it.
 pub trait Shares<G: Gate> {
     /// A capability to `frame` for this cell alone, to be read.
     ///
     /// # Errors
     /// The builder's; the kernel's.
-    fn share(&mut self, k: &Kernel<'_, G>, frame: Cap<Frame>) -> Result<Cap<Frame>, Error>;
+    fn share<const S: usize>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        parts: &mut Slots<S>,
+        frame: Cap<Frame>,
+    ) -> Result<Cap<Frame>, Error>;
 
     /// A ticket to run `frame`, which is sealed, in this cell.
     ///
     /// # Errors
     /// The builder's; the kernel's.
-    fn vouch(&mut self, k: &Kernel<'_, G>, frame: Cap<Frame>) -> Result<Ticket, Error>;
+    fn vouch<const S: usize>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        parts: &mut Slots<S>,
+        frame: Cap<Frame>,
+    ) -> Result<Ticket, Error>;
 }
 
 /// What a cell is to run.
@@ -74,11 +88,11 @@ impl Program<'_> {
 pub type Ready = (Cap<Frame>, Begin);
 
 /// A cell in the making.
-pub struct Making {
+pub struct Making<const N: usize = 1, const S: usize = WORDS> {
     /// Its memory.
-    pub memory: Untypeds,
+    pub memory: Untypeds<N>,
     /// The slots for its parts, in a CNode made from its memory.
-    pub slots: Slots,
+    pub slots: Slots<S>,
     /// Its address space.
     pub space: Space,
     /// Its CNode.
@@ -87,26 +101,26 @@ pub struct Making {
     pub thread: Cap<Thread>,
 }
 
-impl Making {
-    /// Begin one from `memory`: its CNode of `2^slot_bits` slots in
-    /// the slot `own` of the builder's root CNode, and the CNode for
-    /// its parts in the slot `parts` there, both empty.
+impl<const N: usize, const S: usize> Making<N, S> {
+    /// Begin one from `memory`: its CNode in the slot `own` of the
+    /// builder's root CNode, and the CNode for its parts in the slot
+    /// `parts` there, both empty. With each the number of its slots,
+    /// as a power of two.
     ///
     /// # Errors
     /// [`Error::NoSlot`]; the kernel's. What was made until then goes
     /// with the memory.
     pub fn begin<G: Gate>(
         k: &Kernel<'_, G>,
-        memory: Untypeds,
-        parts: u32,
-        own: u32,
-        slot_bits: u8,
-    ) -> Result<Making, Error> {
+        memory: Untypeds<N>,
+        (parts, parts_bits): (u32, u8),
+        (own, own_bits): (u32, u8),
+    ) -> Result<Self, Error> {
         // Its own first: it can be by far the largest thing it has,
         // and behind anything else would leave a gap of its size.
-        let cnode = memory.make_at(k, SlotAddr::root(own), slot_bits)?;
-        memory.make_at::<CNode, G>(k, SlotAddr::root(parts), PARTS_BITS)?;
-        let mut slots = Slots::of_cnode(parts, PARTS_BITS).ok_or(Error::NoSlot)?;
+        let cnode = memory.make_at(k, SlotAddr::root(own), own_bits)?;
+        memory.make_at::<CNode, G>(k, SlotAddr::root(parts), parts_bits)?;
+        let mut slots = Slots::of_cnode(parts, parts_bits).ok_or(Error::NoSlot)?;
         Ok(Making {
             thread: memory.make(k, &mut slots, 0)?,
             space: Space::new(memory.make(k, &mut slots, 0)?),
@@ -145,9 +159,9 @@ impl Making {
         address: u64,
         access: Access,
     ) -> Result<Cap<Frame>, Error> {
-        let share = shares.share(k, frame)?;
+        let share = shares.share(k, &mut self.slots, frame)?;
         let ticket = match access {
-            Access::Exec => Some(shares.vouch(k, frame)?),
+            Access::Exec => Some(shares.vouch(k, &mut self.slots, frame)?),
             Access::Read | Access::Write => None,
         };
         self.space.map(
@@ -230,7 +244,9 @@ impl Making {
             space: &mut self.space,
         };
         for image in [program.image, &record] {
-            place(k, image, &mut into, window, |frame| shares.vouch(k, frame))?;
+            place(k, image, &mut into, window, |slots, frame| {
+                shares.vouch(k, slots, frame)
+            })?;
         }
         Ok(())
     }

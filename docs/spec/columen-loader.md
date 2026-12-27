@@ -1,8 +1,9 @@
 # The loader cell
 
-Slice 4 of [columen-cells.md](columen-cells.md) §9, after the memory manager. A design note:
-nothing here is built. It has the changes of its review (§9). The reviewer's R2 (§8 there) decided that the loader is a cell of its
-own and not a library in the root task.
+Slice 4 of [columen-cells.md](columen-cells.md) §9, after the memory manager. A design note
+with the changes of its review (§9). Steps 1 and 2 of §8 are built (§8a, §8b); where building it
+changed the design, the sections below say what is so now, and §8b why. The reviewer's R2 (§8
+there) decided that the loader is a cell of its own and not a library in the root task.
 
 ## 1. What it is
 
@@ -59,31 +60,36 @@ way to the memory manager.
 
 ## 4. The interface
 
-The asker's badge says who asks. A cell belongs to the asker that began it. Numbers are not
-used again.
+The asker's badge says who asks; nought is nobody. A cell belongs to the asker that began it,
+which also chose its number: two askers can use the same one for two cells. So an asker always
+knows what to end, also when it did not hear the answer to `Begin`.
 
 | call | with | answer |
 |---|---|---|
-| `Begin` | the limit in chunks, the sizes of its CNode and stack | the cell's number |
-| `File` | a cell, a frame, how many of its bytes count | how much of it is left to copy |
-| `Give` | a cell, what it is for (`Given`), a number, a capability | |
-| `Start` | a cell, its time, its parent's endpoint; whether the time is a reserve | |
+| `Begin` | a number, the file's length, the limit in chunks, the sizes of its CNode and stack, whether it gets a way to its account | |
+| `File` | a cell, how many bytes went before, the next bytes: at most 1904 in one message | how much of it is still to come |
+| `Give` | a cell, what it is for (`Given`), a number, an endpoint or a notification; or nothing, for a chunk of its account | |
+| `Start` | a cell, whether the time is a reserve; its time and its parent's endpoint | how much is left to do |
 | `Step` | a cell | how much is left to do, nought when it runs |
 | `End` | a cell | how much is left to take back, nought when it is gone |
-| `State` | | cells, and chunks in their accounts |
+| `State` | | how many cells the asker has, and for how many there is room |
 
-- **The loader works on its own copy of the file.** The asker's frames are read once, into
-  frames only the loader can write, and never looked at again. So it does not matter whether
-  the asker still writes to them, and what was checked is what is used. The copy is in an
-  account of its own, opened beside the cell's and closed when the cell runs. It needs as much
-  as the file while the cell is being built. The most is 16 MiB.
+- **The file comes in messages**, and the loader writes it into frames that only it can write.
+  Nothing of the asker's is ever mapped in the loader: an asker can take a frame back at any
+  time, and the loader would fault on it while it reads, for everybody. What was checked is
+  what is used. The copy is in an account of its own, opened beside the cell's and closed just
+  before the cell runs. It needs as much as the file while the cell is being built. The most is
+  16 MiB, about 8,800 messages.
+- **What comes with a message** is at most two capabilities, to an endpoint, a notification or a
+  `SchedContext`, without the owner's right. The kernel refuses the rest for the loader. So
+  deleting what was not asked for is one short step, whatever the asker made of it.
 - **The start record** is written by the loader from what `Give` said, through its
   window, and unmapped from the loader before the thread is resumed: the program relies on
   nobody changing it. A name the cell was
   not given is not in it. The cell gets no capability to its own thread, address space or
   CNode, and none to memory but its account, if the asker says that it has one.
 - **The work of one call is bounded**, since one thread serves everybody: a call copies,
-  hashes or places at most 256 KiB. Whoever wants a cell pays for all of it, because the
+  hashes or places at most 256 KiB, and a frame more. Whoever wants a cell pays for all of it, because the
   loader runs on the caller's time.
 - **The caller's time can end in the middle, or be taken away.** `Unbind` on a
   `SchedContext` that is lent takes it back at once, so any asker can do this whenever it
@@ -91,10 +97,11 @@ used again.
   to nobody. So the reserve is sized for one step of 256 KiB, every call to the memory
   manager has a deadline, and every place where a call can end leaves a cell that `End` takes
   away.
-- **An error ends the cell.** After any refusal in `Start` or `Step` the only thing left to
-  ask is `End`, so no half cell can be gone on with.
-- One answer for everything that is not the asker's, and for a `Begin` when there is no slot
-  for another cell: `Refused`.
+- **An error ends the cell.** After any answer but `Done` and `Refused` the only thing left to
+  ask is `End`, so no half cell can be gone on with. That holds for `Begin` too.
+- **`Refused` means that nothing changed.** It is the one answer for everything that is not the
+  asker's, not the next thing to do, or out of range, and for a `Begin` when there is no room
+  for another cell.
 
 ## 5. The file
 
@@ -110,8 +117,7 @@ take its place later. The kernel and the cells use no
 crate from outside, so the hash is a small crate of our
 own, checked against the published test vectors and against the build host's tool.
 
-What is new is reading the copy, which is mapped in the loader. That takes one unsafe block in
-the runtime: a slice over frames that nothing writes to any more.
+The headers have to be in the file's first page.
 
 **Copying** is `columen/cells/place`, as in the root task: a fresh frame, written through a
 window, unmapped, sealed unless it is written, vouched for if it is code, mapped in the cell.
@@ -168,6 +174,54 @@ notion of a ledger, of time or of the root task. What differs between builders i
 its ledger (`starting::Ledger`); the loader's will put both in the cell's parts. The thread
 gets a `SchedContext` that somebody configured, as §3 wants it. The root task does what it did:
 the same tests, and smoke 98 of 98.
+
+## 8b. Step 2 as built
+
+2026-12-27. `columen/cells/sha256` (no unsafe code, fed a piece at a time), and
+`columen/cells/loader` with everything but its program. New in the runtime: `sheets.rs`, frames
+that are mapped one at a time in the window while a piece of them is copied. So no address of
+the loader's is ever one of the file's for longer than a copy takes, and the slice over the
+mapped copy that §5 had is not needed. Two unsafe blocks for the copy, one for the slice it
+reads from.
+
+**What changed against the reviewed note, and why:**
+
+| was | is | because |
+|---|---|---|
+| `File` takes a frame of the asker's | the bytes, in the message | the asker can take the frame back while the loader reads it. The fault would stop the only loader. It could also name a smaller frame than it says |
+| the loader numbers the cells | the asker does | an answer to `Begin` that is lost would leave a cell nobody can name |
+| any capability can be given | three kinds, no owner's right | deleting the last capability to a large CNode or to untyped memory is work without a bound of the loader's |
+| `Give` hands over memory | the loader takes a chunk from the cell's account | the same |
+
+**A cell's slots.** The loader's root CNode has 16 for each cell: its CNode, its parts, its
+file's sheets, the first chunk of its account and those of its file. All of them are made from
+the two accounts, so they are empty when these are closed; the test looks after every request.
+
+**How many chunks a program needs** is worked out from its headers before anything is placed,
+as an upper bound, and asked for one a time. `Limit` is the answer to a file that needs more than
+16, or more slots than the 1,024 for its parts.
+
+**Tests.** The host test runs the real memory manager behind the loader. The small kernel of the
+manager's test is a crate now (`columen/cells/small`), and learned sealing, tickets and
+threads; what a cell must never ask for is an assertion in it (a sealed frame written, an
+unsealed one run, a ticket used twice).
+- Two askers at random with four cells, with calls put off and accounts too small. When a cell
+  runs, every byte of every page, what may be done with it, the start record and every slot of
+  its CNode are held against the file and what was given; no page of it is mapped anywhere else.
+- Nonsense in every state: 40 requests, after which nothing has changed.
+- Each trap of a cell's whole life fails once, with each of three errors, and each call to the
+  memory manager is once not heard and once heard with its answer lost. `End` leaves the
+  manager's books as they were and no slot full.
+- Damaged files: every header field at five values, every length up to the first segment, headers
+  beyond the first page. One bit changed anywhere.
+- 60 random programs of up to 8 segments; the longest file.
+
+It found one fault of the loader's: where a segment goes on in memory beyond its bytes in the
+file, it read nothing from beyond the file's end, which the window refuses.
+
+**Left for later:** an asker that goes away without ending its cells leaves its rows full. The root
+task can take the memory back, but a row is free only when its asker says `End`. With the
+supervisor there will be somebody to say it for another.
 
 ## 9. The review of this note
 

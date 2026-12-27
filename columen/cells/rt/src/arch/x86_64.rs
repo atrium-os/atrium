@@ -207,6 +207,22 @@ pub(crate) unsafe fn fill_at(address: usize, bytes: &[u8]) {
     there.copy_from_slice(bytes);
 }
 
+/// Fill `into` with the bytes from `address` on.
+///
+/// # Safety
+/// `address` is not nought, at least as many bytes are mapped there
+/// to be read, and nobody writes to them meanwhile.
+pub(crate) unsafe fn read_at(address: usize, into: &mut [u8]) {
+    // SAFETY: by the contract; a byte has no alignment.
+    let there = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::with_exposed_provenance::<u8>(address),
+            into.len(),
+        )
+    };
+    into.copy_from_slice(there);
+}
+
 /// The start record at `at`, or nothing if it is none of this
 /// version.
 ///

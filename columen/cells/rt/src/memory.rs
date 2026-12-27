@@ -37,6 +37,30 @@ impl Untypeds {
 }
 
 impl<const N: usize> Untypeds<N> {
+    /// None yet.
+    #[must_use]
+    pub const fn none() -> Untypeds<N> {
+        Untypeds {
+            blocks: [(SlotAddr::root(0), 0); N],
+            count: 0,
+        }
+    }
+
+    /// One more, of `2^bits` bytes. `false`, and nothing changes, if
+    /// there are `N` already.
+    pub fn add(&mut self, block: Cap<Untyped>, bits: u8) -> bool {
+        let Some(place) = self.blocks.get_mut(self.count) else {
+            return false;
+        };
+        *place = (block.slot(), bits);
+        self.count = self.count.saturating_add(1);
+        // Smallest first, as they are looked through.
+        if let Some(blocks) = self.blocks.get_mut(..self.count) {
+            blocks.sort_unstable_by_key(|(_, bits)| *bits);
+        }
+        true
+    }
+
     /// Every block the kernel handed the root task. Nothing if there
     /// is none, or more than `N`: none is left out
     /// unsaid.
@@ -55,10 +79,7 @@ impl<const N: usize> Untypeds<N> {
     }
 
     fn sorted(blocks: impl Iterator<Item = Option<(SlotAddr, u8)>>) -> Option<Untypeds<N>> {
-        let mut all = Untypeds {
-            blocks: [(SlotAddr::root(0), 0); N],
-            count: 0,
-        };
+        let mut all = Untypeds::none();
         for block in blocks {
             *all.blocks.get_mut(all.count)? = block?;
             all.count = all.count.saturating_add(1);
@@ -83,10 +104,7 @@ impl<const N: usize> Untypeds<N> {
             .iter()
             .position(|(_, size)| *size >= bits)?
             .saturating_add(1);
-        let mut rest = Untypeds {
-            blocks: [(SlotAddr::root(0), 0); N],
-            count: 0,
-        };
+        let mut rest = Untypeds::none();
         for (to, from) in rest.blocks.iter_mut().zip(blocks.get(kept..)?) {
             *to = *from;
             rest.count = rest.count.saturating_add(1);

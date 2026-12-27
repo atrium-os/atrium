@@ -1,0 +1,1209 @@
+//! The loader with the real memory manager behind it, both over the
+//! small kernel (`columen-small`). Askers ask at random, some of it
+//! nonsense; every trap is made to fail once; and what runs in the end
+//! is held against the file, byte for byte and slot for slot.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions
+)]
+extern crate std;
+
+use super::*;
+use columen_abi::boot::{Info, Memory};
+use columen_abi::{buffer as at, MessageInfo, Method};
+use columen_memory as memory;
+use columen_memory::calls::OPENER;
+use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
+use columen_rt::record::Record;
+use columen_small::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::boxed::Box;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::vec;
+use std::vec::Vec;
+
+type Bytes = Rc<RefCell<BTreeMap<Id, Vec<u8>>>>;
+
+/// The window: what is written is kept by the frame it went to.
+struct Page {
+    gate: &'static Small,
+    bytes: Bytes,
+}
+
+impl Page {
+    fn of(&self, frame: Cap<Frame>) -> Id {
+        let at = self.gate.resolve(frame.slot().raw()).unwrap();
+        let id = self.gate.cap(at).unwrap().object;
+        let objects = self.gate.objects.borrow();
+        assert!(objects[&id].mappings.is_empty() && !objects[&id].sealed);
+        id
+    }
+
+    fn pieces(sheets: &Sheets, at: u64, length: usize) -> impl Iterator<Item = (usize, usize)> {
+        assert!(at as usize + length <= sheets.bytes(), "beyond the sheets");
+        (at as usize..at as usize + length).map(|n| (n / SHEET, n % SHEET))
+    }
+}
+
+impl Fill for Page {
+    fn frame<const N: usize, const S: usize>(
+        &mut self,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
+        bits: u8,
+        bytes: &[u8],
+    ) -> Result<Cap<Frame>, Error> {
+        let frame = memory.make(&Kernel::new(self.gate), slots, bits)?;
+        let mut all = bytes.to_vec();
+        assert!(all.len() <= 1 << bits);
+        all.resize(1 << bits, 0);
+        self.bytes.borrow_mut().insert(self.of(frame), all);
+        Ok(frame)
+    }
+}
+
+impl Paper for Page {
+    fn write(&mut self, sheets: &Sheets, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        for ((n, within), byte) in Page::pieces(sheets, at, bytes.len()).zip(bytes) {
+            let id = self.of(sheets.frame(n).unwrap());
+            let mut all = self.bytes.borrow_mut();
+            all.entry(id).or_insert_with(|| vec![0; SHEET])[within] = *byte;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, sheets: &Sheets, at: u64, into: &mut [u8]) -> Result<(), Error> {
+        let length = into.len();
+        for ((n, within), byte) in Page::pieces(sheets, at, length).zip(into) {
+            let id = self.of(sheets.frame(n).unwrap());
+            *byte = self.bytes.borrow()[&id][within];
+        }
+        Ok(())
+    }
+}
+
+// ---- files --------------------------------------------------------------
+
+/// Flags, address, bytes in the file, bytes in memory.
+type Part = (u32, u64, usize, u64);
+
+const CODE: u32 = 5;
+const CONSTANT: u32 = 4;
+const DATA: u32 = 6;
+
+/// A file with these segments, and bytes with no pattern in them.
+fn file(parts: &[Part]) -> Vec<u8> {
+    let mut f = vec![0u8; 64 + 56 * parts.len()];
+    f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    f[16] = 2;
+    f[18] = 62;
+    let code = parts.iter().find(|p| p.0 == CODE).map_or(0, |p| p.1);
+    f[24..32].copy_from_slice(&code.to_le_bytes());
+    f[32] = 64;
+    f[54] = 56;
+    f[56] = parts.len() as u8;
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for (n, (flags, address, filled, size)) in parts.iter().enumerate() {
+        let (h, offset) = (64 + 56 * n, f.len() as u64);
+        f[h] = 1;
+        f[h + 4] = *flags as u8;
+        for (to, word) in [
+            (8, offset),
+            (16, *address),
+            (32, *filled as u64),
+            (40, *size),
+        ] {
+            f[h + to..h + to + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        f.extend((0..*filled).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        }));
+    }
+    f
+}
+
+const LOW: u64 = ROOM.0;
+
+fn small_file() -> Vec<u8> {
+    file(&[
+        (CODE, LOW, 0x1234, 0x1234),
+        (CONSTANT, LOW + 0x2000, 0x800, 0x800),
+        (DATA, LOW + 0x3000, 0x10, 0x5000),
+    ])
+}
+
+/// Several frames of each size, a segment longer in memory than one
+/// call places, and more of the file than one sheet.
+fn large_file() -> Vec<u8> {
+    file(&[
+        (CODE, LOW + 0x3000, 0x4_1234, 0x4_1234),
+        (CONSTANT, LOW + 0x4_7000, 0x1_9001, 0x1_9001),
+        (DATA, LOW + 0x1f_f000, 0x1_0000, 0x28_0000),
+    ])
+}
+
+fn files() -> Vec<Vec<u8>> {
+    vec![small_file(), large_file(), file(&[(CODE, LOW, 1, 1)])]
+}
+
+// ---- the machine ----------------------------------------------------------
+
+const MANAGER_BLOCKS: [u8; 2] = [25, 27];
+const HERE: u32 = 1;
+const TO_MANAGER: u32 = 2;
+const EXEC: u32 = 3;
+const TRAP: u32 = 4;
+const SERVES: u32 = 5;
+const REPLY: u32 = 6;
+const LANDING: u32 = 7;
+const ROWS: u32 = 16;
+/// The askers' own things, where no slot of the loader's is.
+const THEIRS: u32 = 10_000;
+
+/// What becomes of the call to the memory manager after so many: not
+/// heard, or done with the answer lost.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lost {
+    Call,
+    Answer,
+}
+
+struct Shared {
+    buffer: [AtomicU64; BUFFER_WORDS],
+    lose: Cell<Option<(u32, Lost)>>,
+    calls: Cell<u32>,
+    state: Cell<memory::State>,
+}
+
+struct Bench {
+    gate: &'static Small,
+    shared: &'static Shared,
+    loader: Loader<'static, Small, Page>,
+    bytes: Bytes,
+    next: u32,
+    trap_page: Id,
+}
+
+fn leak<T>(t: T) -> &'static mut T {
+    Box::leak(Box::new(t))
+}
+
+impl Bench {
+    /// A loader of so many cells that starts these files.
+    fn new(seed: u64, rows: usize, files: &[Vec<u8>]) -> Bench {
+        let gate: &'static Small = leak(Small::new(seed));
+        let words = leak(boot(&MANAGER_BLOCKS));
+        let info = Info::read(words).unwrap();
+        for block in info.entries::<Memory>() {
+            gate.put(block.slot, ObjectType::Untyped, block.bits, block.base);
+        }
+        let [chunks, held, endpoint, reply, root] = [10, 11, 12, 13, 14];
+        gate.put(chunks, ObjectType::CNode, memory::CHUNKS_BITS, 0);
+        gate.put(held, ObjectType::CNode, memory::HELD_BITS, 0);
+        gate.put(endpoint, ObjectType::Endpoint, 0, 0);
+        gate.put(reply, ObjectType::Reply, 0, 0);
+        gate.hang(place(ROOT, root), ROOT, 0, false, None);
+        let own = memory::Own {
+            root: Cap::at(SlotAddr::root(root)),
+            chunks: Cap::at(SlotAddr::root(chunks)),
+            held: Cap::at(SlotAddr::root(held)),
+            endpoint: Cap::at(SlotAddr::root(endpoint)),
+            reply: Cap::at(SlotAddr::root(reply)),
+            landing: 15,
+        };
+        let (manager, _) = memory::Manager::over(
+            Kernel::new(gate),
+            own,
+            Slots::of_boot(&info).unwrap(),
+            &Untypeds::of_boot(&info).unwrap(),
+            leak(vec![memory::Chunk::EMPTY; 100]),
+            leak(vec![memory::Account::EMPTY; memory::MOST_ACCOUNTS]),
+        );
+        let shared: &'static Shared = leak(Shared {
+            buffer: [const { AtomicU64::new(0) }; BUFFER_WORDS],
+            lose: Cell::new(None),
+            calls: Cell::new(0),
+            state: Cell::new(manager.state()),
+        });
+        *gate.server.borrow_mut() = Some(carry(shared, manager));
+
+        let here = |n| place(CLIENTS, n);
+        gate.hang(here(HERE), CLIENTS, 0, false, None);
+        let id = gate.cap(place(ROOT, endpoint)).unwrap().object;
+        let above = Some(place(ROOT, endpoint));
+        gate.hang(here(TO_MANAGER), id, OPENER | 2, false, above);
+        for (slot, kind) in [
+            (EXEC, ObjectType::ExecGrant),
+            (TRAP, ObjectType::Frame),
+            (SERVES, ObjectType::Endpoint),
+            (REPLY, ObjectType::Reply),
+        ] {
+            let mut thing = object(kind, 12, 1 << 50, None);
+            thing.sealed = true;
+            let id = gate.fresh(thing);
+            gate.hang(here(slot), id, 0, false, None);
+        }
+        let trap_page = gate.cap(here(TRAP)).unwrap().object;
+        gate.root.set(CLIENTS);
+        let bytes = Bytes::default();
+        let hashes: Vec<[u8; LENGTH]> = files.iter().map(|f| Sha256::of(f)).collect();
+        let own = Own {
+            root: Cap::at(SlotAddr::root(HERE)),
+            manager: Opener(Cap::at(SlotAddr::root(TO_MANAGER))),
+            exec: Cap::at(SlotAddr::root(EXEC)),
+            trap_page: Cap::at(SlotAddr::root(TRAP)),
+            endpoint: Cap::at(SlotAddr::root(SERVES)),
+            reply: Cap::at(SlotAddr::root(REPLY)),
+            landing: LANDING,
+            first: ROWS,
+            allowed: leak(hashes),
+            until: &|| 7,
+        };
+        let page = Page {
+            gate,
+            bytes: bytes.clone(),
+        };
+        let loader = Loader::over(
+            Kernel::new(gate).with(Buffer::over(&shared.buffer)),
+            own,
+            page,
+            leak((0..rows).map(|_| Row::EMPTY).collect::<Vec<Row>>()),
+            leak([0; ROOM_FOR_PIECE]),
+        );
+        Bench {
+            gate,
+            shared,
+            loader,
+            bytes,
+            next: THEIRS,
+            trap_page,
+        }
+    }
+
+    fn ask(&mut self, badge: u64, label: u16, words: &[u64], caps: &[Id]) -> (u16, Vec<u64>) {
+        for (n, id) in (0..).zip(caps) {
+            let slot = place(CLIENTS, LANDING + n);
+            self.gate.hang(slot, *id, 77, false, None);
+        }
+        let mut all = [0u64; WORDS];
+        all[..words.len()].copy_from_slice(words);
+        let answer = self.loader.handle(&Request {
+            badge,
+            label,
+            count: words.len(),
+            words: all,
+            caps: caps.len() as u8,
+        });
+        (answer.label, answer.words().to_vec())
+    }
+
+    /// Something of an asker's, which keeps a capability to it.
+    fn thing(&mut self, kind: ObjectType) -> Id {
+        self.next += 1;
+        let id = self.gate.fresh(object(kind, 0, 0, None));
+        self.gate.hang(place(CLIENTS, self.next), id, 0, true, None);
+        id
+    }
+
+    fn begin(&mut self, badge: u64, name: u64, file: &[u8], limit: u64, account: u64) -> u16 {
+        let words = [name, file.len() as u64, limit, 5, 14, account];
+        self.ask(badge, BEGIN, &words, &[]).0
+    }
+
+    /// The part of the file from `sent` on, of at most so many words.
+    fn part(name: u64, file: &[u8], sent: usize, words: usize) -> Vec<u64> {
+        let mut message = vec![name, sent as u64];
+        for piece in file[sent..].chunks(8).take(words) {
+            // What is beyond the end is anything.
+            let mut word = [0xee; 8];
+            word[..piece.len()].copy_from_slice(piece);
+            message.push(u64::from_le_bytes(word));
+        }
+        message
+    }
+
+    /// The whole file: what the first answer said that was not that it
+    /// was done, or the last.
+    fn send(&mut self, badge: u64, name: u64, file: &[u8]) -> u16 {
+        let mut sent = 0;
+        while sent < file.len() {
+            let part = Bench::part(name, file, sent, MOST_PART);
+            let answer = self.ask(badge, FILE, &part, &[]);
+            if answer.0 != DONE {
+                return answer.0;
+            }
+            sent += (8 * (part.len() - 2)).min(file.len() - sent);
+            assert_eq!(answer.1, [(file.len() - sent) as u64]);
+        }
+        DONE
+    }
+
+    /// Start it and go on to the end: the last label.
+    fn run(&mut self, badge: u64, name: u64, reserve: u64, time: Id, parent: Id) -> u16 {
+        let mut answer = self.ask(badge, START, &[name, reserve], &[time, parent]);
+        for _ in 0..2000 {
+            if answer.0 != DONE || answer.1 == [0] {
+                return answer.0;
+            }
+            answer = self.ask(badge, STEP, &[name], &[]);
+        }
+        panic!("it never runs");
+    }
+
+    fn end(&mut self, badge: u64, name: u64) {
+        for _ in 0..1000 {
+            let (label, words) = self.ask(badge, END, &[name], &[]);
+            assert!(label == DONE || label == FAILED);
+            if (label, &words[..]) == (DONE, &[0]) {
+                return;
+            }
+        }
+        panic!("it never ends");
+    }
+
+    fn row(&self, badge: u64, name: u64) -> &Row {
+        let row = |r: &&Row| (r.asker, r.name) == (badge, name) && r.stage != Stage::Free;
+        self.loader.rows.iter().find(row).expect("a cell")
+    }
+
+    /// What is in a CNode, by slot.
+    fn within(&self, cnode: Id) -> BTreeMap<u32, Capability> {
+        let caps = self.gate.caps.borrow();
+        let within = caps.range(place(cnode, 0)..place(cnode + 1, 0));
+        within.map(|(p, c)| (p.index, c.clone())).collect()
+    }
+
+    /// What holds after every request.
+    fn check(&self) {
+        let theirs = self.within(CLIENTS);
+        let mut expected = 0;
+        for (n, row) in (0..).zip(self.loader.rows.iter()) {
+            expected += u32::from(row.account != 0) + u32::from(row.copy != 0);
+            if row.stage == Stage::Free {
+                let first = ROWS + n * SLOTS_EACH;
+                let left = theirs.range(first..first + SLOTS_EACH).next();
+                assert!(left.is_none(), "{left:?} is left of a cell");
+            }
+            if row.stage == Stage::Running {
+                assert_eq!(row.copy, 0, "it runs beside its file");
+            }
+        }
+        for n in 0..LANDINGS {
+            assert!(
+                self.loader.landed != 0 || !theirs.contains_key(&(LANDING + n)),
+                "something is in the landing"
+            );
+        }
+        // One that is closing has no way to it any more.
+        let closing = |r: &Row| matches!(r.stage, Stage::Ending | Stage::Clearing);
+        if self.shared.lose.get().is_none() && !self.loader.rows.iter().any(closing) {
+            assert_eq!(self.accounts(), expected);
+        }
+    }
+
+    /// How many accounts the manager has open.
+    fn accounts(&self) -> u32 {
+        let held = place(ROOT, 11);
+        let held = self.gate.cap(held).unwrap().object;
+        let calls = 1..1 + memory::MOST_ACCOUNTS as u32;
+        self.within(held).range(calls).count() as u32
+    }
+
+    /// Nothing is left of any cell.
+    fn nothing_left(&self, before: &memory::State) {
+        assert!(self.loader.rows.iter().all(|r| r.stage == Stage::Free));
+        self.check();
+        assert_eq!(self.accounts(), 0);
+        assert_eq!(self.shared.state.get(), *before);
+    }
+
+    /// The cell runs, and what it finds is what it was to be: `given`
+    /// besides its account and what is empty.
+    fn runs(&self, badge: u64, name: u64, file: &[u8], cell: &Cell_) {
+        let g = self.gate;
+        let row = self.row(badge, name);
+        assert_eq!(row.stage, Stage::Running);
+        let making = row.making.as_ref().unwrap();
+        let at = g.resolve(making.thread.slot().raw()).unwrap();
+        let id = g.cap(at).unwrap().object;
+        let objects = g.objects.borrow();
+        let thread = &objects[&id].thread;
+        assert!(thread.runs);
+        assert_eq!(thread.faults, Some(SlotAddr::root(PARENT).raw()));
+        let (time, reserve) = if cell.reserve {
+            (None, Some(cell.time))
+        } else {
+            (Some(cell.time), None)
+        };
+        assert_eq!((thread.time, thread.reserve), (time, reserve));
+
+        // Its pages.
+        let space = thread.space.unwrap();
+        let bytes = self.bytes.borrow();
+        let mut pages: BTreeMap<u64, (Access, Option<Vec<u8>>)> = BTreeMap::new();
+        for (address, frame) in &objects[&space].pages {
+            let of = &objects[frame];
+            let access = of.mappings.iter().find(|m| (m.0, m.1) == (space, *address));
+            let access = access.unwrap().2;
+            assert_eq!(of.sealed, access != Access::Write);
+            if *frame != self.trap_page {
+                assert_eq!(of.mappings.len(), 1, "it is mapped elsewhere too");
+            }
+            let bytes = bytes.get(frame);
+            for (n, page) in (0..1usize << (of.bits - 12)).zip((*address..).step_by(4096)) {
+                let bytes = bytes.map(|b| b[n * 4096..][..4096].to_vec());
+                assert!(pages.insert(page, (access, bytes)).is_none());
+            }
+        }
+        let image = elf::Image::read_within(file, ROOM.0, ROOM.1).unwrap();
+        for s in image.segments() {
+            let mut there = file[s.offset..][..s.filled].to_vec();
+            there.resize(s.pages() as usize * 4096, 0);
+            for (page, want) in (s.at..).step_by(4096).zip(there.chunks(4096)) {
+                let (is, found) = pages.remove(&page).expect("a page is missing");
+                assert_eq!(is, access(s.to));
+                let found = found.unwrap_or_else(|| vec![0; 4096]);
+                assert!(found == want, "other bytes at {page:#x}");
+            }
+        }
+        use columen_place::making::{BUFFER, RECORD, STACK, TRAP_PAGE};
+        assert_eq!(objects[&space].trap_page, Some(TRAP_PAGE));
+        assert_eq!(pages.remove(&TRAP_PAGE).unwrap().0, Access::Exec);
+        assert_eq!(pages.remove(&BUFFER).unwrap().0, Access::Write);
+        for page in 0..4 {
+            let stack = pages.remove(&(STACK + page * 4096)).unwrap();
+            assert_eq!(stack.0, Access::Write);
+        }
+        let (is, record) = pages.remove(&RECORD).unwrap();
+        assert_eq!(is, Access::Read);
+        assert!(pages.is_empty(), "more is mapped: {:#x?}", pages.keys());
+
+        // Its slots: what the record names, and nothing else.
+        let words: Vec<u64> = record.unwrap()[..1024]
+            .chunks(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        let record = Record::read(&words).unwrap();
+        let mut slots = self.within(thread.root.unwrap());
+        assert_eq!(
+            record.given(Given::Parent),
+            Some((SlotAddr::root(PARENT), name))
+        );
+        let parent = slots.remove(&PARENT).unwrap();
+        assert_eq!((parent.object, parent.badge), (cell.parent, 77));
+        let mut next = FIRST;
+        if cell.account {
+            assert_eq!(
+                record.given(Given::Account),
+                Some((SlotAddr::root(next), 0))
+            );
+            let way = slots.remove(&next).unwrap();
+            assert_eq!((way.badge, way.owner), (row.account, false));
+            next += 1;
+        } else {
+            assert!(record.given(Given::Account).is_none());
+        }
+        for (what, thing, number) in &cell.given {
+            let named = record.all(*what).find(|(slot, _)| slot.index() == next);
+            assert_eq!(named, Some((SlotAddr::root(next), *number)));
+            let cap = slots.remove(&next).unwrap();
+            match thing {
+                Some(thing) => assert_eq!((cap.object, cap.badge), (*thing, 77)),
+                None => {
+                    let memory = &objects[&cap.object];
+                    assert!(cap.owner && memory.children == 0);
+                    assert_eq!((memory.kind, memory.bits), (ObjectType::Untyped, 21));
+                }
+            }
+            next += 1;
+        }
+        assert_eq!(
+            record.given(Given::Free),
+            Some((SlotAddr::root(next), 32)),
+            "what is empty"
+        );
+        assert!(slots.is_empty(), "it has more: {slots:?}");
+    }
+}
+
+/// The memory manager as whoever calls it meets it.
+fn carry(shared: &'static Shared, mut manager: memory::Manager<'static, Small>) -> Server {
+    Box::new(move |g, badge, r| {
+        let info = MessageInfo::from_raw(r.info).unwrap();
+        let word = |n: u16| shared.buffer[usize::from(n)].load(Ordering::Relaxed);
+        assert_eq!(r.timeout, 7, "without its deadline");
+        shared.calls.set(shared.calls.get() + 1);
+        let lost = match shared.lose.get() {
+            Some((0, how)) => {
+                shared.lose.set(None);
+                Some(how)
+            }
+            Some((n, how)) => {
+                shared.lose.set(Some((n - 1, how)));
+                None
+            }
+            None => None,
+        };
+        if lost == Some(Lost::Call) {
+            Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
+            return;
+        }
+        if info.caps() != 0 {
+            let from = g.resolve(word(at::GIVEN)).unwrap();
+            let id = g.cap(from).unwrap().object;
+            g.hang(place(ROOT, 15), id, 0, false, Some(from));
+        }
+        let into = (word(at::TAKING) & 3 != 0).then(|| g.resolve(word(at::TAKEN)).unwrap());
+        g.root.set(ROOT);
+        let answer = manager.handle(&memory::Request {
+            badge,
+            label: info.label(),
+            count: info.words(),
+            word: r.words[0],
+            took: info.caps() != 0,
+        });
+        let gives = answer.gives();
+        if gives {
+            let taken = lost.is_none();
+            if taken {
+                let held = g.cap(place(ROOT, 11)).unwrap().object;
+                let into = into.expect("nowhere to put what is given");
+                g.moved(place(held, memory::HANDOUT), into).unwrap();
+            }
+            for n in 0.. {
+                if manager.settle(&answer, taken).is_ok() {
+                    break;
+                }
+                assert!(n < 100, "not settled");
+            }
+        }
+        shared.state.set(manager.state());
+        g.root.set(CLIENTS);
+        match lost {
+            Some(_) => Small::answer(r, Some(Status::TimedOut), 0, &[], 0),
+            None => Small::answer(r, None, answer.label, answer.words(), u8::from(gives)),
+        }
+    })
+}
+
+/// What an asker believes of a cell of its.
+#[derive(Clone, Debug)]
+struct Cell_ {
+    badge: u64,
+    name: u64,
+    file: usize,
+    sent: usize,
+    account: bool,
+    reserve: bool,
+    given: Vec<(Given, Option<Id>, u64)>,
+    time: Id,
+    parent: Id,
+    how: How,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum How {
+    Filling,
+    Whole,
+    Placing,
+    Running,
+    Broken,
+    Ending,
+}
+
+type Came = BTreeMap<(u16, u16), u32>;
+
+/// Everything but what the askers have of their own.
+fn everything(b: &Bench) -> Vec<(Place, Id)> {
+    let caps = b.gate.caps.borrow();
+    let theirs = |p: &Place| p.cnode == CLIENTS && p.index > THEIRS;
+    let caps = caps.iter().filter(|(p, _)| !theirs(p));
+    caps.map(|(p, c)| (*p, c.object)).collect()
+}
+
+/// What makes no sense, or not now.
+fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
+    let (badge, name) = (cell.badge, cell.name);
+    // Another asker, which has no cell of this name.
+    let mut rows = b.loader.rows.iter();
+    let both = rows.any(|r| (r.asker, r.name) == (3 - badge, name) && r.stage != Stage::Free);
+    let other = if both { 3 } else { 3 - badge };
+    let length = file.len() as u64;
+    let next = Bench::part(name, file, cell.sent.min(file.len() - 1), 1);
+    let mut asked = vec![
+        (0, STATE, vec![]),
+        (0, END, vec![name]),
+        (badge, STATE, vec![1]),
+        (badge, END, vec![]),
+        (badge, END, vec![name, 0]),
+        (badge, END, vec![name + 1000]),
+        (other, END, vec![name]),
+        (other, STEP, vec![name]),
+        (other, FILE, next.clone()),
+        (badge, 99, vec![name]),
+        (badge, 0, vec![name]),
+        // The same cell again.
+        (badge, BEGIN, vec![name, length, 9, 5, 14, 0]),
+        (badge, BEGIN, vec![name + 1000, length, 9, 5, 14]),
+        (badge, START, vec![name, 2]),
+        (badge, FILE, vec![name]),
+        (badge, FILE, vec![name, cell.sent as u64]),
+    ];
+    for bad in [
+        [0, 9, 5, 14, 0],
+        [MOST_FILE + 1, 9, 5, 14, 0],
+        [u64::MAX, 9, 5, 14, 0],
+        [length, 0, 5, 14, 0],
+        [length, 9, 3, 14, 0],
+        [length, 9, 14, 14, 0],
+        [length, 9, 5, 11, 0],
+        [length, 9, 5, 17, 0],
+        [length, 9, 5 + (1 << 32), 14, 0],
+        [length, 9, 5, 14, 2],
+    ] {
+        let mut words = vec![name + 1000];
+        words.extend(bad);
+        asked.push((badge, BEGIN, words));
+    }
+    if cell.how != How::Filling {
+        asked.push((badge, FILE, next));
+    } else {
+        // Not the next part, or more than there is.
+        for before in [cell.sent as u64 + 8, u64::MAX] {
+            asked.push((badge, FILE, vec![name, before, 1]));
+        }
+        let left = (file.len() - cell.sent).div_ceil(8);
+        if left < MOST_PART {
+            let mut words = vec![name, cell.sent as u64];
+            words.resize(left + 3, 0);
+            asked.push((badge, FILE, words));
+        }
+    }
+    if cell.how != How::Placing && cell.how != How::Running {
+        asked.push((badge, STEP, vec![name]));
+    }
+    if cell.how != How::Filling && cell.how != How::Whole {
+        let memory = u64::from(Given::Memory.raw());
+        asked.push((badge, GIVE, vec![name, memory, 0]));
+    }
+    // What is not to be given, or not like this.
+    for what in [0, 1, 2, 4, 5, 6, 7, 8, 9, 3 + (1 << 32)] {
+        asked.push((badge, GIVE, vec![name, what, 0]));
+    }
+    let before = everything(b);
+    for (badge, label, words) in asked {
+        let (label_, _) = b.ask(badge, label, &words, &[]);
+        assert_eq!(label_, REFUSED, "{label} {words:x?} in {:?}", cell.how);
+    }
+    let (time, parent) = (
+        b.thing(ObjectType::SchedContext),
+        b.thing(ObjectType::Endpoint),
+    );
+    let memory = u64::from(Given::Memory.raw());
+    let mut asked = vec![
+        (badge, START, vec![name, 0], vec![time]),
+        (badge, GIVE, vec![name, memory, 0], vec![parent]),
+        (badge, GIVE, vec![name, 2, 0], vec![parent]),
+        (badge, GIVE, vec![name, 8, 0], vec![parent, parent]),
+        (badge, STATE, vec![1], vec![time, parent]),
+    ];
+    if cell.how != How::Whole {
+        asked.push((badge, START, vec![name, 0], vec![time, parent]));
+    }
+    for (badge, label, words, caps) in asked {
+        let (label_, _) = b.ask(badge, label, &words, &caps);
+        assert_eq!(label_, REFUSED, "{label} {words:x?} in {:?}", cell.how);
+        for _ in 0..100 {
+            if b.loader.landed == 0 {
+                break;
+            }
+            let _ = b.loader.empty_landing();
+        }
+    }
+    assert!(everything(b) == before, "nonsense changed something");
+}
+
+fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
+    let mut b = Bench::new(seed, 4, files);
+    let g = b.gate;
+    let before = b.shared.state.get();
+    let mut came = Came::new();
+    let mut cells: Vec<Cell_> = Vec::new();
+    let mut names = 0;
+    for _ in 0..steps {
+        if g.random(30) == 0 {
+            g.trouble.set([0, 0, 3, 20][g.random(4) as usize]);
+            g.hold.set([0, 0, 5, 100][g.random(4) as usize]);
+        }
+        if cells.is_empty() || g.random(12) == 0 {
+            names += 1;
+            let badge = 1 + g.random(2);
+            // The same name for both askers now and then.
+            let taken = |n: u64| cells.iter().any(|c| (c.badge, c.name) == (badge, n));
+            let other = cells.iter().find(|c| c.badge != badge && !taken(c.name));
+            let name = other.map_or(names, |c| c.name);
+            let file = g.random(files.len() as u64) as usize;
+            let limit = [1, 2, 5, 9, 1000][g.random(5) as usize];
+            let account = g.random(2);
+            let label = b.begin(badge, name, &files[file], limit, account);
+            *came.entry((BEGIN, label)).or_default() += 1;
+            if cells.len() == 4 {
+                assert_eq!(label, REFUSED);
+            } else {
+                assert!(label == DONE || label == LIMIT, "{label}");
+                cells.push(Cell_ {
+                    badge,
+                    name,
+                    file,
+                    sent: 0,
+                    account: account == 1,
+                    reserve: false,
+                    given: Vec::new(),
+                    time: 0,
+                    parent: 0,
+                    how: if label == DONE {
+                        How::Filling
+                    } else {
+                        How::Broken
+                    },
+                });
+            }
+            b.check();
+            continue;
+        }
+        let n = g.random(cells.len() as u64) as usize;
+        let mut cell = cells[n].clone();
+        let (badge, name) = (cell.badge, cell.name);
+        let all = &files[cell.file];
+        let what = g.random(40);
+        let asked = match (what, cell.how) {
+            (0, _) => {
+                nonsense(&mut b, &cell, all);
+                None
+            }
+            (1, _) => {
+                let theirs = cells.iter().filter(|c| c.badge == badge).count() as u64;
+                let free = 4 - cells.len() as u64;
+                let answer = b.ask(badge, STATE, &[], &[]);
+                assert_eq!(answer, (DONE, vec![theirs, free]));
+                None
+            }
+            (2, _) | (_, How::Broken | How::Ending) => {
+                let (label, words) = b.ask(badge, END, &[name], &[]);
+                assert_eq!(label, DONE);
+                cell.how = How::Ending;
+                if words == [0] {
+                    cells.swap_remove(n);
+                    b.check();
+                    *came.entry((END, DONE)).or_default() += 1;
+                    continue;
+                }
+                None
+            }
+            (3..=6, How::Filling | How::Whole) => {
+                let number = g.random(1000);
+                let what = [Given::Memory, Given::Serves, Given::Service][g.random(3) as usize];
+                let kinds = [ObjectType::Endpoint, ObjectType::Notification];
+                let thing = (what != Given::Memory).then(|| b.thing(kinds[g.random(2) as usize]));
+                let words = [name, u64::from(what.raw()), number];
+                let caps: Vec<Id> = thing.into_iter().collect();
+                let (label, _) = b.ask(badge, GIVE, &words, &caps);
+                // The start record has room for so many.
+                let full = cell.given.len() + usize::from(cell.account) >= MOST_ENTRIES - 2;
+                match label {
+                    DONE => {
+                        assert!(!full);
+                        let number = if thing.is_none() { 21 } else { number };
+                        cell.given.push((what, thing, number));
+                    }
+                    REFUSED => assert!(full, "refused"),
+                    _ => {
+                        assert_eq!((label, what), (LIMIT, Given::Memory));
+                        cell.how = How::Broken;
+                    }
+                }
+                Some((GIVE, label))
+            }
+            (_, How::Filling) => {
+                // Some more of it at once, or a run would be nothing
+                // else.
+                let mut label = DONE;
+                for _ in 0..40 {
+                    if cell.sent == all.len() || label != DONE {
+                        break;
+                    }
+                    let words = [1, 7, MOST_PART, MOST_PART][g.random(4) as usize];
+                    let part = Bench::part(name, all, cell.sent, words);
+                    label = b.ask(badge, FILE, &part, &[]).0;
+                    cell.sent = (cell.sent + 8 * (part.len() - 2)).min(all.len());
+                }
+                assert_eq!(label, DONE);
+                if cell.sent == all.len() {
+                    cell.how = How::Whole;
+                }
+                Some((FILE, label))
+            }
+            (_, How::Whole) => {
+                cell.time = b.thing(ObjectType::SchedContext);
+                cell.parent = b.thing(ObjectType::Endpoint);
+                cell.reserve = g.random(2) == 0;
+                let words = [name, u64::from(cell.reserve)];
+                let (label, left) = b.ask(badge, START, &words, &[cell.time, cell.parent]);
+                assert_eq!(label, DONE);
+                assert_ne!(left, [0]);
+                cell.how = How::Placing;
+                Some((START, label))
+            }
+            (_, How::Placing | How::Running) => {
+                let (label, left) = b.ask(badge, STEP, &[name], &[]);
+                match label {
+                    DONE if left == [0] => {
+                        cell.how = How::Running;
+                        b.runs(badge, name, all, &cell);
+                    }
+                    DONE => assert_eq!(cell.how, How::Placing),
+                    _ => {
+                        assert_eq!(label, LIMIT);
+                        cell.how = How::Broken;
+                    }
+                }
+                Some((STEP, label))
+            }
+        };
+        if let Some(asked) = asked {
+            *came.entry(asked).or_default() += 1;
+        }
+        if cell.how == How::Running {
+            *came.entry((99, 0)).or_default() += 1;
+        }
+        cells[n] = cell;
+        b.check();
+    }
+    g.trouble.set(0);
+    g.hold.set(0);
+    // The ones that run are as they were.
+    for cell in &cells {
+        if cell.how == How::Running {
+            b.runs(cell.badge, cell.name, &files[cell.file], cell);
+        }
+    }
+    for cell in cells {
+        b.end(cell.badge, cell.name);
+    }
+    b.nothing_left(&before);
+    came
+}
+
+#[test]
+fn whatever_is_asked_a_cell_is_what_its_file_says_or_nothing() {
+    let files = files();
+    let lane = |lane: u64| {
+        let mut all = Came::new();
+        for seed in (0..24).filter(|n| n % 4 == lane) {
+            for (what, n) in random_run(0x51_7cc1 * (seed + 1), 700, &files) {
+                *all.entry(what).or_default() += n;
+            }
+        }
+        all
+    };
+    let mut came = Came::new();
+    std::thread::scope(|s| {
+        let lanes: Vec<_> = (0..4).map(|n| s.spawn(move || lane(n))).collect();
+        for all in lanes {
+            for (what, n) in all.join().unwrap() {
+                *came.entry(what).or_default() += n;
+            }
+        }
+    });
+    for what in [
+        (BEGIN, DONE),
+        (BEGIN, REFUSED),
+        (BEGIN, LIMIT),
+        (FILE, DONE),
+        (GIVE, DONE),
+        (GIVE, LIMIT),
+        (START, DONE),
+        (STEP, DONE),
+        (STEP, LIMIT),
+        (END, DONE),
+        (99, 0),
+    ] {
+        assert!(
+            came.get(&what).is_some_and(|n| *n >= 5),
+            "{what:?} {came:?}"
+        );
+    }
+}
+
+/// One cell from its beginning on, as far as it comes. Whether it
+/// runs.
+fn whole_life(b: &mut Bench, file: &[u8]) -> bool {
+    let (endpoint, time) = (
+        b.thing(ObjectType::Endpoint),
+        b.thing(ObjectType::SchedContext),
+    );
+    let service = b.thing(ObjectType::Notification);
+    if b.begin(1, 5, file, 40, 1) != DONE || b.send(1, 5, file) != DONE {
+        return false;
+    }
+    for (what, caps) in [(Given::Service, &[service][..]), (Given::Memory, &[])] {
+        let words = [5, u64::from(what.raw()), 9];
+        if b.ask(1, GIVE, &words, caps).0 != DONE {
+            return false;
+        }
+    }
+    if b.run(1, 5, 0, time, endpoint) != DONE {
+        return false;
+    }
+    let cell = Cell_ {
+        badge: 1,
+        name: 5,
+        file: 0,
+        sent: 0,
+        account: true,
+        reserve: false,
+        given: vec![
+            (Given::Service, Some(service), 9),
+            (Given::Memory, None, 21),
+        ],
+        time,
+        parent: endpoint,
+        how: How::Running,
+    };
+    b.runs(1, 5, file, &cell);
+    true
+}
+
+/// Each trap it makes on the way fails once, each call to the memory
+/// manager is not heard once and heard without an answer once. The
+/// cell runs all the same or can be ended, and nothing is left.
+#[test]
+fn wherever_it_fails_the_end_leaves_nothing() {
+    let file = small_file();
+    let files = [file.clone()];
+    let mut b = Bench::new(1, 2, &files);
+    let before = b.shared.state.get();
+    let (traps, calls) = (b.gate.traps.get(), b.shared.calls.get());
+    assert!(whole_life(&mut b, &file));
+    let traps = b.gate.traps.get() - traps;
+    let calls = b.shared.calls.get() - calls;
+    assert!(traps > 50 && calls > 8, "{traps} {calls}");
+    b.end(1, 5);
+    b.nothing_left(&before);
+    let mut not_run = 0;
+    for n in 0..traps {
+        for status in [Status::BadArgument, Status::Busy, Status::NoMemory] {
+            b.gate.fails.set(Some((n, status)));
+            let runs = whole_life(&mut b, &file);
+            not_run += u32::from(!runs);
+            // It has failed: the end is not to be spared by this.
+            b.gate.fails.set(None);
+            // What the kernel may put off is made again.
+            let method = b.gate.failed.take().expect("nothing failed");
+            let put_off = matches!(
+                method,
+                Method::UntypedRetype
+                    | Method::FrameMap
+                    | Method::FrameSeal
+                    | Method::AddressSpaceMapTable
+                    | Method::ThreadSetRoot
+                    | Method::CNodeDelete
+            );
+            assert!(runs || !put_off || status != Status::Busy, "{method:?}");
+            if b.loader.landed != 0 {
+                b.loader.empty_landing().unwrap();
+            }
+            b.end(1, 5);
+            b.nothing_left(&before);
+        }
+    }
+    // All but the few after which it can go on.
+    assert!(not_run > traps * 2 * 3 / 4, "{not_run} of {traps}");
+    for n in 0..calls {
+        for how in [Lost::Call, Lost::Answer] {
+            b.shared.lose.set(Some((n, how)));
+            assert!(
+                !whole_life(&mut b, &file),
+                "call {n} {how:?} was not missed"
+            );
+            assert_eq!(b.shared.lose.get(), None);
+            b.end(1, 5);
+            b.nothing_left(&before);
+        }
+    }
+    // The end itself fails, at each of its calls.
+    for n in 0..4 {
+        for how in [Lost::Call, Lost::Answer] {
+            assert!(whole_life(&mut b, &file));
+            b.shared.lose.set(Some((n, how)));
+            b.end(1, 5);
+            b.shared.lose.set(None);
+            b.nothing_left(&before);
+        }
+    }
+}
+
+/// `Begin` until there is no more room; then one ends, and there is
+/// room for one.
+#[test]
+fn when_it_is_full_one_ends_and_one_more_begins() {
+    let file = file(&[(CODE, LOW, 1, 1)]);
+    let mut b = Bench::new(3, 24, core::slice::from_ref(&file));
+    let before = b.shared.state.get();
+    for name in 0..24 {
+        assert_eq!(b.begin(1, name, &file, 1, 0), DONE);
+    }
+    assert_eq!(b.begin(2, 1, &file, 1, 0), REFUSED);
+    b.check();
+    b.end(1, 11);
+    assert_eq!(b.begin(2, 1, &file, 1, 0), DONE);
+    assert_eq!(b.begin(1, 11, &file, 1, 0), REFUSED);
+    b.end(2, 1);
+    for name in (0..24).filter(|n| *n != 11) {
+        b.end(1, name);
+    }
+    b.nothing_left(&before);
+}
+
+/// A file with one bit changed is not on the list, wherever the bit
+/// is; and a file on the list that is no program is not placed.
+#[test]
+fn only_what_is_on_the_list_and_a_program_is_started() {
+    let good = small_file();
+    let mut bad: Vec<Vec<u8>> = Vec::new();
+    // Every field of the headers at its edges.
+    for (from, size) in [(0, 8), (16, 2), (18, 2), (24, 8), (32, 8), (54, 2), (56, 2)]
+        .into_iter()
+        .chain((0..3).flat_map(|n| [4, 8, 16, 32, 40].map(|f| (64 + 56 * n + f, 8))))
+    {
+        for value in [0, 1, u64::from(u16::MAX), 1 << 47, u64::MAX] {
+            let mut file = good.clone();
+            file[from..from + size].copy_from_slice(&value.to_le_bytes()[..size]);
+            bad.push(file);
+        }
+    }
+    // Cut short: in the headers, and in what they name.
+    for length in (1..232).chain([233, 0x1000, good.len() - 1]) {
+        bad.push(good[..length].to_vec());
+    }
+    // Headers beyond the first page.
+    let mut late = good.clone();
+    late.resize(0x4000, 0);
+    late[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+    late.copy_within(64..232, 0x2000);
+    bad.push(late);
+    // More than a cell can be made of; written and run.
+    bad.push(file(&[(CODE, LOW, 1, 1), (DATA, LOW + 0x1000, 1, 1 << 25)]));
+    bad.push(file(&[(7, LOW, 9, 9)]));
+
+    // What the reader takes all the same is a program: a field that
+    // says less than it might, and the like.
+    let read = |f: &Vec<u8>| elf::Image::read_within(f.as_slice(), ROOM.0, ROOM.1).is_ok();
+    let first = bad.len() - 3;
+    let kept: Vec<Vec<u8>> = (bad.iter().enumerate())
+        .filter(|(n, f)| *n == first || *n == first + 1 || !read(f))
+        .map(|(_, f)| f.clone())
+        .collect();
+    assert!(kept.len() > 250, "{}", kept.len());
+    let mut all = kept.clone();
+    all.push(good.clone());
+    let mut b = Bench::new(5, 2, &all);
+    let before = b.shared.state.get();
+    for (n, file) in kept.iter().enumerate() {
+        assert_eq!(b.begin(1, 1, file, 40, 0), DONE);
+        let label = b.send(1, 1, file);
+        let large = n == kept.len() - 2;
+        assert_eq!(label, if large { LIMIT } else { NOT_ALLOWED }, "file {n}");
+        assert_eq!(b.ask(1, STEP, &[1], &[]).0, REFUSED);
+        b.end(1, 1);
+        b.nothing_left(&before);
+    }
+    for bit in (0..good.len() * 8).step_by(4099) {
+        let mut file = good.clone();
+        file[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+        assert_eq!(b.send(1, 1, &file), NOT_ALLOWED, "bit {bit}");
+        b.end(1, 1);
+    }
+    b.nothing_left(&before);
+}
+
+/// The chunks that are asked for are enough whatever the segments
+/// are, and what does not fit is said before anything is placed.
+#[test]
+fn what_it_takes_for_a_program_is_enough() {
+    let mut most = 0;
+    for seed in 0..60 {
+        let random = Small::new(0x1234_5677 * (seed + 1));
+        let count = 1 + random.random(7);
+        let mut address = LOW + 4096 * random.random(600);
+        let mut parts = Vec::new();
+        for n in 0..count {
+            let most = [0x3000, 0x2_0000, 0x40_0000, 0x90_0000][random.random(4) as usize];
+            let size = 1 + random.random(most);
+            let filled = random.random(size.min(0x3000)) as usize + 1;
+            let flags = if n == 0 {
+                CODE
+            } else {
+                [CODE, CONSTANT, DATA][random.random(3) as usize]
+            };
+            parts.push((flags, address, filled.min(size as usize), size));
+            address = (address + size).next_multiple_of(4096) + 4096 * random.random(40);
+        }
+        let file = file(&parts);
+        let mut b = Bench::new(seed, 1, core::slice::from_ref(&file));
+        let before = b.shared.state.get();
+        assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+        match b.send(1, 1, &file) {
+            LIMIT => {}
+            DONE => {
+                let (time, parent) = (
+                    b.thing(ObjectType::SchedContext),
+                    b.thing(ObjectType::Endpoint),
+                );
+                assert_eq!(b.run(1, 1, 1, time, parent), DONE, "seed {seed}");
+                most = most.max(b.row(1, 1).chunks);
+                let cell = Cell_ {
+                    badge: 1,
+                    name: 1,
+                    file: 0,
+                    sent: 0,
+                    account: false,
+                    reserve: true,
+                    given: vec![],
+                    time,
+                    parent,
+                    how: How::Running,
+                };
+                b.runs(1, 1, &file, &cell);
+            }
+            other => panic!("{other}"),
+        }
+        b.end(1, 1);
+        b.nothing_left(&before);
+    }
+    assert!(most >= 8, "only {most} chunks at most");
+}
+
+/// The longest file there can be, and a program that nearly fills the
+/// slots there are for parts.
+#[test]
+fn the_longest_file_is_started() {
+    let length = (MOST_FILE as usize) - 64 - 56;
+    let file = file(&[(CODE, LOW, length, length as u64)]);
+    assert_eq!(file.len() as u64, MOST_FILE);
+    let mut b = Bench::new(9, 1, core::slice::from_ref(&file));
+    let before = b.shared.state.get();
+    assert!(whole_life(&mut b, &file));
+    b.end(1, 5);
+    b.nothing_left(&before);
+}

@@ -49,10 +49,32 @@ pub enum Given {
     /// Its account with the memory manager
     /// (docs/spec/columen-memory-manager.md §4).
     Account = 7,
+    /// An endpoint to call or a notification to signal, of a service.
+    /// The number says of which: whoever starts the cell and the cell
+    /// agree on it.
+    Service = 8,
 }
 
 impl Given {
-    const fn raw(self) -> u32 {
+    /// What this number stands for, if anything.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Given> {
+        Some(match raw {
+            1 => Given::Parent,
+            2 => Given::Root,
+            3 => Given::Memory,
+            4 => Given::Block,
+            5 => Given::Serves,
+            6 => Given::Free,
+            7 => Given::Account,
+            8 => Given::Service,
+            _ => return None,
+        })
+    }
+
+    /// The number that stands for it.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
         match self {
             Given::Parent => 1,
             Given::Root => 2,
@@ -61,6 +83,7 @@ impl Given {
             Given::Serves => 5,
             Given::Free => 6,
             Given::Account => 7,
+            Given::Service => 8,
         }
     }
 }

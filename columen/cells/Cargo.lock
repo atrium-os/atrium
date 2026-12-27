@@ -22,11 +22,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-loader"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-hal",
+ "columen-memory",
+ "columen-place",
+ "columen-rt",
+ "columen-sha256",
+ "columen-small",
+]
+
+[[package]]
 name = "columen-memory"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-rt",
+ "columen-small",
 ]
 
 [[package]]
@@ -67,3 +81,11 @@ dependencies = [
 [[package]]
 name = "columen-sha256"
 version = "0.0.1"
+
+[[package]]
+name = "columen-small"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]

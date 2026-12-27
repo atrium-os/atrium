@@ -1,0 +1,847 @@
+//! A small kernel for the tests of cells: it keeps what the design
+//! notes say of the real one. Blocks begin anew only when nothing made
+//! from them is left, frames are held for a while after they are gone,
+//! capabilities hang under what they were made from, an address has
+//! one mapping, a sealed frame is never written and only a sealed one
+//! is run, with its ticket.
+//!
+//! What a cell must never ask for is an assertion here and not an
+//! error: a test that comes to one has found a fault. For tests
+//! alone; no program is built with it.
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::missing_panics_doc,
+    clippy::missing_errors_doc,
+    clippy::must_use_candidate
+)]
+
+use columen_abi::boot::{Contents, Header, Memory};
+use columen_abi::{
+    Access, Error as Status, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap,
+};
+use columen_rt::{Gate, Registers};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// An object's number.
+pub type Id = usize;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Place {
+    pub cnode: Id,
+    pub index: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capability {
+    pub object: Id,
+    pub badge: u64,
+    pub owner: bool,
+    pub parent: Option<Place>,
+    /// The mapping made through it, or with it if it is a ticket.
+    pub mapped: Option<(Id, u64)>,
+    /// Of an exec ticket, which is a capability to the grant: the
+    /// frame it is for.
+    pub ticket: Option<Id>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Object {
+    pub kind: ObjectType,
+    pub bits: u8,
+    /// Physical, for what is memory.
+    pub base: u64,
+    pub from: Option<Id>,
+    /// Of untyped memory: bytes used at its start, and headers.
+    pub mark: u64,
+    pub headers: u64,
+    /// Things made from it, and frames of them still held.
+    pub children: usize,
+    /// Of a page: whether something was written since it was made.
+    pub written: bool,
+    /// Of an address space: tables and pages.
+    pub tables: BTreeMap<(u64, u64), Id>,
+    pub pages: BTreeMap<u64, Id>,
+    /// Of an address space: the registered trap page's address.
+    pub trap_page: Option<u64>,
+    /// Of a frame.
+    pub sealed: bool,
+    /// Of a frame: what may be done where it is mapped.
+    pub mappings: Vec<(Id, u64, Access)>,
+    /// Of a thread.
+    pub thread: Thread,
+}
+
+/// What a thread was told.
+#[derive(Clone, Default, Debug)]
+pub struct Thread {
+    /// Its address space and root CNode.
+    pub space: Option<Id>,
+    /// See `space`.
+    pub root: Option<Id>,
+    /// Its message buffer.
+    pub buffer: Option<Id>,
+    /// Where in its root CNode its fault endpoint is.
+    pub faults: Option<u64>,
+    /// Its time, and its reserve.
+    pub time: Option<Id>,
+    /// See `time`.
+    pub reserve: Option<Id>,
+    /// Whether it has registers.
+    pub registers: bool,
+    /// Whether it was resumed.
+    pub runs: bool,
+}
+
+pub struct Small {
+    pub objects: RefCell<BTreeMap<Id, Object>>,
+    pub caps: RefCell<BTreeMap<Place, Capability>>,
+    pub held: RefCell<Vec<(Id, u32)>>,
+    pub next: Cell<Id>,
+    pub random: Cell<u64>,
+    /// How often in 64 the kernel puts something off; a frame is held
+    /// this many calls.
+    pub trouble: Cell<u64>,
+    pub hold: Cell<u32>,
+    /// After so many steps of a revoke, so many are cut short before
+    /// they did anything.
+    pub slow: Cell<(u32, u32)>,
+    /// The slot of the revoke that is not finished. A thread has one
+    /// at most.
+    pub revoking: Cell<Option<Place>>,
+    /// After so many deletes, so many are put off.
+    pub undeleted: Cell<(u32, u32)>,
+    /// The caller has gone, after so many questions.
+    pub caller_leaves: Cell<Option<u32>>,
+    /// Refuse the mapping after so many more, with this.
+    pub refuse_map: Cell<Option<(u32, Status)>>,
+    /// Refuse to make untyped memory from a chunk, for no reason.
+    pub refuse_half: Cell<bool>,
+    /// The root CNode of whoever makes the call.
+    pub root: Cell<Id>,
+    /// Whoever is called through an endpoint, if anybody may be.
+    pub server: RefCell<Option<Server>>,
+    /// What whoever is served is told by a method, after so many.
+    pub fails: Cell<Option<(u32, Status)>>,
+    /// The method that was told so last.
+    pub failed: Cell<Option<Method>>,
+    /// How many methods whoever is served called.
+    pub traps: Cell<u32>,
+}
+
+/// Whoever answers a `Call` through an endpoint, of which the badge is
+/// told: the registers are the call's, and then the answer's.
+pub type Server = Box<dyn FnMut(&Small, u64, &mut Registers)>;
+
+pub const ROOT: Id = 1;
+/// The clients' CNodes.
+pub const CLIENTS: Id = 2;
+pub const REVOKE_STEP: usize = 32;
+
+pub fn object(kind: ObjectType, bits: u8, base: u64, from: Option<Id>) -> Object {
+    Object {
+        kind,
+        bits,
+        base,
+        from,
+        mark: 0,
+        headers: 0,
+        children: 0,
+        written: false,
+        tables: BTreeMap::new(),
+        pages: BTreeMap::new(),
+        trap_page: None,
+        sealed: false,
+        mappings: Vec::new(),
+        thread: Thread::default(),
+    }
+}
+
+impl Small {
+    pub fn new(seed: u64) -> Small {
+        let small = Small {
+            objects: RefCell::default(),
+            caps: RefCell::default(),
+            held: RefCell::default(),
+            next: Cell::new(100),
+            random: Cell::new(seed | 1),
+            trouble: Cell::new(0),
+            hold: Cell::new(0),
+            slow: Cell::new((0, 0)),
+            revoking: Cell::new(None),
+            undeleted: Cell::new((0, 0)),
+            caller_leaves: Cell::new(None),
+            refuse_map: Cell::new(None),
+            refuse_half: Cell::new(false),
+            root: Cell::new(ROOT),
+            server: RefCell::default(),
+            fails: Cell::new(None),
+            failed: Cell::new(None),
+            traps: Cell::new(0),
+        };
+        for id in [ROOT, CLIENTS] {
+            let cnode = object(ObjectType::CNode, 14, 0, None);
+            small.objects.borrow_mut().insert(id, cnode);
+        }
+        small
+    }
+
+    pub fn random(&self, below: u64) -> u64 {
+        let mut x = self.random.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random.set(x);
+        (x >> 8) % below
+    }
+
+    /// Something that was there before the manager.
+    pub fn put(&self, index: u32, kind: ObjectType, bits: u8, base: u64) -> SlotAddr {
+        let id = self.fresh(object(kind, bits, base, None));
+        self.hang(place(ROOT, index), id, 0, true, None);
+        SlotAddr::root(index)
+    }
+
+    pub fn fresh(&self, object: Object) -> Id {
+        let id = self.next.get();
+        self.next.set(id + 1);
+        self.objects.borrow_mut().insert(id, object);
+        id
+    }
+
+    pub fn hang(&self, at: Place, object: Id, badge: u64, owner: bool, parent: Option<Place>) {
+        let cap = Capability {
+            object,
+            badge,
+            owner,
+            parent,
+            mapped: None,
+            ticket: None,
+        };
+        let before = self.caps.borrow_mut().insert(at, cap);
+        assert!(before.is_none(), "a full slot was filled");
+    }
+
+    pub fn resolve(&self, raw: u64) -> Result<Place, Status> {
+        let at = SlotAddr::from_raw(raw);
+        let root = self.root.get();
+        match at.cnode() {
+            None => Ok(place(root, at.index())),
+            Some(cnode) => {
+                let caps = self.caps.borrow();
+                let cap = caps.get(&place(root, cnode)).ok_or(Status::InvalidSlot)?;
+                let objects = self.objects.borrow();
+                let object = &objects[&cap.object];
+                if object.kind != ObjectType::CNode || at.index() >= 1 << object.bits {
+                    return Err(Status::InvalidSlot);
+                }
+                Ok(place(cap.object, at.index()))
+            }
+        }
+    }
+
+    pub fn cap(&self, at: Place) -> Result<Capability, Status> {
+        self.caps
+            .borrow()
+            .get(&at)
+            .cloned()
+            .ok_or(Status::EmptySlot)
+    }
+
+    pub fn of_kind(&self, at: Place, kind: ObjectType) -> Result<Capability, Status> {
+        let cap = self.cap(at)?;
+        if self.objects.borrow()[&cap.object].kind == kind {
+            Ok(cap)
+        } else {
+            Err(Status::WrongKind)
+        }
+    }
+
+    /// Frames that are held come nearer to being forgotten.
+    pub fn tick(&self) {
+        let mut done = Vec::new();
+        self.held.borrow_mut().retain_mut(|(id, left)| {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                done.push(*id);
+            }
+            *left != 0
+        });
+        for untyped in done {
+            self.objects
+                .borrow_mut()
+                .get_mut(&untyped)
+                .unwrap()
+                .children -= 1;
+        }
+    }
+
+    /// Remove the capability at `at`, which has nothing beneath it.
+    pub fn remove(&self, at: Place) {
+        let cap = self.caps.borrow_mut().remove(&at).unwrap();
+        if self.revoking.get() == Some(at) {
+            self.revoking.set(None);
+        }
+        if let Some((space, address)) = cap.mapped {
+            self.unmapped(cap.ticket.unwrap_or(cap.object), space, address);
+        }
+        // What hung beneath hangs above now.
+        for other in self.caps.borrow_mut().values_mut() {
+            if other.parent == Some(at) {
+                other.parent = cap.parent;
+            }
+        }
+        if self.caps.borrow().values().any(|c| c.object == cap.object) {
+            return;
+        }
+        // The last to its object.
+        let gone = self.objects.borrow_mut().remove(&cap.object).unwrap();
+        let within: Vec<Place> = self
+            .caps
+            .borrow()
+            .keys()
+            .filter(|p| p.cnode == cap.object)
+            .copied()
+            .collect();
+        for inner in within {
+            if self.caps.borrow().contains_key(&inner) {
+                self.remove(inner);
+            }
+        }
+        for space in self.objects.borrow_mut().values_mut() {
+            let lost: Vec<(u64, u64)> = space
+                .tables
+                .iter()
+                .filter(|(_, id)| **id == cap.object)
+                .map(|(k, _)| *k)
+                .collect();
+            for (level, from) in lost {
+                space.tables.remove(&(level, from));
+                // What was beneath it is reached no more.
+                let size = 1u64 << [0, 48, 39, 30, 21][level as usize];
+                space
+                    .tables
+                    .retain(|(l, a), _| *l < level || !(from..from + size).contains(a));
+                space.pages.retain(|a, _| !(from..from + size).contains(a));
+            }
+        }
+        if let Some(from) = gone.from {
+            // What is still held of it is held of what it was in.
+            for (of, _) in self.held.borrow_mut().iter_mut() {
+                if *of == cap.object {
+                    *of = from;
+                    self.objects.borrow_mut().get_mut(&from).unwrap().children += 1;
+                }
+            }
+            if gone.kind == ObjectType::Frame && self.hold.get() != 0 {
+                self.held.borrow_mut().push((from, self.hold.get()));
+            } else {
+                self.objects.borrow_mut().get_mut(&from).unwrap().children -= 1;
+            }
+        }
+    }
+
+    /// The frame is mapped there no more.
+    fn unmapped(&self, frame: Id, space: Id, address: u64) {
+        let mut objects = self.objects.borrow_mut();
+        if let Some(space) = objects.get_mut(&space) {
+            // Not there if the table it was in went before it.
+            if space.pages.get(&address) == Some(&frame) {
+                space.pages.remove(&address);
+            }
+        }
+        if let Some(frame) = objects.get_mut(&frame) {
+            let here = |m: &(Id, u64, Access)| (m.0, m.1) == (space, address);
+            frame.mappings.retain(|m| !here(m));
+        }
+    }
+
+    pub fn revoke(&self, at: Place) -> Result<(), Status> {
+        if !self.cap(at)?.owner {
+            return Err(Status::NoRights);
+        }
+        self.revoking.set(Some(at));
+        match self.slow.get() {
+            (0, 0) => {}
+            (0, left) => {
+                self.slow.set((0, left - 1));
+                return Err(Status::Preempted);
+            }
+            (after, left) => self.slow.set((after - 1, left)),
+        }
+        self.strip(at)?;
+        self.revoking.set(None);
+        Ok(())
+    }
+
+    /// Remove what hangs under the capability at `at`.
+    pub fn strip(&self, at: Place) -> Result<(), Status> {
+        for _ in 0..REVOKE_STEP {
+            // A leaf beneath it.
+            let caps = self.caps.borrow();
+            let beneath = |p: &Place| {
+                let mut up = caps.get(p).and_then(|c| c.parent);
+                while let Some(above) = up {
+                    if above == at {
+                        return true;
+                    }
+                    up = caps.get(&above).and_then(|c| c.parent);
+                }
+                false
+            };
+            let parents: BTreeSet<Place> = caps.values().filter_map(|c| c.parent).collect();
+            let leaf = caps
+                .keys()
+                .find(|p| !parents.contains(p) && beneath(p))
+                .copied();
+            drop(caps);
+            match leaf {
+                Some(leaf) => self.remove(leaf),
+                None => return Ok(()),
+            }
+        }
+        Err(Status::Preempted)
+    }
+
+    /// Nothing can be made from the object or copied while a
+    /// capability to it, or to memory it is of, is being revoked.
+    pub fn blocked(&self, object: Id) -> Result<(), Status> {
+        let Some(at) = self.revoking.get() else {
+            return Ok(());
+        };
+        let revoked = self.caps.borrow()[&at].object;
+        let objects = self.objects.borrow();
+        let mut of = Some(object);
+        while let Some(object) = of {
+            if object == revoked {
+                return Err(Status::RevokeInProgress);
+            }
+            of = objects.get(&object).and_then(|o| o.from);
+        }
+        Ok(())
+    }
+
+    pub fn retype(&self, at: Place, r: &Registers) -> Result<(), Status> {
+        let cap = self.of_kind(at, ObjectType::Untyped)?;
+        assert!(cap.owner);
+        self.blocked(cap.object)?;
+        let kind = ObjectType::from_raw(r.words[0] as u8).unwrap();
+        let bits = r.words[1] as u8;
+        let to = self.resolve(r.words[2])?;
+        if self.caps.borrow().contains_key(&to) {
+            return Err(Status::OccupiedSlot);
+        }
+        let size = match kind {
+            ObjectType::Untyped | ObjectType::Frame => 1u64 << bits,
+            ObjectType::CNode => 128u64 << bits,
+            ObjectType::Thread | ObjectType::PageTable => 1 << 13,
+            ObjectType::AddressSpace => 1 << 12,
+            ObjectType::Endpoint => 1 << 8,
+            ObjectType::SchedContext => 1 << 7,
+            ObjectType::Reply => 1 << 6,
+            other => panic!("{other:?} of what size?"),
+        };
+        let held = self.held.borrow().iter().any(|(id, _)| *id == cap.object);
+        let mut objects = self.objects.borrow_mut();
+        let memory = objects.get_mut(&cap.object).unwrap();
+        let refuse = bits < 21 && self.refuse_half.get() && self.root.get() == ROOT;
+        if kind == ObjectType::Untyped && (bits >= memory.bits || refuse) {
+            return Err(Status::BadArgument);
+        }
+        if memory.children == 0 {
+            memory.mark = 0;
+            memory.headers = 0;
+        }
+        let from = memory.mark.next_multiple_of(size);
+        if from + size + memory.headers + 64 > 1 << memory.bits {
+            return Err(if held { Status::Busy } else { Status::NoMemory });
+        }
+        memory.mark = from + size;
+        memory.headers += 64;
+        memory.children += 1;
+        let mut made = object(kind, bits, memory.base + from, Some(cap.object));
+        if kind == ObjectType::AddressSpace {
+            // Its top table is there.
+            made.tables.insert((1, 0), 0);
+        }
+        drop(objects);
+        let id = self.fresh(made);
+        self.hang(to, id, 0, true, Some(at));
+        Ok(())
+    }
+
+    pub fn map(&self, at: Place, r: &Registers) -> Result<(), Status> {
+        let frame = self.of_kind(at, ObjectType::Frame)?;
+        let space = self.of_kind(self.resolve(r.words[0])?, ObjectType::AddressSpace)?;
+        let address = r.words[1] & !0xfff;
+        let access = Access::from_raw((r.words[1] & 0xfff) as u8).unwrap();
+        if let Some((left, status)) = self.refuse_map.get() {
+            self.refuse_map.set((left != 0).then(|| (left - 1, status)));
+            if left == 0 {
+                return Err(status);
+            }
+        }
+        let (bits, sealed) = {
+            let objects = self.objects.borrow();
+            (objects[&frame.object].bits, objects[&frame.object].sealed)
+        };
+        assert_eq!(address % (1 << bits), 0);
+        let ticket = match access {
+            Access::Write => {
+                assert!(!sealed, "a sealed frame is to be written");
+                None
+            }
+            Access::Read => None,
+            Access::Exec => {
+                assert!(sealed, "what is not sealed is to be run");
+                let at = self.resolve(r.words[2])?;
+                let ticket = self.cap(at)?;
+                assert_eq!(ticket.ticket, Some(frame.object), "another frame's ticket");
+                assert!(ticket.mapped.is_none(), "a ticket is used twice");
+                Some(at)
+            }
+        };
+        let mut objects = self.objects.borrow_mut();
+        let there = objects.get_mut(&space.object).unwrap();
+        if !there.tables.contains_key(&(4, address >> 21 << 21)) {
+            return Err(Status::NotConfigured);
+        }
+        let end = address + (1 << bits);
+        assert!(there.pages.range(address..end).next().is_none());
+        assert!(frame.mapped.is_none());
+        there.pages.insert(address, frame.object);
+        let of = objects.get_mut(&frame.object).unwrap();
+        of.mappings.push((space.object, address, access));
+        drop(objects);
+        let mut caps = self.caps.borrow_mut();
+        caps.get_mut(&at).unwrap().mapped = Some((space.object, address));
+        if access == Access::Exec {
+            caps.get_mut(&ticket.unwrap()).unwrap().mapped = Some((space.object, address));
+        }
+        Ok(())
+    }
+
+    pub fn map_table(&self, at: Place, r: &Registers) -> Result<(), Status> {
+        let space = self.of_kind(at, ObjectType::AddressSpace)?;
+        let table = self.of_kind(self.resolve(r.words[0])?, ObjectType::PageTable)?;
+        let (from, level) = (r.words[1], r.words[2]);
+        let mut objects = self.objects.borrow_mut();
+        let there = objects.get_mut(&space.object).unwrap();
+        if there.tables.contains_key(&(level, from)) {
+            return Err(Status::AlreadyMapped);
+        }
+        let above = match level {
+            2 => 0,
+            3 => from >> 39 << 39,
+            4 => from >> 30 << 30,
+            _ => panic!("level {level}"),
+        };
+        if !there.tables.contains_key(&(level - 1, above)) {
+            return Err(Status::NotConfigured);
+        }
+        there.tables.insert((level, from), table.object);
+        Ok(())
+    }
+
+    pub fn method(&self, method: Method, at: Place, r: &Registers) -> Result<(), Status> {
+        let slot = |index: u64| -> Result<Place, Status> {
+            let cnode = self.of_kind(at, ObjectType::CNode)?;
+            Ok(place(cnode.object, index as u32))
+        };
+        match method {
+            Method::UntypedRetype => self.retype(at, r),
+            Method::FrameMap => self.map(at, r),
+            Method::FrameUnmap => {
+                self.of_kind(at, ObjectType::Frame)?;
+                let mapped = self.caps.borrow_mut().get_mut(&at).unwrap().mapped.take();
+                let (space, address) = mapped.ok_or(Status::NotMapped)?;
+                self.unmapped(self.cap(at)?.object, space, address);
+                Ok(())
+            }
+            Method::FrameSeal => {
+                let frame = self.of_kind(at, ObjectType::Frame)?;
+                let mut objects = self.objects.borrow_mut();
+                let frame = objects.get_mut(&frame.object).unwrap();
+                let written = frame.mappings.iter().any(|m| m.2 == Access::Write);
+                assert!(!written, "sealed where it is written");
+                frame.sealed = true;
+                Ok(())
+            }
+            Method::ExecGrantEndorse => {
+                let grant = self.of_kind(at, ObjectType::ExecGrant)?;
+                let frame = self.of_kind(self.resolve(r.words[0])?, ObjectType::Frame)?;
+                let to = self.resolve(r.words[1])?;
+                if self.caps.borrow().contains_key(&to) {
+                    return Err(Status::OccupiedSlot);
+                }
+                if !self.objects.borrow()[&frame.object].sealed {
+                    return Err(Status::NotSealed);
+                }
+                self.hang(to, grant.object, 0, false, Some(at));
+                self.caps.borrow_mut().get_mut(&to).unwrap().ticket = Some(frame.object);
+                Ok(())
+            }
+            Method::AddressSpaceSetTrapPage => {
+                let space = self.of_kind(at, ObjectType::AddressSpace)?.object;
+                let frame = self.cap(self.resolve(r.words[0])?)?.object;
+                let mut objects = self.objects.borrow_mut();
+                let run = |m: &&(Id, u64, Access)| m.0 == space && m.2 == Access::Exec;
+                let there = objects[&frame].mappings.iter().find(run).map(|m| m.1);
+                let there = there.expect("a trap page that is not run there");
+                objects.get_mut(&space).unwrap().trap_page = Some(there);
+                Ok(())
+            }
+            Method::ThreadSetSpace
+            | Method::ThreadSetRoot
+            | Method::ThreadSetIpcBuffer
+            | Method::ThreadSetFaultEndpoint
+            | Method::ThreadBindSchedContext
+            | Method::ThreadSetReserve
+            | Method::ThreadWriteRegisters
+            | Method::ThreadResume => self.thread(method, at, r),
+            Method::AddressSpaceMapTable => self.map_table(at, r),
+            Method::CNodeRevoke => {
+                assert!(r.capability >> 32 == SlotAddr::root(0).raw() >> 32 || at.cnode == ROOT);
+                self.revoke(slot(r.words[0])?)
+            }
+            Method::CNodeDelete => {
+                let at = slot(r.words[0])?;
+                let Ok(cap) = self.cap(at) else {
+                    return Ok(());
+                };
+                let kind = self.objects.borrow()[&cap.object].kind;
+                if kind == ObjectType::Untyped && cap.owner {
+                    self.strip(at)?;
+                }
+                self.remove(at);
+                Ok(())
+            }
+            Method::CNodeMint | Method::CNodeCopyOwner | Method::CNodeCopy => {
+                let to = slot(r.words[1])?;
+                let from = self.resolve(r.words[0])?;
+                let cap = self.cap(from)?;
+                if self.caps.borrow().contains_key(&to) {
+                    return Err(Status::OccupiedSlot);
+                }
+                self.blocked(cap.object)?;
+                assert!(cap.ticket.is_none(), "a ticket is copied");
+                assert!(
+                    cap.badge == 0 || method != Method::CNodeMint,
+                    "a second badge"
+                );
+                let owner = method == Method::CNodeCopyOwner;
+                assert!(cap.owner || !owner);
+                let kept = Rights::from_raw(r.words[2] as u8).unwrap();
+                let owner = owner && kept.contains(Rights::REVOKE);
+                let badge = if method == Method::CNodeMint {
+                    r.words[3]
+                } else {
+                    cap.badge
+                };
+                self.hang(to, cap.object, badge, owner, Some(from));
+                Ok(())
+            }
+            Method::CNodeMove => {
+                let to = slot(r.words[1])?;
+                let from = self.resolve(r.words[0])?;
+                self.moved(from, to)
+            }
+            other => panic!("{}", other.name()),
+        }
+    }
+
+    /// What a thread is told.
+    fn thread(&self, method: Method, at: Place, r: &Registers) -> Result<(), Status> {
+        let id = self.of_kind(at, ObjectType::Thread)?.object;
+        let named = |kind| -> Result<Option<Id>, Status> {
+            Ok(Some(self.of_kind(self.resolve(r.words[0])?, kind)?.object))
+        };
+        let mut thread = self.objects.borrow()[&id].thread.clone();
+        match method {
+            Method::ThreadSetSpace => thread.space = named(ObjectType::AddressSpace)?,
+            Method::ThreadSetRoot => {
+                thread.root = named(ObjectType::CNode)?;
+                thread.faults = None;
+            }
+            Method::ThreadSetIpcBuffer => thread.buffer = named(ObjectType::Frame)?,
+            Method::ThreadSetFaultEndpoint => thread.faults = Some(r.words[0]),
+            Method::ThreadBindSchedContext => thread.time = named(ObjectType::SchedContext)?,
+            Method::ThreadSetReserve => thread.reserve = named(ObjectType::SchedContext)?,
+            Method::ThreadWriteRegisters => thread.registers = true,
+            _ => {
+                assert!(thread.space.is_some() && thread.root.is_some());
+                assert!(thread.buffer.is_some() && thread.registers);
+                assert!(!thread.runs, "resumed twice");
+                thread.runs = true;
+            }
+        }
+        self.objects.borrow_mut().get_mut(&id).unwrap().thread = thread;
+        Ok(())
+    }
+
+    /// The registers of an answer: a status, a label, words.
+    pub fn answer(r: &mut Registers, status: Option<Status>, label: u16, words: &[u64], caps: u8) {
+        r.trap = status.map_or(0, |e| u64::from(e.raw()));
+        r.info = MessageInfo::new(label, words.len() as u8, caps)
+            .unwrap()
+            .raw();
+        r.words = [0; 6];
+        r.words[..words.len()].copy_from_slice(words);
+    }
+
+    pub fn moved(&self, from: Place, to: Place) -> Result<(), Status> {
+        let cap = self.cap(from)?;
+        if self.caps.borrow().contains_key(&to) {
+            return Err(Status::OccupiedSlot);
+        }
+        if self.revoking.get() == Some(from) {
+            return Err(Status::RevokeInProgress);
+        }
+        let mut caps = self.caps.borrow_mut();
+        caps.remove(&from);
+        caps.insert(to, cap);
+        for other in caps.values_mut() {
+            if other.parent == Some(from) {
+                other.parent = Some(to);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn place(cnode: Id, index: u32) -> Place {
+    Place { cnode, index }
+}
+
+impl Gate for Small {
+    fn enter(&self, r: &mut Registers) {
+        self.tick();
+        if r.trap == Trap::Yield.raw() {
+            r.trap = 0;
+            return;
+        }
+        assert_eq!(r.trap, Trap::Call.raw());
+        // Whoever serves calls nobody: whoever it waited for could
+        // wait for it.
+        if let Ok(to) = self.resolve(r.capability).and_then(|at| self.cap(at)) {
+            let kind = self.objects.borrow()[&to.object].kind;
+            if kind == ObjectType::Endpoint {
+                let server = self.server.borrow_mut().take();
+                let mut server = server.expect("it calls somebody");
+                server(self, to.badge, r);
+                *self.server.borrow_mut() = Some(server);
+                return;
+            }
+        }
+        let method = Method::from_raw(MessageInfo::from_raw(r.info).unwrap().label()).unwrap();
+        if self.root.get() != ROOT {
+            self.traps.set(self.traps.get() + 1);
+            if let Some((left, status)) = self.fails.get() {
+                self.fails.set((left != 0).then(|| (left - 1, status)));
+                if left == 0 {
+                    self.failed.set(Some(method));
+                    Small::answer(r, Some(status), 0, &[], 0);
+                    return;
+                }
+            }
+        }
+        if method == Method::ReplyMeeting {
+            let gone = match self.caller_leaves.get() {
+                Some(0) => true,
+                Some(n) => {
+                    self.caller_leaves.set(Some(n - 1));
+                    false
+                }
+                None => false,
+            };
+            r.trap = 0;
+            r.info = MessageInfo::new(0, 1, 0).unwrap().raw();
+            r.words = [u64::from(!gone), 0, 0, 0, 0, 0];
+            return;
+        }
+        let put_off = matches!(
+            method,
+            Method::UntypedRetype
+                | Method::FrameMap
+                | Method::AddressSpaceMapTable
+                | Method::CNodeRevoke
+                | Method::CNodeDelete
+        ) && self.random(64) < self.trouble.get();
+        let put_off = put_off
+            || method == Method::CNodeDelete
+                && match self.undeleted.get() {
+                    (0, 0) => false,
+                    (0, n) => {
+                        self.undeleted.set((0, n - 1));
+                        true
+                    }
+                    (after, n) => {
+                        self.undeleted.set((after - 1, n));
+                        false
+                    }
+                };
+        let done = if put_off {
+            Err([Status::Busy, Status::Preempted][self.random(2) as usize])
+        } else {
+            self.resolve(r.capability)
+                .and_then(|at| self.method(method, at, r))
+        };
+        r.trap = done.err().map_or(0, |e| u64::from(e.raw()));
+        r.info = MessageInfo::new(0, 0, 0).unwrap().raw();
+    }
+}
+
+pub const FIRST_FREE: u32 = 100;
+pub const END_FREE: u32 = 16000;
+
+/// The boot information of a machine with these blocks, the first in
+/// slot 20.
+pub fn boot(blocks: &[u8]) -> Vec<u64> {
+    let mut base = 0u64;
+    let memory: Vec<Memory> = blocks
+        .iter()
+        .enumerate()
+        .map(|(n, bits)| {
+            base = base.next_multiple_of(1 << bits);
+            let block = Memory {
+                base,
+                bits: *bits,
+                slot: 20 + n as u32,
+            };
+            base += 1 << bits;
+            block
+        })
+        .collect();
+    let contents = Contents {
+        header: Header {
+            root_slot_bits: 14,
+            boot_core: 0,
+            free_first: FIRST_FREE,
+            free_end: END_FREE,
+            time_hz: 0,
+            lost: 0,
+        },
+        memory: &memory,
+        devices: &[],
+        config: &[],
+        processors: &[],
+        taken: &[],
+        objects: &[],
+        firmware: &[],
+        functions: &[],
+    };
+    let mut words = vec![0u64; contents.words().unwrap() as usize];
+    contents
+        .write(|at, word| {
+            words[at as usize] = word;
+            Some(())
+        })
+        .unwrap();
+    words
+}
