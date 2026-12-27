@@ -9,8 +9,11 @@ mesa-devel and pkg with everything they depend on, checks each file's
 size and BLAKE2b sum against the index, and writes DIR/SHA256SUMS.
 `check` passes only when DIR holds exactly the files SHA256SUMS names,
 each with its sum, and the three packages asked for are among them.
-The index's own signature is not checked: the trust is the TLS
-connection to pkg.freebsd.org, for a development guest's convenience.
+FOR TEST GUESTS ONLY, AND UNSIGNED: the index's own signature is not
+checked, so the trust is the TLS connection to pkg.freebsd.org and not
+FreeBSD's signing key, which is pkg's own trust root. Owed before any
+other use: check packagesite's signature against FreeBSD's published
+fingerprints, or pin the index's hash in the tree for each ABI.
 """
 import hashlib
 import io

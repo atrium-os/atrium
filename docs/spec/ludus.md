@@ -2973,7 +2973,14 @@ backend or the iGPU.
   reference, within the second 126 of 158,284, within the third 138 of
   44,511 (0.31%), where the boards' shadows are 21,159, 14,779 and
   3,756 pixels; with a shadow distance of 2 m every shadow past the
-  maps is missing, which the test asserts.
+  maps is missing, which the test asserts. Every map is held to the
+  same half a percent: against the reference with the sun a few
+  degrees round (shadows where a slightly wrong map matrix would put
+  them) 5,185, 3,341 and 1,077 pixels differ, which the test asserts
+  is over three times what it allows. (A wider allowance for the
+  further maps, as first written, would nearly have passed that in the
+  third.) Still to measure: what three sun passes cost in a frame that
+  moves, three runs, on the iGPU (step 7).
   `a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye`:
   with 6 m of shadow distance the wall 7 m off is in the second map,
   1,303 of 638,339 pixels differ, 63,455 of them in a shadow; with half

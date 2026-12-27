@@ -899,6 +899,12 @@ fn boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_
     let mut flat = take(&snapshot);
     flat.geometry.truncate(1);
     let unshadowed = shaded_at(&flat, WIDTH, HEIGHT).unwrap();
+    // And the reference with the sun a few degrees round: where shadows
+    // would lie if a map were drawn or read by a matrix a little wrong.
+    let mut skewed = take(&snapshot);
+    skewed.sun = Some(sun([0.8, 0.6, 0.12]));
+    let skewed = shaded_at(&skewed, WIDTH, HEIGHT).unwrap();
+    let mut askew = [0usize; 4];
     let sun = snapshot.sun.as_ref().unwrap();
     let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
     let reach = ludus_render::SHADOW_DISTANCE as f32;
@@ -917,15 +923,20 @@ fn boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_
         bands[band][1] += usize::from(reference[i] != unshadowed[i]);
         bands[band][2] += usize::from(off(&frame));
         bands[band][3] += usize::from(off(&short));
+        askew[band] += usize::from((0..3).map(|c| (frame.colour[i][c] - skewed[i][c]).abs()).fold(0.0, f32::max) > LIGHT_ERROR * scale);
     }
     common::say(&format!(
-        "a long floor, by map (px, in a board's shadow, differ, differ with two metres of shadow): {bands:?}; map passes {passes:?}"
+        "a long floor, by map (px, in a board's shadow, differ, differ with two metres of shadow): {bands:?}; differ from a sun a few degrees round: {askew:?}; map passes {passes:?}"
     ));
     assert_eq!(passes.0, 3, "three maps of the sun");
     for (band, [seen, shadowed, wrong, short]) in bands.iter().enumerate().take(3) {
         assert!(*shadowed > 250, "map {band}: only {shadowed} pixels of the floor are in a board's shadow");
-        // A further map's texels are wider and the floor is seen aslant.
-        assert!(*wrong as f64 <= [1.0, 2.0, 4.0][band] * LIGHT_TOLERATED * *seen as f64 + 50.0, "map {band}: {wrong} of {seen} pixels differ");
+        // The same allowance for every map: a wider one would pass
+        // shadows a few degrees out of place in the furthest.
+        let allowed = LIGHT_TOLERATED * *seen as f64 + 50.0;
+        assert!(*wrong as f64 <= allowed, "map {band}: {wrong} of {seen} pixels differ");
+        // The wider allowance still tells shadows a little out of place.
+        assert!(askew[band] as f64 > 3.0 * allowed, "map {band}: shadows a few degrees round would pass: {} against {allowed}", askew[band]);
         assert!(band == 0 || *short > 4 * *wrong + 100, "map {band}: its shadows are there with two metres of shadow too: {short}");
     }
 }
