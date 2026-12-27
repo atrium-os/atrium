@@ -1447,7 +1447,7 @@ doorbells or queue mappings are served), so submission is the gate. A
 reset that involves a kernel or client-node queue, or has no one to blame,
 counts as before.
 
-**Killed hung queues** (branch `rdna2-kill-charge`, not built yet). A hung
+**Killed hung queues** (on main since 2026-12-27, run `igpu-20261227T132838Z-killcharge`). A hung
 queue whose waves can be killed needs no GPU reset, but the others wait 4 s
 for the hang check or 1 s for a close, so a loop of it must cost something.
 `rdna2_kill_note` counts each such kill, at a hang or a close, to the

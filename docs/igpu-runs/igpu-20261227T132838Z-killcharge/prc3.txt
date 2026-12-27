@@ -1,0 +1,20 @@
+PASS: lds-cu stuckclose: the close took the forced path (gq_close 0x2d, want 0x2d; RESET_QUEUES failed)
+GATE close-path PASS
+PASS: lds-cu stuckclose: one GPU reset (gpu_resets 0 -> 1)
+GATE close-reset PASS
+FAIL: lds-cu stuckclose: charged to A alone (reset_charges 0 -> 0, kill_charges 0 -> 0, uid 0; A's next queue: made, its next mint: made)
+GATE close-charge FAIL
+PASS: lds-cu stuckclose: B's two queues run their jobs (ok, ok)
+GATE close-other PASS
+PASS: lds-cu stuckclose: A's killed job never reads done (Operation canceled)
+GATE close-work PASS
+RESULT: stuckclose: from A's close: it returned after 1109 ms, the GPU reset was done after 1433 ms, B's first job after 1439 ms
+si_leftover stuckclose: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.gq_close: 45
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
