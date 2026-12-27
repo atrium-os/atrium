@@ -33,7 +33,7 @@ build() {
     mkdir "$LOCK" 2>/dev/null || no "another run holds $LOCK (remove it if none runs)"
     RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-cells-measure.XXXXXX")"
     trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
-    COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test > "$RUN/image.log" 2>&1 \
+    COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test-cells > "$RUN/image.log" 2>&1 \
         || { cat "$RUN/image.log" >&2; no "the kernel's test image did not build"; }
     cd "$RUN"
     columen_toolchain || no "no toolchain"
@@ -52,7 +52,7 @@ build() {
     COLUMEN_CELL_PROBE="$RUN/large" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader" \
         COLUMEN_CELL_SCHEDULER="$RUN/scheduler" cells -p columen-root-task --features measure
     cp "$BARE/columen-root-task" "$RUN/root"
-    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$CARGO_TARGET_DIR/columen-kernel-test.inside" COLUMEN_ROOT="$RUN/root" \
+    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside" COLUMEN_ROOT="$RUN/root" \
         cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \
         -p columen-image-boot-x86_64 --target x86_64-unknown-uefi
     cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi" "$IMAGE"
