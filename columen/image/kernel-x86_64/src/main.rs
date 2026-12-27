@@ -368,6 +368,25 @@ struct Wake {
     own: u64,
 }
 
+/// What a core says that stops the machine for a time counter out
+/// of step.
+const BEHIND: &str =
+    "a core's time counter was behind another's by more than the processors' counters may differ";
+
+/// Whether a core's time counter was seen behind another's by more
+/// than two cores in step with the boot processor's can differ:
+/// every count the kernel is told is read under its lock, so on a
+/// machine whose counters are in step none lies below an earlier
+/// one. A counter that fell out of step after the processors
+/// started (review finding C-T-14) ends waits early or late, and
+/// which core it is cannot be told from here: the machine stops.
+fn out_of_step<M: columen_core::Mem>(facts: &Facts, kernel: &columen_core::Kernel<M>) -> bool {
+    let most = facts.time.map_or(u64::MAX, |(hz, _)| {
+        (hz / others::STEP_PART).saturating_mul(2)
+    });
+    kernel.went_back() > most
+}
+
 /// How often a started processor looks for the answer of one
 /// exchange of time counters before it gives the comparison up.
 const STEP_LOOKS: u32 = 1 << 24;
@@ -989,6 +1008,32 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
         }
         stopped(local.hw.cpu_mut(), serial)
     }
+    // A smoke image has the first started core run its stack over
+    // as soon as it runs: a started core's stack ends at a page that
+    // is not mapped as the boot core's does, and its double fault
+    // has a stack of its own.
+    #[cfg(feature = "smoke-overflow-other")]
+    if local.number == 1 {
+        serial.text("columen: TEST next, a started core's stack that runs over\n");
+        let depth = sink(0);
+        serial.text("columen: TEST FAILED the stack had no end, ");
+        serial.decimal(depth);
+        serial.text("\n");
+    }
+    // A smoke image has the first started core set its time counter
+    // back by a hundredth of a second as soon as it runs: the next
+    // count it tells the kernel lies below one told before, and the
+    // machine must stop.
+    #[cfg(feature = "smoke-back")]
+    if local.number == 1 {
+        let back = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
+        let now = local.hw.cpu().time();
+        columen_hal::features::control::Registers::set_msr(
+            local.hw.cpu_mut(),
+            0x10,
+            now.saturating_sub(back),
+        );
+    }
     // A smoke image has the last processor of three take the
     // kernel's lock and keep it: the boot core, which comes for it
     // next, gives up after its wait and says who had it.
@@ -1097,8 +1142,10 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                     }
                     _ => None,
                 };
+                let behind = out_of_step(&local.facts, &shared.booted.kernel);
                 drop(shared);
                 match frame {
+                    Some(Ok(_)) if behind => {}
                     Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
                         #[cfg(feature = "test")]
                         {
@@ -1119,6 +1166,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 }
                 again = matches!(next, Ok(Next::Looks));
                 match (next, local.hw.broken()) {
+                    _ if behind => Some(BEHIND),
                     (Ok(_), None) => None,
                     (Err(_), _) => Some("the kernel found its own memory wrong"),
                     (_, Some(_)) => Some("the machine did what it must not"),
@@ -1880,6 +1928,9 @@ fn user(
     if local.hw.broken().is_some() {
         return Err("the machine did what it must not");
     }
+    if out_of_step(&local.facts, &shared.booted.kernel) {
+        return Err(BEHIND);
+    }
     // Another core asked, and this one answered from where its
     // program ran.
     if went.is_ok() && asked && entry == Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) {
@@ -2265,7 +2316,7 @@ fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
 
 /// Calls itself until the stack is used up. A smoke image shows with
 /// it that below the stack is a page that is not mapped.
-#[cfg(feature = "smoke-overflow")]
+#[cfg(any(feature = "smoke-overflow", feature = "smoke-overflow-other"))]
 #[inline(never)]
 fn sink(depth: u64) -> u64 {
     let mut room = [depth; 64];

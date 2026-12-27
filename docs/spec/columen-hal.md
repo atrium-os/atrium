@@ -4838,9 +4838,13 @@ Kernel spec §4.3a, core spec §4j.
 - After the arrival (`Kernel::went_back`): every count the kernel is told
   is read by a core that holds its lock, so none lies below an earlier one
   where the counters are in step. The kernel keeps by how much at most one
-  did; a test image says it at its end and fails past twice the bound (0 in
-  every boot so far). A machine that is not a test image does not stop for
-  it yet (owed).
+  did, and the image stops the machine when that is more than twice the
+  bound (two cores each within the bound of the boot processor's may differ
+  by two), at the end of the entry that saw it and where an idle core looks
+  at its queue: which core is out of step cannot be told from one count, so
+  none is left out. A smoke image has the first started core write its
+  counter back by a hundredth of a second (`--smoke-back`), and the machine
+  stops with the line; every other boot says 0 counts.
 - No offset is kept per core and none applied: a core within the bound is
   taken as in step, and the kernel's deadlines are then wrong by the bound at
   most on such a core, which the ABI says (`COUNTER_STEP_PART`). The bound is far below what the boot's other waits

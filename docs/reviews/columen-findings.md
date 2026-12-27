@@ -5698,8 +5698,38 @@ Review of 2de36fe (no High). Asked for and built:
     lockstep test
     `a_count_below_an_earlier_one_is_kept_account_of`); a test
     image says it and fails past twice the bound; the smoke run
-    checks the line (0 in every boot). Owed: the machine that is
-    no test image stops, or leaves the core out, when it sees it.
+    checks the line (0 in every boot). Built since (the gate for
+    the first image that is not a test image): any image stops
+    the machine when a count lay below an earlier one by more
+    than twice the bound, at the end of the entry that saw it or
+    where an idle core looks at its queue; the smoke image
+    `--smoke-back` has a started core write its counter back by a
+    hundredth of a second and the machine stops, said by that
+    core (Vaahana honours the write from its PR 174 on, made for
+    this). Not reviewed.
+    Under KVM (three boots at 34c12a05, Vaahana aea4980, load
+    under 1.5): the counter set back stopped the machine in all
+    three, said by core 1. Two runs 239 of 239; the third missed
+    one check, and the check was wrong: with the counter of the
+    third processor 2,000,000 ahead, the kernel said
+    `Counter(ffffffffffe407c4)`, 1,833,020 at least, and left the
+    processor out, where the smoke's pattern wanted a number
+    within 65,536 of 2,000,000. The exchanges stop at the first
+    one that shows a step past the bound, and that one had taken
+    167,000 counts (38 µs: the host took the processor away in
+    it). "At least" is what the kernel says and it was true. The
+    pattern now takes any step of that direction between
+    1,048,576 and 2,097,151 counts. The host's clocks are kept
+    beside every serial log now (Vaahana's `--clock-trace`, its
+    first run): in the main boot the host's clock ran 11 parts in
+    a million against the unslewed one, steadily, no step.
+    **The stack of a started core (owed Low from the review of
+    the stacks; built, not reviewed).** `--smoke-overflow-other`:
+    the first started core runs its stack over. A double fault on
+    that core's own stack for it, at an address in the page below
+    that core's call stack (0xfffffffec0020...), not the boot
+    core's; core 1 says it stops the machine. Still owed: the
+    same on one of the stacks an interrupt switches to.
     The bound is in the ABI (`COUNTER_STEP_PART`).
     **The row that claimed what was not built (Low, the kernel's
     own slip, found by the reviewer's question; fixed).** The
