@@ -317,6 +317,28 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             cp "$built" "$stage/jail/bin/ludus-fixture-$name"
             echo "$name $(grep -c '^#\[test\]' "$root/ludus-render/tests/$name.rs")" >>"$stage/jail/fixtures.txt"
         done
+        # Or only some of the reference tests, several times
+        # (LUDUS_ONLY_TESTS=name,name with LUDUS_ONLY_RUNS and
+        # LUDUS_ONLY_EXPECT=pass|fail): one arm of a comparison.
+        if [ -n "${LUDUS_ONLY_TESTS:-}" ]; then
+            case ${LUDUS_ONLY_RUNS:-} in [1-9] | 10) ;; *) gate_abort "LUDUS_ONLY_TESTS needs LUDUS_ONLY_RUNS, 1 to 10" ;; esac
+            case ${LUDUS_ONLY_EXPECT:-} in pass | fail) ;; *) gate_abort "LUDUS_ONLY_TESTS needs LUDUS_ONLY_EXPECT=pass or fail" ;; esac
+            printf 'fixture-reference\n%s\n' "$LUDUS_ONLY_RUNS" >"$stage/jail/only.txt"
+            only_tests=0
+            for t in $(echo "$LUDUS_ONLY_TESTS" | tr ',' ' '); do
+                case "$t" in *[!a-z0-9_]*) gate_abort "LUDUS_ONLY_TESTS names '$t'" ;; esac
+                grep -q -x "fn $t() {" "$root/ludus-render/tests/reference.rs" || gate_abort "the reference tests have no $t"
+                echo "$t" >>"$stage/jail/only.txt"
+                only_tests=$((only_tests + 1))
+            done
+            [ "$only_tests" -ge 1 ] || gate_abort "LUDUS_ONLY_TESTS names no test"
+            (cd "$root/ludus-render" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target" --example fixture_only) \
+                >"$evidence/build-fixture-only.log" 2>&1 ||
+                { tail -20 "$evidence/build-fixture-only.log"; gate_abort "the runner of some tests did not cross-build"; }
+            cp "$root/ludus-render/target/$target/release/examples/fixture_only" "$stage/jail/bin/ludus-fixture-only"
+            echo "reference $only_tests" >"$stage/jail/fixtures.txt"
+            cat "$stage/jail/only.txt"
+        fi
         cat "$stage/jail/fixtures.txt"
     fi
     cp "$root/scripts/lib/gate.sh" "$root/scripts/ludus-jail-gate.sh" "$stage/jail/"
@@ -401,7 +423,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         done
         igpu=1
     fi
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_ONLY_RUNS=${LUDUS_ONLY_TESTS:+${LUDUS_ONLY_RUNS:-0}} LUDUS_GATE_ONLY_EXPECT=${LUDUS_ONLY_EXPECT:-} LUDUS_GATE_NO_KILL_EXPORT=${LUDUS_NO_KILL_EXPORT:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
@@ -429,7 +451,13 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # play has them.
     [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 3 + ${LUDUS_BIG_LIT:-0}))
     # And one for each file of the renderer's tests run in the guest.
-    [ "${LUDUS_FIXTURES:-0}" != 1 ] || crates=$((crates + 4))
+    # Or, when only some tests run, one for them and one for the
+    # executor's word.
+    if [ "${LUDUS_FIXTURES:-0}" = 1 ] && [ -n "${LUDUS_ONLY_TESTS:-}" ]; then
+        crates=$((crates + 2))
+    elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
+        crates=$((crates + 4))
+    fi
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then

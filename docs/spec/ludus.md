@@ -3036,6 +3036,25 @@ Not yet run: it needs the iGPU.
   shadow), and the cut-out finishes after their spot turns and its map
   is drawn again (14,088 px). Cause not yet known; the failing
   assertions now say which way and where the light is off.
+
+- **The cut-out test that missed it, tightened.** igpu-42's two failures
+  were cut-outs casting whole shadows (a shadow shader that never
+  discards gives the same counts on llvmpipe), yet the single-mesh test
+  `cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_…` passed with
+  such a shader: its fence's shadow falls behind the fence, out of view.
+  The test now also draws the scene with the sun from a side and counts
+  the pixels that see the same surface whether the fence is whole or
+  not and are lit only through its holes: 4,705, of which 27 are wrong
+  on llvmpipe and 4,703 with the shader that never discards, against 2%
+  allowed. For the comparison of a driver fix on and off,
+  `LUDUS_ONLY_TESTS=a,b LUDUS_ONLY_RUNS=3 LUDUS_ONLY_EXPECT=pass|fail`
+  (with `LUDUS_FIXTURES=1`) runs only the named reference tests, that
+  many times, through `examples/fixture_only.rs` as the jailed app's
+  entry, and `LUDUS_NO_KILL_EXPORT=1` puts the file `no-kill-export` in
+  the executor's bundle for the arm that must fail; the gate then also
+  checks the executor's own line for which arm it ran. Written and
+  tried on llvmpipe outside a jail (3 runs, 6 passes counted); not run
+  in a guest.
 - **A refused shader no longer reaches a boot.**
   `ludus-render/examples/igpu_shaders.rs` puts every shader through that
   compiler on the host (front end, GIR, passes, and the gfx1036 back

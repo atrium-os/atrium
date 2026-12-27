@@ -2342,6 +2342,9 @@ fn how_wrong(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> String
     format!("{brighter} px brighter than the reference and {darker} darker, in x {}..={} y {}..={}, most on (pixels, object) {most:?}", low[0], high[0], low[1], high[1])
 }
 
+/// A sun from the side of the cut-out fixture's fence, towards the light.
+const SIDE_SUN: [f32; 3] = [-0.8, 0.5, -0.33];
+
 #[test]
 fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them() {
     let _alone = common::alone();
@@ -2404,6 +2407,32 @@ fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws
         .collect::<Vec<_>>();
     let through_wrong =
         through.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05 * scale)).count();
+    // The same with the sun from a side, so that the fence's shadow
+    // falls beside it and in view: the pixels that see the same surface
+    // whether the fence is whole or not, and are lit only because of
+    // its holes. A shadow cast by the whole fence darkens every one.
+    let (holes_shade, holes_shade_wrong) = {
+        let turn = |s: &mut Snapshot| {
+            let length = SIDE_SUN.iter().map(|x| x * x).sum::<f32>().sqrt();
+            s.sun.as_mut().unwrap().direction = SIDE_SUN.map(|x| x / length);
+        };
+        let (aside, aside_whole) = (changed(&turn), {
+            let mut whole = take(&whole);
+            turn(&mut whole);
+            whole
+        });
+        let mut renderer = self::renderer();
+        let frame = renderer.render(&aside).unwrap();
+        drop(renderer);
+        let (seen, seen_whole) = (primary_at(&aside, WIDTH, HEIGHT).unwrap(), primary_at(&aside_whole, WIDTH, HEIGHT).unwrap());
+        let (lit, lit_whole) = (shaded_at(&aside, WIDTH, HEIGHT).unwrap(), shaded_at(&aside_whole, WIDTH, HEIGHT).unwrap());
+        let only: Vec<usize> = (0..lit.len())
+            .filter(|&i| seen[i].is_some() && seen_whole[i].map(|s| s.0) == seen[i].map(|s| s.0) && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+            .filter(|&i| (0..3).any(|c| lit[i][c] - lit_whole[i][c] > 0.1 * scale))
+            .collect();
+        let wrong = only.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05 * scale)).count();
+        (only.len(), wrong)
+    };
     let shade: Vec<usize> = (0..lit.len())
         .filter(|&i| seen[i].is_some() && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
         .filter(|&i| (0..3).any(|c| (lit[i][c] - lit_there[i][c]).abs() > 0.1))
@@ -2428,9 +2457,10 @@ fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws
         .count();
     let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     common::say(&format!(
-        "alpha: seen {wrong_seen} of {} px disagree, {stray} off outlines; fence {fence} px of {fence_whole} whole, pane {pane}, bubble {bubble}, absent ball {absent}, present ball {present}; lit {wrong} of {compared} differ, {unlike_opaque} unlike every alpha unread; through the fence's holes {} px lit, {through_wrong} wrong; blended {} px, {blended_wrong} wrong, {both} under both; the absent ball would shade {} px, {shade_wrong} of them wrong; swapped {apart} apart; shown worst {worst}",
+        "alpha: seen {wrong_seen} of {} px disagree, {stray} off outlines; fence {fence} px of {fence_whole} whole, pane {pane}, bubble {bubble}, absent ball {absent}, present ball {present}; lit {wrong} of {compared} differ, {unlike_opaque} unlike every alpha unread; through the fence's holes {} px lit, {through_wrong} wrong; with the sun from a side the holes light {} px of its shadow, {holes_shade_wrong} wrong; blended {} px, {blended_wrong} wrong, {both} under both; the absent ball would shade {} px, {shade_wrong} of them wrong; swapped {apart} apart; shown worst {worst}",
         seen.len(),
         through.len(),
+        holes_shade,
         blended.len(),
         shade.len()
     ));
@@ -2446,6 +2476,8 @@ fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws
     assert!(unlike_opaque > 20_000, "alpha went unnoticed: {unlike_opaque}");
     assert!(through.len() > 2_000, "the fence's holes light {} px", through.len());
     assert!(through_wrong * 50 <= through.len(), "{through_wrong} of {} px through the holes", through.len());
+    assert!(holes_shade > 2_000, "the fence's holes light {holes_shade} px of its shadow with the sun from a side");
+    assert!(holes_shade_wrong * 50 <= holes_shade, "{holes_shade_wrong} of {holes_shade} px lit through the holes are not, with the sun from a side");
     assert!(blended.len() > 30_000 && both > 2_000, "blended {} px, {both} under both", blended.len());
     assert!(blended_wrong * 100 <= blended.len(), "{blended_wrong} of {} blended px", blended.len());
     assert!(apart * 1000 <= frame.colour.len(), "{apart} px apart with the blended two swapped in the scene");

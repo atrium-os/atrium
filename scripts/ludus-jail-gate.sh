@@ -207,7 +207,34 @@ case ${LUDUS_GATE_FIXTURES:-0} in
     ;;
 *) gate_abort "LUDUS_GATE_FIXTURES takes 0 or 1, not $LUDUS_GATE_FIXTURES" ;;
 esac
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures))
+# Or only some of the reference tests, several times, for a comparison of
+# two arms (LUDUS_GATE_ONLY_RUNS=N with the kit's only.txt, which names
+# them): the one file's check expects every run of every test to pass
+# (LUDUS_GATE_ONLY_EXPECT=pass) or every one to fail (fail, the arm that
+# shows the fault is still there to be fixed), and one more check finds
+# the executor's own word for which arm it ran.
+only=0
+case ${LUDUS_GATE_ONLY_RUNS:-0} in
+0) ;;
+[1-9] | 10)
+    [ "$fixtures" = 1 ] && [ "$(cut -d' ' -f1 fixtures.txt)" = reference ] ||
+        gate_abort "LUDUS_GATE_ONLY_RUNS needs fixtures.txt to name the reference tests alone"
+    [ -s only.txt ] && [ -x bin/ludus-fixture-only ] || gate_abort "LUDUS_GATE_ONLY_RUNS needs the kit's only.txt and bin/ludus-fixture-only"
+    [ "$(sed -n 2p only.txt)" = "$LUDUS_GATE_ONLY_RUNS" ] || gate_abort "only.txt and LUDUS_GATE_ONLY_RUNS differ"
+    case ${LUDUS_GATE_ONLY_EXPECT:-} in pass | fail) ;; *) gate_abort "LUDUS_GATE_ONLY_EXPECT takes pass or fail" ;; esac
+    only=$LUDUS_GATE_ONLY_RUNS
+    ;;
+*) gate_abort "LUDUS_GATE_ONLY_RUNS takes 0 to 10, not $LUDUS_GATE_ONLY_RUNS" ;;
+esac
+# The arm with the driver's export for discarding shaders turned off, for
+# that comparison alone (LUDUS_GATE_NO_KILL_EXPORT=1): never a setting of
+# a run that is to pass.
+case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
+0) ;;
+1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
+*) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
+esac
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -513,6 +540,7 @@ if [ "$own" = 1 ]; then
         install -d -m 0755 "$tree/bin"
         install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-direct-worker"
         [ "${LUDUS_GATE_DIRECT_MAP:-0}" != 1 ] || : >"$tree/direct-map"
+        [ "${LUDUS_GATE_NO_KILL_EXPORT:-0}" != 1 ] || : >"$tree/no-kill-export"
         manifest "$tree" "$gpu_direct" "GPU executor on the device (one per app)" aqueduct-gpu-direct-worker 1G "" 100
         printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
         # Its system call class: a renderer's, and the GPU client's ioctls.
@@ -1467,8 +1495,18 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             install -m 0644 shaders/*.spv "$tree/shaders/"
             cp -R "$work/$worker/lib" "$tree/lib"
             cp "$work/$worker/usr/local/share/vulkan/icd.d/"*.json "$tree/usr/local/share/vulkan/icd.d/"
-            manifest "$tree" "$fix" "Ludus renderer tests ($name)" "fixture-$name" 2048M vulkan-socket 400
-            seal "$tree" "$fix" "fixture-$name" "ludus-fixture-$name"
+            if [ "$only" = 0 ]; then
+                manifest "$tree" "$fix" "Ludus renderer tests ($name)" "fixture-$name" 2048M vulkan-socket 400
+                seal "$tree" "$fix" "fixture-$name" "ludus-fixture-$name"
+            else
+                # The entry runs the named tests of the program beside it.
+                install -m 0755 bin/ludus-fixture-only "$tree/bin/fixture-only"
+                install -m 0644 only.txt "$tree/only.txt"
+                manifest "$tree" "$fix" "Ludus renderer tests ($name, some)" fixture-only 2048M vulkan-socket 400
+                awk -v c="bin/fixture-$name" '{ print } /^entry = / { print "commands = [\"" c "\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
+                    mv "$tree/atrium.toml.new" "$tree/atrium.toml"
+                seal "$tree" "$fix" fixture-only ludus-fixture-only
+            fi
             /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
                 HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
                 /usr/local/bin/portcullis policy grant "$fix" </dev/null >"$output/install/$fix-grant.txt" 2>&1 ||
@@ -1480,8 +1518,19 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             echo "LUDUS_GATE fixture-$name: exit $fix_rc, $(grep -c '' "$output/fixture-$name.txt") lines"
             grep -E '^(adapter:|test result:|test .* (ok|FAILED)$|fountain aged|cloud:|sprayed-us|a batch of|10,000 crates)|panicked at' "$output/fixture-$name.txt" |
                 sort -u | head -60 | sed "s/^/LUDUS_GATE fixture-$name /"
-            check "the renderer's $name tests pass on the GPU in a jail" "0 $tests 0 1" \
-                "$fix_rc $(sed -n 's/^test result: ok\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' "$output/fixture-$name.txt" | head -1) $(grep -c '^adapter: atrium-vk-icd (amd:' "$output/fixture-$name.txt" | awk '{ print ($1 >= 1) + 0 }')"
+            if [ "$only" = 0 ]; then
+                check "the renderer's $name tests pass on the GPU in a jail" "0 $tests 0 1" \
+                    "$fix_rc $(sed -n 's/^test result: ok\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' "$output/fixture-$name.txt" | head -1) $(grep -c '^adapter: atrium-vk-icd (amd:' "$output/fixture-$name.txt" | awk '{ print ($1 >= 1) + 0 }')"
+            else
+                # Every run's own count, added up: runs made, tests passed,
+                # tests failed, and that each run drew on the GPU.
+                said="$fix_rc $(grep -c '^fixture-only: run [0-9]* ended' "$output/fixture-$name.txt") $(awk '/^test result: / { for (i = 1; i < NF; i++) { if ($(i + 1) == "passed;") p += $i; if ($(i + 1) == "failed;") f += $i } } END { print p + 0, f + 0 }' "$output/fixture-$name.txt") $(grep -c '^adapter: atrium-vk-icd (amd:' "$output/fixture-$name.txt")"
+                if [ "$LUDUS_GATE_ONLY_EXPECT" = pass ]; then
+                    check "$tests of the renderer's $name tests pass $only times over on the GPU" "0 $only $((only * tests)) 0 $only" "$said"
+                else
+                    check "$tests of the renderer's $name tests fail $only times over on the GPU, as they must in this arm" "0 $only 0 $((only * tests)) $only" "$said"
+                fi
+            fi
             [ "$fix_rc" = 0 ] || tail -12 "$output/fixture-$name.txt" | sed "s/^/LUDUS_GATE fixture-$name said: /"
         done <fixtures.txt
         # Their executors end with them.
@@ -1491,6 +1540,15 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             waited=$((waited + 1))
         done
         cp "$broker_log" "$output/gpu-broker-fixtures.log" 2>/dev/null || true
+        if [ "$only" != 0 ]; then
+            # Which arm the executor itself says it ran: its word, not the
+            # gate's switch.
+            grep -h 'rdna2 kill export' "$broker_log" /var/log/atrium/*.log 2>/dev/null | sort | uniq -c | sed 's/^/LUDUS_GATE executor said: /'
+            arm=on
+            [ "${LUDUS_GATE_NO_KILL_EXPORT:-0}" != 1 ] || arm=off
+            check "the executor says its export for discarding shaders is $arm, and never the other" "$arm" \
+                "$(grep -h 'rdna2 kill export: ' "$broker_log" /var/log/atrium/*.log 2>/dev/null | sed -n -e 's/.*rdna2 kill export: on$/on/p' -e 's/.*rdna2 kill export: OFF (test only)$/off/p' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+        fi
     fi
     stop_broker
     cp "$output/gpu-supervisor.log" "$output/gpu-supervisor-end.log" 2>/dev/null || true
