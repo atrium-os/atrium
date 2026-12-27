@@ -8,6 +8,7 @@
 #define _ATRIUM_GPU_AMD_RDNA2_H_
 
 #include <sys/param.h>
+#include <sys/queue.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
@@ -200,6 +201,7 @@ struct rdna2_softc {
 	bool			gq_making;
 	struct rdna2_hq		*gq_ring;
 	u_int			gq_users;
+	LIST_HEAD(, rdna2_hq)	gq_vqs;	/* its virtual queues; hq_mtx */
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -531,7 +533,6 @@ struct rdna2_hq_own {
 	uint32_t	seq;
 	int32_t		blame;
 	uint32_t	uid;
-	u_int		vmid;
 };
 
 /* Submissions lo to hi, both included. */
@@ -575,6 +576,7 @@ struct rdna2_hq {
 	 */
 	struct rdna2_hq	*ring;
 	u_int		ring_gen;	/* sc->gq_gen when it joined the ring */
+	LIST_ENTRY(rdna2_hq) vq_link;	/* sc->gq_vqs, while live */
 	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
 	uint64_t	owner;
 	bool		held;
@@ -589,7 +591,11 @@ struct rdna2_hq {
 	 * Submissions not finished when another queue's stop or reset killed
 	 * the waves of their VMID: their fences still land, and then they read
 	 * failed, never done. Not before: until its fence lands the GPU may
-	 * still run one, and its memory must stay. hq_mtx.
+	 * still run one, and its memory must stay. A virtual queue keeps its
+	 * own, never on the ring: a range may span other clients' numbers. One
+	 * range a kill, given up once older than the job asked about; past
+	 * RDNA2_HQ_DEAD_N of them the two oldest merge, which can only fail
+	 * this queue's landed work the front end has not retired. hq_mtx.
 	 */
 	u_int		nkilled;
 	struct rdna2_hq_range killed[RDNA2_HQ_DEAD_N];
@@ -646,8 +652,8 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
-	    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame,
-	    uint32_t uid, u_int vmid);
+	    const uint32_t *dw, u_int n, uint32_t *seq,
+	    struct rdna2_hq *vq);
 bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);

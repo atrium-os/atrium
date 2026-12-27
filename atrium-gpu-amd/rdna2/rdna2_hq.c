@@ -126,51 +126,49 @@ hq_range_has(u_int n, const struct rdna2_hq_range *v, uint32_t seq)
 /*
  * Before the waves of `vmid` are killed: what the other queues of that VM
  * have not finished may lose waves, and reads failed once its fence lands.
- * The fences are read before the kill, so work that lands in between reads
- * failed too, never done for work that was killed; so does work still queued
- * that will run whole (the CP may already have started it). On the shared
- * graphics ring, only this VM's submissions. hq_mtx held.
+ * The fences are read before the kill, so two kinds of work read failed though
+ * they may have run whole: what lands between this read and the kill, and what
+ * was queued and not started. That is deliberate: never done for killed work.
+ * hq_mtx held, so nothing is submitted in between.
  */
 static void
 hq_kill_mark(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
 {
-	const struct rdna2_hq_own *o;
 	struct rdna2_hq *q;
-	uint32_t s, fence;
 	u_int i;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	if ((sc->inject & RDNA2_INJECT_NO_SIBLINGS) != 0)
 		return;
 	for (i = 0; i < nitems(sc->hq_live); i++) {
-		if ((q = sc->hq_live[i]) == NULL || q == self)
-			continue;
-		fence = rdna2_hq_landed(q);
-		if (q->own == NULL) {
-			if (q->vmid == vmid)
-				hq_range_add(&q->nkilled, q->killed, fence + 1,
-				    q->seq);
-			continue;
-		}
-		/* The ring holds fewer submissions than own[] (the bound). */
-		s = fence + 1;
-		if (q->seq - fence > RDNA2_HQ_OWN)
-			s = q->seq - RDNA2_HQ_OWN + 1;
-		for (; (int32_t)(q->seq - s) >= 0; s++) {
-			o = &q->own[s % RDNA2_HQ_OWN];
-			if (o->seq == s && o->vmid == vmid)
-				hq_range_add(&q->nkilled, q->killed, s, s);
-		}
+		q = sc->hq_live[i];
+		/* The shared ring (own) is no one VM's: its clients follow. */
+		if (q != NULL && q != self && q->own == NULL && q->vmid == vmid)
+			hq_range_add(&q->nkilled, q->killed,
+			    rdna2_hq_landed(q) + 1, q->seq);
 	}
+	LIST_FOREACH(q, &sc->gq_vqs, vq_link)
+		if (q->vmid == vmid)
+			hq_range_add(&q->nkilled, q->killed,
+			    rdna2_hq_landed(q->ring) + 1, q->seq);
 }
 
-/* Did a wave kill for another queue take work of `seq`'s? (hq_kill_mark) */
+/*
+ * Did a wave kill for another queue take work of `seq`'s? (hq_kill_mark) `q`
+ * is the client's queue, not the ring it runs on. The front end asks in
+ * order, so ranges older than `seq` are done with.
+ */
 bool
 rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 {
 	bool killed;
 
 	mtx_lock(&sc->hq_mtx);
+	while (q->nkilled > 0 && (int32_t)(seq - q->killed[0].hi) > 0) {
+		q->nkilled--;
+		memmove(&q->killed[0], &q->killed[1],
+		    q->nkilled * sizeof(q->killed[0]));
+	}
 	killed = hq_range_has(q->nkilled, q->killed, seq);
 	mtx_unlock(&sc->hq_mtx);
 	return (killed);
@@ -637,18 +635,17 @@ int
 rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
     const uint32_t *dw, u_int n, uint32_t *seq)
 {
-	return (rdna2_hq_submit_own(sc, q, dw, n, seq, 0, RDNA2_NO_UID,
-	    0));
+	return (rdna2_hq_submit_own(sc, q, dw, n, seq, NULL));
 }
 
 /*
- * The same, on the shared graphics ring: the submission is recorded as
- * blame's (jail tag) and uid's, under the lock that numbers it.
+ * The same, on the shared graphics ring for its virtual queue `vq`: under the
+ * lock that numbers it, the submission is recorded as vq's owner's and as
+ * vq's newest (so a wave kill's marks, hq_kill_mark, can't miss it).
  */
 int
 rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
-    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame, uint32_t uid,
-    u_int vmid)
+    const uint32_t *dw, u_int n, uint32_t *seq, struct rdna2_hq *vq)
 {
 	volatile uint32_t *wb = hq_wb(q);
 	u_int used;
@@ -658,7 +655,7 @@ rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	 * clients of the shared graphics ring check room and write in turn.
 	 */
 	mtx_lock(&sc->hq_mtx);
-	if (!q->live) {
+	if (!q->live || (vq != NULL && !vq->live)) {
 		mtx_unlock(&sc->hq_mtx);
 		return (EIO);	/* stopped, or lost to a GPU reset */
 	}
@@ -677,10 +674,11 @@ rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 		struct rdna2_hq_own *o = &q->own[q->seq % RDNA2_HQ_OWN];
 
 		o->seq = q->seq;
-		o->blame = blame;
-		o->uid = uid;
-		o->vmid = vmid;
+		o->blame = vq != NULL ? vq->blame : 0;
+		o->uid = vq != NULL ? vq->blame_uid : RDNA2_NO_UID;
 	}
+	if (vq != NULL)
+		vq->seq = q->seq;
 	mtx_unlock(&sc->hq_mtx);
 	return (0);
 }
@@ -884,8 +882,6 @@ rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw, uint32_t fence)
 		q->lost_hi = hw->lost_hi;
 		q->ndead = hw->ndead;
 		memcpy(q->dead, hw->dead, sizeof(q->dead));
-		q->nkilled = hw->nkilled;
-		memcpy(q->killed, hw->killed, sizeof(q->killed));
 	}
 	q->end_fence = fence;
 	q->ended = true;

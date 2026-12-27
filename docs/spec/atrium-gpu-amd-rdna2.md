@@ -967,9 +967,13 @@ running work killed too, and its fence still lands. Before each kill
 `hq_kill_mark` reads the fence of every live queue of that VMID and records
 what had not finished; that work reads `EIO` once its fence lands, never done.
 Not sooner, unlike a dead range: work still queued may yet run, so its memory
-must stay. Work that was only queued reads `EIO` as well, since the CP may have
-started it. On the shared graphics ring the marks go by submission
-(`rdna2_hq_own.vmid`). `si_leftover killsib` checks it; with inject 0x40000000
+must stay. Two kinds of work read `EIO` though they may have run whole, both
+deliberately, to never read done for killed work: work whose fence lands
+between that read and the kill, and work that was queued and not started.
+Marks are one range a kill, kept on the client's own queue (on the shared
+graphics ring the virtual one, so no other client's work is touched) and given
+up once the front end is past them. Work that finished between two kills stays
+done; only past four unretired ranges do the two oldest merge. `si_leftover killsib` checks it; with inject 0x40000000
 nothing is marked, the control.
 
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
