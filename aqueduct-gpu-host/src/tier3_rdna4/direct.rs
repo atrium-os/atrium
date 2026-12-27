@@ -760,22 +760,9 @@ fn attachment_holds_extent(size: (u32, u32), extent: (u32, u32)) -> bool {
     size.0 >= extent.0 && size.1 >= extent.1
 }
 
-/// Whether gfx1036 waits for the CB/DB flush: `ATRIUM_RDNA2_FLUSH_WAIT` as
-/// `0` or `1` decides; with anything else, the wait is off only where the
-/// executor's bundle holds the marker file.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-fn flush_wait_on(value: Option<&str>, marker: bool) -> bool {
-    match value {
-        Some("0") => false,
-        Some("1") => true,
-        _ => !marker,
-    }
-}
-
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
-        flush_wait_on,
         checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
         compute_multiview_preclear_span, rp_preclear_layer_range, stencil_layer_offset,
         validate_view_index_against_layers,
@@ -1159,24 +1146,6 @@ mod hw {
     fn rdna2_binning_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
-    }
-
-    /// gfx1036 waits for the CB and DB flush at a pass end, on by default.
-    /// Off is a test's negative control only (a later pass may then read
-    /// stale depth): `ATRIUM_RDNA2_FLUSH_WAIT=0`, or, for a jailed executor,
-    /// which gets no environment, the file `no-flush-wait` at its bundle's
-    /// root (beside `bin/`). Said once on stderr, so a run shows which arm
-    /// it measured.
-    fn rdna2_flush_wait_enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            let marker = std::env::current_exe().ok()
-                .and_then(|exe| Some(exe.parent()?.parent()?.join("no-flush-wait")))
-                .is_some_and(|mark| mark.is_file());
-            let on = flush_wait_on(std::env::var("ATRIUM_RDNA2_FLUSH_WAIT").ok().as_deref(), marker);
-            eprintln!("rdna2 flush wait: {}", if on { "on" } else { "OFF (test only)" });
-            on
-        })
     }
 
     /// gfx1036 depth-test diagnostics, off by default:
@@ -2176,9 +2145,9 @@ mod hw {
         }
 
         /// GFX10.3: the flush-wait dword's VA (made on first use); `None`
-        /// on GFX12, which needs none, and with the wait switched off.
+        /// on GFX12, which needs none.
         fn gfx10_flush_wait_va(&mut self) -> Result<Option<u64>, String> {
-            if !target::is_gfx10() || !rdna2_flush_wait_enabled() {
+            if !target::is_gfx10() {
                 return Ok(None);
             }
             if self.flush_wait_bo.is_none() {
@@ -13918,16 +13887,6 @@ mod tests {
     use super::*;
     use aqueduct_gpu::frame::FrameBuilder;
     use atrium_gir::Stage;
-
-    /// The flush wait is on by default; only `0` or the marker turns it off.
-    #[test]
-    fn flush_wait_is_off_only_when_asked() {
-        assert!(flush_wait_on(None, false));
-        assert!(flush_wait_on(Some(""), false));
-        assert!(flush_wait_on(Some("1"), true));
-        assert!(!flush_wait_on(Some("0"), false));
-        assert!(!flush_wait_on(None, true));
-    }
 
     #[test]
     fn parses_valid_and_rejects_malformed_descriptors() {

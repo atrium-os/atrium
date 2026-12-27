@@ -2274,7 +2274,6 @@ executor.
 | `ATRIUM_RDNA2_LATE_Z=1` | Late Z: `DB_SHADER_CONTROL.Z_ORDER` 0 |
 | `ATRIUM_RDNA2_HTILE=0` | No HTILE on depth targets |
 | `ATRIUM_RDNA2_BINNING=0` | No primitive binning |
-| `ATRIUM_RDNA2_FLUSH_WAIT=0` | No wait for the CB/DB flush at a pass end, an attachment barrier or an HTILE fill (negative control). For a jailed executor: the file `no-flush-wait` at its bundle's root. The executor says once on stderr which arm runs |
 | `ATRIUM_RDNA2_TILED_COLOR=0` | Linear colour targets |
 | `ATRIUM_RDNA2_FP16_EXPORT=0` | 32-bit colour exports |
 | Module `hw.atrium_rdna2.inject` 0x80 | Client pages mapped MTYPE UC (root only) |
