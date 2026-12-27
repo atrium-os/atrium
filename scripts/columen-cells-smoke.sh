@@ -28,7 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # What the root task must say, each once, in this order: every line
 # is a check of its own (columen/cells/root/src/tour.rs).
 WANTED="begun seed
-second-started clock second-sent second-heard second-held second-called second-asked second-faulted
+second-started clock second-sent second-heard second-held second-called second-asked late-gift-is-not-given second-faulted
 gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-has-no-time
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
 frame-unmap frame-seal sealed-is-not-written table-unmap

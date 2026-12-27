@@ -9,7 +9,7 @@
 
 use columen_abi::{Rights, SlotAddr};
 use columen_rt::cap::{CNode, Cap, ExecGrant, Frame, Kernel, Kind, Ticket, Untyped};
-use columen_rt::ipc::{Message, Served};
+use columen_rt::ipc::Message;
 use columen_rt::memory::{Untypeds, BUSY_TRIES};
 use columen_rt::slots::Slots;
 use columen_rt::{again, ipc, Error, Gate};
@@ -208,22 +208,16 @@ impl Grants {
         Ok(true)
     }
 
-    /// After an answer: where the kernel says that its capabilities
-    /// stayed here, or that the answer was not delivered at all, the
-    /// grants it was to hand over were never given.
+    /// The grants `answer` was to hand over were not taken: nobody
+    /// has them, and no row is to say so.
     ///
     /// # Errors
     /// As [`Grants::undo`], at the first that could not be undone.
-    pub fn settle<G: Gate>(
+    pub fn not_given<G: Gate>(
         &mut self,
         k: &Kernel<'_, G>,
         answer: &Message<'_>,
-        served: &Served,
     ) -> Result<(), Error> {
-        let delivered = served.heard.is_ok() || served.replied;
-        if delivered && !served.caps_kept {
-            return Ok(());
-        }
         for (slot, _) in answer.caps {
             self.undo(k, *slot)?;
         }

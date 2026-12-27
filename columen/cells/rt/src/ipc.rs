@@ -114,7 +114,10 @@ pub struct Served {
     /// With an error: the answer of this `ReplyRecv` was delivered
     /// and the Reply object is free, so the trap is not to be made
     /// again as it was; go on with `Recv`. An error without this came
-    /// with no answer delivered.
+    /// with no answer delivered. **Without an error it says nothing**:
+    /// a receive that succeeds looks the same whether the answer
+    /// before it was delivered or its caller had gone. Who has to
+    /// know uses [`hand_over`].
     pub replied: bool,
     /// The caller of the answer just given could not take it as sent
     /// and was let go with the reason; every capability the answer
@@ -278,6 +281,51 @@ pub fn reply_recv<G: Gate>(
     load(k, &mut r, answer)?;
     k.gate.enter(&mut r);
     Ok(served(&r))
+}
+
+/// What became of an answer that was given alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HandedOver {
+    /// The caller has it, with every capability in it.
+    Whole,
+    /// The caller could not take it as sent and was let go with the
+    /// reason. Its capabilities are still the server's.
+    Kept,
+    /// The caller had gone. Its capabilities are still the server's.
+    Nobody,
+}
+
+/// Answer the caller `reply` holds, wait for nobody, and say what
+/// became of the answer: for one that hands over a capability, after
+/// which the server has to know whether it did.
+///
+/// There is no trap that only answers, and a `ReplyRecv` whose
+/// receive half succeeds does not tell a delivered answer from one
+/// whose caller had gone. So this receives, without waiting, at
+/// `nobody`: an endpoint of the server's own that no one else has a
+/// capability to. That always ends in an error, and beside an error
+/// the kernel says whether the answer was delivered.
+///
+/// # Errors
+/// [`Error::TooLong`] or [`Error::NoBuffer`], before any trap; the
+/// kernel's, for an answer it refused. The caller is still held.
+/// [`Error::BadAnswer`] if something was heard: `nobody` is no such
+/// endpoint.
+pub fn hand_over<G: Gate>(
+    k: &Kernel<'_, G>,
+    reply: Cap<Reply>,
+    nobody: Cap<Endpoint>,
+    answer: &Message<'_>,
+) -> Result<HandedOver, Error> {
+    let served = reply_recv(k, reply, nobody, answer, columen_abi::NO_WAIT)?;
+    let quiet = Error::Kernel(columen_abi::Error::NotReady);
+    match served.heard {
+        Ok(_) => Err(Error::BadAnswer(0)),
+        Err(_) if served.caps_kept => Ok(HandedOver::Kept),
+        Err(_) if served.replied => Ok(HandedOver::Whole),
+        Err(e) if e == quiet => Ok(HandedOver::Nobody),
+        Err(e) => Err(e),
+    }
 }
 
 /// `Signal`: OR the bits the capability's badge names into the

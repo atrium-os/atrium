@@ -503,18 +503,18 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 - **A CNode is written only through a capability in the root CNode.** The kernel names
   the slot a CNode method changes by the invoked capability's index in the caller's
   root CNode, so a method made on a CNode capability kept in a second CNode is
-  `InvalidSlot`. A cell's own CNode therefore takes a slot of the root CNode while it is filled. This is meant (kernel thread,
-  2026-12-27); it can be moved to a second CNode afterwards and back when needed.
+  `InvalidSlot`. A cell's own CNode therefore takes a slot of the root
+  CNode while it is filled. This is meant (kernel thread, 2026-12-27); it can be moved to a second CNode afterwards and back when needed.
 
 ### 12.3 How it is checked
 
-- Host tests: 25 (`rt` 21, `root` 4). Lines with `unsafe`, declarations and blocks:
+- Host tests: 26 (`rt` 22, `root` 4). Lines with `unsafe`, declarations and blocks:
   29 in `rt/src` and one attribute (two of them only with `test-kernel`), 2 in
   `root/src`, 2 in `rt/tests`.
-- `sh scripts/columen-cells-smoke.sh`: 68 checks in about 20 seconds under Vaahana's
+- `sh scripts/columen-cells-smoke.sh`: 69 checks in about 20 seconds under Vaahana's
   software machine with an IOMMU and three processors, on the tree's own `--test`
   kernel with the loader built once more around it. Nothing in `columen/image` is
-  changed. 59 of the checks are lines the root task says, which must come once each,
+  changed. 60 of the checks are lines the root task says, which must come once each,
   in order, and no others.
 - **R3 is met: every method the runtime offers and every trap is made by a real trap
   and answered with success.** The gate the root task uses in this build notes which
@@ -522,8 +522,8 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
   attach, detach, a handler and its `Ack`; no device is driven.
 - The root task as it would run is booted too: it neither stops nor leaves its core.
   It cannot say more than that.
-- Planted faults, each run with an unchanged copy beside it that must pass: 28 more in
-  the host tests, 28 found; 20 that need the boot, 20 found, each by the check meant
+- Planted faults, each run with an unchanged copy beside it that must pass: 30 more in
+  the host tests, 30 found; 21 that need the boot, 21 found, each by the check meant
   for it. Three of the host tests were made stronger for this (a CNode smaller than the
   account; slots given back after a cell's end, and after an answer nobody took).
 
@@ -531,7 +531,8 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 
 | id | sev | finding | what is done |
 |---|---|---|---|
-| C-RT-4 | Medium | `Root::next` did not look at the kernel's mark that an answer's capabilities stayed here: the ledger would have had a row for something the cell never got | `Grants::settle`: where the caller took nothing, or the answer was not delivered, the grants it named are taken back and their rows go. Shown by the second thread, which refuses a gift |
+| C-RT-4 | Medium | `Root::next` did not look at the kernel's mark that an answer's capabilities stayed here: the ledger would have had a row for something the cell never got | where the caller took nothing, or the answer was not delivered, the grants it named are taken back and their rows go. Shown by the second thread, which refuses a gift |
+| C-RT-5 | Medium | the first fix took a receive that succeeded for an answer that was delivered. The kernel says `REPLIED` only beside an error (an answer whose caller has gone is no error, C-L-6), so after a success nobody can tell, and a caller that lets its deadline pass and calls again at once left a row for what nobody got | an answer that carries a capability is given alone (`ipc::hand_over`): a `ReplyRecv` that receives, without waiting, at an endpoint nobody else can reach, always ends in an error, and beside it the kernel says what became of the answer. Then a `Recv`. One trap more, for such answers only. Shown by the second thread in the reviewer's own case |
 
 - A ticket is a type of its own that does not say its slot, so it cannot be copied:
   a copy would outlive the ticket's deletion and nothing could call it back.

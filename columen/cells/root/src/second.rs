@@ -11,7 +11,7 @@
 use crate::{Cell, Root};
 use columen_abi::boot::{Object, What};
 use columen_abi::{Access, Rights, SlotAddr, FOREVER};
-use columen_rt::arch::x86_64::{address_of, stop, touch};
+use columen_rt::arch::x86_64::{address_of, counter, stop, touch};
 use columen_rt::cap::{CNode, Cap, Endpoint, Frame, Kernel, Sched, Thread};
 use columen_rt::ipc::{self, Message};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
@@ -30,6 +30,12 @@ pub const SUM: u16 = 1;
 /// The label of a call whose answer has a capability in it. The
 /// thread says it takes none.
 pub const GIFT: u16 = 3;
+/// The label of a call that ends by its deadline before the root task
+/// answers it: with a capability, which then goes nowhere.
+pub const LATE: u16 = 4;
+/// How long that call waits, in counts of the processor's time: some
+/// hundredths of a second.
+const LATE_COUNTS: u64 = 1 << 26;
 /// How many words the call has: more than registers carry.
 pub const WORDS: usize = 9;
 /// How many its answer has: the same, and the address to touch.
@@ -78,10 +84,13 @@ extern "sysv64" fn second(page: u64, buffer: u64) -> ! {
             && (1..WORDS).all(|n| a.word(&k, n) == words.get(n).copied())
     });
     let touched = touched.and_then(|a| a.word(&k, WORDS));
+    let until = counter().saturating_add(LATE_COUNTS);
+    let late = ipc::call(&k, parent, &Message::empty(LATE), until);
+    let late = late == Err(Error::Kernel(columen_abi::Error::TimedOut));
     // It names no slot to take anything into.
     let gift = ipc::call(&k, parent, &Message::empty(GIFT), FOREVER);
     let refused = gift == Err(Error::Kernel(columen_abi::Error::NotAccepted));
-    if let (Some(address), true) = (touched, refused) {
+    if let (Some(address), true, true) = (touched, late, refused) {
         // SAFETY: the root task names a word of its own, at which
         // this thread's address space has nothing: it ends here.
         let _ = unsafe { touch(address) };

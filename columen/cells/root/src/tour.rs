@@ -6,7 +6,7 @@
 //! in a build for one.
 
 use crate::grants::remove;
-use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, NUMBER, SUM, WORDS};
+use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
 use columen_abi::{
@@ -233,15 +233,34 @@ fn exchange<G: Gate>(
         words: &answer,
         caps: &[],
     };
+    let k = root.k;
     let asked = root.next(Some(&message), soon());
+    let late = matches!(asked, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == LATE);
+    said.check("second-asked", late && gone(root, soon()));
+    // Its caller has gone, and calls again at once: what the late
+    // answer was to hand over nobody has (review finding C-RT-5).
+    let had = root.grants.of(NUMBER).count();
+    let given = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
+    let gift = given.map(|g| [(g.slot(), Transfer::Copy(Rights::READ))]);
+    let there = root.grants.of(NUMBER).count();
+    let gift = gift.unwrap_or([(SlotAddr::root(0), Transfer::Give)]);
+    let message = Message {
+        label: LATE,
+        words: &[],
+        caps: &gift,
+    };
+    let asked = root.next(Some(&message), soon());
+    let asked = matches!(asked, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == GIFT);
     said.check(
-        "second-asked",
-        matches!(asked, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == GIFT),
+        "late-gift-is-not-given",
+        asked
+            && there == had.wrapping_add(1)
+            && root.unsettled == 0
+            && root.grants.of(NUMBER).count() == had,
     );
     // Its answer hands over a grant, and the second thread takes
     // nothing: the ledger is to say afterwards that it has nothing
     // more than before, and the grant's slot is to be free.
-    let k = root.k;
     let had = root.grants.of(NUMBER).count();
     let given = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
     let gift = given.map(|g| [(g.slot(), Transfer::Copy(Rights::READ))]);
@@ -303,6 +322,18 @@ fn exchange<G: Gate>(
     said.check("nobody-lost", lost.is_ok());
 }
 
+/// Wait until the caller that is held has gone, or until `deadline`:
+/// whether it has.
+fn gone<G: Gate>(root: &Root<'_, G>, deadline: u64) -> bool {
+    while counter() < deadline {
+        if root.reply.meeting(&root.k) == Ok(0) {
+            return true;
+        }
+        ipc::yield_now(&root.k);
+    }
+    false
+}
+
 /// The second thread once more, with nothing said on the way: whether
 /// it ends by touching `touched`.
 fn once_more<G: Gate>(
@@ -326,6 +357,10 @@ fn once_more<G: Gate>(
         caps: &[],
     };
     root.next(Some(&sum), soon())?;
+    if !gone(root, soon()) {
+        return Ok(false);
+    }
+    root.next(Some(&Message::empty(LATE)), soon())?;
     let k = root.k;
     let grant = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ)?;
     let gift = [(grant.slot(), Transfer::Copy(Rights::READ))];

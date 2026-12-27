@@ -21,7 +21,7 @@ use columen_rt::cap::{
     Space as SpaceKind, Thread,
 };
 use columen_rt::clock::Clock;
-use columen_rt::ipc::{self, Heard, Incoming, Message, Report, Served};
+use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Report};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES, MOST_BLOCKS};
 use columen_rt::slots::Slots;
 use columen_rt::start::{own_buffer, Boot};
@@ -115,6 +115,9 @@ pub struct Root<'a, G: Gate> {
     pub grants: Grants,
     /// Where every cell's faults and calls arrive.
     pub endpoint: Cap<Endpoint>,
+    /// An endpoint nobody else has a capability to
+    /// ([`ipc::hand_over`]).
+    nobody: Cap<Endpoint>,
     /// Who is being served.
     pub reply: Cap<Reply>,
     /// The words the kernel drew for it, for whoever comes to need
@@ -163,6 +166,7 @@ impl<'a, G: Gate> Root<'a, G> {
         memory.make_at::<CNode, G>(&k, at, GRANT_SLOT_BITS)?;
         let grants = Grants::over(index).ok_or(Error::NoSlot)?;
         let endpoint = memory.make(&k, &mut slots, 0)?;
+        let nobody = memory.make(&k, &mut slots, 0)?;
         let reply = memory.make(&k, &mut slots, 0)?;
         Ok(Root {
             k,
@@ -172,6 +176,7 @@ impl<'a, G: Gate> Root<'a, G> {
             space,
             grants,
             endpoint,
+            nobody,
             reply,
             seed,
             clock: boot.clock(),
@@ -194,17 +199,22 @@ impl<'a, G: Gate> Root<'a, G> {
     /// The kernel's. The answer is not to be given again: it was
     /// taken, or its caller has gone.
     pub fn next(&mut self, answer: Option<&Message<'_>>, deadline: u64) -> Result<Event, Error> {
-        let served: Served = match answer {
+        let served = match answer {
+            // Whether a capability was handed over has to be known
+            // before anything else is heard.
+            Some(answer) if !answer.caps.is_empty() => {
+                let handed = ipc::hand_over(&self.k, self.reply, self.nobody, answer);
+                if handed != Ok(HandedOver::Whole)
+                    && self.grants.not_given(&self.k, answer).is_err()
+                {
+                    self.unsettled = self.unsettled.saturating_add(1);
+                }
+                handed?;
+                ipc::recv(&self.k, self.endpoint, self.reply, deadline)
+            }
             Some(answer) => ipc::reply_recv(&self.k, self.reply, self.endpoint, answer, deadline)?,
             None => ipc::recv(&self.k, self.endpoint, self.reply, deadline),
         };
-        // Before what was heard, which is handled whatever comes of
-        // this.
-        if let Some(answer) = answer {
-            if self.grants.settle(&self.k, answer, &served).is_err() {
-                self.unsettled = self.unsettled.saturating_add(1);
-            }
-        }
         match served.heard? {
             Heard::Message(message) => Ok(Event::Called(message)),
             Heard::Fault(report) => self.fault(report),
