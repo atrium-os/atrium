@@ -198,7 +198,9 @@ answer; there is no program yet. What was decided on the way:
   **Since 21884a154 the kernel does part of that** (C-B-10): other words keep the end of the period that runs, and
   what was used. That is not enough to count only the new one. A time of 25 in 100 that is changed from 6 1/4 of 25 as its period
   starts can use all of those 25, then 25 of the next 100: 50 of 125, and it can do that again and again. In
-  general `2p / (1 + p)` of the core for a part `p`. If a change left the smaller of what was left and what the new
+  general `2p / (1 + p)` of the core for a part `p`: 40 of 100 here. **Tried on a boot** (`budget-changed-to-and-fro`, 1.25 ms of 5
+  and 5 of 20): 43 of 100 as seen from outside, where 25 without a change are seen as 26 to 28. The check only says the number
+  until the kernel's change is in, and wants the 25 from then on. If a change left the smaller of what was left and what the new
   words leave until that period ends, a larger budget would begin with the next period, and the double
   count could go. The kernel thread was told; until then both count.
 - **`Change`, both ways.** Since old and new both count from before the kernel is told, the order of
@@ -321,7 +323,11 @@ load of 0.7. The middle of the five boots' middles, and the most of all 105 roun
 **The reserves from it,** in microseconds now and not in counts, which stand for another time on every
 processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.25 ms in 8. Each budget is
 more than one and a half times the longest call, so that a call whose caller goes away ends within one
-budget; the parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
+budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
+`two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun).
+One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
+hypervisor; and how often a reserve ran dry is to be counted, for which the scheduler needs something of the kernel's
+(`SchedContext.Consumed` or beside it). The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
 and ends over several periods; the boot checks pass there.
 

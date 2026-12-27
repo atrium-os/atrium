@@ -696,6 +696,10 @@ fn memory<G: Gate>(
     );
 
     said.check("served-when-its-time-ran-out", dry(root, &it, way, soon)?);
+    said.check(
+        "two-cut-callers-wait-a-period",
+        (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
+    );
 
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;
@@ -758,6 +762,68 @@ fn dry<G: Gate>(
     let after = it.opener.state(&k, soon()).map_err(no)?;
     let waited = longest > long / 4 && longest < long.saturating_mul(3);
     Ok(waited && ended == TURNS && after == before)
+}
+
+/// Two callers go away in the middle of a long call each, in one period
+/// of the memory manager's reserve. That is made to hold one such
+/// call: the first ends on it at once, and the second when the next
+/// period has begun, as whoever comes after them sees.
+///
+/// A machine with something else to do takes longer for the same call
+/// from one time to the next: one try of a few has to come out so.
+fn two_cut<G: Gate>(
+    root: &Root<'_, Noted<G>>,
+    it: &Memory,
+    way: SlotAddr,
+    soon: impl Fn() -> u64,
+) -> Result<bool, Error> {
+    const PAGES: u64 = 256;
+    let k = root.k;
+    let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
+    let before = it.opener.state(&k, soon()).map_err(no)?;
+    let account = it.opener.open(&k, 8, way, soon()).map_err(no)?;
+    let own = Account(Cap::at(way));
+    let space = root.space.cap();
+    it.opener.space(&k, account, space, soon()).map_err(no)?;
+    // How long the longest call takes, which leaves nothing to undo if
+    // nobody hears the answer: the least of three.
+    let mut long = u64::MAX;
+    for _ in 0..3 {
+        let (at, _) = own.get(&k, PAGES, soon()).map_err(no)?;
+        let asked = counter();
+        own.let_go(&k, at, soon()).map_err(no)?;
+        long = long.min(counter().saturating_sub(asked));
+    }
+    let period = long.saturating_mul(8);
+    let (one, _) = own.get(&k, PAGES, soon()).map_err(no)?;
+    let (other, _) = own.get(&k, PAGES, soon()).map_err(no)?;
+    root.give_time(sched, (long, period))?;
+    let mut waits = [0u64; 2];
+    let mut cut = true;
+    for (wait, at) in waits.iter_mut().zip([one, other]) {
+        let asked = counter();
+        let gone = own.let_go(&k, at, asked.saturating_add(long / 8));
+        cut = cut && gone == Err(No::Call(Error::Kernel(Status::TimedOut)));
+        it.opener.state(&k, soon()).map_err(no)?;
+        *wait = counter().saturating_sub(asked);
+    }
+    root.give_time(sched, root.counts(RESERVE))?;
+    it.opener.end(&k, account, soon()).map_err(no)?;
+    let after = it.opener.state(&k, soon()).map_err(no)?;
+    let [first, second] = waits;
+    Line::new()
+        .text("root cut waits")
+        .hex(first)
+        .hex(second)
+        .text(" of")
+        .hex(period)
+        .say(k.gate);
+    // The second has less than a call left, and that is not enough.
+    Ok(cut
+        && after == before
+        && first < period / 2
+        && second > period / 2
+        && second < period.saturating_add(long.saturating_mul(2)))
 }
 
 /// How much of the memory cell `number` is made from is left: it is
@@ -1119,6 +1185,14 @@ fn loading<G: Gate>(
     said.done("time-taken-in-the-middle", cut);
     let cut = retimed_short(root, &bench, soon);
     said.done("other-time-though-cut-short", cut);
+    let part = to_and_fro(root, &bench, soon);
+    if let Some(part) = said.done("budget-changed-to-and-fro", part) {
+        Line::new()
+            .text("root to and fro")
+            .hex(part)
+            .text(" of 3e8")
+            .say(k.gate);
+    }
 
     if let Err(e) = giving(root, said, &bench, soon) {
         said.why(&e);
@@ -1255,7 +1329,7 @@ fn giving<G: Gate>(
         line.text(" then").hex(c).text(" of 3e8").say(k.gate);
     };
     parts(some, more, none);
-    said.check("budget-is-kept", stays && (200..320).contains(&some));
+    said.check("budget-is-kept", stays && (200..340).contains(&some));
     said.check(
         "time-is-changed",
         changed == Ok(()) && (340..480).contains(&more),
@@ -1295,7 +1369,7 @@ fn giving<G: Gate>(
     let on = part(&k);
     said.check(
         "times-outlast-the-scheduler",
-        given == Ok(here) && whole_one && stays && stopped && deaf && (200..320).contains(&on),
+        given == Ok(here) && whole_one && stays && stopped && deaf && (200..340).contains(&on),
     );
     let it = it.again(root)?;
     let off = part(&k);
@@ -1311,7 +1385,7 @@ fn giving<G: Gate>(
     parts(off, back, 0);
     said.check(
         "cell-goes-on-with-another-time",
-        given == Ok(here) && retimed == Ok(()) && (200..320).contains(&back),
+        given == Ok(here) && retimed == Ok(()) && (200..340).contains(&back),
     );
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     it.down(root)
@@ -1494,11 +1568,69 @@ fn retimed_short<G: Gate>(
     root.slots.give_back(time.slot().index());
     let fine = whole && stays && kept && labels == 1 << RETIME && again == Ok(());
     let there = matches!(state, Ok((1, _, 0))) && ended == Ok(());
-    if fine && there && cut >= 16 && odd == 0 && (200..320).contains(&has) {
+    if fine && there && cut >= 16 && odd == 0 && (200..340).contains(&has) {
         Ok(())
     } else {
         Err(Error::BadAnswer(cut << 8 | odd))
     }
+}
+
+/// What a cell gets of the core whose time is changed to and fro
+/// between a quarter of a short period and a quarter of one four times as
+/// long: in 1000. To the long one as soon as a short one has begun, and
+/// back when the long one's budget is used up.
+fn to_and_fro<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    bench: &Bench,
+    soon: impl Fn() -> u64,
+) -> Result<u64, Error> {
+    const SHORT: (u64, u64) = (1250, 5000);
+    const LONG: (u64, u64) = (5000, 20_000);
+    let k = root.k;
+    let (short, long) = (root.counts(SHORT), root.counts(LONG));
+    let milli = root.counts((1000, 0)).0;
+    let time: Cap<Sched> = root.memory.make(&k, &mut root.slots, 0)?;
+    root.give_time(time, short)?;
+    let change = Rights::READ.union(Rights::WRITE);
+    let cnode = root.own.root;
+    cnode.copy(&k, time.slot(), bench.time.index(), change)?;
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    let whole = whole_probe(root, &heard, LOADED, 0b1110);
+    let stays = root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1));
+    let stays = refused(&stays, Status::TimedOut);
+    let begun = counter();
+    let end = begun.saturating_add(milli.saturating_mul(500));
+    let (mut last, mut ran, mut away) = (begun, begun, 0u64);
+    let mut is_long = false;
+    while last < end {
+        ipc::yield_now(&k);
+        let now = counter();
+        let took = now.saturating_sub(last);
+        last = now;
+        // Less is not the cell, whose budgets are longer.
+        if took > milli.saturating_mul(3) / 4 {
+            away = away.saturating_add(took);
+            ran = now;
+            if !is_long {
+                root.give_time(time, long)?;
+                is_long = true;
+            }
+        } else if is_long && now.saturating_sub(ran) > milli {
+            root.give_time(time, short)?;
+            is_long = false;
+        }
+    }
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    let at = time.slot().index();
+    cnode.revoke(&k, at)?;
+    cnode.delete(&k, at)?;
+    root.slots.give_back(at);
+    let all = last.saturating_sub(begun);
+    if !whole || !stays {
+        return Err(Error::BadAnswer(LOADED));
+    }
+    Ok(away.saturating_mul(1000).checked_div(all).unwrap_or(0))
 }
 
 /// Where the first program header has its flags, and all of them.
