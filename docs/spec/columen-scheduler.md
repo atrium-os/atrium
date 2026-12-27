@@ -265,3 +265,16 @@ that cannot be bound, an answer without its context, bounds from a wrong rate, a
 of the last run, a root task that keeps its right, and one core only.
 
 Not in yet: promises (stage 2), and the measurements.
+
+## 14. The servers' reserves, to be measured
+
+The reserves of the memory manager, the loader and the scheduler are guesses from the software machine.
+`scripts/columen-cells-measure.sh build IMAGE` builds a root task that starts the three and then calls
+them for 21 rounds: accounts with 256 pages at a time, a program of 640 KiB loaded and ended, times given,
+changed and ended. `run IMAGE BOOTS` boots it and says, for each kind of call, the longest of a round in
+microseconds: the least of the rounds, the middle one and the most. It is what the caller waits, so a
+call of the loader's has the memory manager's part in it.
+
+On the real processor: under KVM with the guest's memory taken beforehand
+(`COLUMEN_ACCEL=kvm COLUMEN_MEASURE_ARGS=--mem-prealloc`), nothing else running, five boots, and the load of
+the host written beside the numbers. Not done yet.
