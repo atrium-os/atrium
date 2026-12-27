@@ -609,6 +609,10 @@ def main() -> int:
         if need > most // 2:
             print(f"columen-frames: {names[0]} can take {need} bytes of {what}, more than half of its {most}", file=sys.stderr)
             failed = True
+        # Said long before the build is refused: what is added to the
+        # deepest path from here on should be looked at first.
+        elif need > most // 16 * 7:
+            print(f"columen-frames: WARNING {names[0]} can take {need} bytes of {what}: {most // 2 - need} bytes are left before the build is refused", file=sys.stderr)
         # Asked for by COLUMEN_FRAMES_PATH=1: the deepest path from each
         # entry, one function a line with its own frame, for whoever
         # must take some of it away.
