@@ -15,6 +15,11 @@ workspace = true
 # them, so that the image can say which part of an interrupt's
 # handling held the kernel's lock. Never in a kernel that ships.
 measure = []
+# A test image's register that no processor has, among the registers
+# the kernel may write and be refused (`features::Refusable`): the
+# image shows with it that a refused write is gone on from. Never in
+# a kernel that ships.
+refusable-test = []
 
 [dependencies]
 columen-abi = { path = "../abi" }

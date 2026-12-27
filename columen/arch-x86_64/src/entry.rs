@@ -751,17 +751,24 @@ impl Core {
         (read == 1).then_some(held)
     }
 
-    /// Write a model-specific register, or `false` if the processor
-    /// refuses the write (as [`Core::msr_if_there`]). The caller
-    /// names a register and a value the kernel may have there if the
-    /// processor takes them.
-    pub fn set_msr_if_taken(&mut self, number: u32, value: u64) -> bool {
-        // SAFETY: what the register does when written is the
-        // caller's to answer for, as with `set_msr`. If the
-        // processor refuses it raises a general protection fault at
+    /// Write one of the registers the kernel may write and be
+    /// refused, or `false` if the processor refuses the write (as
+    /// [`Core::msr_if_there`]). There is no such write of a register
+    /// by its number.
+    pub fn set_msr_if_taken(
+        &mut self,
+        which: columen_hal::features::Refusable,
+        value: u64,
+    ) -> bool {
+        // SAFETY: the register is one of
+        // `columen_hal::features::Refusable`, none of which any
+        // entry into the kernel or any table of its rests on: a
+        // setting of how one instruction orders, and for a test
+        // image a number no processor has. If the processor refuses
+        // it raises a general protection fault at
         // `columen_register_write_at` and nothing was written; the
         // handler turns that into the function's other return.
-        let wrote = unsafe { columen_register_write(number, value) };
+        let wrote = unsafe { columen_register_write(which.number(), value) };
         wrote == 1
     }
 
