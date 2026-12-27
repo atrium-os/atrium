@@ -959,8 +959,8 @@ if [ "$launch" = 1 ]; then
 
     # For a measurement only (LUDUS_GATE_BIG_PLAY=WIDTHxHEIGHT): the same
     # game in a window of that size, moving for 600 frames, or for 1800
-    # where its scene pass is probed, for three runs of each part at the
-    # least. Not a counted check, and nothing looks at its picture.
+    # where its scene pass is probed, for at least four rounds of its
+    # parts. Not a counted check, and nothing looks at its picture.
     big=${LUDUS_GATE_BIG_PLAY:-}
     if [ -n "$big" ]; then
         case $big in

@@ -177,6 +177,8 @@ fn leave_with(mut child: limen::client::Child, embed: limen::proto::EmbedId) {
 /// The frames a probing worker draws as usual first, by when the yard's
 /// ball rolls, its crates have landed and its fountain is full.
 const PROBE_FROM: usize = 150;
+/// How many frames in a row it draws with a part left out.
+const PROBE_RUN: usize = 20;
 
 fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -360,7 +362,7 @@ fn main() -> io::Result<()> {
         .is_some_and(|extent| extent.trim() == format!("{width}x{height}"));
     if probe {
         let plain = Path::new(need("--shaders")?);
-        renderer.probe(plain, &plain.join("probe"), PROBE_FROM)?;
+        renderer.probe(plain, &plain.join("probe"), PROBE_FROM, PROBE_RUN)?;
         eprintln!("ludus-worker: probing the scene pass at {width}x{height} from frame {PROBE_FROM}");
     }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {

@@ -2655,7 +2655,11 @@ fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone
 #[test]
 fn a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does() {
     let _alone = common::alone();
-    use ludus_render::{PROBES, PROBE_RUN};
+    use ludus_render::{probe_arm, PROBES};
+    const LENGTH: usize = 3;
+    // Two rounds hold every arm twice, once on the way there and once back.
+    let order: Vec<usize> = (0..2 * PROBES.len()).map(probe_arm).collect();
+    assert_eq!(order, [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0]);
     // No blended surface: a frame with one is shown by the show pass,
     // which encodes it itself.
     let mut scene = finished_scene();
@@ -2680,19 +2684,18 @@ fn a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does() 
     renderer.set_readback(ludus_render::device::Readback::Shown);
     let shaders = common::shaders();
     // Stages with a part left out come from a measurement's build alone.
-    assert!(renderer.probe(&shaders, &shaders.join("no-such"), 1).is_err());
+    assert!(renderer.probe(&shaders, &shaders.join("no-such"), 1, LENGTH).is_err());
     assert!(renderer.probed().is_none());
-    renderer.probe(&shaders, &shaders.join("probe"), 1).expect("the stages of `PROBE=1 shaders/build.sh`");
+    renderer.probe(&shaders, &shaders.join("probe"), 1, LENGTH).expect("the stages of `PROBE=1 shaders/build.sh`");
     assert_eq!(differ(&renderer.render(&elsewhere).unwrap().shown, &moved), 0, "it began too soon");
     let mut changed = Vec::new();
-    // Every arm, then the first again after all the others.
-    for run in 0..=PROBES.len() {
-        for frame in 0..PROBE_RUN {
+    for run in 0..order.len() {
+        for frame in 0..LENGTH {
             let given = if run == 0 && frame == 0 { &scene } else { &elsewhere };
             let shown = renderer.render(given).unwrap().shown;
             if frame == 0 {
                 changed.push(differ(&shown, &usual));
-            } else if frame == PROBE_RUN - 1 {
+            } else if frame == LENGTH - 1 {
                 assert_eq!(changed.last(), Some(&differ(&shown, &usual)), "a run's frames are not alike");
             }
         }
@@ -2701,14 +2704,14 @@ fn a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does() 
     drop(renderer);
     common::say(&format!("probe: pixels changed {changed:?}"));
     for (run, changed) in changed.iter().enumerate() {
-        match run % PROBES.len() {
+        match order[run] {
             0 => assert_eq!(*changed, 0, "a probing renderer's whole frame is not the usual one"),
             arm => assert!(*changed > 500, "leaving out {} changed {changed} pixels", PROBES[arm]),
         }
     }
-    assert_eq!(probed.len(), PROBES.len() + 1);
+    assert_eq!(probed.len(), order.len());
     for (run, (arm, times)) in probed.iter().enumerate() {
-        assert_eq!((*arm, times.len()), (run % PROBES.len(), PROBE_RUN));
+        assert_eq!((*arm, times.len()), (order[run], LENGTH));
     }
 }
 

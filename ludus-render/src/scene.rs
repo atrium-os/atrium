@@ -773,8 +773,13 @@ fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin
 /// colour; and everything, one colour written a pixel.
 pub const PROBES: [&str; 8] =
     ["whole", "no-sun-maps", "no-lights", "no-spot-maps", "no-formula", "no-textures", "no-encoding", "nothing"];
-/// How many frames in a row an arm is drawn.
-pub const PROBE_RUN: usize = 20;
+/// Which of them a run is of. Every other round goes backwards, so that a
+/// machine growing slower or faster through a play adds the same to every
+/// arm over two rounds.
+pub fn probe_arm(run: usize) -> usize {
+    let (round, at) = (run / PROBES.len(), run % PROBES.len());
+    if round % 2 == 0 { at } else { PROBES.len() - 1 - at }
+}
 /// The most runs kept: a measurement, not a history.
 const PROBE_RUNS: usize = 1024;
 
@@ -791,6 +796,8 @@ struct Stages {
 
 /// A measurement under way.
 struct Probe {
+    /// How many frames in a row an arm is drawn.
+    length: usize,
     /// The frames still to be drawn as usual before it begins.
     before: usize,
     /// The scene it is of: the first drawn after those, kept so that
@@ -1167,18 +1174,24 @@ impl<D: Device> Renderer<D> {
 
     /// For a measurement, never for a picture to be looked at: once
     /// `before` more frames are drawn, whatever scene is asked for the one
-    /// drawn is the next, over and over, in runs of [`PROBE_RUN`] frames,
-    /// each run with the stages of the next of [`PROBES`], and every scene
-    /// pass is timed. `dir` holds the stages with a part left out, as
+    /// drawn is the next, over and over, in runs of `length` frames, each
+    /// run with the stages of one of [`PROBES`] ([`probe_arm`]), and every
+    /// scene pass is timed. `dir` holds the stages with a part left out, as
     /// `PROBE=1 shaders/build.sh` leaves them: a directory for each arm
     /// but the first, by its number. `plain` is where the usual ones are.
-    pub fn probe(&mut self, plain: &std::path::Path, dir: &std::path::Path, before: usize) -> std::io::Result<()> {
+    pub fn probe(
+        &mut self,
+        plain: &std::path::Path,
+        dir: &std::path::Path,
+        before: usize,
+        length: usize,
+    ) -> std::io::Result<()> {
         let mut arms = Vec::with_capacity(PROBES.len() - 1);
         for arm in 1..PROBES.len() {
             arms.push((ShaderFiles::with_scene_of(plain, &dir.join(arm.to_string()))?, None));
         }
         self.time_parts();
-        self.probe = Some(Probe { before, view: None, arms, runs: Vec::new() });
+        self.probe = Some(Probe { length, before, view: None, arms, runs: Vec::new() });
         Ok(())
     }
 
@@ -1208,11 +1221,11 @@ impl<D: Device> Renderer<D> {
             return self.draw(snapshot);
         }
         let view = probe.view.get_or_insert_with(|| snapshot.clone());
-        if probe.runs.last().is_none_or(|(_, times)| times.len() >= PROBE_RUN) {
+        if probe.runs.last().is_none_or(|(_, times)| times.len() >= probe.length) {
             if probe.runs.len() >= PROBE_RUNS {
                 return self.draw(view);
             }
-            probe.runs.push((probe.runs.len() % PROBES.len(), Vec::with_capacity(PROBE_RUN)));
+            probe.runs.push((probe_arm(probe.runs.len()), Vec::new()));
         }
         let Some((arm, times)) = probe.runs.last_mut() else { return self.draw(view) };
         let drawn = match arm.checked_sub(1).and_then(|other| probe.arms.get_mut(other)) {

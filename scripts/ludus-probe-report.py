@@ -11,7 +11,9 @@ run stays within 3%; what comes before is left out of every run. One
 disturbed frame moves no figure. An arm's figure is the median of its runs' medians, with
 the least and the greatest of them; what a part costs is the whole stage's
 figure less its arm's, and is no more certain than those spreads.
-Refuses fewer than three whole runs of any arm.
+Every other round of the eight arms goes backwards, so a machine that
+warms through the play adds alike to all of them; only whole pairs of
+rounds are read, and fewer than four rounds are refused.
 """
 import re
 import statistics
@@ -35,18 +37,23 @@ def main():
             found = re.search(r"probe-run (\d+) ([a-z-]+)((?: \d+)*)\s*$", line)
             if found:
                 times = [int(t) for t in found[3].split()]
-                if found[2] not in ARMS or int(found[1]) != len(runs):
+                at = len(runs) % 16
+                if int(found[1]) != len(runs) or found[2] != ARMS[min(at, 15 - at)]:
                     sys.exit(f"not a probe's run in its order: {line[:120].strip()}")
                 runs.append((found[2], times))
-    whole = [(arm, times) for arm, times in runs if len(times) == RUN]
-    for arm in ARMS:
-        count = sum(a == arm for a, _ in whole)
-        if count < 3:
-            sys.exit(f"{arm}: {count} whole runs, and three are the least")
+    if runs and len(runs[-1][1]) < RUN:
+        runs.pop()  # the play ended in it
+    if any(len(times) != RUN for _, times in runs):
+        sys.exit("a run is not whole")
+    whole = runs[:len(runs) // 16 * 16]
+    if len(whole) < 32:
+        sys.exit(f"{len(runs)} whole runs are {len(whole) // 8} rounds in pairs, and four are the least")
     skip = settled([times for _, times in whole])
     print(f"{len(whole)} whole runs of {RUN} frames; settled after {skip} frames, left out of each")
     if skip > RUN // 2:
         sys.exit("the runs never settle: these are not figures")
+    first = [statistics.median(t[skip:]) / 1000 for a, t in whole if a == "whole"]
+    print("the whole stage, round by round: " + " ".join(f"{ms:.2f}" for ms in first))
     of = {arm: [statistics.median(t[skip:]) for a, t in whole if a == arm] for arm in ARMS}
     base = statistics.median(of["whole"])
     for arm in ARMS:

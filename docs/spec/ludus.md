@@ -3170,7 +3170,7 @@ picture as it was, which the reference tests hold it to.
 - **A probe, to find where the time goes.** The iGPU has no profiler:
   a boot can time a pass and nothing finer (the driver side's word).
   So a renderer told to probe (`Renderer::probe`, `PROBES`) draws runs
-  of twenty frames, each run with the next of eight sets of fragment
+  of twenty frames, each run with one of eight sets of fragment
   stages, and keeps every scene pass's time: the whole stage; without
   the sun's shadow maps; without the lights; without the spots' shadow
   maps; with plain diffuse in place of a finish's formula; without a
@@ -3191,8 +3191,14 @@ picture as it was, which the reference tests hold it to.
   - *Settling is measured.* The worker prints all twenty times of every
     run (`probe-run N ARM us ...`), and `scripts/ludus-probe-report.py`
     finds from which frame on a run is typically within 3% of its
-    settled time, leaves out what comes before, and refuses fewer than
-    three whole runs of any arm.
+    settled time, and leaves out what comes before.
+  - *No arm is favoured by when it runs.* Every other round of the
+    eight goes backwards (`probe_arm`), so a machine that warms through
+    the play adds alike to all; the report reads whole pairs of rounds
+    only, refuses fewer than four rounds, and prints the whole stage's
+    time round by round.
+  - *What it does not time.* A still scene uploads nothing after its
+    first frame; the figures are the scene pass's alone.
   - *Only a gate's switch starts it.* `LUDUS_SCENE_PROBE=1` (with the
     big play and `LUDUS_READBACK_COMPARE=2`) puts the stages and the
     big play's extent, as `scene-probe`, in the worker's bundle, and
@@ -3203,7 +3209,7 @@ picture as it was, which the reference tests hold it to.
   - The test
     `a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does`
     holds the whole arm's frames to the usual frame bit for bit, before
-    and after every other arm, each other arm to changing at least 500
+    and after every other arm (two rounds, there and back), each other arm to changing at least 500
     pixels of a scene that has that part, and the view to standing
     still while the scene it is given moves.
 - `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
