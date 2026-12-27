@@ -802,7 +802,8 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
   account (what does not stay there is reported as not shown), then across.
   Controls: `turns_test` 0x20, 0x40 and 0x80.
 - `turnce`: the constant engine from a client: A's words in its RAM stay for A
-  and read zero for B; counters left unlike, and an endless wait, cost only A.
+  and read zero for B; counters left unlike, and an endless wait, cost only A,
+  an engine left waiting after A's job landed (`turnce-spin`) too.
   Control: `turns_test` 0x100.
 - `turnring` (item 1, inject 8), `turnfree` (1b), `turnabab` (4), and
   `turnlost`, which is `ringfail` for one owner's two clients. `ringfail`'s

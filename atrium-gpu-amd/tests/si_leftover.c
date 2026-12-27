@@ -4855,6 +4855,91 @@ ce_same(const uint32_t *w, uint32_t v)
 }
 
 /*
+ * A's constant engine IB waits for good after A's own job has landed; then B,
+ * another account, draws until the ring has gone round more than once. Either
+ * nothing sticks, or one GPU reset is charged to A and one of B's draws at most
+ * is lost with it; B's last ten are exact whatever happened. The last case of
+ * turnce, since it may leave the engine stuck.
+ */
+#define CE_SPIN_DRAWS	100
+static void
+ce_spin(void)
+{
+	uint32_t ib[8], ce[8];
+	struct g_pm4 p = { ib, 0, 8 }, q = { ce, 0, 8 };
+	int i, r, ja = -1, exact = 0, bad = 0, first = -1, tail = 0, ok;
+	long r0, r1, c0, c1, h0, h1, uid;
+	const uint32_t acct = UID_T + 138;
+	struct g_seen ref, n;
+	struct gx a, b;
+	uint32_t mark;
+	uint64_t to;
+
+	cl_none(&b.c);
+	if ((r = tg_open(&a, acct)) == 0)
+		r = tg_open(&b, acct + 1);
+	if (r == 0 && (r = tg_ref(&b, 0x1e780000u, &ref)) == 0)
+		r = tg_blank(&a);
+	r0 = dev_sysctl("gpu_resets");
+	c0 = dev_sysctl("reset_charges");
+	h0 = dev_sysctl("switch_hangs");
+	for (i = 0; i < 2; i++) {
+		g_put(&q, G_PKT3(0x84u, 1));	/* INCREMENT_CE_COUNTER */
+		g_put(&q, 1);
+	}
+	g_put(&q, G_PKT3(0x88u, 1));		/* WAIT_ON_DE_COUNTER_DIFF */
+	g_put(&q, 1);				/* the DE never counts */
+	while (q.n % 8 != 0)
+		g_put(&q, 0xffff1000u);
+	if (r == 0 && bo_xfer(a.c.dev, a.gcode, ce, q.n * 4, G_CODE - 256,
+	    1) != 0)
+		r = errno;
+	if (r == 0) {
+		to = a.gcode_va + G_CODE - 256;
+		g_put(&p, G_PKT3(0x33u, 3));	/* INDIRECT_BUFFER_CONST */
+		g_put(&p, (uint32_t)to);
+		g_put(&p, (uint32_t)(to >> 32) & 0xffff);
+		g_put(&p, q.n);
+		while (p.n % 8 != 0)
+			g_put(&p, 0xffff1000u);
+		if ((r = gx_ib(&a, ib, p.n)) == 0)
+			ja = cl_wait(&a.c, 15000);
+	}
+	for (i = 0; i < CE_SPIN_DRAWS && r == 0; i++) {
+		mark = 0x1e780000u | (uint32_t)(i + 1) << 5;
+		if (tg_blank(&b) == 0 && gx_draw(&b, 'q', mark) == 0 &&
+		    tg_seen(&b, mark, &n) == 0 && tg_exact(&n, &ref)) {
+			exact++;
+			tail++;
+			continue;
+		}
+		if (bad++ == 0)
+			first = i;
+		tail = 0;
+		usleep(500000);			/* the reset, if one is owed */
+		if (bad > 5)
+			break;
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	h1 = dev_sysctl("switch_hangs");
+	uid = dev_sysctl("charge_uid");
+	tg_close(&a);
+	tg_close(&b);
+	printf("RESULT: turnce spin: error %d, A's job %d; then %d of %d of B's "
+	    "draws exact, %d not (the first: %d), the last %d in a row; gpu_resets "
+	    "+%ld, reset_charges +%ld (uid %ld, A is %u), switch_hangs +%ld\n",
+	    r, ja, exact, CE_SPIN_DRAWS, bad, first, tail, r1 - r0, c1 - c0,
+	    uid, acct, h1 - h0);
+	ok = r == 0 && (ja == 0 || ja == EIO) && r0 >= 0 && c0 >= 0 &&
+	    r1 - r0 <= 1 && c1 - c0 == r1 - r0 &&
+	    (r1 == r0 || uid == (long)acct) && bad <= r1 - r0 && tail >= 10;
+	check(ok, "turnce: an engine that waits for good costs only its client",
+	    NULL);
+	gate("turnce-spin", ok);
+}
+
+/*
  * The constant engine from a client, an account a case, each with another
  * account after. "ram": A writes the engine's RAM and dumps it (turnce-ran);
  * its next job, a dump alone, still finds it (turnce-stays); B's dump, before
@@ -4956,6 +5041,7 @@ turn_ce(void)
 	check(clear, "turnce: B finds the engine's RAM at zero", NULL);
 	gate("turnce-clear", clear);
 	gate("turnce-left", left);		/* the control's */
+	ce_spin();
 }
 
 /*
