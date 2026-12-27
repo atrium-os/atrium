@@ -438,7 +438,15 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   IH reports a UTCL2 fault for its VMID, or whose oldest work is older
   than 4 s: the queue is reset alone (5b), its work fails with `EIO`, and
   it refuses more. Closing a queue stops it; what landed is signalled, the
-  rest is cancelled (`ECANCELED`).
+  rest is cancelled (`ECANCELED`). A stopped queue answers from what the stop
+  recorded (`rdna2_hq_end`): its dead ranges and the last fence that landed
+  before any wave kill. Killing waves can let the CP run on to the killed
+  work's fence, which must not read as done; and with
+  `gfx_share` (off by default) the last graphics client's stop frees the
+  shared ring, so its fence can't be read after.
+  A KASSERT holds that: a graphics queue notes the ring's generation when it
+  joins (`gq_gen`, moved on when a ring is freed), and it is checked before
+  any read through the ring.
 - **Syncobjs** (`fe/syncobj.rs`): RDNA4's timeline syncobj (blocking wait
   and kqueue) without its MES spin and display watcher.
 - `QUERY_CAPS` reports ABI 2.3, a system heap, one compute family, bind

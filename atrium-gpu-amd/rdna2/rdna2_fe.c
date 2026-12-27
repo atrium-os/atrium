@@ -716,6 +716,7 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 	else {
 		sc->gq_users++;
 		q->ring = sc->gq_ring;
+		q->ring_gen = sc->gq_gen;
 		q->gfx = true;
 		q->live = true;
 		q->seq = q->ring->seq;	/* nothing of its own yet: done */
@@ -746,7 +747,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = q->ring, *gone = NULL;
-	uint32_t seq;
+	uint32_t seq, fence = 0;
+	bool killed = false;
 
 	mtx_lock(&sc->hq_mtx);
 	if (!q->live) {
@@ -756,6 +758,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	seq = q->seq;
 	mtx_unlock(&sc->hq_mtx);
 	if (r->live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
+		fence = rdna2_hq_landed(r);	/* before the kill */
+		killed = true;
 		rdna2_hq_kill_vmid(sc, q->vmid);
 		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
 			device_printf(sc->dev, "fe: VMID %u closed with work "
@@ -766,9 +770,14 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	mtx_lock(&sc->hq_mtx);
 	q->live = false;
+	/* The last client's stop frees the ring: q answers for itself now. */
+	KASSERT(q->ring_gen == sc->gq_gen, ("rdna2: stop: the shared ring was "
+	    "freed under a live client (%u, now %u)", q->ring_gen, sc->gq_gen));
+	rdna2_hq_end(q, r, killed ? fence : rdna2_hq_landed(r));
 	if (--sc->gq_users == 0) {
 		gone = r;
 		sc->gq_ring = NULL;
+		sc->gq_gen++;		/* the ring is freed below */
 		sc->gq_making = true;	/* a new client waits for the stop */
 	}
 	mtx_unlock(&sc->hq_mtx);
@@ -1151,26 +1160,37 @@ fe_q_reset(struct rdna2_softc *sc, void *q)
 	return (rdna2_hq_reset(sc, q));
 }
 
-/* The queue a fence, rptr or report is read from: a virtual queue's ring. */
+/*
+ * The queue a fence, rptr or report is read from: a virtual queue's ring,
+ * until it is stopped (the ring may be freed then).
+ */
 static struct rdna2_hq *
-fe_q_hw(void *q)
+fe_q_hw(struct rdna2_softc *sc, void *q)
 {
 	struct rdna2_hq *h = q;
 
-	return (h->ring != NULL ? h->ring : h);
+	if (h->ring == NULL || h->ended)
+		return (h);
+	/*
+	 * gq_gen without hq_mtx: it moves only when the last client leaves
+	 * the ring, and h, not stopped, is still a client.
+	 */
+	KASSERT(h->ring_gen == sc->gq_gen, ("rdna2: a graphics queue reads a "
+	    "shared ring that was freed (%u, now %u)", h->ring_gen, sc->gq_gen));
+	return (h->ring);
 }
 
 /* Did the CP stop moving on this queue? (rptr report, dwords) */
 uint32_t
-rdna2_fe_q_rptr(void *q)
+rdna2_fe_q_rptr(struct rdna2_softc *sc, void *q)
 {
-	return (rdna2_hq_rptr(fe_q_hw(q)));
+	return (rdna2_hq_rptr(fe_q_hw(sc, q)));
 }
 
 static void
 fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 {
-	rdna2_hq_report(sc, fe_q_hw(q), why);
+	rdna2_hq_report(sc, fe_q_hw(sc, q), why);
 }
 
 /*
@@ -1699,9 +1719,9 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	if (rdna2_hq_dead(sc, fe_q_hw(q), seq))
+	if (rdna2_hq_dead(sc, fe_q_hw(sc, q), seq))
 		return (RDNA2_FE_CQ_DEAD);
-	return (rdna2_hq_done(fe_q_hw(q), seq) ? RDNA2_FE_CQ_DONE :
+	return (rdna2_hq_done(fe_q_hw(sc, q), seq) ? RDNA2_FE_CQ_DONE :
 	    RDNA2_FE_CQ_PENDING);
 }
 

@@ -149,6 +149,7 @@ struct rdna2_softc {
 	 * (gq_users); gq_making while it is made. hq_mtx.
 	 */
 	bool			gq_share;
+	u_int			gq_gen;	/* shared rings given up so far; hq_mtx */
 	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
@@ -486,6 +487,7 @@ struct rdna2_hq {
 	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
 	 */
 	struct rdna2_hq	*ring;
+	u_int		ring_gen;	/* sc->gq_gen when it joined the ring */
 	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
 	uint64_t	owner;
 	bool		held;
@@ -493,7 +495,18 @@ struct rdna2_hq {
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;
 	uint32_t	dead_lo, dead_hi;
+	/*
+	 * Stopped: the last fence that landed by itself. The queue's state is
+	 * read from here and its own dead range, not from the hardware queue:
+	 * a wave kill at the stop can push the fence past work that never
+	 * finished, and the shared ring may be gone. hq_mtx.
+	 */
+	bool		ended;
+	uint32_t	end_fence;
 };
+uint32_t rdna2_hq_landed(const struct rdna2_hq *q);
+void	rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw,
+	    uint32_t fence);
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
 void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);

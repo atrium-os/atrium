@@ -59,6 +59,8 @@ hq_gart(const struct rdna2_hq *q, u_int page)
 static volatile uint32_t *
 hq_wb(const struct rdna2_hq *q)
 {
+	KASSERT(q->page[HQ_WB] != NULL, ("rdna2: a queue's fence page read "
+	    "after its pages were given back"));
 	return (q->page[HQ_WB]);
 }
 
@@ -704,7 +706,34 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 bool
 rdna2_hq_done(struct rdna2_hq *q, uint32_t seq)
 {
-	return ((int32_t)(hq_wb(q)[WB_FENCE / 4] - seq) >= 0);
+	return ((int32_t)(rdna2_hq_landed(q) - seq) >= 0);
+}
+
+/*
+ * The hardware queue's fence, or a stopped queue's last. An atomic load:
+ * the GPU writes the word.
+ */
+uint32_t
+rdna2_hq_landed(const struct rdna2_hq *q)
+{
+	if (q->ended)
+		return (q->end_fence);
+	return (atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]));
+}
+
+/*
+ * `q` ran on `hw` (itself, or the shared graphics ring) and is stopped:
+ * work up to `fence` landed, the rest did not, whatever hw's fence says
+ * from now on. hq_mtx held.
+ */
+void
+rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw, uint32_t fence)
+{
+	q->dead = hw->dead;
+	q->dead_lo = hw->dead_lo;
+	q->dead_hi = hw->dead_hi;
+	q->end_fence = fence;
+	q->ended = true;
 }
 
 /*
@@ -804,6 +833,8 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 void
 rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	uint32_t fence = 0;
+	bool killed = false;
 	int err = 0;
 
 	if (!q->live) {
@@ -818,6 +849,8 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_lock(&sc->hq_mtx);
 	if (q->gfx) {
 		if ((err = gq_unmap(sc, q, 0)) != 0) {
+			fence = rdna2_hq_landed(q);	/* before the kill */
+			killed = true;
 			sq_kill_vmid(sc, q->vmid);
 			err = gq_unmap(sc, q, 1);
 		}
@@ -827,6 +860,8 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
+		fence = rdna2_hq_landed(q);	/* before the kill */
+		killed = true;
 		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
 		sq_kill_vmid(sc, q->vmid);
@@ -850,6 +885,7 @@ out:
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
 	q->live = false;
+	rdna2_hq_end(q, q, killed ? fence : rdna2_hq_landed(q));
 	mtx_unlock(&sc->hq_mtx);
 }
 
