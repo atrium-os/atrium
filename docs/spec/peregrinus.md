@@ -786,6 +786,11 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   over time, not at an instant, and it counts resident memory only (not swap). A hard
   limit would be `vmemoryuse`, which the engine's large address-space reservations rule
   out today. Background apps' limits have the same property.
+  Measured under KVM on 2026-12-27 (girivs-ubuntu, 4 vCPU): the same program touched all
+  1024 MiB and exited normally in 7 of 7 runs of about 0.17 s; the limit only ends a program
+  that stays over it for about a second. A `swapuse:deny` rule added by hand denied the
+  allocation at once and the Windows program saw an ordinary out-of-memory error. The row
+  in docs/HANDOFF.md has the numbers and the open choice.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:

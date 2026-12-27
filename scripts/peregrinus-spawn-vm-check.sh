@@ -128,6 +128,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
       cp app-\$name.insula web/gate.invalid/
   done < apps.txt
   ./opifex catalog head site --key k/catalog
+  mkdir -p /etc/atrium/publishers
   openssl ec -in k/platform -pubout -out /etc/atrium/publishers/peregrinus-gate.pem 2>/dev/null
   pkill -x opifexd || true; sleep 1
   rm -rf /var/lib/atrium/apps/org.atrium.peregrinus.sp[0-9]*
