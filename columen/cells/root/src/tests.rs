@@ -216,9 +216,11 @@ fn takes(image: &Image<'_>, slot_bits: u8, memory_bits: u8) -> Result<u64, Error
     let mut block = 0;
     root.make_cell(MANAGER, memory_bits, slot_bits, |root, new| {
         block = new.memory.blocks().next().unwrap().0.slot().raw();
-        let (k, exec) = (root.k, root.own.exec);
-        new.images(&k, exec, &mut root.grants, &mut Nowhere(&books), &plan)?;
-        new.beside(root, &plan)
+        let (k, page, program) = (root.k, root.own.trap_page, plan.program());
+        let mut ledger = root.ledger(MANAGER);
+        new.images(&k, &mut ledger, &mut Nowhere(&books), &program)?;
+        let ready = new.beside(&k, &mut ledger, page, &program)?;
+        Ok((ready, plan.time))
     })?;
     let memory = books.memory.borrow()[&block];
     Ok(memory.mark + memory.headers)

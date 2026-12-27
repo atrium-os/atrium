@@ -160,6 +160,15 @@ still starts by itself is these two.
 2. The hash, and the loader's logic as a library with its model test and the damaged files.
 3. Its program, its start by the root task, the boot checks.
 
+## 8a. Step 1 as built
+
+2026-12-27. `Making` is in `columen/cells/place` (`making.rs`), with no unsafe code and no
+notion of a ledger, of time or of the root task. What differs between builders is the trait
+`Shares`: a capability to a frame for this cell, and a ticket. The root task's is a view of
+its ledger (`starting::Ledger`); the loader's will put both in the cell's parts. The thread
+gets a `SchedContext` that somebody configured, as §3 wants it. The root task does what it did:
+the same tests, and smoke 98 of 98.
+
 ## 9. The review of this note
 
 Nothing of the design falls. What changed by it:

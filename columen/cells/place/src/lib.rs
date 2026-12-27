@@ -8,6 +8,8 @@
 //! first, and nothing here is written that may be run.
 #![no_std]
 
+pub mod making;
+
 use columen_abi::{Access, Error as Status, PAGE_SIZE};
 use columen_rt::cap::{Cap, Frame, Kernel, Ticket};
 use columen_rt::memory::{frame_bits, Space, Untypeds, BUSY_TRIES};

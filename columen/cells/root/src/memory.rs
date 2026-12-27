@@ -150,7 +150,7 @@ impl<G: Gate> Root<'_, G> {
                 // and the blocks: one less than the next slot.
                 given: given.get(..count.saturating_sub(1)).ok_or(Error::NoSlot)?,
             };
-            new.program(root, &plan)
+            root.fill(new, &plan)
         })?;
 
         let soon = || {

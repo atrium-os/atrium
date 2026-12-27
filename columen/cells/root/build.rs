@@ -8,7 +8,7 @@ use std::path::Path;
 use std::{env, fs};
 
 /// Where a cell's program may lie: from where it is linked up to the
-/// pages the root task puts beside it (`starting::STACK`).
+/// pages the root task puts beside it (`columen_place::making::STACK`).
 const LOW: u64 = 0x20_0000;
 const HIGH: u64 = 0x4000_0000;
 

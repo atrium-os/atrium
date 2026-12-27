@@ -777,7 +777,7 @@ fn taken_from<G: Gate>(
             time: Time::Own(1 << 20, 1 << 21),
             given: &[(Given::Account, OWN, account)],
         };
-        new.program(root, &plan)
+        root.fill(new, &plan)
     });
     said.done("cell-with-an-account", made);
     let heard = root.next(None, soon());
