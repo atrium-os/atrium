@@ -66,6 +66,26 @@ const FLAG_LOOKS: u32 = 4;
 /// surface sends of itself (3×f32) and that light's texture (u32 or
 /// NONE). A reader from before finishes refuses the flag.
 const FLAG_FINISHES: u32 = 8;
+/// After the finishes: `u32 alphas`, then for each finish that is not
+/// all there and opaque its `u32 material`, its alpha (f32, 0..=1), how
+/// the alpha is read (u32: 1 cut-out, 2 blended, 0 opaque) and the
+/// cut-out's cutoff (f32, 0..=1). Each names a material with a finish,
+/// once. A reader from before alpha refuses the flag.
+const FLAG_ALPHAS: u32 = 16;
+/// After the alphas: `u32 lights` (1 to `fresco_3d::MAX_LIGHTS`), then
+/// each light's position 3×f32, power 3×f32 in watts, range f32, u32
+/// spot (0 or 1), the way a spot points 3×f32 at length one and its
+/// cone's two angles 2×f32, and u32 shadow (1 for a spot that casts
+/// shadows, at most `fresco_3d::MAX_SHADOWED` of them):
+/// `fresco_3d::LightParams`, held to its
+/// limits and, as every number of an index, to [`MAX_NUMBER`]. A reader
+/// from before lights refuses the flag.
+const FLAG_LIGHTS: u32 = 32;
+/// No number of an index is further from zero: a light's power in a file
+/// is at most this many watts.
+pub const MAX_NUMBER: f32 = 1e6;
+/// The bytes of one light.
+const LIGHT_BYTES: usize = 56;
 /// As `fresco_3d::MAX_NORMAL_SCALE`: the most a normal texture is scaled
 /// by, either way.
 pub const MAX_NORMAL_SCALE: f32 = 16.0;
@@ -141,6 +161,30 @@ pub struct Finish {
     pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<u32>,
+    /// How much of the surface is there, 0..=1, times the alpha of the
+    /// material's texture; read as `alpha` says.
+    pub opacity: f32,
+    pub alpha: Alpha,
+}
+
+/// How a finish's alpha is read (`fresco_3d::ALPHA_OPAQUE` and its
+/// fellows).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Alpha {
+    /// Not at all: the surface is all there.
+    Opaque,
+    /// The surface is there where its alpha reaches this cutoff, 0..=1.
+    Cut(f32),
+    /// The surface's colour joins what is behind it by its alpha.
+    Blended,
+}
+
+impl Finish {
+    /// Whether the finish says anything of alpha: one that is all there
+    /// and opaque is written without.
+    fn has_alpha(&self) -> bool {
+        (self.opacity, self.alpha) != (1.0, Alpha::Opaque)
+    }
 }
 
 /// One joint of a skin.
@@ -210,6 +254,8 @@ pub struct Index {
     /// The materials with a finish; the others are plain scattering
     /// surfaces.
     pub finishes: Vec<Finish>,
+    /// The scene's point lights and spots.
+    pub lights: Vec<fresco_3d::LightParams>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -229,7 +275,7 @@ impl<'a> Reader<'a> {
     /// A finite number no larger than a million either way.
     fn f32(&mut self) -> Result<f32, &'static str> {
         let value = f32::from_bits(self.u32()?);
-        if value.is_finite() && value.abs() <= 1e6 {
+        if value.is_finite() && value.abs() <= MAX_NUMBER {
             Ok(value)
         } else {
             Err("index holds a number out of range")
@@ -279,7 +325,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES | FLAG_ALPHAS | FLAG_LIGHTS) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -329,6 +375,7 @@ impl Index {
             models: Vec::new(),
             looks: Vec::new(),
             finishes: Vec::new(),
+            lights: Vec::new(),
         };
         for _ in 0..geometries {
             out.geometries.push(r.hash()?);
@@ -489,6 +536,8 @@ impl Index {
                     occlusion_strength: r.f32()?,
                     emissive: r.floats()?,
                     emissive_texture: textured(&mut r)?,
+                    opacity: 1.0,
+                    alpha: Alpha::Opaque,
                 };
                 if finish.material >= materials
                     || out.finishes.iter().any(|f| f.material == finish.material)
@@ -503,6 +552,61 @@ impl Index {
                     return Err("a finish is out of range");
                 }
                 out.finishes.push(finish);
+            }
+        }
+        if flags & FLAG_ALPHAS != 0 {
+            let alphas = r.u32()?;
+            if alphas == 0 || alphas as usize > out.finishes.len() {
+                return Err("index holds alphas for finishes it lacks");
+            }
+            let mut named = Vec::new();
+            for _ in 0..alphas {
+                let (material, opacity, mode, cutoff) = (r.u32()?, r.f32()?, r.u32()?, r.f32()?);
+                let Some(finish) = out.finishes.iter_mut().find(|f| f.material == material) else {
+                    return Err("an alpha names a material with no finish");
+                };
+                if named.contains(&material) {
+                    return Err("an alpha names a material with no finish");
+                }
+                named.push(material);
+                if !colour(&[opacity, cutoff, 0.0]) {
+                    return Err("a finish is out of range");
+                }
+                finish.opacity = opacity;
+                finish.alpha = match mode {
+                    0 => Alpha::Opaque,
+                    1 => Alpha::Cut(cutoff),
+                    2 => Alpha::Blended,
+                    _ => return Err("a finish is out of range"),
+                };
+                if (finish.opacity, finish.alpha) == (1.0, Alpha::Opaque) {
+                    return Err("an alpha that says nothing");
+                }
+            }
+        }
+        if flags & FLAG_LIGHTS != 0 {
+            let lights = r.u32()? as usize;
+            if lights == 0 || lights > fresco_3d::MAX_LIGHTS || lights.saturating_mul(LIGHT_BYTES) > r.0.len() {
+                return Err("index holds more lights than a scene, or none under their flag");
+            }
+            for _ in 0..lights {
+                let light = fresco_3d::LightParams {
+                    position: r.floats()?,
+                    power: r.floats()?,
+                    range: r.f32()?,
+                    spot: r.u32()?,
+                    direction: r.floats()?,
+                    cone: r.floats()?,
+                    shadow: r.u32()?,
+                };
+                // A spot's direction is held at length one, as the sun's.
+                if !light.valid() || (light.spot == 1 && !unit(&light.direction)) {
+                    return Err("a light is out of range");
+                }
+                if light.shadow == 1 && out.lights.iter().filter(|held| held.shadow == 1).count() >= fresco_3d::MAX_SHADOWED {
+                    return Err("index holds more spots that cast shadows than a scene");
+                }
+                out.lights.push(light);
             }
         }
         if !r.0.is_empty() {
@@ -532,7 +636,9 @@ impl Index {
         let flags = if self.camera.is_some() { FLAG_CAMERA } else { 0 }
             | if self.sun.is_some() { FLAG_SUN } else { 0 }
             | if self.looks.is_empty() { 0 } else { FLAG_LOOKS }
-            | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES };
+            | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES }
+            | if self.finishes.iter().any(Finish::has_alpha) { FLAG_ALPHAS } else { 0 }
+            | if self.lights.is_empty() { 0 } else { FLAG_LIGHTS };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -633,6 +739,33 @@ impl Index {
                 out.extend_from_slice(&finish.emissive_texture.unwrap_or(NONE).to_le_bytes());
             }
         }
+        let alphas = self.finishes.iter().filter(|finish| finish.has_alpha()).count();
+        if alphas != 0 {
+            out.extend_from_slice(&count(alphas)?.to_le_bytes());
+            for finish in self.finishes.iter().filter(|finish| finish.has_alpha()) {
+                let (mode, cutoff) = match finish.alpha {
+                    Alpha::Opaque => (0u32, 0.0),
+                    Alpha::Cut(cutoff) => (1, cutoff),
+                    Alpha::Blended => (2, 0.0),
+                };
+                out.extend_from_slice(&finish.material.to_le_bytes());
+                floats(&mut out, &[finish.opacity]);
+                out.extend_from_slice(&mode.to_le_bytes());
+                floats(&mut out, &[cutoff]);
+            }
+        }
+        if !self.lights.is_empty() {
+            out.extend_from_slice(&count(self.lights.len())?.to_le_bytes());
+            for light in &self.lights {
+                floats(&mut out, &light.position);
+                floats(&mut out, &light.power);
+                floats(&mut out, &[light.range]);
+                out.extend_from_slice(&light.spot.to_le_bytes());
+                floats(&mut out, &light.direction);
+                floats(&mut out, &light.cone);
+                out.extend_from_slice(&light.shadow.to_le_bytes());
+            }
+        }
         Self::decode(&out)?;
         Ok(out)
     }
@@ -662,6 +795,7 @@ mod tests {
             clips: Vec::new(),
             looks: Vec::new(),
             finishes: Vec::new(),
+            lights: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -819,6 +953,8 @@ mod tests {
             occlusion_strength: 0.75,
             emissive: [2.0, 0.5, 0.0],
             emissive_texture: Some(0),
+            opacity: 1.0,
+            alpha: Alpha::Opaque,
         };
         let look = Look { material: 1, stage: [7; 32], own: [0.0; 16] };
         let mut index = sample();
@@ -829,6 +965,53 @@ mod tests {
         assert_eq!(Index::decode(&bytes).unwrap(), index);
         // The finish is all that was added, at the end, under its flag.
         assert_eq!(bytes.len(), plain.len() + 4 + 48);
+        // Its alpha, where it says anything of it, is sixteen bytes more
+        // under a flag of its own, and comes back as written.
+        for (opacity, alpha) in [(0.5, Alpha::Blended), (1.0, Alpha::Cut(0.25)), (0.75, Alpha::Opaque)] {
+            let mut sheer = index.clone();
+            sheer.finishes[0].opacity = opacity;
+            sheer.finishes[0].alpha = alpha;
+            let with = sheer.encode().unwrap();
+            assert_eq!(with.len(), bytes.len() + 4 + 16);
+            assert_eq!(Index::decode(&with).unwrap(), sheer);
+            for len in bytes.len()..with.len() {
+                assert!(Index::decode(&with[..len]).is_err(), "{len} bytes of an alpha were read");
+            }
+        }
+        let alpha_refused = |change: &dyn Fn(&mut Index)| {
+            let mut other = index.clone();
+            other.finishes[0].opacity = 0.5;
+            other.finishes[0].alpha = Alpha::Cut(0.5);
+            change(&mut other);
+            other.encode().unwrap_err()
+        };
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = 1.5), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = f32::NAN), "index holds a number out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(-0.5)), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(1.5)), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = -0.0001), "a finish is out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].alpha = Alpha::Cut(f32::NAN)), "index holds a number out of range");
+        assert_eq!(alpha_refused(&|i| i.finishes[0].opacity = f32::INFINITY), "index holds a number out of range");
+        // The same of bytes no writer of ours made: the alpha's four
+        // numbers are the index's last sixteen bytes.
+        let good = {
+            let mut sheer = index.clone();
+            sheer.finishes[0].opacity = 0.5;
+            sheer.finishes[0].alpha = Alpha::Cut(0.5);
+            sheer.encode().unwrap()
+        };
+        let patched = |at: usize, word: [u8; 4]| {
+            let mut bytes = good.clone();
+            let from = bytes.len() - 16 + at;
+            bytes[from..from + 4].copy_from_slice(&word);
+            Index::decode(&bytes).unwrap_err()
+        };
+        assert_eq!(patched(4, 2.0f32.to_le_bytes()), "a finish is out of range");
+        assert_eq!(patched(4, f32::NAN.to_le_bytes()), "index holds a number out of range");
+        assert_eq!(patched(12, (-1.0f32).to_le_bytes()), "a finish is out of range");
+        assert_eq!(patched(12, f32::INFINITY.to_le_bytes()), "index holds a number out of range");
+        assert_eq!(patched(8, 3u32.to_le_bytes()), "a finish is out of range");
+        assert_eq!(patched(0, 99u32.to_le_bytes()), "an alpha names a material with no finish");
         for len in plain.len()..bytes.len() {
             assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
         }
@@ -869,6 +1052,98 @@ mod tests {
             }),
             "index holds finishes for materials it lacks"
         );
+    }
+
+    #[test]
+    fn an_indexs_lights_read_back_as_written_and_none_out_of_range_is_taken() {
+        use fresco_3d::LightParams;
+        let point = LightParams {
+            position: [1.0, 2.0, 3.0],
+            power: [40.0, 30.0, 20.0],
+            range: 8.0,
+            spot: 0,
+            direction: [0.0; 3],
+            cone: [0.0; 2],
+            shadow: 0,
+        };
+        let spot = LightParams { spot: 1, direction: [0.0, -1.0, 0.0], cone: [0.2, 0.5], ..point.clone() };
+        let plain = sample().encode().unwrap();
+        let mut index = sample();
+        index.lights = vec![point.clone(), spot.clone()];
+        let bytes = index.encode().unwrap();
+        assert_eq!(bytes.len(), plain.len() + 4 + 2 * LIGHT_BYTES);
+        assert_eq!(Index::decode(&bytes).unwrap(), index);
+
+        // Each number of the second light, changed in the file itself.
+        let second = plain.len() + 4 + LIGHT_BYTES;
+        let patched = |at: usize, value: [u8; 4]| {
+            let mut bytes = bytes.clone();
+            bytes[second + at..second + at + 4].copy_from_slice(&value);
+            Index::decode(&bytes).unwrap_err()
+        };
+        const RANGE: &str = "a light is out of range";
+        const NUMBER: &str = "index holds a number out of range";
+        assert_eq!(patched(0, 2e6f32.to_le_bytes()), NUMBER);
+        assert_eq!(patched(12, (-1.0f32).to_le_bytes()), RANGE);
+        assert_eq!(patched(16, 2e9f32.to_le_bytes()), NUMBER);
+        assert_eq!(patched(24, 0.0f32.to_le_bytes()), RANGE);
+        assert_eq!(patched(24, 2e4f32.to_le_bytes()), RANGE);
+        assert_eq!(patched(28, 2u32.to_le_bytes()), RANGE);
+        // A spot's direction is at length one in a file; a point light has none.
+        assert_eq!(patched(36, (-2.0f32).to_le_bytes()), RANGE);
+        assert_eq!(patched(28, 0u32.to_le_bytes()), RANGE);
+        assert_eq!(patched(44, 0.6f32.to_le_bytes()), RANGE);
+        assert_eq!(patched(48, 1.6f32.to_le_bytes()), RANGE);
+        assert_eq!(patched(48, 0.0f32.to_le_bytes()), RANGE);
+        // Only 0 and 1 say whether it casts shadows, and a spot that
+        // does is no wider than its map.
+        assert_eq!(patched(52, 2u32.to_le_bytes()), RANGE);
+        let mut wide = bytes.clone();
+        wide[second + 44..second + 52].copy_from_slice(&[1.25f32.to_le_bytes(), 1.3f32.to_le_bytes()].concat());
+        assert_eq!(Index::decode(&wide).unwrap().lights[1].cone, [1.25, 1.3]);
+        wide[second + 52] = 1;
+        assert_eq!(Index::decode(&wide), Err(RANGE));
+        assert_eq!(patched(24, f32::NAN.to_le_bytes()), NUMBER);
+
+        // The count is held to a scene's and to the bytes that follow it.
+        let counted = |count: u32| {
+            let mut bytes = bytes.clone();
+            bytes[plain.len()..plain.len() + 4].copy_from_slice(&count.to_le_bytes());
+            Index::decode(&bytes).unwrap_err()
+        };
+        const COUNT: &str = "index holds more lights than a scene, or none under their flag";
+        assert_eq!(counted(0), COUNT);
+        assert_eq!(counted(3), COUNT);
+        assert_eq!(counted(u32::MAX), COUNT);
+        assert_eq!(counted(1), "index has bytes left over");
+        for len in plain.len()..bytes.len() {
+            assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut unflagged = bytes.clone();
+        unflagged[28] &= !32;
+        assert_eq!(Index::decode(&unflagged), Err("index has bytes left over"));
+
+        let refused = |change: &dyn Fn(&mut Index)| {
+            let mut index = sample();
+            index.lights = vec![point.clone(), spot.clone()];
+            change(&mut index);
+            index.encode().unwrap_err()
+        };
+        assert_eq!(refused(&|i| i.lights[0].range = -1.0), RANGE);
+        assert_eq!(refused(&|i| i.lights[1].direction = [0.0, -3.0, 0.0]), RANGE);
+        assert_eq!(refused(&|i| i.lights = vec![point.clone(); fresco_3d::MAX_LIGHTS + 1]), COUNT);
+        // Four spots cast shadows and no fifth; a point light none.
+        let casting = LightParams { shadow: 1, ..spot.clone() };
+        let mut four = sample();
+        four.lights = vec![casting.clone(); fresco_3d::MAX_SHADOWED];
+        four.lights.push(spot.clone());
+        assert_eq!(Index::decode(&four.encode().unwrap()).unwrap(), four);
+        four.lights.push(casting);
+        assert_eq!(four.encode(), Err("index holds more spots that cast shadows than a scene"));
+        assert_eq!(refused(&|i| i.lights[0].shadow = 1), RANGE);
+        let mut full = sample();
+        full.lights = vec![spot.clone(); fresco_3d::MAX_LIGHTS];
+        assert_eq!(Index::decode(&full.encode().unwrap()).unwrap().lights.len(), fresco_3d::MAX_LIGHTS);
     }
 
     #[test]

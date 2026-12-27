@@ -219,6 +219,54 @@ unsafe extern "sysv64" {
     fn columen_restore(area: u64, mask_low: u32, mask_high: u32) -> u64;
 }
 
+// Reading and writing a model-specific register the processor may
+// not have, or may not take that value in: the two other
+// instructions whose fault the kernel goes on from. The handler
+// knows each by its address and sends the processor on at
+// `columen_register_refused`, on the same stack, where the function
+// returns zero instead of one. A read that was refused stores
+// nothing.
+global_asm!(
+    ".pushsection .text.columen_entry, \"ax\"",
+    ".global columen_register_read",
+    ".global columen_register_read_at",
+    ".global columen_register_write",
+    ".global columen_register_write_at",
+    ".global columen_register_refused",
+    ".balign 16",
+    "columen_register_read:",
+    "mov ecx, edi",
+    "columen_register_read_at:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov [rsi], rax",
+    "mov eax, 1",
+    "ret",
+    "columen_register_write:",
+    "mov ecx, edi",
+    "mov eax, esi",
+    "mov rdx, rsi",
+    "shr rdx, 32",
+    "columen_register_write_at:",
+    "wrmsr",
+    "mov eax, 1",
+    "ret",
+    "columen_register_refused:",
+    "xor eax, eax",
+    "ret",
+    ".popsection",
+);
+
+// SAFETY: the functions are the assembly above, which keeps to these
+// signatures: the register's number in the first argument; where to
+// store what it holds, or the value to write, in the second; one or
+// zero back.
+unsafe extern "sysv64" {
+    fn columen_register_read(number: u32, into: *mut u64) -> u64;
+    fn columen_register_write(number: u32, value: u64) -> u64;
+}
+
 /// The one place the kernel may fault and go on: the address of the
 /// instruction that loads extended registers, and where to go on if
 /// the processor refuses what it was given.
@@ -288,6 +336,28 @@ impl Entered {
             asm!("mov dr6, {}", in(reg) 0xffff_0ff0u64, options(nomem, nostack, preserves_flags));
         }
         value
+    }
+
+    /// Where the two instructions are that read and write a
+    /// register the processor may refuse, the read first; both go on
+    /// at the same place.
+    #[must_use]
+    pub fn refusable(&self) -> [Restore; 2] {
+        let (read, write, failed): (u64, u64, u64);
+        // SAFETY: the addresses of three symbols this module defines
+        // are computed; nothing is read or written.
+        unsafe {
+            asm!(
+                "lea {read}, [rip + columen_register_read_at]",
+                "lea {write}, [rip + columen_register_write_at]",
+                "lea {failed}, [rip + columen_register_refused]",
+                read = out(reg) read,
+                write = out(reg) write,
+                failed = out(reg) failed,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        [Restore { at: read, failed }, Restore { at: write, failed }]
     }
 
     /// Where the instruction is that loads extended registers.
@@ -660,6 +730,39 @@ impl Core {
         // the handler turns into the function's other return.
         let loaded = unsafe { columen_restore(at, low, high) };
         loaded == 1
+    }
+
+    /// What a model-specific register holds, or `None` if the
+    /// processor refuses the read: it has no such register, or a
+    /// hypervisor does not let it be read. Only with the kernel's
+    /// interrupt table loaded and its entry telling the trap code
+    /// where the read is ([`Entered::refusable`]): without, the
+    /// refusal is a fault of the kernel's own and stops the machine.
+    #[must_use]
+    pub fn msr_if_there(&self, number: u32) -> Option<u64> {
+        let mut held = 0u64;
+        // SAFETY: RDMSR changes nothing, whatever the register. If
+        // the processor refuses it raises a general protection fault
+        // at `columen_register_read_at`, which the handler turns
+        // into the function's other return, before anything is
+        // stored. The pointer is to a local that lives through the
+        // call.
+        let read = unsafe { columen_register_read(number, &raw mut held) };
+        (read == 1).then_some(held)
+    }
+
+    /// Write a model-specific register, or `false` if the processor
+    /// refuses the write (as [`Core::msr_if_there`]). The caller
+    /// names a register and a value the kernel may have there if the
+    /// processor takes them.
+    pub fn set_msr_if_taken(&mut self, number: u32, value: u64) -> bool {
+        // SAFETY: what the register does when written is the
+        // caller's to answer for, as with `set_msr`. If the
+        // processor refuses it raises a general protection fault at
+        // `columen_register_write_at` and nothing was written; the
+        // handler turns that into the function's other return.
+        let wrote = unsafe { columen_register_write(number, value) };
+        wrote == 1
     }
 
     /// Run an instruction that is none. For a smoke image, which

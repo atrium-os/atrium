@@ -795,23 +795,35 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   the memory limit when it makes the jail. At 100 the spawn check's program is refused
   memory at 208 MiB (`ERROR_NOT_ENOUGH_MEMORY`) and exits by itself; the check sets the
   value for its run and fails without it.
-  It is a mechanism that is off until a machine's policy sets it. Open before any machine
-  does (code review, 2026-12-27), none of it tested yet:
-  1. What `swapuse` counts: the swap reservation of private and anonymous memory and of
-     shared memory objects, charged to the jail of the credential that made them. It does
-     not count dirty pages of file-backed shared mappings, pipe and socket buffers or
-     kernel memory. Whether pages of a tmpfs or memory disk an app jail can reach are
-     charged has to be checked: if not, that is a way round the limit.
-  2. Fork reserves the parent's private writable memory a second time, so a program with
-     a large heap can be refused at fork well below its real use. The Windows engine's
-     way of starting a program, and one native app that forks, need a run.
-  3. A native Rust program aborts when an allocation fails (SIGABRT, not a clean error).
-     One worker started with a memory limit and one background app need a run with the
-     rule on so the failure is a known one.
-  4. The commit limit is fixed at the jail's permanent memory limit. When memfed lowers
-     `memoryuse` far below it, the old behaviour (ended up to a second late) is back for
-     that jail: the commit limit is an upper cap only, unless it is made to follow.
-  5. A jaild restart with live jails must neither duplicate nor lose the rule.
+  It is a mechanism that is off until a machine's policy sets it. What code review asked
+  to know first, as tested on 2026-12-27 in the cloud amd64 guest
+  (`scripts/commit-limit-vm-check.sh`, 9 checks, asks the kernel directly with a jail made
+  by hand; the rest by running existing checks with the value set to 100):
+  1. What `swapuse` counts. Heap and shared memory objects: counted, and refused at the
+     limit. Pages of a file on a tmpfs: **not counted** (512 MiB written under a 256 MiB
+     limit). An app jail's `/atrium` is a tmpfs, root-owned; that an app cannot write
+     there was read from the code, not tried. A service's tmpfs volume has its own size
+     cap. So a writable tmpfs is memory outside the limit, bounded by the mount's size.
+  2. Fork needs the parent's private memory a second time: a native program holding
+     96 MiB of heap (170 MiB reserved) is refused `fork` under 256 MiB and given it under
+     512. `posix_spawn` is not affected, and that is how the Windows engine starts
+     programs (the 7-Zip File Manager check, which starts `7zG.exe`, passes with the rule).
+  3. A native Rust program reserves more than it touches: 64 MiB of heap in use read as
+     129 MiB of `swapuse` (about 23 MiB of that before it allocates anything), so at 100
+     the probe was refused at 160 MiB of a 256 MiB limit. Refused, it aborts (signal 6,
+     "memory allocation of N bytes failed") unless it asks with `try_reserve`. The image
+     decoder's workers (256 MiB) pass their check, 16 of 16, at 100. The background-app
+     check could not run in this guest (its `_ostiarius` uid is taken by another
+     account), so no background app has run with the rule.
+  4. The commit limit is fixed at the jail's permanent memory limit and does not follow
+     when memfed lowers `memoryuse` (SetRctl only matches `memoryuse`; unit test). It is
+     an upper cap: below it, a jail whose `memoryuse` was lowered is still ended late.
+  5. jaild restarted while a limited jail was alive: the jail kept running with the same
+     three rules (`memoryuse`, `swapuse`, `maxproc`), none doubled, none lost.
+  What follows: 100 fits the Windows lane (about 45 MiB reserved per process before use)
+  but is tight for native programs, and any program that forks with a large heap needs
+  twice its size. One percentage for every class is a blunt tool; a per-class value, or
+  200 as a general bound, is the choice to make before enabling it.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:

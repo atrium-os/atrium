@@ -10,7 +10,9 @@
 # glslang (GLSLANG names it) and python3. The guest needs a Vulkan loader
 # and driver; if it has none this installs the software one from packages
 # (vulkan-loader, mesa-devel), which is a development guest's convenience
-# and not what ships.
+# and not what ships. LUDUS_GUEST_PKGS names the host's set of those
+# packages (scripts/ludus-guest-pkgs.py), so the run needs no network;
+# cloud-vm.sh checks it before it boots a guest.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
@@ -44,7 +46,11 @@ python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring" >/dev/null
     gate_abort "the yard did not cook"
 # The yard with its waver, its fountain and its toon ball, for a big play
 # that asks for them (LUDUS_BIG_FIGURE=1).
-python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain --toon >/dev/null
+# LUDUS_BIG_LIT=1 lights it too: a lamp, a spot that casts shadows, a
+# steel orb.
+lit=
+[ "${LUDUS_BIG_LIT:-0}" != 1 ] || lit=--lit
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain --toon $lit >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-figure/yard.gltf" "$stage/kit/bundle-figure" >"$evidence/cook-figure.log" ||
     gate_abort "the yard with its waver, fountain and toon ball did not cook: $(tail -3 "$evidence/cook-figure.log")"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
@@ -60,6 +66,21 @@ vssh 'rm -rf /root/ludus-guest && mkdir -p /root/ludus-guest && cat >/root/ludus
 got=$(vssh 'sha256 -q /root/ludus-guest/kit.tar && cd /root/ludus-guest && tar -xf kit.tar' | head -1)
 check "the kit arrived on the guest whole" "$want" "$got"
 
+# The software Vulkan from the package servers, into the log named. The
+# host's resolver can be out for a while, so the guest first waits, two
+# minutes at most, for the servers' name, and says how long it took.
+from_servers() {
+    vssh 'n=0
+        until getent hosts pkg.freebsd.org >/dev/null 2>&1; do
+            n=$((n + 1))
+            [ "$n" -lt 24 ] || { echo "pkg.freebsd.org did not resolve in 120 s"; exit 1; }
+            sleep 5
+        done
+        echo "pkg.freebsd.org resolved after $((n * 5)) s"
+        env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$1" 2>&1 || true
+    grep -h 'pkg.freebsd.org \(resolved\|did not\)' "$1" | sed 's/^/  /' || true
+}
+
 # A Vulkan loader and at least one driver manifest in the guest.
 vulkan='ls /usr/local/lib/libvulkan.so.1 >/dev/null 2>&1 && ls /usr/local/share/vulkan/icd.d/*.json /usr/local/etc/vulkan/icd.d/*.json 2>/dev/null | head -5'
 drivers=$(vssh "$vulkan" || true)
@@ -74,7 +95,42 @@ if [ -z "$drivers" ]; then
         df -m /' >"$evidence/grow.log" 2>&1 || true
     free=$(vssh 'df -m / | awk "NR == 2 { print \$4 }"' || echo 0)
     [ "${free:-0}" -ge 3000 ] || gate_abort "the guest has ${free:-0} MiB free; the packages need 3000 (see $evidence/grow.log)"
-    vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg.log" 2>&1 || true
+    case "${LUDUS_GUEST_PKGS:-network}" in
+    network)
+        from_servers "$evidence/pkg.log"
+        ;;
+    *)
+        # From the host's own set, with no network: checked here, checked
+        # again on the guest, then added by pkg from the files alone. A
+        # guest with no pkg yet takes pkg-static out of pkg's own package.
+        python3 "$root/scripts/ludus-guest-pkgs.py" check "$LUDUS_GUEST_PKGS" >"$evidence/pkg-set.txt" ||
+            gate_abort "the guest's package set at $LUDUS_GUEST_PKGS is not whole"
+        tar -C "$LUDUS_GUEST_PKGS" -cf "$stage/pkgs.tar" .
+        want=$(sha256sum "$stage/pkgs.tar" | awk '{ print $1 }')
+        vssh 'rm -rf /var/tmp/ludus-pkgs && mkdir -p /var/tmp/ludus-pkgs && cat >/var/tmp/ludus-pkgs.tar' <"$stage/pkgs.tar"
+        got=$(vssh 'sha256 -q /var/tmp/ludus-pkgs.tar && tar -C /var/tmp/ludus-pkgs -xf /var/tmp/ludus-pkgs.tar && rm /var/tmp/ludus-pkgs.tar' | head -1)
+        [ "$want" = "$got" ] || gate_abort "the package set did not arrive on the guest whole"
+        vssh 'cd /var/tmp/ludus-pkgs || exit 1
+            # The set is the newest built for this ABI; a guest a little
+            # older than the builders takes it all the same.
+            export ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes
+            freebsd-version -ku; pkg config abi 2>/dev/null || true
+            if pkg -N >/dev/null 2>&1; then tool=pkg; else
+                mkdir -p /var/tmp/ludus-pkg-static &&
+                    tar -C /var/tmp/ludus-pkg-static -xf ./pkg-[0-9]*.pkg -s ",/.*/,,g" "*/pkg-static" || exit 1
+                tool=/var/tmp/ludus-pkg-static/pkg-static
+                timeout 300 "$tool" add ./pkg-[0-9]*.pkg || exit 1
+            fi
+            echo "adding with $tool"
+            timeout 600 "$tool" add ./vulkan-loader-[0-9]*.pkg ./mesa-devel-[0-9]*.pkg' >"$evidence/pkg.log" 2>&1 || true
+        # The files are the first way, not the only one: if adding them
+        # failed, say so and ask the package servers.
+        if [ -z "$(vssh "$vulkan" || true)" ]; then
+            echo "  the package set did not install (see $evidence/pkg.log); trying the package servers"
+            from_servers "$evidence/pkg-network.log"
+        fi
+        ;;
+    esac
     drivers=$(vssh "$vulkan" || true)
 fi
 printf '%s\n' "$drivers" >"$evidence/vulkan-drivers.txt"
@@ -261,6 +317,29 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             cp "$built" "$stage/jail/bin/ludus-fixture-$name"
             echo "$name $(grep -c '^#\[test\]' "$root/ludus-render/tests/$name.rs")" >>"$stage/jail/fixtures.txt"
         done
+        # Or only some of the reference tests, several times
+        # (LUDUS_ONLY_TESTS=name,name with LUDUS_ONLY_RUNS and
+        # LUDUS_ONLY_EXPECT=pass|fail): one arm of a comparison.
+        rm -f "$stage/jail/only.txt" "$stage/jail/bin/ludus-fixture-only"
+        if [ -n "${LUDUS_ONLY_TESTS:-}" ]; then
+            case ${LUDUS_ONLY_RUNS:-} in [1-9] | 10) ;; *) gate_abort "LUDUS_ONLY_TESTS needs LUDUS_ONLY_RUNS, 1 to 10" ;; esac
+            case ${LUDUS_ONLY_EXPECT:-} in pass | fail) ;; *) gate_abort "LUDUS_ONLY_TESTS needs LUDUS_ONLY_EXPECT=pass or fail" ;; esac
+            printf 'fixture-reference\n%s\n' "$LUDUS_ONLY_RUNS" >"$stage/jail/only.txt"
+            only_tests=0
+            for t in $(echo "$LUDUS_ONLY_TESTS" | tr ',' ' '); do
+                case "$t" in *[!a-z0-9_]*) gate_abort "LUDUS_ONLY_TESTS names '$t'" ;; esac
+                grep -q -x "fn $t() {" "$root/ludus-render/tests/reference.rs" || gate_abort "the reference tests have no $t"
+                echo "$t" >>"$stage/jail/only.txt"
+                only_tests=$((only_tests + 1))
+            done
+            [ "$only_tests" -ge 1 ] || gate_abort "LUDUS_ONLY_TESTS names no test"
+            (cd "$root/ludus-render" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target" --example fixture_only) \
+                >"$evidence/build-fixture-only.log" 2>&1 ||
+                { tail -20 "$evidence/build-fixture-only.log"; gate_abort "the runner of some tests did not cross-build"; }
+            cp "$root/ludus-render/target/$target/release/examples/fixture_only" "$stage/jail/bin/ludus-fixture-only"
+            echo "reference $only_tests" >"$stage/jail/fixtures.txt"
+            cat "$stage/jail/only.txt"
+        fi
         cat "$stage/jail/fixtures.txt"
     fi
     cp "$root/scripts/lib/gate.sh" "$root/scripts/ludus-jail-gate.sh" "$stage/jail/"
@@ -345,7 +424,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         done
         igpu=1
     fi
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_ONLY_RUNS=${LUDUS_ONLY_TESTS:+${LUDUS_ONLY_RUNS:-0}} LUDUS_GATE_ONLY_EXPECT=${LUDUS_ONLY_EXPECT:-} LUDUS_GATE_NO_KILL_EXPORT=${LUDUS_NO_KILL_EXPORT:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
@@ -371,9 +450,15 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     [ -n "${LUDUS_BIG_PLAY:-}" ] && [ -n "${LUDUS_BIG_CRATES:-}" ] && crates=1
     # And the waver's, the fountain's and the toon ball's, when the big
     # play has them.
-    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 3))
+    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 3 + ${LUDUS_BIG_LIT:-0}))
     # And one for each file of the renderer's tests run in the guest.
-    [ "${LUDUS_FIXTURES:-0}" != 1 ] || crates=$((crates + 4))
+    # Or, when only some tests run, one for them and one for the
+    # executor's word.
+    if [ "${LUDUS_FIXTURES:-0}" = 1 ] && [ -n "${LUDUS_ONLY_TESTS:-}" ]; then
+        crates=$((crates + 2))
+    elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
+        crates=$((crates + 4))
+    fi
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then

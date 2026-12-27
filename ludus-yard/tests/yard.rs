@@ -638,6 +638,30 @@ fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
 }
 
 #[test]
+fn the_lit_yard_has_its_lamp_its_spot_and_its_steel_orb_and_they_cost_no_step_a_byte() {
+    let dir = Dir::new("lit");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "lit", &["--lit"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let lit = play(&dir.0, &bundle, "lit", "");
+    let count = |name: &str| *lit.counts.get(name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!((count("lights"), count("shadowed")), (2, 1));
+    assert!(!plain.counts.contains_key("lights"));
+    // Lights that stand still are sent once with the level: the ball
+    // falls as it did and a step costs the channel what it cost.
+    assert_eq!(lit.at["ball"], plain.at["ball"]);
+    assert_eq!(count("placements"), plain.counts["placements"]);
+    assert_eq!(count("move-bytes"), plain.counts["move-bytes"]);
+    assert_eq!(count("shown"), count("commits"));
+    // The lamp over the ramp, the spot's pool and the orb are in the picture.
+    let differ = lit.frame.2.iter().zip(&plain.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    assert!(differ > 2_000, "the lights and the orb changed {differ} pixels of the last frame");
+    println!("the lit yard: {} lights, {} casting shadows, {differ} pixels of the last frame", count("lights"), count("shadowed"));
+}
+
+#[test]
 fn the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte() {
     let dir = Dir::new("toon");
     let plain_bundle = bundle(&dir.0);
