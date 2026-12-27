@@ -393,7 +393,8 @@ struct rdna2_softc {
 #define RDNA2_INJECT_DEAD_WIDEN	0x100000
 #define RDNA2_INJECT_DEAD_NONE	0x200000
 /*
- * A queue reset meets the race its dead range is for: between its fence
+ * A queue reset (and a stop that has to kill waves, rdna2_hq_stop) meets
+ * the race its dead range is for: between its fence
  * read and the wave kill, the CPU writes the fence forward to the hung
  * work's number, as the CP can when the kill lets it run on. The hung work
  * must still read failed. With DEAD_LATE too, the reset takes the fence
@@ -518,7 +519,18 @@ struct rdna2_hq {
 	 * and again after (as the old code read it), for the self-test.
 	 */
 	uint32_t	rst_fence_pre, rst_fence_post;
+	/*
+	 * Stopped: the last fence that landed by itself. The queue's state is
+	 * read from here and its own dead range, not from the hardware queue:
+	 * a wave kill at the stop can push the fence past work that never
+	 * finished, and the shared ring may be gone. hq_mtx.
+	 */
+	bool		ended;
+	uint32_t	end_fence;
 };
+uint32_t rdna2_hq_fence(const struct rdna2_hq *q);
+void	rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw,
+	    uint32_t fence);
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t lo, uint32_t hi);

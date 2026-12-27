@@ -1146,6 +1146,38 @@ pub struct ResourceControl {
     /// Allow `SetRctl` — setting a jaild-created jail's `memoryuse` cap.
     #[serde(default)]
     pub allow_rctl: bool,
+    /// The commit limit of a jail that is created with a memory limit, as a
+    /// percentage of that limit: jaild adds `swapuse:deny` at this share
+    /// beside `memoryuse:sigkill`. `memoryuse` is resident memory, refreshed
+    /// about once a second and enforceable only by a kill, so a fast program
+    /// runs far past it; `swapuse` is charged when memory is asked for, and
+    /// the allocation fails. Absent = no commit limit.
+    #[serde(default)]
+    pub commit_percent: Option<u32>,
+}
+
+/// The least and most `[resource_control] commit_percent` may be. Below 100 a
+/// program would be refused memory its limit allows; the top is a typo guard.
+pub const COMMIT_PERCENT_MIN: u32 = 100;
+pub const COMMIT_PERCENT_MAX: u32 = 1000;
+
+impl ResourceControl {
+    /// The commit limit in MiB for a jail whose memory limit is `memoryuse_mb`,
+    /// or `None` when the policy sets none. An out-of-range percentage is an
+    /// error, never "no limit".
+    pub fn commit_limit_mb(&self, memoryuse_mb: u64) -> Result<Option<u64>, String> {
+        let Some(p) = self.commit_percent else { return Ok(None) };
+        if !(COMMIT_PERCENT_MIN..=COMMIT_PERCENT_MAX).contains(&p) {
+            return Err(format!(
+                "[resource_control] commit_percent {p} outside {COMMIT_PERCENT_MIN}..={COMMIT_PERCENT_MAX}"));
+        }
+        // Refused, not wrapped: neither the product nor the limit in bytes (what the
+        // kernel stores) may overflow.
+        memoryuse_mb.checked_mul(u64::from(p)).map(|v| v / 100)
+            .filter(|mb| mb.checked_mul(1024 * 1024).is_some())
+            .map(Some)
+            .ok_or_else(|| format!("memory limit {memoryuse_mb} MiB is too large for a commit limit"))
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1922,6 +1954,29 @@ mod tests {
         let p = Policy::load(&sample).unwrap();
         assert!(!p.resource_control.allow_reap, "allow_reap must default off");
         assert!(!p.resource_control.allow_rctl, "allow_rctl must default off");
+    }
+
+    /// The commit limit is a share of the memory limit; absent means none,
+    /// and a percentage out of range is refused rather than read as none.
+    #[test]
+    fn commit_limit_from_percent() {
+        let rc: ResourceControl = toml::from_str("commit_percent = 150").unwrap();
+        assert_eq!(rc.commit_limit_mb(256), Ok(Some(384)));
+        assert_eq!(ResourceControl::default().commit_limit_mb(256), Ok(None));
+        for bad in [0, 99, 1001] {
+            let rc = ResourceControl { commit_percent: Some(bad), ..Default::default() };
+            assert!(rc.commit_limit_mb(256).is_err(), "{bad}");
+        }
+        // At the top percentage: the largest build-jail limit and a 1 TiB limit give
+        // exact answers; a product, or a byte count, past u64 is refused.
+        let rc = ResourceControl { commit_percent: Some(COMMIT_PERCENT_MAX), ..Default::default() };
+        assert_eq!(rc.commit_limit_mb(BUILD_JAIL_MAX_MEMORY_MB), Ok(Some(BUILD_JAIL_MAX_MEMORY_MB * 10)));
+        assert_eq!(rc.commit_limit_mb(1 << 20), Ok(Some(10 << 20)));
+        assert!(rc.commit_limit_mb(u64::MAX / 2).is_err());
+        assert!(rc.commit_limit_mb(u64::MAX / 1000).is_err(), "fits the product, not the bytes");
+        let rc = ResourceControl { commit_percent: Some(100), ..Default::default() };
+        assert!(rc.commit_limit_mb(u64::MAX).is_err());
+        assert_eq!(rc.commit_limit_mb((u64::MAX >> 20) - 1), Ok(Some((u64::MAX >> 20) - 1)));
     }
 
     /// When present, the flags parse.

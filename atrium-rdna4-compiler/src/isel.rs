@@ -316,6 +316,8 @@ const MSG_GS_ALLOC_REQ: u16 = 9;
 const M0: u8 = 125;
 /// Export targets.
 const TGT_MRTZ: u8 = 8;
+/// GFX10.3's NULL target: no data, only `DONE` and the valid mask.
+const TGT_NULL: u8 = 9;
 const TGT_POS0: u8 = 12;
 const TGT_PRIM: u8 = 20;
 /// GFX10.3 parameter exports (`PARAM0..31`).
@@ -8013,8 +8015,9 @@ impl<'a> Isel<'a> {
             ex.push((tgt, src, compr));
         }
         if ex.is_empty() && f.stage == Stage::Fragment {
-            // A pixel shader always exports; nothing enabled.
-            ex.push((0, [None; 4], false));
+            // A pixel shader always exports; nothing enabled. Its valid mask
+            // (EXEC) carries a discard, on GFX10.3 through NULL, as radv's.
+            ex.push((if self.gfx10 { TGT_NULL } else { 0 }, [None; 4], false));
         }
         if f.stage == Stage::Vertex && !ex.iter().any(|e| e.0 == TGT_POS0) {
             return Err(Error::Internal("vertex shader without a position output".into()));
@@ -8883,6 +8886,51 @@ mod tests {
         let last_p10 = dis.rfind("V_INTERP_P10_F32").expect("P10 present");
         assert!(last_p10 < first_p2, "expected all P10 before P2 in:\n{dis}");
         assert!(!dis.contains("S_WAIT_EXPCNT"), "expected pipelined WAIT_EXP with no S_WAIT_EXPCNT in:\n{dis}");
+    }
+
+    /// A pixel shader that discards and writes nothing (a cut-out's shadow)
+    /// ends in one export that carries EXEC: NULL on gfx1036, MRT0 on GFX12.
+    #[test]
+    fn a_discard_with_no_output_exports_the_valid_mask() {
+        let mut f = Function {
+            name: "ps_cut".into(),
+            stage: Stage::Fragment,
+            inputs: vec![Input { location: 0, ty: Ty::F32, interp: Interp::Smooth }],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: vec![],
+        };
+        let z = f.new_value(Ty::I32);
+        let x = f.new_value(Ty::F32);
+        let half = f.new_value(Ty::F32);
+        let cut = f.new_value(Ty::BOOL);
+        f.body = vec![
+            Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(x), op: Op::Load(Space::Input(0), z) }),
+            Node::Inst(Inst { result: Some(half), op: Op::Const(0.5f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(cut), op: Op::Cmp(CmpOp::FOLt, x, half) }),
+            Node::If {
+                cond: cut,
+                then: vec![Node::Inst(Inst { result: None, op: Op::Discard })],
+                els: vec![],
+                results: vec![],
+            },
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+        for (target, tgt) in [(crate::Target::Gfx1036, 9), (crate::Target::Gfx12, 0)] {
+            let bin = crate::compile_with(&f, &crate::Options { target, ..Default::default() }).expect("compile the cut-out");
+            assert_eq!(bin.exports, vec![(tgt, 0)], "{target:?}");
+        }
     }
 
     #[test]

@@ -188,16 +188,8 @@ static int
 vmt_setup(struct rdna2_softc *sc)
 {
 	static const uint64_t va[3] = { VMT_IB_VA, VMT_CODE_VA, VMT_OUT_VA };
-	/*
-	 * UC, not NC: the CPU writes these pages and reads the output with no
-	 * cache upkeep. Behind VM B's fault no fence lands, so nothing writes
-	 * GL2 back, and VM A's stores in an NC page can still be in GL2 when
-	 * they are checked.
-	 */
-	static const uint64_t prot[3] = {
-	    RDNA2_VM_R | RDNA2_VM_X | RDNA2_VM_UC,
-	    RDNA2_VM_R | RDNA2_VM_X | RDNA2_VM_UC,
-	    RDNA2_VM_R | RDNA2_VM_W | RDNA2_VM_UC };
+	static const uint64_t prot[3] = { RDNA2_VM_R | RDNA2_VM_X,
+	    RDNA2_VM_R | RDNA2_VM_X, RDNA2_VM_R | RDNA2_VM_W };
 	struct vmt *t;
 	uint32_t *code, *out;
 	u_int k, p, i;
@@ -689,6 +681,29 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    rdna2_hq_dead(sc, qb, sb) ? "failed" : "DONE", qb->ndead);
 	ok = ok && eb == ETIMEDOUT && err == 0 && rdna2_hq_dead(sc, qb, sb1) &&
 	    !rdna2_hq_dead(sc, qb, sb2) && rdna2_hq_dead(sc, qb, sb);
+
+	/*
+	 * B stopped with a third hang on it, landed work before that: the stop
+	 * kills the waves, and what they were running must not read done.
+	 */
+	rdna2_pkt_ib(ib, VMT_IB_VA, vmt[1].ib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb2)) != 0)
+		return (err);
+	ea = rdna2_hq_wait(sc, qb, sb2, 1000);
+	rdna2_pkt_ib(ib, VMT_FIB_VA, vmt[1].fib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb)) != 0)
+		return (err);
+	eb = rdna2_hq_wait(sc, qb, sb, 200);
+	(void)rdna2_ih_drain(sc, "hq fault 3");
+	rdna2_hq_stop(sc, qb);
+	rdna2_gmc_fault_clear(sc);
+	device_printf(sc->dev, "hq: a stop with hung work: the work before it "
+	    "%s, the hang %s (seq %u, fence at the stop %u)\n",
+	    rdna2_hq_done(qb, sb2) ? "done" : "NOT DONE",
+	    rdna2_hq_done(qb, sb) ? "DONE" : "not done", sb,
+	    rdna2_hq_fence(qb));
+	ok = ok && ea == 0 && eb == ETIMEDOUT && rdna2_hq_done(qb, sb2) &&
+	    !rdna2_hq_done(qb, sb);
 	return (ok ? 0 : EIO);
 }
 
