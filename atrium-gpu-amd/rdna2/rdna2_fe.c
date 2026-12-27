@@ -1762,7 +1762,10 @@ rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 	/*
 	 * The fence is read first and dead wins: jobs that are dropped get
 	 * their dead range before the fence passes them (rdna2_hq_skip), so
-	 * the other order could miss the range and then see the fence.
+	 * the other order could miss the range and then see the fence. No lock
+	 * is held here: the order rests on rdna2_hq_landed's
+	 * atomic_load_acq_32 of the fence word, which pairs with the store
+	 * release in rdna2_hq_skip.
 	 */
 	done = rdna2_hq_done(hw, seq);
 	if (rdna2_hq_dead(sc, hw, seq))

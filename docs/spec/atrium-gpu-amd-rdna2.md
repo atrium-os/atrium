@@ -2521,7 +2521,8 @@ a time, with the cleaner between owners.
   `turn_us_max`, `turn_overruns`, and two that must stay 0, `turn_overlap`
   and `turn_foreign`. `kenv hw.atrium_rdna2.turns_test`: 1 writes a job under
   another owner's, 2 runs the hang clock while a job waits, 4 marks waiting
-  jobs as killed with their VM's (the controls).
+  jobs as killed with their VM's (the controls); 8 leaves one app's queue
+  stuck at a close that kills, so a GPU reset is owed.
 - Tests: `si_leftover` modes `turn*`.
 
 **The cost of a clean (baseline, igpu-20261227T094046Z-deadrace):** 65 to

@@ -106,7 +106,7 @@
  *          reset);
  *   turn*: (kenv turns 1) owners taking turns, above excl_only: turnleak
  *          (control: inject 0x100), turnlimit, turncomp, turnfault,
- *          turnclose, turnreset (inject 0x2), turnhang, turndodge,
+ *          turnclose, turnreset (kenv turns_test 8), turnhang, turndodge,
  *          turnsib (control: kenv turns_test 4), turnalone, turnshare,
  *          turncomporder, turnclaim, turnlong (kenv turn_ms 4000; control:
  *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turntime
@@ -1999,7 +1999,7 @@ turn_leak(void)
  * A does something wrong with B's job behind it. how: "limit" A's job never
  * ends; "comp" the same with the client node (the compositor) behind it;
  * "fault" it stores to an unmapped address; "close" its queue is closed under
- * it; "reset" (inject 0x2) the same, and the close leaves a GPU reset owed;
+ * it; "reset" (kenv turns_test 8) the same, and the close leaves a GPU reset owed;
  * "hang" B's job comes in the last moments of A's 4 s hang, so the hang check
  * finds it with somebody waiting: the one kill that is charged at once.
  */

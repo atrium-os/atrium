@@ -528,6 +528,12 @@ Also needed before `turns` goes on, from the review:
 | 10 | **frescod's fallback** (9.4) | a GPU reset and a killed job under a running frescod: the last frame stays up, then new ones come |
 | 11 | **Round robin by account** (9.1) | two clients of uid A and one of uid B, all always with work: B gets half the turns, not a third |
 | 12 | **The limit written down for app authors**, and Shankar's choice of its value | the ICD's notes say to split long compute |
+| 13 | **The limit for a queue being closed.** Today a close gives the job up to 1 s to finish whoever waits, and one that finishes in it is not counted. While another account waits, the grace must be what is left of the 250 ms, and a job that runs over is killed and counted as a kill at the limit | a loop of open, 0.9 s of work and close, with B waiting: each is killed at the limit and counted, and the fourth bans. Control: today's grace, none is counted |
+
+**The bound, accepted in review:** an account whose jobs keep running over the
+limit holds the others up for about 3 s a minute, since its fourth such event
+bans it for 60 s (kills within 0.9 s are one event). Until item 13 is in,
+closes that finish within their 1 s are outside it.
 
 ### 9.6 Steps and boots
 

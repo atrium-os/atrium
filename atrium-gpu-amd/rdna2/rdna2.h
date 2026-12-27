@@ -701,6 +701,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_OVERLAP	0x1	/* written with others' work on */
 #define RDNA2_TURN_TEST_CLOCK	0x2	/* the hang clock runs while it waits */
 #define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
+#define RDNA2_TURN_TEST_STUCK	0x8	/* one app's close that kills is stuck */
 void	rdna2_turn_check(struct rdna2_softc *sc);
 void	rdna2_turn_run(struct rdna2_softc *sc);
 int	rdna2_turn_submit(struct rdna2_softc *sc, struct rdna2_hq *q,

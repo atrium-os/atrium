@@ -1216,6 +1216,13 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		device_printf(sc->dev, "hq: inject: this stop fails\n");
 		err = ETIMEDOUT;
 	}
+	/* HQD_STUCK goes to the attach self-test's stop; this waits for an app's. */
+	if (killed && q->blame != 0 &&
+	    (sc->turn_test & RDNA2_TURN_TEST_STUCK) != 0) {
+		sc->turn_test &= ~RDNA2_TURN_TEST_STUCK;
+		device_printf(sc->dev, "hq: turns_test: this stop fails\n");
+		err = ETIMEDOUT;
+	}
 	grbm_select(sc, 0, 0, 0, 0);
 	if (err != 0) {
 		hq_mark_bad(sc, q, "would not stop", true);
