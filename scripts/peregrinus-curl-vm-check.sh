@@ -1,8 +1,10 @@
 #!/bin/sh
 # Peregrinus on x86-64: a real, unmodified Windows network program, curl, as signed apps in
 # enforcing jails of the `windows-networked` class (peregrinus.md §10.17). It downloads over
-# HTTP and over SFTP (key exchange, host key check and public key sign-in by the program's own
-# OpenSSL) from servers outside the guest, and what the jail does not grant stays out of reach.
+# HTTP, over SFTP (key exchange, host key check and public key sign-in by the program's own
+# OpenSSL) and over HTTPS (Windows' own TLS calls, answered by the engine from the machine's
+# root certificates, §10.18) from servers outside the guest, and what the jail does not grant
+# stays out of reach.
 #
 #   ARCH=amd64 CURL_WIN=<folder> HOSPES_TRAP_KO=<hospes_trap.ko> \
 #       sh scripts/peregrinus-curl-vm-check.sh [out-dir]
@@ -13,16 +15,17 @@
 # 3.5.10 (Library/bin of each; curl, Zlib, BSD, MIT, Apache licences). They are the program
 # under test, fetched by whoever runs this, and not part of the tree or an image.
 #
-# The host needs root, python3, curl, sshd and the ssh client tools: it runs a web server and an
-# SFTP server on its own loopback for the run, which the guest reaches at the test network's
+# The host needs root, python3, curl, openssl, sshd and the ssh client tools: it runs a web
+# server, an HTTPS server and an SFTP server on its own loopback for the run, which the guest reaches at the test network's
 # gateway (FETCH_GW). The guest holds a key to the SFTP server, so that server is closed to all
 # but the download: an unprivileged user, a chroot with the one file, read-only, no forwarding.
-# Guest: as for scripts/peregrinus-spawn-vm-check.sh, and like it this puts a throwaway
-# publisher key in the guest's trust list and takes it out when it ends.
+# Guest: as for scripts/peregrinus-spawn-vm-check.sh, with this tree's portcullis stack. Like
+# it this puts a throwaway publisher key in the guest's trust list, and a throwaway root in its
+# root certificates, and takes both out when it ends.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-curl 15
+gate_begin peregrinus-curl 19
 : "${CURL_WIN:?the folder with curl.exe and its libraries}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 DLLS="libcurl.dll zlib.dll libssh2.dll psl-5.dll icuuc79.dll icudt79.dll libcrypto-3-x64.dll libssl-3-x64.dll"
 for f in curl.exe $DLLS; do [ -s "$CURL_WIN/$f" ] || gate_abort "no $f in $CURL_WIN"; done
@@ -38,20 +41,24 @@ P=/var/tmp/pgcu
 IDP=org.atrium.peregrinus.cu$(date +%s)
 FETCH_GW="${FETCH_GW:-10.0.2.2}"
 free_port() { python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-WEB_PORT="${WEB_PORT:-$(free_port)}"; SFTP_PORT="${SFTP_PORT:-$(free_port)}"
+WEB_PORT="${WEB_PORT:-$(free_port)}"; SFTP_PORT="${SFTP_PORT:-$(free_port)}"; TLS_PORT="${TLS_PORT:-$(free_port)}"
 SFTP_USER=nobody
 
 [ "$(got 'test -f /etc/atrium-disposable-guest && echo yes')" = yes ] \
     || gate_abort "the guest is not marked disposable (/etc/atrium-disposable-guest): this gate changes its trust list"
 GUEST_IP=$(got "ifconfig vtnet0 inet | awk '/inet /{print \$2; exit}'")
-WEB=; J=
+WEB=; TLS=; J=
 # Everything that holds the key: the servers and their folder here, every copy in the guest.
 clean_host() {
     [ -z "$WEB" ] || kill "$WEB" 2>/dev/null
+    [ -z "$TLS" ] || kill "$TLS" 2>/dev/null
     [ -z "$J" ] || { [ ! -s "$J/sshd.pid" ] || kill "$(cat "$J/sshd.pid")" 2>/dev/null; rm -rf "$J"; }
-    WEB=; J=; rm -rf "$W/stage" "$W/stage.tgz"
+    WEB=; TLS=; J=; rm -rf "$W/stage" "$W/stage.tgz"
 }
+# The guest's root certificates, as they were.
+untrust() { got "[ ! -f /etc/ssl/cert.pem.pgcu ] || mv -f /etc/ssl/cert.pem.pgcu /etc/ssl/cert.pem" >/dev/null; }
 clean_guest() {
+    untrust
     got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win $P/k $P/s.tgz /var/lib/atrium/apps/$IDP*" >/dev/null 2>&1
 }
 trap 'clean_host; clean_guest' EXIT
@@ -97,7 +104,25 @@ mkdir -p /run/sshd 2>/dev/null
 : > "$W/sshd.log"
 "$SSHD" -D -f "$J/sshd.conf" -E "$W/sshd.log" &
 python3 -I -m http.server "$WEB_PORT" --bind 127.0.0.1 --directory "$W/web" >"$W/web.log" 2>&1 & WEB=$!
-sleep 1; [ -s "$J/sshd.pid" ] && kill -0 "$(cat "$J/sshd.pid")" 2>/dev/null && kill -0 $WEB 2>/dev/null || gate_abort "a server did not start ($W/sshd.log, $W/web.log)"
+# The HTTPS server's certificate is for good.pgcu.test, from a root made for this run.
+mkdir "$J/tls"; chmod 700 "$J/tls"
+(cd "$J/tls" && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=pgcu root $IDP" -keyout root.key -out root.pem \
+    && openssl req -newkey rsa:2048 -nodes -subj /CN=good.pgcu.test -keyout srv.key -out srv.csr \
+    && printf 'subjectAltName=DNS:good.pgcu.test\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > ext \
+    && openssl x509 -req -in srv.csr -CA root.pem -CAkey root.key -CAcreateserial -days 2 -extfile ext -out srv.pem) >"$W/tls.log" 2>&1 \
+    || gate_abort "no certificates ($W/tls.log)"
+cat > "$J/tls/server.py" <<'EOF'
+import functools, http.server, ssl, sys
+port, cert, key, folder = sys.argv[1:]
+h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
+s = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), h)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+c.load_cert_chain(cert, key)
+s.socket = c.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
+s.serve_forever()
+EOF
+python3 -I "$J/tls/server.py" "$TLS_PORT" "$J/tls/srv.pem" "$J/tls/srv.key" "$W/web" >"$W/tls-web.log" 2>&1 & TLS=$!
+sleep 1; [ -s "$J/sshd.pid" ] && kill -0 "$(cat "$J/sshd.pid")" 2>/dev/null && kill -0 $WEB 2>/dev/null && kill -0 $TLS 2>/dev/null || gate_abort "a server did not start ($W/sshd.log, $W/web.log, $W/tls-web.log)"
 
 # What the key opens, tried from here with the usual client: the one file and nothing else.
 SSHO="-F none -i $J/user -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$J/known -o ConnectTimeout=5"
@@ -134,12 +159,17 @@ cp "$PEREGRINUS_LIB_DIR/libperegrinus.so" "$S/libperegrinus.so.1" || gate_abort 
 for f in curl.exe $DLLS; do cp "$CURL_WIN/$f" "$S/win/"; done
 cp "$J/user" "$S/win/user.key"; cp "$J/user.pub" "$S/win/user.pub"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
+cp "$J/tls/root.pem" "$S/root.pem"
 # One app per line: id suffix, network capability, curl's arguments. An app starts in the root
 # of its bundle; the program's own folder is /guest there.
 HTTP="http://$FETCH_GW:$WEB_PORT/body.txt"
 SFTPARGS="-u $SFTP_USER: --key /guest/user.key --pubkey /guest/user.pub sftp://$FETCH_GW:$SFTP_PORT/body.txt"
 OTHERFP=$(printf x | openssl dgst -sha256 -binary | openssl base64 | tr -d =)
+HTTPS="--resolve good.pgcu.test:$TLS_PORT:$FETCH_GW --resolve other.pgcu.test:$TLS_PORT:$FETCH_GW"
 APPS="version none -V
+https full $HTTPS https://good.pgcu.test:$TLS_PORT/body.txt
+othername full $HTTPS https://other.pgcu.test:$TLS_PORT/body.txt
+public full https://pypi.org/simple/pip/
 http full $HTTP
 sftp full --hostpubsha256 $HOSTFP $SFTPARGS
 wronghost full --hostpubsha256 $OTHERFP $SFTPARGS
@@ -191,7 +221,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
   OPIFEX_SOCKET=$P/opifex.sock ./opifex sync $P/site
   dmesg -c >/dev/null" > "$W/install.log" 2>&1 \
     || gate_abort "setup failed in the guest: $(tail -2 "$W/install.log" | tr '\n' ' ')"
-ok "module loaded, runtime and six curl apps published in a signed catalog"
+ok "module loaded, runtime and nine curl apps published in a signed catalog"
 
 ask() { got "printf '%s\n' '$1' | nc -U -w 180 $P/opifex.sock"; }
 A=/var/lib/atrium/apps/$IDP
@@ -233,8 +263,26 @@ check "the machine it runs on is out of reach (its own sshd answers the machine 
 N0=$(grep -c 'GET /body.txt' "$W/web.log"); R=$(launch loop); printf '%s\n' "$R" | head -3 | sed 's/^/    loopback: /'
 check "with loopback only the download fails and the server sees no request" "1 0 0" \
     "$(has "$R" '^rc=7$') $(size loop) $(($(grep -c 'GET /body.txt' "$W/web.log") - N0))"
+# HTTPS: the program leaves it to Windows, so the engine judges the server by the machine's
+# roots. The run's own root goes in first, and out again before the last launch.
+got "cp -p /etc/ssl/cert.pem /etc/ssl/cert.pem.pgcu && cat /etc/ssl/cert.pem.pgcu $P/root.pem > /etc/ssl/cert.pem.new && chmod 444 /etc/ssl/cert.pem.new && mv -f /etc/ssl/cert.pem.new /etc/ssl/cert.pem" >/dev/null
+gets() { grep -c 'GET /body.txt' "$W/tls-web.log"; }
+install https; R=$(launch1 https); printf '%s\n' "$R" | head -3 | sed 's/^/    https: /'
+check "over HTTPS with Windows' own TLS calls, from a server the machine's roots vouch for, byte for byte" "1 $SUM 1" \
+    "$(has "$R" '^rc=0$') $(sum https) $(gets)"
+R=$(launch othername); printf '%s\n' "$R" | head -3 | sed 's/^/    other name: /'
+check "the same server under a name its certificate doesn't have is refused, and sees no request" "1 0 1" \
+    "$(has "$R" '^rc=60$') $(size othername) $(gets)"
+R=$(launch public); printf '%s\n' "$R" | head -3 | sed 's/^/    a public site (not counted): /'; echo "    a public site: $(size public) bytes"
+untrust
+check "the guest's own root certificates are back" "0 0" \
+    "$(got "openssl crl2pkcs7 -nocrl -certfile /etc/ssl/cert.pem | openssl pkcs7 -print_certs -noout | grep -c 'pgcu root'") $(got "ls /etc/ssl | grep -c pgcu")"
+R=$(launch1 https); printf '%s\n' "$R" | head -3 | sed 's/^/    root taken out: /'
+check "and the first site is refused from the next start on, before any request" "1 0 1" \
+    "$(has "$R" '^rc=60$') $(size https) $(gets)"
+got "rm -rf ${A}https $P/web/gate.invalid/app-https.insula" >/dev/null
 D=$(got "dmesg | grep 'sysfil:.*denied'"); printf '%s\n' "$D" | grep . | sort | uniq -c | head -4 | sed 's/^/    /'
-check "every one of them was installed by the package daemon" 6 "$(grep -c '"answer":"done"' "$W/install.log")"
+check "every one of them was installed by the package daemon" 9 "$(grep -c '"answer":"done"' "$W/install.log")"
 check "no call of any of them was refused by the filter" 0 "$(printf '%s' "$D" | grep -c denied)"
 
 # The key goes with the run. The search is tried first while the key is still there.

@@ -1078,15 +1078,15 @@ Two things it showed:
 
 - **HTTPS does not work with this build.** It leaves TLS to Windows (Schannel), and the
   engine answers that there are no credentials (`sspi.rs`). Programs that bring their own
-  TLS library are not affected by that. The design for it is §10.18.
+  TLS library are not affected by that. §10.18 adds it.
 - An app starts in the root of its bundle, not in the program's folder (`/guest`), so a
   relative file name on its command line is not found there. On Windows a shortcut usually
   starts a program in its own folder.
 
-### 10.18 HTTPS for programs that leave it to Windows (design, 2026-12-27; not built)
+### 10.18 HTTPS for programs that leave it to Windows (step 1 built 2026-12-27)
 
-Status: proposal, asked for by Shankar 2026-12-27, reviewed the same day (the reviewer's
-points are in the text). Nothing here is built until Shankar accepts it.
+Status: designed, reviewed and accepted by Shankar on 2026-12-27. Step 1 is built; what was
+built and how it was checked is at the end of this section. Steps 2 and 3 are not.
 
 **The gap.** Windows programs get TLS in one of three ways: they bring a library of their own
 (OpenSSL, NSS), they call Windows' TLS package (Schannel, through SSPI), or they call a Windows
@@ -1208,6 +1208,33 @@ Two choices that differ from Windows:
   shown but not counted, since it depends on the network.
 - An app can't write to the mounted store; an app without a network doesn't have it; a bundle
   with its own `etc/ssl` keeps it.
+
+#### Step 1 as built
+
+- **Engine** (Vaahana PR 180, feature `win-tls`): crate `vaahana-tls` (no unsafe code) holds
+  the TLS session, the record cutter, the roots under their caps (4 MiB, 2000 certificates) and
+  the reading of a stapled answer. `rt/win/schannel.rs` puts Windows' calls over it. `trust.rs`:
+  the chain and policy calls fail and write a failing status.
+- **TLS 1.3 needs `SCH_CREDENTIALS`**, as on Windows; the older `SCHANNEL_CRED` gets TLS 1.2.
+- **Trust store**: `portcullis-mounts`, `trust_store.rs`, for apps (their setup run too) and
+  one-shot workers with `network = "full"`. The machine's file must be root's, writable by root
+  alone, at most 4 MiB and, with links resolved, either `/etc/ssl/cert.pem` or
+  `/usr/local/share/certs/ca-root-nss.crt`. Otherwise the app starts without a store and
+  portcullisd logs it.
+- **A folder is mounted, not the file** (a change from the design above). A jail's root is a
+  unionfs, which makes a new vnode for a file at every lookup, so a mount on a file there is
+  listed and never crossed: the app read the empty placeholder. portcullisd keeps
+  `/var/run/atrium/ssl`, root's, with only `cert.pem` in it, compares it with the machine's
+  file before each launch with a network, and replaces it whole when they differ. That folder
+  is mounted read-only at `/etc/ssl`, and is the one place added to jaild's mount list. An app
+  that is running sees a changed store once another such app starts.
+- **Checks**: the test program `tests/windows/winschan.c` with `schan_check.py`, and the
+  session tests, in Vaahana, on Linux. Here `scripts/trust-store-vm-check.sh` (12, the mount
+  with native apps) and `scripts/peregrinus-curl-vm-check.sh` (19, the unmodified curl for
+  Windows over HTTPS in its jail: right, wrong name, root taken out). A real public site was
+  reached only through a cloud gateway that signs with its own root: refused in the guest, as
+  it should be, and downloaded on Linux with that root in the store.
+- **Limits**: curl's `-w`, `--cacert` and `-k`, and .NET's HTTPS, wait for step 2. No post-quantum key exchange with `ring` (TLS.md gap 6). arm64 stays on its older engine.
 
 ## 11. If Columen replaces FreeBSD
 
