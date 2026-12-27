@@ -623,7 +623,7 @@ So:
   turns) goes: nothing uses it, and it would double every test. Its two
   tests (`blame`, `ringfail`) move to turns.
 
-As built (branch `rdna2-vgq`, not compiled or run yet): a virtual queue has a
+As built (branch `rdna2-vgq`, compiled, not run yet): a virtual queue has a
 slot after the hardware's in `hq_live[]` (`RDNA2_VQ_N`, 16), so kills, turns and
 the reset walk it like any queue. Three things wait for `gfx_share` to go: the
 `own[]` list, since without turns several clients' work is on the ring at once;
@@ -656,7 +656,7 @@ the next job only after the ring's fence landed.
 - *Not known:* whether this chip takes the clear-state buffer from an IB. It
   is written straight to the ring today. If not, the graphics ring grows to
   16 KiB and the sequence goes there.
-As built (`rdna2_switch.c`, same branch, not compiled or run yet):
+As built (`rdna2_switch.c`, same branch, compiled, not run yet):
 - The IB is built once at attach in two GART pages. If that fails, there are no
   virtual queues. It is a submission of its own before the job it is for, and
   no client's, so a hang in it is charged to nobody.
@@ -757,7 +757,7 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
    interleaved.
 1 has a kit of its own, first; 2 to 4 share a boot, each with its own verdict.
 
-**The tests (commit 4, `si_leftover`, not compiled or run yet):**
+**The tests (commit 4, `si_leftover`, compiled, not run yet):**
 - `SI_TURN_FAMILY=gfx` runs the turn modes of boot 1 on graphics queues: 9.4's
   rows, the order, and `turnslots` with 15 queues for apps.
 - `turndraw`: three accounts, 50 draws each, all three submitted before any is

@@ -4526,7 +4526,7 @@ tg_ref(struct gx *g, uint32_t mark, struct g_seen *ref)
 	if ((r = tg_blank(g)) == 0 && (r = gx_draw(g, 'q', mark)) == 0)
 		r = tg_seen(g, mark, ref);
 	return (r != 0 ? r : ref->px > 0 && ref->words > 0 &&
-	    ref->hits == ref->words ? 0 : ENODATA);
+	    ref->hits == ref->words ? 0 : ENOATTR);
 }
 
 /*
