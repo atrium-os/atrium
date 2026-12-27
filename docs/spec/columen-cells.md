@@ -327,3 +327,51 @@ the root task has no handler and wants none.
 - **R4.** §4.3: is "only derived capabilities leave the root task" the right rule, given
   that a boot-made untyped capability cannot be moved into a CNode made from memory
   anyway (`CNode.Move`, ABI)?
+
+## 8. The review of this note (2026-12-27, nothing High) and what changes
+
+The reviewer read commit 23729d3. Slice 2 stands as written; slice 1 may be built once
+K1 to K3 are answered. Where a point below differs from a section above, the point
+below is the design.
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-RT-1 | Medium | the trap's `asm!` must not carry `nomem` or `readonly`: the kernel writes the message buffer during the trap, and an `asm!` that promises no memory effect lets the compiler keep buffer words across it | the block carries neither option, its ledger row says why, and a host test reads a buffer word that the test double changes inside `enter` |
+| C-RT-2 | Medium | the rate page is a second region the kernel writes at any moment (a new rate, a jump); a torn read gives a deadline in the wrong unit | read as atomics under the version protocol the kernel publishes (asked of the kernel thread, K7). The buffer constructor's contract (§3.4) adds: set as no other thread's buffer |
+| C-RT-3 | Medium | a `Revoke` on the root task's own slot takes back every copy made from it, not one grant's | every grant gets an intermediate copy: root slot, then the grant's copy, then the cell's copy or mint. The ledger row names the grant's copy, and taking a cell down revokes those, so one cell's end takes nothing of another's (§4.3) |
+
+Further points, all taken:
+
+- **R1.** The seed is overwritten with volatile stores, so the overwrite cannot be
+  dropped as a dead store; the copy lives in one place and is zeroed when dropped.
+  The time counter is read fenced, as the kernel reads it since C-T-15; whether the
+  pinned toolchain's `_rdtsc` is a safe function is checked before it is given an
+  `unsafe` line. `again` takes `ZERO_STEP` from `columen-abi`; for `Busy`, which has no
+  computable bound, it makes a `Yield` between tries and ends at its bound with an
+  error that is said, never silently.
+- **R2. The loader is a cell of its own from slice 3**, not a library inside the root
+  task. Endorsing images means holding the `ExecGrant`, and a loader inside the root
+  task would make every loader bug a bug of the critical set and put every ticket in
+  the root task's address space. The loader cell gets what loading needs and no more:
+  authority to endorse derived from the grant, memory for the cells it builds, and an
+  endpoint to the root task. §4.1's first rule becomes this; in slice 2 the root task
+  starts nothing but its own second thread. §6's sketch is otherwise unchanged.
+- **R3.** The comparison with the argument table is not enough alone: it does not
+  check which register carries what, the label and rights encodings, or the order of
+  errors. If the kernel's reader cannot be used from our tests (K2), the request to
+  the kernel thread is that the decoder the kernel runs (the message's read, the slot
+  address and rights decode) lives in `columen-abi`, so the runtime's encoding is
+  round-tripped through it. The boot under Vaahana makes every method the runtime
+  offers once by a real trap.
+- **R4.** Memory is given as child untyped objects (a `Retype` of untyped memory into
+  smaller untyped objects), never as copies of one untyped capability: copies share
+  one watermark, so one cell's `Retype` would eat another's room, and a copy without
+  the owner's right cannot retype at all. Each ledger row says which kind of grant it
+  is.
+- **§4.4.** A suspended thread still holds its SchedContext and its memory. The fault
+  loop unbinds the thread's time when it suspends it, so a cell that faults cannot
+  keep a budget pinned; its memory stays until the cell is taken down.
+- **§3.6, `Slots`.** It hands out no index the kernel reserves, taken from
+  `columen-abi` and the boot information's free range, not only never index 0.
+- **K3.** `SAY` behind the feature `test-kernel`, with a compile-time assertion that
+  no build without the feature holds the trap number, so it cannot ship.
