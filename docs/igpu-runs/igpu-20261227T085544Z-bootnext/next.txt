@@ -1,0 +1,561 @@
+module a64f103d6405fef79f5735fd5a7b83e8, executor d96befd6657779bba27ca94548d29b7d, driver db0ae30f932e0a0f68e979c61a228a2b; kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+gate ok: 0 the module
+===== 1. a depth-only discard alone
+-- fixture, on, run 1: exit 0, arm named
+PASS: 9 depth-only passes with a discarding pixel shader, every texel exact
+-- fixture, off, run 1: exit 1, arm named
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 1: 32768 of 65536 texels wrong  WRONG
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 2: 32768 of 65536 texels wrong  WRONG
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 3: 32768 of 65536 texels wrong  WRONG
+  first wrong (8,0) 0.5 want 0.75
+8-pixel squares discarded, pass 1: 32768 of 65536 texels wrong  WRONG
+-- fixture, on, run 2: exit 0, arm named
+PASS: 9 depth-only passes with a discarding pixel shader, every texel exact
+-- fixture, off, run 2: exit 1, arm named
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 1: 32768 of 65536 texels wrong  WRONG
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 2: 32768 of 65536 texels wrong  WRONG
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 3: 32768 of 65536 texels wrong  WRONG
+  first wrong (8,0) 0.5 want 0.75
+8-pixel squares discarded, pass 1: 32768 of 65536 texels wrong  WRONG
+-- fixture, on, run 3: exit 0, arm named
+PASS: 9 depth-only passes with a discarding pixel shader, every texel exact
+-- fixture, off, run 3: exit 1, arm named
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 1: 32768 of 65536 texels wrong  WRONG
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 2: 32768 of 65536 texels wrong  WRONG
+  first wrong (1,0) 0.5 want 0.75
+checkerboard discarded, pass 3: 32768 of 65536 texels wrong  WRONG
+  first wrong (8,0) 0.5 want 0.75
+8-pixel squares discarded, pass 1: 32768 of 65536 texels wrong  WRONG
+gate ok: 1 on: every texel exact, 3 of 3
+gate ok: 1 off (the control): the checkerboard is wrong in every pass, 3 of 3
+===== 2. Ludus's three cut-out shadow tests
+-- ludus cut-on-1: exit 0, arm named
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 2154 of 921551 differ, 6 without the sun, 60135 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+a batch of blocks, blended, with a texture: seen 9 px disagree, 0 off outlines; lit 10 of 921591 differ, 8 without the sun, 111076 unlike it opaque; the wall behind in 921600 px
+a batch of blocks, blended, with none: seen 9 px disagree, 0 off outlines; lit 14 of 921591 differ, 8 without the sun, 128560 unlike it opaque; the wall behind in 921600 px
+two bent arms, cut out: seen 12 px disagree, 0 off outlines; lit 193 of 921590 differ, 0 without the sun, 28293 unlike it opaque; the wall behind in 710629 px
+two bent arms, cut out: the rule counts 25448 px with the cut left out and 27312 with an object nearer
+two bent arms, blended, with a texture: seen 0 px disagree, 0 off outlines; lit 1 of 921600 differ, 1 without the sun, 45029 unlike it opaque; the wall behind in 749517 px
+two bent arms, blended, with none: seen 0 px disagree, 0 off outlines; lit 2 of 921600 differ, 1 without the sun, 50002 unlike it opaque; the wall behind in 749517 px
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ba
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching furt
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes, cut out and blended: 1329 of 921534 px differ, 57254 unlike the scene lit through everything; with a spot moved 1258; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes without the sun: 843 of 921530 px differ, 84558 unlike the scene lit through everything; with a spot moved 870; map passes (3, 0) then (3, 2) then (4, 3)
+-- ludus cut-off-1: exit 101, arm named
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 17233 of 921551 differ, 6 without the sun, 55900 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ba
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching furt
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+thread 'a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them' (100288) panicked at tests/reference.rs:2592:13:
+a batch of blocks, cut out: 17233 of 921551 pixels differ: 213 px brighter than the reference and 17020 darker, in x 219..=873 y 93..=719, most on (pixels, object) [(6227, 0), (682, 14), (592, 1), (520, 26)]
+thread 'cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them' (100299) panicked at tests/reference.rs:2480:5:
+4703 of 4705 px lit through the holes are not, with the sun from a side
+thread 'spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them' (100310) panicked at tests/reference.rs:2707:13:
+finishes, cut out and blended, turned: 14088 pixels differ: 329 px brighter than the reference and 13759 darker, in x 109..=951 y 187..=639, most on (pixels, object) [(8831, 1), (4280, 3), (525, 2), (306, 4)]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 31 filtered out; finished in 24.35s
+-- ludus cut-on-2: exit 0, arm named
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 2154 of 921551 differ, 6 without the sun, 60135 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+a batch of blocks, blended, with a texture: seen 9 px disagree, 0 off outlines; lit 10 of 921591 differ, 8 without the sun, 111076 unlike it opaque; the wall behind in 921600 px
+a batch of blocks, blended, with none: seen 9 px disagree, 0 off outlines; lit 14 of 921591 differ, 8 without the sun, 128560 unlike it opaque; the wall behind in 921600 px
+two bent arms, cut out: seen 12 px disagree, 0 off outlines; lit 193 of 921590 differ, 0 without the sun, 28293 unlike it opaque; the wall behind in 710629 px
+two bent arms, cut out: the rule counts 25448 px with the cut left out and 27312 with an object nearer
+two bent arms, blended, with a texture: seen 0 px disagree, 0 off outlines; lit 1 of 921600 differ, 1 without the sun, 45029 unlike it opaque; the wall behind in 749517 px
+two bent arms, blended, with none: seen 0 px disagree, 0 off outlines; lit 2 of 921600 differ, 1 without the sun, 50002 unlike it opaque; the wall behind in 749517 px
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ba
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching furt
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes, cut out and blended: 1329 of 921534 px differ, 57254 unlike the scene lit through everything; with a spot moved 1258; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes without the sun: 843 of 921530 px differ, 84558 unlike the scene lit through everything; with a spot moved 870; map passes (3, 0) then (3, 2) then (4, 3)
+-- ludus cut-off-2: exit 101, arm named
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 17233 of 921551 differ, 6 without the sun, 55900 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ba
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching furt
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+thread 'a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them' (100411) panicked at tests/reference.rs:2592:13:
+a batch of blocks, cut out: 17233 of 921551 pixels differ: 213 px brighter than the reference and 17020 darker, in x 219..=873 y 93..=719, most on (pixels, object) [(6227, 0), (682, 14), (592, 1), (520, 26)]
+thread 'cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them' (100422) panicked at tests/reference.rs:2480:5:
+4703 of 4705 px lit through the holes are not, with the sun from a side
+thread 'spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them' (100433) panicked at tests/reference.rs:2707:13:
+finishes, cut out and blended, turned: 14088 pixels differ: 329 px brighter than the reference and 13759 darker, in x 109..=951 y 187..=639, most on (pixels, object) [(8831, 1), (4280, 3), (525, 2), (306, 4)]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 31 filtered out; finished in 24.40s
+-- ludus cut-on-3: exit 0, arm named
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 2154 of 921551 differ, 6 without the sun, 60135 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+a batch of blocks, blended, with a texture: seen 9 px disagree, 0 off outlines; lit 10 of 921591 differ, 8 without the sun, 111076 unlike it opaque; the wall behind in 921600 px
+a batch of blocks, blended, with none: seen 9 px disagree, 0 off outlines; lit 14 of 921591 differ, 8 without the sun, 128560 unlike it opaque; the wall behind in 921600 px
+two bent arms, cut out: seen 12 px disagree, 0 off outlines; lit 193 of 921590 differ, 0 without the sun, 28293 unlike it opaque; the wall behind in 710629 px
+two bent arms, cut out: the rule counts 25448 px with the cut left out and 27312 with an object nearer
+two bent arms, blended, with a texture: seen 0 px disagree, 0 off outlines; lit 1 of 921600 differ, 1 without the sun, 45029 unlike it opaque; the wall behind in 749517 px
+two bent arms, blended, with none: seen 0 px disagree, 0 off outlines; lit 2 of 921600 differ, 1 without the sun, 50002 unlike it opaque; the wall behind in 749517 px
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ba
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching furt
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes, cut out and blended: 1329 of 921534 px differ, 57254 unlike the scene lit through everything; with a spot moved 1258; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes without the sun: 843 of 921530 px differ, 84558 unlike the scene lit through everything; with a spot moved 870; map passes (3, 0) then (3, 2) then (4, 3)
+-- ludus cut-off-3: exit 101, arm named
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 17233 of 921551 differ, 6 without the sun, 55900 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ba
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching furt
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+thread 'a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them' (100538) panicked at tests/reference.rs:2592:13:
+a batch of blocks, cut out: 17233 of 921551 pixels differ: 213 px brighter than the reference and 17020 darker, in x 219..=873 y 93..=719, most on (pixels, object) [(6227, 0), (682, 14), (592, 1), (520, 26)]
+thread 'cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them' (100550) panicked at tests/reference.rs:2480:5:
+4703 of 4705 px lit through the holes are not, with the sun from a side
+thread 'spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them' (100562) panicked at tests/reference.rs:2707:13:
+finishes, cut out and blended, turned: 14088 pixels differ: 329 px brighter than the reference and 13759 darker, in x 109..=951 y 187..=639, most on (pixels, object) [(8831, 1), (4280, 3), (525, 2), (306, 4)]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 31 filtered out; finished in 24.72s
+gate ok: 2 on: all three pass, 3 of 3
+gate ok: 2 off (the control): the batch test fails, 3 of 3
+gate ok: 2 off (the control): the turned-spot test fails, 3 of 3
+gate ok: 2 off (the control): the single-mesh test fails, 3 of 3
+===== 3. the rest of the reference tests, on
+-- ludus ref-on: exit 0, arm named
+test a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again ... adapter: atrium-vk-icd (amd:4150)
+toon ball: 78896 px of the ball compared, 4 levels, 1 differ
+toon ball under a lamp: 1 of 78896 px differ; the wall brighter in 182115 px
+test a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them ... a batch of blocks, with a finish: 921588 px compared, 302 differ, 114994 unlike the plain material's
+two bent arms, with a finish: 749516 px compared, 107 differ, 54104 unlike the plain material's
+test a_batch_is_seen_lit_and_shadowed_as_its_rows_placed_one_by_one ... a batch of 576 disagrees: 35 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=809 y 117..=677; 28 pairs of (s
+test a_batch_with_parts_left_out_is_seen_as_the_reference_sees_it ... probe side 24 rows 576 no-sun 0 no-wall 0 one-a-draw 0 apart 0: first frame 0 px wrong off outlines, 35 px disagree in all: 35 px see another object, 
+probe side 24 rows 576 no-sun 0 no-wall 0 one-a-draw 0 apart 0: again frame 0 px wrong off outlines, 35 px disagree in all: 35 px see another object, 0 the same one at another depth (worst 0.0000 of it); in x 234..=809 y
+test a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coordinates_or_refused ... ok
+test a_finish_that_names_no_texture_is_drawn_as_one_whose_textures_are_all_white ... a finish with no texture: 322536 px compared, 70 differ; with white textures 70 differ; the two frames 0 apart; 321503 unlike the plain
+test a_finishs_textures_far_off_are_read_at_their_smaller_levels_as_the_reference_reads_them ... levels: 312016 px compared, 0 differ; 304238 differ from the images read alone, where the reference itself differs in 30415
+test a_fountain_and_its_smoke_are_seen_as_the_reference_sees_them_at_three_ages ... fountain aged 0.3 s: 46 and 4 particles, 921600 px compared, 7938 touched by a particle, 0 differ (0.000%)
+fountain aged 1 s: 151 and 13 particles, 921600 px compared, 32597 touched by a particle, 0 differ (0.000%)
+fountain aged 5 s: 180 and 30 particles, 921600 px compared, 69537 touched by a particle, 0 differ (0.000%)
+test a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else ... ok
+test a_jointed_arm_is_seen_lit_and_shadowed_as_the_reference_poses_it ... ok
+test a_normal_of_nothing_and_a_placement_squashed_flat_put_nothing_unreal_in_a_frame ... squashed placements: 197620 px compared, 82 differ, none unreal
+test a_normal_texture_stretched_to_a_line_is_left_out_and_nothing_unreal_is_drawn ... a normal texture stretched to a line: 322536 px compared, 74 differ, 74 unlike no normal texture
+test a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it ... lights, 256 lamps: 306 of 921588 px differ; 101348 unlike the scene unlit, 101348 unlike its first eight lamps alone; fullest cell 32, 3070 l
+lights, 40 lamps in one place: 306 of 921588 px differ; 140207 unlike the scene unlit, 140054 unlike its first eight lamps alone; fullest cell 32, 11520 left out; first frame 175 ms
+test a_small_lamp_is_lit_where_it_is_after_the_view_steps_aside_and_draws_back ... a small lamp, view 0: 0 of 921600 px differ, 28900 lit by it
+a small lamp, view 1: 0 of 921597 px differ, 8880 lit by it
+a small lamp, view 2: 0 of 921598 px differ, 12694 lit by it
+a small lamp, view 3: 0 of 921599 px differ, 10803 lit by it
+test a_texture_whose_levels_are_not_its_halves_is_refused ... ok
+test a_timed_frame_is_the_same_frame_and_each_part_is_counted ... ok
+test a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye ... ok
+test boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps ... a long floor, by map (px, in a board's shadow, differ, differ with two metres of shadow): [[213524, 21159, 97, 5372], [158283, 14
+test choosing_what_a_full_scene_of_particles_draws_is_timed ... sprayed-us 64000 alive 71 drawn: 2607 2480 2440
+test every_fixture_scene_sees_what_the_reference_sees ... ok
+test held_geometry_is_not_sent_again_when_only_placements_change ... ok
+test meshes_with_normals_are_lit_by_them_blended_as_the_reference_lights_them ... five balls, by their normals: 247050 px compared, 67141 not reached by the sun, 164 differ, 74209 px unlike the flat mesh's
+a batch of blocks, by their normals: 921588 px compared, 350027 not reached by the sun, 305 differ, 811966 px unlike the flat mesh's
+two bent arms, by their normals: 749516 px compared, 368675 not reached by the sun, 109 differ, 610449 px unlike the flat mesh's
+test one_image_is_read_as_colour_where_it_is_colour_and_as_numbers_where_it_is_measures ... one image both ways: 312016 px compared, 0 differ; measures read as colour 238707 differ, colour read as numbers 312016 differ
+test particles_far_too_large_are_drawn_within_the_bound_as_the_reference_draws_them ... cloud: 1164 particles alive, 104 drawn, the widest 1.3270167 m, 921600 px compared, 195537 touched, 0 differ
+test point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them ... lights, plain surfaces, from a step to the side: 0 of 921595 px differ, 0 from the lights before
+lights, plain surfaces, with a light carried: 0 of 921595 px differ, 140007 from the lights before
+lights, plain surfaces: 2 of 921600 px differ; 141867 unlike the scene unlit; without each light [114313, 61366, 64, 2]; a second frame sent 0 bytes
+lights, finishes under the sun, from a step to the side: 77 of 921595 px differ, 77 from the lights before
+lights, finishes under the sun, with a light carried: 76 of 921595 px differ, 140106 from the lights before
+lights, finishes under the sun: 71 of 921530 px differ; 206255 unlike the scene unlit; without each light [164757, 57733, 10739, 12769]; a second frame sent 0 bytes
+lights, finishes, cut out and blended, from a step to the side: 123 of 921595 px differ, 123 from the lights before
+lights, finishes, cut out and blended, with a light carried: 122 of 921595 px differ, 136200 from the lights before
+lights, finishes, cut out and blended: 106 of 921534 px differ; 189915 unlike the scene unlit; without each light [155427, 49768, 6179, 9202]; a second frame sent 0 bytes
+lights, the same without the sun, from a step to the side: 7 of 921595 px differ, 7 from the lights before
+lights, the same without the sun, with a light carried: 6 of 921595 px differ, 162583 from the lights before
+lights, the same without the sun: 4 of 921534 px differ; 218420 unlike the scene unlit; without each light [188979, 60191, 11650, 9163]; a second frame sent 0 bytes
+test sunlit_scenes_match_the_reference_lighting_and_its_shadows ... ok
+test surfaces_with_a_finish_are_lit_as_the_reference_lights_them ... finishes: 322536 px compared, 70 differ
+test ten_thousand_crates_in_one_batch_are_seen_as_the_reference_sees_them ... 10,000 crates disagree: 100 px see another object, 2 the same one at another depth (worst 0.0038 of it); in x 216..=883 y 67..=717; 95 pairs o
+test textured_surfaces_match_the_reference_in_light_and_shadow ... ok
+test the_comparison_fails_when_the_camera_is_nudged ... ok
+test the_shadow_map_is_kept_only_while_its_pass_would_read_the_same ... ok
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 115.95s
+gate ok: 3 all pass, 31 ran
+-- pass_barrier, this executor: exit 0
+PASS: 3 passes order a draw's fragment storage writes before the next draw's reads across a barrier in the pass
+gate ok: 3 pass_barrier with this executor (last.sh's baseline): exit 0
+===== 4. si-client-test and the cleaner's cost
+si-client-test exit 0
+si_client_test: 39 passed, 0 failed: PASS
+gate ok: 4 si-client-test: exit 0
+cost before: cleans 115, clean_faults 0, clean_us_max 10003, clean_us_last 0, clean_ms_max 10, clean_wait_timeouts 0, hq_wait_timeouts 42, 
+cost run 1 (40 cleans): cleans 155, clean_faults 0, clean_us_max 10003, clean_us_last 0, clean_ms_max 10, clean_wait_timeouts 0, hq_wait_timeouts 43, 
+cost run 2 (40 cleans): cleans 195, clean_faults 0, clean_us_max 10003, clean_us_last 0, clean_ms_max 10, clean_wait_timeouts 0, hq_wait_timeouts 44, 
+cost run 3 (40 cleans): cleans 235, clean_faults 0, clean_us_max 10003, clean_us_last 0, clean_ms_max 10, clean_wait_timeouts 0, hq_wait_timeouts 46, 
+gate FAIL: 4 20 cleans a run, 3 of 3, and clean_us_max reads a number above 0
+===== 5. copy queues: the merged rdna2-copy-bound module (76e7d0784), copy1's sections 1 to 5
+module C 1b8b4e28e93706fd2a33e79c73734de1; si-client-test-copy a2fc60bf5f58ef981c0161259f1d80be
+gate ok: 5 C the module
+===== 5.1 9c, inject 0, x3
+-- c9-1: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9-2: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9-3: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 5.1 9c: no case-9 FAIL, the read-only refusal and the EBUSY unbind pass, 3 of 3
+gate ok: 5.1 9c ran its copies (the 64 KiB fill and 9 MiB copy)
+===== 5.2 9d and 9c hang, inject 0x10
+-- c9d: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9d copy behind: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9d copy behind: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9d copy behind: B's exit ended before the settle cap (4090 ms)
+PASS: 9d copy behind: one charge, to A (charges 0 -> 1, last uid 85592 (A 85592, B 85593))
+PASS: 9d copy behind: no uncharged reset (0 -> 0)
+PASS: 9d copy behind: B is not banned (it mints again) (ok)
+PASS: 9d copy behind: A is banned (its uid cannot mint) (Device busy)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy hang: the hung copy work fails with EIO after the hang check (Input/output error after 4055 ms)
+PASS: 9c copy hang: another queue's work behind it fails with EIO (Input/output error)
+PASS: 9c copy hang: the hung queue is lost (Input/output error)
+PASS: 9c copy hang: after the engine reset the other queue runs on (ok; 0x5555)
+PASS: 9c copy hang: a new copy queue runs after the reset (ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+copy_charges: root [2] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+copy_charge_uid: root [4294967295] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+copy_uncharged: root [0] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+gate ok: 5.2 copy_charges, copy_charge_uid, copy_uncharged: root reads them, nobody and a jailed root are refused (3 of 3)
+gate ok: 5.2 no case-9 FAIL
+gate ok: 5.2 9d ran (B behind A's hung copy)
+gate ok: 5.2 9c hang: the hung queue is lost
+2: copy_charges 2 (recorded)
+===== 5.3 9e and 9g, inject 0x20000, x3
+-- c9e-1: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 30118 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (34 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (51 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 86186 (A 86186, B 86187))
+PASS: 9e copy moving: no uncharged reset (0 -> 0)
+PASS: 9e copy moving: B is not banned (it mints again) (ok)
+PASS: 9e copy moving: A is banned (its uid cannot mint) (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9g copy own close: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9g copy own close: A's own close at the cap, holding the head, is charged to A (No error: 0; charges 1 -> 2, uid 86190 (A 86190))
+PASS: 9g copy own close: no uncharged reset (0 -> 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9e-2: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (50 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 86362 (A 86362, B 86363))
+PASS: 9e copy moving: no uncharged reset (0 -> 0)
+PASS: 9e copy moving: B is not banned (it mints again) (ok)
+PASS: 9e copy moving: A is banned (its uid cannot mint) (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 31030 MiB/s)
+PASS: 9g copy own close: A's queued work outlasts the cap 5 times over (33 ms a queue)
+PASS: 9g copy own close: A's own close at the cap, holding the head, is charged to A (No error: 0; charges 1 -> 2, uid 86366 (A 86366))
+PASS: 9g copy own close: no uncharged reset (0 -> 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+-- c9e-3: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 30118 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (34 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (51 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 86538 (A 86538, B 86539))
+PASS: 9e copy moving: no uncharged reset (0 -> 0)
+PASS: 9e copy moving: B is not banned (it mints again) (ok)
+PASS: 9e copy moving: A is banned (its uid cannot mint) (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 30118 MiB/s)
+PASS: 9g copy own close: A's queued work outlasts the cap 5 times over (34 ms a queue)
+PASS: 9g copy own close: A's own close at the cap, holding the head, is charged to A (No error: 0; charges 1 -> 2, uid 86542 (A 86542))
+PASS: 9g copy own close: no uncharged reset (0 -> 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 5.3 9e and 9g pass, no case-9 FAIL, 3 of 3
+3: the copy rate, per run (recorded):
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 30118 MiB/s)
+PASS: 9e copy moving: A's queued work outlasts the cap 5 times over (34 ms a queue)
+PASS: 9e copy moving: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9e copy moving: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9e copy moving: B's exit ended before the settle cap (51 ms)
+PASS: 9e copy moving: one charge, to A (charges 0 -> 1, last uid 86186 (A 86186, B 86187))
+===== 5.4 9f, inject 0x40000
+-- c9f: exit 0
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding is refused with EINVAL (Invalid argument)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Invalid argument, Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (No error: 0)
+PASS: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (Device busy)
+PASS: 9e copy moving: the engine's most in flight (16 GiB) drains under the 30 s settle cap (ok, 30118 MiB/s)
+PASS: 9f copy moving, head changing: A's queued work outlasts the cap 5 times over (34 ms a queue)
+PASS: 9f copy moving, head changing: A's work submitted, B's queued behind it (A No error: 0, B 0)
+PASS: 9f copy moving, head changing: A's work fails with EIO (the engine reset) (Input/output error)
+PASS: 9f copy moving, head changing: B's exit ended before the settle cap (50 ms)
+PASS: 9f copy moving, head changing: no charge (charges 0 -> 0, last uid 0 (A 86732, B 86733))
+PASS: 9f copy moving, head changing: one uncharged reset (0 -> 1)
+PASS: 9f copy moving, head changing: B is not banned (it mints again) (ok)
+PASS: 9f copy moving, head changing: A is not banned (it mints again) (minted)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 5.4 no case-9 FAIL
+gate ok: 5.4 9f ran (the head never stuck: nobody charged)
+===== 5.5 the negative control: inject 0x10000 (range checks off)
+-- c9u: exit 1
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+FAIL: 9c copy: a copy into a read-only binding is refused with EINVAL (accepted)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+FAIL: 9c copy: a copy from, and a fill into, VA where nothing is bound are refused with EINVAL (Input/output error, Input/output error)
+FAIL: 9c copy: the queue runs on after the refusals (Input/output error)
+FAIL: 9c copy: unbinding a BO a pending copy writes is refused with EBUSY (unbound (the copies may have landed first: rerun))
+PASS: 9c copy unchecked: a copy into a read-only binding faults, EIO (Input/output error)
+PASS: 9c copy unchecked: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy unchecked: the faulted queue is lost (Input/output error)
+PASS: 9c copy unchecked: another VM's copy queue runs after the fault (No error: 0)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+gate ok: 5.5 unchecked: the copy into a read-only binding faults (EIO), not refused
+gate ok: 5.5 unchecked: the read-only BO is unchanged, the faulted queue is lost
+gate ok: 5.5 unchecked: another VM's copy queue runs on
+===== 6. dead ranges: the hq self-test and its two controls
+-- new (inject 0)
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVMatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x1a0, IH_RB_WPTR 0x1a0, rptr 0x1a0
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang failed, the work between done, the second hang failed (2 range(s))
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+-- widen (inject 0x100000)
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVMatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x1a0, IH_RB_WPTR 0x1a0, rptr 0x1a0
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang failed, the work between FAILED, the second hang failed (1 range(s))
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
+-- none (inject 0x200000)
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVM no fault
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang DONE, the work between done, the second hang DONE (0 range(s))
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
+gate ok: 6 the first module is back
+gate ok: 6 both hangs read failed, the work between done, the self-test passed
+gate ok: 6 control 0x100000: the work between reads FAILED, the self-test fails
+gate ok: 6 control 0x200000: the first hang reads DONE, the self-test fails
+gate ok: witness: no reversal, assert or panic
+gate: 29 of 29 checks ran, 1 failed
+next.sh done

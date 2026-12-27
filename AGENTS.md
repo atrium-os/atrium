@@ -84,6 +84,9 @@ sh scripts/core-host-tests.sh                     # Tessera core C tests, plain 
 - `.cargo/config.toml` holds the Mac cross-link setup (rust-lld + the FreeBSD
   CRT from `sysroot/`). In cloud sessions use `. scripts/cloud-vm.sh env` and
   pass `RUSTFLAGS="$CROSS_RUSTFLAGS"` per command, never globally.
+  The linker is `scripts/cross-link/rust-lld`, a wrapper that keeps the program
+  start file out of shared libraries; do not replace it with `-C linker=rust-lld`
+  for anything that builds a `cdylib` (`scripts/cross-link-vm-check.sh`).
 - Kernel and kmods cross-build on the host with FreeBSD's
   `tools/build/make.py` (RUNBOOK §4, §13.2). Never run two `make.py` builds on
   one objdir.

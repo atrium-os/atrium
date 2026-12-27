@@ -39,6 +39,10 @@ use columen_hal::{apic, legacy, syscall};
 pub trait Enters: Hardware {
     /// The kernel's count of time now ([`Machine::time`]).
     fn time(&self) -> u64;
+    /// Whether the processor's time counter is the one the core
+    /// started with ([`Machine::counter_stands`]). Asked before the
+    /// time is.
+    fn counter_stands(&mut self) -> bool;
     /// The registers of the thread that entered, while they are
     /// nowhere else ([`Machine::registers_mut`]).
     fn registers_mut(&mut self) -> Option<&mut Registers>;
@@ -63,6 +67,9 @@ pub trait Enters: Hardware {
 impl<C: Cpu> Enters for Machine<C> {
     fn time(&self) -> u64 {
         Machine::time(self)
+    }
+    fn counter_stands(&mut self) -> bool {
+        Machine::counter_stands(self)
     }
     fn registers_mut(&mut self) -> Option<&mut Registers> {
         Machine::registers_mut(self)
@@ -108,6 +115,10 @@ pub enum Went {
     /// it with [`faulted`], unless it knows better (a test image's
     /// program that said it would make it).
     Fault(Why),
+    /// The processor's time counter was written since the core
+    /// started ([`Enters::counter_stands`]): the kernel was not told
+    /// the time and did nothing. The machine stops.
+    Moved,
     /// Something this kernel does not do yet, and must not pretend
     /// to: the machine stops.
     Unbuilt(&'static str),
@@ -1006,6 +1017,11 @@ pub fn entered<M: Mem, H: Enters>(
     entry: Entry,
     mut other: impl FnMut(&Kernel<M>, &Registers) -> bool,
 ) -> Result<Went, Fault> {
+    // A counter that was written is not the time: no deadline is
+    // looked at with it (review finding C-T-17).
+    if !hw.counter_stands() {
+        return Ok(Went::Moved);
+    }
     // The time, for every deadline the entry may look at or set.
     let began = hw.time();
     k.advance(began);
@@ -1148,6 +1164,11 @@ fn interrupted<M: Mem, H: Enters>(
     began: u64,
     vector: Option<u8>,
 ) -> Result<Went, Fault> {
+    // The kernel is told this time too, so the counter is asked
+    // again whether it is the one the core started with.
+    if !hw.counter_stands() {
+        return Ok(Went::Moved);
+    }
     let now = hw.time();
     k.advance(now);
     let counts = now.saturating_sub(began);

@@ -5706,7 +5706,75 @@ Review of 2de36fe (no High). Asked for and built:
     `--smoke-back` has a started core write its counter back by a
     hundredth of a second and the machine stops, said by that
     core (Vaahana honours the write from its PR 174 on, made for
-    this). Not reviewed.
+    this). Reviewed at 1cf9cc77 (2026-12-27): accepted; twice
+    the bound is the least that does not stop a healthy machine.
+    **C-T-17 (Low, the reviewer's; built 2026-12-27; reviewed at
+    51851340 and closed as Low with the hole named below; the
+    stop's turn at the serial line and the overflow of an
+    exception's own stack were accepted with it).** The stop above comes after the fact. A core
+    whose counter steps *forward* fires its own deadlines early
+    and runs what they wake, and nothing sees it until another
+    core enters the kernel after it; on a machine whose other
+    cores sleep that can be long. (A core set back is harmless
+    until it enters and seen when it does.) The reviewer's first
+    cure was an entry every 10 ms; the kernel has no tick by an
+    accepted decision (kernel spec §8), and the cure built needs
+    none, with the reviewer's agreement: each core keeps what
+    the register for its counter's adjustment (`IA32_TSC_ADJUST`,
+    where CPUID leaf 7 says it is there) held when the core
+    started, and reads it before it tells the kernel the time:
+    in `call::entered`, which every entry from a program goes
+    through, and where an idle core wakes (`Machine::
+    counter_stands`). A write of the counter moves the register
+    and a write of the register moves the counter, so both show.
+    A change breaks the machine (`Broken::CounterMoved`): the
+    kernel is not told the new time, no deadline is looked at,
+    and the machine stops with "a processor's time counter was
+    written after it started", said by the core whose counter it
+    was. The boot says whether the register is watched, and a
+    started core without it says so. Checks: hal test
+    `a_time_counter_that_was_written_is_seen_where_its_
+    adjustment_is_watched`; two smoke images
+    (`--smoke-forward`, `--smoke-forward-adjust`) have the first
+    started core set its counter forward by a hundredth of a
+    second by either write, and the machine stops at that core's
+    next entry with that line and no other. `--smoke-back` now
+    has its core take the register as it is after the write, so
+    that it still shows the check between cores. What stays
+    open, Low: a hypervisor that moves a virtual processor's
+    counter (nothing shows in the guest), a processor without
+    the register, and a counter that drifts; for those the stop
+    between cores is the backstop, after the fact. Not shown: an
+    early expiry counted as none (the smoke images stop before
+    any summary; the stop's own line is the evidence). The
+    reviewer's two checks: a timer interrupt that arrives while a
+    program runs comes through `call::entered` like every entry
+    from a program (`Entry::Interrupt`), so the register is read
+    first; and the second reading of the time within an
+    interrupt's entry (`interrupted`) does reach
+    `Kernel::advance`, so it has the look in front of it too
+    (built after the review). Owed: what the read costs an entry
+    under KVM, measured with and without it.
+    Under KVM (three runs at e66c3d2e, the box's Ryzen 9 9900X,
+    which has the register, as its guests do): the machine
+    stopped in all six boots of the two images, said by core 1
+    with that line. Two checks of each run missed all the same:
+    the core that stops the machine wrote without the serial
+    line's turn, the boot core was writing the first program's
+    lines at that moment, and the two came out mixed byte by
+    byte (the software machine never showed it; `--smoke-back`
+    stops at the same place and passed nine boots by luck).
+    Built for it (mine, Low, not reviewed): the core that claims
+    the stop takes the turn before its first line and keeps it
+    (`said_first`); it waits for the turn as long as a line does
+    and no longer, so a core that died with the turn still holds
+    nothing up.
+    With it (three runs at b982a19a, load 2 to 3): 249 of 249
+    each; in all twelve logs of images that stop, the line that
+    says who stops the machine and the line that says why are
+    whole, each on a line of its own. The overflow of the debug
+    exception's own stack was a double fault at
+    0xfffffffec000ef48 in all six KVM boots of the two rounds.
     Under KVM (three boots at 34c12a05, Vaahana aea4980, load
     under 1.5): the counter set back stopped the machine in all
     three, said by core 1. Two runs 239 of 239; the third missed
@@ -5724,12 +5792,25 @@ Review of 2de36fe (no High). Asked for and built:
     first run): in the main boot the host's clock ran 11 parts in
     a million against the unslewed one, steadily, no step.
     **The stack of a started core (owed Low from the review of
-    the stacks; built, not reviewed).** `--smoke-overflow-other`:
+    the stacks; built; reviewed at 1cf9cc77 and closed).** `--smoke-overflow-other`:
     the first started core runs its stack over. A double fault on
     that core's own stack for it, at an address in the page below
     that core's call stack (0xfffffffec0020...), not the boot
-    core's; core 1 says it stops the machine. Still owed: the
-    same on one of the stacks an interrupt switches to.
+    core's; core 1 says it stops the machine.
+    **The same on a stack an exception has for itself (owed from
+    the same review; built 2026-12-27, not reviewed).**
+    `--smoke-overflow-own`: the kernel raises the debug exception
+    from its own code (`INT1`, one more `unsafe` line in the
+    architecture crate, test builds only) and the entry runs the
+    stack over. The double fault names an address in the page
+    below the debug exception's stack (0xfffffffec000e...; that
+    stack is the highest of the four, so the page below it is the
+    one above the machine check's), and is taken on its own
+    stack. Shown for the debug exception's stack only, on the
+    boot core only: the three others have the same shape by the
+    same loop (`columen-kernel` `own.rs`), and a stack overrun
+    inside the double fault's own entry is a reset, which nothing
+    can say.
     The bound is in the ABI (`COUNTER_STEP_PART`).
     **The row that claimed what was not built (Low, the kernel's
     own slip, found by the reviewer's question; fixed).** The

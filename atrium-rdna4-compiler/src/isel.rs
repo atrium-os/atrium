@@ -1324,20 +1324,54 @@ impl<'a> Isel<'a> {
         Ok(())
     }
 
-    /// Buffer address: (vaddr, immediate offset).
+    /// The immediate offset range of global (and scratch) accesses:
+    /// 24-bit signed on GFX12, 12-bit signed on GFX10.3.
+    fn global_ioff_fits(&self, k: i32) -> bool {
+        if self.gfx10 {
+            (-2048..=2047).contains(&k)
+        } else {
+            (-(1 << 23)..(1 << 23)).contains(&k)
+        }
+    }
+
+    /// Buffer address: (vaddr, immediate offset). An offset past the
+    /// target's immediate range is added in a VGPR instead.
     fn address(&mut self, off: ValueId) -> Result<(O, i32), Error> {
+        let fits = |me: &Self, k: i32| me.global_ioff_fits(k);
+        self.address_within(off, fits)
+    }
+
+    /// [`Self::address`] with the immediate range `fits` decides.
+    fn address_within(&mut self, off: ValueId, fits: impl Fn(&Self, i32) -> bool) -> Result<(O, i32), Error> {
         if let Some(k) = self.consts.get(&off).copied() {
             if (k as i32) < (1 << 23) && (k as i32) >= -(1 << 23) {
                 let z = self.vreg(Class::V, 1);
-                self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(0)], 0);
-                return Ok((O::R(z, 0), k as i32));
+                if fits(self, k as i32) {
+                    self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(0)], 0);
+                    return Ok((O::R(z, 0), k as i32));
+                }
+                self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(k)], 0);
+                return Ok((O::R(z, 0), 0));
             }
         }
         if let Some(Op::Bin(BinOp::IAdd, a, b)) = self.def_of(off) {
             for (x, y) in [(a, b), (b, a)] {
                 if let (Some(k), false) = (self.consts.get(&y).copied(), self.consts.contains_key(&x)) {
                     if (k as i32).abs() < (1 << 23) {
-                        return Ok((self.in_vgpr(x)?, k as i32));
+                        let vx = self.in_vgpr(x)?;
+                        if fits(self, k as i32) {
+                            return Ok((vx, k as i32));
+                        }
+                        // `off` may be address-only (never materialised).
+                        // A 32-bit add is exact here: `vx` is the 32-bit
+                        // offset into a binding whose 64-bit base is SADDR
+                        // (PhysicalGlobal addresses never come through
+                        // address()), so it wraps as GIR's own 32-bit offset
+                        // arithmetic does; only offset + k >= 4 GiB, past
+                        // any binding, differs from the immediate form.
+                        let t = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", t, vec![vx, O::Imm(k)], 0);
+                        return Ok((t, 0));
                     }
                 }
             }
@@ -1347,7 +1381,7 @@ impl<'a> Isel<'a> {
 
     /// LDS address: (address VGPR, 16-bit immediate offset).
     fn ds_address(&mut self, off: ValueId) -> Result<(O, u16), Error> {
-        let (a, k) = self.address(off)?;
+        let (a, k) = self.address_within(off, |_, k| (0..1 << 16).contains(&k))?;
         if (0..1 << 16).contains(&k) {
             return Ok((a, k as u16));
         }
@@ -8110,7 +8144,7 @@ impl<'a> Isel<'a> {
             return (vaddr, base_ioff);
         }
         if let Some(sum) = base_ioff.checked_add(delta) {
-            if sum >= -(1 << 23) && sum < (1 << 23) {
+            if self.global_ioff_fits(sum) {
                 return (vaddr, sum);
             }
         }

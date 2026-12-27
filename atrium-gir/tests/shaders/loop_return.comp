@@ -1,0 +1,59 @@
+#version 450
+// Returns from inside loops of called functions (inlined: each `return`
+// branches out of the loop to the code after the call).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { uint a[64]; } ina;
+layout(std430, set = 0, binding = 1) buffer O { uint o[256]; } outo;
+
+// A value live out of the loop on both exits.
+uint f(uint id) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        acc += ina.a[(id + i) % 64u];
+        if (acc > 100u) {
+            return acc * 2u + i;
+        }
+    }
+    return acc + 7u;
+}
+
+// A return from an inner loop leaves both loops.
+uint g(uint id) {
+    uint s = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            s += ina.a[(id * 3u + i * 4u + j) % 64u];
+            if (s > 60u && j == 2u) {
+                return s * 10u + i * 4u + j;
+            }
+        }
+        s += 1u;
+    }
+    return s;
+}
+
+// A return from a switch case inside a loop (`break` there leaves the switch).
+uint h(uint id) {
+    uint s = 0u;
+    for (uint i = 0u; i < 6u; ++i) {
+        switch (ina.a[(id + i) % 64u] % 4u) {
+        case 0u: s += 1u; break;
+        case 1u: return s * 100u + i;
+        case 2u: s += 3u; break;
+        default: s += 5u; break;
+        }
+    }
+    return s + 1000u;
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint x = f(id);
+    uint y = g(id);
+    uint z = h(id);
+    // Code after the calls runs for every lane, whichever exit it took.
+    outo.o[id * 4u] = x;
+    outo.o[id * 4u + 1u] = y;
+    outo.o[id * 4u + 2u] = z;
+    outo.o[id * 4u + 3u] = x + y + z;
+}
