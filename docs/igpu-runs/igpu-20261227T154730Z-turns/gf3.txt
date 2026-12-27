@@ -1,0 +1,23 @@
+RESULT: gfxhang fault: setup ok; the job reads Input/output error after 9 ms; the other queue's still runs; gpu_resets 0 -> 0, hang_kills 0 -> 1, ih_faults 0 -> 1, fault_left 0 -> 0 (another VMID's 0 -> 0); the next graphics queue's job done (step none), 1024 of 1024 words right
+PASS: lds-cu gfxhang: the graphics job reads EIO, for the reason meant (fault: 5 after 9 ms, faults +1)
+GATE gfxfault-eio PASS
+PASS: lds-cu gfxhang: killed without a GPU reset, and counted (fault: 0 -> 0, hang_kills +1)
+GATE gfxfault-noreset PASS
+PASS: lds-cu gfxhang: another queue's running work is untouched (fault: 60)
+GATE gfxfault-other PASS
+PASS: lds-cu gfxhang: the next graphics queue's job is right, with no fault left latched (fault: 0 at none, 1024 words, fault_left +0)
+GATE gfxfault-next PASS
+si_leftover gfxhang: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 1
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

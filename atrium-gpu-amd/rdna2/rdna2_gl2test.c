@@ -267,7 +267,8 @@ gl2t_open(struct rdna2_softc *sc, struct gl2t_vm *v)
 	    (err = rdna2_fe_vm_map_bo(sc, v->vm, GL2T_CODE_VA, v->code, 1,
 	    RDNA2_VM_R | RDNA2_VM_X)) != 0)
 		return (err);
-	if ((v->q = rdna2_fe_q_new(sc, false, 0, 0, &err)) == NULL)
+	if ((v->q = rdna2_fe_q_new(sc, false, v->vmid, 0,
+	    RDNA2_NO_UID, RDNA2_FE_EXCL_NODE, 0, &err)) == NULL)
 		return (err);
 	return (0);
 }

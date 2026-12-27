@@ -2505,6 +2505,42 @@ owed. The reset runs by itself from the service task, so `EBUSY` lasts
 for one recovery. The cleaner runs when the first queue is created after
 no client shader queue was live.
 
+**Turns between owners** (`rdna2_turn.c`, branch `rdna2-turns`, not built
+yet; `kenv hw.atrium_rdna2.turns=1` at attach, off by default; design note
+§9). Every owner may hold queues, and one owner's work is on the hardware at
+a time, with the cleaner between owners.
+- While one owner has queues, submissions go straight to the ring, as before.
+  While two or more have, one job runs at a time; the rest wait on their
+  queue (`q->wait`) and the service task writes the next when a fence lands.
+  The graphics queue still has one owner at a time (`EUSERS` for another),
+  and its jobs take turns with compute.
+- `q->seq` is the last number *written*, so kill marks, dead ranges and stops
+  never touch a job that waits. The hang clock starts when a job is written.
+- Round robin is by account (the uid); work through the client node, which
+  is the compositor's, goes after every app's turn.
+- With another account waiting a job has `turn_ms` (250; `turn_comp_ms`, 100,
+  while the compositor waits), checked every 100 ms. Past it its queue is
+  killed, which is one of the three free events a minute (`rdna2_kill_note`);
+  so is a close that kills. Only a 4 s hang found with another account waiting
+  is charged at once. With the default limits that is rare: the other must
+  have begun to wait within the hang's last 0.35 s or so.
+- A job is dropped unwritten (`rdna2_hq_skip`) only while its queue is idle
+  and no GPU reset is owed, for a stuck ring's old fence can still land.
+- Root's sysctl `turn_log` gives the last 256 jobs written (number, account,
+  queue, submission), oldest first; the order tests read it.
+- Two of the 15 compute slots are set aside: the cleaner keeps a queue of its
+  own on pipe 3 queue 3, and only the client node (the compositor) may take
+  pipe 2 queue 3. So apps have 13 between them, and can't keep it out.
+- `turns` is refused, with a line in the log, with `excl=0`, `gfx_share=1` or
+  copy queues on.
+- Sysctls: `turns`, and for root `turn_handovers`, `turn_us_last`,
+  `turn_us_max`, `turn_overruns`, and two that must stay 0, `turn_overlap`
+  and `turn_foreign`. `kenv hw.atrium_rdna2.turns_test`: 1 writes a job under
+  another owner's, 2 runs the hang clock while a job waits, 4 marks waiting
+  jobs as killed with their VM's (the controls); 8 leaves one app's queue
+  stuck at a close that kills, so a GPU reset is owed.
+- Tests: `si_leftover` modes `turn*`.
+
 **The cost of a clean (baseline, igpu-20261227T094046Z-deadrace):** 65 to
 90 us over 20 single handovers, median 74 us; the longest of the 60 cleans
 before those, 203 us. That is `clean_us_last` and `clean_us_max`

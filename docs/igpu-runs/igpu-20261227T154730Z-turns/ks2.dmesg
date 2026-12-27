@@ -1,0 +1,5 @@
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed
+atrium_gpu_amd_rdna2: fe: VMID 1 compute queue lost: its oldest work hung; 1 job(s) failed (0)
+atrium_gpu_amd_rdna2: fe: compute queue: work 0x2 failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed

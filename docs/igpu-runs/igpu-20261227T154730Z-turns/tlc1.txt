@@ -1,0 +1,32 @@
+SKIP: lds-cu 1 control: Input/output error
+RESULT: turnleak lds-cu: 0 of 50 rounds, error 5; B read 0 words of A's marker, 0 not 0; 0 handovers, overlap +0
+FAIL: lds-cu turnleak: B reads zeros after each of A's turns (0 and 0)
+GATE turnleak-lds-cu FAIL
+GATE turnleak-ran-lds-cu FAIL
+GATE turnleak-turns-lds-cu FAIL
+SKIP: lds-wgp 1 control: Input/output error
+RESULT: turnleak lds-wgp: 0 of 50 rounds, error 5; B read 0 words of A's marker, 0 not 0; 0 handovers, overlap +0
+FAIL: lds-wgp turnleak: B reads zeros after each of A's turns (0 and 0)
+GATE turnleak-lds-wgp FAIL
+GATE turnleak-ran-lds-wgp FAIL
+GATE turnleak-turns-lds-wgp FAIL
+SKIP: gpr 1 control: Input/output error
+RESULT: turnleak gpr: 0 of 50 rounds, error 5; B read 0 words of A's marker, 0 not 0; 0 handovers, overlap +0
+FAIL: gpr turnleak: B reads zeros after each of A's turns (0 and 0)
+GATE turnleak-gpr FAIL
+GATE turnleak-ran-gpr FAIL
+GATE turnleak-turns-gpr FAIL
+si_leftover turnleak: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

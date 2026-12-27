@@ -1,0 +1,21 @@
+RESULT: turnclose: setup 5; A's job -1, B's -1 after -1 ms (at most 1500), B's next -1; gpu_resets +0, hang_kills +0, overruns +0, charges +0, A's mint 0
+FAIL: gpr turns: B's waiting job runs, soon after (close: -1, -1 ms)
+GATE turnclose-b FAIL
+FAIL: gpr turns: A's job fails, never done, with the GPU resets meant (close: -1, +0)
+GATE turnclose-a FAIL
+FAIL: gpr turns: charged as meant (close: +0, mint 0)
+GATE turnclose-charge FAIL
+si_leftover turnclose: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

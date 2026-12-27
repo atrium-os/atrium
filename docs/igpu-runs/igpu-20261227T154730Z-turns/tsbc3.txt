@@ -1,0 +1,21 @@
+RESULT: turnsib hang: setup 0, the killed job 5, the waiting one 5 (0 words of its run), B's 0
+FAIL: gpr turnsib: a job that waited behind a killed one of its VM runs and reads done (5)
+GATE turnsib-hang FAIL
+RESULT: turnsib limit: setup 0, the killed job 5, the waiting one 5 (0 words of its run), B's 5
+FAIL: gpr turnsib: a job that waited behind a killed one of its VM runs and reads done (5)
+GATE turnsib-limit FAIL
+GATE turnsib-marked PASS
+si_leftover turnsib: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

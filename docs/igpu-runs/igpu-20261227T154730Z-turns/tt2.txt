@@ -1,0 +1,20 @@
+RESULT: turntime one account: error 5, 0.0 us a job (submit to landed); clean 0 us last, 0 longest
+FAIL: gpr turntime ran
+GATE turntime-one FAIL
+RESULT: turntime two accounts: error 5, 0.0 us a job (submit to landed); clean 0 us last, 0 longest
+FAIL: gpr turntime ran
+GATE turntime-two FAIL
+si_leftover turntime: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

@@ -494,6 +494,24 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* The last turns, for the tests: struct rdna2_turn_ent, oldest first. Root. */
+static int
+turn_log_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	struct rdna2_turn_ent *v;
+	u_int n;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = malloc(RDNA2_TURN_LOG * sizeof(*v), M_TEMP, M_WAITOK | M_ZERO);
+	n = rdna2_turn_log(sc, v);
+	err = SYSCTL_OUT(req, v, n * sizeof(*v));
+	free(v, M_TEMP);
+	return (err);
+}
+
 /*
  * priv_canary: SDMA0_PUB_DUMMY_REG0, a dummy register outside every range a
  * client IB may write. Read it; root may write it, to show a landed write
@@ -743,6 +761,61 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.excl", &excl);
 		sc->excl = excl != 0;
 	}
+	{
+		int on = 0, ms = 250, comp = 100;
+
+		/* Owners take turns (rdna2_turn.c). At attach only. */
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns", &on);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_ms", &ms);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
+		sc->turns = on != 0;
+		if (sc->turn_test != 0)
+			device_printf(dev, "turns_test %#x: TEST BEHAVIOUR\n",
+			    sc->turn_test);
+		sc->turn_ms = MIN(MAX(ms, 10), 4000);
+		sc->turn_comp_ms = MIN(MAX(comp, 10), 4000);
+	}
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_log", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    turn_log_sysctl, "S,rdna2_turn_ent",
+	    "turns: the last 256 jobs written: number, account, queue, seq");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turns", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->turns, 0,
+	    "1: every owner may hold shader queues and their work takes turns "
+	    "(off by default; kenv hw.atrium_rdna2.turns at attach only)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_handovers", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_handovers, 0, priv_uint_sysctl, "IU",
+	    "turns: the cores cleaned for another owner's turn");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_us_last", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_us_last, 0, priv_uint_sysctl, "IU",
+	    "turns: the last handover's clean, dummy-page check included, in microseconds");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_us_max", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_us_max, 0, priv_uint_sysctl, "IU",
+	    "turns: the longest");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_overruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_overruns, 0, priv_uint_sysctl, "IU",
+	    "turns: queues killed past the limit with others waiting");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_overlap", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_overlap, 0, priv_uint_sysctl, "IU",
+	    "turns: jobs written with another owner's on the hardware (never)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_foreign", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_foreign, 0, priv_uint_sysctl, "IU",
+	    "turns: kills with another owner's work on the hardware (never)");
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->excl, 0,
