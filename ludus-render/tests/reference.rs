@@ -2292,6 +2292,45 @@ fn sheer_lighting(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> (
     (compared, wrong)
 }
 
+/// Where and which way a frame's light is off the reference's, for a
+/// failure's message: how many pixels are brighter (a shadow missing)
+/// and darker (a shadow too many), the box they lie in, and the objects
+/// they are seen on most.
+fn how_wrong(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> String {
+    let lit = shaded_at(reference, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().map_or([0.0; 3], |sun| sun.irradiance);
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let (mut brighter, mut darker) = (0, 0);
+    let (mut low, mut high) = ([usize::MAX; 2], [0usize; 2]);
+    let mut on: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for i in 0..lit.len() {
+        let object = seen[i].map(|s| s.0);
+        if object != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        let off = (0..3).map(|c| (frame.colour[i][c] - lit[i][c], LIGHT_ERROR * (scale + lit[i][c].abs())));
+        let Some((most, _)) = off.filter(|(d, limit)| d.abs() > *limit).max_by(|a, b| a.0.abs().total_cmp(&b.0.abs())) else {
+            continue;
+        };
+        if most > 0.0 {
+            brighter += 1;
+        } else {
+            darker += 1;
+        }
+        let at = [i % WIDTH, i / WIDTH];
+        for k in 0..2 {
+            low[k] = low[k].min(at[k]);
+            high[k] = high[k].max(at[k]);
+        }
+        *on.entry(object.unwrap_or(u32::MAX)).or_default() += 1;
+    }
+    let mut most: Vec<(usize, u32)> = on.into_iter().map(|(object, count)| (count, object)).collect();
+    most.sort_unstable_by(|a, b| b.cmp(a));
+    most.truncate(4);
+    format!("{brighter} px brighter than the reference and {darker} darker, in x {}..={} y {}..={}, most on (pixels, object) {most:?}", low[0], high[0], low[1], high[1])
+}
+
 #[test]
 fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them() {
     let _alone = common::alone();
@@ -2507,7 +2546,11 @@ fn a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draw
                 assert!(uncut > 1_000 && pushed > 100, "{name}: the outline rule misses faults: {uncut} and {pushed}");
             }
             assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}, {mode}: {compared} compared");
-            assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}, {mode}: {wrong} of {compared} pixels differ");
+            assert!(
+                wrong as f64 <= LIGHT_TOLERATED * compared as f64,
+                "{name}, {mode}: {wrong} of {compared} pixels differ: {}",
+                how_wrong(&frame, &scene, &scene)
+            );
             assert!(unlike > 5_000, "{name}, {mode}: alpha went unnoticed: {unlike}");
         }
     }
@@ -2618,7 +2661,11 @@ fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_t
             let stale = sheer_lighting(&frame, &next, &last).1;
             changes.push(format!("{change}: {wrong} differ, {stale} from before"));
             assert_eq!(drawn, 1, "{name}: a spot {change} draws its map again");
-            assert!(wrong as f64 <= LIGHT_TOLERATED * (WIDTH * HEIGHT) as f64, "{name}, {change}: {wrong} pixels differ");
+            assert!(
+                wrong as f64 <= LIGHT_TOLERATED * (WIDTH * HEIGHT) as f64,
+                "{name}, {change}: {wrong} pixels differ: {}",
+                how_wrong(&frame, &next, &next)
+            );
             assert!(change == "reaching further" || stale > 10 * wrong.max(500), "{name}: a spot {change} kept its old shadow: {stale}");
             last = next;
         }

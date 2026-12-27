@@ -3014,6 +3014,21 @@ Not yet run: it needs the iGPU.
   12288"; the spot maps' transforms after the light rows, step 5).
   Reproducers: `ludus-render/examples/igpu-repro/`. Nothing else is
   refused once those two are out of the way (tried on a scratch copy).
+- **Steps 3 to 7 on the iGPU, with the compiler fixed (igpu-42, 27
+  December, f44d9d71 with `gir-loop-return`, module 58d04f00): 12 of 13
+  and 60 of 61.** All 27 shaders compile and run. The reference
+  program passes 32 of its 34 tests there (blend, rows, skin 2 of 2):
+  lights, spots that cast shadows, the sun's further maps and
+  single-mesh cut-outs and blends all agree with the reference. The lit
+  yard's big play ran with its lamp and its shadowed spot, every frame
+  shown; median frame 40.4 ms (draw 28.8, show 11.5), one run, lit, so
+  not comparable with M5's 24.9 ms. Two cases fail, both cut-outs
+  under a shadow map, both passing on llvmpipe and the CPU backend:
+  a batch of cut-out blocks under the sun (seen right, 6 px off
+  without the sun, 17,233 of 921,551 off with it: the batch's cut
+  shadow), and the cut-out finishes after their spot turns and its map
+  is drawn again (14,088 px). Cause not yet known; the failing
+  assertions now say which way and where the light is off.
 - **A refused shader no longer reaches a boot.**
   `ludus-render/examples/igpu_shaders.rs` puts every shader through that
   compiler on the host (front end, GIR, passes, and the gfx1036 back
