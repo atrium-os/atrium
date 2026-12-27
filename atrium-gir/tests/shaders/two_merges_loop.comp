@@ -1,0 +1,27 @@
+#version 450
+// Two pairs of arms that meet apart: the builder compiles this right or
+// refuses it.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { uint a[64]; } ina;
+layout(std430, set = 0, binding = 1) buffer O { uint o[64]; } outo;
+
+uint k(uint id) {
+    uint s = 0u;
+    for (uint i = 0u; i < 6u; ++i) {
+        // Arms 2 and 3 meet at arm 3's `return`, the others at the loop's end.
+        switch (ina.a[(id + i) % 64u] % 5u) {
+        case 0u: s += 1u;
+        case 1u: s += 2u; break;
+        case 2u: s += 3u;
+        case 3u: return s * 5u + i;
+        default: s += 4u; break;
+        }
+        s += i;
+    }
+    return s + 1000u;
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    outo.o[id] = k(id);
+}
