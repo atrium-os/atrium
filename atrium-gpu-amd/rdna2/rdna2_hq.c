@@ -668,8 +668,11 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	inject = sc->inject;
 	sc->inject &= ~RDNA2_INJECT_HQD_STUCK;	/* meant for a client's stop */
 	for (slot = 1; slot < n; slot++) {	/* 0 is the KIQ's */
-		err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
-		    slot / RDNA2_HQ_PIPES);
+		if (slot == n - 1 && (inject & RDNA2_INJECT_SLOT_FAIL) != 0)
+			err = EIO;
+		else
+			err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
+			    slot / RDNA2_HQ_PIPES);
 		if (err != 0)
 			break;
 		mtx_lock(&sc->hq_mtx);
