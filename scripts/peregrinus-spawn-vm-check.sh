@@ -20,7 +20,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-spawn 20
+gate_begin peregrinus-spawn 21
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 : "${WINSPAWN:?winspawn.exe}" "${WINRAWSYS:?winrawsys.exe}" "${WINHOMEAS:?winhomeas.exe}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
@@ -265,6 +265,15 @@ echo "    refused at: ${HN:-never} MiB; jaild logged both rules for the jail: ${
 # is then ended somewhere past its limit or not at all.
 check "a program that asks for 1 GiB under a 256 MiB limit is refused memory at the limit, not ended later" "1 1 1 1 0 0 1" \
     "$(got "cat $P/commit.set") $([ "${HRULE:-0}" -ge 1 ] && echo 1 || echo 0) $([ "${HN:-9999}" -le 256 ] && echo 1 || echo 0) $([ "${HT:-9999}" -le 256 ] && echo 1 || echo 0) $(has "$R" '^hog: all of it$') $(has "$R" '^rc=0$') $([ "$RT" -le 10 ] && echo 1 || echo 0)"
+
+# The program and the runtime share the jail's budget. A program refused at the very end
+# of it must still leave by its own ExitProcess(4): without a spare held back for the
+# runtime, most runs died in the allocator instead ("Failed assertion", another exit code).
+"$V" "cd $P; rm -f hogs.out; i=0; while [ \$i -lt 5 ]; do timeout 60 portcullis launch ${IDP}hog >> hogs.out 2>&1 < /dev/null; echo \"rc=\$?\" >> hogs.out; i=\$((i+1)); done" >/dev/null 2>&1
+R=$(got "cat $P/hogs.out")
+echo "    five more launches: $(printf '%s\n' "$R" | grep -c '^rc=4$') left with their own exit code, $(printf '%s\n' "$R" | grep -c 'Failed assertion') died in the allocator"
+check "a refused program still leaves with its own exit code, five launches of five" "5 5 5 0" \
+    "$(printf '%s\n' "$R" | grep -c '^rc=') $(printf '%s\n' "$R" | grep -c '^hog: no memory at [0-9]* MiB, error 8$') $(printf '%s\n' "$R" | grep -c '^rc=4$') $(printf '%s\n' "$R" | grep -c 'Failed assertion')"
 
 R=$(launch big)
 check "a manifest that asks for more memory than the policy allows the class is refused, not clamped" "0 0 1" \

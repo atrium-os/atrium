@@ -841,10 +841,17 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   `scripts/vm-background-check.sh` 33 of 33 with its 96 MiB jails at `swapuse:deny=192M`.
   An app cannot fill its `/atrium` tmpfs to dodge the count: the mount is 1 MiB,
   root-owned 0755, and a create as the app's uid inside the jail fails with EACCES.
-  Open: when the Windows program is refused, the runtime then dies on a jemalloc
-  assertion (`Failed assertion: "ret"`) instead of exiting itself; the app is stopped
-  either way, but the engine's own allocations share the app's limit and need a
-  reserve or a clean exit path.
+  One fault showed there and in the cloud guest: on about three launches of four, the
+  refused program did not leave by its own `ExitProcess(4)`; the process died on a
+  jemalloc assertion (`Failed assertion: "ret"`). The program and the runtime draw on
+  one budget, and a program refused at the very end of it left a runtime thread's next
+  allocation nothing. Fixed in the engine (Vaahana `claude/win-memory-spare`): on
+  FreeBSD the runtime holds 8 MiB back, the program gets writable memory only while that
+  spare is held, a refusal hands it to the runtime, and the program's next request takes
+  it back or is refused too. So a Windows app is refused 8 MiB short of its commit
+  limit. The spawn check's 21st check launches the refused program five more times and
+  wants exit code 4 each time. Not covered: memory the C shims take with `malloc`
+  for the program does not pass through the spare.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:
