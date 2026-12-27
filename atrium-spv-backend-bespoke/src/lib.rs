@@ -4683,7 +4683,8 @@ fn emit_function(
                 return Err(BackendError::Unsupported(
                     "Derivative (dFdx/dFdy/fwidth) -- handled by cranelift".into()));
             }
-            // An implicit level is always 0 here, so a bias is the level.
+            // A bias is added to the pixel's implicit level, which the rasterizer
+            // leaves in the texture descriptor (0 where it has none).
             Op::ImageSampleImplicitLod { sampled_image, coord }
             | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
@@ -4889,6 +4890,14 @@ fn emit_function(
                 // <Xm>`, which treats reg 31 as XZR not SP).
                 // For `x2 = sp` we use `add x2, sp, #0` —
                 // the canonical SP-friendly MOV alias.
+                // A bias is added to the pixel's implicit level (v4 is free
+                // again after the copy).
+                if matches!(inst.op, Op::ImageSampleBias { .. }) {
+                    let lod = if two_extra { v3 } else { v2 };
+                    a.emit(asm::ldr_s_offset(v4, x10,
+                        atrium_spv_runtime::TEX_DESC_IMPLICIT_LOD_OFFSET as u16));
+                    a.emit(asm::fadd_s(lod, lod, v4));
+                }
                 a.emit(asm::mov_x(x0, x10));
                 a.emit(asm::mov_x(x1, x11));
                 a.emit(asm::add_imm_x(x2, sp, 0));

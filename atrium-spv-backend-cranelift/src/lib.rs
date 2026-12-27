@@ -2704,7 +2704,8 @@ impl FnTranslator {
                 self.scalars.insert(result.id, res);
                 Ok(())
             }
-            // An implicit level is always 0 here, so a bias is the level.
+            // A bias is added to the pixel's implicit level, which the rasterizer
+            // leaves in the texture descriptor (0 where it has none).
             Op::ImageSampleImplicitLod { sampled_image, coord }
             | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
@@ -2795,6 +2796,17 @@ impl FnTranslator {
                     pointer_type, MemFlags::new(), uniforms, desc_off);
                 let samp_ptr = builder.ins().load(
                     pointer_type, MemFlags::new(), uniforms, desc_off + 8);
+                let (third_extra, lod_extra) =
+                    if matches!(inst.op, Op::ImageSampleBias { .. }) {
+                        let implicit = builder.ins().load(
+                            clif_types::F32, MemFlags::new(), tex_ptr,
+                            atrium_spv_runtime::TEX_DESC_IMPLICIT_LOD_OFFSET as i32);
+                        // 2D: the level is in the "third" slot.
+                        match lod_extra {
+                            Some(l) => (third_extra, Some(builder.ins().fadd(l, implicit))),
+                            None => (third_extra.map(|l| builder.ins().fadd(l, implicit)), None),
+                        }
+                    } else { (third_extra, lod_extra) };
 
                 // 16-byte stack slot for the out_rgba pixel.
                 let slot = builder.create_sized_stack_slot(

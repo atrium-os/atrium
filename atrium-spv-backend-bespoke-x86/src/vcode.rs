@@ -21,6 +21,9 @@ use atrium_spv_ir::{
 
 use crate::{unsupported, BackendError};
 
+/// `TexDesc::implicit_lod` (atrium_spv_runtime::TEX_DESC_IMPLICIT_LOD_OFFSET).
+pub(crate) const TEX_DESC_IMPLICIT_LOD: i32 = 48;
+
 /// `atrium_spv_runtime::IMG_TABLE_BARRIER_OFFSET`: the image table's slot
 /// for the workgroup barrier function. Pinned by a unit test.
 pub(crate) const IMG_TABLE_BARRIER_OFFSET: i32 = 64;
@@ -2083,7 +2086,8 @@ impl<'f> Lower<'f> {
                 let table = self.arg(Arg::FsUniforms);
                 self.call_helper(table, 72, vec![CArg::V(v[0]), CArg::Imm(site), CArg::Imm(*axis as i32)], Some(d[0]));
             }
-            // An implicit level is always 0 here, so a bias is the level.
+            // A bias is added to the pixel's implicit level, which the rasterizer
+            // leaves in the texture descriptor (0 where it has none).
             Op::ImageSampleImplicitLod { sampled_image, coord }
             | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
@@ -2099,6 +2103,19 @@ impl<'f> Lower<'f> {
                     Op::ImageSampleExplicitLod { lod, .. }
                     | Op::ImageSampleBias { bias: lod, .. } => Some(self.lanes_class(lod, Class::X, 1, &name)?[0]),
                     _ => None,
+                };
+                let table = self.arg(Arg::FsUniforms);
+                let lod = match (&inst.op, lod) {
+                    (Op::ImageSampleBias { .. }, Some(bias)) => {
+                        let desc = self.vreg(Class::P);
+                        self.code.push(M::PLoad { d: desc, addr: Addr { base: Base::V(table), off: frag_desc(b) } });
+                        let implicit = self.vreg(Class::X);
+                        self.code.push(M::XLoad { d: implicit, addr: Addr { base: Base::V(desc), off: TEX_DESC_IMPLICIT_LOD } });
+                        let sum = self.vreg(Class::X);
+                        self.code.push(M::XBin { op: XOp::Add, d: sum, a: bias, b: implicit });
+                        Some(sum)
+                    }
+                    (_, lod) => lod,
                 };
                 let fn_off = match (is_cube, is_array, lod.is_some()) {
                     (true, _, true) => 56,
@@ -2120,7 +2137,6 @@ impl<'f> Lower<'f> {
                 // 2D + lod: the lod takes the third slot.
                 args.extend(lod.map(CArg::V));
                 args.push(CArg::OutBuf);
-                let table = self.arg(Arg::FsUniforms);
                 self.call_helper(table, fn_off, args, None);
                 self.out_buf_result(inst, 4)?;
             }

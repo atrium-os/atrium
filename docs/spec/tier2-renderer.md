@@ -1430,14 +1430,20 @@ specifically supports:
   vec3(dir), lod)` now compile through both backends.
   `Image-Operands::Bias` (Arc 36): GLSL `texture(sampler2D,
   uv, bias)` lowers to `OpImageSampleImplicitLod` with the
-  `Bias` image-operand.  Tier-2's implicit-LOD collapses to
-  mip 0 (no 2×2 quad), so the bias *is* the effective LOD.
-  The frontend keeps the bias (`Op::ImageSampleBias`; the GPU
-  compilers use it as one) and each CPU backend samples it as
-  an `Op::ImageSampleExplicitLod` at that level, with the
-  existing `sample_2d_lod` (#16) helper.  A shader that writes
-  `gl_SampleMask` is refused: the CPU backends have no
-  argument for it.
+  `Bias` image-operand.  The frontend keeps the bias
+  (`Op::ImageSampleBias`; the GPU compilers use it as one).
+  Each CPU backend adds it to the pixel's implicit level and
+  samples there with the `*_lod` helper, which applies the
+  sampler's clamp.  The rasterizer works that level out from
+  the derivatives of varying lanes 0 and 1, scaled by the
+  texture's size, and leaves it in `TexDesc::implicit_lod`.
+  **Gap:** it does so only for the texture at binding 0, when
+  that has more than one level.  Elsewhere the implicit level
+  is 0, so the bias alone is the level.
+  **Not supported on the CPU renderer: `gl_SampleMask`.** A
+  shader that writes it is refused by name, since the CPU
+  backends have no argument for it.  If a real shader needs
+  it, it could be a discard when bit 0 is clear.
   Projective texturing (Arc 37): `OpImageSampleProjImplicitLod`
   / `OpImageSampleProjExplicitLod` lower at the frontend with
   `Op::VectorExtract` (per-lane peel) + `Op::FDiv` (per-lane

@@ -101,6 +101,7 @@ fn texture_sample_centre_rgbw() {
     // the uniforms buffer below; they must outlive the
     // shader invocations.
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -207,6 +208,7 @@ fn texture_sample_rgba32f_exact_roundtrip() {
         .flat_map(|f| f.to_le_bytes())
         .collect();
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: bytes.as_ptr(),
         width: 1, height: 1, stride_bytes: 16,
         format: TexFormat::Rgba32Float as u32,
@@ -282,6 +284,7 @@ fn texture_sample_rgba32f_exact_roundtrip() {
 fn texture_sample_r8unorm_replicates_red_alpha_one() {
     let pixels: Vec<u8> = vec![200];  // single texel.
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 1, height: 1, stride_bytes: 1,
         format: TexFormat::R8Unorm as u32,
@@ -355,6 +358,7 @@ fn texture_sample_r8unorm_replicates_red_alpha_one() {
 fn texture_sample_rgba8srgb_exact_roundtrip() {
     let pixels: Vec<u8> = vec![128, 128, 128, 200];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 1, height: 1, stride_bytes: 4,
         format: TexFormat::Rgba8Srgb as u32,
@@ -440,6 +444,7 @@ fn texture_sample_rgba16f_exact_roundtrip() {
         .flat_map(|h| h.to_le_bytes())
         .collect();
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: bytes.as_ptr(),
         width: 1, height: 1, stride_bytes: 8,
         format: TexFormat::Rgba16Float as u32,
@@ -604,6 +609,7 @@ fn texture_sample_tinted() {
         255, 255, 255, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -750,6 +756,7 @@ fn run_dref_shader(dref_val: f32, expected: f32) {
     // 1x1 texture with R = 128/255 ≈ 0.502, sampled at centre.
     let pixels: Vec<u8> = vec![128, 0, 0, 255];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 1, height: 1, stride_bytes: 4,
         format: TexFormat::Rgba8Unorm as u32,
@@ -887,6 +894,7 @@ fn build_sample_proj_dref_shader(dref_val: f32) -> Vec<u8> {
 fn run_proj_dref_shader(dref_val: f32, expected: f32) {
     let pixels: Vec<u8> = vec![128, 0, 0, 255];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 1, height: 1, stride_bytes: 4,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1031,6 +1039,7 @@ fn texture_dref_gather_counts_match() {
         ( 1.0 * 255.0) as u8, 0, 0, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1192,6 +1201,7 @@ fn texture_sample_proj_explicit_lod() {
         255, 255, 255, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1326,6 +1336,7 @@ fn build_query_lod_shader() -> Vec<u8> {
 fn texture_query_lod_returns_zero_vec2() {
     let pixels: Vec<u8> = vec![255, 0, 0, 255];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 1, height: 1, stride_bytes: 4,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1463,6 +1474,7 @@ fn texture_sample_proj_implicit_lod() {
         255, 255, 255, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1604,6 +1616,7 @@ fn texture_sample_implicit_lod_with_bias() {
         255, 255, 255, 255,
     ];
     let tex_desc = TexDesc {
+        implicit_lod: 0.0,
         data: pixels.as_ptr(),
         width: 2, height: 2, stride_bytes: 8,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1668,13 +1681,14 @@ fn texture_sample_implicit_lod_with_bias() {
     assert!((p[3] - 1.0).abs() < 1e-6);
 }
 
-/// The CPU renderer's implicit level is 0, so a bias of 1 reads level 1 and a
-/// negative one still reads level 0. (The interpreter has no mip levels.)
+/// The bias is added to the implicit level the descriptor carries, and the sum
+/// is clamped to the levels there are. (The interpreter has no mip levels.)
 #[test]
 fn texture_sample_bias_picks_the_mip_level() {
     let level0: Vec<u8> = [255, 0, 0, 255].repeat(4);
     let level1: Vec<u8> = vec![0, 0, 255, 255];
     let desc = |data: &[u8], side: u32, mips: &[TexDesc]| TexDesc {
+        implicit_lod: 0.0,
         data: data.as_ptr(),
         width: side, height: side, stride_bytes: side * 4,
         format: TexFormat::Rgba8Unorm as u32,
@@ -1683,7 +1697,7 @@ fn texture_sample_bias_picks_the_mip_level() {
         mip_descs: if mips.is_empty() { std::ptr::null() } else { mips.as_ptr() },
     };
     let mips = [desc(&level0, 2, &[]), desc(&level1, 1, &[])];
-    let tex_desc = desc(&level0, 2, &mips);
+    let mut tex_desc = desc(&level0, 2, &mips);
     let samp_desc = SamplerDesc {
         mip_linear: 0,
         mag_filter: FilterMode::Linear as u32,
@@ -1712,13 +1726,18 @@ fn texture_sample_bias_picks_the_mip_level() {
     let inputs = ShaderInputs { uniforms, ..ShaderInputs::default() };
     let red = [1.0, 0.0, 0.0, 1.0];
     let blue = [0.0, 0.0, 1.0, 1.0];
-    for (bias, want) in [(0.0, red), (1.0, blue), (-1.0, red)] {
+    for (implicit, bias, want) in [
+        (0.0, 0.0, red), (0.0, 1.0, blue), (0.0, -1.0, red),
+        (1.0, 0.0, blue), (1.0, -1.0, red), (-1.0, 1.0, red), (3.0, -1.0, blue),
+    ] {
+        // SAFETY: `inputs` holds this address; no shader is running.
+        unsafe { (&raw mut tex_desc.implicit_lod).write_volatile(implicit) };
         let spirv = build_sample_centre_bias_shader(bias);
         let runners: [&dyn ShaderRunner; 2] = [&CraneliftRunner, &BespokeRunner];
         for runner in runners {
             let out = runner.run(&spirv, &inputs)
                 .unwrap_or_else(|e| panic!("bias {bias}: {}: {e}", runner.name()));
-            assert_eq!(out.pixels[0], want, "bias {bias}: {}", runner.name());
+            assert_eq!(out.pixels[0], want, "level {implicit} bias {bias}: {}", runner.name());
         }
     }
 }
