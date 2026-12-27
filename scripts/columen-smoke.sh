@@ -35,7 +35,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 238; else gate_begin columen-smoke 232; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 245; else gate_begin columen-smoke 239; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -97,13 +97,19 @@ boot() {
     mkdir -p "$RUN/esp/EFI/BOOT"
     cp "$1" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
     code=0
+    # Under KVM the host's clocks are kept beside the serial log
+    # (Vaahana's --clock-trace): the guest's timers are fired from
+    # the host's clock and its counter is the processor's, and a
+    # timer that comes early is read against the two.
+    clock=""
+    if [ "$ACCEL" = kvm ]; then clock="--clock-trace $2.clock"; fi
     # The loader as the one file of the boot volume; the exit port
     # as QEMU has it; a reset ends the run; Vaahana's own timeout
     # ends a run that hangs with 124, as `timeout` does.
     # shellcheck disable=SC2086
     timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
         --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
-        --exit-port --no-reboot --timeout 150 --cpu="$CPU" ${EXTRA:-} \
+        --exit-port --no-reboot --timeout 150 --cpu="$CPU" $clock ${EXTRA:-} \
         < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
     # The firmware colours its lines; the kernel does not.
     tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
@@ -563,6 +569,33 @@ check "the kernel said it was a double fault" 1 \
 check "the fault was at the unmapped page below the stack" 1 \
     "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec000[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
 check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a stack that runs over')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
+
+# The same on a started core (owed from the review of the stacks): its
+# call stack ends at a page that is not mapped too, in its own pages
+# of the kernel's region, and the double fault is taken on a stack of
+# that core's own. The core says so itself and stops the machine.
+OVERFLOW_OTHER="$(sh "$ROOT/scripts/columen-image.sh" --smoke-overflow-other)" || gate_abort "the images did not build"
+boot "$OVERFLOW_OTHER" "$LOG.overflow-other"
+check "a started core's stack that runs over: the run ended through the exit port, stopped" 35 "$code"
+check "core 1 said it stops the machine, for a double fault" 1,1 \
+    "$(has '^columen: the machine is stopped by core 1$'),$(has '^columen: STOP kernel fault: vector 8 (double fault), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+check "the fault was at the unmapped page below that core's stack, not the boot core's" 1,0 \
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec002[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0020[0-9a-f][0-9a-f][0-9a-f] '),$(has ' address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
+check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a started core.s stack that runs over')" = 1 ] && has 'TEST FAILED' || echo missing)"
+
+# A time counter that falls out of step after the processors started
+# (review finding C-T-14): this image has the first started core set
+# its own counter back by a hundredth of a second once it runs. The
+# next count it tells the kernel lies below one told before, and the
+# core that sees it stops the machine. Needs a machine that honours
+# a write of the counter (Vaahana from PR 174 on).
+BACK="$(sh "$ROOT/scripts/columen-image.sh" --smoke-back)" || gate_abort "the images did not build"
+boot "$BACK" "$LOG.back"
+check "a counter set back after the start: the run ended through the exit port, stopped" 35 "$code"
+check "the core that saw it said so and stopped the machine, once" 1,1 \
+    "$(has "^columen: STOP a core's time counter was behind another's by more than the processors' counters may differ"),$(has '^columen: STOP')"
+check "every processor had started in step before it" 1,0 \
+    "$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out')"
 
 # A fault before the kernel has made its own tables is taken through
 # the image's first ones: said, with the stack it was taken on (the
