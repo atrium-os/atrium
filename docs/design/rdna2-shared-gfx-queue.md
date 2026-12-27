@@ -182,7 +182,7 @@ reading them. Two ways, checked in this order:
   parameters (SPI puts them in its LDS) leaves 1278 of 32768 words, and
   one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
   without it 11678 and 163840 of 327680 leak (the same run).
-  GDS does not apply (clients get none).
+  GDS is not tested: see 9.8, "GDS".
 - Cost, not counting making and stopping its queue: 65 to 90 us a clean over
   20 single handovers, median 74 us; the longest of 60 more 203 us
   (igpu-20261227T094046Z-deadrace; `clean_us_last`, `clean_us_max`). The
@@ -338,7 +338,8 @@ exist, and the review. Each boot needs Shankar's yes.
 ## 9. Two accounts at once: taking turns on every queue (proposal, rewritten 2026-12-27)
 
 Reviewed 2026-12-27 and sound as a first step; its answers are folded in
-(9.7). Nothing of it is built. Where it differs from §2 to §5 and §7,
+(9.7). Step (b) is built and on main, off by default (run
+igpu-20261227T173743Z-turns). Step (c) is designed in 9.8, not built. Where it differs from §2 to §5 and §7,
 this section holds. An **owner** is whom the cleaner separates: a jail and
 its uid, or the client node's opener. An **account** is whom turns are shared
 among: the app's uid (each app has its own for each person), or the owner
@@ -580,3 +581,92 @@ numbers and decides whether `turns` goes on by default.
 - **Shankar's to choose when `turns` is to go on by default:** the turn's
   limit, since it kills slow jobs that work (the fourth such kill in a
   minute bans the app for 60 s).
+
+### 9.8 Step (c) in detail: virtual graphics queues (proposal, 2026-12-27)
+
+Not reviewed, nothing built. From reading the driver; what is not known is
+said.
+
+**The virtual queue becomes a queue with its own numbers.** Today's
+(`gfx_share`) borrows the shared ring's: its `seq` is a ring number, and its
+fence, dead ranges and "busy" are read from the ring. A waiting job has no
+ring number, and a skipped one (`rdna2_hq_skip`) would move the ring's fence.
+So:
+- It gets a writeback page of its own, mapped in the GART in a window after
+  the hardware slots', and its own `seq` from 0. `rdna2_hq_landed`, `_busy`,
+  `_dead`, `_dropped`, `_killed` and `_skip` then read it like any queue, and
+  the `q->ring` cases in them go.
+- Each job ends with two `RELEASE_MEM`s: the virtual queue's fence first, with
+  no interrupt, then the ring's with one. Whoever sees the ring's fence sees
+  the queue's.
+- `turn_q()` walks the virtual queues after `hq_live[]`. The list becomes an
+  array of 16, the most there can be; the 17th client gets `EBUSY`. The ring
+  itself is never an owner's: it is not `held`, so turns do not see it.
+- A GPU reset gives every virtual queue its dead range from its own fence, as
+  `rdna2_hq_restore` does for a hardware queue, before the ring is programmed.
+- The ring is made for the first client and kept until detach. Making it for
+  each first client and stopping it after the last costs a KIQ round trip and
+  the preamble, and it is the only reason for `gq_gen` and `gq_making`.
+- With `turns` on, graphics clients get virtual queues. `gfx_share` alone (no
+  turns) goes: nothing uses it, and it would double every test. Its two
+  tests (`blame`, `ringfail`) move to turns.
+
+**Kill, hang and close** act on the virtual queue: kill its VMID's waves, wait
+200 ms for its last written number, then a dead range on the queue. If the
+ring does not get there, `hq_mark_bad` charges the holder of the turn, which
+is the queue itself: `rdna2_hq_own` goes as well, since under turns the oldest
+unlanded job on the ring is always the holder's.
+
+**The switch sequence** is written at the first graphics job after a
+handover, and after a GPU reset. It is about 950 dwords and the ring has
+1024, so it goes in a kernel page and the ring gets one `INDIRECT_BUFFER` in
+VMID 0:
+1. The clear-state buffer as at queue creation (`gfx10_csb`: `CONTEXT_CONTROL`,
+   every context register, `CLEAR_STATE`).
+2. `SET_PREDICATION` off, both `SET_BASE`s to 0, `NUM_INSTANCES` 1, streamout
+   enables 0, and queries stopped.
+3. The SH and uconfig registers our executor relies on without setting them.
+   The list comes from an audit of its preamble, and is part of the review.
+The wait for the previous owner's work is not needed in it: the driver writes
+the next job only after the ring's fence landed.
+- *Not known:* whether this chip takes the clear-state buffer from an IB. It
+  is written straight to the ring today. If not, the graphics ring grows to
+  16 KiB and the sequence goes there.
+- An owner's own next job does not get the sequence, so a client may rely on
+  its own state from job to job only while it is alone. Our executor sets its
+  state in every IB; the ICD's notes must say it.
+
+**The constant engine.** Its microcode is loaded and `gq_me_start` clears its
+halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
+today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses
+it. *Not known:* whether the ME and PFP run with it halted, and whether the
+preamble's `SET_BASE` for the CE partition then matters. Test: draws are exact
+with it halted; a client's `WRITE_CONST_RAM` and `DUMP_CONST_RAM` leave
+nothing. If the CP needs it, the switch clears its RAM with a kernel CE IB.
+
+**GDS: a gap that exists today, turns or not.** Section 3 says clients get no
+GDS, GWS or OA, and that an audit checks it. The module writes none of those
+registers, and nothing tests it. If the reset values let a client VMID in, GDS
+is memory that every owner shares, and the cleaner does not clear it. So:
+- first a test in `si_leftover`, one owner after another: A writes the marker
+  to GDS from a compute shader, B reads it. Its positive control is A reading
+  back its own;
+- then the attach (and every GPU reset) sets base and size 0 and no GWS or OA
+  for VMIDs 1 to 15, and the same test has to read zeros, or fault.
+  The offsets have to come from amdgpu's register headers, which are not on
+  this machine.
+
+**Commits, each reviewed:**
+1. GDS closed, with its test. Worth having on its own.
+2. The virtual queue's own fence and numbers, the kept ring, and turns over
+   them; `turns` still refuses graphics clients.
+3. The switch sequence and the constant engine, with an inject that leaves
+   each part out; then graphics clients are let in.
+4. The tests of 9.5 items 1, 1b, 3 to 7, and three accounts drawing
+   interleaved.
+All four ride in one boot, each with its own verdict.
+
+**Questions for the review:**
+- Halting the constant engine for good, against clearing its RAM?
+- Keeping the ring until detach: is an idle mapped ring a problem for GFXOFF?
+- Dropping `gfx_share` as a separate mode?
