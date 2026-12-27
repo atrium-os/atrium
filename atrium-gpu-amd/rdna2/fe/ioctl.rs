@@ -209,9 +209,11 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
 /// CLIENT_OPEN: a new minted device fd on its app's account (fe/account.rs):
 /// every mint for one `jail_id` shares it. The first mint's quota sets the
 /// limits (defaults where a field is 0); a later one may only lower a field.
-/// `owner_uid` (with CLIENT_OWNER_UID) is the app's person: a reset the app
-/// causes bans its jail and that uid for a minute (rdna2_recover.c), and a
-/// banned jail or uid, or a pause after too many such resets, gets EBUSY.
+/// `owner_uid` (with CLIENT_OWNER_UID) is the uid the app runs as (its
+/// own, one per app and person: portcullis, checked by jaild): a reset the app
+/// causes, or the fourth time in a minute its hung queues are killed, bans its jail and that
+/// uid for a minute (rdna2_recover.c). A banned jail or uid, or a pause after
+/// too many such resets, gets EBUSY.
 /// Scheduler weights, VA and in-flight caps are not kept here yet, so a
 /// request for them is refused rather than ignored.
 fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {

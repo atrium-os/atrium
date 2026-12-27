@@ -168,7 +168,8 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 		}
 	}
 	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
-	if (!clients || blame == 0)
+	if (!clients || blame == 0 ||
+	    (sc->inject & RDNA2_INJECT_NO_CHARGE) != 0)
 		sc->recover_anon = true;
 	else {
 		u_int i;
@@ -965,6 +966,14 @@ gq_settle(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t *fence,
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
 	ok = ok && gq_settled(sc, q, seq, GQ_KILL_MS);
+	mtx_lock(&sc->hq_mtx);
+	if (q->blame != 0 && (sc->inject & RDNA2_INJECT_CLOSE_STUCK) != 0) {
+		sc->inject &= ~RDNA2_INJECT_CLOSE_STUCK;
+		device_printf(sc->dev, "hq: inject: this ring counts as "
+		    "stuck\n");
+		ok = false;
+	}
+	mtx_unlock(&sc->hq_mtx);
 	device_printf(sc->dev, "hq: the graphics queue closed with work on it "
 	    "(fence %u of %u): waves killed, the ring %s\n", *fence, seq,
 	    ok ? "ran on" : "is stuck");
@@ -976,7 +985,7 @@ void
 rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t fence = 0;
-	bool killed = false, settled = true;
+	bool killed = false, settled = true, owed = false;
 	int err = 0, unmap;
 
 	if (q->live && q->gfx)
@@ -994,9 +1003,23 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (q->gfx) {
 		/* A stuck ring, or one RESET_QUEUES took off: its owner owes
 		 * a GPU reset, not the next queue made here. */
-		unmap = settled ? gq_unmap(sc, q, 0) : EBUSY;
+		if (settled && killed && q->blame != 0 &&
+		    (sc->inject & RDNA2_INJECT_CLOSE_PREEMPT) != 0) {
+			sc->inject &= ~RDNA2_INJECT_CLOSE_PREEMPT;
+			device_printf(sc->dev, "hq: inject: this preempt "
+			    "fails\n");
+			unmap = ETIMEDOUT;
+		} else
+			unmap = settled ? gq_unmap(sc, q, 0) : EBUSY;
 		if (unmap != 0)
 			err = gq_unmap(sc, q, 1);
+		if (killed)
+			sc->gq_close = RDNA2_GQCLOSE_KILLED |
+			    (settled ? 0 : RDNA2_GQCLOSE_STUCK) |
+			    (settled && unmap != 0 ? RDNA2_GQCLOSE_PREEMPT : 0) |
+			    (unmap != 0 ? RDNA2_GQCLOSE_RESETQ |
+			    RDNA2_GQCLOSE_OWED : 0) |
+			    (unmap != 0 && err == 0 ? RDNA2_GQCLOSE_RESETQ_OK : 0);
 		grbm_select(sc, 0, 0, 0, 0);
 		if (killed || unmap != 0)
 			device_printf(sc->dev, "hq: graphics queue stop: ring "
@@ -1007,8 +1030,10 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			    gc_r(sc, CP_GFX_HQD_ACTIVE),
 			    gc_r(sc, CP_GFX_HQD_DEQUEUE_REQUEST),
 			    gc_r(sc, CP_STAT));
-		if (unmap != 0)
+		if (unmap != 0) {
 			hq_mark_bad(sc, q, "would not stop", true);
+			owed = true;
+		}
 		goto out;
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
@@ -1034,9 +1059,14 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		err = ETIMEDOUT;
 	}
 	grbm_select(sc, 0, 0, 0, 0);
-	if (err != 0)
+	if (err != 0) {
 		hq_mark_bad(sc, q, "would not stop", true);
+		owed = true;
+	}
 out:
+	/* A reset owed is charged as one; a kill alone counts by itself. */
+	if (killed && !owed)
+		rdna2_kill_note(sc, q);
 	if (q->gfx && sc->gq_owner == q)
 		sc->gq_owner = NULL;
 	if (sc->hq_live[q->slot] == q)

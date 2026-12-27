@@ -748,7 +748,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = q->ring, *gone = NULL;
 	uint32_t seq, fence = 0;
-	bool killed = false;
+	bool killed = false, owed = false;
 
 	mtx_lock(&sc->hq_mtx);
 	if (!q->live) {
@@ -765,12 +765,14 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			device_printf(sc->dev, "fe: VMID %u closed with work "
 			    "the shared graphics ring will not finish\n",
 			    q->vmid);
-			(void)rdna2_hq_reset(sc, r);
+			owed = rdna2_hq_reset(sc, r) != 0;
 		}
 	}
 	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
 		fence = rdna2_hq_landed(r);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
+	if (killed && !owed)	/* a reset owed is charged by hq_mark_bad */
+		rdna2_kill_note(sc, q);
 	q->live = false;
 	/* The last client's stop frees the ring: q answers for itself now. */
 	KASSERT(q->ring_gen == sc->gq_gen, ("rdna2: stop: the shared ring was "
@@ -839,9 +841,9 @@ fe_clean_limited(struct rdna2_softc *sc)
 {
 	u_int i;
 
-	for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-		if (sc->clean_fault_ticks[i] == 0 || ticks -
-		    sc->clean_fault_ticks[i] >= RDNA2_CLEAN_WINDOW_S * hz)
+	for (i = 0; i < nitems(sc->clean_fault_at); i++)
+		if (!RDNA2_RECENT(sbinuptime(), sc->clean_fault_at[i],
+		    RDNA2_CLEAN_WINDOW_S))
 			return (false);
 	return (true);
 }
@@ -965,16 +967,16 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 	if (err == 0) {
 		mtx_lock(&sc->hq_mtx);
 		sc->clean_owed = false;
-		for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-			sc->clean_fault_ticks[i] = 0;
+		for (i = 0; i < nitems(sc->clean_fault_at); i++)
+			sc->clean_fault_at[i] = 0;
 		mtx_unlock(&sc->hq_mtx);
 		return (0);
 	}
 	mtx_lock(&sc->hq_mtx);
 	n = ++sc->clean_faults;
-	for (i = nitems(sc->clean_fault_ticks) - 1; i > 0; i--)
-		sc->clean_fault_ticks[i] = sc->clean_fault_ticks[i - 1];
-	sc->clean_fault_ticks[0] = ticks != 0 ? ticks : 1;
+	for (i = nitems(sc->clean_fault_at) - 1; i > 0; i--)
+		sc->clean_fault_at[i] = sc->clean_fault_at[i - 1];
+	sc->clean_fault_at[0] = sbinuptime();
 	limited = fe_clean_limited(sc);
 	sc->clean_owed = true;
 	sc->clean_reset = true;
@@ -1674,7 +1676,7 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	bool banned = false;
 
 	FE_GATE(sc);
-	/* A minted client's queue: its app or person banned, or all paused. */
+	/* A minted client's queue: its jail or uid banned, or all paused. */
 	if (h->blame != 0) {
 		mtx_lock(&sc->hq_mtx);
 		banned = rdna2_banned(sc, h->blame, h->blame_uid) ||
@@ -1694,6 +1696,12 @@ rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
 
 	FE_GATE(sc);
 	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
+	/* One that failed owes a GPU reset, which is charged (hq_mark_bad). */
+	if (err == 0) {
+		mtx_lock(&sc->hq_mtx);
+		rdna2_kill_note(sc, q);
+		mtx_unlock(&sc->hq_mtx);
+	}
 	FE_UNGATE(sc);
 	return (err);
 }

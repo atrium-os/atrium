@@ -86,6 +86,16 @@
  *          with kenv gfx_share 1: the shared ring's last client);
  *   hangother: a graphics queue closed under an endless job, then another
  *          account's: its job runs and it is not charged;
+ *   stuckclose: (inject 0x1000000 or 0x2000000; SI_CLOSE_WANT the
+ *          RDNA2_GQCLOSE_* bits, 43 or 45) as hangother, but the close
+ *          leaves a GPU reset owed: one reset, charged to A alone. With
+ *          0x4000000 as well nobody is charged (the control).
+ *          SI_BAN_END=1: also wait for A's ban to end;
+ *   killcharge: two accounts close hung queues: three each are free, the
+ *          fourth is charged to its account alone; an exit with many hung
+ *          queues, and a queue the hang check killed, are not charged; of
+ *          ten opened up front and closed one by one, the fourth is
+ *          (control: inject 0x4000000);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -851,7 +861,7 @@ concurrent(int ms)
  * 0: a fresh account each time), so another owner than this root process.
  */
 static int
-mint_fd(void)
+mint_uid(uint32_t uid)
 {
 	struct atrium_gpu_client_open a;
 	const char *ctl = getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
@@ -863,9 +873,21 @@ mint_fd(void)
 	memset(&a, 0, sizeof(a));
 	a.struct_size = sizeof(a);
 	a.out_device_fd = -1;
-	r = ioctl(c, ATRIUM_GPU_IOC_CLIENT_OPEN, &a);
+	if (uid != 0) {
+		a.flags = ATRIUM_GPU_CLIENT_OWNER_UID;
+		a.owner_uid = uid;
+	}
+	if ((r = ioctl(c, ATRIUM_GPU_IOC_CLIENT_OPEN, &a)) != 0)
+		r = errno;
 	close(c);
+	errno = r;
 	return (r != 0 ? -1 : (int)a.out_device_fd);
+}
+
+static int
+mint_fd(void)
+{
+	return (mint_uid(0));
 }
 
 static long
@@ -1234,6 +1256,372 @@ hang_close_other(void)
 	gate("hang-other", r);
 	close(fa);
 	close(fb);
+}
+
+/* One job on a new queue of `fd`, retried while another holds the GPU. */
+static int
+job_on(int fd, uint32_t family)
+{
+	struct timespec t0;
+	struct cl c;
+	int r;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		r = cl_open(&c, fd, family) != 0 ? errno : cl_pass(&c, 0, 0, 1);
+		cl_close(&c);
+		if (r != EUSERS || ms_since(&t0) > 10000)
+			return (r);
+		usleep(20000);
+	}
+}
+
+/* The errno of a mint for `uid`, 0 when it is made. */
+static int
+mint_err(uint32_t uid)
+{
+	int fd = mint_uid(uid), r = fd < 0 ? errno : 0;
+
+	if (fd >= 0)
+		close(fd);
+	return (r);
+}
+
+#define UID_A	60001
+#define UID_B	60002
+#define GQCLOSE_RESETQ_OK	0x10	/* rdna2.h RDNA2_GQCLOSE_RESETQ_OK */
+
+/*
+ * A's graphics queue closed under an endless job, and the close goes wrong
+ * (an inject): the ring counts as stuck, or its preempt as failed. A owes
+ * the GPU reset: exactly one, at once; A is charged and banned, B is not.
+ */
+static void
+stuck_close(void)
+{
+	const char *env = getenv("SI_CLOSE_WANT");
+	long want = env != NULL ? strtol(env, NULL, 10) : -1, path;
+	long r0 = dev_sysctl("gpu_resets"), c0 = dev_sysctl("reset_charges");
+	long k0 = dev_sysctl("kill_charges"), r1, c1, k1, uid;
+	long closed, reset = -1, first = -1;
+	struct timespec t0;
+	struct cl a, b;
+	int fa, fb, i, na, ma, ra, rs[2] = { -1, -1 }, ok;
+
+	nwg = 1;
+	if ((fa = mint_uid(UID_A)) < 0 || (fb = mint_uid(UID_B)) < 0 ||
+	    cl_open(&a, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    (errno = cl_endless(&a)) != 0) {
+		check(0, "stuckclose: setup", "%s", strerror(errno));
+		return;
+	}
+	usleep(300000);		/* it runs */
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	close(a.q);
+	a.q = -1;
+	closed = ms_since(&t0);
+	while (reset < 0 && ms_since(&t0) < 20000) {
+		if (dev_sysctl("gpu_resets") != r0)
+			reset = ms_since(&t0);
+		else
+			usleep(5000);
+	}
+	ra = cl_wait(&a, 10000);
+	cl_close(&a);
+	for (i = 0; i < 2; i++) {
+		do {
+			r1 = cl_open(&b, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ?
+			    errno : 0;
+			rs[i] = r1 == 0 ? cl_pass(&b, 0, 0, 1) : (int)r1;
+			cl_close(&b);
+			if (r1 == EUSERS || r1 == EBUSY)
+				usleep(5000);
+		} while ((r1 == EUSERS || r1 == EBUSY) && ms_since(&t0) < 30000);
+		if (i == 0)
+			first = ms_since(&t0);
+	}
+	usleep(500000);		/* a second reset would show by now */
+	path = dev_sysctl("gq_close");
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	k1 = dev_sysctl("kill_charges");
+	uid = dev_sysctl("charge_uid");
+	na = job_on(fa, ATRIUM_GPU_QUEUE_FAMILY_GFX);
+	ma = mint_err(UID_A);
+
+	ok = path >= 0 && (path & ~GQCLOSE_RESETQ_OK) == want;
+	check(ok, "stuckclose: the close took the forced path", "gq_close %#lx, "
+	    "want %#lx; RESET_QUEUES %s", path, want,
+	    path >= 0 && (path & GQCLOSE_RESETQ_OK) != 0 ? "took it off" :
+	    "failed");
+	gate("close-path", ok);
+	ok = r1 == r0 + 1 && reset >= 0;
+	check(ok, "stuckclose: one GPU reset", "gpu_resets %ld -> %ld", r0, r1);
+	gate("close-reset", ok);
+	ok = c0 >= 0 && c1 == c0 + 1 && k1 == k0 && uid == UID_A &&
+	    na == EBUSY && ma == EBUSY;
+	check(ok, "stuckclose: charged to A alone", "reset_charges %ld -> %ld, "
+	    "kill_charges %ld -> %ld, uid %ld; A's next queue: %s, its next "
+	    "mint: %s", c0, c1, k0, k1, uid, na ? strerror(na) : "made",
+	    ma ? strerror(ma) : "made");
+	gate("close-charge", ok);
+	ok = rs[0] == 0 && rs[1] == 0;
+	check(ok, "stuckclose: B's two queues run their jobs", "%s, %s",
+	    rs[0] ? strerror(rs[0]) : "ok", rs[1] ? strerror(rs[1]) : "ok");
+	gate("close-other", ok);
+	ok = ra == ECANCELED || ra == EIO;
+	check(ok, "stuckclose: A's killed job never reads done", "%s",
+	    ra ? strerror(ra) : "DONE");
+	gate("close-work", ok);
+	printf("RESULT: stuckclose: from A's close: it returned after %ld ms, "
+	    "the GPU reset was done after %ld ms, B's first job after %ld ms\n",
+	    closed, reset, first);
+	if (getenv("SI_BAN_END") != NULL) {
+		while ((na = mint_err(UID_A)) == EBUSY && ms_since(&t0) < 90000)
+			usleep(200000);
+		closed = ms_since(&t0);
+		ra = na != 0 ? na : job_on(fa, ATRIUM_GPU_QUEUE_FAMILY_GFX);
+		/* It began at the reset, 1 to 3 s after the close began. */
+		ok = ra == 0 && closed > 58000 && closed < 70000;
+		check(ok, "stuckclose: A's ban ends after its minute", "%ld ms "
+		    "after the close; its queue then: %s", closed,
+		    ra ? strerror(ra) : "ok");
+		gate("close-ban-end", ok);
+	}
+	close(fa);
+	close(fb);
+}
+
+/* A new client of `uid` closes a queue under an endless job. 0 or errno. */
+static int
+kill_one(uint32_t uid, uint32_t family)
+{
+	struct cl c;
+	int fd, r;
+
+	if ((fd = mint_uid(uid)) < 0)
+		return (errno);
+	r = cl_open(&c, fd, family) != 0 ? errno : cl_endless(&c);
+	if (r == 0)
+		usleep(100000);		/* it runs */
+	cl_close(&c);
+	close(fd);
+	return (r);
+}
+
+/* A new client of `uid` runs one job. */
+static int
+job_of(uint32_t uid, uint32_t family)
+{
+	int fd, r;
+
+	if ((fd = mint_uid(uid)) < 0)
+		return (errno);
+	r = job_on(fd, family);
+	close(fd);
+	return (r);
+}
+
+#define KILL_FREE	3	/* rdna2.h RDNA2_KILL_FREE */
+#define EXIT_QUEUES	4	/* past KILL_FREE, so counting each would ban */
+
+/*
+ * FRONT_QUEUES queues of one client on one VM, opened before any kill, then
+ * each given an endless job and closed, more than a second apart: the
+ * KILL_FREE + 1st is charged, though every queue is older than the first
+ * kill. The rest get no work (the account is banned).
+ */
+#define FRONT_QUEUES	10
+static void
+kill_front(uint32_t uid, uint32_t family, const char *name)
+{
+	long n0 = dev_sysctl("hang_kills"), c0 = dev_sysctl("kill_charges");
+	long c1 = c0, who;
+	struct atrium_gpu_client_open co;
+	struct atrium_gpu_queue_create qc;
+	int q[FRONT_QUEUES], i, r = 0, fd = -1, ctl, at = 0, rs = 0, ok;
+	struct cl c;
+	char tok[32];
+
+	for (i = 0; i < FRONT_QUEUES; i++)
+		q[i] = -1;
+	memset(&c, 0, sizeof(c));
+	c.vm = c.q = c.so = c.code = c.ib = c.dst = -1;
+	/* A mint of its own: the default quota is eight queues. */
+	memset(&co, 0, sizeof(co));
+	co.struct_size = sizeof(co);
+	co.flags = ATRIUM_GPU_CLIENT_OWNER_UID;
+	co.owner_uid = uid;
+	co.quota.max_queues = FRONT_QUEUES + 1;
+	co.out_device_fd = -1;
+	if ((ctl = open(getenv("SI_CTL") != NULL ? getenv("SI_CTL") :
+	    "/dev/atrium-gpu0ctl", O_RDWR)) < 0 ||
+	    ioctl(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &co) != 0)
+		r = errno;
+	else if (cl_open(&c, fd = co.out_device_fd, family) != 0)
+		r = errno;
+	if (ctl >= 0)
+		close(ctl);
+	if (r == 0) {
+		close(c.q);
+		c.q = -1;
+	}
+	for (i = 0; i < FRONT_QUEUES && r == 0; i++) {
+		memset(&qc, 0, sizeof(qc));
+		qc.struct_size = sizeof(qc);
+		qc.family_id = family;
+		if (ioctl(c.vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+			r = errno;
+		else
+			q[i] = qc.out_queue_fd;
+	}
+	for (i = 0; i < FRONT_QUEUES && r == 0 && at == 0; i++) {
+		c.q = q[i];
+		q[i] = -1;
+		if ((rs = cl_endless(&c)) != 0)
+			break;		/* banned, or broken: judged below */
+		usleep(100000);		/* it runs */
+		close(c.q);
+		c.q = -1;
+		if ((c1 = dev_sysctl("kill_charges")) != c0)
+			at = i + 1;
+		/* The syncobj of a cancelled job takes no more: a new one. */
+		if (at == 0) {
+			struct atrium_gpu_syncobj_create sc;
+
+			close(c.so);
+			c.so = -1;
+			c.value = 0;
+			memset(&sc, 0, sizeof(sc));
+			if (ioctl(c.dev, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc) != 0)
+				r = errno;
+			else
+				c.so = (int)sc.out_fd;
+			usleep(1100000);
+		}
+	}
+	who = dev_sysctl("charge_uid");
+	ok = r == 0 && rs == 0 && c0 >= 0 && c1 == c0 + 1 &&
+	    at == KILL_FREE + 1 && who == (long)uid && mint_err(uid) == EBUSY;
+	check(ok, "killcharge: hung queues opened up front and closed one by one "
+	    "are charged at the fourth", "%s: setup %s, submit %s; charged at "
+	    "close %d; hang_kills %ld -> %ld, kill_charges %ld -> %ld, uid %ld",
+	    name, r ? strerror(r) : "ok", rs ? strerror(rs) : "ok", at, n0,
+	    dev_sysctl("hang_kills"), c0, c1, who);
+	for (i = 0; i < FRONT_QUEUES; i++)
+		if (q[i] >= 0)
+			close(q[i]);
+	cl_close(&c);
+	if (fd >= 0)
+		close(fd);
+	snprintf(tok, sizeof(tok), "kill-front-%s", name);
+	gate(tok, ok);
+}
+
+/*
+ * Accounts a to a + 4. The first two close KILL_FREE hung queues
+ * each, by turns, a new client each time: free. One more is charged to the
+ * first alone. The third closes EXIT_QUEUES hung queues at once: one event
+ * (two if it takes longer than the driver's window), free. The fourth's hung
+ * queue is left to the hang check, then closed: one event. The fifth opens
+ * its queues up front and closes them, hung, more than a second apart: the
+ * fourth close is charged.
+ */
+static void
+kill_charge(uint32_t a, uint32_t family, const char *name)
+{
+	long r0 = dev_sysctl("gpu_resets"), n0 = dev_sysctl("hang_kills");
+	long c0 = dev_sysctl("kill_charges"), n1, c1, uid, took;
+	struct cl c[EXIT_QUEUES];
+	struct timespec t0;
+	char tok[32];
+	int i, r = 0, ja, jb, ma, fd, ok;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (i = 0; i < 2 * KILL_FREE && r == 0; i++) {
+		r = kill_one(a + (uint32_t)(i & 1), family);
+		usleep(600000);	/* an account's next is an event of its own */
+	}
+	n1 = dev_sysctl("hang_kills");
+	c1 = dev_sysctl("kill_charges");
+	ja = job_of(a, family);
+	jb = job_of(a + 1, family);
+	ok = r == 0 && n0 >= 0 && n1 == n0 + 2 * KILL_FREE && c1 == c0 &&
+	    ja == 0 && jb == 0;
+	check(ok, "killcharge: three hung closes each are free", "%s: closes "
+	    "%s; hang_kills %ld -> %ld, kill_charges %ld -> %ld; next jobs "
+	    "%s, %s", name, r ? strerror(r) : "ok", n0, n1, c0, c1,
+	    ja ? strerror(ja) : "ok", jb ? strerror(jb) : "ok");
+	snprintf(tok, sizeof(tok), "kill-free-%s", name);
+	gate(tok, ok);
+
+	r = kill_one(a, family);
+	took = ms_since(&t0);
+	c1 = dev_sysctl("kill_charges");
+	uid = dev_sysctl("charge_uid");
+	ma = mint_err(a);
+	ok = r == 0 && c0 >= 0 && c1 == c0 + 1 && uid == (long)a &&
+	    ma == EBUSY && took < 60000;
+	check(ok, "killcharge: the fourth is charged to its account", "%s: "
+	    "close %s, %ld ms after the first; kill_charges %ld -> %ld, uid "
+	    "%ld (want %u); its next mint: %s", name, r ? strerror(r) : "ok",
+	    took, c0, c1, uid, a, ma ? strerror(ma) : "made");
+	snprintf(tok, sizeof(tok), "kill-charge-%s", name);
+	gate(tok, ok);
+
+	jb = job_of(a + 1, family);
+	ok = jb == 0 && dev_sysctl("gpu_resets") == r0;
+	check(ok, "killcharge: the other account is not charged", "%s: its next "
+	    "job %s; gpu_resets %ld -> %ld", name, jb ? strerror(jb) : "ok",
+	    r0, dev_sysctl("gpu_resets"));
+	snprintf(tok, sizeof(tok), "kill-other-%s", name);
+	gate(tok, ok);
+	if (family != ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
+		return;			/* one graphics queue at a time */
+
+	n0 = dev_sysctl("hang_kills");
+	c0 = dev_sysctl("kill_charges");
+	for (i = 0; i < EXIT_QUEUES; i++)
+		c[i].vm = c[i].q = c[i].so = c[i].code = c[i].ib = c[i].dst = -1;
+	r = (fd = mint_uid(a + 2)) < 0 ? errno : 0;
+	for (i = 0; i < EXIT_QUEUES && r == 0; i++)
+		r = cl_open(&c[i], fd, family) != 0 ? errno : cl_endless(&c[i]);
+	usleep(100000);
+	for (i = 0; i < EXIT_QUEUES; i++)
+		cl_close(&c[i]);
+	if (fd >= 0)
+		close(fd);
+	n1 = dev_sysctl("hang_kills");
+	c1 = dev_sysctl("kill_charges");
+	ja = job_of(a + 2, family);
+	ok = r == 0 && n0 >= 0 && (n1 == n0 + 1 || n1 == n0 + 2) && c1 == c0 &&
+	    ja == 0;
+	check(ok, "killcharge: an exit with many hung queues is not charged",
+	    "%s: %d queues %s; hang_kills %ld -> %ld, kill_charges %ld -> "
+	    "%ld; its next job %s", name, EXIT_QUEUES, r ? strerror(r) : "ok",
+	    n0, n1, c0, c1, ja ? strerror(ja) : "ok");
+	snprintf(tok, sizeof(tok), "kill-exit-%s", name);
+	gate(tok, ok);
+
+	n0 = n1;
+	r = (fd = mint_uid(a + 3)) < 0 ? errno : 0;
+	if (r == 0)
+		r = cl_open(&c[0], fd, family) != 0 ? errno : cl_endless(&c[0]);
+	if (r == 0) {
+		ja = cl_wait(&c[0], 20000);
+		cl_close(&c[0]);
+	}
+	if (fd >= 0)
+		close(fd);
+	n1 = dev_sysctl("hang_kills");
+	ok = r == 0 && ja == EIO && n0 >= 0 && n1 == n0 + 1 &&
+	    dev_sysctl("kill_charges") == c1;
+	check(ok, "killcharge: a queue the hang check killed counts once",
+	    "%s: setup %s, its job %s; hang_kills %ld -> %ld", name,
+	    r ? strerror(r) : "ok", ja ? strerror(ja) : "DONE", n0, n1);
+	snprintf(tok, sizeof(tok), "kill-hung-%s", name);
+	gate(tok, ok);
+	kill_front(a + 4, family, name);
 }
 
 static int
@@ -1869,6 +2257,12 @@ excl_only(const char *mode)
 		    "hangclose: a graphics queue closed under an endless job");
 	} else if (strcmp(mode, "hangother") == 0) {
 		hang_close_other();
+	} else if (strcmp(mode, "stuckclose") == 0) {
+		stuck_close();
+	} else if (strcmp(mode, "killcharge") == 0) {
+		nwg = 1;
+		kill_charge(60001, ATRIUM_GPU_QUEUE_FAMILY_GFX, "gfx");
+		kill_charge(60011, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE, "cs");
 	} else if (strcmp(mode, "gq") == 0) {
 		struct cl c;
 		int r = 0;
@@ -1880,7 +2274,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge or gq\n",
 		    mode);
 		return (2);
 	}

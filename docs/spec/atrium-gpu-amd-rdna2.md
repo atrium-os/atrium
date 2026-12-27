@@ -1447,6 +1447,26 @@ doorbells or queue mappings are served), so submission is the gate. A
 reset that involves a kernel or client-node queue, or has no one to blame,
 counts as before.
 
+**Killed hung queues** (branch `rdna2-kill-charge`, not built yet). A hung
+queue whose waves can be killed needs no GPU reset, but the others wait 4 s
+for the hang check or 1 s for a close, so a loop of it must cost something.
+`rdna2_kill_note` counts each such kill, at a hang or a close, to the
+account: the app's uid (each app has its own for each person), else the jail,
+so a new client of the same app does not start at none. Three events a minute
+(`RDNA2_KILL_FREE`) are free; the next bans the jail and the uid for 60 s, as
+an owed reset does. Kills within 0.9 s (`RDNA2_KILL_EVENT`) of an event's
+first are that event, so an app that exits with several busy queues is one or
+two, while hung queues closed one after another count as time passes,
+whenever they were made. There is no minting pause, since nobody else lost
+work; before `gfx_share` goes on, a kill that drops other clients' work must
+be charged at once, never free. The windows are in `sbinuptime`, which does
+not wrap as `ticks` does. A kill that leaves a GPU reset owed is charged as the reset, not here.
+Counters (root): `hang_kills`, `kill_charges`, `reset_charges`,
+`charge_uid`; `gq_close` says how the last close with a kill went. Tests:
+`si_leftover killcharge`, and `stuckclose`, which forces the stuck-ring path
+(inject 0x1000000) and the failed preempt (0x2000000); 0x4000000 charges
+nobody, the control for both.
+
 Copy queues are tagged the same way. A copy-engine hang on a minted copy
 queue's work (the hang check, or work left unfinished at close) is
 charged when the engine resets: the app's jail and uid are banned and it
