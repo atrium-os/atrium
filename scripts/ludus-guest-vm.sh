@@ -31,7 +31,11 @@ S=$SYSROOT
 cross="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1 -C link-arg=$S/usr/lib/Scrt1.o -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
 
 # Host side: shaders, the two guest programs, and the cooked yard.
-sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile"
+# With the stages of a probe only for a run that measures by them
+# (LUDUS_SCENE_PROBE=1) or runs the renderer's tests, one of which does.
+probe_stages=0
+[ "${LUDUS_SCENE_PROBE:-0}" != 1 ] && [ "${LUDUS_FIXTURES:-0}" != 1 ] || probe_stages=1
+PROBE=$probe_stages sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile"
 for crate in ludus-render ludus-yard; do
     (cd "$root/$crate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
         >"$evidence/build-$crate.log" 2>&1 || gate_abort "$crate did not cross-build (see $evidence/build-$crate.log)"
@@ -55,6 +59,7 @@ python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --fig
     gate_abort "the yard with its waver, fountain and toon ball did not cook: $(tail -3 "$evidence/cook-figure.log")"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
 cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
+[ "$probe_stages" = 0 ] || cp -R "$root/ludus-render/shaders/probe" "$stage/kit/shaders/probe"
 : >"$stage/kit/still.input"
 printf '60 press right\n150 release right\n' >"$stage/kit/pushed.input"
 ok "shaders, guest programs and the cooked yard built on the host"
@@ -424,7 +429,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         done
         igpu=1
     fi
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_ONLY_RUNS=${LUDUS_ONLY_TESTS:+${LUDUS_ONLY_RUNS:-0}} LUDUS_GATE_ONLY_EXPECT=${LUDUS_ONLY_EXPECT:-} LUDUS_GATE_NO_KILL_EXPORT=${LUDUS_NO_KILL_EXPORT:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_ONLY_RUNS=${LUDUS_ONLY_TESTS:+${LUDUS_ONLY_RUNS:-0}} LUDUS_GATE_ONLY_EXPECT=${LUDUS_ONLY_EXPECT:-} LUDUS_GATE_NO_KILL_EXPORT=${LUDUS_NO_KILL_EXPORT:-0} LUDUS_GATE_SCENE_PROBE=${LUDUS_SCENE_PROBE:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true

@@ -1183,7 +1183,7 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 ## 4i. The message buffer (kernel spec §6.1.3; built 2026-12-24)
 
 - **A fourth slot.** A thread object has four slots (`thread::SLOTS`,
-  `thread::BUFFER` the last); every word of the thread after them moved up by
+  `thread::BUFFER` the last then; six since 2026-12-27); every word of the thread after them moved up by
   16. `Kernel::set_buffer` puts a child copy of the frame capability there
   with read and write and without the owner's right, after ending the thread's
   wait. The frame must be an ordinary 4 KiB frame: no device frame, not the
@@ -1288,12 +1288,15 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 Kernel spec §6.3a. In the model (`wait.rs`, `notify.rs`, `threads.rs`) and here,
 compared in lockstep.
 
-- **Words.** A thread keeps the address it is bound by (`BOUND_AT`, with a flag
-  in the word of its fault count) and, while it waits to receive, the header of
-  the notification it listens to (`LISTENS`); that notification names the
-  thread as its waiter. `Header::waiter` and `Header::listens` each read both
-  ends. In the model the wait `Receiving` carries the notification and the
-  name it is listened by.
+- **Words.** A thread has a sixth slot, `thread::BOUND`: a child copy, with the read
+  right, of the notification capability it was bound with (until 2026-12-27 it kept
+  an address from its root CNode). `set_own` puts it there and ends no wait;
+  `bereave` ends with `PeerGone` a receive that listens when the slot is emptied
+  under it. While it waits to receive it also keeps the header of the notification
+  it listens to (`LISTENS`), which names the thread as its waiter.
+  `Header::waiter` and `Header::listens` each read both ends. The saved registers
+  moved from byte 1024 to byte 2048 of the body to make room, so there is room for 256
+  words of them.
 - **One place to let go.** `stop_listening` frees the notification's place and
   the thread's word. `leave_place` calls it for a receiver, so every end of a
   receive goes through it; `bind_notification` calls it and leaves the receive
@@ -1302,16 +1305,16 @@ compared in lockstep.
   receiver writes the message `Message::NOTIFIED` (the kernel's mark, no word)
   beside the answer, which the way out of the kernel puts in the header
   register as it does a message's header.
-- **A receive** follows the address after its own checks and before it looks at
-  the queue (`listens_at`): the bits, if any, are the answer (`hears_bits`),
+- **A receive** looks at that notification after its own checks and before it looks
+  at the queue (`listens_to`): the bits, if any, are the answer (`hears_bits`),
   unless the thread's last receive was answered so (`HEARD`, a flag in the word
   of its fault count; `Kernel::heard_last`): then the callers are looked at
   first and the bits answer only if none is met (C-N-3). `AlreadyBound`
   for a place another thread holds rightly. Before it waits it sends away a
   holder that can no longer be served, as `Wait` does.
-- **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`,
-  or by the bound address for a receiver.
-- **Compared:** after every step each thread's bound address and what it
+- **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`; a
+  receiver listens no longer than it has its own.
+- **Compared:** after every step each thread's own slot and what it
   listens to, each notification's waiter from both ends, and what a thread
   woken that way is to find in its registers (the harness tells the mock
   hardware to expect the mark and no word). The walk

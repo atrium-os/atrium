@@ -174,6 +174,12 @@ fn leave_with(mut child: limen::client::Child, embed: limen::proto::EmbedId) {
     });
 }
 
+/// The frames a probing worker draws as usual first, by when the yard's
+/// ball rolls, its crates have landed and its fountain is full.
+const PROBE_FROM: usize = 150;
+/// How many frames in a row it draws with a part left out.
+const PROBE_RUN: usize = 20;
+
 fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -343,6 +349,22 @@ fn main() -> io::Result<()> {
     if hand_over {
         renderer.time_parts();
     }
+    // And one that holds the file `scene-probe`, naming this worker's own
+    // extent as WIDTHxHEIGHT, times its scene passes with parts of their
+    // stages left out in turn (`Renderer::probe`): wrong pictures of a
+    // still view on purpose, for a measurement alone. A worker of any
+    // other extent draws as usual, so one bundle serves a gate's other
+    // plays. The stages with a part left out are beside the usual ones,
+    // where only a measurement's build leaves them.
+    let probe = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("scene-probe")))
+        .and_then(|mark| std::fs::read_to_string(mark).ok())
+        .is_some_and(|extent| extent.trim() == format!("{width}x{height}"));
+    if probe {
+        let plain = Path::new(need("--shaders")?);
+        renderer.probe(plain, &plain.join("probe"), PROBE_FROM, PROBE_RUN)?;
+        eprintln!("ludus-worker: probing the scene pass at {width}x{height} from frame {PROBE_FROM}");
+    }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
@@ -372,6 +394,11 @@ fn main() -> io::Result<()> {
         eprintln!(
             "ludus-worker: parts-us shadow {shadows} {shadow} scene {scenes} {scene} copy {copies} {copy} read {reads} {read}"
         );
+    }
+    // Every time of every run, for whoever reads them to judge by.
+    for (run, (arm, times)) in renderer.probed().unwrap_or_default().iter().enumerate() {
+        let times: Vec<String> = times.iter().map(u64::to_string).collect();
+        eprintln!("ludus-worker: probe-run {run} {} {}", ludus_render::PROBES[*arm], times.join(" "));
     }
     if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
         eprintln!(

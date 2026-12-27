@@ -633,6 +633,53 @@ fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
     assert!(again.shown.is_empty());
 }
 
+/// A frame only shown keeps one of a scene pass's targets, the shown
+/// colour or, for the show pass, the colour: whatever kinds of surface
+/// are in it and whichever was drawn before it, it is the frame a check
+/// draws, encoded.
+#[test]
+fn every_kind_of_surface_is_shown_as_a_check_draws_it() {
+    let _alone = common::alone();
+    use ludus_render::device::Readback;
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let steel = |mut scene: Snapshot| {
+        for placed in scene.geometry.iter_mut().skip(1) {
+            placed.finish = Some(finish(1.0, 0.4));
+        }
+        scene
+    };
+    let arms = || arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))]);
+    let cases = [
+        ("finishes", finished_scene()),
+        ("finishes, cut out and blended", sheer_scene().0),
+        ("a batch", crowd(6)),
+        ("a batch with a finish", steel(crowd(6))),
+        ("bent arms", arms()),
+        ("bent arms with a finish", steel(arms())),
+        ("a stage of a game's own", toon_ball(TOON)),
+        ("a stage of a game's own behind glass", glazed(toon_ball(TOON))),
+        // The same without the stage: were the stage passed over, the
+        // two pictures would be one.
+        ("the ball behind glass without its stage", glazed(plain_ball())),
+    ];
+    let mut renderer = renderer();
+    let mut before: Vec<u8> = Vec::new();
+    // Twice over: the second time each follows a frame of the other sort.
+    for (name, scene) in cases.iter().chain(&cases) {
+        renderer.set_readback(Readback::Shown);
+        let shown = renderer.render(scene).unwrap().shown;
+        renderer.set_readback(Readback::Check);
+        let mut expected = Vec::new();
+        ludus_render::display::encode(&renderer.render(scene).unwrap().colour, &mut expected).unwrap();
+        assert_eq!(shown.len(), expected.len());
+        let worst = shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(1), "{name}: shown bytes differ from the encoded colour by {worst:?}");
+        assert_ne!(shown, before, "{name}: the frame before it");
+        before = shown;
+    }
+}
+
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]
@@ -1691,6 +1738,25 @@ fn toon(given: &fresco_3d::SurfaceInputs, own: &[f32; 16]) -> [f32; 3] {
     std::array::from_fn(|k| given.base[k] * (own[4 + k] * (1.0 - level) + own[1] * level))
 }
 
+/// Numbers for the toon ramp: three steps up to a light of 1.2, from a
+/// dark violet.
+const TOON: [f32; 16] = [3.0, 1.2, 0., 0., 0.15, 0.1, 0.3, 0., 0., 0., 0., 0., 0., 0., 0., 0.];
+
+/// The toon ball with the engine's own stage.
+fn plain_ball() -> Snapshot {
+    let mut scene = toon_ball(TOON);
+    scene.geometry[1].stage = None;
+    scene
+}
+
+/// A thin pane over the middle of the scene, which a show pass follows.
+fn glazed(mut scene: Snapshot) -> Snapshot {
+    let mut pane = placed(&card(), 0.9, Some([[0.6, 0., 0., 0.], [0., 0.6, 0., 0.], [0., 0., 0.6, 1.4]]));
+    pane.finish = Some(fresco_3d::Finish { opacity: 0.3, alpha: fresco_3d::Alpha::Blended, ..finish(0.0, 0.3) });
+    scene.geometry.push(pane);
+    scene
+}
+
 fn toon_ball(own: [f32; 16]) -> Snapshot {
     let bytes = std::fs::read(common::shaders().join("toon.surface.spv"))
         .unwrap_or_else(|e| panic!("toon.surface.spv: {e}; run `sh ludus-render/shaders/build.sh`"));
@@ -2645,6 +2711,74 @@ fn lamp(position: [f32; 3], power: [f32; 3], range: f32) -> fresco_3d::LightPara
 fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone: [f32; 2]) -> fresco_3d::LightParams {
     let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
     fresco_3d::LightParams { spot: 1, direction: towards.map(|x| x / long), cone, ..lamp(position, power, range) }
+}
+
+/// The probe of a measurement: a renderer told to probe draws as usual
+/// until it begins, then one still view whatever it is given, in runs of
+/// frames each with the next part left out, and keeps every time. With
+/// nothing left out its frame is that of a renderer never told, and each
+/// part left out changes the picture of a scene that has that part.
+#[test]
+fn a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does() {
+    let _alone = common::alone();
+    use ludus_render::{probe_arm, PROBES};
+    const LENGTH: usize = 3;
+    // Two rounds hold every arm twice, once on the way there and once back.
+    let order: Vec<usize> = (0..2 * PROBES.len()).map(probe_arm).collect();
+    assert_eq!(order, [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0]);
+    // No blended surface: a frame with one is shown by the show pass,
+    // which encodes it itself.
+    let mut scene = finished_scene();
+    scene.lights = vec![
+        fresco_3d::LightParams { shadow: 1, ..spot([-1.6, 1.4, 1.8], [1.1, -1.1, -1.4], [260., 220., 160.], 9.0, [0.5, 0.8]) },
+        lamp([0.0, -0.2, 1.2], [20., 15., 10.], 3.0),
+    ];
+    let mut elsewhere = scene.clone();
+    elsewhere.camera.origin[0] += 0.3;
+    let differ = |a: &[u8], b: &[u8]| {
+        assert_eq!(a.len(), b.len());
+        a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()
+    };
+    let mut plain = renderer();
+    plain.set_readback(ludus_render::device::Readback::Shown);
+    let usual = plain.render(&scene).unwrap().shown;
+    let moved = plain.render(&elsewhere).unwrap().shown;
+    assert!(plain.probed().is_none());
+    assert!(differ(&usual, &moved) > 500, "the moved view is no control");
+    drop(plain);
+    let mut renderer = renderer();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    let shaders = common::shaders();
+    // Stages with a part left out come from a measurement's build alone.
+    assert!(renderer.probe(&shaders, &shaders.join("no-such"), 1, LENGTH).is_err());
+    assert!(renderer.probed().is_none());
+    renderer.probe(&shaders, &shaders.join("probe"), 1, LENGTH).expect("the stages of `PROBE=1 shaders/build.sh`");
+    assert_eq!(differ(&renderer.render(&elsewhere).unwrap().shown, &moved), 0, "it began too soon");
+    let mut changed = Vec::new();
+    for run in 0..order.len() {
+        for frame in 0..LENGTH {
+            let given = if run == 0 && frame == 0 { &scene } else { &elsewhere };
+            let shown = renderer.render(given).unwrap().shown;
+            if frame == 0 {
+                changed.push(differ(&shown, &usual));
+            } else if frame == LENGTH - 1 {
+                assert_eq!(changed.last(), Some(&differ(&shown, &usual)), "a run's frames are not alike");
+            }
+        }
+    }
+    let probed = renderer.probed().unwrap().to_vec();
+    drop(renderer);
+    common::say(&format!("probe: pixels changed {changed:?}"));
+    for (run, changed) in changed.iter().enumerate() {
+        match order[run] {
+            0 => assert_eq!(*changed, 0, "a probing renderer's whole frame is not the usual one"),
+            arm => assert!(*changed > 500, "leaving out {} changed {changed} pixels", PROBES[arm]),
+        }
+    }
+    assert_eq!(probed.len(), order.len());
+    for (run, (arm, times)) in probed.iter().enumerate() {
+        assert_eq!((*arm, times.len()), (order[run], LENGTH));
+    }
 }
 
 #[test]

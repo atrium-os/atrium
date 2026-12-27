@@ -3150,6 +3150,160 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   those add work when the GPU changes hands, the times may be slightly
   higher on today's driver. They were not rerun on it.
 
+### 9.31 After M5.1: a cheaper scene pass
+
+M5.1 left the scene pass at 16 ms unlit and 23.5 ms lit at 1080p on the
+iGPU (§9.30). What is cut, in the order done; each cut leaves the
+picture as it was, which the reference tests hold it to.
+
+- **A finish reads only the textures it names.** The stage for a
+  finish with any texture read all of base colour, measures, occlusion
+  and glow at the level each asked for, and a texture the finish does
+  not name is the one white texel: three reads, three sizes and three
+  logarithms a pixel for the yard's ground, which names a base colour
+  alone and covers most of the screen. The finish's numbers now say
+  which it names (the block's fourth row), and the stage reads no
+  other; white times anything is the same number, so not a pixel
+  changes. Finishes alike in everything but which textures they name
+  no longer share their sixty-four bytes. llvmpipe: M1 27 of 27, M2 22
+  of 22. Not yet timed on the iGPU.
+- **A probe, to find where the time goes.** The iGPU has no profiler:
+  a boot can time a pass and nothing finer (the driver side's word).
+  So a renderer told to probe (`Renderer::probe`, `PROBES`) draws runs
+  of twenty frames, each run with one of eight sets of fragment
+  stages, and keeps every scene pass's time: the whole stage; without
+  the sun's shadow maps; without the lights; without the spots' shadow
+  maps; with plain diffuse in place of a finish's formula; without a
+  finish's textures; without the encoding of the shown colour; and
+  with nothing but one colour written. The differences from the whole
+  are what each part costs. The formula is worked for the sun, the sky
+  and every light, so its figure is read beside the lights'.
+  - *The game pays nothing for it.* A part is left out when the stage
+    is compiled (`LEFT_OUT` in `scene.frag`), not by a branch: the
+    whole arm is the shipping stages themselves, all 27 of them byte
+    for byte what they were before there was a probe, so there is no
+    overhead to measure. The others are made by `PROBE=1
+    shaders/build.sh` alone, into `shaders/probe/1` to `7`; any other
+    build removes them, and a worker told to probe without them ends.
+  - *One still view.* The first scene drawn once the probe begins (the
+    151st in a worker) is the one drawn from then on, whatever the game
+    sends, so every arm shades the same pixels.
+  - *Settling is measured.* The worker prints all twenty times of every
+    run (`probe-run N ARM us ...`), and `scripts/ludus-probe-report.py`
+    finds from which frame on a run is typically within 3% of its
+    settled time, and leaves out what comes before.
+  - *No arm is favoured by when it runs.* Every other round of the
+    eight goes backwards (`probe_arm`), so a machine that warms through
+    the play adds alike to all; the report reads whole pairs of rounds
+    only, refuses fewer than four rounds, and prints the whole stage's
+    time round by round.
+  - *What it does not time.* A still scene uploads nothing after its
+    first frame; the figures are the scene pass's alone.
+  - *Only a gate's switch starts it.* `LUDUS_SCENE_PROBE=1` (with the
+    big play and `LUDUS_READBACK_COMPARE=2`) puts the stages and the
+    big play's extent, as `scene-probe`, in the worker's bundle, and
+    the play lasts 1,800 steps in place of 600. Only a worker of that
+    extent probes, so the gate's other plays are as ever. The M1 check
+    holds that no other script writes that file. A probing play's
+    pictures are wrong on purpose.
+  - The test
+    `a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does`
+    holds the whole arm's frames to the usual frame bit for bit, before
+    and after every other arm (two rounds, there and back), each other arm to changing at least 500
+    pixels of a scene that has that part, and the view to standing
+    still while the scene it is given moves.
+- **What the probe found** (igpu-49, 2026-12-27, `ff54b00a`, 13 host and
+  57 guest checks; the lit yard at 1080p, eight runs of each part, the
+  runs of a part within 0.15 ms of each other, no settling; module
+  58d04f00, which is not main's driver). The scene pass, 22.8 ms:
+
+  | Left out | Costs |
+  |---|---|
+  | the lights (a lamp and a spot) | 8.5 ms |
+  | of that, the spot's shadow map | 3.0 ms |
+  | everything but one colour written | 17.1 ms, so 5.7 ms remain |
+  | the finish's formula, for every light, the sun and the sky | 3.7 ms |
+  | the sun's shadow maps | 1.5 ms |
+  | the encoding of the shown colour | 1.5 ms |
+  | a finish's textures | 0.9 ms |
+
+- **A light that sends nothing is passed over first.** A pixel outside
+  a spot's cone, or turned from a light, still looked the spot's shadow
+  map up and worked the whole formula, to add zero. It is now asked
+  first whether anything arrives, then whether the surface faces it, and
+  last whether something hides it. The cells' table is read as packed
+  bytes, its first texel the count and three numbers, so a cell of up to
+  three lights is one read where it was two. Each light is added
+  straight into the pixel's sum.
+- **A frame that is only shown keeps one target of three.** The pass
+  cleared and wrote the colour (16 bytes a pixel), the visibility (8)
+  and the shown colour (4), and a shown frame reads one of them: the
+  shown colour, or the colour where a show pass follows for something
+  blended. The other two are now neither cleared, written nor stored
+  (`Kept` in `vulkan.rs`: two more render passes that differ in what
+  they load and store alone, and pipelines with the other targets
+  masked, each made when first drawn with). And where a show pass
+  follows, the scene's stages leave the encoding to it (the fourth
+  number of the frame's `forward`). A check still keeps all three.
+  `every_kind_of_surface_is_shown_as_a_check_draws_it` holds each kind
+  of surface to the frame a check draws, within a rounding step.
+  Masking targets unlike each other is Vulkan's `independentBlend`,
+  which the renderer now asks for; the validation layer found that its
+  blended pipelines had needed it all along. A device without it keeps
+  all three targets (our CPU backend does not name it, so its shown
+  frames are drawn as before). The show pass is refused if its set names
+  a target such a pass does not keep. A game's own stage has no part in
+  leaving the encoding out: its block does not hold the number.
+- Registers a pixel on the iGPU after both: a finish with textures 112
+  (126 before), without 100 (124), a plain surface 84 (108); fewer
+  registers let it shade more pixels at once.
+- **Timed on the iGPU** (27 December 2026, `bcabfc8e`, all three cuts;
+  the play, module, host and command of §9.30; evidence `igpu-50` to
+  `igpu-54`). Every boot passed every check, and in igpu-50 all 36
+  reference tests ran on the iGPU, the first time cuts two and three
+  drew there. Milliseconds, medians of about 475 frames:
+
+  | Boot | Yard | Frame (p10, p90) | Draw | Show | Scene pass | Shadow pass, passes |
+  |---|---|---|---|---|---|---|
+  | igpu-50 | lit | 36.2 (33.9, 45.3) | 23.5 | 12.9 | 17.0 | 1.03, 1,036 |
+  | igpu-51 | lit | 34.7 (33.0, 36.3) | 22.4 | 12.7 | 16.2 | 0.97, 1,030 |
+  | igpu-52 | lit | 34.7 (33.0, 37.3) | 22.5 | 12.8 | 16.2 | 0.96, 1,045 |
+  | igpu-53 | unlit | 30.2 (28.4, 32.4) | 18.0 | 12.6 | 12.1 | 1.63, 552 |
+  | igpu-54 | unlit | 30.6 (28.4, 34.6) | 18.0 | 12.7 | 12.1 | 1.63, 553 |
+
+  Lit, a frame went from 42.5 to 34.7 ms and the scene pass from 23.5
+  to 16.2; unlit, from 34.1 to 30.4 and from 16.0 to 12.1. The lights
+  now add about 4 ms a frame where they added 8. What each cut gave is
+  not told apart: they were timed together, as what a player gets.
+- **What the timing lacks.** The unlit arm has two runs, not three:
+  igpu-55 was not booted, since the host's load stayed above 1.0. That
+  was another job, a compile test of at most about one core, which ran
+  beside igpu-51 to igpu-54 as well (the load was at most 1.0 before
+  each boot, so by §9.30's rule they count). Such company makes a frame
+  slower, not faster; runs of one kind agree to 0.3 ms. The big play
+  saves no picture: that a lit frame is right rests on the reference
+  tests, not on this play. The module is not main's driver.
+- **One frame got worse.** The longest frame of a play is 718 to 739 ms
+  where it was 543 to 563 (igpu-44, igpu-46 to 48), all of it in the
+  draw. That is most likely the first frame shown, which now makes the
+  pipelines that keep one target beside those that keep three; which
+  frame it was is not recorded. Owed: make pipelines while a level
+  loads, not in a frame, which would take off the older half second too.
+- **Where the time is now.** Of 30.4 ms unlit: the scene pass 12.1, the
+  shadow passes about 1.9, and showing the frame 12.6, which no shader
+  touches. M5's 24.9 ms is not reached; the largest piece left is the
+  hand-over to the compositor (§9.30, "Showing a frame").
+- `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
+  fragment shader's machine code size and registers a pixel for the
+  iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no
+  texture 3,574 and 124, with textures 5,499 and 126. Size is not time,
+  but 124 registers a pixel is worth the driver side's eye. With a part
+  left out, the finish with textures comes to: no lights 3,535 words and
+  86 registers; no spots' shadow maps 4,669 and 94; no formula 4,487 and
+  116; no encoding 5,235 and 116; no sun maps 4,981 and 124; no textures
+  4,384 and 124. All 111 stages, the probe's 84 among them, are taken by
+  the iGPU's compiler.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

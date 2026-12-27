@@ -189,8 +189,8 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the thread has a reserve, or the
-    /// SchedContext is bound, lent or a reserve; `NotMapped` when
-    /// there is none to clear.
+    /// SchedContext is bound, lent or a reserve; `NotConfigured` for
+    /// one that has no time; `NotMapped` when there is none to clear.
     pub fn set_reserve(&mut self, thread: SlotName, sched: Option<SlotName>) -> Result<(), Stop> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         let has = t.reserve(&self.mem, self.keys)?;
@@ -204,6 +204,11 @@ impl<M: Mem> Kernel<M> {
             || s.reserve(&self.mem, self.keys)?.is_some()
         {
             return Err(Error::AlreadyMapped.into());
+        }
+        // A reserve without time would leave its thread where it is
+        // for good, with the caller it holds (review finding C-L-16).
+        if !s.has_time(&self.mem)? {
+            return Err(Error::NotConfigured.into());
         }
         t.set_reserve(&mut self.mem, Some(s))?;
         s.set_reserve(&mut self.mem, Some(t))?;

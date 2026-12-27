@@ -45,7 +45,7 @@ use crate::wait::Answered;
 
 /// The slots inside a thread: its address space, its root CNode and
 /// the frame that is its message buffer.
-pub(crate) const THREAD_SLOTS: u16 = 4;
+pub(crate) const THREAD_SLOTS: u16 = 5;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
@@ -95,8 +95,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::space_slot(id))?;
         }
-        if o.kind == Some(Kind::Thread) && self.slot(Self::buffer_slot(id))?.cap.is_some() {
-            self.clear_leaf(Self::buffer_slot(id))?;
+        for own in [Self::buffer_slot(id), Self::bound_slot(id)] {
+            if o.kind == Some(Kind::Thread) && self.slot(own)?.cap.is_some() {
+                self.clear_leaf(own)?;
+            }
         }
         // Its capabilities to its root CNode and its fault endpoint go
         // too, unless that takes steps: then the thread stays as a
@@ -160,6 +162,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         SlotRef {
             cnode: thread,
             index: 3,
+        }
+    }
+
+    /// The slot inside a thread that holds the capability to its bound
+    /// notification.
+    pub(crate) fn bound_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 4,
         }
     }
 
@@ -243,9 +254,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let mask = Rights::READ.union(Rights::WRITE);
         next.derive_into(cnode, own, mask, None, None, None)?;
-        // An address chosen in the earlier root names nothing the
-        // owner chose in this one (review finding C-F-2).
-        next.obj_mut(tcap.obj)?.bound_at = None;
         *self = next;
         Ok(Progress::Done)
     }
@@ -478,35 +486,59 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
     /// while the thread waits to receive at an endpoint it also has
-    /// the waiter's place at the notification this address from its
-    /// root CNode leads to, and a signal there ends the receive;
-    /// `None` for none. Needs WRITE on the thread. Nothing is looked
-    /// up now. A receive the thread waits in listens to no
-    /// notification from this call on, whatever is named: the place
-    /// it had there is free, in this one step, and the next receive
-    /// follows the new address.
+    /// the waiter's place at this notification, and a signal there ends
+    /// the receive; `None` for none. Needs WRITE on the thread and READ
+    /// on the notification. The thread gets a child copy of the
+    /// capability, to take bits with, in a slot of its own, in place of
+    /// any earlier one: what runs in the thread needs no capability to
+    /// it. A receive the thread waits in listens to no notification from
+    /// this call on, whatever is named: the place it had there is free,
+    /// in this one step, the receive goes on, and the next follows the
+    /// new choice.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
+    /// changes nothing.
     pub fn bind_notification(
         &mut self,
         thread: SlotRef,
-        at: Option<crate::SlotAddr>,
+        notification: Option<SlotRef>,
     ) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
-        self.stop_listening(tcap.obj)?;
-        self.obj_mut(tcap.obj)?.bound_at = at;
+        if let Some(at) = notification {
+            let cap = self.cap(at)?.ok_or(Error::EmptySlot)?;
+            if cap.kind != Kind::Notification {
+                return Err(Error::WrongKind);
+            }
+            if !cap.rights.contains(Rights::READ) {
+                return Err(Error::NoRights);
+            }
+        }
+        let own = Self::bound_slot(tcap.obj);
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        next.stop_listening(tcap.obj)?;
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
+        }
+        if let Some(at) = notification {
+            next.derive_into(at, own, Rights::READ, None, None, None)?;
+        }
+        *self = next;
         Ok(())
     }
 
-    /// The address of the notification the thread listens to while
-    /// it receives. For checkers.
+    /// The notification the thread is bound to, which it listens to
+    /// while it receives.
     #[must_use]
-    pub fn bound_of(&self, thread: ObjId) -> Option<crate::SlotAddr> {
+    pub fn bound_of(&self, thread: ObjId) -> Option<ObjId> {
         let t = self.objs.get(usize::from(thread.0))?;
-        (t.kind == Some(Kind::Thread))
-            .then_some(t.bound_at)
-            .flatten()
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let s = self.slot(Self::bound_slot(thread)).ok()?;
+        s.cap.map(|c| c.obj)
     }
 
     /// Whether the thread's last receive was answered at once by the
@@ -637,7 +669,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<(), Error> {
         self.written(control, Kind::SchedControl)?;
         let scap = self.written(sched, Kind::SchedContext)?;
-        let bound = self.obj(scap.obj)?.sched;
+        let s = self.obj(scap.obj)?;
+        // A reserve keeps time in it (review finding C-L-16).
+        if !time && s.reserve.is_some() {
+            return Err(Error::AlreadyBound);
+        }
+        let bound = s.sched;
         if let (false, Some((t, _))) = (time, bound) {
             self.give_up(t)?;
         }

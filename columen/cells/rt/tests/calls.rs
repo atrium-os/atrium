@@ -222,12 +222,11 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::ThreadBindSchedContext, &[s(2).raw()]);
     t.set_reserve(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::ThreadSetReserve, &[s(2).raw()]);
-    t.bind_notification(&k, Some(SlotAddr::root(6))).unwrap();
-    check(
-        &gate,
-        Method::ThreadBindNotification,
-        &[SlotAddr::root(6).raw()],
-    );
+    t.bind_notification(&k, Some(Cap::at(s(2)))).unwrap();
+    check(&gate, Method::ThreadBindNotification, &[s(2).raw()]);
+    t.bind_notification(&k, None).unwrap();
+    check(&gate, Method::ThreadBindNotification, &[NO_SLOT]);
+    seen.borrow_mut().pop();
     t.resume(&k).unwrap();
     check(&gate, Method::ThreadResume, &[]);
     t.suspend(&k).unwrap();

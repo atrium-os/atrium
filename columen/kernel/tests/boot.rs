@@ -4568,7 +4568,8 @@ mod first_cell {
             error(Error::BadMethod)
         );
         let server = cap(&w.b, thread).unwrap().object;
-        assert_eq!(w.b.kernel.bound_of(server), Ok(Some(SlotAddr::root(bell))));
+        let n = cap(&w.b, bell).unwrap().object;
+        assert_eq!(w.b.kernel.bound_of(server), Ok(Some(n)));
         let named = SlotName {
             cnode: w.b.root,
             index: thread,
@@ -6285,12 +6286,61 @@ mod first_cell {
         let r = w.hw.registers_mut().copied().unwrap();
         assert_eq!(answer(&r).0, error(Error::TimedOut));
 
+        // A second interrupt that is on its way when the first is
+        // answered is not early (review finding C-T-18). A wait ends
+        // before its deadline, by a signal; the next has a later one,
+        // and both pass before the core looks: the first interrupt
+        // is in service and the second comes behind it. That one is
+        // met with the timer set for something far off.
+        let from = at + 6_000_000;
+        NOW.with(|now| now.set(from));
+        let (went, _) = wait_until(&mut w, from + 1000);
+        assert_eq!((went, on(&w)), (Went::Back, Some(first)));
+        let (went, _) = trap(&mut w, Trap::Signal, bell);
+        assert_eq!(went, Went::Back);
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!((went, on(&w)), (Went::Back, Some(second)));
+        let (went, _) = wait_until(&mut w, from + 1010);
+        assert_eq!((went, on(&w)), (Went::Back, Some(first)));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(from + 1010)));
+        let seen = |w: &Runs| {
+            let k = &w.b.kernel;
+            (k.early(0), k.early_by(0), k.early_far(0))
+        };
+        let before = seen(&w);
+        NOW.with(|now| now.set(from + 1020));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.can_run(second), Ok(true));
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!((went, on(&w)), (Went::Back, Some(second)));
+        let (went, _) = wait_until(&mut w, from + 100_000_000);
+        assert_eq!((went, on(&w)), (Went::Back, Some(first)));
+        NOW.with(|now| now.set(from + 1030));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(seen(&w), before);
+        // It ended nothing, and the timer is set again. A third is
+        // early: nothing was set for so soon.
+        assert_eq!(w.b.kernel.can_run(second), Ok(false));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(from + 100_000_000)));
+        NOW.with(|now| now.set(from + 1040));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.early(0), before.0.map(|n| n + 1));
+        assert_eq!(w.b.kernel.early_far(0), Ok(100_000_000 - 1040));
+        NOW.with(|now| now.set(from + 100_000_000));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!((went, on(&w)), (Went::Back, Some(second)));
+
         // The counter begins again at 500 (the machine slept and did
         // not keep it): the kernel's time stays, the core adds what
         // was lost, and the rate page says so in a newer version
         // (review finding C-T-8).
         let had = w.b.kernel.now();
-        assert_eq!(had, at + 5_000_070);
+        assert_eq!(had, from + 100_000_000);
         let rate_words = |w: &mut Runs| {
             let page = w.b.kernel.published().unwrap().unwrap();
             let body = page.body(w.b.kernel.mem()).unwrap();

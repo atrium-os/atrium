@@ -47,7 +47,7 @@ frame-unmap frame-seal sealed-is-not-written table-unmap
 no-table-no-map map-with-tables copy-owner mint no-second-badge move copy signal wait
 wait-is-over a-copy-owns-nothing revoke revoked delete deleted
 send-to-nobody reply-holds-nobody thread-space thread-root
-thread-listens thread-reserve thread-registers thread-registers-read
+thread-listens reserve-needs-time thread-reserve thread-registers thread-registers-read
 thread-had-no-fault grant-bind interrupt-time domain-made
 device-issued domain-table device-attached device-detached
 handler-issued handler-bell handler-ack tour-taken-back every-method
@@ -77,9 +77,9 @@ mkdir "$LOCK" 2>/dev/null || gate_abort "another run holds $LOCK (remove it if n
 RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-cells-smoke.XXXXXX")"
 trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
-COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test > /dev/null 2> "$RUN/image.log" \
+COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test-cells > /dev/null 2> "$RUN/image.log" \
     || { cat "$RUN/image.log" >&2; gate_abort "the kernel's test image did not build"; }
-KERNEL="$CARGO_TARGET_DIR/columen-kernel-test.inside"
+KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside"
 [ -f "$KERNEL" ] || gate_abort "no kernel at $KERNEL"
 
 cd "$RUN"

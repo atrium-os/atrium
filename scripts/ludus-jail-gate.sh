@@ -460,6 +460,22 @@ install -m 0644 shaders/*.spv "$tree/shaders/"
 # With LUDUS_GATE_DIRECT_MAP=1 (iGPU only) the worker maps host-visible
 # memory from its executor's BO, and so does the executor's bundle below.
 [ "${LUDUS_GATE_DIRECT_MAP:-0}" != 1 ] || : >"$tree/direct-map"
+# For a measurement of where the scene pass's time goes
+# (LUDUS_GATE_SCENE_PROBE=1, with a big play and LUDUS_GATE_READBACK_COMPARE=2):
+# the big play's worker, known by its extent, draws with parts of its
+# stages left out in turn and says each one's time. Its pictures are
+# wrong on purpose; the other plays' workers draw as usual.
+case ${LUDUS_GATE_SCENE_PROBE:-0} in
+0) ;;
+1)
+    [ -n "${LUDUS_GATE_BIG_PLAY:-}" ] && [ "${LUDUS_GATE_READBACK_COMPARE:-0}" = 2 ] ||
+        gate_abort "LUDUS_GATE_SCENE_PROBE needs LUDUS_GATE_BIG_PLAY and LUDUS_GATE_READBACK_COMPARE=2"
+    case $LUDUS_GATE_BIG_PLAY in *[!0-9x]*) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT" ;; esac
+    cp -R shaders/probe "$tree/shaders/probe" || gate_abort "the kit has no stages to probe with"
+    echo "$LUDUS_GATE_BIG_PLAY" >"$tree/scene-probe"
+    ;;
+*) gate_abort "LUDUS_GATE_SCENE_PROBE takes 0 or 1" ;;
+esac
 # Or, with 2: frames read back as shown only, and the parts of handing each
 # to the compositor timed (copies, the write, the wait for its answer).
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 2 ] || echo hand-over >"$tree/readback-compare"
@@ -942,8 +958,9 @@ if [ "$launch" = 1 ]; then
     fi
 
     # For a measurement only (LUDUS_GATE_BIG_PLAY=WIDTHxHEIGHT): the same
-    # game in a window of that size, moving for 600 frames. Not a counted
-    # check, and nothing looks at its picture.
+    # game in a window of that size, moving for 600 frames, or for 1800
+    # where its scene pass is probed, for at least four rounds of its
+    # parts. Not a counted check, and nothing looks at its picture.
     big=${LUDUS_GATE_BIG_PLAY:-}
     if [ -n "$big" ]; then
         case $big in
@@ -967,10 +984,12 @@ if [ "$launch" = 1 ]; then
         install -m 0644 "$big_bundle/scene.ludus" "$tree/scene.ludus"
         printf '%s %s 0 0\n' "${big%x*}" "${big#*x}" >"$tree/window"
         [ "$pile" = 0 ] || printf '%s\n' "$LUDUS_GATE_BIG_CRATES" >"$tree/crates"
-        awk 'BEGIN { for (f = 60; f + 240 <= 600; f += 240) {
+        big_steps=600
+        [ "${LUDUS_GATE_SCENE_PROBE:-0}" != 1 ] || big_steps=1800
+        awk -v steps="$big_steps" 'BEGIN { for (f = 60; f + 240 <= steps; f += 240) {
                  print f, "press right"; print f + 120, "release right"
                  print f + 120, "press left"; print f + 240, "release left" }
-             print 600, "end" }' >"$tree/autoplay"
+             print steps, "end" }' >"$tree/autoplay"
         manifest "$tree" "$game_b" "Ludus yard big" yard 256M fresco-socket
         printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
         seal "$tree" "$game_b" yard ludus-yard
@@ -1447,7 +1466,7 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints|fountain|sprays|looks|lights|shadowed)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
         if [ "$figure" != 0 ]; then
             # The fountain sprayed on the GPU: its emitter sent every step
-            # of the play's 600, each frame blended and shown.
+            # of the play, each frame blended and shown.
             # The ball drawn by the yard's own stage, which the worker
             # admitted and the GPU's compiler took: every frame shown.
             check "the yard's ball is drawn by the yard's own surface stage on the GPU" "0 1 1 1" \
@@ -1456,12 +1475,12 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             # play is lit: both in the level and every frame shown.
             [ "$lit" = 0 ] || check "the yard's lamp and its spot that casts shadows light it on the GPU" "0 1 2 1 1" \
                 "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "lights" { l = $2 } $1 == "shadowed" { d = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print l + 0, d + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
-            check "the yard's fountain sprays on the GPU" "0 1 1 600 1" \
+            check "the yard's fountain sprays on the GPU" "0 1 1 $big_steps 1" \
                 "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "fountain" { f = $2 } $1 == "sprays" { n = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print f + 0, n + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
             # The waver swayed by its cooked clip, on the GPU: two joints
-            # of its three sent every step of the play's 600, and the last
+            # of its three sent every step of the play, and the last
             # version committed was shown.
-            check "the yard's waver sways by its clip on the GPU" "0 1 1 1200 1" \
+            check "the yard's waver sways by its clip on the GPU" "0 1 1 $((2 * big_steps)) 1" \
                 "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "waver" { w = $2 } $1 == "joints" { j = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print w + 0, j + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
         fi
         if [ "$pile" = 1 ]; then
@@ -1497,6 +1516,7 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             install -d -m 0755 "$tree/bin" "$tree/shaders" "$tree/tmp" "$tree/usr/local/share/vulkan/icd.d"
             install -m 0755 "bin/ludus-fixture-$name" "$tree/bin/fixture-$name"
             install -m 0644 shaders/*.spv "$tree/shaders/"
+            cp -R shaders/probe "$tree/shaders/probe" || gate_abort "the kit lacks the stages the probe's test needs"
             cp -R "$work/$worker/lib" "$tree/lib"
             cp "$work/$worker/usr/local/share/vulkan/icd.d/"*.json "$tree/usr/local/share/vulkan/icd.d/"
             if [ "$only" = 0 ]; then
@@ -1566,7 +1586,7 @@ if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ ! -s "$output/limend-big.log" ] ||
-        grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
+        grep -h -E 'readback-us|hand-over-us|parts-us|probe-run|probing|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

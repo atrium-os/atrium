@@ -224,6 +224,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     self.cancel_wait(holder, Error::Cancelled)?;
                 }
             }
+            // Without its bound notification a receive that listens
+            // there ends as a wait there does when the notification is
+            // gone; nothing else does.
+            Some(Kind::Thread) if node == Self::bound_slot(holder) => {
+                if matches!(
+                    self.obj(holder)?.wait,
+                    Some(crate::Wait::Receiving { also: Some(_), .. })
+                ) {
+                    self.cancel_wait(holder, Error::PeerGone)?;
+                }
+            }
             Some(Kind::Thread) => {
                 self.give_up(holder)?;
                 self.cancel_wait(holder, Error::Cancelled)?;

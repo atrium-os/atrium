@@ -70,6 +70,9 @@ ro_paths = [
     # The system trust store (public certificates only), for the WebDAV
     # share server (network-shares.md S2).
     "/etc/ssl",
+    # A copy of its cert.pem alone, which portcullisd keeps for every app with
+    # a full network (portcullis-mounts, trust_store.rs).
+    "/var/run/atrium/ssl",
 
     # Per-capability service-socket directories. Each grants the
     # jail rendezvous with one Atrium service. Bootstrap derives

@@ -1078,10 +1078,168 @@ Two things it showed:
 
 - **HTTPS does not work with this build.** It leaves TLS to Windows (Schannel), and the
   engine answers that there are no credentials (`sspi.rs`). Programs that bring their own
-  TLS library are not affected by that. A Schannel in the engine is not designed yet.
+  TLS library are not affected by that. §10.18 adds it.
 - An app starts in the root of its bundle, not in the program's folder (`/guest`), so a
   relative file name on its command line is not found there. On Windows a shortcut usually
   starts a program in its own folder.
+
+### 10.18 HTTPS for programs that leave it to Windows (step 1 built 2026-12-27)
+
+Status: designed, reviewed and accepted by Shankar on 2026-12-27. Step 1 is built; what was
+built and how it was checked is at the end of this section. Steps 2 and 3 are not.
+
+**The gap.** Windows programs get TLS in one of three ways: they bring a library of their own
+(OpenSSL, NSS), they call Windows' TLS package (Schannel, through SSPI), or they call a Windows
+HTTP client (WinHTTP, WinINet) that does it for them. Today only the first can work. Schannel
+answers "no credentials" (`sspi.rs`), WinHTTP can't open a session, the certificate stores are
+empty (`trust.rs`). All of them fail closed, and that must stay true at every step.
+
+**Decision proposed: the engine implements Schannel's client side on rustls with `ring`**, the
+one TLS stack Atrium uses ([../TLS.md](../TLS.md)), from its published interface.
+
+#### Where it runs
+
+In the engine library, so in the app's own process and jail. No service sees an app's traffic,
+its keys or its list of sites, and a fault in the TLS code gives an attacker what that app
+already had. It needs no new syscall, socket, device or class. The session keys are the app's
+own, as with a program that brings OpenSSL; Arca is not involved.
+
+Rejected: a shared TLS service (it would hold every app's plaintext, and is a new way from one
+app to the next); `webpki-roots` built into the engine (it goes stale with the runtime and
+ignores a root the machine has removed).
+
+#### Whose trust store
+
+The machine's: `/etc/ssl/cert.pem`, which `certctl` makes and TLS.md names as the one system
+store. An app jail doesn't have that file today; each native bundle ships a copy of its own.
+
+Proposed: every app jail with `network = "full"` gets that one file mounted read-only at
+`/etc/ssl/cert.pem`, unless the signed bundle has an `etc/ssl` of its own. It comes with the
+network and is not a capability: the file is public, so there is nothing to consent to. This is
+not for Windows alone: it is the "one system root store" step of TLS.md (gap 4) for all apps.
+
+- A mount and not a copy in the overlay, so that a root the machine removes is gone at the
+  app's next start, and nothing the app can write is read as the machine's trust.
+- `cert.pem` may be a link (a package can provide it). The resolved file is what gets mounted;
+  it must be a regular file that only root can write, and jaild's mount list decides which
+  resolved places are allowed.
+- The engine caps the file's size and the number of roots before it parses. If it is missing,
+  empty, unreadable or over the cap, every verification fails. No fallback list.
+- A program can trust more for itself (its own CA file, a store in memory). That widens its
+  own trust only. `CertAddCertificateContextToStore` on the machine's stores is refused.
+
+#### What a program gets
+
+| Windows call | Behaviour |
+|---|---|
+| `AcquireCredentialsHandle` for Schannel, client side | Works with `SCH_CREDENTIALS` and the older `SCHANNEL_CRED`. TLS 1.2 and 1.3 only. A program that allows only older versions, or only ciphers rustls lacks, is refused |
+| `InitializeSecurityContext`, `EncryptMessage`, `DecryptMessage`, `QueryContextAttributes`, shutdown | The full client flow with ALPN and server name. Records may arrive in any split |
+| Server certificate, automatic checking (Schannel's default) | Chain, dates, purpose and host name are checked inside the handshake, by rustls-webpki against the machine's roots. A failure ends the handshake with Windows' code for it |
+| Server certificate, manual checking (the program asked to do it) | Refused in step 1, when the program asks for its credentials (`SEC_E_UNSUPPORTED_FUNCTION`), so no handshake completes unchecked. Step 2 allows it, once the calls such a program checks with are real. Until then .NET's HTTPS, `curl --cacert` and `curl -k` don't work |
+| Server side, client certificates, Kerberos, NTLM | Refused, as today. Client keys belong in Arca and need a design of their own |
+
+Two choices that differ from Windows:
+
+- **No host name given, automatic checking: refused.** Windows then checks the chain and not
+  the name.
+- **Revocation is not looked up, even for a program that insists.** Atrium has no revocation
+  service yet (TLS.md gap 1), for any app, so nothing can answer. Windows fails when a program
+  asks for the check without allowing it to be skipped and it can't be done. The reviewer
+  suggested refusing such programs, or saying why not. Why not: that is how curl asks by
+  default (its "best effort" mode is an option one has to turn on), so refusing would refuse
+  every site to a plain `curl https://...`. Step 1 goes on and logs one line per process. In
+  step 2 the chain calls say "revocation status unknown", which is the truth, and the program
+  decides. When Atrium gets a revocation source, both use it.
+- **A stapled answer counts.** If the server itself sends an OCSP answer that marks its
+  certificate revoked, the handshake is refused. The answer is read under a size limit, and is
+  used only to refuse, never as a reason to accept.
+
+#### Rules for the code
+
+- Everything from the program (buffer lists, lengths, handles) and from the server is hostile.
+  Handles are an index and a generation in a table, never a pointer. Buffer lists are bounded.
+  Guest memory is read and written only through the checked helpers.
+- The engine cuts the stream into records itself and gives rustls one whole record at a time. A
+  declared length above the protocol's limit is refused before anything is buffered.
+- Plaintext reaches the program only from a record that rustls has authenticated. A broken
+  record ends the context, and every later call on it fails.
+- One lock per context; a context used from two threads can't mix up its records.
+- A connection cut without `close_notify` is never reported as a clean end.
+- rustls may owe a small message of its own (a key update). `SecPkgContext_StreamSizes`
+  reserves room for it in the trailer, so `EncryptMessage` never writes past what it announced.
+- No key log, no early data, no session tickets on disk. No path answers "verified" without a
+  verification. A certificate call that isn't implemented fails, and also writes a failing
+  result (`CERT_E_UNTRUSTEDROOT`) into the caller's status structure: many programs clear
+  `dwError` first and look only there, so a failure that leaves it alone would read as "fine".
+- rustls 0.23.49 or later (0.23.46 fixed four advisories) and rustls-webpki 0.103.17 or later,
+  behind an engine feature. `scripts/licence-audit.py` must pass on the runtime crate.
+
+#### Steps, each reviewed on its own
+
+1. **Schannel with automatic checking, and the trust store mount.** curl's HTTPS works.
+2. **The certificate calls**: open and list the machine's ROOT store, build and judge a chain,
+   the SSL policy with its host name, a program's own roots. This serves programs that check for
+   themselves, and those that bring OpenSSL but read their roots from Windows.
+3. **WinHTTP, then WinINet**, on the same TLS core. Many ordinary Windows programs use only
+   these (updaters, sign-in windows). They are an HTTP client each, so they get their own
+   design and their own decision.
+
+#### What proves step 1
+
+- A Windows test program against a test server on the host: the wrong name, an expired
+  certificate, an unknown issuer, a self-signed one, a certificate not meant for servers, and
+  TLS 1.1 only are each refused, with the code Windows gives. A right one passes beside each.
+- The stream arriving one byte at a time and several records in one read; a changed byte in a
+  record; an oversized record; a cut without `close_notify`; a key update from the server;
+  random buffer lists and stale handles. The record cutter is fuzzed.
+- With the trust store absent, empty or over the size cap, a site with a good certificate is
+  refused. With `cert.pem` a link, the jail sees the resolved file.
+- Names: the server name is sent; an address against a certificate for a name and the reverse;
+  `*.a.b` fits neither `a.b` nor `x.y.a.b`; name constraints hold. A program that turns the
+  name check off gets that, for itself only, and it is logged.
+- Weak chains: SHA-1 signatures, RSA of 1024 bits and a chain over the depth limit are refused.
+- The server asks to renegotiate, asks for a client certificate, or cuts the connection in the
+  middle of the handshake: each ends in a clean error. So does a context used after
+  `DeleteSecurityContext`.
+- Manual checking is refused, and every certificate call that fails leaves a failing status in
+  a structure the test cleared first. A stapled "revoked" is refused.
+- In the jail, the curl check gains HTTPS: a page byte for byte from a server whose root the
+  guest trusts, and a refusal once that root is taken out. A real public site is one more check,
+  shown but not counted, since it depends on the network.
+- An app can't write to the mounted store; an app without a network doesn't have it; a bundle
+  with its own `etc/ssl` keeps it.
+
+#### Step 1 as built
+
+- **Engine** (Vaahana PR 180, merged as 842db8c8; feature `win-tls`): crate `vaahana-tls` (no unsafe code) holds
+  the TLS session, the record cutter, the roots under their caps (4 MiB, 2000 certificates) and
+  the reading of a stapled answer. `rt/win/schannel.rs` puts Windows' calls over it. `trust.rs`:
+  the chain and policy calls fail and write a failing status.
+- **The program can't choose the store**: the engine as a library always reads the machine's
+  file (`VAAHANA_CA_FILE` is for the `vaahana-x86` test program, taken before the guest runs).
+  At most 1024 contexts are open at once.
+- **TLS 1.3 needs `SCH_CREDENTIALS`**, as on Windows; the older `SCHANNEL_CRED` gets TLS 1.2.
+- **Trust store**: `portcullis-mounts`, `trust_store.rs`, for apps (their setup run too) and
+  one-shot workers with `network = "full"`. The machine's file must be root's, writable by root
+  alone, at most 4 MiB and, with links resolved, either `/etc/ssl/cert.pem` or
+  `/usr/local/share/certs/ca-root-nss.crt`. Otherwise the app starts without a store and
+  portcullisd logs it, and the published copy goes too, so running apps lose it as well. A
+  store that is missing, empty or cut short is read a second time 200 ms later first, so that a
+  tool rewriting it in place doesn't cause that.
+- **A folder is mounted, not the file** (a change from the design above). A jail's root is a
+  unionfs, which makes a new vnode for a file at every lookup, so a mount on a file there is
+  listed and never crossed: the app read the empty placeholder. portcullisd keeps
+  `/var/run/atrium/ssl`, root's, with only `cert.pem` in it, compares it with the machine's
+  file before each launch with a network, and replaces it whole when they differ. That folder
+  is mounted read-only at `/etc/ssl`, and is the one place added to jaild's mount list. An app
+  that is running sees a changed store once another such app starts.
+- **Checks**: the test program `tests/windows/winschan.c` with `schan_check.py`, and the
+  session tests, in Vaahana, on Linux. Here `scripts/trust-store-vm-check.sh` (13, the mount
+  with native apps) and `scripts/peregrinus-curl-vm-check.sh` (19, the unmodified curl for
+  Windows over HTTPS in its jail: right, wrong name, root taken out). A real public site was
+  reached only through a cloud gateway that signs with its own root: refused in the guest, as
+  it should be, and downloaded on Linux with that root in the store.
+- **Limits**: curl's `-w`, `--cacert` and `-k`, and .NET's HTTPS, wait for step 2. No post-quantum key exchange with `ring` (TLS.md gap 6). arm64 stays on its older engine.
 
 ## 11. If Columen replaces FreeBSD
 

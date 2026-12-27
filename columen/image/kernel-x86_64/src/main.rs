@@ -1300,7 +1300,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 match frame {
                     Some(Ok(_)) if behind || moved => {}
                     Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
-                        #[cfg(feature = "test")]
+                        #[cfg(feature = "turns")]
                         {
                             serial.text("columen: TEST core ");
                             serial.decimal(u64::from(local.number));
@@ -2349,7 +2349,7 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
     if local.number == local.facts.core && ended {
         finish(local)
     }
-    #[cfg(feature = "test")]
+    #[cfg(feature = "turns")]
     {
         serial.text("columen: TEST core ");
         serial.decimal(u64::from(local.number));

@@ -713,10 +713,7 @@ fn memory<G: Gate>(
 /// always has, of a period long enough that its answers use that up.
 /// A call that comes then waits for the period to end, and is
 /// answered. One waits for a good part of a period, or the reserve
-/// never ran out here; none waits for three. (One period is what the
-/// manager needs. This image's kernel says a line whenever it takes
-/// a thread from its queue, on that thread's time, which can use up
-/// the budget of the next.)
+/// never ran out here; none waits for three.
 fn dry<G: Gate>(
     root: &Root<'_, Noted<G>>,
     it: &Memory,
@@ -1610,9 +1607,16 @@ fn tour<G: Gate>(
     let cnode: Cap<CNode> = memory.make(&k, &mut slots, 1)?;
     said.done("thread-space", thread.set_space(&k, space));
     said.done("thread-root", thread.set_root(&k, cnode));
-    let one = Some(SlotAddr::root(1));
-    said.done("thread-listens", thread.bind_notification(&k, one));
-    said.done("thread-reserve", thread.set_reserve(&k, reserve));
+    said.done("thread-listens", thread.bind_notification(&k, Some(bell)));
+    said.check(
+        "reserve-needs-time",
+        refused(&thread.set_reserve(&k, reserve), Status::NotConfigured),
+    );
+    said.done(
+        "thread-reserve",
+        root.give_time(reserve, (1 << 20, 1 << 21))
+            .and_then(|()| thread.set_reserve(&k, reserve)),
+    );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {
         *word = u64::try_from(n).unwrap_or(0).wrapping_add(0x100);

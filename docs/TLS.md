@@ -1,6 +1,6 @@
 # TLS in Atrium
 
-Last updated 2026-11-14. Atrium uses one TLS stack everywhere: **rustls 0.23** with the
+Last updated 2026-12-27. Atrium uses one TLS stack everywhere: **rustls 0.23** with the
 **`ring`** crypto provider. Nothing in the tree links OpenSSL, and new code should not
 start.
 
@@ -11,6 +11,7 @@ start.
 | `navigator-fetch` | the Navigator's jailed fetcher (client) | `ring`, `std`, `tls12` |
 | `arca/arca-courier` | Arca's courier: the only process that sends secrets over the network (arca.md §5) | `ring`, `std`, `tls12` |
 | `capsa/capsa-share` | `atrium-share-webdav`, the WebDAV share server (network-shares.md S2): WebPKI against `/etc/ssl/cert.pem`, or a self-signed server pinned by the SHA-256 of its public key, chosen by the user in Scrinium | `ring`, `std`, `tls12` |
+| Vaahana's `vaahana-tls` (in the Peregrinus engine) | Windows' TLS calls (Schannel, client side) for Windows apps, in the app's own jail (peregrinus.md §10.18) | `ring`, `std`, `tls12` |
 | `tabellarius-relay` | relay server | `ring`, `std` |
 | `tabellarius-macos` | macOS client | `ring`, `std` |
 
@@ -53,16 +54,22 @@ None of these block current work. They are listed so later threads pick them up.
 3. **Certificate pinning for Arca recipients.** arca.md §3 allows "an optional pinned key"
    per endpoint item. The courier's verifier should accept a pin set from the item's
    recipient and refuse on mismatch, on top of the WebPKI check.
-4. **Trust store.** Each process loads a PEM bundle. Atrium needs one system root store
-   with updates (and a way for the user to add a root, shown in the trusted UI). Today
-   the path is per service (`/etc/ssl/cert.pem` on FreeBSD).
+4. **Trust store.** The system store is `/etc/ssl/cert.pem`. Every app jail with a full
+   network finds a copy of that one file at the same path, read-only, brought up to date
+   before each such launch; a bundle with an `etc/ssl` of its own keeps that
+   (`portcullis-mounts`, `trust_store.rs`; `scripts/trust-store-vm-check.sh`). Still open:
+   updates of the store, a way for the user to add a root (shown in the trusted UI), and
+   moving the services and native bundles that ship a copy of their own to it.
 5. **Key material in memory.** rustls keeps session keys and plaintext buffers in ordinary
    heap memory, which is not mlocked. The courier holds a secret only for one request,
    inside a process with core dumps and tracing off (arca.md §6.3). Locked allocations
    for rustls's buffers would need an allocator hook, so it's worth it only if a threat
    needs it.
-6. **Post-quantum key exchange.** rustls offers the X25519MLKEM768 hybrid with
-   aws-lc-rs (and in newer `ring`/rustls releases). Enable it when it's available on our
-   provider.
+6. **Post-quantum key exchange.** rustls offers the X25519MLKEM768 hybrid with aws-lc-rs,
+   not with `ring`. For that reason `ring::default_provider()` is marked deprecated since
+   rustls 0.23.48, and callers that move there need `#[allow(deprecated)]` with this reason
+   (vaahana-tls has it). In rustls 0.24 the `ring` provider is a crate of its own,
+   `rustls-ring` (0.24.0-dev at the end of 2026): moving to 0.24 means choosing between that
+   and a provider with the hybrid.
 7. **Session resumption** for the courier's per-endpoint reuse (arca.md §5.2): the default
    in-memory ticket cache is fine. Never persist it to disk.

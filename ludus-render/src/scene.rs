@@ -55,6 +55,11 @@ impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
     /// names it.
     pub fn read(dir: &std::path::Path) -> std::io::Result<Self> {
+        Self::with_scene_of(dir, dir)
+    }
+
+    /// The same, but the scene's own fragment stages from `scene`.
+    fn with_scene_of(dir: &std::path::Path, scene: &std::path::Path) -> std::io::Result<Self> {
         let names = [
             "scene.vert.spv",
             "scene.frag.spv",
@@ -85,7 +90,8 @@ impl ShaderFiles {
         ];
         let mut words: [Vec<u32>; 26] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
-            let path = dir.join(name);
+            let of_scene = name.starts_with("scene.") && name.ends_with(".frag.spv");
+            let path = if of_scene { scene } else { dir }.join(name);
             let bytes = std::fs::read(&path)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
             if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() > 1 << 20 {
@@ -150,10 +156,13 @@ const SKINNED_STRIDE: u32 = 40;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
-/// Texels in a cell's row of the lights' texture: its count, then
-/// `MAX_CELL_LIGHTS` numbers four a texel.
-const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
 const SHADOW_CONSTANTS: u32 = 64;
+/// Texels in a cell's row of the lights' texture: one byte of count, then
+/// up to `MAX_CELL_LIGHTS` numbers of a byte each, four bytes a texel.
+const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
+// `scene.frag` reads at most 32 numbers of a cell from rows of nine
+// texels, and a light's number is one byte.
+const _: () = assert!(fresco_3d::MAX_CELL_LIGHTS <= 32 && CELL_TEXELS == 9 && fresco_3d::MAX_LIGHTS <= 256);
 /// A cut-out's shadow draw: the same, then how much of the surface is
 /// there, its cutoff and two zeros.
 const CUT_SHADOW_CONSTANTS: u32 = SHADOW_CONSTANTS + 16;
@@ -307,6 +316,7 @@ pub struct Renderer<D: Device> {
     far_radii: [Option<f64>; 2],
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
+    probe: Option<Probe>,
     /// How far from the eye shadows reach when everything placed is wider
     /// than the eye can see that far; `None` keeps everything in the map.
     shadow_distance: Option<f64>,
@@ -758,8 +768,125 @@ fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin
     out
 }
 
+/// What each arm of [`Renderer::probe`] leaves out of the scene pass's
+/// fragment stages, by its number (`LEFT_OUT` in `scene.frag`): nothing,
+/// which is the stages a game is drawn with; the sun's shadow maps; the
+/// lights; the spots' shadow maps alone; a finish's formula, for plain
+/// diffuse in its place; a finish's textures; the encoding of the shown
+/// colour; and everything, one colour written a pixel.
+pub const PROBES: [&str; 8] =
+    ["whole", "no-sun-maps", "no-lights", "no-spot-maps", "no-formula", "no-textures", "no-encoding", "nothing"];
+/// Which of them a run is of. Every other round goes backwards, so that a
+/// machine growing slower or faster through a play adds the same to every
+/// arm over two rounds.
+pub fn probe_arm(run: usize) -> usize {
+    let (round, at) = (run / PROBES.len(), run % PROBES.len());
+    if round % 2 == 0 { at } else { PROBES.len() - 1 - at }
+}
+/// The most runs kept: a measurement, not a history.
+const PROBE_RUNS: usize = 1024;
+
+/// The scene pass's fragment stages, and what is made of them: what one
+/// arm of a probe has of its own.
+struct Stages {
+    pipeline: PipelineId,
+    rows_pipeline: PipelineId,
+    skin_pipeline: PipelineId,
+    finish_stages: [Vec<u32>; 6],
+    alpha_stages: [Vec<u32>; 10],
+    finish: [Option<[PipelineId; 3]>; 5],
+}
+
+/// A measurement under way.
+struct Probe {
+    /// How many frames in a row an arm is drawn.
+    length: usize,
+    /// The frames still to be drawn as usual before it begins.
+    before: usize,
+    /// The scene it is of: the first drawn after those, kept so that
+    /// every arm draws the same view.
+    view: Option<Snapshot>,
+    /// The files of each arm but the first, and its stages once drawn.
+    arms: Vec<(ShaderFiles, Option<Stages>)>,
+    /// Which arm each run was of, and its scene passes' times in
+    /// microseconds, in the order drawn.
+    runs: Vec<(usize, Vec<u64>)>,
+}
+
+/// The pipelines of the scene's own fragment stage, and the stages those
+/// of a finish are made of when a scene first has one.
+fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stages> {
+    let pipeline = device.create_pipeline(&PipelineDesc {
+        vertex: shaders.scene_vertex,
+        fragment: Some(shaders.scene_fragment),
+        vertex_stride: VERTEX_STRIDE,
+        normal_offset: Some(NORMAL_OFFSET),
+        uv_offset: Some(12),
+        draw_constants: DRAW_CONSTANTS,
+        rows: false,
+        skin: None,
+        blend: None,
+        own: false,
+        finish: false,
+        cut: false,
+        show: false,
+    })?;
+    let rows_pipeline = device.create_pipeline(&PipelineDesc {
+        vertex: shaders.scene_rows_vertex,
+        fragment: Some(shaders.scene_rows_fragment),
+        vertex_stride: VERTEX_STRIDE,
+        normal_offset: Some(NORMAL_OFFSET),
+        uv_offset: Some(12),
+        draw_constants: DRAW_CONSTANTS,
+        rows: true,
+        skin: None,
+        blend: None,
+        own: false,
+        finish: false,
+        cut: false,
+        show: false,
+    })?;
+    let skin_pipeline = device.create_pipeline(&PipelineDesc {
+        vertex: shaders.scene_skin_vertex,
+        fragment: Some(shaders.scene_fragment),
+        vertex_stride: SKINNED_STRIDE,
+        normal_offset: Some(NORMAL_OFFSET),
+        uv_offset: Some(12),
+        draw_constants: DRAW_CONSTANTS,
+        rows: false,
+        skin: Some(VERTEX_STRIDE),
+        blend: None,
+        own: false,
+        finish: false,
+        cut: false,
+        show: false,
+    })?;
+    Ok(Stages {
+        pipeline,
+        rows_pipeline,
+        skin_pipeline,
+        finish_stages: [
+            shaders.scene_rows_vertex.to_vec(),
+            shaders.scene_skin_vertex.to_vec(),
+            shaders.scene_finish_fragment.to_vec(),
+            shaders.scene_finish_rows_fragment.to_vec(),
+            shaders.scene_finish_bare_fragment.to_vec(),
+            shaders.scene_finish_bare_rows_fragment.to_vec(),
+        ],
+        alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
+        finish: [None; 5],
+    })
+}
+
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
-fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunView], extent: (u32, u32)) -> Vec<u8> {
+/// `shown_after`: a show pass follows, and encodes the finished colour.
+fn frame_constants(
+    snapshot: &Snapshot,
+    view: Option<&SunView>,
+    further: &[SunView],
+    extent: (u32, u32),
+    shown_after: bool,
+) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
     let mut out = Vec::with_capacity(320);
     let vec4 = |out: &mut Vec<u8>, v: [f32; 4]| {
@@ -790,7 +917,7 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunVi
     // The way the camera looks, and the cells of the view a pixel: what
     // a stage finds its cell's lights by.
     let (_, _, [x, y, z]) = fresco_3d::facing(&snapshot.camera);
-    vec4(&mut out, [x, y, z, 0.]);
+    vec4(&mut out, [x, y, z, if shown_after { 1. } else { 0. }]);
     let [across, down, _] = fresco_3d::CELLS;
     let lights = snapshot.lights.len().min(fresco_3d::MAX_LIGHTS);
     let further = if view.is_some() && snapshot.sun.is_some() { &further[..further.len().min(FAR_MAPS.len())] } else { &[] };
@@ -901,13 +1028,13 @@ fn spot_clip(light: &fresco_3d::LightParams, eye: [f64; 3]) -> [[f64; 4]; 4] {
 }
 
 /// The cells' lights as a texture's bytes: a row of nine texels a cell,
-/// the first's red the count, then four light numbers a texel.
+/// each byte in turn: the count, then the lights' numbers.
 fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
     let mut out = vec![0u8; cells.cells.len() * CELL_TEXELS as usize * 4];
     for (row, lights) in out.chunks_exact_mut(CELL_TEXELS as usize * 4).zip(&cells.cells) {
         let kept = lights.len().min(fresco_3d::MAX_CELL_LIGHTS);
         row[0] = kept as u8;
-        row[4..4 + kept].copy_from_slice(&lights[..kept]);
+        row[1..1 + kept].copy_from_slice(&lights[..kept]);
     }
     out
 }
@@ -915,21 +1042,7 @@ fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
 impl<D: Device> Renderer<D> {
     /// `shadow_side` is the shadow map's width and height in texels.
     pub fn new(mut device: D, shaders: &Shaders<'_>, shadow_side: u32) -> Result<Self> {
-        let pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.scene_vertex,
-            fragment: Some(shaders.scene_fragment),
-            vertex_stride: VERTEX_STRIDE,
-            normal_offset: Some(NORMAL_OFFSET),
-            uv_offset: Some(12),
-            draw_constants: DRAW_CONSTANTS,
-            rows: false,
-            skin: None,
-            blend: None,
-            own: false,
-            finish: false,
-            cut: false,
-            show: false,
-        })?;
+        let Stages { pipeline, rows_pipeline, skin_pipeline, finish_stages, alpha_stages, finish } = scene_stages(&mut device, shaders)?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
             fragment: None,
@@ -938,21 +1051,6 @@ impl<D: Device> Renderer<D> {
             uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
             rows: false,
-            skin: None,
-            blend: None,
-            own: false,
-            finish: false,
-            cut: false,
-            show: false,
-        })?;
-        let rows_pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.scene_rows_vertex,
-            fragment: Some(shaders.scene_rows_fragment),
-            vertex_stride: VERTEX_STRIDE,
-            normal_offset: Some(NORMAL_OFFSET),
-            uv_offset: Some(12),
-            draw_constants: DRAW_CONSTANTS,
-            rows: true,
             skin: None,
             blend: None,
             own: false,
@@ -969,21 +1067,6 @@ impl<D: Device> Renderer<D> {
             draw_constants: SHADOW_CONSTANTS,
             rows: true,
             skin: None,
-            blend: None,
-            own: false,
-            finish: false,
-            cut: false,
-            show: false,
-        })?;
-        let skin_pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.scene_skin_vertex,
-            fragment: Some(shaders.scene_fragment),
-            vertex_stride: SKINNED_STRIDE,
-            normal_offset: Some(NORMAL_OFFSET),
-            uv_offset: Some(12),
-            draw_constants: DRAW_CONSTANTS,
-            rows: false,
-            skin: Some(VERTEX_STRIDE),
             blend: None,
             own: false,
             finish: false,
@@ -1035,21 +1118,15 @@ impl<D: Device> Renderer<D> {
             far_maps: Vec::new(),
             far_radii: [None; 2],
             shadow_passes: (0, 0),
+            probe: None,
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
             shadow_cut: 0,
             held: HashMap::new(),
             textures: HashMap::new(),
-            finish_stages: [
-                shaders.scene_rows_vertex.to_vec(),
-                shaders.scene_skin_vertex.to_vec(),
-                shaders.scene_finish_fragment.to_vec(),
-                shaders.scene_finish_rows_fragment.to_vec(),
-                shaders.scene_finish_bare_fragment.to_vec(),
-                shaders.scene_finish_bare_rows_fragment.to_vec(),
-            ],
-            alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
-            finish: [None; 5],
+            finish_stages,
+            alpha_stages,
+            finish,
             cut_shadows: None,
             cells: None,
             lights_left_out: 0,
@@ -1103,6 +1180,82 @@ impl<D: Device> Renderer<D> {
         self.shadow_distance = metres.map(f64::from).filter(|d| d.is_finite() && *d > 0.0);
         self.shadow_radius = None;
         self.far_radii = [None; 2];
+    }
+
+    /// For a measurement, never for a picture to be looked at: once
+    /// `before` more frames are drawn, whatever scene is asked for the one
+    /// drawn is the next, over and over, in runs of `length` frames, each
+    /// run with the stages of one of [`PROBES`] ([`probe_arm`]), and every
+    /// scene pass is timed. `dir` holds the stages with a part left out, as
+    /// `PROBE=1 shaders/build.sh` leaves them: a directory for each arm
+    /// but the first, by its number. `plain` is where the usual ones are.
+    pub fn probe(
+        &mut self,
+        plain: &std::path::Path,
+        dir: &std::path::Path,
+        before: usize,
+        length: usize,
+    ) -> std::io::Result<()> {
+        let mut arms = Vec::with_capacity(PROBES.len() - 1);
+        for arm in 1..PROBES.len() {
+            arms.push((ShaderFiles::with_scene_of(plain, &dir.join(arm.to_string()))?, None));
+        }
+        self.time_parts();
+        self.probe = Some(Probe { length, before, view: None, arms, runs: Vec::new() });
+        Ok(())
+    }
+
+    /// What [`Renderer::probe`] has found so far: each run's arm and the
+    /// time of each of its scene passes in microseconds, all of them, in
+    /// the order drawn. What to leave out of a run's first frames is for
+    /// whoever reads them.
+    pub fn probed(&self) -> Option<&[(usize, Vec<u64>)]> {
+        self.probe.as_ref().map(|probe| &probe.runs[..])
+    }
+
+    /// Puts an arm's stages in place of the renderer's, or back.
+    fn swap_stages(&mut self, other: &mut Stages) {
+        use std::mem::swap;
+        swap(&mut self.pipeline, &mut other.pipeline);
+        swap(&mut self.rows_pipeline, &mut other.rows_pipeline);
+        swap(&mut self.skin_pipeline, &mut other.skin_pipeline);
+        swap(&mut self.finish_stages, &mut other.finish_stages);
+        swap(&mut self.alpha_stages, &mut other.alpha_stages);
+        swap(&mut self.finish, &mut other.finish);
+    }
+
+    /// A frame of a probing renderer.
+    fn draw_probing(&mut self, probe: &mut Probe, snapshot: &Snapshot) -> Result<Frame> {
+        if probe.before > 0 {
+            probe.before -= 1;
+            return self.draw(snapshot);
+        }
+        let view = probe.view.get_or_insert_with(|| snapshot.clone());
+        if probe.runs.last().is_none_or(|(_, times)| times.len() >= probe.length) {
+            if probe.runs.len() >= PROBE_RUNS {
+                return self.draw(view);
+            }
+            probe.runs.push((probe_arm(probe.runs.len()), Vec::new()));
+        }
+        let Some((arm, times)) = probe.runs.last_mut() else { return self.draw(view) };
+        let drawn = match arm.checked_sub(1).and_then(|other| probe.arms.get_mut(other)) {
+            None => self.draw(view),
+            Some((files, stages)) => {
+                let mut stages = match stages.take() {
+                    Some(stages) => stages,
+                    None => scene_stages(&mut self.device, &files.shaders())?,
+                };
+                self.swap_stages(&mut stages);
+                let drawn = self.draw(view);
+                self.swap_stages(&mut stages);
+                probe.arms[*arm - 1].1 = Some(stages);
+                drawn
+            }
+        };
+        if let (Ok(_), Some(took)) = (&drawn, self.device.last_scene()) {
+            times.push(took);
+        }
+        drawn
     }
 
     /// How many shadow passes were drawn, and how many frames with a sun
@@ -1426,10 +1579,12 @@ impl<D: Device> Renderer<D> {
             },
             0.0,
             0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
+            // Which of its textures it names beside the normal's: the
+            // stage reads no other, since each would read white.
+            if finish.metallic_roughness.is_some() { 1.0 } else { 0.0 },
+            if finish.occlusion.is_some() { 1.0 } else { 0.0 },
+            if finish.emissive_texture.is_some() { 1.0 } else { 0.0 },
+            if base.is_some() { 1.0 } else { 0.0 },
         ];
         let key = numbers.map(f32::to_bits);
         let own = match self.finishes.get_mut(&key) {
@@ -1517,6 +1672,11 @@ impl<D: Device> Renderer<D> {
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        if let Some(mut probe) = self.probe.take() {
+            let drawn = self.draw_probing(&mut probe, snapshot);
+            self.probe = Some(probe);
+            return drawn;
+        }
         let Some(block) = self.compare.as_ref().map(|(block, _)| *block) else {
             return self.draw(snapshot);
         };
@@ -2055,7 +2215,7 @@ impl<D: Device> Renderer<D> {
                 pipeline: self.pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent()),
+                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent(), show.is_some()),
                 draws: &draws,
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),

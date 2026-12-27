@@ -568,10 +568,6 @@ pub(crate) struct Obj {
     /// Thread: how many faults it has had that were reported or stopped
     /// it (kernel spec §4.3a).
     pub(crate) faults: u32,
-    /// Thread: the notification it also listens to while it waits to
-    /// receive at an endpoint, as an address from its root CNode
-    /// (kernel spec §6.3a).
-    pub(crate) bound_at: Option<crate::SlotAddr>,
     /// Its last receive was answered at once by the bits of its
     /// bound notification: the next takes a caller that waits first
     /// (kernel spec §6.3a, review finding C-N-3).
@@ -706,7 +702,6 @@ impl Obj {
         sched: None,
         started: false,
         faults: 0,
-        bound_at: None,
         heard: false,
         untold: crate::wait::Answered::Whole,
         budget: false,

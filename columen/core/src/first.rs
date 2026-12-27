@@ -24,8 +24,8 @@ use crate::wait::Answered;
 use columen_abi::{Access, Error, ObjectType, Rights};
 
 /// The words of a thread's body that are for its general registers.
-pub const REGISTER_WORDS: usize = 384;
-const _: () = assert!(THREAD_REGISTERS + 384 * 8 == THREAD_EXTENDED);
+pub const REGISTER_WORDS: usize = 256;
+const _: () = assert!(THREAD_REGISTERS + 256 * 8 == THREAD_EXTENDED);
 
 /// The right to write into frames while the first cell is built. A
 /// kernel gives one, once ([`Kernel::first_cell`]).
@@ -505,7 +505,7 @@ mod tests {
         let body = w.object(THREAD).body(w.k.mem()).unwrap();
         assert_eq!(
             w.k.registers_at(w.object(THREAD)).unwrap().raw(),
-            body.raw() + 1024
+            body.raw() + 2048
         );
         assert!(w.k.registers_at(w.object(FRAME)).is_err());
         let before = w.k.mem().clone();
@@ -513,7 +513,7 @@ mod tests {
         w.k.write_registers(&mut Any, thread, &given).unwrap();
         let mut expected = before;
         for (i, word) in given.iter().enumerate() {
-            let at = Phys::new(body.raw() + 1024 + 8 * i as u64).unwrap();
+            let at = Phys::new(body.raw() + 2048 + 8 * i as u64).unwrap();
             assert!(at.raw() < body.raw() + 4096);
             expected.store(at, *word).unwrap();
         }

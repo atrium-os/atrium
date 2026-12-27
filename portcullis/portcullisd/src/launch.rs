@@ -837,12 +837,13 @@ fn launch_inner(
             let mut setup_manifest = clone_manifest_with(
                 &manifest, setup_caps, setup.command.clone());
             setup_manifest.app.id = format!("{}_setup", manifest.app.id);
-            let setup_jc = build(&setup_manifest, &opts)
+            let mut setup_jc = build(&setup_manifest, &opts)
                 .map_err(|e| {
                     full_teardown(&jail_path, None);
                     LaunchError::Failed("build",
                         format!("setup-jail build: {e}"))
                 })?;
+            portcullis_mounts::trust_store::add_trust_store(&mut setup_jc, &tree);
             ensure_mountpoints(&setup_jc)
                 .map_err(|e| { full_teardown(&jail_path, None); e })?;
             let setup_run = AppRun {
@@ -1099,6 +1100,7 @@ fn launch_inner(
         src: PathBuf::from("tmpfs"), dst: jail_path.join("atrium"),
         fstype: "tmpfs".into(), opts: vec!["size=1".into()],
     });
+    portcullis_mounts::trust_store::add_trust_store(&mut jc, &tree);
     if let Err(e) = ensure_mountpoints(&jc) {
         full_teardown(&jail_path, None);
         return Err(e);
