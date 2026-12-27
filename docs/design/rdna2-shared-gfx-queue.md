@@ -670,7 +670,7 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   GFX10.3 (`ac_shadowed_regs.c`), those two and `COMPUTE_REQ_CTRL`, and the
   eight scratch registers: zero, with every CU enabled. Left out:
   `VGT_PRIMITIVE_TYPE` and `VGT_INDEX_TYPE`, which each draw sets.
-- *Performance counters* (not compiled yet). One owner could leave them counting
+- *Performance counters* (compiled, not run yet). One owner could leave them counting
   and read the next owner's work from them. The handover, not the sequence,
   stops them, since a compute client can set them too: `CP_PERFMON_CNTL` 0
   (disabled and reset, the streaming ones too), `RLC_PERFMON_CNTL` and
@@ -678,7 +678,7 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   before and after) and its buffer registers zeroed (`clean_counters`, by
   register access, turns on or off). *Open:* which counters are selected stays
   readable by the next owner; the trace part has no test but its log line.
-- *GDS by its registers* (not compiled yet). `GDS_RD_ADDR`, `GDS_WR_DATA` and
+- *GDS by its registers* (compiled, not run yet). `GDS_RD_ADDR`, `GDS_WR_DATA` and
   their pairs are uconfig registers with no VMID in them, so a client's IB may
   reach GDS past its closed range, from a compute queue too. `si_leftover
   gdsreg` probes it. The kernel puts nothing in GDS: no kernel job or register
@@ -790,7 +790,7 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
 - `turnring` (item 1, inject 8), `turnfree` (1b), `turnabab` (4), and
   `turnlost`, which is `ringfail` for one owner's two clients. `ringfail`'s
   control has no counterpart: a virtual queue's fence is no longer the ring's.
-- After the first review (not compiled yet): `turnswhang` (a sequence that hangs
+- After the first review (compiled, not run yet): `turnswhang` (a sequence that hangs
   is charged to the client before it), `turnbase` (`SET_BASE` left by another
   owner; control 0x80), `turndummy` (item 6, a draw as the writer; control
   inject 0x100), `perfleft` (control 0x800), `gdsreg` (with and without
