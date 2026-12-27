@@ -96,7 +96,10 @@ if [ -z "$drivers" ]; then
         got=$(vssh 'sha256 -q /var/tmp/ludus-pkgs.tar && tar -C /var/tmp/ludus-pkgs -xf /var/tmp/ludus-pkgs.tar && rm /var/tmp/ludus-pkgs.tar' | head -1)
         [ "$want" = "$got" ] || gate_abort "the package set did not arrive on the guest whole"
         vssh 'cd /var/tmp/ludus-pkgs || exit 1
-            export ASSUME_ALWAYS_YES=yes
+            # The set is the newest built for this ABI; a guest a little
+            # older than the builders takes it all the same.
+            export ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes
+            freebsd-version -ku; pkg config abi 2>/dev/null || true
             if pkg -N >/dev/null 2>&1; then tool=pkg; else
                 mkdir -p /var/tmp/ludus-pkg-static &&
                     tar -C /var/tmp/ludus-pkg-static -xf ./pkg-[0-9]*.pkg -s ",/.*/,,g" "*/pkg-static" || exit 1
