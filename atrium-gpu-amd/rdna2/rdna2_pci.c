@@ -380,6 +380,31 @@ dummy_plant_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 /*
+ * sysctl resetq_arm (root, and only with inject RDNA2_INJECT_RESETQ_PROBE set
+ * at attach, else EPERM): the RDNA2_PROBE_* case the next fitting queue
+ * probes, 0 none.
+ */
+static int
+resetq_arm_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((sc->inject & RDNA2_INJECT_RESETQ_PROBE) == 0)
+		return (EPERM);
+	if (v > RDNA2_PROBE_GFX_HUNG)
+		return (EINVAL);
+	mtx_lock(&sc->hq_mtx);
+	sc->resetq_arm = v;
+	mtx_unlock(&sc->hq_mtx);
+	return (0);
+}
+
+/*
  * sysctl ctx_end_bad: the live client VMIDs whose context end on either
  * hub (GC, or MMHUB, which copy queues go through) is not the one they
  * were made with (after a reset, too); a negative
@@ -875,9 +900,10 @@ rdna2_attach(device_t dev)
 	    &sc->resetq_probe, 0,
 	    priv_uint_sysctl, "IU",
 	    "inject 0x10000000: what UNMAP_QUEUES did (RDNA2_PROBE_*)");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "resetq_arm", CTLFLAG_RW, &sc->resetq_arm, 0,
+	    "resetq_arm", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    resetq_arm_sysctl, "IU",
 	    "inject 0x10000000: the case the next fitting queue probes");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
