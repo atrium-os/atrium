@@ -1,0 +1,329 @@
+# Cells on Columen: the runtime crate and the root task
+
+> **Research track. This does not change Atrium as it is built today.** Atrium ships on
+> the FreeBSD kernel. See [atrium-microkernel.md](atrium-microkernel.md) §20.
+
+**Status: design note, 2026-12-27. Nothing here is built.** Sent to the Columen reviewer
+before any code, as the engineering plan (§1, §6) asks. It covers the first two slices of
+the userspace side of Columen: the runtime crate (`columen-rt`) and a real root task.
+Slices 3 (a loader that makes a cell from a bundle) and 4 (the first native service
+cells) are sketched in §6 only as far as they shape the first two; each gets its own
+note before it is built.
+
+**Companions:** [kernel spec](atrium-microkernel.md) ("kernel §n"),
+[system spec](atrium-microkernel-system.md) ("system §n"),
+[engineering plan](columen-engineering.md), `columen/abi` (the ABI, draft version 0).
+
+**How to read the claims.** "Checked" means read in the code at main 7d38adb6 today.
+Everything else is a proposal.
+
+## 1. What exists and what is missing
+
+Checked in the tree:
+
+- The only userspace program is `columen/image/root-x86_64`, the smoke test's first
+  cell: about 3,000 lines that put registers together by hand for every trap. It stays
+  as it is; nothing here replaces or edits it.
+- The loader carries one program, named at build time by `COLUMEN_ROOT`
+  (`image/boot-x86_64/build.rs`). `scripts/columen-image.sh` always passes the test
+  program. So another root program can be booted by a script of our own, with no change
+  to `image/`.
+- The kernel builds the first cell (`kernel/src/first.rs`): image at 2 MiB, trap page
+  at `0x4000_0000`, seed page, rate page, boot information, a 64 KiB stack, one thread,
+  one SchedContext. It gets no message buffer. Its root CNode has 512 slots
+  (`ROOT_SLOT_BITS` 9).
+- A program reaches the kernel only by a `call` into its trap page, which holds
+  `syscall; ret` at offset 0 (`columen_hal::syscall::TRAP_PAGE_CODE`).
+- Methods without an argument row answer `Unsupported` (`columen_abi::arguments`):
+  among them `MapBatch`, `Thread.Configure`, `SetTimeoutEndpoint`, `SetPriority`,
+  `SchedContext.Consumed` and `YieldTo`. Nothing in slices 1 and 2 needs them.
+- An ordinary kernel gives a program no way to say anything: the `SAY` trap exists only
+  in a test image's kernel (`columen_abi::test_image`), and x86 serial ports are I/O
+  ports, for which there is no object.
+
+Missing, and the subject of this note: one place that knows trap numbers, registers and
+layouts; and a root task that is a system's first cell and not a test.
+
+## 2. Layout and rules
+
+| path | crate | what | unsafe |
+|---|---|---|---|
+| `columen/rt` | `columen-rt` | the runtime: traps, message buffer, typed capabilities, errors, the helpers every cell needs. `no_std`, no `alloc`, depends on `columen-abi` only | one module, `arch`, counted in the ledger |
+| `columen/root` | `columen-root` | the root task: a binary for `x86_64-unknown-none` on `columen-rt` | the entry's name only |
+| `columen/cells/*` | later | the loader library and the service cells (slices 3 and 4) | none planned |
+
+- **Name.** The engineering plan (§2) calls the crate `columen-rt`; the system spec
+  (§5.8) calls the native runtime `atrium-rt`. Proposal: `columen-rt` is the kernel's
+  face (this note) and stays small; `atrium-rt` is built later on top of it (rings,
+  services, the host backend of §5.8 rule 4) and is what apps and `libsys` use.
+- **The rule from the kernel thread:** no cell names a trap number, a register or a
+  word of a layout. Only `columen-rt` does, and it takes every number from
+  `columen-abi`. When the ABI moves, one crate changes.
+- The workspace lints apply to both crates as they do to the kernel: no panic paths,
+  checked arithmetic, no `as`, everything documented. No heap in slices 1 and 2.
+- Nothing outside `columen/rt`, `columen/root`, `columen/cells`, this note, a HANDOFF
+  row and scripts named `columen-cells-*` is edited by this thread. The gate
+  (`scripts/columen-check.sh`) and the ledger (`columen/TRUSTED.md`) sweep every crate
+  under `columen/`, so two new crates need rows there and a line in the workspace's
+  member list: that is a request to the kernel thread (§7, K1), not an edit of ours.
+
+## 3. Slice 1: `columen-rt`
+
+### 3.1 The one way into the kernel
+
+```text
+pub struct Registers { trap, capability, info, second, timeout, words: [u64; 6] }
+pub trait Gate { fn enter(&self, r: &mut Registers); }
+```
+
+`Registers` is the image of what `columen_abi::x86_64` assigns: in, the trap number,
+the capability, the header, the second capability, the deadline and six words; out, the
+status, the badge, the header and six words in the same fields. Every trap passes all
+of them and reads all of them back, so no trap leaves a register "as it happens to be"
+(the ABI warns that a blocking trap reads the deadline register whatever is in it).
+
+`Gate` has two implementations:
+
+- `arch::x86_64::TrapPage { address }`: one `asm!` block, `call {page}` with every
+  register named as in or out and `rcx`, `r11` lost. This block is the crate's first
+  line of `unsafe`. The address comes from the boot information (the root task) or
+  from the start record a cell is given (§6); it is not a constant of the crate.
+- on a host, a test double: every other line of the crate is safe code generic over
+  `Gate`, so it is tested with `cargo test` on any machine.
+
+### 3.2 What the tests compare with
+
+A test double that only records what the runtime wrote would repeat the runtime's own
+idea of the ABI. Two cross-checks instead:
+
+1. **Against the argument table.** For every method the runtime offers, a test makes
+   the call into a recording gate and checks the message against
+   `columen_abi::arguments::layout(method)`: the count of words, and a slot address at
+   each position the table calls a slot, an index where it calls an index. A method
+   whose row is `None` is not offered at all, and a test fails when the table gains a
+   row the runtime lacks or loses one it has, so the two cannot drift silently.
+2. **Against the kernel's own reader (proposal, K2 in §7).** `columen-kernel` runs on a
+   host and `kernel/src/call.rs` turns an entry's registers into a call. A host `Gate`
+   that hands `Registers` to that code, over a kernel booted in memory as the kernel's
+   own tests boot one, makes each runtime call a real call: `Retype`, `Map`, `Mint`,
+   a `Call` met by a `Recv`. It would be a dev-dependency only, in `rt/tests`, and
+   nothing of the kernel's would change. Whether the kernel's host harness can be used
+   this way from outside is a question for the kernel thread; if not, check 1 and the
+   boot test stand alone.
+
+### 3.3 Errors and answers
+
+- `Error` is `columen_abi::Error` plus `Unknown(u64)` for a status word that is none.
+  No status is dropped or mapped to a default.
+- **Retry is explicit and bounded.** `Busy` and `Preempted` mean "make the same call
+  again" (ABI). The runtime gives `again(limit, call)`, which makes the call at most
+  `limit` times and returns the last answer; no helper loops without a bound. For
+  `Retype` the bound is computed: the bytes to zero divided by `ZERO_STEP`, plus a
+  margin, since each `Preempted` has zeroed one step.
+- A receive's answer is a type, not a status word to pick apart: `Message { badge,
+  label, words, caps }`, `Notified(bits)`, `Fault(report)` are told apart by the bits
+  the kernel alone sets (`NOTIFIED`, `FAULT_REPORT`), and `REPLIED` and `CAPS_KEPT`
+  come back as fields of the result a server must look at before it handles what it
+  received (the ABI's rule for `CAPS_KEPT`).
+
+### 3.4 The message buffer is shared memory
+
+The buffer is one frame the thread maps where it likes; the kernel writes a delivered
+message's words there, and writes the hint word (`buffer::HINT`) **at any moment, from
+any core**, when a caller of this thread leaves without an answer. So the buffer is
+never a `&mut [u64; 512]`: that would promise the compiler nobody else writes it.
+The runtime holds it as `&[AtomicU64; 512]` and reads and writes single words with
+relaxed ordering. Making that reference from the mapped address is the crate's second
+`unsafe` line, behind a constructor whose contract is "this address is a mapped,
+writable 4 KiB frame that is this thread's buffer for as long as the value lives".
+
+Over it, safe code: put message words 6 to 239, name up to three capabilities to give
+(`Transfer`), name up to three slots to take into and what is accepted (`Taking`), read
+the hint. Every count is checked against the ABI's limits before a word is written; a
+message that does not fit is an error from the runtime, before any trap.
+
+### 3.5 Typed capabilities
+
+`Slot` wraps `SlotAddr`. `Cap<K>` is a slot with a marker for the kind of object
+(`Untyped`, `Frame`, `Space`, `Thread`, `Sched`, `Endpoint`, `Notification`, `Reply`,
+`CNode`, `PageTable`, and the control objects). Each kind has its methods as functions
+with named arguments: `frame.map(gate, space, address, access, grant)`,
+`cnode.mint(gate, from, index, rights, badge)`.
+
+**The types are bookkeeping for the holder and no boundary.** The kernel judges every
+call by the capability actually in the slot. A `Cap<Frame>` whose slot was emptied or
+refilled gives `EmptySlot` or `WrongKind`, and the runtime passes that on. Nothing in
+the runtime assumes a slot still holds what the type says.
+
+### 3.6 The helpers every cell needs
+
+All fixed-size, no heap:
+
+- **`Slots`**: hands out free indices of one CNode from a bitmap, never index 0 (the
+  park slot). A second level (`SlotAddr::within`) is used by the root task, whose root
+  CNode has 512 slots.
+- **`Memory`**: retypes objects out of the untyped blocks it was given, largest need
+  first, and keeps count of what each block has left (the object's size plus the
+  64-byte header, `OBJECT_HEADER_BITS`). It believes the kernel's `NoMemory` over its
+  own count.
+- **`Space`**: maps a frame at an address in an address space, installing the page
+  tables the address needs (`MapTable` at levels 2 to 4) and remembering which it has
+  installed, in a fixed table. Used by the root task for itself and, later, by the
+  loader for a new cell.
+- **`Clock`**: the rate page (`columen_abi::rate`) and the time counter, to turn "in
+  5 ms" into the count a deadline register takes. Reading the counter (`RDTSC`) is the
+  third `unsafe` line.
+- **`serve`**: the loop of a server, passive or not: `Recv`, then `ReplyRecv`, with the
+  cases of §3.3 and the hint word leading to `Reply.Meeting`, as kernel §6.2c and §6.2d
+  describe. Built in slice 1 only as far as slice 2's fault loop needs; finished with
+  slice 4.
+- **`entry!` and the boot information**: the root task's `_start`, the checked read of
+  the boot information (`columen_abi::boot::Info::read`, which already takes nothing on
+  trust) and a panic handler that stops.
+
+### 3.7 The unsafe ledger of `columen-rt`
+
+Planned, each behind a safe function with a contract and a row in `TRUSTED.md`: the
+trap's `call`; the reference to the message buffer; the slice over the boot
+information; `RDTSC`; `UD2` in `stop`. Target: under ten lines, all in `rt/src/arch`.
+A wrong line here harms the cell it runs in and nothing of the kernel's.
+
+## 4. Slice 2: the root task
+
+### 4.1 What it is in the design, and what it is for now
+
+System §2: the root task receives all memory and the control capabilities, starts the
+memory manager and the supervisor, gives each its share, then waits. It is in the
+critical set and is meant to be 2,000 to 3,000 lines.
+
+There is no memory manager, supervisor, verifier or store yet. **Until they exist the
+root task also does the least of their jobs that a system needs to start one cell**:
+it holds the memory, it endorses the images it carries, and it starts cells. That is
+more authority in one program than the design wants, said plainly, and it is held to
+two rules so that it does not set:
+
+- Each borrowed job is a library crate of its own (the loader, slice 3), used by the
+  root task now and moved into the cell that owns the job when that cell exists. The
+  root task's own crate holds the boot, the ledger and the last-resort fault loop.
+- The root task parses nothing from outside the machine. The images it starts are
+  bytes linked into it at build time and are named by their SHA-256 in a table built
+  beside them.
+
+### 4.2 What it does at boot, in order
+
+1. **Reads the boot information** and stops on a version or shape it does not know.
+   Every later step takes slots and addresses from it, never from constants copied out
+   of `kernel/src/first.rs`.
+2. **Takes the seed**: copies the random words, overwrites the page, deletes the
+   capability (the ABI's instruction for `What::Seed`).
+3. **Gets a message buffer**: one frame from its memory, mapped, `SetIPCBuffer` on its
+   own thread. From here on long messages and `WriteRegisters` work.
+4. **Makes room for capabilities**: second-level CNodes from its memory, and a
+   `Slots` over them. The 512 boot slots stay for what the kernel put there.
+5. **Writes its ledger** (§4.3) for everything it holds.
+6. **Makes its fault endpoint** and enters its loop (§4.4).
+
+Slice 2 ends there, with one proof that the pieces work together: the root task makes
+a second thread in its own address space (stack frame, thread, SchedContext with time
+from `SchedControl`, registers through the buffer, `Resume`), the two exchange a `Call`
+and a reply over an endpoint, and the second thread then faults on purpose so the fault
+loop is seen to receive it. Separate address spaces are slice 3.
+
+### 4.3 The ledger: who was given what
+
+The root task is the root of authority, so "what can this cell reach" must have an
+answer there from the first day. A fixed table in the root task's own memory: for each
+thing it hands out, the cell, the kind, its own slot of the capability the cell's copy
+was derived from, and the rights given. A cell is given only derived capabilities
+(copies or mints of the root task's own), never a moved original, so one `Revoke` on
+the root task's slot takes back everything of that grant, and taking a cell down is a
+walk of its rows. The ledger is the root task's memory of what it did; the kernel's
+derivation tree is the authority.
+
+### 4.4 Faults of last resort
+
+Every thread the root task starts reports its faults at one endpoint of the root
+task's, through a capability minted with a badge that names the cell. The loop
+receives a fault report (kernel §4.3a), records it, suspends the thread and leaves it
+suspended: the first policy is "stop and say", and restart policy belongs to the
+supervisor. A fault of the root task's own thread stops the machine (kernel §4.3);
+the root task has no handler and wants none.
+
+### 4.5 How it is checked
+
+- Host tests of everything in `columen-rt` (§3.2) and of the root task's safe logic
+  (ledger, slot and memory accounting) with the recording gate.
+- A boot under Vaahana by a script of our own, `scripts/columen-cells-smoke.sh`, on
+  `scripts/lib/gate.sh`: it builds the kernel and the loader with `COLUMEN_ROOT` set to
+  the root task, boots in the cloud's software machine, and counts the lines the root
+  task says against the ones declared. Each line is a check that can fail: the script
+  is run once against a root task with a planted fault per check, and the planted
+  faults are listed in the commit.
+- **How the root task says a line is open (K3 in §7).** With today's kernels the only
+  way is a test image's `SAY`. Proposal for now: the cells smoke boots a test kernel
+  and the runtime's `log` goes to `SAY` behind a feature named `test-kernel`, off in
+  any other build. This is a development aid and no design for a console.
+
+## 5. What this note does not decide
+
+- The memory manager's interface, the supervisor, manifests, the principal table,
+  signed bundles and the verifier: system §2 to §4 stand as designed; nothing here
+  changes an accepted decision of kernel §18 or system §11.
+- A heap. Slices 1 and 2 have none. The first cell that needs one gets a note.
+- arm64. The crate keeps everything of the architecture in `rt/src/arch`.
+
+## 6. Slices 3 and 4, as far as they shape 1 and 2
+
+- **Loader (slice 3).** From an image and a small description (stack size, endpoints,
+  processor time, memory allowance) to a cell: CNode, address space, tables, image
+  frames written through a temporary mapping in the loader's own space, then unmapped,
+  sealed, endorsed and mapped as the segment's flags say; a trap page; a stack; a
+  message buffer; a thread; a start record in a frame of its own that tells the cell
+  where its trap page and buffer are and which slot holds what. The cell holds what
+  the description names and nothing else: not its own Thread, AddressSpace or CNode
+  capability, no untyped memory unless asked, no exec ticket (system §2: tickets stay
+  with loaders). This is why `Space`, `Memory` and `Slots` are in the runtime and not
+  in the root task.
+- **Service cells (slice 4).** Passive servers over endpoints on `serve`. Candidates
+  that need no hardware: a name service for endpoints, a log cell, a clock service.
+  Which comes first is slice 4's note.
+
+## 7. Questions
+
+**For the kernel thread** (requests and questions, nothing assumed):
+
+- **K1. Enrolling crates.** `columen-check.sh` and `TRUSTED.md` name "the four crates
+  with unsafe code" and sweep all of `columen/`. Two more crates need: a member line in
+  `columen/Cargo.toml` (or a third workspace under `columen/cells/`), entries in
+  `UNSAFE_CRATES`, ledger rows. Which do you prefer, and do you make those edits or do
+  we send them to you as a patch?
+- **K2. The kernel's reader as a host test double** (§3.2, check 2): is there a way to
+  boot a kernel in memory and feed it an entry's registers from another crate's tests
+  without changing kernel crates?
+- **K3. Saying a line.** Is a test image's kernel the right thing to boot under a root
+  task that is not the test program, and does it differ from an ordinary kernel in
+  anything but the extra traps? Is a log trap for development builds planned?
+- **K4. One trap page for all cells.** May a loader map a copy of its own trap page's
+  frame capability, with its ticket, into a new address space and register it there
+  with `SetTrapPage`, or must each address space have a frame of its own? And can the
+  offset of the stub (`TRAP_PAGE_CALL`, in `columen-hal` today) be stated in
+  `columen-abi`, so the runtime does not copy it?
+- **K5. Starting a thread.** `Thread.WriteRegisters` has an argument row now. Is it
+  the way to start a second thread on an ordinary kernel, and is `test_image::START`
+  kept only for the smoke test?
+- **K6. The first cell's limits.** `first.rs` allows 96 capabilities and frames of up
+  to 1 MiB for the image. A root task that carries other cells' images in its read-only
+  data grows by their size. What is the largest image the loader and the kernel take
+  today?
+
+**For the reviewer:**
+
+- **R1.** Is the unsafe surface of §3.7 the least it can be, and is the buffer as
+  atomics (§3.4) the right reading of "the kernel writes the hint word at any moment"?
+- **R2.** §4.1 puts three roles into the root task for now. Are the two rules there
+  enough to keep the critical set from growing by habit, or should the loader run as a
+  cell of its own from slice 3?
+- **R3.** §3.2: is check 1 enough if check 2 turns out not to be possible?
+- **R4.** §4.3: is "only derived capabilities leave the root task" the right rule, given
+  that a boot-made untyped capability cannot be moved into a CNode made from memory
+  anyway (`CNode.Move`, ABI)?
