@@ -35,7 +35,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 255; else gate_begin columen-smoke 249; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 257; else gate_begin columen-smoke 251; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -274,6 +274,13 @@ check "the extended registers are on, saved in the standard form here" 1 \
     "$(has '^columen: extended registers on: mask 0x[0-9a-f]*[37], [0-9]* bytes saved, standard form$')"
 check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST the processor refused a saved state: going on without it')"
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
+# A register no processor has is refused, read and written, and the
+# kernel goes on from both; one that is there is read by the same way.
+check "a register that is not there was refused and gone on from" 1 "$(has '^COLUMEN-TEST refused-register ok')"
+# What a look at the register for the counter's adjustment costs an
+# entry is said, for the logs (a number under KVM is the hypervisor's).
+check "the cost of a look at the counter's adjustment was measured" 1 \
+    "$(has '^columen: TEST a look at the time counter.s adjustment took [0-9]* counts at least, [0-9]* on average$')"
 # The ways in (step H3 c): the call entry is set.
 check "the call entry is set and the other two ways in are closed" 1 \
     "$(has '^columen: calls enter at 0xffffffff8[0-9a-f]*; 32-bit calls and SYSENTER are closed$')"
@@ -737,11 +744,14 @@ fenced() {
 }
 if [ "$ACCEL" = soft ]; then
     fenced 'vendor=amd' .says 'between two fences, which the processor says always order$'
-    fenced 'vendor=amd,-lfence-serializing' .hosted 'by the instruction that waits for what came before it: '
+    fenced 'vendor=amd,-lfence-serializing' .hosted 'between two fences, which were set to order: '
     fenced 'vendor=amd,-lfence-serializing,-hypervisor' .set 'between two fences, which were set to order: '
     fenced 'vendor=amd,-lfence-serializing,-hypervisor,-de-cfg-lfence' .other 'by the instruction that waits for what came before it: '
 else
-    fenced '-lfence-serializing' .other 'by the instruction that waits for what came before it: '
+    # Under KVM the register is the hypervisor's to give: where it
+    # takes the bit the fences are set to order (KVM on an AMD host
+    # does), where it does not the counter is read the other way.
+    fenced '-lfence-serializing' .other '\(between two fences, which were set to order: \|by the instruction that waits for what came before it: \)'
 fi
 
 # A processor without a timer that is set by a count of the time

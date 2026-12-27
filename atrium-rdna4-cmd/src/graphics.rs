@@ -1721,6 +1721,9 @@ pub struct RenderPassBuilder {
     /// in one register (`DB_STENCILREFMASK`, `_BF`): the last values, so a
     /// dynamic update of one field rewrites the others unchanged.
     gfx10_stencil: [[u8; 3]; 2],
+    /// GFX10.3: a depth-only draw whose pixel shader discards gets export
+    /// memory ([`Self::set_gfx10_kill_export`]).
+    gfx10_kill_export: bool,
     /// The next render pass's depth HTILE (gfx1036; [`Self::set_depth_htile`]).
     next_depth_htile: Option<DepthHtile>,
     /// The bound depth target has HTILE: its metadata is flushed with it.
@@ -1799,6 +1802,7 @@ impl RenderPassBuilder {
             gfx10_reuse_off: true,
             gfx10_vs_w32_en: false,
             gfx10_stencil: [[0; 3]; 2],
+            gfx10_kill_export: true,
             next_depth_htile: None,
             depth_htile_bound: false,
         }

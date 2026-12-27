@@ -1,0 +1,60 @@
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 60 -> 61 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 61 -> 62 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 62 -> 63 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 63 -> 64 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 64 -> 65 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 65 -> 66 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 66 -> 67 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 67 -> 68 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 68 -> 69 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 69 -> 70 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 70 -> 71 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 71 -> 72 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 72 -> 73 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 73 -> 74 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 74 -> 75 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 75 -> 76 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 76 -> 77 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 77 -> 78 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 78 -> 79 (the first since the attach: no))
+si_leftover one: PASS
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 79 -> 80 (the first since the attach: no))
+si_leftover one: PASS

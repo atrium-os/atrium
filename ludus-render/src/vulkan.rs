@@ -8,7 +8,7 @@ use ash::vk;
 
 use crate::device::{Blend, JOINT_BYTES, MAX_JOINTS, OWN_BYTES, 
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result, TargetId,
-    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, ROW_BYTES,
+    TextureId, MAX_DRAW_CONSTANTS, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, MAX_SPOT_SHADOWS, ROW_BYTES,
 };
 
 const COLOUR: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
@@ -79,6 +79,8 @@ struct Pipeline {
     constants: u32,
     /// Depth only, into a shadow target.
     shadow: bool,
+    /// Its fragment stage samples a draw's texture.
+    textured: bool,
     /// Its vertex stage reads an instance's row.
     rows: bool,
     /// Its vertex stage reads a draw's joints.
@@ -139,6 +141,8 @@ pub struct Vulkan {
     set: vk::DescriptorSet,
     sampler: vk::Sampler,
     frame_constants: Buffer,
+    /// The uniform block of a scene pass's lights.
+    light_table: Buffer,
     targets: HashMap<u32, ShadowTarget>,
     /// One uniform block of joints, for each joints buffer's own set, and
     /// those sets by their buffer's id, each with the bytes of joints its
@@ -261,6 +265,7 @@ impl Vulkan {
             set: vk::DescriptorSet::null(),
             sampler: vk::Sampler::null(),
             frame_constants: Buffer::default(),
+            light_table: Buffer::default(),
             targets: HashMap::new(),
             joints_layout: vk::DescriptorSetLayout::null(),
             joints_sets: vk::DescriptorPool::null(),
@@ -664,6 +669,13 @@ impl Vulkan {
         self.shadow_pass = unsafe { self.device.create_render_pass(&info, None) }
             .map_err(failed("create shadow render pass"))?;
 
+        let spot_map = |binding: u32| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        };
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -675,12 +687,31 @@ impl Vulkan {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // The scene's lights and the cells they are sorted into.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // The maps of the spots that cast shadows.
+            spot_map(4),
+            spot_map(5),
+            spot_map(6),
+            spot_map(7),
+            // The sun's further maps.
+            spot_map(8),
+            spot_map(9),
         ];
         let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 2 },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: 4 + MAX_SPOT_SHADOWS as u32,
             },
         ];
         // SAFETY: the device is live, each create-info and the arrays it
@@ -730,18 +761,31 @@ impl Vulkan {
         );
         self.frame_constants = buffer;
         made?;
+        let mut buffer = Buffer::default();
+        let made = self.host_buffer(MAX_LIGHT_TABLE as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, &mut buffer);
+        self.light_table = buffer;
+        made?;
         let buffers = [vk::DescriptorBufferInfo {
             buffer: self.frame_constants.buffer,
             offset: 0,
             range: MAX_FRAME_CONSTANTS as u64,
         }];
-        let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(&buffers)];
-        // SAFETY: the set and the buffer are live and the write matches the
-        // layout's binding 0.
+        let tables =
+            [vk::DescriptorBufferInfo { buffer: self.light_table.buffer, offset: 0, range: MAX_LIGHT_TABLE as u64 }];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&buffers),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&tables),
+        ];
+        // SAFETY: the set and the buffers are live and the writes match
+        // the layout's bindings 0 and 2.
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
         let bindings: [_; GROUP] = std::array::from_fn(|binding| {
@@ -1163,11 +1207,64 @@ impl Vulkan {
                 image_view: target.image.view,
                 image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             }];
-            let writes = [vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&images)];
+            // The cells of the pass's lights, or the white texture for a
+            // pass whose stages read none.
+            let table = pass.lights.map_or(&[][..], |lights| lights.table);
+            if table.len() > MAX_LIGHT_TABLE {
+                return Err(Error::Invalid("light table size"));
+            }
+            let cells = match pass.lights {
+                Some(lights) => match self.textures.get(&lights.cells.0) {
+                    Some(texture) if texture.plain => texture.image.view,
+                    _ => return Err(Error::Invalid("a pass's cells texture")),
+                },
+                None => self.textures.get(&self.white).ok_or(Error::Device("no white texture".into()))?.image.view,
+            };
+            let cells = [vk::DescriptorImageInfo {
+                sampler: self.sampler,
+                image_view: cells,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
+            // The spots' maps, each drawn into before it is read; a place
+            // without one reads the pass's own map.
+            let mut maps = [images; MAX_SPOT_SHADOWS];
+            for (map, named) in maps.iter_mut().zip(pass.lights.map_or([None; MAX_SPOT_SHADOWS], |lights| lights.shadows)) {
+                if let Some(named) = named {
+                    let spot = self.targets.get(&named.0).ok_or(Error::Invalid("a spot's shadow target"))?;
+                    if !spot.drawn {
+                        return Err(Error::Invalid("a spot's shadow target never drawn"));
+                    }
+                    map[0].image_view = spot.image.view;
+                }
+            }
+            let mut far = [images; 2];
+            for (map, named) in far.iter_mut().zip(pass.far_shadows) {
+                if let Some(named) = named {
+                    let further = self.targets.get(&named.0).ok_or(Error::Invalid("a further shadow target"))?;
+                    if !further.drawn {
+                        return Err(Error::Invalid("a further shadow target never drawn"));
+                    }
+                    map[0].image_view = further.image.view;
+                }
+            }
+            let set = self.set;
+            fn sampled<'a>(set: vk::DescriptorSet, binding: u32, info: &'a [vk::DescriptorImageInfo; 1]) -> vk::WriteDescriptorSet<'a> {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info)
+            }
+            let writes = [
+                sampled(set, 1, &images),
+                sampled(set, 3, &cells),
+                sampled(set, 4, &maps[0]),
+                sampled(set, 5, &maps[1]),
+                sampled(set, 6, &maps[2]),
+                sampled(set, 7, &maps[3]),
+                sampled(set, 8, &far[0]),
+                sampled(set, 9, &far[1]),
+            ];
             // SAFETY: no pass is outstanding, so the set is not in use; the
             // view and sampler are live and the image was left in the
             // read-only layout by the shadow pass that drew it. The uniform
@@ -1189,7 +1286,24 @@ impl Vulkan {
                     mapped.cast::<u8>(),
                     pass.frame_constants.len(),
                 );
+                // What the pass did not give reads as zeros: a stage is
+                // told of no lights by a block that ends before them.
+                std::ptr::write_bytes(
+                    mapped.cast::<u8>().add(pass.frame_constants.len()),
+                    0,
+                    MAX_FRAME_CONSTANTS - pass.frame_constants.len(),
+                );
                 self.device.unmap_memory(self.frame_constants.memory);
+                // The same of the lights' table, `MAX_LIGHT_TABLE` long,
+                // which the check above holds `table` within.
+                if !table.is_empty() {
+                    let mapped = self
+                        .device
+                        .map_memory(self.light_table.memory, 0, self.light_table.bytes, vk::MemoryMapFlags::empty())
+                        .map_err(failed("map light table"))?;
+                    std::ptr::copy_nonoverlapping(table.as_ptr(), mapped.cast::<u8>(), table.len());
+                    self.device.unmap_memory(self.light_table.memory);
+                }
             }
             vk::RenderPassBeginInfo::default()
                 .render_pass(self.render_pass)
@@ -1290,7 +1404,7 @@ impl Vulkan {
                     device.cmd_bind_vertex_buffers(commands, 1, &[buffer.buffer], &[0]);
                     instances = (rows.first, rows.count);
                 }
-                if !pipeline.shadow {
+                if pipeline.textured {
                     let named = draw.texture.map_or(self.white, |t| t.0);
                     let set = match (self.textures.get(&named), self.groups.get(&named)) {
                         (Some(texture), _) => texture.set,
@@ -1701,8 +1815,12 @@ impl Device for Vulkan {
         if desc.skin.is_some() && desc.rows {
             return Err(Error::Invalid("a pipeline that skins takes no rows"));
         }
-        if desc.fragment.is_none() && (desc.blend.is_some() || desc.show) {
+        let shadow = desc.fragment.is_none() || desc.cut;
+        if shadow && (desc.blend.is_some() || desc.show || desc.own || desc.finish) {
             return Err(Error::Invalid("a shadow pipeline neither blends nor shows"));
+        }
+        if desc.cut && (desc.fragment.is_none() || desc.uv_offset.is_none()) {
+            return Err(Error::Invalid("a cut-out's shadow pipeline has a fragment stage and texture coordinates"));
         }
         if desc.show && (desc.rows || desc.skin.is_some() || desc.blend.is_some()) {
             return Err(Error::Invalid("a show pipeline takes no rows, skin or blend"));
@@ -1710,14 +1828,13 @@ impl Device for Vulkan {
         if desc.own && (desc.fragment.is_none() || desc.rows || desc.skin.is_some() || desc.blend.is_some() || desc.show) {
             return Err(Error::Invalid("a surface stage's pipeline is a plain scene pipeline"));
         }
-        if desc.finish && (desc.fragment.is_none() || desc.own || desc.blend.is_some() || desc.show) {
-            return Err(Error::Invalid("a finish's pipeline is a scene pipeline that neither blends nor shows"));
+        if desc.finish && (desc.fragment.is_none() || desc.own || desc.show) {
+            return Err(Error::Invalid("a finish's pipeline is a scene pipeline that shows nothing"));
         }
         if desc.show && self.show_pass == vk::RenderPass::null() {
             return Err(Error::Unsupported("sampling the colour target"));
         }
         let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout, self.own_layout];
-        let shadow = desc.fragment.is_none();
         let device = &self.device;
         // SAFETY: the device is live, each create-info and the arrays it
         // borrows outlive its call, and the shader modules are destroyed
@@ -1734,8 +1851,9 @@ impl Device for Vulkan {
                 .map_err(failed("create pipeline layout"))?;
             let vertex = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(desc.vertex), None);
-            // A shadow pipeline's fragment stage is the vertex module again,
-            // never used: only the first stage is handed to the pipeline.
+            // A shadow pipeline without a fragment stage: the vertex module
+            // again, never used, since only the first stage is handed to
+            // the pipeline.
             let fragment = device.create_shader_module(
                 &vk::ShaderModuleCreateInfo::default().code(desc.fragment.unwrap_or(desc.vertex)),
                 None,
@@ -1752,7 +1870,7 @@ impl Device for Vulkan {
                             .module(*fragment)
                             .name(c"main"),
                     ];
-                    let stages = if shadow { &stages[..1] } else { &stages[..] };
+                    let stages = if desc.fragment.is_none() { &stages[..1] } else { &stages[..] };
                     let bindings = [
                         vk::VertexInputBindingDescription::default()
                             .binding(0)
@@ -1916,6 +2034,7 @@ impl Device for Vulkan {
                         layout,
                         constants: desc.draw_constants,
                         shadow,
+                        textured: !shadow || desc.cut,
                         rows: desc.rows,
                         skin: desc.skin.is_some(),
                         own: desc.own || desc.finish,
@@ -2269,6 +2388,8 @@ impl Drop for Vulkan {
             self.device.destroy_render_pass(self.shadow_pass, None);
             self.device.destroy_buffer(self.frame_constants.buffer, None);
             self.device.free_memory(self.frame_constants.memory, None);
+            self.device.destroy_buffer(self.light_table.buffer, None);
+            self.device.free_memory(self.light_table.memory, None);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
             for buffer in [self.colour_out, self.visibility_out, self.shown_out] {

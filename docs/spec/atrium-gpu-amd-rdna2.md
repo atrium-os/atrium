@@ -2312,6 +2312,25 @@ does not see. Two arms for a later run, both with reuse on:
 `loader_graphics_instance_rows` with `INSTANCE_ROWS_LUDUS=1` is the test.
 It includes the grid pass, and `INSTANCE_ROWS_TIME=n` prints GPU times.
 
+#### A discard with nothing to export (2026-12-27)
+
+A depth-only pass whose pixel shader discards (Ludus's `cut.frag`) had
+`SPI_SHADER_COL_FORMAT` 0, so no export memory. radv
+(`radv_needs_null_export_workaround`) says the hardware then ignores EXEC,
+and kill does not work. Such a draw now gets 32_R there and in
+`SX_PS_DOWNCONVERT`, over a COLOR_32 FLOAT MRT0, with `CB_SHADER_MASK` 0
+and the CB off, and the shader ends in a NULL export carrying the valid
+mask, as radv's. GFX12 already did this. The missing export was the cause of Ludus's
+failing cut-out shadow tests: in igpu-20261227T085544Z-bootnext all 34
+reference tests pass with it on, and with it off the three cut-out ones fail
+in 3 of 3 runs, two with igpu-42's own counts. With it off the discard does
+nothing at all: the fixture's 8-pixel squares, whole waves discarded, are
+written too, not only the mixed waves of the checkerboard. Ludus's software run with a shadow
+shader that never discards fails the same two tests by almost the same
+counts (17,222 and 14,151 pixels against 17,233 and 14,088), nearly all too
+dark. `loader_graphics_depth_discard` checks it alone: a checkerboard, 8-pixel
+squares and everything discarded in a depth-only pass.
+
 #### Diagnostic switches (gfx1036 executor)
 
 All off by default. Each one is an environment variable of the unjailed
@@ -2326,6 +2345,7 @@ executor.
 | `ATRIUM_RDNA2_LATE_Z=1` | Late Z: `DB_SHADER_CONTROL.Z_ORDER` 0 |
 | `ATRIUM_RDNA2_HTILE=0` | No HTILE on depth targets |
 | `ATRIUM_RDNA2_BINNING=0` | No primitive binning |
+| `ATRIUM_RDNA2_KILL_EXPORT=0` | No export memory for a depth-only draw whose pixel shader discards, so its discards are ignored (negative control). For a jailed executor: the file `no-kill-export` at its bundle's root. The executor says once on stderr which arm runs |
 | `ATRIUM_RDNA2_TILED_COLOR=0` | Linear colour targets |
 | `ATRIUM_RDNA2_FP16_EXPORT=0` | 32-bit colour exports |
 | Module `hw.atrium_rdna2.inject` 0x80 | Client pages mapped MTYPE UC (root only) |

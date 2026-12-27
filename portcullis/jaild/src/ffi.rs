@@ -1761,6 +1761,20 @@ pub fn rctl_rules(name: &str, limits: &crate::protocol::RctlLimits) -> io::Resul
     Ok(v)
 }
 
+/// The commit limit of jail `name`: `swapuse:deny=<mb>M`. `swapuse` is charged
+/// when a program asks for writable memory, so the request fails at the limit
+/// (ENOMEM) instead of the program being killed up to a second later. It is
+/// set once, when the jail is made, from the jail's permanent memory limit:
+/// SetRctl and Game Mode move `memoryuse` only and leave this rule alone, and
+/// `remove_jail_rctl` takes it out with the rest.
+pub fn commit_rule(name: &str, mb: u64) -> io::Result<String> {
+    if !is_safe_jail_name(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("jail name {name:?} contains unsafe characters")));
+    }
+    Ok(format!("jail:{name}:swapuse:deny={mb}M"))
+}
+
 /// Whether the kernel can enforce an rctl rule at all. ★ `kern.racct.enable`
 /// is a LOADER TUNABLE: a machine that booted without it cannot be capped
 /// until it reboots. Reported, never switched on underneath an operator.
@@ -2121,6 +2135,23 @@ mod privilege_drop_tests {
         assert_eq!(super::superseded_rules(listing, "app-x--1", 256, Some(50)),
                    vec!["jail:app-x--1:memoryuse:sigkill=4294967296".to_string(),
                         "jail:app-x--1:pcpu:deny=100".to_string()]);
+    }
+
+    /// The commit rule's exact text, and that moving or restoring `memoryuse`
+    /// never lists it for removal.
+    #[test]
+    fn commit_rule_text_and_it_survives_a_moved_cap() {
+        assert_eq!(commit_rule("app-x--1", 384).unwrap(), "jail:app-x--1:swapuse:deny=384M");
+        assert!(commit_rule("a b", 1).is_err());
+        let listing = "jail:app-x--1:memoryuse:sigkill=268435456\n\
+                       jail:app-x--1:swapuse:deny=402653184\n";
+        assert!(superseded_rules(listing, "app-x--1", 128, None)
+            .iter().all(|r| !r.contains("swapuse")));
+        let none = crate::protocol::RctlLimits::default();
+        let all = crate::protocol::RctlLimits { memoryuse_mb: Some(1), pcpu: Some(1), readbps: Some(1),
+            writebps: Some(1), readiops: Some(1), writeiops: Some(1) };
+        assert!(rules_to_remove_on_restore(listing, "app-x--1", &none, &all)
+            .iter().all(|r| !r.contains("swapuse")));
     }
 
     #[test]

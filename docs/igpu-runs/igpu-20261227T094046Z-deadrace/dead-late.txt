@@ -1,0 +1,3 @@
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: CP check (gmc=6): FAILED (5)
