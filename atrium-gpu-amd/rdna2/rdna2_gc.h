@@ -51,6 +51,17 @@
 #define GRBM_GFX_INDEX_BCAST	0xe0000000u	/* SE, SA, instance */
 #define SH_MEM_BASES		0x10aa
 #define SH_MEM_CONFIG		0x10ad
+/* By GRBM_GFX_CNTL's VMID, as SH_MEM_* are: the trap handler and its data. */
+#define SQ_SHADER_TBA_LO	0x10b2
+#define SQ_SHADER_TBA_HI	0x10b3
+#define SQ_SHADER_TMA_LO	0x10b4
+#define SQ_SHADER_TMA_HI	0x10b5
+/* What a VMID may reach of GDS (bytes), GWS and OA (gc_10_3_0_offset.h). */
+#define GDS_VMID_BASE(v)	(0x20a0 + 2 * (v))
+#define GDS_VMID_SIZE(v)	(0x20a1 + 2 * (v))
+#define GDS_GWS_VMID(v)		(0x20c0 + (v))
+#define GDS_OA_VMID(v)		(0x20d0 + (v))
+#define GDS_BYTES		0x10000
 #define CP_CPC_STATUS		0x0e24
 #define CP_CPC_BUSY_STAT	0x0e25
 #define CP_CPC_STALLED_STAT1	0x0e26

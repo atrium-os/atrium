@@ -2528,6 +2528,9 @@ a time, with the cleaner between owners.
   and no GPU reset is owed, for a stuck ring's old fence can still land.
 - Root's sysctl `turn_log` gives the last 256 jobs written (number, account,
   queue, submission), oldest first; the order tests read it.
+- GDS, GWS and OA are closed to every client VMID (`rdna2_gds_close`, at
+  attach and after every GPU reset). The cleaner does not wipe them, so if GDS
+  is ever opened to clients, the cleaner must wipe it at each handover.
 - Two of the 15 compute slots are set aside: the cleaner keeps a queue of its
   own on pipe 3 queue 3, and only the client node (the compositor) may take
   pipe 2 queue 3. So apps have 13 between them, and can't keep it out.
