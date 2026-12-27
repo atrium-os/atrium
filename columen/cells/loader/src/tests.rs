@@ -17,8 +17,10 @@ use columen_abi::boot::{Info, Memory};
 use columen_abi::{buffer as at, MessageInfo, Method};
 use columen_memory as memory;
 use columen_memory::calls::OPENER;
+use columen_place::making::{STACK, TRAP_PAGE};
 use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
 use columen_rt::record::Record;
+use columen_rt::start::WINDOW_AT;
 use columen_small::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::boxed::Box;
@@ -496,7 +498,7 @@ impl Bench {
                 assert!(found == want, "other bytes at {page:#x}");
             }
         }
-        use columen_place::making::{BUFFER, RECORD, STACK, TRAP_PAGE};
+        use columen_place::making::{BUFFER, RECORD};
         assert_eq!(objects[&space].trap_page, Some(TRAP_PAGE));
         assert_eq!(pages.remove(&TRAP_PAGE).unwrap().0, Access::Exec);
         assert_eq!(pages.remove(&BUFFER).unwrap().0, Access::Write);
@@ -1162,11 +1164,21 @@ fn only_what_is_on_the_list_and_a_program_is_started() {
     // More than a cell can be made of; written and run.
     bad.push(file(&[(CODE, LOW, 1, 1), (DATA, LOW + 0x1000, 1, 1 << 25)]));
     bad.push(file(&[(7, LOW, 9, 9)]));
+    // Where a cell has its stack, its trap page or its window, or over
+    // all of them.
+    for (at, size) in [
+        (STACK, 1),
+        (TRAP_PAGE, 1),
+        (WINDOW_AT, 1),
+        (ROOM.1 - 4096, 1 << 30),
+    ] {
+        bad.push(file(&[(CODE, LOW, 1, 1), (DATA, at, 1, size)]));
+    }
 
     // What the reader takes all the same is a program: a field that
     // says less than it might, and the like.
     let read = |f: &Vec<u8>| elf::Image::read_within(f.as_slice(), ROOM.0, ROOM.1).is_ok();
-    let first = bad.len() - 3;
+    let first = bad.len() - 7;
     let kept: Vec<Vec<u8>> = (bad.iter().enumerate())
         .filter(|(n, f)| *n == first || *n == first + 1 || !read(f))
         .map(|(_, f)| f.clone())
@@ -1179,7 +1191,7 @@ fn only_what_is_on_the_list_and_a_program_is_started() {
     for (n, file) in kept.iter().enumerate() {
         assert_eq!(b.begin(1, 1, file, 40, 0), DONE);
         let label = b.send(1, 1, file);
-        let large = n == kept.len() - 2;
+        let large = n == kept.len() - 6;
         assert_eq!(label, if large { LIMIT } else { NOT_ALLOWED }, "file {n}");
         assert_eq!(b.ask(1, STEP, &[1], &[]).0, REFUSED);
         b.end(1, 1);
@@ -1250,6 +1262,23 @@ fn what_it_takes_for_a_program_is_enough() {
         b.nothing_left(&before);
     }
     assert!(most >= 8, "only {most} chunks at most");
+}
+
+/// The slots there are for parts are a limit of their own. With no
+/// more chunks than a cell can have it is never the first to be met;
+/// it is held to where there could be more.
+#[test]
+fn more_parts_than_slots_are_refused_whatever_the_chunks() {
+    let of = |size: u64, most| {
+        let file = file(&[(CODE, LOW, 1, 1), (CONSTANT, LOW + 0x1_0000, 1, size)]);
+        let program = elf::Image::read_within(file.as_slice(), ROOM.0, ROOM.1).unwrap();
+        Needs::of(&program, 128 << 4, 16, most).map(|needs| needs.chunks)
+    };
+    // 640 frames of the largest size, and 1024.
+    let many = of(40 << 20, usize::MAX);
+    assert!(many.is_some_and(|chunks| chunks > MOST_CHUNKS), "{many:?}");
+    assert_eq!(of(64 << 20, usize::MAX), None);
+    assert_eq!(of(40 << 20, MOST_CHUNKS), None);
 }
 
 /// The longest file there can be, and a program that nearly fills the

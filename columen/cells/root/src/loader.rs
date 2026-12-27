@@ -41,6 +41,11 @@ const _: () = assert!(CELLS * 32 == 1 << SLOT_BITS && SLOTS_EACH == 16);
 /// The memory for what it makes itself: who it serves, and tables for
 /// its window.
 const OWN_BITS: u8 = 16;
+/// Its time once it is ready, for what nobody lends it any: an eighth,
+/// as the memory manager's, and at once enough for the longest step
+/// whose caller takes its time back in the middle (18 million counts
+/// in the software machine, docs/spec/columen-loader.md §8c).
+const RESERVE: (u64, u64) = (1 << 25, 1 << 28);
 /// How long it waits for an answer of the memory manager's, in
 /// nanoseconds, and in counts if the clock's rate is not known.
 const PATIENCE: (u64, u64) = (1_000_000_000, 1 << 32);
@@ -126,7 +131,7 @@ impl<G: Gate> Root<'_, G> {
             };
             root.fill(new, &plan)
         })?;
-        let [cells, ..] = self.ready(LOADER, READY, 1)?;
+        let [cells, ..] = self.ready(LOADER, (READY, 1), RESERVE)?;
         Ok(Loader {
             asker: Asker(Cap::at(way_at)),
             endpoint,

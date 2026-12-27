@@ -734,7 +734,7 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         let slots = 128u64
             .checked_mul(u64::from(row.end))
             .ok_or(Why::NotAllowed)?;
-        let needs = Needs::of(&program, slots, row.stack_bits).ok_or(Why::Limit)?;
+        let needs = Needs::of(&program, slots, row.stack_bits, MOST_CHUNKS).ok_or(Why::Limit)?;
         row.needs = needs.chunks;
         row.program = Some(program);
         row.stage = Stage::Whole;
@@ -1001,9 +1001,9 @@ struct Needs {
 
 impl Needs {
     /// For this program in a cell with a CNode of `cnode` bytes and a
-    /// stack of `2^stack_bits`. Nothing if that is more than there can
-    /// be.
-    fn of(program: &elf::Image, cnode: u64, stack_bits: u8) -> Option<Needs> {
+    /// stack of `2^stack_bits`. Nothing if that is more than `most`
+    /// chunks, or more parts than there are slots for.
+    fn of(program: &elf::Image, cnode: u64, stack_bits: u8, most: usize) -> Option<Needs> {
         const LARGEST: u64 = 1 << columen_rt::window::WINDOW_BITS;
         // Everything of a small size that is made for a cell of any
         // kind, its thread, tables and record among them; the CNode of
@@ -1037,6 +1037,6 @@ impl Needs {
         const USED: u64 = (1 << CHUNK_BITS) - 2 * LARGEST - HEADERS;
         let chunks = usize::try_from(bytes.div_ceil(USED)).ok()?;
         slots = slots.checked_add(u64::try_from(chunks).ok()?)?;
-        (chunks <= MOST_CHUNKS && slots < 1 << PARTS_BITS).then_some(Needs { chunks })
+        (chunks <= most && slots < 1 << PARTS_BITS).then_some(Needs { chunks })
     }
 }

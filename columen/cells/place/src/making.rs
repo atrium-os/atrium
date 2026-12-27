@@ -27,6 +27,9 @@ pub const BUFFER: u64 = 0x6002_0000;
 pub const RECORD: u64 = 0x6003_0000;
 /// Its trap page, likewise.
 pub const TRAP_PAGE: u64 = 0x6004_0000;
+// A program ends before all of it, so a file with a segment there or
+// in the cell's window is refused when it is read.
+const _: () = assert!(ROOM.1 <= STACK);
 // What a cell maps itself is beyond all of it.
 const _: () = assert!(TRAP_PAGE + PAGE_SIZE <= WINDOW_AT);
 

@@ -153,7 +153,7 @@ impl<G: Gate> Root<'_, G> {
             root.fill(new, &plan)
         })?;
 
-        let [chunks, beyond, ..] = self.ready(MANAGER, READY, 2)?;
+        let [chunks, beyond, ..] = self.ready(MANAGER, (READY, 2), RESERVE)?;
         Ok(Memory {
             opener: Opener(Cap::at(master_at)),
             endpoint,
@@ -170,7 +170,12 @@ impl<G: Gate> Root<'_, G> {
     /// # Errors
     /// The kernel's, `TimedOut` among them; `PeerGone` if it stopped,
     /// or [`Error::BadAnswer`] with what it said if it was not that.
-    pub(crate) fn ready(&mut self, number: u64, label: u16, words: u8) -> Result<[u64; 6], Error> {
+    pub(crate) fn ready(
+        &mut self,
+        number: u64,
+        (label, words): (u16, u8),
+        (budget, period): (u64, u64),
+    ) -> Result<[u64; 6], Error> {
         let soon = || {
             let clock = self.clock.as_ref()?;
             clock.after(counter(), READY_WITHIN)
@@ -185,7 +190,6 @@ impl<G: Gate> Root<'_, G> {
             _ => return Err(gone),
         };
         let sched = self.cell(number).ok_or(gone)?.sched;
-        let (budget, period) = RESERVE;
         self.own
             .sched_control
             .configure(&self.k, sched, budget, period, self.own.core)?;

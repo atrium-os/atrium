@@ -259,8 +259,25 @@ what the loader is given, its list, the order of its accounts, what `End` leaves
 window laid over the stack, a second way to the parent in the cell's CNode, and a list with wrong
 hashes. A window at another free address is no fault, and passes.
 
-**Not known yet:** how large its reserve has to be. It is the memory manager's, and is to be
-measured on a real processor with a step of 256 KiB.
+**The review of steps 2 and 3** (2026-12-27, nothing Medium), and what came of it:
+
+- *A file that covers what the cell has beside its program* (stack, buffer, record, trap page,
+  window) is refused with `NotAllowed` as soon as its last part is there. The reader's room for
+  segments ends at `ROOM.1`, far below all of them; that it does is checked when the loader is
+  built, and the test has a file for the stack, the trap page and the window, and one over all.
+- *The limit of slots for a cell's parts* is never the first to be met with 16 chunks at most. A
+  test holds it to where there may be more, and the planted fault that went unseen (step 2) is
+  found by it.
+- *An asker that goes away* leaves its rows full until somebody says `End` for it. That is the
+  supervisor's job, when there is one.
+- *Time taken back in the middle of a call* (L2) is what the kernel does (`unbind_sched`, kernel
+  spec §6.2): the loader goes on on its reserve, to the end of the step.
+
+**Its reserve is measured, in the software machine only.** A program of 1 MiB was started, and the
+longest `Step` took 17.4, 18.2 and 18.4 million counts in three boots (18 ms). That is more than the memory manager's
+budget of 1 million, so an aborted step would have gone on over some twenty of its periods, with
+every other asker waiting. The loader has its own now: 2^25 counts (34 million) in 2^28, the
+same eighth of a core, and one step fits in it at once. It is to be set again from a real processor.
 
 ## 9. The review of this note
 
