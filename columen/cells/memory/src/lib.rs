@@ -1433,7 +1433,12 @@ impl<'a, G: Gate> Manager<'a, G> {
                     if failed >= SERVE_TRIES {
                         return e;
                     }
-                    ipc::yield_now(&self.k);
+                    // Refused for want of time, it runs again only
+                    // with its reserve filled: to give that up would
+                    // cost whoever waits another period.
+                    if e != Error::Kernel(Status::NotConfigured) {
+                        ipc::yield_now(&self.k);
+                    }
                 }
             }
         }

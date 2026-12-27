@@ -37,7 +37,7 @@ pub(crate) const STACK_BITS: u8 = 16;
 /// Its time until it is ready: every other count.
 const START: Time = Time::Reserve(1 << 21, 1 << 22);
 /// Its time from then on, for what nobody lends it any: an eighth.
-const RESERVE: (u64, u64) = (1 << 20, 1 << 23);
+pub(crate) const RESERVE: (u64, u64) = (1 << 20, 1 << 23);
 
 /// The memory manager, as the root task has it.
 #[derive(Clone, Copy, Debug)]
