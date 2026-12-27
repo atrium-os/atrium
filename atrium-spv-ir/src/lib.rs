@@ -2408,7 +2408,17 @@ pub struct Varying {
 /// v6: a fragment stage's images in several descriptor sets read the
 /// table slots `assign_cpu_image_slots` gives them, which the host fills
 /// by the same pass; a v5 blob reads slot = binding.
-pub const TIER2_SHADER_ABI_VERSION: u32 = 6;
+///
+/// v7: a fragment stage's `discard` writes [`FS_DISCARD_DEPTH_BITS`] to
+/// `out_depth` and returns; a v6 blob only returned, and the host drew
+/// the fragment.
+pub const TIER2_SHADER_ABI_VERSION: u32 = 7;
+
+/// What a CPU-tier fragment stage leaves in `out_depth` when it discards
+/// (`OpKill` / `OpTerminateInvocation`): a NaN no arithmetic produces
+/// (quiet NaNs from arithmetic carry a zero payload). The host drops the
+/// fragment, its depth, stencil and colour, when it reads these bits.
+pub const FS_DISCARD_DEPTH_BITS: u32 = 0x7FC0_D15C;
 //
 // History:
 //   v1 -- original tier-2 ABI (Arc 1-149).

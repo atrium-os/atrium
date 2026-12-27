@@ -5485,12 +5485,131 @@ Review of 2de36fe (no High). Asked for and built:
     zeroing at all; under KVM the split is owed and will say
     whether the 0.13 ms entry is the kernel's work or the host
     giving the guest its memory at the first touch (not known).
+    **Under KVM at 29d602f5 (3 runs, 221 of 221 each):** a whole
+    step 14 to 21 µs (60,500 to 94,160 counts); nothing zeroed 26
+    to 36 µs, 0.11 ms with the IOMMU on (owed: which entry); the
+    longest still the `Retype` of a 4 KiB object at 0.13 to 0.19
+    ms, so not zeroing, and still not explained. One boot's longest
+    was 0.78 ms in the test image's own trap that prints a line
+    (`SAY`), which no kernel to run has. Logs
+    `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
     **One run not explained.** One smoke run of ten at this state,
     on the software machine, had `FAILED` in the main boot's
     output and passed everything else; the log was overwritten
     before it was read, and nine runs since passed. The smoke run
     now prints such lines. Open until it comes again or a cause is
     found.
+    **C-F-4 (the reviewer's name for it, Medium; the kernel's own,
+    fixed, not reviewed).** Caught by a loop of smoke runs with
+    every log kept: 3 of 18. Always the image for a machine without
+    a timer set by the time counter (`once`), and always
+    `processors-run`: a started processor left out with
+    `Left::Timer`, which now carries the rate it measured. I took
+    it for the software machine's fault and was wrong. The Vaahana
+    thread reproduced it (7 of 15 boots) and traced every register
+    access: the emulated timer and counter run from one clock, and
+    the fault is in how the kernel measured. It read the time
+    counter, and then the timer's count; whatever time passed
+    between the two was counted as the timer's, and on an emulated
+    machine that is 2 to 20 µs of a 10 ms window, up to 0.25%,
+    where two measurements must agree within 0.1%. A real machine
+    under a hypervisor that takes the processor away between the
+    two readings has the same fault, more rarely. Fixed
+    (`columen_kernel::once_measure`): the timer is read between
+    two readings of the counter at each end; only readings no
+    longer than twice the shortest of sixteen count; the timer's
+    counts are set against the least the counter can have made
+    between them, so the rate is still never too low (C-T-9); and
+    the window is a hundredth of a second or as long as makes the
+    two readings an eighth of the tolerance. Test:
+    `a_processor_on_a_machine_slow_to_read_its_timer_is_not_left_out`
+    (four readings of five take a third of a percent of the
+    window; fails with the filter planted away). Measured on the
+    software machine: the boot processor's rate over 159 boots
+    6,442,775 to 6,443,668, a spread of 0.014% where it was 0.2%
+    (6,447,108 to 6,461,735), no processor left out in those 159
+    boots nor in 10 whole smoke runs, half under load. Not
+    explained: in one boot of an intermediate build (16 tries, the
+    old measurement) both started processors reported a rate of
+    about 625,100, a tenth; the Vaahana thread's trace shows no
+    such reading at the device, and it has not come again. The
+    serial logs are in the project files (`kernel/c-f-4/`). It was
+    the first place the reviewer named, in another form: not a
+    spin count, but two readings taken for one moment.
+    **Under KVM, and early timers once (open).** Three boots at
+    05a349bb on the box: one passed 221, two failed the check that
+    no timer comes early by more than a 1024th of its wait: in one
+    the `once` image (10 interrupts, by up to 1,737,740 counts,
+    0.39 ms, and its measured rate 60,377,822 where the other two
+    boots had 60,985,512 and 61,012,002, 1% lower), in the other
+    the main, `iommu` and `window` images (by up to 4,743,160
+    counts, 1.1 ms), which set their timer by the time counter and
+    measure no rate, so the measurement cannot be their cause. No
+    processor was left out. A control followed: six boots
+    alternating 29d602f5 and 05a349bb, two busy loops beside all of
+    them: all six 221 of 221; early interrupts only in the first
+    two boots, one of each commit, by 118,848 counts at most
+    (27 µs, inside the margin); the rate 61,006,608 to 61,027,789
+    in all six (0.035%), the old measurement 0.01% above the new.
+    So the two commits do not differ, and the failure is not
+    reproduced. Its cause is not known. What fits both failed
+    boots is the guest's time counter running ahead for a while
+    against the host clock that fires its timers (a 1% low rate
+    and early deadline timers are the same thing seen twice); the
+    host's clock source is `tsc` with no instability logged, and
+    another project's job ran beside those three boots. Open until
+    it comes again with a trace: the next KVM runs keep every
+    serial log, and the Vaahana thread is to be asked how its KVM
+    side keeps the guest counter and the timer clock together.
+    Logs: `~/atrium-vm/columen-h4/committed-05a349bb/` and
+    `control-05a349bb-vs-29d602f5/` on the box.
+    The Vaahana thread's answer: under KVM both timers are KVM's
+    own, fired from the host's clock, and the guest's counter is
+    the hardware's with an offset, unscaled; the two disagree
+    while the host's clock is slewed (or the host has given up the
+    counter as its clock source, which it had not). The host's
+    time service is to be read on the next run on the box.
+    **C-T-13 (the reviewer's, Low; fixed, not reviewed).** The
+    wait of one measurement had no upper bound: on a host where a
+    reading takes 20 µs it was a third of a second, twelve times
+    and for each processor, and at a millisecond minutes, silently.
+    Now a tenth of a second at most (`columen_kernel::ONCE_MOST`);
+    a machine slower than that is measured over a tenth of a
+    second and its measurements agree or the boot says so (the
+    boot processor stops the boot, a started processor is left out
+    with the rate it measured). A timer that runs down within the
+    wait reads nought and is refused, as before; one that ends
+    just short of nought is a good measurement, since the timer
+    stops at nought and does not wrap. In a tenth of a second only
+    a timer of more than 42,000 million counts a second runs
+    down. Test:
+    `a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most`
+    (fails with the bound planted away: the wait is five times
+    that).
+    **C-T-14 (the reviewer's, Medium if true; answered: not the
+    cause of the early timers; a comparison of counters is owed).**
+    The question: deadlines are in one kernel time, each core's
+    timer is set against its own counter, and deadlines move
+    between cores; do counters that are out of step make a timer
+    early? No, as built. The kernel's time is the highest count
+    any core has told it (`Kernel::advance` takes the maximum),
+    and the interrupt path reads the firing core's own counter and
+    tells the kernel before `expire` judges "early". A timer set
+    by a count of the counter fires when that core's counter has
+    reached the count, so the time `expire` sees is at least the
+    count whatever the other cores' counters say. A core that is
+    behind ends a wait late by the step; a core that is ahead
+    pushes the time on for all. An early interrupt in that mode
+    is therefore the machine's: the timer fired before the core's
+    counter reached what was written. What is true in the
+    finding: nothing measures the step, and the hardware spec's
+    row Q-11 said `TSC_ADJUST` was read and said, which was never
+    built; the row is corrected. Owed: a comparison at a started
+    processor's arrival (the boot processor's count, the started
+    one's, the boot processor's again: a count that goes back is
+    a step of at least that much), printed in every boot, and a
+    bound past which the processor is left out; it needs a run
+    under KVM and, to test it, a Vaahana processor with an offset.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one

@@ -771,6 +771,30 @@ Vulkan has it). A LOD past the last level reads the last level, as Vulkan
 clamps it to `levelCount - 1`; before, it read level 0, and a LINEAR
 sampler was read as NEAREST (Ludus's finish textures far off).
 
+**A discarded fragment changes nothing.** The CPU fragment ABI has no
+discard result, so on the CPU tiers the frontend lowers `OpKill` and
+`OpTerminateInvocation` to a store of `FS_DISCARD_DEPTH_BITS` (a NaN
+no arithmetic makes) to `out_depth`, through the FragDepth variable or
+one it makes for the purpose, then a return (ABI v7). The daemon reads
+whether a fragment shader can discard from its own SPIR-V
+(`Tier2Registry::fs_discards`). Such a draw takes the per-pixel path,
+with no span, SIMD, constant-colour, rect or texture-blit fast path,
+and tests and writes depth and stencil after the shader runs, against
+the interpolated depth unless the shader writes its own. A fragment
+whose `out_depth` holds those bits writes no colour, depth or stencil;
+points, lines and the full-screen fill drop it too. The 2x2 probe runs
+that record derivatives write their own lanes' outputs, so the real
+call starts again from zeroed colour and the interpolated depth. Before,
+a discard was only a return: its depth was already written (early Z),
+and the zeroed colour was stored. `OpDemoteToHelperInvocation` sets the
+same mark and runs on, so its derivatives stay good; beside a
+gl_FragDepth output, whose later store would clear the mark, it is
+refused. `gl_HelperInvocation` still reads false. The CPU tier has no
+occlusion queries, so no sample count can see a discarded fragment.
+The cut-out tie rule agrees with the reference: a shader discards
+where alpha < cutoff and fresco-3d keeps alpha >= cutoff, both
+sampling at `u * w - 0.5`.
+
 **Uniform and push-constant reads are bounded at compile time.** Loads
 from either block carry no runtime check. Instead the frontend works out,
 for every access chain into one, the largest byte it can reach (constant

@@ -369,6 +369,11 @@ struct Machine {
     /// the first the third more.
     ticks: Option<(u64, u64, u64)>,
     ticked: Cell<u64>,
+    /// A machine that is slow to read the timer: of every so many
+    /// readings of its count only the last is quick, and each other
+    /// takes this many counts of the time counter before it answers.
+    /// And how many readings there were.
+    stalls: Cell<(u64, u64, u64)>,
     /// When the timer was last started, and how often.
     ticking: Cell<(u64, u64)>,
     reloads: u32,
@@ -513,6 +518,11 @@ impl Registers for Machine {
             }
             apic::msr::CURRENT if self.ticks.is_some() => {
                 let (_, per, more) = self.ticks.unwrap_or((0, 0, 0));
+                let (every, takes, reads) = self.stalls.get();
+                self.stalls.set((every, takes, reads + 1));
+                if every != 0 && (reads + 1) % every != 0 {
+                    self.ticked.set(self.ticked.get() + takes);
+                }
                 let (since, starts) = self.ticking.get();
                 let gone = (self.ticked.get() - since) * (per + more * (starts - 1)) / 1_000_000;
                 u64::from(u32::MAX) - gone
@@ -971,6 +981,7 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         time_reads: Cell::new(0),
         ticks: None,
         ticked: Cell::new(0),
+        stalls: Cell::new((0, 0, 0)),
         ticking: Cell::new((0, 0)),
         reloads: 0,
         stores_at_reload: 0,
@@ -9490,6 +9501,55 @@ fn a_processor_that_lost_its_memory_type_ranges_is_given_them_and_goes_on() {
     );
 }
 
+/// A machine that is slow to read the timer is not one whose timer
+/// counts at another rate (review finding C-F-4): four readings of
+/// five take a third of a hundredth of the measurement, which is
+/// more than two measurements may differ by, and the processor is
+/// run all the same, since only a reading that was quick counts.
+#[test]
+fn a_processor_on_a_machine_slow_to_read_its_timer_is_not_left_out() {
+    let hz = 3_000_000_000;
+    let rate = core::num::NonZeroU64::new((20u64 << 32).div_ceil(1000)).unwrap();
+    let (b, mut ap, alike) = two(|_| {});
+    ap.ticks = Some((1000, 20_000, 0));
+    ap.stalls.set((5, 100_000, 0));
+    let arrived = others::arrive(
+        &mut ap,
+        &Expect {
+            once: Some((rate, hz)),
+            ..expect(&b, &alike)
+        },
+    );
+    assert!(arrived.is_ok(), "{arrived:?}");
+    // The slow readings were there: most of what was read.
+    let (_, _, reads) = ap.stalls.get();
+    assert!(reads >= 18, "{reads}");
+}
+
+/// A machine every reading of which is slow is measured over a tenth
+/// of a second and no longer: the wait that would make the readings
+/// an eighth of the tolerance is five times that here (review
+/// finding C-T-13).
+#[test]
+fn a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most() {
+    let hz = 3_000_000_000;
+    let rate = core::num::NonZeroU64::new((20u64 << 32).div_ceil(1000)).unwrap();
+    let (b, mut ap, alike) = two(|_| {});
+    ap.ticks = Some((100_000, 20_000, 0));
+    let from = ap.ticked.get();
+    let arrived = others::arrive(
+        &mut ap,
+        &Expect {
+            once: Some((rate, hz)),
+            ..expect(&b, &alike)
+        },
+    );
+    assert!(arrived.is_ok(), "{arrived:?}");
+    let took = ap.ticked.get() - from;
+    assert!(took >= hz / columen_kernel::ONCE_MOST, "{took}");
+    assert!(took < hz / columen_kernel::ONCE_MOST * 3 / 2, "{took}");
+}
+
 /// Where the cores' timers count down, a processor that arrives
 /// measures its own against the boot processor's rate: alike, it is
 /// set as the boot processor's is, though it has the other kind of
@@ -9539,7 +9599,10 @@ fn a_processor_whose_timer_counts_at_another_rate_is_left_out() {
     }
     // One part in five hundred faster, in every measurement.
     let (arrived, wrote) = arrive((1000, 20_040, 0), true);
-    assert_eq!(arrived, Err(Left::Timer));
+    assert!(
+        matches!(arrived, Err(Left::Timer(rate)) if rate != 0),
+        "{arrived:?}"
+    );
     assert_eq!(wrote, [masked, (apic::msr::TIMER, vector | apic::MASKED)]);
     // The boot processor's timer is set by a count, and this one
     // has no such timer.

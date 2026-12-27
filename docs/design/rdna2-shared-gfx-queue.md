@@ -196,6 +196,15 @@ reading them. Two ways, checked in this order:
 - The cleaner runs between jail accounts only. Two queues of one jail
   trust each other.
 
+**The fault-default page and the carve-out** (settled for one owner at a
+time, 2026-12-26, run next26). Client contexts end at 68 GiB on both hubs,
+so no client engine reaches the carve-out by MC address. The shared dummy
+page is zeroed at every handover; compute stores, SDMA fills and CP
+`WRITE_DATA` were measured not to write it (LOW). Draws (8c) are the one
+writer left to measure. Owners at once (gfx_share, or copy queues beside
+another owner's work) still share the page and need a fault mode or a
+per-owner page first.
+
 ## 4. Fair turns
 
 - The scheduler takes turns **per jail account, not per queue**, round

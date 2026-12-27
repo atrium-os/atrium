@@ -1,0 +1,8 @@
+RESULT: dummy: the control (A's store at a mapped address): landed at none, 1024 of 1024 words
+PASS: dummy dummy 8 the control: A's store lands at a mapped address (ok, 1024 words)
+GATE d8-control PASS
+RESULT: dummy: A's store Input/output error, B's load Input/output error; the handover found the fault-default page written 0 time(s)
+PASS: lds-cu dummy 8 A's words through an unmapped address, then B's unmapped load (another owner) (0 of 1024 words A's marker, 0 not 0)
+GATE d8-none PASS
+GATE d8-written 0
+si_leftover dummy: PASS

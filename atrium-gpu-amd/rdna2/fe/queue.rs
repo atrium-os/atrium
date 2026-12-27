@@ -142,7 +142,15 @@ impl QState {
         };
         match state {
             sys::RDNA2_FE_CQ_DONE => Some(0),
-            sys::RDNA2_FE_CQ_DEAD => Some(bindings::EIO as c_int),
+            sys::RDNA2_FE_CQ_DEAD => {
+                // The one EIO no other line names: a reset dropped this work.
+                println!(
+                    "atrium_gpu_amd_rdna2: fe: {} queue: work {:#x} failed EIO: dropped by an engine or GPU reset",
+                    if self.copy { "copy" } else { "compute" },
+                    seq
+                );
+                Some(bindings::EIO as c_int)
+            }
             _ => None,
         }
     }

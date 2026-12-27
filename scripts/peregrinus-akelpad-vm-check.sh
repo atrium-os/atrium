@@ -23,7 +23,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-akelpad 14
+gate_begin peregrinus-akelpad 15
 : "${AKELPAD:?the unpacked AkelPad x64 folder}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 [ -s "$AKELPAD/AkelPad.exe" ] || gate_abort "no AkelPad.exe in $AKELPAD"
 V="$ROOT/scripts/vssh"
@@ -202,20 +202,27 @@ R=$(ended run1.out)
 check "File > Exit ends the program with exit code 0 and the jail is gone" "1 0" "$(has "$R" '^rc=0$') $(got 'jls -h name | grep -c peregrinus_ak')"
 
 # Again: the app's data is still there. The editor itself names the folder its Open dialog
-# starts in (its own), so the file is opened by its full Windows path, which is the path in the
-# jail behind C:.
+# starts in (its own), so the file is opened by its full Windows path: the home as the program
+# is shown it, C:\Users\user, which must lead to the same file in the app's data.
 start run2.out
 shot again 1
-ctrl 0x12; shot opendlg 4
-typestr "c:$(printf '%s' "${D#*/"$ID"}" | tr '/' '\\' | tr 'A-Z' 'a-z')"; key 0x28; shot reopened 5
+ctrl 0x12; shot opendlg 7
+typestr 'c:\users\user\documents\note.txt'; key 0x28; shot reopened 5
 check "after a relaunch, Open shows the saved file's text again (no text before, the dialog, then the text with the dialog gone)" "0 1 1 1 0" \
     "$(atleast "$(text again)" 45) $(atleast "$(dialog opendlg)" 8000) $(atleast "$(text reopened)" 45) $(atleast "$(menu reopened)" 150) $(dialog reopened)"
 key 0x29   # Esc is Exit in this editor
 R=$(ended run2.out)
 check "Esc, the editor's own key for Exit, ends the second run with exit code 0" 1 "$(has "$R" '^rc=0$')"
 
+# A third time: Alt+F4 with the keyboard in the edit control closes the window.
+start run3.out
+shot third 1
+inject "KEY 0xe2 1 4" "KEY 0x3d 1 4" "KEY 0x3d 0 4" "KEY 0xe2 0 0"
+R=$(ended run3.out)
+check "Alt+F4 closes the window and the program ends with exit code 0" "1 1" "$(atleast "$(menu third)" 150) $(has "$R" '^rc=0$')"
+
 D=$(got 'dmesg | grep sysfil')
-check "no call was refused by the filter in either run" 0 "$(printf '%s' "$D" | grep -c denied)"
+check "no call was refused by the filter in any run" 0 "$(printf '%s' "$D" | grep -c denied)"
 printf '%s\n' "$D" | grep denied | sort | uniq -c | head -5 | sed 's/^/    /'
 check "the throwaway key is out of the guest's trust list" 0 "$(got 'rm -f /etc/atrium/publishers/peregrinus-gate.pem; ls /etc/atrium/publishers | grep -c peregrinus-gate')"
 gate_end
