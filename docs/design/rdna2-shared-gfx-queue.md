@@ -181,9 +181,11 @@ reading them. Two ways, checked in this order:
   one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
   without it 11678 and 163840 of 327680 leak (the same run).
   GDS does not apply (clients get none).
-- Cost: `clean_ms_max` (sysctl), the slowest clean that landed: 9 to
-  10 ms over 418 and 440 cleans (two runs), including making and
-  stopping its queue.
+- Cost, including making and stopping its queue: 65 to 90 us a clean over
+  20 single handovers, median 74 us; the longest of 60 more 203 us
+  (igpu-20261227T094046Z-deadrace; `clean_us_last`, `clean_us_max`). The
+  earlier 9 to 10 ms (`clean_ms_max`) was the clock: `getsbinuptime` moves
+  once a tick.
 - The same leak may exist between compute queues of different clients,
   which run side by side; §0 tests it first.
 
@@ -364,10 +366,10 @@ accounts take turns.
 
 **What it costs: the clean, per turn.** At 60 frames a second each, two
 apps hand over about 120 times a second, so the clean has to be well under
-a millisecond. `clean_ms_max` reads 9 to 10 ms, but it is measured in whole
-milliseconds, and `rdna2_hq_wait` sleeps in 10 ms steps unless the fence's
-interrupt wakes it (`MAX(1, hz / 100)`). The first step is to find what the
-clean really costs:
+a millisecond. **It is: 65 to 90 us, median 74, the longest seen 203 us**
+(igpu-20261227T094046Z-deadrace), so 120 a second cost about 9 ms of each
+second. `clean_ms_max` had read 9 to 10 ms, which was the clock's step. How
+it was measured, and what is left:
 1. `clean_us_max` and `clean_us_last` (µs), and a count of waits that ended
    by the 10 ms timeout rather than an interrupt.
 2. The cleaner's queue made once at attach and kept (no create and stop per
