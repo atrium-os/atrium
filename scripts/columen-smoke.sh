@@ -748,7 +748,10 @@ if [ "$ACCEL" = soft ]; then
     fenced 'vendor=amd,-lfence-serializing,-hypervisor' .set 'between two fences, which were set to order: '
     fenced 'vendor=amd,-lfence-serializing,-hypervisor,-de-cfg-lfence' .other 'by the instruction that waits for what came before it: '
 else
-    fenced '-lfence-serializing' .other 'by the instruction that waits for what came before it: '
+    # Under KVM the register is the hypervisor's to give: where it
+    # takes the bit the fences are set to order (KVM on an AMD host
+    # does), where it does not the counter is read the other way.
+    fenced '-lfence-serializing' .other '\(between two fences, which were set to order: \|by the instruction that waits for what came before it: \)'
 fi
 
 # A processor without a timer that is set by a count of the time

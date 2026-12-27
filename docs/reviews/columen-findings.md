@@ -5708,6 +5708,28 @@ Review of 2de36fe (no High). Asked for and built:
     for the register as `set_msr`'s do; a hypervisor that
     ignores unknown registers instead of refusing them would
     fail the test line, not the kernel.
+    Under KVM (three runs at f6c618e3, Vaahana aea4980, load 0.4
+    to 2.1): the register no processor has was refused and gone
+    on from in all 54 boots that ask. With the processor's word
+    for its fences taken away (`-lfence-serializing`) the kernel
+    now asks the register under the hypervisor, KVM took the
+    bit, and the boot said "set to order" where it said "the
+    other way" before; the smoke run expected the old line and
+    missed that one check (250 of 251 each); it takes either
+    line under KVM now.
+    **What the look at the counter's adjustment costs (C-T-17,
+    measured as the reviewer asked; open).** In the same runs,
+    1,024 looks in each of 54 boots: 7,920 to 8,272 counts at
+    the least and 8,026 to 8,375 on average, where two readings
+    of the counter lie 44 apart. At the box's 4.4 thousand
+    million counts a second that is 1.8 µs for every entry from
+    a program and every wake of an idle core, and twice that for
+    an interrupt's entry: the read leaves the guest. (On the
+    software machine 353 to 445; no number from a processor
+    itself yet.) Under a hypervisor nothing but the guest's own
+    ring 0 writes that register, so the look buys little there
+    and costs most; whether to leave it out where the processor
+    says it is hosted is put to the reviewer, not changed.
     The exchanges are adaptive (the reviewer's answer to my
     question): they go on until they place the difference within
     half the bound or show a step past it, 64 at most, and the
