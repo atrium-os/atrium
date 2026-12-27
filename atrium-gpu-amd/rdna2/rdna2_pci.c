@@ -753,6 +753,22 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_ms_max", CTLFLAG_RD, &sc->clean_ms_max, 0,
 	    "the slowest clean that landed, in ms (it is given CLEAN_MS)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_us_max", CTLFLAG_RD, &sc->clean_us_max, 0,
+	    "the slowest clean that landed, in microseconds");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_us_last", CTLFLAG_RD, &sc->clean_us_last, 0,
+	    "the last clean that landed, in microseconds");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_wait_timeouts", CTLFLAG_RD, &sc->hq_wait_timeouts, 0,
+	    "queue waits that slept to their 10 ms timeout, not woken by the fence");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_wait_timeouts", CTLFLAG_RD, &sc->clean_wait_timeouts, 0,
+	    "of those, the ones in the last clean that landed");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ih_faults", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->ih_faults, 0,
