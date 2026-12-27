@@ -754,6 +754,10 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
 /// writes that register, and a read of it leaves the guest (1.8 µs
 /// an entry under KVM). The smoke images that write the counter
 /// forward watch all the same, to show the stop.
+// The register no processor has is among those this kernel may write
+// in a test image and in no other (review finding C-K-3).
+const _: () = assert!(columen_hal::features::REFUSABLE_TEST == cfg!(feature = "test"));
+
 fn watch(hw: &mut Hw) -> Watch {
     let [_, has, ..] = hw.cpu().cpuid(7, 0);
     let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
@@ -1547,6 +1551,9 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
+    if columen_hal::features::REFUSABLE_TEST {
+        serial.text("columen: TEST this kernel may write a register no processor has\n");
+    }
     let _ = writeln!(
         serial,
         "columen: {}",

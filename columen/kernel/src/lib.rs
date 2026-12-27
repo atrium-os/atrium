@@ -139,6 +139,22 @@ pub trait Platform: Extended {
     }
     /// Write one of the registers the kernel may write and be
     /// refused, or `false` where the processor refuses the write.
+    ///
+    /// The register is one of a closed list (review finding C-K-3):
+    ///
+    /// ```
+    /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
+    ///     p.set_msr_if_taken(columen_hal::features::Refusable::FenceSetting, 0)
+    /// }
+    /// ```
+    ///
+    /// and no number stands in for one, the entry of `SYSCALL` here:
+    ///
+    /// ```compile_fail,E0308
+    /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
+    ///     p.set_msr_if_taken(0xc000_0082_u32, 0)
+    /// }
+    /// ```
     fn set_msr_if_taken(&mut self, which: features::Refusable, value: u64) -> bool {
         let _ = (which, value);
         false

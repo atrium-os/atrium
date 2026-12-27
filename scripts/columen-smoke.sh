@@ -276,7 +276,8 @@ check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST th
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
 # A register no processor has is refused, read and written, and the
 # kernel goes on from both; one that is there is read by the same way.
-check "a register that is not there was refused and gone on from" 1 "$(has '^COLUMEN-TEST refused-register \(ok\|not refused \)')"
+check "a register that is not there was refused and gone on from, by a kernel that said it may write it" 1,1 \
+    "$(has '^COLUMEN-TEST refused-register \(ok\|not refused \)'),$(has '^columen: TEST this kernel may write a register no processor has$')"
 # The register for the counter's adjustment is not watched under a
 # hypervisor, which both of this run's machines are: a look at it
 # leaves the guest, and only this kernel writes it there.

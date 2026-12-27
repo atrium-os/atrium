@@ -5737,7 +5737,19 @@ Review of 2de36fe (no High). Asked for and built:
     cost. C-T-17 stays closed. Under Vaahana with KVM at
     da78119a: 251 of 251 three times, the boot saying "not
     watched for: hosted", the forward images stopping with a
-    look at 7,964 to 8,140 counts.
+    look at 7,964 to 8,140 counts. The reviewer accepted it
+    (af0725b8) and closed C-K-3, with two Lows, both built (not
+    reviewed): a doctest on `Platform::set_msr_if_taken` that
+    must fail to compile shows that the number of the entry of
+    `SYSCALL` is no argument for it (beside one that compiles
+    with a name of the list); and the kernel image does not
+    compile unless the test register is in the list exactly
+    when the image is a test image
+    (`columen_hal::features::REFUSABLE_TEST`), and a kernel that
+    has it says "TEST this kernel may write a register no
+    processor has" when it boots, which the smoke run asserts
+    and which the gate for the first image that is no test
+    image is to find absent.
     **C-K-3 (Low, the reviewer's; built, not reviewed).** The
     write that is gone on from took any register's number and
     any value: a wrong number in a later change (the entry of

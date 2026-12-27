@@ -171,6 +171,11 @@ pub enum Refusable {
     Absent,
 }
 
+/// Whether this build has the test image's register among
+/// [`Refusable`]. A kernel image holds this equal to its own test
+/// feature when it is compiled, and says so when it boots.
+pub const REFUSABLE_TEST: bool = cfg!(feature = "refusable-test");
+
 impl Refusable {
     /// The register's number.
     #[must_use]
