@@ -5605,14 +5605,20 @@ mod first_cell {
         assert_eq!(cap(&w.b, spare).map(|c| c.object), Some(gift.object));
         assert_eq!(w.b.kernel.can_run(server), Ok(false));
         assert_eq!(w.b.kernel.sched_of(server), Ok(None));
-        assert_eq!(w.b.kernel.kept_of(server), Ok(true));
+        assert_eq!(
+            w.b.kernel.untold_of(server),
+            Ok(columen_core::Answered::WithoutCapabilities)
+        );
         // It is told with the next thing it hears: the next call,
         // whose status says that what its last answer carried is
         // its own still (review finding C-IPC-4), once.
         let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
         let kept = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
         assert_eq!(has(&mut w, server), (kept, header(6, 0), six));
-        assert_eq!(w.b.kernel.kept_of(server), Ok(false));
+        assert_eq!(
+            w.b.kernel.untold_of(server),
+            Ok(columen_core::Answered::Whole)
+        );
         let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
         assert_eq!(has(&mut w, client).0, 0);
         let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
@@ -5702,7 +5708,10 @@ mod first_cell {
         assert_eq!(trap(&mut w, Trap::Send, (door, 0), &six, (7, 0)), Some(0));
         assert_eq!(read(&w, theirs, buffer::MESSAGE, 2), [71, 92]);
         let _ = trap(&mut w, Trap::Yield, (0, 0), &[], (0, 0));
-        assert_eq!(has(&mut w, server), (0, header(7, 0), six));
+        // With the first message after it, long after: the late
+        // answer reached nobody (review finding C-IPC-8). Once.
+        let lost = columen_abi::ANSWER_LOST;
+        assert_eq!(has(&mut w, server), (lost, header(7, 0), six));
 
         // The server waits again, and loses its buffer to a revoke
         // of the frame: it waits on, is not handed a long message,
@@ -6023,7 +6032,7 @@ mod first_cell {
         until.set(0);
         assert_eq!(
             trap(&mut w, Trap::ReplyRecv, (reply, door), &[]),
-            Some(error(Error::NotReady))
+            Some(error(Error::NotReady) | columen_abi::ANSWER_LOST)
         );
         until.set(u64::MAX);
         assert_eq!(w.call(own, Method::ThreadResume, &[]), 0);
@@ -6981,10 +6990,11 @@ mod first_cell {
         assert_eq!(asks(&mut w), [0, 1]);
         // Its answer finds nobody, and the receive half is made all
         // the same (C-L-6): in the one trap it meets the caller that
-        // waits. The reserve is off, and the caller's time is the
-        // server's.
+        // waits, and the status beside that message says that the
+        // answer reached nobody (C-IPC-8). The reserve is off, and
+        // the caller's time is the server's.
         trap(&mut w, Trap::ReplyRecv, (reply, door), u64::MAX);
-        assert_eq!(status(&mut w, server), 0);
+        assert_eq!(status(&mut w, server), columen_abi::ANSWER_LOST);
         assert_eq!(
             (time(&w, server), time(&w, client), time(&w, reserve)),
             (Some(lent), None, None)
@@ -7058,7 +7068,8 @@ mod first_cell {
         // to it. Neither reserve is lent and neither rests: each
         // goes on on its own.
         trap(&mut w, Trap::Call, (nine, 0), u64::MAX);
-        assert_eq!(status(&mut w, server), 0);
+        // What woke it said too that its last answer reached nobody.
+        assert_eq!(status(&mut w, server), columen_abi::ANSWER_LOST);
         trap(&mut w, Trap::Recv, (door, reply), u64::MAX);
         assert_eq!(status(&mut w, server), 0);
         assert_eq!(
@@ -7355,7 +7366,7 @@ mod first_cell {
     #[test]
     fn a_client_and_a_server_exchange_messages_by_the_traps() {
         use columen_abi::x86_64::{SECOND, WORDS};
-        use columen_abi::{ObjectType, REPLIED};
+        use columen_abi::{ObjectType, ANSWER_LOST, REPLIED};
         use columen_kernel::given;
         let mut w = runs();
         let client = w.cell.thread;
@@ -7522,7 +7533,7 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(
             r.unwrap().general[usize::from(TRAP.raw())],
-            error(Error::NotReady)
+            error(Error::NotReady) | ANSWER_LOST
         );
         assert_eq!(*w.m.memory.words.borrow(), before);
         let (went, _) = trap(&mut w, Trap::Yield, (0, 0), &[], forever);
@@ -8664,8 +8675,10 @@ mod first_cell {
                         }
                         // A receive that met a caller: a call that was
                         // made, through the badged capability, and
-                        // that no receive has had before.
-                        (Some(None), 0) => {
+                        // that no receive has had before. The status
+                        // may say that the answer before it reached
+                        // nobody.
+                        (Some(None), 0 | columen_abi::ANSWER_LOST) => {
                             let c = words[0];
                             assert_eq!((g(CAPABILITY), words[1]), (9, !c), "{ctx}: received");
                             assert_eq!(g(HEADER), info, "{ctx}: the header received");

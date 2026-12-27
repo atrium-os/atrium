@@ -6910,12 +6910,28 @@ Review of 2de36fe (no High). Asked for and built:
 - **The gate covers `columen/cells`** (`columen-rt` and the root task, on main
   since 1916702): format, lints, docs, tests, the three lints on unsafe code,
   and a count of its own in `columen/TRUSTED.md`, apart from the kernel's.
-- **C-IPC-8 (Low, the reviewer's, open):** the status of a `ReplyRecv` says
-  whether its answer was delivered (`REPLIED`) only beside an error of its
-  receive, so a server whose receive succeeds cannot tell an answer that went
-  from one whose caller had left. The runtime works around it with a receive
-  that always fails. To build: the outcome of the reply half whatever the
-  receive does, carried through the wait like `CAPS_KEPT`.
+  The reviewer accepted the kernel's side of C-MM-1 (608c1dd9).
+- **C-MM-2 (Low, the reviewer's, open):** the list in §3.4b was made by
+  reading. To build: every stored name of an address and a birth stamp behind
+  one type, with no other way to store one, and a check after every step of the
+  walks that each such name leads to a live object of its kind with that birth,
+  or is stale and refused at its use. A link added later is then covered by
+  itself. Names by slot address (a bound notification, a fault endpoint) are
+  outside it: they are looked up through the CNode each time.
+- **C-IPC-8 (Low, the reviewer's), built:** a `ReplyRecv` whose receive
+  succeeded looked the same after an answer that went and after one whose
+  caller had left. Now the status says `ANSWER_LOST` (bit 34, never beside
+  `REPLIED`) with whatever the receive ends with, at once or after a wait,
+  once; what the answer named stays the server's. The two things a server may
+  have yet to hear are one value of the thread, `Answered` (`tell_later`,
+  `untold_of`), alike in kernel and model. The walks of three cores compare,
+  for every `ReplyRecv` made as a trap, how the model let the caller go with
+  what the thread is told and where, and meet a lost answer both beside an
+  error and with a later message. Host tests: beside an error, with a caller
+  that already waits, and with a message long after. Nine planted faults, nine
+  found. The runtime of the cells (`Served::answer_lost`) knows the mark; its
+  `hand_over` keeps its way. `ANSWERED_WITHOUT_CAPS`, which nothing used since
+  C-IPC-4, is gone from the ABI.
 
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)

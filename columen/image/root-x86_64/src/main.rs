@@ -312,7 +312,7 @@ mod test {
     use columen_abi::boot::{Config, Device, Function, Identity, Info, Memory, Processor, What};
     use columen_abi::rate::{Rate, SECOND};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
-    use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
+    use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap, ANSWER_LOST};
     use core::arch::asm;
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -431,8 +431,10 @@ mod test {
     // call in the same trap, with the header it was sent: a longer
     // message goes back as it came, but for the first word of the
     // thread's message buffer, which it counts up by one where the
-    // fifth word says the buffer is. A trap that is refused is added to
-    // the count shifted up, and the thread then yields for good.
+    // fifth word says the buffer is. An answer that reached nobody
+    // (bit 34 of the status) it counts in the sixth word. A trap that
+    // is refused is added to the count shifted up, and the thread
+    // then yields for good.
     core::arch::global_asm!(
         ".global columen_test_serves",
         "columen_test_serves:",
@@ -443,6 +445,10 @@ mod test {
         "mov r10, -1",
         "call qword ptr [rsp]",
         "2:",
+        "btr rax, 34",
+        "jnc 6f",
+        "lock inc qword ptr [rsp + 40]",
+        "6:",
         "test rax, rax",
         "jnz 3f",
         "mov rcx, [rsp + 16]",
@@ -516,6 +522,7 @@ mod test {
     const _: () =
         assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
     const _: () = assert!(Trap::Recv.raw() == 2 && Trap::ReplyRecv.raw() == 1);
+    const _: () = assert!(ANSWER_LOST == 1 << 34);
     extern "C" {
         /// The code above, only ever named for its address.
         fn columen_test_count();
@@ -2529,7 +2536,7 @@ mod test {
             "message-nobody-there",
             sent == error(Error::NotReady)
                 && asked == error(Error::NotReady)
-                && answered == error(Error::NotReady)
+                && answered == error(Error::NotReady) | ANSWER_LOST
                 && received == error(Error::TimedOut)
                 && called == error(Error::TimedOut)
                 && after >= until
@@ -2613,7 +2620,8 @@ mod test {
         // SchedContext as its reserve it runs at once and counts the
         // message; its answer finds nobody and it receives all the
         // same, passive again: the call after that is served on
-        // this thread's time.
+        // this thread's time, and with it the server is told of the
+        // answer that reached nobody, once.
         for (core, name) in [
             (Some(here), "reserve-serves-a-message"),
             (other, "other-core-reserve-serves-a-message"),
@@ -2660,6 +2668,7 @@ mod test {
             }
             let after = kernel.message(Trap::Call, (door, 0), [4, 5], u64::MAX);
             let last = count.load(Ordering::Relaxed);
+            let lost = words.get(13).map(|n| n.load(Ordering::Relaxed));
             let ended = end(kernel);
             let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(spare)]);
             result(
@@ -2675,6 +2684,7 @@ mod test {
                     && served == want
                     && after == [0, header, 9, 5]
                     && last == 3
+                    && lost == Some(1)
                     && gone == 0,
                 [served, idle | sent << 8 | taken << 16, set[2] | gone << 8],
             );
@@ -2790,7 +2800,7 @@ mod test {
                         && second[3] > first[3]
                         && second[4..] == [0, 0, 6, 2]
                         && stopped == 0
-                        && nobody == error(Error::NotReady),
+                        && nobody == error(Error::NotReady) | ANSWER_LOST,
                     [second[0], second[2], second[7]],
                 );
                 if alone {
