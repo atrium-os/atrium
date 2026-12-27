@@ -257,6 +257,10 @@ struct Local {
     /// the first touch, or runs something else).
     #[cfg(feature = "test")]
     held_split: (u64, u64),
+    /// The trap and the message header of the entry that zeroed
+    /// nothing and held the lock longest.
+    #[cfg(feature = "test")]
+    held_idle_by: (u64, u64),
     /// The most words the kernel zeroed for any one entry from the
     /// program, whichever hold was the longest: a `Retype` zeroes a
     /// step a call (kernel spec §3.4a).
@@ -833,6 +837,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     held_work: (0, 0),
                     #[cfg(feature = "test")]
                     held_split: (0, 0),
+                    #[cfg(feature = "test")]
+                    held_idle_by: (0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
                     #[cfg(feature = "test")]
@@ -1635,6 +1641,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_split: (0, 0),
                 #[cfg(feature = "test")]
+                held_idle_by: (0, 0),
+                #[cfg(feature = "test")]
                 most_zeroed: 0,
                 #[cfg(feature = "test")]
                 open: [0; 3],
@@ -2083,7 +2091,11 @@ fn user(
         #[cfg(feature = "test")]
         {
             local.most_zeroed = local.most_zeroed.max(zeroed);
+            let before = local.held_split.1;
             local.held_split = split(local.held_split, zeroed, now.wrapping_sub(since));
+            if local.held_split.1 > before {
+                local.held_idle_by = entered_by;
+            }
         }
         if now.wrapping_sub(since) > local.held {
             local.held = now.wrapping_sub(since);
@@ -2256,7 +2268,11 @@ fn user(
     #[cfg(feature = "test")]
     {
         local.most_zeroed = local.most_zeroed.max(zeroed);
+        let before = local.held_split.1;
         local.held_split = split(local.held_split, zeroed, held);
+        if local.held_split.1 > before {
+            local.held_idle_by = entered_by;
+        }
     }
     if held > local.held {
         local.held = held;
@@ -2395,6 +2411,11 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" counts by an entry that zeroed a whole step, and ");
         serial.decimal(local.held_split.1);
         serial.text(" by one that zeroed nothing\n");
+        serial.text("columen: TEST the one that zeroed nothing was trap ");
+        serial.hex(local.held_idle_by.0);
+        serial.text(" with the message header ");
+        serial.hex(local.held_idle_by.1);
+        serial.text("\n");
         serial.text("columen: TEST no entry from the program had the kernel zero more than ");
         serial.decimal(local.most_zeroed.saturating_mul(8));
         serial.text(" bytes\n");

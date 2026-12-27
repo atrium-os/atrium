@@ -5534,7 +5534,21 @@ Review of 2de36fe (no High). Asked for and built:
     (the candidates by the lines: trap 6, and the test image's
     own trap that prints). The populate takes 28 to 34 ms for
     768 MiB. Logs
-    `~/atrium-vm/columen-h4/committed-100495a6/` on the box.) One boot's longest
+    `~/atrium-vm/columen-h4/committed-100495a6/` on the box.
+    The reviewer: settled in direction; a third run of each arm
+    is owed (the rule is three), with the entry that zeroed
+    nothing named, which the test image now says.)
+    **C-W-2 (Medium, the reviewer's, open): nothing compares what
+    the traps make of a program's words with the model.** The
+    lockstep's operations call the kernel proper; `make`,
+    `invoke`, `invoke_other` and the reading of arguments
+    (`columen/kernel/src/call.rs`) are seen by host tests only,
+    and the plant above passed all 136 lockstep tests. Owed: a
+    walk that makes every method by its trap, with arguments at
+    random and bad slots, kinds and rights among them, and
+    compares each answer with the model's; an extension of the
+    walk that already goes through `Enters` where there is one.
+    The plant must then be found by it. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
