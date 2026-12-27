@@ -2526,6 +2526,8 @@ a time, with the cleaner between owners.
   have begun to wait within the hang's last 0.35 s or so.
 - A job is dropped unwritten (`rdna2_hq_skip`) only while its queue is idle
   and no GPU reset is owed, for a stuck ring's old fence can still land.
+- Root's sysctl `turn_log` gives the last 256 jobs written (number, account,
+  queue, submission), oldest first; the order tests read it.
 - Two of the 15 compute slots are set aside: the cleaner keeps a queue of its
   own on pipe 3 queue 3, and only the client node (the compositor) may take
   pipe 2 queue 3. So apps have 13 between them, and can't keep it out.

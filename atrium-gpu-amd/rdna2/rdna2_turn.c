@@ -113,6 +113,8 @@ turn_wrote(struct rdna2_softc *sc, struct rdna2_hq *q, bool idle)
 		sc->turn_since = sc->turn_moved = sbinuptime();
 	sc->turn_no++;
 	sc->turn_acct = acct;
+	sc->turn_log[sc->turn_no % RDNA2_TURN_LOG] = (struct rdna2_turn_ent) {
+	    .no = sc->turn_no, .acct = acct, .slot = q->slot, .seq = q->seq };
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((o = turn_q(sc, i)) == NULL)
 			continue;
@@ -122,6 +124,21 @@ turn_wrote(struct rdna2_softc *sc, struct rdna2_hq *q, bool idle)
 		if (!turn_is(o, q->owner_kind, q->owner) && rdna2_hq_busy(o))
 			sc->turn_overlap++;
 	}
+}
+
+/* Root's sysctl turn_log: `out` takes RDNA2_TURN_LOG; oldest first. */
+u_int
+rdna2_turn_log(struct rdna2_softc *sc, struct rdna2_turn_ent *out)
+{
+	u_int i, n;
+
+	mtx_lock(&sc->hq_mtx);
+	n = (u_int)MIN(sc->turn_no, RDNA2_TURN_LOG);
+	for (i = 0; i < n; i++)
+		out[i] = sc->turn_log[(sc->turn_no - n + 1 + i) %
+		    RDNA2_TURN_LOG];
+	mtx_unlock(&sc->hq_mtx);
+	return (n);
 }
 
 /*
@@ -384,7 +401,8 @@ turn_served(struct rdna2_softc *sc, const struct rdna2_hq *q)
 static struct rdna2_hq *
 turn_pick(struct rdna2_softc *sc, bool mine)
 {
-	const bool comp = sc->turn_acct != 1ull << 62;
+	const bool order = (sc->turn_test & RDNA2_TURN_TEST_ORDER) == 0;
+	const bool comp = order && sc->turn_acct != 1ull << 62;
 	struct rdna2_hq *q, *best = NULL;
 	uint64_t s, no, bs = 0, bno = 0;
 	bool first, bfirst = false;
@@ -395,7 +413,7 @@ turn_pick(struct rdna2_softc *sc, bool mine)
 		    (mine && !turn_is(q, sc->turn_kind, sc->turn_owner)))
 			continue;
 		first = comp && turn_node(q);
-		s = turn_served(sc, q);
+		s = order ? turn_served(sc, q) : 0;
 		no = q->wait[q->wait_head].no;
 		if (best == NULL || (first && !bfirst) || (first == bfirst &&
 		    (s < bs || (s == bs && no < bno)))) {

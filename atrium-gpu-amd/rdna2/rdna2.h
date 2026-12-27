@@ -202,6 +202,13 @@ struct rdna2_softc {
 	u_int			turn_overruns;	/* queues past the limit */
 	u_int			turn_overlap;	/* two owners' work at once */
 	u_int			turn_foreign;	/* kills with others' work on */
+	/* The last jobs written, slot turn_no % RDNA2_TURN_LOG (turn_log). */
+	struct rdna2_turn_ent {
+		uint64_t	no;		/* turn_no: from 1, no gaps */
+		uint64_t	acct;		/* turn_acct() */
+		uint32_t	slot, seq;	/* the queue, its submission */
+	}			turn_log[256];
+#define RDNA2_TURN_LOG		256
 	struct rdna2_hq		*clean_q;	/* the cleaner's, kept (task) */
 	/*
 	 * A clean that failed with the last owner's queues all stopped
@@ -717,6 +724,8 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_CLOCK	0x2	/* the hang clock runs while it waits */
 #define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
 #define RDNA2_TURN_TEST_STUCK	0x8	/* one app's close that kills is stuck */
+#define RDNA2_TURN_TEST_ORDER	0x10	/* the oldest job next, whoever's */
+u_int	rdna2_turn_log(struct rdna2_softc *sc, struct rdna2_turn_ent *out);
 void	rdna2_turn_check(struct rdna2_softc *sc);
 void	rdna2_turn_run(struct rdna2_softc *sc);
 int	rdna2_turn_submit(struct rdna2_softc *sc, struct rdna2_hq *q,

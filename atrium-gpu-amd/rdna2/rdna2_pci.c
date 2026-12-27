@@ -494,6 +494,24 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* The last turns, for the tests: struct rdna2_turn_ent, oldest first. Root. */
+static int
+turn_log_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	struct rdna2_turn_ent *v;
+	u_int n;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = malloc(RDNA2_TURN_LOG * sizeof(*v), M_TEMP, M_WAITOK | M_ZERO);
+	n = rdna2_turn_log(sc, v);
+	err = SYSCTL_OUT(req, v, n * sizeof(*v));
+	free(v, M_TEMP);
+	return (err);
+}
+
 /*
  * priv_canary: SDMA0_PUB_DUMMY_REG0, a dummy register outside every range a
  * client IB may write. Read it; root may write it, to show a landed write
@@ -755,6 +773,11 @@ rdna2_attach(device_t dev)
 		sc->turn_ms = MIN(MAX(ms, 10), 4000);
 		sc->turn_comp_ms = MIN(MAX(comp, 10), 4000);
 	}
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_log", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    turn_log_sysctl, "S,rdna2_turn_ent",
+	    "turns: the last 256 jobs written: number, account, queue, seq");
 	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "turns", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->turns, 0,

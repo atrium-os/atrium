@@ -654,10 +654,11 @@ static void	fe_cq_stop(struct rdna2_softc *sc, void *p, bool charge);
  * (creating it clears the queue) and before any work is submitted to it.
  */
 static void
-fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
-    uint32_t uid)
+fe_q_made(struct rdna2_softc *sc, struct rdna2_hq *q, u_int vmid,
+    int32_t blame, uint32_t uid)
 {
 	mtx_lock(&sc->hq_mtx);
+	q->vmid = vmid;
 	q->blame = blame;
 	q->blame_uid = uid;
 	mtx_unlock(&sc->hq_mtx);
@@ -1020,8 +1021,8 @@ rdna2_fe_clean_limited(struct rdna2_softc *sc)
 }
 
 static void *
-fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    uint32_t kind, uint64_t owner, int *err)
+fe_q_new(struct rdna2_softc *sc, bool gfx, u_int vmid, int32_t blame,
+    uint32_t uid, uint32_t kind, uint64_t owner, int *err)
 {
 	struct rdna2_hq *q;
 	bool handover;
@@ -1049,7 +1050,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			fe_q_free(sc, q);
 			return (NULL);
 		}
-		fe_q_blame(sc, q, blame, uid);
+		fe_q_made(sc, q, vmid, blame, uid);
 		return (q);
 	}
 	mtx_lock(&sc->hq_mtx);
@@ -1094,7 +1095,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 		fe_q_free(sc, q);
 		return (NULL);
 	}
-	fe_q_blame(sc, q, blame, uid);
+	fe_q_made(sc, q, vmid, blame, uid);
 	return (q);
 }
 
@@ -1149,6 +1150,9 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	u_int n = nitems(buf);
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	/* A kill finds the VMID's queues by it (hq_kill_mark). */
+	KASSERT(q->vmid == vmid, ("rdna2: VMID %u's work on VMID %u's queue",
+	    vmid, q->vmid));
 	rdna2_pkt_acquire_all(buf);
 	if ((sc->inject & RDNA2_INJECT_NO_CACHE) != 0) {
 		ib += ACQUIRE_MEM_DW;	/* the negative control: none */
@@ -1158,7 +1162,6 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
 	if (q->gfx)
 		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
-	q->vmid = vmid;
 	q->ran_gen = sc->gpu_resets + 1;
 	if (q->ring != NULL)
 		return (rdna2_hq_submit_locked(sc, q->ring, ib, n, seq, q));
@@ -1655,8 +1658,8 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 }
 
 void *
-rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
-    uint32_t kind, uint64_t owner, int *err)
+rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, uint32_t vmid, int32_t blame,
+    uint32_t uid, uint32_t kind, uint64_t owner, int *err)
 {
 	void *r = NULL;
 
@@ -1668,7 +1671,7 @@ rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	else if ((*err = rdna2_hq_kiq_ensure(sc)) != 0)
 		*err = EIO;	/* no GL2 flushes: no client queues */
 	else
-		r = fe_q_new(sc, gfx, blame, uid, kind, owner, err);
+		r = fe_q_new(sc, gfx, vmid, blame, uid, kind, owner, err);
 	FE_UNGATE(sc);
 	return (r);
 }

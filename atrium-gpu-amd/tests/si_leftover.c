@@ -108,7 +108,7 @@
  *          (control: inject 0x100), turnlimit, turncomp, turnfault,
  *          turnclose, turnreset (kenv turns_test 8), turnhang, turndodge,
  *          turnsib (control: kenv turns_test 4), turnalone, turnshare,
- *          turncomporder, turnclaim, turnlong (kenv turn_ms 4000; control:
+ *          turncomporder (control for both: turns_test 16), turnclaim, turnlong (kenv turn_ms 4000; control:
  *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turnslots, turntime
  *          (times only; also with turns 0);
  *   slots: every compute slot runs a job, and one queue more is refused
@@ -2191,12 +2191,6 @@ turn_sib(void)
 		if ((r = tc_open(&a, UID_T + 94 + 2 * k)) == 0 &&
 		    (r = tc_open(&b, UID_T + 95 + 2 * k)) == 0)
 			r = sib_open(&a, &s, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
-		/*
-		 * One job first: a kill finds a queue by the VMID of what was
-		 * written there, so a queue never used is never marked.
-		 */
-		if (r == 0)
-			r = cl_pass(&s, 1, 0x7a660002u, 1);
 		if (r == 0 && cl_clear(&a) != 0)
 			r = errno;
 		/* They share the IB: the endless job must have started. */
@@ -2258,6 +2252,54 @@ turn_alone(void)
 	    "%ld ms", r, ja, ms);
 	gate("turnalone", ok);
 }
+/* The driver's struct rdna2_turn_ent (rdna2.h), by sysctl turn_log. */
+struct turn_ent {
+	uint64_t	no, acct;
+	uint32_t	slot, seq;
+};
+#define TURN_NODE	(1ull << 62)
+
+/*
+ * Were the last 3 * n jobs written in this order? `comp`: the node and an app
+ * by turns, the apps in rotation; else accounts u and u + 1 by turns. Then
+ * u's (and, comp, u + 1's) last n. Within a queue the numbers rise by one.
+ * -1: right; else the first wrong place, or -2: the log is not whole.
+ */
+static int
+turn_order(int comp, uint32_t u, int n)
+{
+	struct turn_ent e[256];
+	uint32_t seq[32] = { 0 };
+	size_t len = sizeof(e);
+	uint64_t app = 0, a;
+	int i, m;
+
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.turn_log", e, &len, NULL,
+	    0) != 0 || (m = (int)(len / sizeof(e[0])) - 3 * n) < 0)
+		return (-2);
+	for (i = 0; i < 3 * n; i++) {
+		a = e[m + i].acct;
+		if (e[m + i].slot >= 32 || (i > 0 && e[m + i].no !=
+		    e[m + i - 1].no + 1))
+			return (-2);
+		if (seq[e[m + i].slot] != 0 && e[m + i].seq !=
+		    seq[e[m + i].slot] + 1)
+			return (i);
+		seq[e[m + i].slot] = e[m + i].seq;
+		if (comp ? (a == TURN_NODE) != (i < 2 * n && i % 2 == 0) :
+		    i < 2 * n && i > 0 && a == e[m + i - 1].acct)
+			return (i);
+		if (!comp && a != u && (a != u + 1 || i >= 2 * n))
+			return (i);
+		if (comp && a != TURN_NODE) {
+			if ((a != u && a != u + 1) || a == app)
+				return (i);
+			app = a;
+		}
+	}
+	return (-1);
+}
+
 
 /*
  * Who gets how many turns. Clients 0 and 1 have n jobs each, and so has the
@@ -2271,10 +2313,11 @@ turn_share(int comp)
 {
 	const uint32_t u = comp ? UID_T + 50 : UID_T + 40;
 	const char *name = comp ? "turncomporder" : "turnshare";
-	int n = 24, i, k, r, last = -1, got = -1, ok;
+	int n = 24, i, k, r, last = -1, got = 0, off = 0, bad_at = -2, ok;
 	struct cl g, c[3];
 	struct timespec t0, t1;
 	double ms = 0;
+	char tok[32];
 
 	/* Jobs long beside the wake and the counting, so few land meanwhile. */
 	K = &timedk;
@@ -2297,24 +2340,43 @@ turn_share(int comp)
 	tc_close(&g);
 	if (r == 0) {
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		last = cl_wait(&c[2], 10000);
+		/*
+		 * The order, step by step: after the third client's k'th job
+		 * the first two have about k together. A round of the three
+		 * queues has 2k.
+		 */
+		for (k = 1, last = 0; k <= n && last == 0; k++) {
+			struct cl t = c[2];
+
+			t.value = (uint64_t)k;
+			last = cl_wait(&t, 10000);
+			got = tc_landed(&c[0], n) + tc_landed(&c[1], n);
+			if (abs(got - k) > off)
+				off = abs(got - k);
+		}
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec -
 		    t0.tv_nsec) / 1e6;
-		got = tc_landed(&c[0], n) + tc_landed(&c[1], n);
 		r = cl_wait(&c[0], 10000);
 		r = r ? r : cl_wait(&c[1], 10000);
+		bad_at = turn_order(comp, u, n);
 	}
 	for (i = 0; i < 3; i++)
 		tc_close(&c[i]);
-	ok = r == 0 && last == 0 && got >= n - 6 && got <= n + 6;
+	ok = r == 0 && last == 0 && bad_at == -1 && off <= 3;
 	printf("RESULT: %s: error %d; when the third client's %d jobs were done "
-	    "the first two had %d together, after %.0f ms\n", name,
-	    r ? r : last, n, got, ms);
+	    "the first two had %d together, after %.0f ms; at most %d from "
+	    "level at any step; the driver's log %s %d\n", name,
+	    r ? r : last, n, got, ms, off, bad_at == -1 ? "in order" :
+	    bad_at == -2 ? "not whole" : "out of order at job", bad_at);
 	check(ok, comp ? "turncomporder: the compositor goes after every app's "
 	    "turn" : "turnshare: two clients of one uid share one place in the "
-	    "round", "%d, want %d to %d", got, n - 6, n + 6);
+	    "round", "%d from level, want 3 at most; log %d, want -1", off,
+	    bad_at);
 	gate(name, ok);
+	/* The control's (turns_test 16): all ran, and both saw it. */
+	snprintf(tok, sizeof(tok), "%s-wrong", name);
+	gate(tok, r == 0 && last == 0 && bad_at >= 0 && off > 3);
 }
 
 /* A mint can't ask for a flag the driver does not know, the compositor's
