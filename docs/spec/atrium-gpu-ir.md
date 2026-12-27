@@ -107,6 +107,29 @@ faster form).
    post-dominator within the enclosing loop. Early `return` inside an `if`
    becomes a `Return` terminator that the target lowers by removing lanes from
    the execution mask (op_rectangle and friends all have one).
+   A `return` inside a loop of a called function is, once inlined, a branch
+   out of the loop to the code after the call: a second loop exit. A loop's
+   body stops at what its merge block (or an enclosing loop's) reaches
+   without a back edge; a loop may have up to 8 exits. Leaving by an extra
+   exit stores its number to a private selector and breaks; after the loop
+   the selector picks the exit, and the paths rejoin at the exits' common
+   post-dominator. A branch with no post-dominator in its loop (one arm
+   leaves, as a `return` case in a `switch`) reconverges where the arms that
+   stay meet (`merge_of_staying`). Tests: `atrium-gir/tests/loop_return.rs`
+   (results per lane, lanes leaving by different exits in one wave).
+   The builder checks its own answer against the CFG and refuses the shader
+   (`Malformed`) rather than guess: every edge out of a loop goes to one of
+   its named exits, every path from every exit reaches the block where they
+   are said to meet, and with no such block no exit's code runs off its end.
+   A branch or switch with no post-dominator is checked the same way: arms
+   that leave the loop, even to one and the same exit, don't count as
+   staying; every arm that stays must reach the block where they meet; no
+   block before it is reached from two arms. Arms that meet in two separate
+   groups are refused.
+   The backstop for a merge `merge_of_staying` misses is `block_body`: it
+   refuses any block emitted twice in the function unless it is in `dup_ok`.
+   Its `translated` set must stay one set for the whole function, never one
+   per region, or a missed merge would compile wrong instead of failing.
 4. **Structurisation check.** If the CFG does not fit the region tree, fail
    loudly with the SPIR-V offset. No structuriser rewrites in V1: Slang's
    output is structured.
