@@ -1,0 +1,26 @@
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 1 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 0 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 1 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+si_leftover killsib: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 4
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

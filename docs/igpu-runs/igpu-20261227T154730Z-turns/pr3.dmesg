@@ -1,0 +1,5 @@
+atrium_gpu_amd_rdna20: hq: inject: this preempt fails
+atrium_gpu_amd_rdna20: hq: the graphics queue would not stop; a GPU reset is owed
+atrium_gpu_amd_rdna20: recover: the graphics queue would not stop or reset, charged to jail 0 (ban tag -1) uid 60001: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: the graphics queue would not stop or reset; resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: recover: done in 293 ms (reset 1); unlanded work fails with EIO, queues run on

@@ -2513,8 +2513,10 @@ a time, with the cleaner between owners.
   have begun to wait within the hang's last 0.35 s or so.
 - A job is dropped unwritten (`rdna2_hq_skip`) only while its queue is idle
   and no GPU reset is owed, for a stuck ring's old fence can still land.
-- The cleaner keeps a queue of its own on pipe 3 queue 7, so clients have 30
-  compute slots, not 31.
+- The cleaner keeps a queue of its own on pipe 3 queue 3, so clients have 14
+  compute slots, not 15. MEC1 has 4 pipes of 4 queues on gfx10.3; the driver
+  took it for 8 a pipe until next35, so a 16th compute queue failed and cost
+  a GPU reset charged to no one. Now it gets `EBUSY`.
 - `turns` is refused, with a line in the log, with `excl=0`, `gfx_share=1` or
   copy queues on.
 - Sysctls: `turns`, and for root `turn_handovers`, `turn_us_last`,

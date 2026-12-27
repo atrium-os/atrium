@@ -1,0 +1,20 @@
+PASS: lds-cu excl: excl_n with A's queue (1, want 1)
+PASS: lds-cu excl: a second VM of A's process (made, excl_n 2, want made and 2)
+PASS: lds-cu excl: B beside A (B minted: another owner) (errno 68 (Too many users) after 2997 ms, want EUSERS after about 3000)
+PASS: lds-cu excl: excl_n once A's queue is gone (0, want 0)
+PASS: lds-cu excl: B after A (a handover) (made, cleans 1 -> 2, want one more)
+PASS: lds-cu excl: B after a busy owner is killed (0 words of the killed owner's marker (0 not 0) after 1 ms)
+si_leftover excl: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

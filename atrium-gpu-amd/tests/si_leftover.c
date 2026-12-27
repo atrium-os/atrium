@@ -109,7 +109,7 @@
  *          turnclose, turnreset (kenv turns_test 8), turnhang, turndodge,
  *          turnsib (control: kenv turns_test 4), turnalone, turnshare,
  *          turncomporder, turnclaim, turnlong (kenv turn_ms 4000; control:
- *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turntime
+ *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turnslots, turntime
  *          (times only; also with turns 0);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
@@ -2158,6 +2158,7 @@ static void
 turn_sib(void)
 {
 	int i, k, r, ja, js, jb, ok, marked = 1;
+	long r0 = dev_sysctl("gpu_resets");
 	uint32_t ids[2 * 16];		/* two words a workgroup */
 	struct cl a, s, b;
 	long hits;
@@ -2199,7 +2200,8 @@ turn_sib(void)
 		tc_close(&a);
 		tc_close(&b);
 		ok = r == 0 && ja == EIO && js == 0 && jb == 0 && hits > 0;
-		marked = marked && r == 0 && ja == EIO && js == EIO;
+		marked = marked && r == 0 && ja == EIO && js == EIO &&
+		    jb == 0 && dev_sysctl("gpu_resets") == r0;
 		printf("RESULT: turnsib %s: setup %d, the killed job %d, the "
 		    "waiting one %d (%ld words of its run), B's %d\n", k ?
 		    "limit" : "hang", r, ja, js, hits, jb);
@@ -2350,7 +2352,7 @@ turn_long(void)
 	    "the hang check's time for its turn is not killed", "%d, %ld ms", jb,
 	    ms);
 	gate("turnlong", r == 0 && jb == 0 && ms > 4500);
-	gate("turnlong-lost", r == 0 && jb == EIO);	/* the control's */
+	gate("turnlong-lost", r == 0 && jb == EIO && ms >= 3800);	/* the control's */
 }
 
 /*
@@ -2389,6 +2391,57 @@ turn_overlap(void)
 	check(r, "turnoverlap: the counters count, and the kill is charged at "
 	    "once", NULL);
 	gate("turnoverlap", r);
+}
+
+/*
+ * Every compute slot there is: 15 with turns off, 14 with them on (the
+ * cleaner's). Each queue runs a job, one more is refused at once with EBUSY and
+ * no GPU reset, and a slot given back is usable again. Works with turns 0.
+ */
+static void
+turn_slots(void)
+{
+	const int want = dev_sysctl("turns") == 1 ? 14 : 15;
+	long r0 = dev_sysctl("gpu_resets"), r1;
+	int i, n = 0, r, e = 0, jobs = 0, again = -1, ok;
+	struct cl a, s[20];
+
+	K = &kinds[2];
+	nwg = 1;
+	for (i = 0; i < 20; i++)
+		cl_none(&s[i]);
+	r = tc_open(&a, 0);
+	if (r == 0 && cl_pass(&a, 1, 0, 1) == 0)
+		jobs++;
+	for (n = 1; r == 0 && n < 20; n++) {
+		if ((e = sib_open(&a, &s[n], ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+			break;
+		if (cl_pass(&s[n], 1, 0, 1) == 0)
+			jobs++;
+	}
+	if (r == 0 && n > 1 && n < 20) {
+		close(s[1].q);
+		close(s[1].so);
+		if ((again = sib_open(&a, &s[1],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) == 0)
+			again = cl_pass(&s[1], 1, 0, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	for (i = 1; i < n && i < 20; i++) {
+		if (s[i].q >= 0)
+			close(s[i].q);
+		if (s[i].so >= 0)
+			close(s[i].so);
+	}
+	tc_close(&a);
+	printf("RESULT: turnslots: setup %d; %d queues of %d, %d ran a job, the "
+	    "next %d; one given back and taken again %d; gpu_resets +%ld\n", r,
+	    n, want, jobs, e, again, r1 - r0);
+	ok = r == 0 && n == want && jobs == want && e == EBUSY && again == 0 &&
+	    r0 >= 0 && r1 == r0;
+	check(ok, "turnslots: every slot runs, one more is refused without a "
+	    "reset", NULL);
+	gate("turnslots", ok);
 }
 
 /* Times only: a job and its wait, one account alone; then two alternating. */
@@ -2464,6 +2517,8 @@ turn_modes(const char *mode)
 		turn_long();
 	else if (strcmp(mode, "turnoverlap") == 0)
 		turn_overlap();
+	else if (strcmp(mode, "turnslots") == 0)
+		turn_slots();
 	else if (strcmp(mode, "turntime") == 0)
 		turn_time();
 	else
@@ -3135,7 +3190,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turntime\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime\n",
 		    mode);
 		return (2);
 	}

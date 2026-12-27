@@ -1,0 +1,17 @@
+RESULT: turnoverlap: setup 0, overlap +1, foreign +1, charges +1
+PASS: gpr turnoverlap: the counters count, and the kill is charged at once
+GATE turnoverlap PASS
+si_leftover turnoverlap: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 2
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 1
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 60170
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 1
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 1

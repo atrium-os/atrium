@@ -1,0 +1,4 @@
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 would not stop; its slot is out of use until a GPU reset (1 slots out)
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop, charged to jail 0 (ban tag -2) uid -1: no queue or mint for 60 s
+atrium_gpu_amd_rdna20: recover: a compute queue's HQD would not stop; resetting GFX under 1 open compute queue(s)
+atrium_gpu_amd_rdna20: recover: done in 296 ms (reset 1); unlanded work fails with EIO, queues run on
