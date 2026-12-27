@@ -330,7 +330,9 @@ struct rdna2_softc {
  *   0x80000           DUMMY_PLANT       (rdna2-dummy-page)
  *   0x100000          DEAD_WIDEN        (rdna2-dead-range)
  *   0x200000          DEAD_NONE         (rdna2-dead-range)
- *   0x400000 and up   free: take the next one here first
+ *   0x400000          DEAD_RACE         (rdna2-dead-range)
+ *   0x800000          DEAD_LATE         (rdna2-dead-range)
+ *   0x1000000 and up  free: take the next one here first
  */
 #define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
 #define RDNA2_INJECT_HQD_STUCK	0x2	/* the first queue stop fails */
@@ -583,6 +585,8 @@ bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 void	rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 	    bool wedged);
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
+bool	rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);
 void	rdna2_hq_pages_free(struct rdna2_softc *sc);
 uint32_t rdna2_hq_rptr(struct rdna2_hq *q);

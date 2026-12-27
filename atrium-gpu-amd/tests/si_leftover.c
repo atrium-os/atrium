@@ -78,6 +78,9 @@
  *          the shared graphics ring, B's behind it; the ring's reset
  *          fails, so a GPU reset follows: charged to A (banned, its next
  *          queue EBUSY), not B;
+ *   ringfail: (kenv excl 0, gfx_share 1, inject 0x402008; the control
+ *          0xc02008) the shared ring's reset fails with the fence pushed
+ *          past the work it dropped: that work must read EIO;
  *   hangclose: a compute, then a graphics queue closed under an endless
  *          job: the job never reads done, and the next queue runs (also
  *          with kenv gfx_share 1: the shared ring's last client);
@@ -1125,6 +1128,55 @@ hang_close(int fd, uint32_t family, const char *what)
 	cl_close(&c);
 }
 
+/*
+ * kenv excl=0 gfx_share=1, inject 0x402008: A's endless job on the shared
+ * ring, B's behind it, both minted. A's hang resets the ring; that fails
+ * (0x2000), and the fence was pushed past both jobs just before the wave
+ * kill (0x400000). B's job never ran, so it must read EIO, not done, after
+ * the GPU reset. The control 0xc02008 takes the fence from after the kill:
+ * there B's job reads done.
+ */
+static int
+ring_fail(void)
+{
+	struct timespec t0;
+	struct cl a, b;
+	long r0, r1;
+	int fa, fb, ra, rb = -1;
+
+	r0 = dev_sysctl("gpu_resets");
+	if ((fa = mint_fd()) < 0 || (fb = mint_fd()) < 0 ||
+	    cl_open(&a, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    cl_open(&b, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+		check(0, "ringfail: two minted clients on the shared ring",
+		    "%s", strerror(errno));
+		return (2);
+	}
+	nwg = 1;
+	ra = cl_endless(&a);
+	usleep(500000);			/* A's hang check comes first */
+	if (ra == 0)
+		rb = cl_pass(&b, 0, 0, 0);
+	if (ra == 0 && rb == 0) {
+		ra = cl_wait(&a, 30000);
+		rb = cl_wait(&b, 30000);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while ((r1 = dev_sysctl("gpu_resets")) == r0 && ms_since(&t0) < 20000)
+		usleep(100000);
+	check(r1 == r0 + 1, "ringfail: the ring's reset failed and the GPU "
+	    "was reset", "gpu_resets %ld -> %ld", r0, r1);
+	check(ra == EIO, "ringfail: A's endless job fails", "%s", ra == 0 ?
+	    "DONE" : strerror(ra));
+	check(rb == EIO, "ringfail: B's job, dropped behind it, fails", "%s",
+	    rb == 0 ? "DONE" : strerror(rb));
+	cl_close(&a);
+	cl_close(&b);
+	close(fa);
+	close(fb);
+	return (0);
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -1748,6 +1800,9 @@ excl_only(const char *mode)
 		    nb ? strerror(nb) : "made");
 		close(fa);
 		close(fb);
+	} else if (strcmp(mode, "ringfail") == 0) {
+		if (ring_fail() != 0)
+			return (2);
 	} else if (strcmp(mode, "hangclose") == 0) {
 		hang_close(fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE,
 		    "hangclose: a compute queue closed under an endless job");
@@ -1764,7 +1819,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, hangclose or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose or gq\n",
 		    mode);
 		return (2);
 	}

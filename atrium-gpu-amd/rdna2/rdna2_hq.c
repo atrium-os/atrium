@@ -640,7 +640,7 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 		rdna2_wptr_poll(sc, true);
 }
 
-/* Did a GPU reset drop submission `seq` (rdna2_hq_restore)? */
+/* Did a reset drop submission `seq`, or a failed one lose it (hq_lost)? */
 bool
 rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 {
