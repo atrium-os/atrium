@@ -96,6 +96,9 @@
  *          queues, and a queue the hang check killed, are not charged; of
  *          ten opened up front and closed one by one, the fourth is
  *          (control: inject 0x4000000);
+ *   resetq: (inject 0x10000000) does UNMAP_QUEUES take a queue off: RESET
+ *          on a busy compute and an idle graphics queue, PREEMPT on an
+ *          idle compute one;
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1624,6 +1627,70 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	kill_front(a + 4, family, name);
 }
 
+/*
+ * inject 0x10000000: does UNMAP_QUEUES take a queue off (sysctl
+ * resetq_probe, rdna2.h RDNA2_PROBE_*)? RESET on a compute queue with an
+ * endless job (the hang check sends it), PREEMPT on an idle one, RESET on
+ * an idle graphics queue; each time the next queue must run its job.
+ */
+static void
+resetq(void)
+{
+	static const struct { const char *tok, *what; u_int shift; } t[3] = {
+	    { "resetq-cs-reset", "RESET, a compute queue with a job running", 0 },
+	    { "resetq-cs-preempt", "PREEMPT, an idle compute queue", 4 },
+	    { "resetq-gfx-reset", "RESET, an idle graphics queue", 8 } };
+	const struct kind *k0 = K;
+	uint32_t fam;
+	struct cl c;
+	char tok[40];
+	long v;
+	int i, fd, r, job, next;
+
+	for (i = 0; i < 3; i++) {
+		fam = i == 2 ? ATRIUM_GPU_QUEUE_FAMILY_GFX :
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+		job = next = -1;
+		if ((fd = mint_uid(60031 + i)) < 0) {
+			check(0, "resetq: mint", "%s", strerror(errno));
+			gate(t[i].tok, -1);
+			continue;
+		}
+		r = cl_open(&c, fd, fam) != 0 ? errno : 0;
+		if (r == 0 && i == 0) {
+			r = cl_endless(&c);
+			if (r == 0)
+				job = cl_wait(&c, 20000);
+		} else if (r == 0)
+			job = cl_pass(&c, 1, 0x5e5e0001u, 1);
+		K = k0;
+		nwg = 2;
+		cl_close(&c);
+		v = dev_sysctl("resetq_probe");
+		v = v < 0 ? 0 : (v >> t[i].shift) & 0xf;
+		if (cl_open(&c, fd, fam) == 0)
+			next = cl_pass(&c, 1, 0x5e5e0002u, 1);
+		cl_close(&c);
+		close(fd);
+		printf("RESULT: resetq: %s: sent %s, the KIQ's fence %s, the "
+		    "queue %s; its job: %s\n", t[i].what, v & 1 ? "yes" : "no",
+		    v & 2 ? "landed" : "missing", v & 4 ? "went off" :
+		    "stayed active", job == -1 ? "not run" : job ?
+		    strerror(job) : "done");
+		check(v == 7, "resetq: UNMAP_QUEUES takes the queue off",
+		    "%s: %#lx, want 0x7 (setup %s)", t[i].what, v,
+		    r ? strerror(r) : "ok");
+		gate(t[i].tok, (v & 1) != 0 ? v == 7 : -1);
+		snprintf(tok, sizeof(tok), "%s-after", t[i].tok);
+		check(job == (i == 0 ? EIO : 0) && next == 0, "resetq: its job "
+		    "ends as it should, and the next queue runs", "%s: job %s, "
+		    "next %s", t[i].what, job == -1 ? "not run" : job ?
+		    strerror(job) : "done", next == -1 ? "not made" : next ?
+		    strerror(next) : "ok");
+		gate(tok, job == (i == 0 ? EIO : 0) && next == 0);
+	}
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -2259,6 +2326,8 @@ excl_only(const char *mode)
 		hang_close_other();
 	} else if (strcmp(mode, "stuckclose") == 0) {
 		stuck_close();
+	} else if (strcmp(mode, "resetq") == 0) {
+		resetq();
 	} else if (strcmp(mode, "killcharge") == 0) {
 		nwg = 1;
 		kill_charge(60001, ATRIUM_GPU_QUEUE_FAMILY_GFX, "gfx");
@@ -2274,7 +2343,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, resetq or gq\n",
 		    mode);
 		return (2);
 	}

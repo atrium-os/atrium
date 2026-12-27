@@ -297,6 +297,7 @@ struct rdna2_softc {
 	u_int			reset_charges;	/* accounts charged a GPU reset */
 	uint32_t		charge_uid;	/* the last of either's uid */
 	u_int			gq_close;	/* RDNA2_GQCLOSE_* */
+	u_int			resetq_probe;	/* RDNA2_PROBE_*, the last of each */
 	sbintime_t		mint_paused_at;	/* 0: not paused */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
@@ -444,6 +445,10 @@ struct rdna2_softc {
 /* Nobody is charged for a stuck or a killed queue: the
  * negative control for si_leftover stuckclose and killcharge. */
 #define RDNA2_INJECT_NO_CHARGE	0x4000000
+/* 0x8000000: the long hang check (branch rdna2-kill-teardown). */
+/* Minted clients' queues go off by an UNMAP_QUEUES probe first
+ * (RDNA2_PROBE_*, sysctl resetq_probe; si_leftover resetq). */
+#define RDNA2_INJECT_RESETQ_PROBE 0x10000000
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
  * waves went (rdna2_hq_stop). 0: none yet.
@@ -454,6 +459,18 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
 #define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
+/*
+ * sysctl resetq_probe (inject RDNA2_INJECT_RESETQ_PROBE): what an
+ * UNMAP_QUEUES did, 4 bits a case, the case's last run.
+ */
+#define RDNA2_PROBE_RAN		0x1	/* it was sent */
+#define RDNA2_PROBE_KIQ		0x2	/* the KIQ's fence after it landed */
+#define RDNA2_PROBE_OFF		0x4	/* the HQD went inactive */
+#define RDNA2_PROBE_CS_RESET	0	/* shift: RESET, a compute queue with
+					 * a job running, waves not killed */
+#define RDNA2_PROBE_CS_PREEMPT	4	/* PREEMPT, an idle compute queue: can
+					 * the KIQ find one it did not map? */
+#define RDNA2_PROBE_GFX_RESET	8	/* RESET, an idle graphics queue */
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.

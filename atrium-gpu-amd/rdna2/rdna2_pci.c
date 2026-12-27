@@ -871,6 +871,12 @@ rdna2_attach(device_t dev)
 	    "how the last graphics queue close with a wave kill went (RDNA2_GQCLOSE_*)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "resetq_probe", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->resetq_probe, 0,
+	    priv_uint_sysctl, "IU",
+	    "inject 0x10000000: what UNMAP_QUEUES did (RDNA2_PROBE_*)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "copy_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charges, 0,
 	    priv_uint_sysctl, "IU", "copy-engine resets charged to an app");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
