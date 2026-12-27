@@ -2716,7 +2716,10 @@ segment registers, `LTR`, `LIDT`), `Core::run_on` (go on on another stack),
 **The image.** `_start` boots, then goes on on the boot core's own stack
 (`on_own_stack`); `columen_trap` is the function the entry code calls. Two more
 smoke builds end in a fault made on purpose (`--smoke-undefined`,
-`--smoke-overflow`).
+`--smoke-overflow`). Later two more of the second kind: a started core's
+call stack (`--smoke-overflow-other`), and the stack the debug exception has
+for itself, which the kernel reaches by raising that exception from its own
+code (`--smoke-overflow-own`).
 
 **What ran.** `sh scripts/columen-smoke.sh`, now three boots and 28 checks: the
 stacks of 3 cores and the tables are made and loaded, the boot core runs on its own
@@ -4845,6 +4848,21 @@ Kernel spec §4.3a, core spec §4j.
   none is left out. A smoke image has the first started core write its
   counter back by a hundredth of a second (`--smoke-back`), and the machine
   stops with the line; every other boot says 0 counts.
+  That stop is after the fact: a core whose counter steps forward would
+  fire its deadlines early until another core enters the kernel after it.
+- A write of a core's counter after the arrival (C-T-17): where the
+  processor has the register for the counter's adjustment
+  (`IA32_TSC_ADJUST`), the core keeps what it held at its start
+  (`Machine::watch_counter`) and reads it before it tells the kernel the
+  time, at every entry from a program and where an idle core wakes
+  (`Machine::counter_stands`). A write of the counter or of the register
+  changes it; the kernel is then told no time, and the machine stops, said
+  by that core, before a wait can end early. No tick is needed for it
+  (kernel spec §8). The boot says whether the register is watched. Not
+  seen this way: a hypervisor that moves a virtual processor's counter, a
+  processor without the register, a counter that drifts; the stop above
+  stays for those. Smoke images `--smoke-forward` and
+  `--smoke-forward-adjust`.
 - No offset is kept per core and none applied: a core within the bound is
   taken as in step, and the kernel's deadlines are then wrong by the bound at
   most on such a core, which the ABI says (`COUNTER_STEP_PART`). The bound is far below what the boot's other waits

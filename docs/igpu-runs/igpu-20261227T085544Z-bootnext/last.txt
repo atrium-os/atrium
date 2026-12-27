@@ -1,0 +1,14 @@
+executor 2911bcc1df66dbd8955f39049870b264, next.sh's d96befd6657779bba27ca94548d29b7d
+gate ok: a different executor from next.sh's
+-- pass_barrier, flush wait, run 1: exit 0
+PASS: 3 passes order a draw's fragment storage writes before the next draw's reads across a barrier in the pass
+-- pass_barrier, flush wait, run 2: exit 0
+PASS: 3 passes order a draw's fragment storage writes before the next draw's reads across a barrier in the pass
+-- pass_barrier, flush wait, run 3: exit 0
+PASS: 3 passes order a draw's fragment storage writes before the next draw's reads across a barrier in the pass
+gate ok: pass_barrier with the flush wait: exit 0, 3 of 3, the barrier named the colour output
+gate ok: the depth-discard fixture: exit 0
+gate ok: no GPU reset (0 to 0)
+gate ok: witness: no reversal, assert or panic
+gate: 5 of 5 checks ran, 0 failed
+last.sh done

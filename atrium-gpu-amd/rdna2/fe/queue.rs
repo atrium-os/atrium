@@ -60,12 +60,20 @@ pub const HANG_MS: i64 = 4000;
 /// Copy requests per submission, and their bytes in all (atrium_gpu_amd_abi.h).
 const COPY_MAX_OPS: usize = sys::ATRIUM_GPU_COPY_MAX_OPS as usize;
 const COPY_MAX_BYTES: u64 = 256 << 20;
+/// A copy queue's bytes in flight (its pending submissions'): past it, EAGAIN as
+/// for a full ring. With RDNA2_FE_CQ slots (16) this bounds what the engine can
+/// hold to 16 GiB, under RDNA2_FE_SETTLE_MS (30 s) at anything over 0.6 GB/s, so
+/// a settle that reaches its cap finds a client's work stuck, not an innocent
+/// one queued behind work that is still running.
+const COPY_QUEUE_INFLIGHT: u64 = 1 << 30;
 const COPY_OP_SIZE: usize = size_of::<sys::atrium_gpu_copy_op>();
 // The kernel IB window keeps a slot per pending submission (rdna2_fe.h).
 const _: () = assert!(MAX_PENDING <= sys::RDNA2_FE_CQ_IBS as usize);
 
 struct Pending {
     seq: u32,
+    /// A copy submission's bytes (COPY_QUEUE_INFLIGHT).
+    bytes: u64,
     n: usize,
     outs: [Option<FileRef<SyncObj>>; MAX_DEPS],
     vals: [u64; MAX_DEPS],
@@ -96,6 +104,8 @@ struct QState {
     /// Lost to a fault or hang: refuses new work with EIO.
     lost: bool,
     seqno: u64,
+    /// The pending submissions' bytes (a copy queue's; COPY_QUEUE_INFLIGHT).
+    inflight: u64,
 }
 
 pub struct Queue {
@@ -181,6 +191,10 @@ impl QState {
     /// Finish the oldest entry with `error` (0: signalled).
     fn pop(&mut self, vm: &Vm, error: c_int) {
         if let Some(mut p) = self.ring[self.head].take() {
+            if self.copy {
+                vm.copy_release(self.hw.as_ptr() as usize, p.seq);
+                self.inflight -= p.bytes;
+            }
             p.finish(error);
             vm.busy.fetch_sub(1, Ordering::AcqRel);
         }
@@ -222,19 +236,55 @@ impl QState {
 impl Drop for Queue {
     fn drop(&mut self) {
         let fe = self.dev.fe();
-        let mut list = sx_xlock(&fe.queues);
-        let me = core::ptr::from_ref(self);
-        for slot in list.iter_mut() {
-            if slot.is_some_and(|p| core::ptr::eq(p.as_ptr(), me)) {
-                *slot = None;
+        // Out of the list first (no service pass sees it after this), and the list
+        // lock is not held across the wait below.
+        {
+            let mut list = sx_xlock(&fe.queues);
+            let me = core::ptr::from_ref(self);
+            for slot in list.iter_mut() {
+                if slot.is_some_and(|p| core::ptr::eq(p.as_ptr(), me)) {
+                    *slot = None;
+                }
             }
         }
         let mut st = sx_xlock(&self.state);
         if st.copy {
-            // SAFETY: from rdna2_fe_cq_new: stopped (its newest work finished, or the
-            // engine halted), so the engine no longer reads its window; what landed is
+            // Wait for its outstanding work with no lock held (settle), then stop: charged
+            // only if the engine was stuck on this queue's own work.
+            let mut seqs = [0u32; MAX_PENDING];
+            let n = st.len;
+            for (i, s) in seqs.iter_mut().enumerate().take(n) {
+                *s = st.ring[(st.head + i) % MAX_PENDING].as_ref().map_or(0, |p| p.seq);
+            }
+            let hw = st.hw;
+            drop(st);
+            let mine = &seqs[..n];
+            let dev = self.dev;
+            let mut how = settle(
+                dev,
+                || {
+                    mine.iter().any(|&s| {
+                        // SAFETY: our queue, live until rdna2_fe_cq_free below.
+                        let state = unsafe { sys::rdna2_fe_cq_state(dev.raw(), hw.as_ptr(), s) };
+                        state == sys::RDNA2_FE_CQ_PENDING as c_int
+                    })
+                },
+                |s| mine.contains(&s),
+            );
+            // A closing queue has left fe.queues: its own ownership of the head comes from
+            // its snapshot, not charge_ring_head.
+            if let Settled::Capped(Some(head)) = how {
+                if mine.contains(&head) {
+                    how = Settled::Stuck;
+                } else {
+                    let _ = charge_ring_head(dev, head);
+                }
+            }
+            st = sx_xlock(&self.state);
+            // SAFETY: from rdna2_fe_cq_new: stopped (its work landed, or the engine was
+            // reset or halted), so the engine no longer reads its window; what landed is
             // signalled, the rest cancelled; then freed, only here.
-            unsafe { sys::rdna2_fe_cq_stop(self.dev.raw(), st.hw.as_ptr()) };
+            unsafe { sys::rdna2_fe_cq_stop(self.dev.raw(), st.hw.as_ptr(), how == Settled::Stuck) };
             st.retire(self.dev, &self.vm);
             st.fail_all(&self.vm, bindings::ECANCELED as c_int);
             // SAFETY: as above.
@@ -250,7 +300,6 @@ impl Drop for Queue {
             unsafe { sys::rdna2_fe_q_free(self.dev.raw(), st.hw.as_ptr()) };
         }
         drop(st);
-        drop(list);
         self.vm.idle();
     }
 }
@@ -318,7 +367,8 @@ impl Queue {
                 return Err(ErrCode::from(r));
             }
         }
-        let mut p = Pending { seq: 0, n: 0, outs: [const { None }; MAX_DEPS], vals: [0; MAX_DEPS] };
+        let bytes: u64 = ops[..nops].iter().map(|o| o.size).sum();
+        let mut p = Pending { seq: 0, bytes, n: 0, outs: [const { None }; MAX_DEPS], vals: [0; MAX_DEPS] };
         for i in 0..a.out_dep_count as usize {
             let addr = a.out_dep_ptr.checked_add((i * pt_size) as u64).ok_or(EINVAL)?;
             let pt: sys::atrium_gpu_syncobj_point = UserSlice::new(addr, pt_size).read_obj()?;
@@ -341,22 +391,28 @@ impl Queue {
         if st.lost {
             return Err(EIO);
         }
-        if st.len == MAX_PENDING {
+        if st.len == MAX_PENDING || st.inflight + bytes > COPY_QUEUE_INFLIGHT {
             return Err(EAGAIN);
         }
         let mut seq: u32 = 0;
         let r = if copy {
-            // SAFETY: our live copy queue; `ops[..nops]` were checked by read_copy_ops, and
-            // the packets made from them run under our VM's VMID.
-            unsafe {
-                sys::rdna2_fe_cq_submit(
-                    self.dev.raw(),
-                    st.hw.as_ptr(),
-                    ops.as_ptr(),
-                    nops as u32,
-                    self.vm.vmid(),
-                    &mut seq,
-                )
+            let hw = st.hw.as_ptr();
+            let (dev, vmid) = (self.dev, self.vm.vmid());
+            // Every range is checked against the VM's bindings and held, under one lock.
+            let claim = self.vm.copy_claim(&ops[..nops], hw as usize, || {
+                let mut s: u32 = 0;
+                // SAFETY: our live copy queue; `ops[..nops]` were checked by read_copy_ops
+                // and lie in the VM's bindings, and the packets made from them run under
+                // our VM's VMID.
+                let r = unsafe { sys::rdna2_fe_cq_submit(dev.raw(), hw, ops.as_ptr(), nops as u32, vmid, &mut s) };
+                check(r).map(|()| s)
+            });
+            match claim {
+                Ok(s) => {
+                    seq = s;
+                    0
+                }
+                Err(e) => e.as_c_type(),
             }
         } else {
             // SAFETY: our live queue; the IB runs under our VM's VMID.
@@ -379,6 +435,7 @@ impl Queue {
         let tail = (st.head + st.len) % MAX_PENDING;
         st.ring[tail] = Some(p);
         st.len += 1;
+        st.inflight += bytes;
         self.vm.busy.fetch_add(1, Ordering::AcqRel);
         st.seqno += 1;
         a.out_seqno = st.seqno;
@@ -476,6 +533,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
                 copy,
                 faults0,
                 ring: [const { None }; MAX_PENDING],
+                inflight: 0,
                 head: 0,
                 len: 0,
                 head_since: 0,
@@ -547,5 +605,103 @@ unsafe extern "C" fn queue_ioctl(
         sys::RDNA2_RS_IOC_QUEUE_SUBMIT => super::ioctl::with_arg(&mut d, |a| errno(q.submit(a))),
         sys::RDNA2_RS_IOC_QUEUE_MAP2 => EOPNOTSUPP.as_c_type(), // kernel-mode queues only
         _ => ENOTTY.as_c_type(),
+    }
+}
+
+/// How a settle wait ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Nothing it waited for is outstanding.
+    Landed,
+    /// The engine made no progress for RDNA2_FE_STALL_MS, stuck on work of `ours`:
+    /// stop and charge.
+    Stuck,
+    /// RDNA2_FE_SETTLE_MS passed with the engine still moving, or stuck on another
+    /// app's work whose own hang check did not reset it. `Some(head)`: one
+    /// submission, `head`, has been the oldest not landed for RDNA2_FE_HEAD_MS: its
+    /// owner is charged. None: the head kept changing; the reset is uncharged.
+    Capped(Option<u32>),
+}
+
+/// Wait, holding no lock (the service pass retires work and runs each queue's hang
+/// check meanwhile), while `pending()`. The engine stuck on another app's work is not
+/// this caller's to charge: that queue's own hang check resets it (fe_cq_hang), and
+/// the wait goes on.
+pub fn settle(dev: Dev, mut pending: impl FnMut() -> bool, ours: impl Fn(u32) -> bool) -> Settled {
+    let mut w = sys::rdna2_fe_wait { last: 0, stall_ms: 0, total_ms: 0 };
+    // SAFETY: plain call on our device with our own wait state.
+    unsafe { sys::rdna2_fe_wait_begin(dev.raw(), &mut w) };
+    // SAFETY: plain reads of the device's settings and the engine's fence.
+    let head_ms = unsafe { sys::rdna2_fe_head_ms(dev.raw()) };
+    // SAFETY: as above.
+    let mut head = unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) };
+    let mut head_since = 0u32;
+    loop {
+        if !pending() {
+            return Settled::Landed;
+        }
+        // SAFETY: plain read of the engine's fence.
+        let h = unsafe { sys::rdna2_fe_sdma_stuck(dev.raw()) };
+        if h != head {
+            head = h;
+            head_since = w.total_ms;
+        }
+        if w.stall_ms >= sys::RDNA2_FE_STALL_MS as u32 && ours(h) {
+            return Settled::Stuck;
+        }
+        // SAFETY: as above.
+        if !unsafe { sys::rdna2_fe_wait_tick(dev.raw(), &mut w) } {
+            let aged = w.total_ms - head_since >= head_ms;
+            return Settled::Capped(aged.then_some(head));
+        }
+    }
+}
+
+/// The settle cap passed with the engine on submission `head`: reset it charged to
+/// the queue whose work that is, if it is a live one (a closing queue's own settle
+/// charges itself). Its work and everyone's on the engine is dropped. false: no
+/// live queue owns `head` (the caller's stop resets, uncharged).
+pub fn charge_ring_head(dev: Dev, head: u32) -> bool {
+    let list = sx_xlock(&dev.fe().queues);
+    for p in list.iter().flatten() {
+        // SAFETY: registered queues are live until they take themselves out, under this lock.
+        let q = unsafe { p.as_ref() };
+        if !q.copy {
+            continue;
+        }
+        let mut st = sx_xlock(&q.state);
+        let owns = (0..st.len).any(|i| st.ring[(st.head + i) % MAX_PENDING].as_ref().is_some_and(|p| p.seq == head));
+        if owns {
+            // SAFETY: our live copy queue; stop does not wait.
+            unsafe { sys::rdna2_fe_cq_stop(q.dev.raw(), st.hw.as_ptr(), true) };
+            st.retire(q.dev, &q.vm);
+            if st.len != 0 && !st.lost {
+                st.lose(q.dev, &q.vm, "its work held the copy engine past the settle cap");
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Stop every copy queue of `vm` (teardown of a binding whose copies did not land:
+/// the caller has settled). No wait: work still on the engine is dropped by a reset,
+/// charged to this VM's app only if `charge`; what did not land fails, and the queue
+/// is lost. Then no copy of this VM reads or writes the binding when its PTEs go.
+pub fn stop_copy_queues(vm: &Vm, charge: bool) {
+    let list = sx_xlock(&vm.dev().fe().queues);
+    for p in list.iter().flatten() {
+        // SAFETY: registered queues are live until they take themselves out, under this lock.
+        let q = unsafe { p.as_ref() };
+        if !q.copy || !core::ptr::eq(q.vm.as_ptr(), core::ptr::from_ref(vm)) {
+            continue;
+        }
+        let mut st = sx_xlock(&q.state);
+        // SAFETY: our live copy queue (stop does not wait, and is idempotent).
+        unsafe { sys::rdna2_fe_cq_stop(q.dev.raw(), st.hw.as_ptr(), charge) };
+        st.retire(q.dev, &q.vm);
+        if st.len != 0 && !st.lost {
+            st.lose(q.dev, &q.vm, "a binding its work used was closed");
+        }
     }
 }

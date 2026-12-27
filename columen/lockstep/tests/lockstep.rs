@@ -3968,6 +3968,9 @@ impl columen_kernel::call::Enters for Hw {
     fn time(&self) -> u64 {
         self.now
     }
+    fn counter_stands(&mut self) -> bool {
+        true
+    }
     fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
         self.under.as_mut()?.machines[self.entering].registers_mut()
     }
