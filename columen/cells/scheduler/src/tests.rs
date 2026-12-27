@@ -466,6 +466,25 @@ fn a_context_is_free_only_when_the_kernel_says_so() {
         .bound = 6;
     assert_eq!(b.say(one, END, &[1]), (DONE, vec![1]));
     assert_eq!(b.say(one, END, &[1]), (DONE, vec![0]));
+
+    // One that never comes back: no call goes on for ever, each says
+    // that something is left, and what it had is never free.
+    assert_eq!(b.deadline(one, 2, 200, 1000, 0), DONE);
+    let context = b.contexts[1];
+    b.gate
+        .objects
+        .borrow_mut()
+        .get_mut(&context)
+        .unwrap()
+        .time
+        .bound = u32::MAX;
+    b.now.set(b.now.get() + 1000);
+    for _ in 0..100 {
+        assert_eq!(b.say(one, END, &[2]), (DONE, vec![1]));
+        b.now.set(b.now.get() + 1000);
+    }
+    assert_eq!(b.parts(one, 0), [20, 54]);
+    assert_eq!(b.deadline(one, 2, 200, 1000, 0), REFUSED);
 }
 
 /// Each method the scheduler calls fails once, for good or for now.

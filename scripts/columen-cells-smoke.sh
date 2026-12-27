@@ -35,12 +35,12 @@ memory-started memory-has-room memory-state no-more-than-there-is account-opened
 pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
 account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
-loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go
+loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
 frame-unmap frame-seal sealed-is-not-written table-unmap
-no-table-no-map map-with-tables copy-owner mint move copy signal wait
+no-table-no-map map-with-tables copy-owner mint no-second-badge move copy signal wait
 wait-is-over a-copy-owns-nothing revoke revoked delete deleted
 send-to-nobody reply-holds-nobody thread-space thread-root
 thread-listens thread-reserve thread-registers thread-registers-read

@@ -183,7 +183,11 @@ and Moderamen's modes. They set the same words later.
 answer; there is no program yet. What was decided on the way:
 
 - **The badge says it all.** Bits 0 to 2 are the classes an asker may ask for, bits 8 to 15 how many
-  times it has at most, bits 16 to 23 its most parts of any one core, the upper half its number. So
+  times it has at most, bits 16 to 23 its most parts of any one core, the upper half its number. This
+  rests on two things the kernel does. It refuses a second badge on a capability that has one
+  (`NotBadgeable`, `core/src/kernel.rs`; tried on a boot as `no-second-badge`), so an asker cannot raise its
+  own numbers. And a copy keeps the badge, so whoever is given a copy of an asker's way shares that
+  asker's books and its most. So
   the scheduler keeps no list of askers, and whoever hands out the way decides. Two badges are two
   askers, also with the same number.
 - **What was given back is not free at once.** The kernel fills a budget whenever its words change.
@@ -197,7 +201,11 @@ answer; there is no program yet. What was decided on the way:
   time can only be ended.
 - **`End`** takes the time out first, so that a thread on it stops at once, then every copy, then the
   context from whatever thread still has it: bound, lent or as a reserve. Without the last, the next
-  one to get the context could not bind it. Only then is it nobody's.
+  one to get the context could not bind it. Only then is it nobody's. A holder cannot stop this by
+  lending the context to a server that never answers: the kernel ends the first lender's call
+  (`Cancelled`) and the context is back within the same `Unbind` (`recall`, `core/src/lend.rs`; the
+  loader's boot check does this 16 times). Were the kernel ever to say otherwise, each `End` would
+  still be bounded and answer that something is left, and the parts would stay taken in `State`.
 - **Bounds for every word:** a least budget, a longest period for deadlines and a longest slice for each
   other class, given at the start. Without a longest period, 75 of 100 parts could be seven seconds in ten.
 - **The reserves of servers** are a number for each core that the scheduler is given at its start. The
@@ -209,7 +217,7 @@ answer; there is no program yet. What was decided on the way:
 - An asker learns from `State` and `Limit` how much of a core others have. That is accepted: whoever
   shares a core can measure it.
 
-Tests: eleven. The random one makes 36,000 calls with a clock that moves, traps that fail and revokes that are
+Tests: eleven, on a host. The random one makes 36,000 calls with a clock that moves, traps that fail and revokes that are
 cut short, and counts from what the kernel was told, not from the books, what is out and was within
 its last period: never more than the core's or the asker's most, and never more than the books say. 39
 planted faults, all found, and the unchanged copy passes; one of them (a context that is still bound) was

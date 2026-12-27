@@ -93,10 +93,11 @@ knows what to end, also when it did not hear the answer to `Begin`.
   loader runs on the caller's time.
 - **The caller's time can end in the middle, or be taken away.** `Unbind` on a
   `SchedContext` that is lent takes it back at once, so any asker can do this whenever it
-  likes. The loader then goes on, on its reserve, to the end of the call, and its answer goes
-  to nobody. So the reserve is sized for one step of 256 KiB, every call to the memory
-  manager has a deadline, and every place where a call can end leaves a cell that `End` takes
-  away.
+  likes. The loader then goes on, on its reserve, to the end of the call or to its next call to
+  the memory manager, and its answer goes to nobody. That call is refused (`NotConfigured`): a
+  reserve is never lent, and the memory manager has no time while it waits (kernel spec §6.2b). So
+  the reserve is sized for one step of 256 KiB, and every place where a call can end, or fail, leaves
+  a cell that `End` takes away, on the time of whoever asks for that.
 - **An error ends the cell.** After any answer but `Done` and `Refused` the only thing left to
   ask is `End`, so no half cell can be gone on with. That holds for `Begin` too.
 - **`Refused` means that nothing changed.** It is the one answer for everything that is not the
@@ -275,6 +276,12 @@ hashes. A window at another free address is no fault, and passes.
   supervisor's job, when there is one.
 - *Time taken back in the middle of a call* (L2) is what the kernel does (`unbind_sched`, kernel
   spec §6.2): the loader goes on on its reserve, to the end of the step.
+  **Checked on a boot** (`time-taken-in-the-middle`): a cell begins, fills and ends another through
+  the loader over and over, and the root task takes its time away at ever other moments, asks the
+  loader something itself, and gives the time back. It ends when 16 calls were cut short: each ended
+  with `Cancelled`, the loader answered the root task every time, and at the end every row and every
+  chunk is back. This showed that a step which needs the memory manager cannot finish on the reserve,
+  which §4 had wrong; the cell can then only be ended, and is.
 
 **Its reserve is measured, in the software machine only.** A program of 1 MiB was started, and the
 longest `Step` took 17.4, 18.2 and 18.4 million counts in three boots (18 ms). That is more than the memory manager's

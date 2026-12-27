@@ -16,7 +16,8 @@ use columen_abi::{
     Access, Error as Status, Fault, Method, ObjectType, Rights, SlotAddr, Transfer, Trap, FOREVER,
     NO_WAIT,
 };
-use columen_loader::client::{New, No as NoCell, PART};
+use columen_loader::calls::{BEGIN, END, FILE};
+use columen_loader::client::{Asker, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
@@ -1106,6 +1107,9 @@ fn loading<G: Gate>(
     }
     said.check("loaded-cells-come-and-go", fine == 300 && none(&k));
 
+    let cut = cut_short(root, &loader, soon, none);
+    said.done("time-taken-in-the-middle", cut);
+
     // It stops, and what it started runs on, until the root task ends
     // that by its own way to the memory manager.
     let account = bench.start(root, false, soon).map_err(not)?;
@@ -1132,6 +1136,94 @@ fn loading<G: Gate>(
     }
     root.slots.give_back(time.index());
     Ok(())
+}
+
+/// A cell calls the loader over and over, and its time is taken away
+/// again and again, wherever the loader is just then: that goes on
+/// with its reserve, hears others, and has nothing left over in the
+/// end. An error says what was not so.
+fn cut_short<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    loader: &Loader,
+    soon: impl Fn() -> u64,
+    none: impl Fn(&Kernel<'_, Noted<G>>) -> bool,
+) -> Result<(), Error> {
+    const CELL: u64 = 7;
+    const WAY: u32 = 2;
+    /// Its number as an asker of the loader's.
+    const OTHER: u64 = 77;
+    /// What the probe calls the loader for, over and over.
+    const PESTER: u64 = 2;
+    /// How often its time is taken at most.
+    const TURNS: u64 = 400;
+    let k = root.k;
+    let ask = Rights::WRITE.union(Rights::GRANT);
+    root.make_cell(CELL, 20, 3, |root, new| {
+        let way = root.grants.give(&k, CELL, loader.endpoint, ask)?;
+        new.cnode.mint(&k, way.slot(), WAY, ask, OTHER)?;
+        let plan = Plan {
+            number: CELL,
+            image: &PROBE,
+            memory_bits: 20,
+            stack_bits: 14,
+            slot_bits: 3,
+            time: Time::Own(1 << 24, 1 << 25),
+            given: &[(Given::Service, WAY, PESTER)],
+        };
+        root.fill(new, &plan)
+    })?;
+    let cell = *root.cell(CELL).ok_or(Error::NoSlot)?;
+    let clock = root.clock;
+    let mut said = None;
+    for n in 0..TURNS {
+        // Never the same moment, and now and then long enough for a
+        // cell to be begun and ended.
+        let more = n.saturating_mul(17_300_000).checked_rem(60_000_000);
+        let wait = more.unwrap_or(0).saturating_add(1_000_000);
+        let at = clock.and_then(|c| c.after(counter(), wait));
+        match root.next(None, at.unwrap_or(FOREVER)) {
+            Ok(Event::Called(m)) if m.badge == CELL && m.label == 3 => {
+                said = Some(m.first);
+                break;
+            }
+            Err(Error::Kernel(Status::TimedOut)) => {}
+            Ok(_) => return Err(Error::BadAnswer(n)),
+            Err(e) => return Err(e),
+        }
+        cell.sched.unbind(&k)?;
+        // It is without any time, and the loader is there for others.
+        loader.asker.state(&k, soon()).map_err(not)?;
+        cell.thread.bind_sched(&k, cell.sched)?;
+    }
+    root.take_down(CELL)?;
+    let (_, slot) = root.slots.take().ok_or(Error::NoSlot)?;
+    let index = slot.index();
+    root.own
+        .root
+        .mint(&k, loader.endpoint.slot(), index, ask, OTHER)?;
+    let ended = Asker(Cap::at(slot)).end(&k, 1, &soon);
+    root.own.root.delete(&k, index)?;
+    root.slots.give_back(index);
+    let [done, cut, odd, labels, ..] = said.unwrap_or([0; 6]);
+    Line::new()
+        .text("root cut short")
+        .hex(cut)
+        .text(" of")
+        .hex(done.saturating_add(cut))
+        .text(" and odd")
+        .hex(odd)
+        .text(" done")
+        .hex(labels)
+        .say(k.gate);
+    // It was not there any more, or is not now.
+    let ended = matches!(ended, Ok(()) | Err(NoCell::Refused));
+    // To begin, to send a part and to end were each done.
+    const ALL: u64 = 1 << BEGIN | 1 << FILE | 1 << END;
+    if cut == 16 && odd == 0 && done > cut && labels == ALL && ended && none(&k) {
+        Ok(())
+    } else {
+        Err(Error::BadAnswer(cut << 8 | odd))
+    }
 }
 
 /// Where the first program header has its flags, and all of them.
@@ -1188,6 +1280,9 @@ fn tour<G: Gate>(
         bench.copy_owner(&k, bell.slot(), owner, Rights::ALL),
     );
     said.done("mint", bench.mint(&k, owner_at, badged, Rights::WRITE, 5));
+    let (_, again_at) = spare(&mut slots)?;
+    let again = bench.mint(&k, badged_at, again_at.index(), Rights::WRITE, 6);
+    said.check("no-second-badge", refused(&again, Status::NotBadgeable));
     said.done("move", bench.move_in(&k, badged_at, moved));
     said.done("copy", bench.copy(&k, bell.slot(), plain, Rights::ALL));
     let through: Cap<Notification> = Cap::at(moved_at);

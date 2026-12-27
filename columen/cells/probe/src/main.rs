@@ -68,6 +68,9 @@ mod program {
         let Some((parent, number)) = started.record.given(Given::Parent) else {
             stop()
         };
+        if let Some((loader, PESTER)) = started.record.given(Given::Service) {
+            pester(&k, Cap::at(parent), Cap::at(loader));
+        }
         if let Some((own, _)) = started.record.given(Given::Account) {
             pages(&k, Cap::at(parent), Account(Cap::at(own)));
         }
@@ -113,6 +116,72 @@ mod program {
             }
         }
         full
+    }
+
+    /// The number of a service that is the loader, to be asked again
+    /// and again.
+    const PESTER: u64 = 2;
+    /// After so many calls that were cut short it says how it went.
+    const CUT: u64 = 16;
+
+    /// Begin a cell with the loader, send a file that is none, and end
+    /// it, over and over, while whoever started this one takes its
+    /// time away. A call that this one's time was lent for at that
+    /// moment ends with `Cancelled`: those are counted, and those that
+    /// were answered, and any others; and which labels were done.
+    ///
+    /// (The labels are the loader's, `columen_loader::calls`: that
+    /// crate is built with this program's file in its list.)
+    fn pester<G: Gate>(k: &Kernel<'_, G>, parent: Cap<Endpoint>, loader: Cap<Endpoint>) -> ! {
+        const BEGIN: u16 = 1;
+        const FILE: u16 = 2;
+        const END: u16 = 6;
+        const FAILED: u16 = 4;
+        const WORDS: usize = 200;
+        const PARTS: u64 = 8;
+        const BYTES: u64 = 1600;
+        let (mut done, mut cut, mut odd) = (0u64, 0u64, 0u64);
+        // A bit for each label that was done once.
+        let mut labels = 0u64;
+        let mut ask = |label: u16, words: &[u64]| {
+            let caps = &[];
+            let say = Message { label, words, caps };
+            let answer = ipc::call(k, loader, &say, FOREVER);
+            match answer {
+                Ok(a) if a.label != FAILED => {
+                    done = done.saturating_add(1);
+                    if a.label == 0 {
+                        labels |= 1u64.checked_shl(label.into()).unwrap_or(0);
+                    }
+                }
+                Err(columen_rt::Error::Kernel(Error::Cancelled)) => cut = cut.saturating_add(1),
+                _ => odd = odd.saturating_add(1),
+            }
+            if cut == CUT || odd > CUT {
+                let say = Message {
+                    label: 3,
+                    words: &[done, cut, odd, labels],
+                    caps: &[],
+                };
+                let _ = ipc::call(k, parent, &say, FOREVER);
+                stop()
+            }
+            answer.map_or(1, |a| a.first[0])
+        };
+        loop {
+            ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0]);
+            for n in 0..PARTS {
+                let mut part = [n; WORDS + 2];
+                part[0] = 1;
+                part[1] = n.saturating_mul(BYTES);
+                ask(FILE, &part);
+            }
+            for _ in 0..1000 {
+                if ask(END, &[1]) == 0 {
+                    break;
+                }
+            }
+        }
     }
 
     /// Get pages, write them, say so, and touch them once more after
