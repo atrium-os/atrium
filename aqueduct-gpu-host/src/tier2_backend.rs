@@ -2262,6 +2262,7 @@ impl Tier2Backend {
                 let mut mips_v: Vec<atrium_spv_runtime::TexDesc> =
                     Vec::with_capacity(1 + mips.len());
                 mips_v.push(atrium_spv_runtime::TexDesc {
+                    implicit_lod: 0.0,
                     data: *data,
                     width: *w, height: *h,
                     stride_bytes: *w * bpp,
@@ -2271,6 +2272,7 @@ impl Tier2Backend {
                 });
                 for (mptr, mw, mh) in mips {
                     mips_v.push(atrium_spv_runtime::TexDesc {
+                        implicit_lod: 0.0,
                         data: *mptr,
                         width: *mw, height: *mh,
                         stride_bytes: *mw * bpp,
@@ -2283,6 +2285,7 @@ impl Tier2Backend {
                 let mips_ptr = if mip_count > 1 { mips_v.as_ptr() }
                                else { std::ptr::null() };
                 td.push(atrium_spv_runtime::TexDesc {
+                    implicit_lod: 0.0,
                     data: *data,
                     width: *w, height: *h,
                     stride_bytes: *w * bpp,

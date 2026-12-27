@@ -58,6 +58,7 @@ pub mod cfg;
 pub mod constants;
 pub mod error;
 pub mod functions;
+mod buffer_block;
 pub mod inline;
 pub mod interface;
 pub mod offsets;
@@ -180,9 +181,12 @@ pub fn translate_with_options(
     rspirv::binary::parse_bytes(spirv, &mut loader)
         .map_err(|e| FrontendError::ParseFailed(format!("{e:?}")))?;
     let mut rspirv_module = loader.into_module();
-    // Calls are inlined at the SPIR-V level, then the module is assembled
-    // and translated again so source offsets match the binary translated.
-    if inline::inline_calls(&mut rspirv_module)? {
+    // Calls are inlined and old-style storage buffers rewritten at the SPIR-V
+    // level, then the module is assembled and translated again so source
+    // offsets match the binary translated.
+    if inline::inline_calls(&mut rspirv_module)?
+        || buffer_block::rewrite_buffer_blocks(&mut rspirv_module)?
+    {
         use rspirv::binary::Assemble;
         let words = rspirv_module.assemble();
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

@@ -1451,3 +1451,117 @@ fn rasterizer_r4v2_fully_off_right_side_culled() {
         "fully-right-of-right-plane triangle painted pixels -- \
          R.4 v2 side-plane clip should have culled it");
 }
+
+/// `out = texture(tex, uv, bias)`, uv the varying at location 0.
+fn build_biased_sample_fs(bias: f32) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat, ImageOperands, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let v2 = b.type_vector(f32_t, 2);
+    let v4 = b.type_vector(f32_t, 4);
+    let main_t = b.type_function(void, []);
+    let image = b.type_image(f32_t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let sampled = b.type_sampled_image(image);
+    let p_tex = b.type_pointer(None, StorageClass::UniformConstant, sampled);
+    let p_in = b.type_pointer(None, StorageClass::Input, v2);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let tex = b.variable(p_tex, None, StorageClass::UniformConstant, None);
+    b.decorate(tex, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(tex, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let uv = b.variable(p_in, None, StorageClass::Input, None);
+    let out = b.variable(p_out, None, StorageClass::Output, None);
+    for v in [uv, out] {
+        b.decorate(v, Decoration::Location, [Operand::LiteralBit32(0)]);
+    }
+    let bias = b.constant_bit32(f32_t, bias.to_bits());
+    let main = b.begin_function(void, None, FunctionControl::NONE, main_t).unwrap();
+    b.begin_block(None).unwrap();
+    let s = b.load(sampled, None, tex, None, []).unwrap();
+    let at = b.load(v2, None, uv, None, []).unwrap();
+    let c = b.image_sample_implicit_lod(v4, None, s, at, Some(ImageOperands::BIAS),
+        [Operand::IdRef(bias)]).unwrap();
+    b.store(out, c, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", [uv, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
+    b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A bias moves the level worked out from the coordinate's derivatives, up or
+/// down: at two texels a pixel (level 1), -1 reads level 0 and +1 level 2.
+#[test]
+fn rasterizer_bias_is_added_to_the_implicit_level() {
+    use atrium_spv_runtime as rt;
+    let sides = [32u32, 16, 8, 4];
+    let colours = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let texels: Vec<Vec<u8>> = sides.iter().zip(colours)
+        .map(|(&n, c)| c.repeat((n * n) as usize)).collect();
+    let desc = |k: usize, mips: &[rt::TexDesc]| rt::TexDesc {
+        implicit_lod: 0.0,
+        data: texels[k].as_ptr(),
+        width: sides[k], height: sides[k], stride_bytes: sides[k] * 4,
+        format: rt::TexFormat::Rgba8Unorm as u32,
+        mip_count: mips.len() as u32,
+        mip_descs: if mips.is_empty() { std::ptr::null() } else { mips.as_ptr() },
+        depth: 1, slice_bytes: 0,
+    };
+    let mips: Vec<rt::TexDesc> = (0..4).map(|k| desc(k, &[])).collect();
+    let tex = desc(0, &mips);
+    let samp = rt::SamplerDesc {
+        mip_linear: 0,
+        mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
+        compare_enable: 0, compare_op: 0,
+        min_lod: 0.0, max_lod: 1000.0,
+    };
+    let mut uniforms = rt::descriptor_table_buffer(1);
+    // SAFETY: the helpers are statics; `tex`, `mips`, `texels` and `samp`
+    // outlive every draw below.
+    unsafe {
+        rt::write_helper_pointers(&mut uniforms,
+            rt::atrium_tex_sample_2d, rt::atrium_tex_fetch_2d, rt::atrium_tex_sample_2d_lod,
+            rt::atrium_tex_sample_2d_array, rt::atrium_tex_sample_cube, rt::atrium_tex_gather_2d,
+            rt::atrium_tex_sample_2d_array_lod, rt::atrium_tex_sample_cube_lod,
+            rt::atrium_tex_sample_2d_dref, rt::atrium_deriv);
+        rt::write_descriptor_slot(&mut uniforms, 0, &tex, &samp);
+    }
+
+    let cache_dir = TempDir::new().unwrap();
+    let registry = Tier2Registry::new(LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: locate_compile_binary(),
+    });
+    let vs = registry.register(&build_passthrough_vs()).unwrap();
+    let corners = [[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]].map(pack_vec3);
+    let uvs = [[0.0f32, 0.0], [2.0, 0.0], [0.0, 2.0]]
+        .map(|p| p.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    // Level 1 without a bias; the sum is clamped to the levels there are.
+    for (bias, level) in [(0.0, 1), (-1.0, 0), (1.0, 2), (-5.0, 0), (5.0, 3)] {
+        let fs = registry.register(&build_biased_sample_fs(bias)).unwrap();
+        let draw = DrawTriangle {
+            vertex_attrs: [&corners[0], &corners[1], &corners[2]],
+            varyings_per_vertex: [&uvs[0], &uvs[1], &uvs[2]],
+            varying_f32_count: 2,
+            uniforms: &uniforms,
+            compute_implicit_lod: true,
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; 16 * 16 * 4];
+        registry.fill_image_triangle(vs, fs, &draw, 16, 16, &mut pixels, None, None, &mut [])
+            .expect("draw");
+        for (x, y) in [(4, 4), (8, 8), (12, 3)] {
+            let at = (y * 16 + x) * 4;
+            assert_eq!(pixels[at..at + 4], colours[level], "bias {bias} at ({x}, {y})");
+        }
+    }
+}

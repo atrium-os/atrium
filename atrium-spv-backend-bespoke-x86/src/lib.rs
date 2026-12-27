@@ -219,6 +219,10 @@ fn exported_symbol_name(func: &Function) -> String {
 /// Lower one function. Returns its machine code and the PC-map entries
 /// `(body offset, SPIR-V offset)`.
 fn emit_function(func: &Function) -> Result<(Vec<u8>, Vec<(u32, u32)>), BackendError> {
+    if func.sample_mask_output.is_some() {
+        // There is no argument for it: the store would land in colour output 0.
+        return Err(BackendError::Unsupported("gl_SampleMask output".into()));
+    }
     let mut vc = vcode::lower(func)?;
     vcode::thread_jumps(&mut vc);
     vcode::fold_immediates(&mut vc);
@@ -282,6 +286,7 @@ mod tests {
             atrium_spv_runtime::IMG_TABLE_BARRIER_OFFSET
         );
         assert_eq!(crate::vcode::IMG_TABLE_DESC_BASE as usize, atrium_spv_runtime::IMG_TABLE_DESC_BASE);
+        assert_eq!(crate::vcode::TEX_DESC_IMPLICIT_LOD as usize, atrium_spv_runtime::TEX_DESC_IMPLICIT_LOD_OFFSET);
         assert_eq!(crate::vcode::SSBO_DESC_BYTES as usize, atrium_spv_runtime::SSBO_DESC_BYTES);
         assert_eq!(crate::vcode::SSBO_SINK_OFFSET, atrium_spv_runtime::SSBO_SINK_OFFSET);
         assert_eq!(
