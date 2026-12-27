@@ -65,6 +65,12 @@ impl Grants {
         })
     }
 
+    /// Where the capability of this row is.
+    #[must_use]
+    pub fn at(&self, row: &Row) -> Option<SlotAddr> {
+        SlotAddr::within(self.cnode.slot().index(), row.slot)
+    }
+
     /// What a cell was given and has not been taken back.
     pub fn of(&self, cell: u64) -> impl Iterator<Item = Row> + '_ {
         self.rows

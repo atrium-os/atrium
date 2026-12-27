@@ -12,6 +12,12 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "columen-stand-in"
+path = "src/stand_in.rs"
+test = false
+bench = false
+
 # As the runtime's.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -11,6 +11,8 @@ fn main() {}
 mod program {
     use columen_root_task::Root;
     use columen_rt::arch::x86_64::stop;
+    #[cfg(not(feature = "test-kernel"))]
+    use columen_rt::arch::x86_64::stop_saying;
     use columen_rt::root_entry;
     use columen_rt::start::Boot;
 
@@ -26,13 +28,17 @@ mod program {
     #[cfg(not(feature = "test-kernel"))]
     fn main(boot: Boot) -> ! {
         let gate = boot.gate();
+        // Which step ended, and by what error, is in the registers the
+        // kernel writes down.
         // SAFETY: this is the gate of this boot information.
-        if let Ok(mut root) = unsafe { Root::begin(boot, &gate) } {
-            if root.start_memory_manager().is_ok() {
-                root.serve();
-            }
+        let mut root = match unsafe { Root::begin(boot, &gate) } {
+            Ok(root) => root,
+            Err(e) => stop_saying(1, e.word()),
+        };
+        if let Err(e) = root.start_memory_manager() {
+            stop_saying(2, e.word())
         }
-        stop()
+        stop_saying(3, root.serve().word())
     }
 
     #[cfg(feature = "test-kernel")]

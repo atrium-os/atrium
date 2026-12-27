@@ -5,15 +5,16 @@
 //! Everything it is made of comes out of one grant of memory, so that
 //! taking the cell down is taking its grants back.
 
+use crate::grants::Grants;
 use crate::{Cell, Root};
 use columen_abi::{Access, Error as Status, Rights, SlotAddr, PAGE_SIZE};
 use columen_place::{place, Image, Into, Segment};
-use columen_rt::cap::{CNode, Cap, Frame, Kernel, Sched, Thread};
+use columen_rt::cap::{CNode, Cap, ExecGrant, Frame, Kernel, Sched, Thread};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
 use columen_rt::record::{self, Entry, Given, Places, MOST_GIVEN};
 use columen_rt::slots::Slots;
 use columen_rt::start::Begin;
-use columen_rt::window::Window;
+use columen_rt::window::{Fill, Window};
 use columen_rt::{again, ipc, Error, Gate};
 
 /// Where a cell's first thread's stack is: above every program
@@ -167,7 +168,32 @@ impl Making {
         root: &mut Root<'_, G>,
         plan: &Plan<'_>,
     ) -> Result<Ready, Error> {
-        let k = root.k;
+        // SAFETY: the gate and the address space are those
+        // `Root::begin` was given, the real ones by its contract, and
+        // nothing else is ever mapped or used at `WINDOW_AT`.
+        let window = unsafe {
+            Window::over(
+                root.k,
+                crate::WINDOW_AT,
+                &mut root.space,
+                &root.memory,
+                &mut root.slots,
+            )
+        };
+        let mut window = window.ok_or(Error::Kernel(Status::BadArgument))?;
+        self.images(&root.k, root.own.exec, &mut root.grants, &mut window, plan)?;
+        self.beside(root, plan)
+    }
+
+    /// The program and the start record.
+    pub(crate) fn images<G: Gate, W: Fill>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        exec: Cap<ExecGrant>,
+        grants: &mut Grants,
+        window: &mut W,
+        plan: &Plan<'_>,
+    ) -> Result<(), Error> {
         let bad = Error::Kernel(Status::BadArgument);
         let stack = 1u64.checked_shl(u32::from(plan.stack_bits)).ok_or(bad)?;
         let stack_end = STACK.checked_add(stack).ok_or(bad)?;
@@ -197,30 +223,31 @@ impl Making {
                 access: Access::Read,
             }],
         };
-        // SAFETY: the gate and the address space are those
-        // `Root::begin` was given, the real ones by its contract, and
-        // nothing else is ever mapped or used at `WINDOW_AT`.
-        let window = unsafe {
-            Window::over(
-                k,
-                crate::WINDOW_AT,
-                &mut root.space,
-                &root.memory,
-                &mut root.slots,
-            )
-        };
-        let mut window = window.ok_or(bad)?;
         let mut into = Into {
             memory: &self.memory,
             slots: &mut self.slots,
             space: &mut self.space,
         };
-        let (exec, number, grants) = (root.own.exec, self.number, &mut root.grants);
+        let number = self.number;
         for image in [plan.image, &record] {
-            place(&k, image, &mut into, &mut window, |frame| {
-                grants.give_ticket(&k, number, exec, frame)
+            place(k, image, &mut into, window, |frame| {
+                grants.give_ticket(k, number, exec, frame)
             })?;
         }
+        Ok(())
+    }
+
+    /// What is beside the program: its trap page, stack and message
+    /// buffer.
+    pub(crate) fn beside<G: Gate>(
+        &mut self,
+        root: &mut Root<'_, G>,
+        plan: &Plan<'_>,
+    ) -> Result<Ready, Error> {
+        let k = root.k;
+        let bad = Error::Kernel(Status::BadArgument);
+        let stack = 1u64.checked_shl(u32::from(plan.stack_bits)).ok_or(bad)?;
+        let stack_end = STACK.checked_add(stack).ok_or(bad)?;
         self.trap_page(root, TRAP_PAGE)?;
         self.frame(&k, plan.stack_bits, STACK)?;
         let buffer = self.frame(&k, 12, BUFFER)?;
@@ -325,8 +352,10 @@ impl<G: Gate> Root<'_, G> {
                 .grants
                 .give_memory(&k, number, &self.memory, memory_bits)?;
             let memory = Untypeds::of(block, memory_bits);
-            memory.make_at::<CNode, G>(&k, parts_at, PARTS_BITS)?;
+            // Its own first: it can be by far the largest thing it has,
+            // and behind anything else would leave a gap of its size.
             let cnode = memory.make_at(&k, own_at, slot_bits)?;
+            memory.make_at::<CNode, G>(&k, parts_at, PARTS_BITS)?;
             let mut slots = Slots::of_cnode(parts, PARTS_BITS).ok_or(Error::NoSlot)?;
             let mut new = Making {
                 number,

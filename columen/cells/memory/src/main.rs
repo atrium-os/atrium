@@ -63,6 +63,10 @@ mod program {
             words: &[u64::from(manager.state().all), beyond],
             caps: &[],
         };
+        // Its one call to the root task, which from then on is its
+        // client: were each to wait for the other, neither would go
+        // on. The way stays, because its faults go there; the manager
+        // itself is not told of it.
         ipc::call(&k, Cap::at(parent), &ready, FOREVER).ok()?;
         manager.serve(&nobody);
         None

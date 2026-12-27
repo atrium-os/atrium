@@ -542,6 +542,12 @@ impl Gate for Small {
             return;
         }
         assert_eq!(r.trap, Trap::Call.raw());
+        // The manager calls nobody: whoever it waited for could wait
+        // for it.
+        if let Ok(to) = self.resolve(r.capability).and_then(|at| self.cap(at)) {
+            let kind = self.objects.borrow()[&to.object].kind;
+            assert_ne!(kind, ObjectType::Endpoint, "it calls somebody");
+        }
         let method = Method::from_raw(MessageInfo::from_raw(r.info).unwrap().label()).unwrap();
         if method == Method::ReplyMeeting {
             let gone = match self.caller_leaves.get() {

@@ -5,8 +5,8 @@
 //! Only a test image's kernel can say what it finds, so this is only
 //! in a build for one.
 
-use crate::grants::remove;
-use crate::memory::Memory;
+use crate::grants::{remove, What};
+use crate::memory::{Memory, MANAGER};
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
@@ -517,6 +517,7 @@ fn memory<G: Gate>(
     let Some(it) = said.done("memory-started", started) else {
         return Ok(());
     };
+    said.check("memory-has-room", room(root));
     let clock = root.clock;
     let soon = || {
         clock
@@ -665,6 +666,38 @@ fn memory<G: Gate>(
     root.slots.give_back(way_slot);
     root.slots.give_back(chunk_slot);
     Ok(())
+}
+
+/// How much of the memory the memory manager's cell is made from is
+/// left: it is all taken here, piece by piece, and each piece let go
+/// at once, which gives none of it back.
+fn room<G: Gate>(root: &mut Root<'_, Noted<G>>) -> bool {
+    let k = root.k;
+    let memory = root.grants.of(MANAGER).find_map(|row| match row.what {
+        What::Memory(bits) => Some((root.grants.at(&row)?, bits)),
+        _ => None,
+    });
+    let (Some((block, bits)), Some((index, slot))) = (memory, root.slots.take()) else {
+        return false;
+    };
+    let mut left = 0u64;
+    for piece in (12..bits).rev() {
+        let block = Untypeds::of(Cap::at(block), bits);
+        while block.make_at::<Untyped, _>(&k, slot, piece).is_ok() {
+            left = left.saturating_add(1u64.checked_shl(u32::from(piece)).unwrap_or(0));
+            if root.own.root.delete(&k, index).is_err() {
+                return false;
+            }
+        }
+    }
+    root.slots.give_back(index);
+    Line::new()
+        .text("root memory room")
+        .hex(left)
+        .text(" of")
+        .hex(1u64.checked_shl(u32::from(bits)).unwrap_or(0))
+        .say(k.gate);
+    left != 0
 }
 
 /// What is no call of the caller's: whether each is refused, and the

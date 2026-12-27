@@ -128,6 +128,24 @@ impl Error {
             _ => None,
         }
     }
+
+    /// The error as a word, for a place that takes no more: the
+    /// kernel's as they are, below 2^32, and above them which of the
+    /// runtime's it is, with the low half of what it carries.
+    #[must_use]
+    pub fn word(self) -> u64 {
+        let (which, with) = match self {
+            Error::Kernel(e) => (0u64, u64::from(e.raw())),
+            Error::Unknown(n) => (1, n),
+            Error::Layout(method) => (2, u64::from(method.raw())),
+            Error::TooLong => (3, 0),
+            Error::NoBuffer => (4, 0),
+            Error::Spent(e) => (5, u64::from(e.raw())),
+            Error::NoSlot => (6, 0),
+            Error::BadAnswer(n) => (7, n),
+        };
+        which << 32 | with & 0xffff_ffff
+    }
 }
 
 /// What a status word says: nothing for success, else why not.

@@ -6,12 +6,16 @@
 //! The program is `src/main.rs`; what it is made of is here, where a
 //! host can test it.
 #![no_std]
+#[cfg(test)]
+extern crate std;
 
 pub mod grants;
 pub mod memory;
 #[cfg(feature = "test-kernel")]
 pub mod second;
 pub mod starting;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "test-kernel")]
 pub mod tour;
 

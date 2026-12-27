@@ -399,44 +399,71 @@ both to be nought. A chunk's slot, plus 96 for everything else, makes 16,287 chu
 most, a little under 32 GiB.
 
 **It has no time but a reserve.** It runs on the time of whoever calls it. Until it is
-ready the reserve is half of a core, afterwards an eighth, for what is left over when a
-caller's time ends in the middle of its request.
+ready the reserve is half of a core, afterwards an eighth. The rule for its size (C-L-3):
+enough for the `Send`s and `Signal`s it accepts, which are none, since it only answers
+calls; and for the end of a request whose caller ran out of time in the middle, a bounded
+number of steps (§4).
 
 **Its first call is to the root task**: ready, with the chunks it has. The root task waits
 five seconds at most and answers. From then on the root task's calls to it have a
 deadline, because the root task is also who hears of its faults. When it stops,
-`Root::serve` ends with an error, and the root task's own end stops the machine.
+`Root::serve` ends with an error, and the root task's own end stops the machine. The
+kernel writes down the registers then, and two of them say which step of the root task
+ended (`rdi`: 1 its beginning, 2 this start, 3 serving) and by which error (`rsi`,
+`Error::word`).
+
+**It never calls the root task again.** Each would wait for the other. It cannot be left
+without the way: its faults are reported through that slot of its own CNode, which the
+kernel follows when a fault comes. So the program makes the one call and does not tell the
+library of the slot, and the model's small kernel refuses any call to an endpoint, in every
+random run.
+
+**Its endpoint** is an owner's copy beneath the root task's own. It has to be an owner's:
+each account's way in is revoked through a copy of it. A revoke reaches what is beneath the
+capability it is made on, so the manager can end every way in that it gave and not the root
+task's, which is made from the original.
 
 **M5, what the root task keeps.** The memory manager's image is about 60 KiB and its
-tables 1.3 MiB. With 30 GiB the cell takes 8 MiB and its own objects 4, which is as much as it may be:
-the start computes both and refuses, before it makes anything, if they are more than three
-quarters of the 16 MiB.
+tables 1.3 MiB. With 30 GiB its cell takes 4 MiB and its own objects 4. The start computes
+both and refuses, before it makes anything, if either is more than a quarter of the 16 MiB.
+A host test makes the cell over a kernel that keeps the books of untyped memory exactly, for
+CNodes of every size and 80 programs, and holds what it took against the estimate. **It
+found a machine that would not have started:** the cell needed 8 MiB then, half of which was
+a gap in front of its CNode, and 8 MiB do not fit behind anything else in a block of 16. The
+CNode is made first now, and there is no gap. The boot says how much is left (380 KiB of
+2 MiB with 768 MiB).
 
 **Its clients** use `columen_memory::client`: `Opener` and `Account`, with every call's
 deadline given by the caller. `Later` is asked again 10,000 times at most, with a yield
 between. `No` says which of the refusals it was, or that the call itself failed.
 
-**Checked on a boot** (18 checks, 94 in all): the chunks are those of the blocks; a limit
+**Checked on a boot** (22 checks, 98 in all): the chunks are those of the blocks; a limit
 beyond them; no pages without an address space; the same chunk nought again after it was
 written and let go; the limit met; letting go twice; an object made in an allowance chunk;
 17 malformed calls from both kinds of caller, and two the kernel refuses; an account nobody
 took; closing ends the way in, the chunk and what was made of it; 300 accounts, more than
 there are rows, leave everything free. Then a cell of its own gets pages and uses them, its
 account is closed while it runs, and its next touch is its own page fault. The same passes
-with 128 MiB, 768 MiB, 6 GiB and 30 GiB.
+with 128 MiB, 768 MiB, 6 GiB and 30 GiB. Three more boots have something else in the memory
+manager's place: one that is ready after four and a half seconds is waited for; with one that
+says nothing, and with one that stops a second after it was ready, the machine stops and says
+which it was.
 
 §6 asks for a thousand accounts. The test on the host has them; the boot has 300, since
 each takes tens of milliseconds in the software machine.
 
-19 planted faults, 7 for the tests on the host and 12 on a boot: all found, and the
+27 planted faults, 11 for the tests on the host and 16 on a boot: all found, and the
 unchanged copies pass. One of them, a block not given, was not found at first. The check
 that counts the chunks from the blocks came from that.
 
 A program with nothing in `.data` had its `.bss` begin in the middle of a page, which the
 build refused. The layout file sets the page now and not the section.
 
-**Not checked:** that the machine stops when the memory manager does (read, not run), and
-any time under KVM.
+**Not checked:** any time under KVM.
+
+**The review of it** (89fc6a2) found nothing Medium. What it asked for is above: the
+reserve's rule, the two sides of the five seconds, the rule that it calls nobody, the
+estimate against exact books, and the stop.
 
 **Later, when something needs it** (Shankar asked about memory speed, 2026-12-27):
 

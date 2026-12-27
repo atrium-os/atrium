@@ -30,8 +30,10 @@ const FIRST: u32 = 5;
 /// five.
 const BLOCKS: usize = MOST_GIVEN - 5;
 
+/// How long it has to be ready, in nanoseconds.
+const READY_WITHIN: u64 = 5_000_000_000;
 /// Its stack.
-const STACK_BITS: u8 = 16;
+pub(crate) const STACK_BITS: u8 = 16;
 /// Its time until it is ready: every other count.
 const START: Time = Time::Reserve(1 << 21, 1 << 22);
 /// Its time from then on, for what nobody lends it any: an eighth.
@@ -54,17 +56,18 @@ pub struct Memory {
 }
 
 /// The bytes a cell with this program and a CNode of `2^slot_bits`
-/// slots needs, with everything it is made of. A frame takes at most
-/// its size again to be at a multiple of it, and there are at most
-/// two sizes for a segment's end; the CNode likewise.
-fn bytes_for(image: &Image<'_>, slot_bits: u8, stack_bits: u8) -> Option<u64> {
-    let mut bytes = 128u64.checked_shl(u32::from(slot_bits))?.checked_mul(2)?;
+/// slots needs, with everything it is made of. The CNode comes first,
+/// at the start of the memory. A frame takes at most its size again to
+/// be at a multiple of it, and there are at most two sizes for a
+/// segment's end.
+pub(crate) fn bytes_for(image: &Image<'_>, slot_bits: u8, stack_bits: u8) -> Option<u64> {
+    let mut bytes = 128u64.checked_shl(u32::from(slot_bits))?;
     bytes = bytes.checked_add(2u64.checked_shl(u32::from(stack_bits))?)?;
     for segment in image.segments {
         bytes = bytes.checked_add(segment.size)?.checked_add(1 << 17)?;
     }
     // Page tables, the thread, its CNode of parts, the record, the
-    // message buffer.
+    // message buffer, and what the kernel keeps of each object.
     bytes.checked_add(1 << 17)
 }
 
@@ -90,10 +93,12 @@ impl<G: Gate> Root<'_, G> {
         let bytes = bytes_for(&MEMORY, needs.slot_bits, STACK_BITS).ok_or(short)?;
         let whole = bytes.checked_next_power_of_two().ok_or(short)?;
         let memory_bits = u8::try_from(whole.trailing_zeros()).map_err(|_| short)?;
-        // A quarter of the smallest it can be stays for the rest of
-        // what the root task starts.
+        // A quarter of the smallest that is kept for each, so that
+        // both lie at a multiple of their size behind what is made
+        // already, and a quarter is left for the rest of what the
+        // root task starts.
         let own = 1u64.checked_shl(u32::from(needs.own_bits)).ok_or(short)?;
-        if whole.saturating_add(own) > 3 << (KEPT_BITS - 2) {
+        if whole.max(own) > 1 << (KEPT_BITS - 2) {
             return Err(short);
         }
 
@@ -150,7 +155,7 @@ impl<G: Gate> Root<'_, G> {
 
         let soon = || {
             let clock = self.clock.as_ref()?;
-            clock.after(counter(), 5_000_000_000)
+            clock.after(counter(), READY_WITHIN)
         };
         let deadline = soon().unwrap_or(FOREVER);
         let gone = Error::Kernel(Status::PeerGone);

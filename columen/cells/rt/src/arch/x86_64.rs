@@ -89,6 +89,16 @@ pub fn stop() -> ! {
     }
 }
 
+/// As [`stop`], with two words of why in the first two registers of a
+/// function's arguments (`rdi`, `rsi`): when nobody hears of the
+/// fault, the kernel writes them down as the machine stops.
+pub fn stop_saying(step: u64, why: u64) -> ! {
+    loop {
+        // SAFETY: as in `stop`; the registers are only loaded.
+        unsafe { asm!("ud2", in("rdi") step, in("rsi") why, options(nomem, nostack)) };
+    }
+}
+
 /// Read the word at `address`, wherever that is: for a test's thread
 /// that is to fault there.
 ///
@@ -236,6 +246,12 @@ pub struct Seed([u64; SEED_WORDS]);
 pub const SEED_WORDS: usize = 4;
 
 impl Seed {
+    /// Of words that are somebody's already: for a test.
+    #[must_use]
+    pub const fn of(words: [u64; SEED_WORDS]) -> Seed {
+        Seed(words)
+    }
+
     /// The words.
     #[must_use]
     pub const fn words(&self) -> &[u64; SEED_WORDS] {
