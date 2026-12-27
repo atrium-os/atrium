@@ -295,6 +295,8 @@ struct rdna2_softc {
 	 */
 	struct { int64_t who; sbintime_t at[RDNA2_KILL_FREE]; } kills[64];
 	u_int			hang_kills;	/* counted in all */
+	u_int			fault_left;	/* its own fault latched after a gfx reset */
+	u_int			fault_other;	/* another VMID's, left to fe_task */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
 	uint32_t		charge_uid;	/* the last of either's uid */
@@ -397,9 +399,8 @@ struct rdna2_softc {
  * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
  * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
 #define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
-/* The shared graphics ring's first reset fails: a GPU reset is owed, and
- * whom it is charged to shows (si_leftover SI_LEFT_ONLY=blame). */
-#define RDNA2_INJECT_RING_STUCK	0x2000
+/* 0x2000: free. A shared ring that is stuck always owes a GPU reset now;
+ * si_leftover blame and ringfail still pass it. */
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
@@ -438,7 +439,7 @@ struct rdna2_softc {
 /*
  * A minted client's graphics queue closed with a hung job, once each: the
  * ring counts as stuck after the wave kill, or its preempt as failed (not
- * sent, so the queue is still mapped for RESET_QUEUES). Either way a GPU
+ * sent, so the queue is still mapped). Either way a GPU
  * reset is owed by that client (si_leftover stuckclose).
  */
 #define RDNA2_INJECT_CLOSE_STUCK 0x1000000
@@ -457,8 +458,6 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_KILLED	0x01
 #define RDNA2_GQCLOSE_STUCK	0x02	/* the ring did not reach its end */
 #define RDNA2_GQCLOSE_PREEMPT	0x04	/* the preempt failed */
-#define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
-#define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
@@ -514,6 +513,7 @@ int	rdna2_gfxhub_restore(struct rdna2_softc *sc);
 int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
+#define	GFXHUB_FAULT_VMID(st)	(((st) >> 20) & 0xf)
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
 uint64_t rdna2_hub_ctx_end(struct rdna2_softc *sc, bool gc, u_int vmid);
 int	rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc);
@@ -690,6 +690,7 @@ void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
 u_int	rdna2_pkt_ib(uint32_t *p, uint64_t va, u_int dw, u_int vmid);
 int	rdna2_hq_test(struct rdna2_softc *sc);
 void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);
+void	rdna2_gfxhub_fault_clear(struct rdna2_softc *sc);
 int	rdna2_sdma_up(struct rdna2_softc *sc);
 int	rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 	    u_int vmid, bool hang, struct rdna2_cq_track *t, uint32_t *seq);

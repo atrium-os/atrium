@@ -357,6 +357,16 @@ rdna2_gmc_fault_clear(struct rdna2_softc *sc)
 			hrmw(&h, h.g->fault_cntl, 0, 1);
 }
 
+/* The same for GFXHUB alone. */
+void
+rdna2_gfxhub_fault_clear(struct rdna2_softc *sc)
+{
+	struct hub h;
+
+	if (hub_open(sc, true, &h))
+		hrmw(&h, h.g->fault_cntl, 0, 1);
+}
+
 /* GFXHUB's protection fault status, and the faulting address in bytes. */
 uint32_t
 rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page)

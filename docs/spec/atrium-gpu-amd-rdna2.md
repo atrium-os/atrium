@@ -957,7 +957,7 @@ before the failed reset's wave kill reads failed from then on (`hq_lost`),
 and the GPU reset makes it a dead range. It is kept apart from the dead
 ranges until then, since those decide whom the reset is charged to
 (`hq_mark_bad`). `si_leftover ringfail` checks it on the shared ring: A's
-endless job, B's behind it, the ring's reset failing (inject 0x2000) with the
+endless job, B's behind it, the ring stuck (inject 0x8, the waves left) with the
 fence pushed past both (0x400000): B's work must read `EIO`. With 0x800000 as
 well B's reads done.
 
@@ -980,8 +980,8 @@ nothing is marked, the control.
 **RESET_QUEUES does nothing on this chip's graphics queue**, idle or hung: the
 KIQ lands its fence and the HQD stays active (18 of 18, runs
 igpu-20261227T132838Z-killcharge and igpu-20261227T140510Z-resetqprobe), while
-PREEMPT with the same fields works on an idle one. Every graphics queue whose
-work cannot be ended by the wave kill therefore ends in a GPU reset.
+PREEMPT with the same fields works on an idle one. The driver no longer sends
+it: a ring the wave kill does not free goes straight to a GPU reset.
 
 **Before `gfx_share` goes on**, two tests must exist: the merge past four
 ranges, and another account's jobs interleaved on the shared ring during a
@@ -1203,13 +1203,27 @@ the graphics queue. `gq_program` does the whole bring-up above and
 waits for the CP to read the preamble before the queue is handed out.
 Stop first lets the newest work land (1 s), else kills the VMID's waves
 and lets the CP run on to its end (200 ms), and only then unmaps with
-`UNMAP_QUEUES` preempt. If the ring stays stuck or the preempt fails, a
-reset unmap takes the queue off and its owner owes a GPU reset: an
+`UNMAP_QUEUES` preempt. If the ring stays stuck or the preempt fails, its
+owner owes a GPU reset, for nothing else takes the queue off (below); an
 inactive HQD does not say that the CP can run the next queue (next29,
 27 Dec: the queue after a hung one lost its first job, 6 of 6). With this
 stop another account's first job ran 2 to 3 ms after the close, 3 of 3
-(igpu-20261227T122521Z-gfxclose); the stuck-ring path was not exercised. Reset after a fault kills the waves, then
-unmaps and remaps. A queue that will not stop or reset sets `gq_bad`, and
+(igpu-20261227T122521Z-gfxclose); the stuck-ring path was not exercised. Reset after a hang or a fault kills the waves and waits up to 200 ms for
+the newest submission's end-of-pipe fence, not for the read pointer: once the
+work reads failed the client may reuse its memory, so its waves must be gone.
+Then the queue stays mapped and what had not finished is a dead range. The
+wait drops `hq_mtx`; `reset_sx`, held shared by every caller, keeps a GPU
+reset and a detach out. A fault of this VMID still latched is cleared before
+anything else runs on the ring (root sysctl `fault_left` counts any that
+stay); another VMID's is left for the service task (`fault_other`). A known narrow window:
+another VM's fault that latches between that read and the clear is wiped from
+the status register. The client's
+queue is lost either way and refuses new work. Without the fence a GPU reset
+is owed (branch
+`rdna2-no-resetq`, not built yet; before it every hung graphics queue the
+hang check found cost one, since the reset unmap never worked).
+`si_leftover gfxhang` checks it for a hang and a fault; its control is
+inject 0x8. A queue that will not stop or reset sets `gq_bad`, and
 `rdna2_recover_needed` then asks for a GPU reset. When the 9b check
 passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
 `QUERY_CAPS` and accepts it in queue create. On the iGPU the 9b check

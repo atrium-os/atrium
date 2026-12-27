@@ -298,7 +298,7 @@ static int	hq_create(struct rdna2_softc *, struct rdna2_hq *, u_int, u_int,
 		    u_int);
 static void	gq_me_halt(struct rdna2_softc *);
 static int	gq_program(struct rdna2_softc *, struct rdna2_hq *);
-static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *, u_int);
+static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *);
 static void	gq_report(struct rdna2_softc *, struct rdna2_hq *, const char *);
 static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *);
 static void	hq_put(struct rdna2_softc *, struct rdna2_hq *, const uint32_t *,
@@ -913,14 +913,29 @@ rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 	return (0);
 }
 
+#define	GQ_CLOSE_MS	1000	/* a closing graphics queue's work may finish */
+#define	GQ_KILL_MS	200	/* after its waves are killed */
+
+/* Did seq land, or a reset drop it, within ms? */
+static bool
+gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
+{
+	return (rdna2_hq_dead(sc, q, seq) ||
+	    rdna2_hq_wait(sc, q, seq, ms) == 0);
+}
+
 /*
- * Reset one queue: its waves killed, its HQD dequeued, then programmed
- * again, empty. Its unfinished fences never land; q->seq goes on.
+ * Reset one queue: its waves killed, then a compute queue's HQD dequeued and
+ * programmed again, empty; a graphics queue's ring runs on to its end, or a
+ * GPU reset is owed. Its unfinished work never reads done; q->seq goes on.
  */
 int
 rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
-	uint32_t fence;
+	uint64_t page;
+	uint32_t fence, seq, st = 0;
+	u_int i, resets __diagused;
+	bool settled = false;
 	int err, err2;
 
 	if (!q->live)
@@ -946,31 +961,74 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		fence = q->rst_fence_post;
 	if (q->gfx) {
 		(void)rdna2_rlc_safe_mode(sc, false);
-		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
-		err2 = gq_unmap(sc, q, 1);
-		if (err2 == 0 && q->own != NULL &&
-		    (sc->inject & RDNA2_INJECT_RING_STUCK) != 0) {
-			sc->inject &= ~RDNA2_INJECT_RING_STUCK;
-			device_printf(sc->dev, "hq: inject: this shared ring "
-			    "reset fails\n");
-			err2 = ETIMEDOUT;
+		/*
+		 * With its waves gone the CP runs on: wait for the end-of-pipe
+		 * fence of the newest submission (not the read pointer, which
+		 * passes work whose waves still write), so nothing of the
+		 * queue touches memory once its work reads failed. The queue
+		 * is whole then, still mapped. Without that fence it is stuck
+		 * and nothing else takes it off (RESET_QUEUES does nothing on
+		 * this chip): a GPU reset is owed.
+		 *
+		 * The shared ring's callers have killed and waited already.
+		 *
+		 * hq_mtx is dropped for the wait. The caller's reset_sx keeps
+		 * a GPU reset out, and its hold on q keeps q's pages and new
+		 * submissions out.
+		 */
+		sx_assert(&sc->reset_sx, SA_LOCKED);
+		seq = q->seq;
+		if (q->own == NULL && !sc->gq_bad) {
+			resets = sc->gpu_resets;
+			mtx_unlock(&sc->hq_mtx);
+			settled = rdna2_hq_dropped(sc, q, seq) ||
+			    rdna2_hq_wait(sc, q, seq, GQ_KILL_MS) == 0;
+			mtx_lock(&sc->hq_mtx);
+			KASSERT(q->live && sc->gpu_resets == resets &&
+			    q->seq == seq, ("rdna2: graphics queue reset: live "
+			    "%d, GPU resets %u -> %u, seq %u -> %u", q->live,
+			    resets, sc->gpu_resets, seq, q->seq));
 		}
-		if (err2 != 0) {
-			hq_mark_bad(sc, q, "would not reset", true);
-			hq_lost(q, fence);
-		} else {
+		if (settled) {
+			/* What the kill took landed too: failed, not done. */
+			if ((int32_t)(seq - fence) > 0)
+				rdna2_hq_dead_add(sc, q, fence + 1, seq);
 			/*
-			 * What had not landed never runs: a dead range, so
-			 * other clients of a shared ring see EIO, not done.
+			 * After a VM fault: the VM's waves on this queue are
+			 * gone, so what they latched since the service task's
+			 * clear is unlatched before the next job runs here.
+			 * Another VM's fault is the service task's to clear.
 			 */
-			if ((int32_t)(q->seq - fence) > 0)
-				rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
-			hq_wb(q)[WB_FENCE / 4] = q->seq;
-			err2 = gq_program(sc, q);
+			if ((st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
+			    GFXHUB_FAULT_VMID(st) == q->vmid) {
+				rdna2_gfxhub_fault_clear(sc);
+				for (i = 0; i < 10 &&
+				    (st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
+				    GFXHUB_FAULT_VMID(st) == q->vmid; i++)
+					DELAY(1);
+				if (st != 0 &&
+				    GFXHUB_FAULT_VMID(st) == q->vmid) {
+					sc->fault_left++;
+					device_printf(sc->dev, "hq: VMID %u's "
+					    "fault stays latched after a "
+					    "graphics queue reset: %#x at "
+					    "%#jx\n", q->vmid, st,
+					    (uintmax_t)page);
+				}
+			}
+			if (st != 0 && GFXHUB_FAULT_VMID(st) != q->vmid)
+				sc->fault_other++;
+		} else {
+			hq_mark_bad(sc, q, "is stuck", true);
+			hq_lost(q, fence);
+			err = ETIMEDOUT;
 		}
 		mtx_unlock(&sc->hq_mtx);
 		q->resets++;
-		return (err != 0 ? err : err2);
+		device_printf(sc->dev, "hq: graphics queue reset (fence %u of "
+		    "%u): waves killed, the ring %s\n", fence, seq,
+		    settled ? "ran on" : "is stuck");
+		return (err);
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	err2 = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
@@ -996,17 +1054,6 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_unlock(&sc->hq_mtx);
 	q->resets++;
 	return (err);
-}
-
-#define	GQ_CLOSE_MS	1000	/* a closing graphics queue's work may finish */
-#define	GQ_KILL_MS	200	/* after its waves are killed */
-
-/* Did seq land, or a reset drop it, within ms? */
-static bool
-gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
-{
-	return (rdna2_hq_dead(sc, q, seq) ||
-	    rdna2_hq_wait(sc, q, seq, ms) == 0);
 }
 
 /*
@@ -1076,8 +1123,9 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	mtx_lock(&sc->hq_mtx);
 	if (q->gfx) {
-		/* A stuck ring, or one RESET_QUEUES took off: its owner owes
-		 * a GPU reset, not the next queue made here. */
+		/* A stuck ring, or one the preempt left mapped: nothing else
+		 * takes it off (RESET_QUEUES does nothing on this chip), so
+		 * its owner owes a GPU reset. */
 		if (settled && killed && q->blame != 0 &&
 		    (sc->inject & RDNA2_INJECT_CLOSE_PREEMPT) != 0) {
 			sc->inject &= ~RDNA2_INJECT_CLOSE_PREEMPT;
@@ -1085,23 +1133,18 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			    "fails\n");
 			unmap = ETIMEDOUT;
 		} else
-			unmap = settled ? gq_unmap(sc, q, 0) : EBUSY;
-		if (unmap != 0)
-			err = gq_unmap(sc, q, 1);
+			unmap = settled ? gq_unmap(sc, q) : EBUSY;
 		if (killed)
 			sc->gq_close = RDNA2_GQCLOSE_KILLED |
 			    (settled ? 0 : RDNA2_GQCLOSE_STUCK) |
 			    (settled && unmap != 0 ? RDNA2_GQCLOSE_PREEMPT : 0) |
-			    (unmap != 0 ? RDNA2_GQCLOSE_RESETQ |
-			    RDNA2_GQCLOSE_OWED : 0) |
-			    (unmap != 0 && err == 0 ? RDNA2_GQCLOSE_RESETQ_OK : 0);
+			    (unmap != 0 ? RDNA2_GQCLOSE_OWED : 0);
 		grbm_select(sc, 0, 0, 0, 0);
 		if (killed || unmap != 0)
 			device_printf(sc->dev, "hq: graphics queue stop: ring "
-			    "%s, preempt %d, reset %d; HQD ACTIVE %#x "
+			    "%s, preempt %d; HQD ACTIVE %#x "
 			    "DEQUEUE_REQUEST %#x CP_STAT %#x\n", settled ?
 			    "at its end" : "stuck", settled ? unmap : -1,
-			    unmap != 0 ? err : -1,
 			    gc_r(sc, CP_GFX_HQD_ACTIVE),
 			    gc_r(sc, CP_GFX_HQD_DEQUEUE_REQUEST),
 			    gc_r(sc, CP_STAT));
@@ -1460,17 +1503,18 @@ gq_wait_inactive(struct rdna2_softc *sc)
 }
 
 /*
- * gfx10_kiq_unmap_queues, engine 4: action 0 preempts (stop), 1 resets.
+ * gfx10_kiq_unmap_queues, engine 4, action 0: preempt an idle queue. Action
+ * 1, RESET_QUEUES, does nothing on gfx1036 (run igpu-20261227T140510Z-resetqprobe).
  * hq_mtx held.
  */
 static int
-gq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q, u_int action)
+gq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t p[6];
 	int err;
 
 	p[0] = PACKET3(PACKET3_UNMAP_QUEUES, 4);
-	p[1] = action | (0u << 4) | (4u << 26) | (1u << 29);
+	p[1] = (0u << 4) | (4u << 26) | (1u << 29);
 	p[2] = (uint32_t)q->db << 2;
 	p[3] = p[4] = p[5] = 0;
 	if ((err = kiq_send(sc, p, nitems(p))) != 0)
