@@ -87,7 +87,7 @@
  *   hangother: a graphics queue closed under an endless job, then another
  *          account's: its job runs and it is not charged;
  *   stuckclose: (inject 0x1000000 or 0x2000000; SI_CLOSE_WANT the
- *          RDNA2_GQCLOSE_* bits, 43 or 45) as hangother, but the close
+ *          RDNA2_GQCLOSE_* bits, 35 or 37) as hangother, but the close
  *          leaves a GPU reset owed: one reset, charged to A alone. With
  *          0x4000000 as well nobody is charged (the control).
  *          SI_BAN_END=1: also wait for A's ban to end;
@@ -99,6 +99,10 @@
  *   killsib: two queues of one VM, both hung; one is closed, or killed by
  *          the hang check: the other's job reads EIO, never done, and that
  *          queue runs on (control: inject 0x40000000, it reads done);
+ *   gfxhang: an endless graphics job the hang check finds, with another
+ *          queue's work running: the job reads EIO, no GPU reset, that
+ *          work is untouched and the next graphics queue runs (control:
+ *          inject 0x8, the waves are left: one GPU reset);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1292,7 +1296,6 @@ mint_err(uint32_t uid)
 
 #define UID_A	60001
 #define UID_B	60002
-#define GQCLOSE_RESETQ_OK	0x10	/* rdna2.h RDNA2_GQCLOSE_RESETQ_OK */
 
 /*
  * A's graphics queue closed under an endless job, and the close goes wrong
@@ -1352,11 +1355,9 @@ stuck_close(void)
 	na = job_on(fa, ATRIUM_GPU_QUEUE_FAMILY_GFX);
 	ma = mint_err(UID_A);
 
-	ok = path >= 0 && (path & ~GQCLOSE_RESETQ_OK) == want;
+	ok = path >= 0 && path == want;
 	check(ok, "stuckclose: the close took the forced path", "gq_close %#lx, "
-	    "want %#lx; RESET_QUEUES %s", path, want,
-	    path >= 0 && (path & GQCLOSE_RESETQ_OK) != 0 ? "took it off" :
-	    "failed");
+	    "want %#lx", path, want);
 	gate("close-path", ok);
 	ok = r1 == r0 + 1 && reset >= 0;
 	check(ok, "stuckclose: one GPU reset", "gpu_resets %ld -> %ld", r0, r1);
@@ -1754,6 +1755,62 @@ kill_siblings(void)
 		    strerror(jb) : "DONE");
 		gate(t[i].tok, ok);
 	}
+}
+
+/*
+ * A graphics job the hang check finds (4 s). A compute queue of the same
+ * account, on a VM of its own, has a job running since 2.5 s later: a GPU
+ * reset would fail it (EIO), a wave kill of the hung VM must not touch it.
+ */
+static void
+gfx_hang(void)
+{
+	long r0 = dev_sysctl("gpu_resets"), n0 = dev_sysctl("hang_kills"), r1, n1;
+	int fd, r, ja = -1, jb = -1, jn = -1, ok;
+	struct cl a, b;
+
+	memset(&a, 0, sizeof(a));
+	a.vm = a.q = a.so = a.code = a.ib = a.dst = -1;
+	b = a;
+	r = (fd = mint_uid(60051)) < 0 ? errno : 0;
+	if (r == 0 && (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0))
+		r = errno;
+	if (r == 0 && (r = cl_endless(&a)) == 0) {
+		usleep(2500000);
+		r = cl_endless(&b);
+	}
+	if (r == 0) {
+		ja = cl_wait(&a, 10000);
+		jb = cl_wait(&b, 700);		/* its own check: 2.5 s on */
+	}
+	r1 = dev_sysctl("gpu_resets");
+	n1 = dev_sysctl("hang_kills");
+	cl_close(&b);
+	cl_close(&a);
+	if (r == 0)
+		jn = job_on(fd, ATRIUM_GPU_QUEUE_FAMILY_GFX);
+	if (fd >= 0)
+		close(fd);
+	printf("RESULT: gfxhang: setup %s; the hung job reads %s; the other "
+	    "queue's %s; gpu_resets %ld -> %ld, hang_kills %ld -> %ld; the next "
+	    "graphics queue's job %s\n", r ? strerror(r) : "ok", ja == -1 ?
+	    "(not run)" : ja ? strerror(ja) : "DONE", jb == -1 ? "(not run)" :
+	    jb == ETIMEDOUT ? "still runs" : jb ? strerror(jb) : "DONE", r0, r1,
+	    n0, n1, jn == -1 ? "(not run)" : jn ? strerror(jn) : "done");
+	ok = r == 0 && ja == EIO;
+	check(ok, "gfxhang: the hung graphics job reads EIO", "%d", ja);
+	gate("gfxhang-eio", ok);
+	ok = r == 0 && r0 >= 0 && r1 == r0 && n0 >= 0 && n1 == n0 + 1;
+	check(ok, "gfxhang: killed without a GPU reset, and counted", "%ld -> "
+	    "%ld", r0, r1);
+	gate("gfxhang-noreset", ok);
+	ok = r == 0 && jb == ETIMEDOUT;
+	check(ok, "gfxhang: another queue's running work is untouched", "%d", jb);
+	gate("gfxhang-other", ok);
+	ok = r == 0 && jn == 0;
+	check(ok, "gfxhang: the next graphics queue runs", "%d", jn);
+	gate("gfxhang-next", ok);
 }
 
 static int
@@ -2391,6 +2448,8 @@ excl_only(const char *mode)
 		hang_close_other();
 	} else if (strcmp(mode, "stuckclose") == 0) {
 		stuck_close();
+	} else if (strcmp(mode, "gfxhang") == 0) {
+		gfx_hang();
 	} else if (strcmp(mode, "killsib") == 0) {
 		kill_siblings();
 	} else if (strcmp(mode, "killcharge") == 0) {
@@ -2408,7 +2467,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang or gq\n",
 		    mode);
 		return (2);
 	}

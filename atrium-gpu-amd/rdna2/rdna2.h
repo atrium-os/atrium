@@ -397,9 +397,8 @@ struct rdna2_softc {
  * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
  * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
 #define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
-/* The shared graphics ring's first reset fails: a GPU reset is owed, and
- * whom it is charged to shows (si_leftover SI_LEFT_ONLY=blame). */
-#define RDNA2_INJECT_RING_STUCK	0x2000
+/* 0x2000: free. A shared ring that is stuck always owes a GPU reset now;
+ * si_leftover blame and ringfail still pass it. */
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
@@ -438,7 +437,7 @@ struct rdna2_softc {
 /*
  * A minted client's graphics queue closed with a hung job, once each: the
  * ring counts as stuck after the wave kill, or its preempt as failed (not
- * sent, so the queue is still mapped for RESET_QUEUES). Either way a GPU
+ * sent, so the queue is still mapped). Either way a GPU
  * reset is owed by that client (si_leftover stuckclose).
  */
 #define RDNA2_INJECT_CLOSE_STUCK 0x1000000
@@ -457,8 +456,6 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_KILLED	0x01
 #define RDNA2_GQCLOSE_STUCK	0x02	/* the ring did not reach its end */
 #define RDNA2_GQCLOSE_PREEMPT	0x04	/* the preempt failed */
-#define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
-#define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
