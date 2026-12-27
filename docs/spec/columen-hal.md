@@ -4858,7 +4858,10 @@ Kernel spec §4.3a, core spec §4j.
   (`Machine::counter_stands`). A write of the counter or of the register
   changes it; the kernel is then told no time, and the machine stops, said
   by that core, before a wait can end early. No tick is needed for it
-  (kernel spec §8). The boot says whether the register is watched. Not
+  (kernel spec §8). Not under a hypervisor: there only the guest's own
+  kernel writes the register and a read of it leaves the guest (1.8 µs an
+  entry under KVM), so a hosted kernel does not watch. The boot says
+  whether the register is watched, and why not. Not
   seen this way: a hypervisor that moves a virtual processor's counter, a
   processor without the register, a counter that drifts; the stop above
   stays for those. Smoke images `--smoke-forward` and
