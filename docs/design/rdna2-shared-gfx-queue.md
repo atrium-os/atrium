@@ -584,8 +584,8 @@ numbers and decides whether `turns` goes on by default.
 
 ### 9.8 Step (c) in detail: virtual graphics queues (proposal, 2026-12-27)
 
-Not reviewed, nothing built. From reading the driver; what is not known is
-said.
+Reviewed 2026-12-27 and sound; its answers are folded in. Nothing built. From
+reading the driver; what is not known is said.
 
 **The virtual queue becomes a queue with its own numbers.** Today's
 (`gfx_share`) borrows the shared ring's: its `seq` is a ring number, and its
@@ -640,21 +640,33 @@ the next job only after the ring's fence landed.
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
 today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses
 it. *Not known:* whether the ME and PFP run with it halted, and whether the
-preamble's `SET_BASE` for the CE partition then matters. Test: draws are exact
-with it halted; a client's `WRITE_CONST_RAM` and `DUMP_CONST_RAM` leave
-nothing. If the CP needs it, the switch clears its RAM with a kernel CE IB.
+preamble's `SET_BASE` for the CE partition then matters. The kernel can't refuse
+a client's CE packets, since it does not parse IBs, so a test covers them.
+It passes only if all of these hold; if one fails, the CE stays on and the
+switch clears its RAM with a kernel CE IB:
+- draws are exact with it halted, after a GFXOFF exit and after a GPU reset;
+- a client sends `INDIRECT_BUFFER_CONST` on the graphics ring, and
+  `WAIT_ON_CE_COUNTER` and `INCREMENT_DE_COUNTER` from the ME side: it ends in
+  the kill, or in a reset charged to that client, never an uncharged one;
+- the CE is still halted after that recovery (`CP_ME_CNTL` read back);
+- the next owner's draw is exact.
 
 **GDS: a gap that exists today, turns or not.** Section 3 says clients get no
 GDS, GWS or OA, and that an audit checks it. The module writes none of those
 registers, and nothing tests it. If the reset values let a client VMID in, GDS
 is memory that every owner shares, and the cleaner does not clear it. So:
-- first a test in `si_leftover`, one owner after another: A writes the marker
-  to GDS from a compute shader, B reads it. Its positive control is A reading
-  back its own;
-- then the attach (and every GPU reset) sets base and size 0 and no GWS or OA
-  for VMIDs 1 to 15, and the same test has to read zeros, or fault.
+- first a test, `si_leftover` mode `gds` (branch `rdna2-gds`), on today's
+  module: A fills GDS and reads it back, then B, another owner, reads all of
+  it. The attach also reads back, for each client VMID, its GDS, GWS and OA
+  ranges, `SH_MEM_CONFIG` and `SH_MEM_BASES`, the trap handler's TBA and TMA
+  (nothing sets them; 0 or the same for all is fine, since a client's trap
+  only jumps inside its own VM) and the scratch setup. Positive control: one
+  VMID given a size on purpose;
+- then the attach, and every GPU reset, zeroes the ranges for VMIDs 1 to 15,
+  and the same test reads none of A's words.
   The offsets have to come from amdgpu's register headers, which are not on
   this machine.
+Both arms go in one kit, ahead of the rest of step (c).
 
 **Commits, each reviewed:**
 1. GDS closed, with its test. Worth having on its own.
@@ -664,9 +676,11 @@ is memory that every owner shares, and the cleaner does not clear it. So:
    each part out; then graphics clients are let in.
 4. The tests of 9.5 items 1, 1b, 3 to 7, and three accounts drawing
    interleaved.
-All four ride in one boot, each with its own verdict.
+1 has a kit of its own, first; 2 to 4 share a boot, each with its own verdict.
 
-**Questions for the review:**
-- Halting the constant engine for good, against clearing its RAM?
-- Keeping the ring until detach: is an idle mapped ring a problem for GFXOFF?
-- Dropping `gfx_share` as a separate mode?
+**Settled in review:** the constant engine is halted, on the test above. An
+idle mapped ring is normal for GFXOFF; check that the sequence assumes no
+state survives a GFXOFF exit, and that a doorbell wakes it. The switch
+sequence is where no client can write or skip it, and runs before the new
+owner's first job. `gfx_share` goes once drawing by turns passes, after its
+two tests have moved. GDS comes first.

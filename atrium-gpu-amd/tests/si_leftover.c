@@ -54,9 +54,10 @@
  *          reads none of the child's marker;
  *   dummy: case 8, A's store through an unmapped address, then B's
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
- *   gds:   case 9, A fills 4 KiB of GDS with a marker and reads it back
- *          (gds-self: did the hardware let it in), closes, and B (another
- *          owner) reads GDS (gds-none: it sees none of A's words);
+ *   gds:   case 9, A fills GDS (64 KiB) with a new marker and reads it
+ *          back (gds-self: SKIP if GDS is not reachable from a client),
+ *          closes, and B (another owner) reads all of GDS (gds-none: it
+ *          sees none of A's words; SKIP if A put none there);
  *   ctxend: the client context end read back, before and after a reset;
  *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
  *          address while B (another owner) holds the cores, B's load;
@@ -2634,35 +2635,49 @@ turn_modes(const char *mode)
  * again. Before the fix the 16th cost a reset charged to no one.
  */
 /*
- * One read of 4 KiB of GDS by `c`. Its dst holds a poison first, so a word
- * the reader never stored is told from a zero it read. 0, or an errno.
+ * One pass over GDS by `c`: write the marker, or read into dst. dst holds a
+ * poison first, so a word never stored is told from a zero that was read.
+ * `ran`: words of the sentinel both shaders store to memory. 0, or an errno.
  */
+#define GDS_WORDS	16384		/* 64 KiB */
 #define GDS_POISON	0x5a5aa5a5u
+#define GDS_RAN		0x600d600du
+struct gds_got { long hits, zero, unwritten, ran; };
 static int
-gds_read(struct cl *c, uint32_t mark, long *hits, long *zero, long *unwritten)
+gds_pass(struct cl *c, int writer, uint32_t mark, struct gds_got *g)
 {
-	uint32_t w[1024];
+	const size_t len = 2 * GDS_WORDS * sizeof(uint32_t);
+	uint32_t *w = malloc(len);
 	int i, r;
 
-	*hits = *zero = *unwritten = 0;
-	for (i = 0; i < 1024; i++)
+	memset(g, 0, sizeof(*g));
+	if (w == NULL)
+		return (ENOMEM);
+	for (i = 0; i < 2 * GDS_WORDS; i++)
 		w[i] = GDS_POISON;
-	if (bo_xfer(c->dev, c->dst, w, sizeof(w), 0, 1) != 0)
-		return (errno);
-	r = cl_pass(c, 0, 0, 1);
-	if (bo_xfer(c->dev, c->dst, w, sizeof(w), 0, 0) != 0)
-		return (errno);
-	for (i = 0; i < 1024; i++) {
-		*hits += w[i] == mark;
-		*zero += w[i] == 0;
-		*unwritten += w[i] == GDS_POISON;
+	if (bo_xfer(c->dev, c->dst, w, len, 0, 1) != 0) {
+		r = errno;
+		free(w);
+		return (r);
 	}
+	r = cl_pass(c, writer, mark, 1);
+	if (bo_xfer(c->dev, c->dst, w, len, 0, 0) != 0)
+		r = r ? r : errno;
+	else
+		for (i = 0; i < GDS_WORDS; i++) {
+			g->hits += w[i] == mark;
+			g->zero += w[i] == 0;
+			g->unwritten += w[i] == GDS_POISON;
+			g->ran += w[GDS_WORDS + i] == GDS_RAN;
+		}
+	free(w);
 	return (r);
 }
 
 /*
- * Case 9: GDS, 4 KiB on the chip that no VM's page table guards. Only the
- * GDS_VMID ranges keep a client out, and the cleaner does not clear it.
+ * Case 9: GDS, 64 KiB on the chip that no VM's page table guards. Only the
+ * GDS_VMID ranges keep a client out, and the cleaner does not clear it. Both
+ * go over all of it: a range's base may differ from VMID to VMID.
  */
 static void
 gds_leak(void)
@@ -2670,17 +2685,20 @@ gds_leak(void)
 	static const struct kind gk = { "gds", left_gdw, left_gdr,
 	    sizeof(left_gdw), sizeof(left_gdr), GDW_OFF, GDR_OFF, RSRC1(1, 0),
 	    RSRC2(0), 0, 4096, 0, INIT_W32 };
-	const uint32_t mark = 0x9d500000u | (uint32_t)(getpid() & 0xffff);
 	const struct kind *k0 = K;
-	long h[2], z[2], u[2], f0 = dev_sysctl("ih_faults"), f1;
+	struct gds_got gw, ga, gb;
+	long f0 = dev_sysctl("ih_faults"), f1;
 	int bfd, nwg0 = nwg, rw, ra, rb;
+	uint32_t mark;
 	struct cl a, b;
 
-	memset(h, 0, sizeof(h));
-	memset(z, 0, sizeof(z));
-	memset(u, 0, sizeof(u));
+	/* New each run, so an earlier run's words never count. */
+	do
+		mark = arc4random();
+	while (mark == 0 || mark == GDS_POISON || mark == GDS_RAN);
+	memset(&gb, 0, sizeof(gb));
 	K = &gk;
-	nwg = 16;			/* 16 x 256 bytes: 4 KiB */
+	nwg = 16;			/* sizes dst: 2 MiB */
 	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
 	    (bfd = mint_fd()) < 0) {
 		check(0, "gds: A's queue, mint B", "%s", strerror(errno));
@@ -2688,26 +2706,39 @@ gds_leak(void)
 		gate("gds-none", -1);
 		goto out;
 	}
-	rw = cl_pass(&a, 1, mark, 1);
-	ra = gds_read(&a, mark, &h[0], &z[0], &u[0]);
-	/* The reader stored over nothing of GDS, so the marker is still there. */
+	nwg = GDS_WORDS / 64;
+	rw = gds_pass(&a, 1, mark, &gw);
+	ra = gds_pass(&a, 0, mark, &ga);
 	cl_close(&a);
-	rb = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? errno :
-	    gds_read(&b, mark, &h[1], &z[1], &u[1]);
+	nwg = 16;
+	rb = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? errno : 0;
+	nwg = GDS_WORDS / 64;
+	if (rb == 0)
+		rb = gds_pass(&b, 0, mark, &gb);
 	f1 = dev_sysctl("ih_faults");
 	cl_close(&b);
 	close(bfd);
-	printf("RESULT: gds: A's write %s; A's read %s: %ld of 1024 its words, "
-	    "%ld zero, %ld never stored; B's read %s: %ld A's words, %ld zero, "
-	    "%ld never stored; ih_faults +%ld\n", rw ? strerror(rw) : "landed",
-	    ra ? strerror(ra) : "landed", h[0], z[0], u[0], rb ? strerror(rb) :
-	    "landed", h[1], z[1], u[1], f1 - f0);
-	/* Not a pass or a failure by itself: closed, A reads none of it. */
-	gate("gds-self", rw == 0 && ra == 0 && h[0] == 1024);
-	check(h[1] == 0, "gds 9 A's words in GDS, then B's read (another owner)",
-	    "%ld of 1024 words A's", h[1]);
-	/* B's reader must have run, or its zeros say nothing. */
-	gate("gds-none", h[1] != 0 ? 0 : rb == 0 && u[1] == 0 ? 1 : -1);
+	printf("RESULT: gds (marker %#x, %d words): A's write %s, %ld lanes "
+	    "ran; A's read %s, %ld ran: %ld its words, %ld zero, %ld never "
+	    "stored; B's read %s, %ld ran: %ld A's words, %ld zero, %ld never "
+	    "stored; ih_faults +%ld\n", mark, GDS_WORDS, rw ? strerror(rw) :
+	    "landed", gw.ran, ra ? strerror(ra) : "landed", ga.ran, ga.hits,
+	    ga.zero, ga.unwritten, rb ? strerror(rb) : "landed", gb.ran,
+	    gb.hits, gb.zero, gb.unwritten, f1 - f0);
+	/*
+	 * Neither a pass nor a failure when A reads none of its own back: closed
+	 * to clients, or this test can't reach it. The driver's control says.
+	 */
+	if (gw.ran != GDS_WORDS || ga.ran != GDS_WORDS)
+		printf("NOTE: gds: A's shaders did not all run\n");
+	else if (ga.hits == 0)
+		printf("NOTE: gds: GDS not reachable from a client\n");
+	gate("gds-self", ga.hits != 0 ? 1 : -1);
+	check(gb.hits == 0, "gds 9 A's words in GDS, then B's read (another "
+	    "owner)", "%ld of %d words A's", gb.hits, GDS_WORDS);
+	/* B's zeros count only if it ran and A had put something there. */
+	gate("gds-none", gb.hits != 0 ? 0 : ga.hits != 0 && rb == 0 &&
+	    gb.ran == GDS_WORDS && gb.unwritten == 0 ? 1 : -1);
 out:
 	K = k0;
 	nwg = nwg0;
