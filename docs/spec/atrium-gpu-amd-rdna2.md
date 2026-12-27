@@ -1460,7 +1460,11 @@ process that made it (pid and start time), and a `process_exit` handler marks
 that process's queues, so it does not matter who drops the last reference: a
 child that inherited the file, a socket's teardown, another thread. A queue to
 which any other process ever submitted is never part of it, so a child can't
-hang and close its parent's queues for free, before that exit or after. Nor is
+hang and close its parent's queues for free, before that exit or after. The
+submitter is the ioctl's caller, the only way to submit today: this must be
+worked out again when `QUEUE_MAP` serves doorbells or user rings. (A child that
+shares a BO can rewrite an IB its parent submitted; that is still at most one
+free event an exit.) Nor is
 a kill later than the exit's own can come: 6 s and 0.2 s a queue
 (`RDNA2_KILL_EXIT`). Kills
 within 0.9 s (`RDNA2_KILL_EVENT`) of an event's first are that event too, while

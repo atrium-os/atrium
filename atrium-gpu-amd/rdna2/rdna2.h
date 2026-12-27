@@ -452,6 +452,9 @@ struct rdna2_softc {
 /* Nobody is charged for a stuck or a killed queue: the
  * negative control for si_leftover stuckclose and killcharge. */
 #define RDNA2_INJECT_NO_CHARGE	0x4000000
+/* The hang check waits 30 s, so hung queues are killed by their closes alone
+ * (si_leftover killpre). */
+#define RDNA2_INJECT_HANG_LONG	0x8000000
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
  * waves went (rdna2_hq_stop). 0: none yet.

@@ -372,7 +372,9 @@ fn device_ioctl(dev: Dev, acct: Option<&Arc<Account>>, cmd: u_long, d: &mut Ioct
         | sys::RDNA2_RS_IOC_QUERY_USAGE
         | sys::RDNA2_RS_IOC_RESP_LEASE
         | sys::RDNA2_RS_IOC_VRAM_EVICT => EPERM.as_c_type(),
-        // In the ABI, not served here (no doorbells or CPU mappings yet).
+        // In the ABI, not served here (no doorbells or CPU mappings yet). Before QUEUE_MAP
+        // is: a kill is put down to the process that submitted, which is the ioctl's caller
+        // (rdna2_own_ran in rdna2_recover.c); with a doorbell or a user ring it is not.
         sys::RDNA2_RS_IOC_QUEUE_MAP
         | sys::RDNA2_RS_IOC_QUEUE_MAP2
         | sys::RDNA2_RS_IOC_BO_MMAP_INFO

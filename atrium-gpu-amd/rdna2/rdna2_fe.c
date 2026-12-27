@@ -1529,6 +1529,12 @@ rdna2_fe_head_ms(struct rdna2_softc *sc)
 	return (RDNA2_FE_HEAD_MS);
 }
 
+uint32_t
+rdna2_fe_hang_ms(struct rdna2_softc *sc, uint32_t ms)
+{
+	return ((sc->inject & RDNA2_INJECT_HANG_LONG) != 0 ? 30000 : ms);
+}
+
 /* The sequence number of the oldest copy-engine work not landed. */
 uint32_t
 rdna2_fe_sdma_stuck(struct rdna2_softc *sc)

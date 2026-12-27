@@ -56,7 +56,7 @@ const MAX_DEPS: usize = 16;
 /// The INDIRECT_BUFFER size field is 20 bits.
 const IB_MAX_DW: u64 = (1 << 20) - 1;
 /// A queue whose oldest work has not landed after this long is lost.
-pub const HANG_MS: i64 = 4000;
+pub const HANG_MS: u32 = 4000;
 /// Copy requests per submission, and their bytes in all (atrium_gpu_amd_abi.h).
 const COPY_MAX_OPS: usize = sys::ATRIUM_GPU_COPY_MAX_OPS as usize;
 const COPY_MAX_BYTES: u64 = 256 << 20;
@@ -132,10 +132,12 @@ fn ticks() -> c_int {
     unsafe { sys::rdna2_fe_ticks() }
 }
 
-fn hang_ticks() -> c_int {
+fn hang_ticks(dev: Dev) -> c_int {
     // SAFETY: reads hz.
     let hz = unsafe { sys::rdna2_fe_hz() } as i64;
-    (HANG_MS * hz / 1000).max(1) as c_int
+    // SAFETY: plain read of the live softc's inject bits.
+    let ms = unsafe { sys::rdna2_fe_hang_ms(dev.raw(), HANG_MS) } as i64;
+    (ms * hz / 1000).max(1) as c_int
 }
 
 impl QState {
@@ -317,7 +319,7 @@ impl Queue {
         let vmid = self.vm.vmid();
         if !st.copy && fault_vmids & (1u32 << (vmid & 31)) != 0 {
             st.lose(self.dev, &self.vm, "its VM faulted");
-        } else if ticks().wrapping_sub(st.head_since) > hang_ticks() {
+        } else if ticks().wrapping_sub(st.head_since) > hang_ticks(self.dev) {
             // A copy queue waiting behind another queue's hung work is not the one
             // stuck (EBUSY): it waits for that queue's check to reset the engine.
             let head = st.head_seq().unwrap_or(0);

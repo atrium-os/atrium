@@ -140,6 +140,8 @@ void	rdna2_fe_wait_begin(struct rdna2_softc *sc, struct rdna2_fe_wait *w);
 bool	rdna2_fe_wait_tick(struct rdna2_softc *sc, struct rdna2_fe_wait *w);
 uint32_t rdna2_fe_sdma_stuck(struct rdna2_softc *sc);
 uint32_t rdna2_fe_head_ms(struct rdna2_softc *sc);
+/* The hang check's time: ms, or 30 s with RDNA2_INJECT_HANG_LONG. */
+uint32_t rdna2_fe_hang_ms(struct rdna2_softc *sc, uint32_t ms);
 void	rdna2_fe_cq_free(struct rdna2_softc *sc, void *q);
 
 uint64_t rdna2_fe_irqs(struct rdna2_softc *sc, int *msi);
