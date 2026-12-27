@@ -2526,6 +2526,49 @@ turn_modes(const char *mode)
 	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : inconclusive ?
 	    "INCONCLUSIVE" : "PASS");
 	return (1);
+}
+
+/*
+ * Every compute slot there is (SI_SLOTS, 15): each queue runs a job, one more
+ * is refused with EBUSY and no GPU reset, and a slot given back is usable
+ * again. Before the fix the 16th cost a reset charged to no one.
+ */
+static void
+slots(void)
+{
+	const int want = env_int("SI_SLOTS", 15);
+	long r0 = dev_sysctl("gpu_resets"), r1;
+	int i, n, e = 0, jobs = 0, again = -1, ok;
+	struct cl s[20];
+
+	K = &kinds[2];
+	nwg = 1;
+	if (cl_open(&s[0], fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		check(0, "slots: the first queue", "%d", errno);
+		gate("slots", 0);
+		return;
+	}
+	jobs += cl_pass(&s[0], 1, 0, 1) == 0;
+	for (n = 1; n < 20; n++) {
+		if ((e = sib_open(&s[0], &s[n],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+			break;
+		jobs += cl_pass(&s[n], 1, 0, 1) == 0;
+	}
+	if (n > 1 && n < 20) {
+		close(s[1].q);
+		close(s[1].so);
+		if ((again = sib_open(&s[0], &s[1],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) == 0)
+			again = cl_pass(&s[1], 1, 0, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	for (i = 1; i < n; i++) {
+		if (s[i].q >= 0)
+			close(s[i].q);
+		if (s[i].so >= 0)
+			close(s[i].so);
+	}
 	cl_close(&s[0]);
 	printf("RESULT: slots: %d queues of %d, %d ran a job, the next %d; one "
 	    "given back and taken again %d; gpu_resets +%ld\n", n, want, jobs,
@@ -3201,8 +3244,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime\n",
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime\n",
 		    mode);
 		return (2);
 	}
