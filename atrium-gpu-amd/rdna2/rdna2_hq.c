@@ -784,13 +784,14 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * end-of-pipe write, so a fence read after the kill can name work that
 	 * never finished. Work whose fence lands between this read and the kill
 	 * reads failed too (EIO for work that may have finished: the safe side,
-	 * never done for work that did not).
+	 * never done for work that did not). Both reads are atomic loads: the
+	 * GPU writes the word, and the compiler must not merge them.
 	 */
-	fence = hq_wb(q)[WB_FENCE / 4];
+	fence = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
 	q->rst_fence_pre = fence;
 	err = rdna2_rlc_safe_mode(sc, true);
 	sq_kill_vmid(sc, q->vmid);
-	q->rst_fence_post = hq_wb(q)[WB_FENCE / 4];
+	q->rst_fence_post = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
 	if (q->gfx) {
 		(void)rdna2_rlc_safe_mode(sc, false);
 		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
