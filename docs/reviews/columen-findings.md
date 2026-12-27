@@ -5517,7 +5517,24 @@ Review of 2de36fe (no High). Asked for and built:
     the guest's memory has the host zero 2 MiB, which is about
     that time. The test is one variable: the same run with the
     guest's memory handed over before the first processor runs,
-    Vaahana's `--mem-prealloc`, written and not yet merged.) One boot's longest
+    Vaahana's `--mem-prealloc`, written and not yet merged.
+    **Shown the same day (Vaahana ce04db3, KVM, 100495a6, runs
+    alternating, host load 1.9 to 3.3, huge pages on request,
+    251 of 251 in all four):** without the option the longest
+    hold of every boot was that `Retype` (header 0x30100, 4,288
+    bytes zeroed), 590,832 and 659,120 counts in the main boot
+    and up to 781,660 in the others; with it 120,780 and 129,492
+    in the main boot, by entries that zeroed 448 bytes or
+    nothing, and the `Retype` is the longest in one boot of
+    sixteen. So the 0.13 to 0.19 ms was the host's first touch,
+    and the kernel's own longest hold there is about 0.03 ms.
+    Two boots of each run with the option still show about
+    480,000 counts by an entry that zeroed nothing, the one
+    named above as 0.11 ms with the IOMMU on: owed, which entry
+    (the candidates by the lines: trap 6, and the test image's
+    own trap that prints). The populate takes 28 to 34 ms for
+    768 MiB. Logs
+    `~/atrium-vm/columen-h4/committed-100495a6/` on the box.) One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
