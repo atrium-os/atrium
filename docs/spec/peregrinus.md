@@ -770,8 +770,13 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   read the same empty copy (`getenv` and `setenv` go through libc and are right). Fixed
   for the engine in Vaahana PR 170 (it asks the dynamic linker for the program's `environ`;
   the same PR hands the parent's command line to the library and reaps left children). The
-  link itself is not fixed: every Atrium `cdylib` has this, and the cure is a linker
-  wrapper that leaves the start file out of shared links.
+  link itself was fixed on 2026-12-27: `.cargo/config.toml` names
+  `scripts/cross-link/rust-lld` as the linker, a wrapper that runs the real rust-lld and
+  leaves the start file out of a `-shared` link, so a library's `environ` is the program's.
+  `scripts/cross-link-vm-check.sh` builds a probe library both ways and runs it in a guest
+  (through the plain linker the library sees no environment: that is the control). A
+  library built before that date, or with `-C linker=rust-lld` given by hand, still has
+  the fault.
 - **The memory limit is not a hard ceiling: an app is ended within about a second of
   passing it.** The kernel enforces `memoryuse` by looking
   about once a second and killing the process that is over. The hog reached 336 to 848 MiB

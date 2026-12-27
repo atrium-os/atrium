@@ -1,0 +1,52 @@
+#!/bin/sh
+# The cross-linker for the FreeBSD targets (.cargo/config.toml names this file as `linker`).
+#
+# The link arguments (.cargo/config.toml, CROSS_RUSTFLAGS from scripts/cloud-vm.sh) are the same
+# for every crate type, and they name the program start file Scrt1.o. In a program that is right.
+# In a shared library it is wrong: Scrt1.o defines `environ`, `__progname` and `_start`, so the
+# library gets private copies that nothing ever sets, and C code in it that walks `environ`
+# sees an empty environment (docs/spec/peregrinus.md §10.14). This wrapper runs the real rust-lld
+# and leaves the start file out of a `-shared` link; everything else passes through unchanged.
+#
+# It is named rust-lld so rustc keeps treating it as lld (it picks the flavour from the name).
+set -u
+
+self=$(cd "$(dirname "$0")" && pwd)
+real=
+old_ifs=$IFS; IFS=:
+for d in $PATH; do
+    [ "$d" = "$self" ] && continue
+    if [ -x "$d/rust-lld" ]; then real="$d/rust-lld"; break; fi
+done
+IFS=$old_ifs
+if [ -z "$real" ]; then
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    real="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+fi
+[ -x "$real" ] || { echo "cross-link/rust-lld: the real rust-lld was not found (looked in PATH and at $real)" >&2; exit 127; }
+
+# rustc passes the arguments in a response file (@path, one per line) when the line is too long.
+shared=0
+for a in "$@"; do
+    case "$a" in
+        -shared) shared=1 ;;
+        @*) grep -q -- '^"\{0,1\}-shared"\{0,1\}$' "${a#@}" 2>/dev/null && shared=1 ;;
+    esac
+done
+[ "$shared" = 1 ] || exec "$real" "$@"
+
+n=$#; i=0; tmp=
+while [ "$i" -lt "$n" ]; do
+    a=$1; shift; i=$((i + 1))
+    case "$a" in
+        */Scrt1.o|*/crt1.o) continue ;;
+        @*)
+            tmp=$(mktemp "${TMPDIR:-/tmp}/atrium-link.XXXXXX") || exit 1
+            grep -v -- '/S\{0,1\}crt1\.o"\{0,1\}$' "${a#@}" > "$tmp"
+            a="@$tmp" ;;
+    esac
+    set -- "$@" "$a"
+done
+"$real" "$@"; rc=$?
+[ -z "$tmp" ] || rm -f "$tmp"
+exit $rc
