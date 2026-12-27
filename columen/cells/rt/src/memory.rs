@@ -6,7 +6,7 @@
 //! call; what is remembered here is only which capabilities there are
 //! to ask with.
 
-use crate::cap::{Cap, ExecGrant, Frame, Kernel, Kind, PageTable, Untyped};
+use crate::cap::{Cap, Frame, Kernel, Kind, PageTable, Ticket, Untyped};
 use crate::slots::Slots;
 use crate::{again, ipc, retype_tries, Error, Gate};
 use columen_abi::boot::{Info, Memory};
@@ -158,7 +158,7 @@ impl Space {
         frame: Cap<Frame>,
         address: u64,
         access: Access,
-        grant: Option<Cap<ExecGrant>>,
+        run: Option<Ticket>,
     ) -> Result<(), Error> {
         let lacking = Error::Kernel(columen_abi::Error::NotConfigured);
         let there = Error::Kernel(columen_abi::Error::AlreadyMapped);
@@ -166,7 +166,7 @@ impl Space {
         let mapped = || {
             again(
                 BUSY_TRIES,
-                || frame.map(k, space, address, access, grant),
+                || frame.map(k, space, address, access, run),
                 || ipc::yield_now(k),
             )
         };

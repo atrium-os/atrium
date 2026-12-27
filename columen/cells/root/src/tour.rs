@@ -6,11 +6,11 @@
 //! in a build for one.
 
 use crate::grants::remove;
-use crate::second::{self, alone, HERE, NUMBER, SUM, WORDS};
+use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, NUMBER, SUM, WORDS};
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
 use columen_abi::{
-    Access, Error as Status, Fault, Method, Rights, SlotAddr, Trap, FOREVER, NO_WAIT,
+    Access, Error as Status, Fault, Method, Rights, SlotAddr, Transfer, Trap, FOREVER, NO_WAIT,
 };
 use columen_rt::arch::x86_64::counter;
 use columen_rt::cap::{
@@ -154,7 +154,14 @@ pub fn run<G: Gate>(
     let mut said = Said { gate, failed: 0 };
     let seed = root.seed.words();
     said.check("seed", seed.iter().all(|w| *w != 0));
-    exchange(root, &mut said, objects);
+    // What the second thread is to touch: a word of the root task's
+    // static data, and in a second life the random words the kernel
+    // drew for it, which are on its stack.
+    let data = u64::try_from((&raw const ALONE).addr()).unwrap_or(0);
+    exchange(root, &mut said, objects, data);
+    let seed = u64::try_from(root.seed.words().as_ptr().addr()).unwrap_or(0);
+    let ended = once_more(root, objects, seed);
+    said.check("seed-is-its-own", ended == Ok(true));
     if let Err(e) = tour(root, &mut said, device) {
         said.why(&e);
         said.check("tour", false);
@@ -180,6 +187,7 @@ fn exchange<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     said: &mut Said<'_, Noted<G>>,
     objects: &[Option<Object>],
+    touched: u64,
 ) {
     if said
         .done("second-started", second::start(root, objects))
@@ -201,14 +209,14 @@ fn exchange<G: Gate>(
         root.k.gate.note(Trap::Send.raw());
     }
     said.check("second-sent", came && held == Ok(0));
-    let mut answer = [0u64; WORDS];
+    let mut answer = [0u64; ANSWERED];
     let mut whole = false;
     if let Some(Event::Called(call)) = said.done("second-heard", root.next(None, soon())) {
         whole = call.badge == NUMBER && call.label == SUM && usize::from(call.words) == WORDS;
-        for (n, word) in answer.iter_mut().enumerate() {
+        for (n, word) in answer.iter_mut().enumerate().take(WORDS) {
             *word = call.word(&root.k, n).unwrap_or(0);
         }
-        whole = whole && answer == [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        whole = whole && answer == [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
         let holds = root.reply.meeting(&root.k);
         said.check("second-held", holds.is_ok_and(|n| n != 0));
     }
@@ -217,19 +225,49 @@ fn exchange<G: Gate>(
     if let Some(first) = answer.first_mut() {
         *first = sum;
     }
+    if let Some(last) = answer.last_mut() {
+        *last = touched;
+    }
     let message = Message {
         label: SUM,
         words: &answer,
         caps: &[],
     };
+    let asked = root.next(Some(&message), soon());
+    said.check(
+        "second-asked",
+        matches!(asked, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == GIFT),
+    );
+    // Its answer hands over a grant, and the second thread takes
+    // nothing: the ledger is to say afterwards that it has nothing
+    // more than before, and the grant's slot is to be free.
+    let k = root.k;
+    let had = root.grants.of(NUMBER).count();
+    let given = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
+    let gift = given.map(|g| [(g.slot(), Transfer::Copy(Rights::READ))]);
+    let there = root.grants.of(NUMBER).count();
+    let gift = gift.unwrap_or([(SlotAddr::root(0), Transfer::Give)]);
+    let message = Message {
+        label: GIFT,
+        words: &[],
+        caps: &gift,
+    };
     let event = said.done("second-faulted", root.next(Some(&message), soon()));
+    let slot = gift.first().map(|g| g.0);
+    let again = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
+    said.check(
+        "gift-not-taken-is-not-given",
+        there == had.wrapping_add(1)
+            && root.unsettled == 0
+            && again.is_ok_and(|g| Some(g.slot()) == slot)
+            && root.grants.of(NUMBER).count() == there,
+    );
     let expected = matches!(event, Some(Event::Stopped(report))
         if report.badge == NUMBER
             && report.fault == Some(Fault::Page)
-            && report.address == alone()
+            && report.address == touched
             && report.count == 1);
     said.check("second-fault-is-its-own", expected);
-    let k = root.k;
     if let Some(cell) = root.cell(NUMBER).copied() {
         let faults = cell.thread.read_faults(&k);
         said.check(
@@ -263,6 +301,42 @@ fn exchange<G: Gate>(
     );
     let lost = root.reply.lost(&k);
     said.check("nobody-lost", lost.is_ok());
+}
+
+/// The second thread once more, with nothing said on the way: whether
+/// it ends by touching `touched`.
+fn once_more<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    objects: &[Option<Object>],
+    touched: u64,
+) -> Result<bool, Error> {
+    let clock = root.clock;
+    let soon = || {
+        clock
+            .and_then(|c| c.after(counter(), 2_000_000_000))
+            .unwrap_or(FOREVER)
+    };
+    second::start(root, objects)?;
+    root.next(None, soon())?;
+    root.next(None, soon())?;
+    let words = [45, 2, 3, 4, 5, 6, 7, 8, 9, touched];
+    let sum = Message {
+        label: SUM,
+        words: &words,
+        caps: &[],
+    };
+    root.next(Some(&sum), soon())?;
+    let k = root.k;
+    let grant = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ)?;
+    let gift = [(grant.slot(), Transfer::Copy(Rights::READ))];
+    let gift = Message {
+        label: GIFT,
+        words: &[],
+        caps: &gift,
+    };
+    let event = root.next(Some(&gift), soon())?;
+    root.take_down(NUMBER)?;
+    Ok(matches!(event, Event::Stopped(r) if r.fault == Some(Fault::Page) && r.address == touched))
 }
 
 /// The rest of what is offered, on objects made for it.

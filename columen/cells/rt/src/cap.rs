@@ -308,7 +308,7 @@ impl Cap<Frame> {
         space: Cap<Space>,
         address: u64,
         access: Access,
-        grant: Option<Cap<ExecGrant>>,
+        run: Option<Ticket>,
     ) -> Result<(), Error> {
         if address & (columen_abi::PAGE_SIZE.saturating_sub(1)) != 0 {
             return Err(Error::Kernel(columen_abi::Error::BadArgument));
@@ -319,7 +319,7 @@ impl Cap<Frame> {
             &[
                 Arg::Slot(space.slot),
                 Arg::Value(address | u64::from(access.raw())),
-                Arg::SlotOrNone(grant.map(Cap::slot)),
+                Arg::SlotOrNone(run.map(|t| t.0)),
             ],
         )
     }
@@ -727,6 +727,23 @@ impl Cap<CNode> {
     }
 }
 
+/// What an executable mapping names: a ticket for the one frame, or a
+/// grant bound to the one address space.
+///
+/// It does not say its slot. A ticket is ended by deleting it, which
+/// is enough only while there is no copy of it: a copy of a ticket
+/// would outlive that, and nothing could call it back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ticket(SlotAddr);
+
+impl Ticket {
+    /// The bound grant in `grant`, to map with.
+    #[must_use]
+    pub const fn bound(grant: Cap<ExecGrant>) -> Ticket {
+        Ticket(grant.slot)
+    }
+}
+
 impl Cap<ExecGrant> {
     /// `ExecGrant.Bind`: a capability bound to `space`, into `to`.
     ///
@@ -756,13 +773,13 @@ impl Cap<ExecGrant> {
         k: &Kernel<'_, G>,
         frame: Cap<Frame>,
         to: SlotAddr,
-    ) -> Result<Cap<ExecGrant>, Error> {
+    ) -> Result<Ticket, Error> {
         k.done(
             self.slot,
             Method::ExecGrantEndorse,
             &[Arg::Slot(frame.slot), Arg::Slot(to)],
         )?;
-        Ok(Cap::at(to))
+        Ok(Ticket(to))
     }
 }
 

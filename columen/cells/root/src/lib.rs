@@ -72,6 +72,10 @@ pub enum Event {
     Called(Incoming),
     /// A cell's fault. It is stopped and has no time.
     Stopped(Report),
+    /// A cell's fault, and why the cell could not be stopped. It has
+    /// its time still, and its thread may run again once nothing holds
+    /// it as a caller.
+    NotStopped(Report, Error),
     /// A fault with a number no cell has.
     Stranger(Report),
 }
@@ -118,6 +122,10 @@ pub struct Root<'a, G: Gate> {
     pub seed: Seed,
     /// The time, if the kernel knows the counter's rate.
     pub clock: Option<Clock<'static>>,
+    /// How many times a grant that an answer did not hand over could
+    /// not be taken back at once. Its row stays, and goes with the
+    /// cell's others.
+    pub unsettled: u32,
     cells: [Option<Cell>; MOST_CELLS],
 }
 
@@ -167,6 +175,7 @@ impl<'a, G: Gate> Root<'a, G> {
             reply,
             seed,
             clock: boot.clock(),
+            unsettled: 0,
             cells: [None; MOST_CELLS],
         })
     }
@@ -177,6 +186,10 @@ impl<'a, G: Gate> Root<'a, G> {
     /// it before this returns: stop and say is all the policy there
     /// is here, and starting it again is the supervisor's.
     ///
+    /// A capability the answer hands over is named by its grant's own
+    /// slot. Where the caller did not take it, the grant is taken
+    /// back here and its row goes: the ledger says what a cell has.
+    ///
     /// # Errors
     /// The kernel's. The answer is not to be given again: it was
     /// taken, or its caller has gone.
@@ -185,6 +198,13 @@ impl<'a, G: Gate> Root<'a, G> {
             Some(answer) => ipc::reply_recv(&self.k, self.reply, self.endpoint, answer, deadline)?,
             None => ipc::recv(&self.k, self.endpoint, self.reply, deadline),
         };
+        // Before what was heard, which is handled whatever comes of
+        // this.
+        if let Some(answer) = answer {
+            if self.grants.settle(&self.k, answer, &served).is_err() {
+                self.unsettled = self.unsettled.saturating_add(1);
+            }
+        }
         match served.heard? {
             Heard::Message(message) => Ok(Event::Called(message)),
             Heard::Fault(report) => self.fault(report),
@@ -204,18 +224,21 @@ impl<'a, G: Gate> Root<'a, G> {
         else {
             return Ok(Event::Stranger(report));
         };
+        if let Err(e) = stop(&k, cell) {
+            return Ok(Event::NotStopped(report, e));
+        }
         cell.stopped = Some(report);
-        stop(&k, cell)?;
         Ok(Event::Stopped(report))
     }
 
-    /// Look after a cell from now on.
+    /// Look after a cell from now on. Its number is one or more: a
+    /// capability with no badge is nobody's.
     ///
     /// # Errors
-    /// [`Error::NoSlot`] if there are as many as there can be, or one
-    /// has the number.
+    /// [`Error::NoSlot`] if there are as many as there can be, one
+    /// has the number, or the number is nought.
     pub fn look_after(&mut self, cell: Cell) -> Result<(), Error> {
-        if self.cell(cell.number).is_some() {
+        if cell.number == 0 || self.cell(cell.number).is_some() {
             return Err(Error::NoSlot);
         }
         let place = self
@@ -276,7 +299,7 @@ impl<'a, G: Gate> Root<'a, G> {
                     answer = Some(&no);
                     failed = 0;
                 }
-                Ok(Event::Stopped(_) | Event::Stranger(_)) => {
+                Ok(Event::Stopped(_) | Event::NotStopped(..) | Event::Stranger(_)) => {
                     answer = None;
                     failed = 0;
                 }
@@ -310,7 +333,10 @@ fn stop<G: Gate>(k: &Kernel<'_, G>, cell: &Cell) -> Result<(), Error> {
     again(BUSY_TRIES, || cell.thread.suspend(k), || ipc::yield_now(k))?;
     let unbound = again(BUSY_TRIES, || cell.sched.unbind(k), || ipc::yield_now(k));
     match unbound {
-        // It is bound to no thread: it was taken off before.
+        // It is bound to no thread. This is the cell's own time, made
+        // for its thread and bound to no other, so it was taken off
+        // before, and that is what was wanted. Of time that others
+        // use it would say nothing.
         Err(Error::Kernel(columen_abi::Error::NotMapped)) => Ok(()),
         other => other,
     }

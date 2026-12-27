@@ -78,7 +78,9 @@ impl<const N: usize> Slots<N> {
         Some((word, bit))
     }
 
-    fn address(&self, index: u32) -> Option<SlotAddr> {
+    /// The address of slot `index`.
+    #[must_use]
+    pub fn address(&self, index: u32) -> Option<SlotAddr> {
         match self.cnode {
             None => Some(SlotAddr::root(index)),
             Some(cnode) => SlotAddr::within(cnode, index),

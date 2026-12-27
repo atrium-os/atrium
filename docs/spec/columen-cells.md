@@ -462,7 +462,7 @@ counted as found: 31 of 32. The one missed was a deadline rounded down, because 
 test's nanosecond was a whole number of counts; the test now uses a rate where it is
 not, and 32 of 32 are found.
 
-## 12. The rest of slice 1, and slice 2, as built (2026-12-27; not reviewed)
+## 12. The rest of slice 1, and slice 2, as built (2026-12-27; reviewed, nothing High)
 
 ### 12.1 The runtime
 
@@ -508,12 +508,13 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 
 ### 12.3 How it is checked
 
-- Host tests: 24 (`rt` 21, `root` 3). Lines with `unsafe`, declarations and blocks:
-  27 in `rt/src` and one attribute, 1 in `root/src`, 2 in `rt/tests`.
-- `sh scripts/columen-cells-smoke.sh`: 65 checks in about 20 seconds under Vaahana's
+- Host tests: 25 (`rt` 21, `root` 4). Lines with `unsafe`, declarations and blocks:
+  29 in `rt/src` and one attribute (two of them only with `test-kernel`), 2 in
+  `root/src`, 2 in `rt/tests`.
+- `sh scripts/columen-cells-smoke.sh`: 68 checks in about 20 seconds under Vaahana's
   software machine with an IOMMU and three processors, on the tree's own `--test`
   kernel with the loader built once more around it. Nothing in `columen/image` is
-  changed. 56 of the checks are lines the root task says, which must come once each,
+  changed. 59 of the checks are lines the root task says, which must come once each,
   in order, and no others.
 - **R3 is met: every method the runtime offers and every trap is made by a real trap
   and answered with success.** The gate the root task uses in this build notes which
@@ -521,12 +522,24 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
   attach, detach, a handler and its `Ack`; no device is driven.
 - The root task as it would run is booted too: it neither stops nor leaves its core.
   It cannot say more than that.
-- Planted faults, each run with an unchanged copy beside it that must pass: 23 more in
-  the host tests, 23 found; 18 that need the boot, 18 found, each by the check meant
-  for it. Two of the host tests were made stronger for this (a CNode smaller than the
-  account; slots given back after a cell's end).
+- Planted faults, each run with an unchanged copy beside it that must pass: 28 more in
+  the host tests, 28 found; 20 that need the boot, 20 found, each by the check meant
+  for it. Three of the host tests were made stronger for this (a CNode smaller than the
+  account; slots given back after a cell's end, and after an answer nobody took).
 
-### 12.4 Open
+### 12.4 The review of 2b75503, taken in
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-RT-4 | Medium | `Root::next` did not look at the kernel's mark that an answer's capabilities stayed here: the ledger would have had a row for something the cell never got | `Grants::settle`: where the caller took nothing, or the answer was not delivered, the grants it named are taken back and their rows go. Shown by the second thread, which refuses a gift |
+
+- A ticket is a type of its own that does not say its slot, so it cannot be copied:
+  a copy would outlive the ticket's deletion and nothing could call it back.
+- The second thread touches a word of the root task's static data in one life, and in
+  another the random words the kernel drew for the root task; both are its fault.
+- Cells are numbered from 1. A cell that could not be stopped is reported as that.
+
+### 12.5 Open
 
 - **A start that fails half way** leaves what it made in the ledger, where `take_back`
   finds it, but the two root slots it took are not given back: nothing looks after a

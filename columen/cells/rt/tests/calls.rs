@@ -17,7 +17,7 @@ use columen_abi::{
     Trap, CAPS_KEPT, FAULT_REPORT, FOREVER, NOTIFIED, REPLIED,
 };
 use columen_rt::buffer::{Buffer, WORDS};
-use columen_rt::cap::{self, Arg, Cap, Handler, Kernel, OFFERED};
+use columen_rt::cap::{self, Arg, Cap, Handler, Kernel, Ticket, OFFERED};
 use columen_rt::ipc::{self, Heard, Message};
 use columen_rt::{again, retype_tries, Error, Gate, Registers};
 use std::cell::RefCell;
@@ -172,8 +172,14 @@ fn every_wrapper_writes_what_the_table_says() {
     f.map(&k, Cap::at(s(2)), 0x7000, Access::Write, None)
         .unwrap();
     check(&gate, Method::FrameMap, &[s(2).raw(), 0x7001, NO_SLOT]);
-    f.map(&k, Cap::at(s(2)), 0x7000, Access::Exec, Some(Cap::at(s(9))))
-        .unwrap();
+    f.map(
+        &k,
+        Cap::at(s(2)),
+        0x7000,
+        Access::Exec,
+        Some(Ticket::bound(Cap::at(s(9)))),
+    )
+    .unwrap();
     check(&gate, Method::FrameMap, &[s(2).raw(), 0x7002, s(9).raw()]);
     seen.borrow_mut().pop();
     f.unmap(&k).unwrap();

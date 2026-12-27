@@ -10,9 +10,10 @@
     missing_docs
 )]
 
-use columen_abi::{Error as Status, MessageInfo, Method, Rights, SlotAddr};
+use columen_abi::{Error as Status, MessageInfo, Method, Rights, SlotAddr, Transfer};
 use columen_root_task::grants::{Grants, What, MOST_GRANTS};
 use columen_rt::cap::{Cap, Endpoint, ExecGrant, Frame, Kernel, Untyped};
+use columen_rt::ipc::{Heard, Message, Served};
 use columen_rt::memory::Untypeds;
 use columen_rt::{Error, Gate, Registers};
 use std::cell::{Cell, RefCell};
@@ -181,5 +182,52 @@ fn a_full_ledger_gives_nothing() {
             grants.take_back(&k, cell).unwrap();
         }
         assert!(gate.full.borrow().is_empty());
+    }
+}
+
+/// An answer that was to hand a grant over and did not leaves neither
+/// a row nor a full slot (review finding C-RT-4).
+#[test]
+fn what_an_answer_did_not_hand_over_was_not_given() {
+    let gate = Small::default();
+    let k = Kernel::new(&gate);
+    let mut grants = Grants::over(CNODE).unwrap();
+    let endpoint: Cap<Endpoint> = Cap::at(root(9));
+    grants.give(&k, 1, endpoint, Rights::READ).unwrap();
+    let late = || Err(Error::Kernel(Status::TimedOut));
+    let come = || Ok(Heard::Notified(1));
+    for (heard, replied, caps_kept, stays) in [
+        (come(), false, false, true),
+        (come(), true, true, false),
+        (late(), true, false, true),
+        (late(), true, true, false),
+        (late(), false, false, false),
+    ] {
+        let gift = grants.give(&k, 1, endpoint, Rights::READ).unwrap();
+        // The same slot each time: it was free again.
+        assert_eq!(gift.slot(), SlotAddr::within(CNODE, 2).unwrap());
+        let caps = [
+            (gift.slot(), Transfer::Copy(Rights::READ)),
+            // One of the root task's that is no grant: left alone.
+            (root(9), Transfer::Copy(Rights::READ)),
+        ];
+        let answer = Message {
+            label: 1,
+            words: &[],
+            caps: &caps,
+        };
+        let served = Served {
+            heard,
+            replied,
+            caps_kept,
+        };
+        grants.settle(&k, &answer, &served).unwrap();
+        assert_eq!(grants.of(1).count(), if stays { 2 } else { 1 });
+        assert_eq!(gate.full.borrow().len(), grants.of(1).count());
+        if stays {
+            assert_eq!(grants.undo(&k, gift.slot()), Ok(true));
+        }
+        assert_eq!(grants.undo(&k, gift.slot()), Ok(false));
+        assert_eq!(*gate.full.borrow(), BTreeSet::from([1]));
     }
 }

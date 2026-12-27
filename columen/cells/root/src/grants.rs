@@ -8,7 +8,8 @@
 //! and touches no other cell's.
 
 use columen_abi::{Rights, SlotAddr};
-use columen_rt::cap::{CNode, Cap, ExecGrant, Frame, Kernel, Kind, Untyped};
+use columen_rt::cap::{CNode, Cap, ExecGrant, Frame, Kernel, Kind, Ticket, Untyped};
+use columen_rt::ipc::{Message, Served};
 use columen_rt::memory::{Untypeds, BUSY_TRIES};
 use columen_rt::slots::Slots;
 use columen_rt::{again, ipc, Error, Gate};
@@ -126,11 +127,13 @@ impl Grants {
         cell: u64,
         grant: Cap<ExecGrant>,
         frame: Cap<Frame>,
-    ) -> Result<Cap<ExecGrant>, Error> {
+    ) -> Result<Ticket, Error> {
+        let mut ticket = None;
         self.enter(cell, What::Ticket(frame.slot()), Rights::READ, |_, slot| {
-            grant.endorse(k, frame, slot).map(|_| ())
-        })
-        .map(Cap::at)
+            ticket = Some(grant.endorse(k, frame, slot)?);
+            Ok(())
+        })?;
+        ticket.ok_or(Error::NoSlot)
     }
 
     /// Write a row for what `make` puts in a free slot. The row is
@@ -178,11 +181,7 @@ impl Grants {
                 else {
                     continue;
                 };
-                // A ticket has no owner's right and nothing under it.
-                if !matches!(row.what, What::Ticket(_)) {
-                    remove(k, || self.cnode.revoke(k, row.slot))?;
-                }
-                remove(k, || self.cnode.delete(k, row.slot))?;
+                end(k, self.cnode, &row)?;
                 self.slots.give_back(row.slot);
                 *place = None;
                 taken = taken.saturating_add(1);
@@ -190,6 +189,56 @@ impl Grants {
         }
         Ok(taken)
     }
+
+    /// Take back the one grant whose own capability is in `slot`: what
+    /// an answer was to hand over and did not. Whether there was one.
+    ///
+    /// # Errors
+    /// The kernel's; the row stays then.
+    pub fn undo<G: Gate>(&mut self, k: &Kernel<'_, G>, slot: SlotAddr) -> Result<bool, Error> {
+        let named = |r: &Row| self.slots.address(r.slot) == Some(slot);
+        let Some(place) = self.rows.iter_mut().find(|r| r.as_ref().is_some_and(named)) else {
+            return Ok(false);
+        };
+        if let Some(row) = *place {
+            end(k, self.cnode, &row)?;
+            self.slots.give_back(row.slot);
+            *place = None;
+        }
+        Ok(true)
+    }
+
+    /// After an answer: where the kernel says that its capabilities
+    /// stayed here, or that the answer was not delivered at all, the
+    /// grants it was to hand over were never given.
+    ///
+    /// # Errors
+    /// As [`Grants::undo`], at the first that could not be undone.
+    pub fn settle<G: Gate>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        answer: &Message<'_>,
+        served: &Served,
+    ) -> Result<(), Error> {
+        let delivered = served.heard.is_ok() || served.replied;
+        if delivered && !served.caps_kept {
+            return Ok(());
+        }
+        for (slot, _) in answer.caps {
+            self.undo(k, *slot)?;
+        }
+        Ok(())
+    }
+}
+
+/// End what a row stands for.
+fn end<G: Gate>(k: &Kernel<'_, G>, cnode: Cap<CNode>, row: &Row) -> Result<(), Error> {
+    // A ticket has no owner's right to revoke with, and nothing is
+    // under it: nobody can name its slot to copy it (`Ticket`).
+    if !matches!(row.what, What::Ticket(_)) {
+        remove(k, || cnode.revoke(k, row.slot))?;
+    }
+    remove(k, || cnode.delete(k, row.slot))
 }
 
 /// How often a call that takes something apart is made again: a step

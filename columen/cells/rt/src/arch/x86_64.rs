@@ -84,6 +84,24 @@ pub fn stop() -> ! {
     }
 }
 
+/// Read the word at `address`, wherever that is: for a test's thread
+/// that is to fault there. Only in a build for a test's kernel.
+///
+/// # Safety
+/// The word is mapped to be read and `address` is a multiple of 8, or
+/// nothing is mapped there and the thread is to end by it.
+#[cfg(feature = "test-kernel")]
+pub unsafe fn touch(address: u64) -> u64 {
+    let word: u64;
+    // SAFETY: by the contract. An access the compiler sees nothing
+    // of, so an address with nothing at it is the processor's matter.
+    unsafe {
+        asm!("mov {word}, [{at}]", at = in(reg) address, word = out(reg) word,
+            options(readonly, nostack, preserves_flags));
+    }
+    word
+}
+
 /// The message buffer mapped at `address`.
 ///
 /// # Safety
