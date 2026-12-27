@@ -22,5 +22,7 @@ the same module with inject 0x4000000, which charges nobody.
   first job had run after 1409 to 1439 ms.
 - **RESET_QUEUES never took the queue off** in these 12 forced closes (error 60 each time), so all of them went on to the GPU reset.
   The case where it works has not been seen.
+- **Each expected kill happened** (dmesg-all.txt, one killcharge run): 7 graphics and 7 compute closes, 4 for the exit with
+  4 hung queues (each on a VM of its own, so 4 real kills made one event), 1 by the hang check and 4 of the queues opened up front.
 - **Not fixed here:** a child that closes its dead parent's queues one by one is charged for them (`rdna2-kill-teardown`), and a wave
   kill hits every queue of its VMID.
