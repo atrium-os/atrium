@@ -431,7 +431,16 @@ PY
                 "") die "LUDUS_GUEST_PKGS must name the guest's package set (scripts/ludus-guest-pkgs.py fetch DIR), or be 'network'" ;;
                 *) python3 "$(dirname "$0")/ludus-guest-pkgs.py" check "$LUDUS_GUEST_PKGS" || die "the guest's package set at $LUDUS_GUEST_PKGS is not whole; not booting" ;;
             esac
-            export LUDUS_GUEST_PKGS ;;
+            export LUDUS_GUEST_PKGS
+            # On the iGPU every shader goes through its executor's
+            # compiler. One it refuses is found here, on the host,
+            # before a guest is booted (ludus-render/examples/igpu_shaders.rs).
+            if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
+                tree=$(cd "$(dirname "$0")/.." && pwd)
+                sh "$tree/ludus-render/shaders/build.sh" || die "the renderer's shaders did not compile"
+                (cd "$tree/ludus-render" && nice -n 19 cargo run --locked --release --example igpu_shaders) ||
+                    die "the iGPU's compiler refuses a shader of the renderer; not booting"
+            fi ;;
     esac
     VMDIR=$(mktemp -d "${TMPDIR:-/tmp}/atrium-gate.XXXXXX") || die "mktemp"
     SYSROOT="$base/sysroot"

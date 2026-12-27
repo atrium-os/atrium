@@ -3001,6 +3001,25 @@ Not yet run: it needs the iGPU.
   refuses to boot unless `LUDUS_GUEST_PKGS` names a set whose every sum
   is right (or says `network`), and the guest adds them from the files
   alone. The guest half is not yet run.
+- **Steps 3 to 6 on the iGPU: refused by its compiler (igpu-41, 27
+  December, 496cfc62, 10 of 13 and 37 of 60).** Network and packages
+  were fine. Every scene fragment shader was refused at pipeline
+  creation, so nothing drew and nothing of these steps is measured
+  there. Two limits of the executor's compiler, both the compiler's to
+  lift and neither worked round in the shader:
+  a `return` from inside a loop in a called function (GIR: "block
+  reached on two structured paths"; `unhidden` in `scene.frag`, step 5),
+  and an array read by a computed index where it starts past the 12-bit
+  offset range of its uniform block (gfx1036: "GLOBAL_LOAD_B128 offset
+  12288"; the spot maps' transforms after the light rows, step 5).
+  Reproducers: `ludus-render/examples/igpu-repro/`. Nothing else is
+  refused once those two are out of the way (tried on a scratch copy).
+- **A refused shader no longer reaches a boot.**
+  `ludus-render/examples/igpu_shaders.rs` puts every shader through that
+  compiler on the host (front end, GIR, passes, and the gfx1036 back
+  end for fragment shaders; necessary, not sufficient), and
+  `cloud-vm.sh test ludus-igpu` runs it before it boots a guest. Today
+  it says 27 shaders, 12 refused.
 - **To run, in three boots:** the fixtures stage once (the reference
   program's 34 tests on the iGPU), and the 1080p big play with and
   without `LUDUS_BIG_LIT`, three frame-time medians each; M4's game at
