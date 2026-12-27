@@ -3103,22 +3103,35 @@ its command and, from igpu-46 on, the host's load every ten seconds.
 | igpu-47 | unlit | 34.1 (32.2, 35.4) | 22.1 | 12.5 | 16.0 | 1.63, 558 | yes |
 | igpu-48 | unlit | 34.0 (32.3, 35.8) | 21.7 | 12.8 | 16.0 | 1.61, 557 | yes |
 
-- **igpu-45 is not counted.** Another job was using the machine (load
-  1.97 before the boot, a compile and a file copy during it) and every
-  part is about 5% slower together. The lit arm so has two clean runs,
-  which agree to 0.04 ms, and not the three the rule asks for.
+- **igpu-45 is not counted, by a rule set after it ran.** Its result
+  is in the table in full, for a reader who would rule otherwise.
+  Another job was using the machine (the host's 1-minute load was 1.97
+  just before the boot, with a compile and a file copy during it) and
+  every part is about 5% slower together. The rule, written after
+  seeing that run and applied from igpu-46 on by the boot itself: a
+  run whose host load is above 1.0 just before the boot is not made,
+  or not counted. The lit arm so has two clean runs, which agree to
+  0.04 ms, and not the three the rule on timings asks for.
+- **The host's load.** Not recorded for igpu-43; 0.25 before the boot
+  only for igpu-44; 1.97 before igpu-45; from igpu-46 on sampled every
+  ten seconds through the run (0.45, 0.30 and 0.44 before the boots,
+  1.1 to 1.8 during the big plays, where only the guest itself was
+  above 20% of a processor).
 - **What the lights cost.** The lamp and the spot that casts shadows
-  add 8.4 ms a frame at 1080p (34.1 to 42.5): 7.6 ms in the scene pass,
-  which reads the clusters and the spot's map for every pixel, and
-  the rest in the spot's shadow pass, about one more pass a frame at
-  under half a millisecond.
+  add about 8 to 8.5 ms a frame at 1080p: the difference between the
+  medians of two lit runs and of three unlit ones. Roughly 7.5 ms of
+  it is in the scene pass, which reads the clusters and the spot's map
+  for every pixel, and the rest in the spot's shadow pass, about one
+  more pass a frame; that split is from the medians of the parts,
+  which are not summed frame by frame, so it is approximate.
 - **What the shadows cost.** Unlit, 1.2 shadow passes a frame at 1.6 ms
   each, so about 1.9 ms a frame; lit, 2.2 passes a frame, about 2.3 ms.
   The yard is a small level: nearly every frame draws the sun's first
   map alone, so these runs do not show what three sun passes cost in a
-  frame that moves through a wide level. By the pass time here it is
-  at most about 5 ms; that is an estimate, and the measurement in a
-  wide level is still owed (§9.28).
+  frame that moves through a wide level. That cost is not measured:
+  it is estimated at about 5 ms or less from one pass's time here, and
+  the measurement is owed (§9.28); it needs a level with all three
+  maps active.
 - **Beside M5.** M5 closed at 24.9 ms for this play unlit. It is 34.1
   now: the finish every material became in step 2 is most of it (32 ms
   measured then), and the wider light block and the sun's further maps
@@ -3133,7 +3146,9 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   notice when another app holds the GPU; the package index's signature
   for `ludus-guest-pkgs.py`; `LUDUS_ONLY_TESTS` run once in a guest.
   The module of these runs lacks the driver's later handover wipe and
-  address-range limit, so they say nothing about isolation.
+  address-range limit: they say nothing about isolation, and since
+  those add work when the GPU changes hands, the times may be slightly
+  higher on today's driver. They were not rerun on it.
 
 ## 10. Where it will not work
 
