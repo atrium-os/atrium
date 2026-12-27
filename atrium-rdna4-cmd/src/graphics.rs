@@ -1728,6 +1728,10 @@ pub struct RenderPassBuilder {
     next_depth_htile: Option<DepthHtile>,
     /// The bound depth target has HTILE: its metadata is flushed with it.
     depth_htile_bound: bool,
+    /// GFX10.3: a dword the CP may write and poll, for waiting until the CB
+    /// and DB flush of a barrier in a pass has landed
+    /// ([`Self::set_gfx10_flush_wait_va`]).
+    gfx10_flush_wait_va: Option<u64>,
 }
 
 /// A depth target's HTILE for the next GFX10.3 render pass
@@ -1805,6 +1809,7 @@ impl RenderPassBuilder {
             gfx10_kill_export: true,
             next_depth_htile: None,
             depth_htile_bound: false,
+            gfx10_flush_wait_va: None,
         }
     }
 
