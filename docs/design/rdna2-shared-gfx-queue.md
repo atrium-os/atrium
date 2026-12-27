@@ -686,7 +686,8 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   attach or a GPU reset is zeroed at attach and in each recovery
   (`rdna2_gds_zero`). A failure is logged and counted (`gds_zero_failed`) and
   tried once more at the next handover; if that fails too, GDS keeps what it held
-  and work goes on (control: `turns_test` 0x1000). With `clean_gds` on, the
+  and work goes on (controls: `turns_test` 0x1000, and
+  0x2000, where only the first try fails). With `clean_gds` on, the
   handover's clean must zero it, or nobody gets the GPU. The remedy
   between owners, kenv `clean_gds` (off until it has run): the cleaner zeroes
   all 64 KiB from VMID 0 with `DMA_DATA` at every handover. It goes on by

@@ -779,6 +779,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_SW_HANG	0x400	/* one switch after an app's work hangs */
 #define RDNA2_TURN_TEST_PERF	0x800	/* a handover leaves the counters on */
 #define RDNA2_TURN_TEST_GDS_FAIL 0x1000	/* rdna2_gds_zero's job is not run */
+#define RDNA2_TURN_TEST_GDS_ONCE 0x2000	/* the first time only */
 int	rdna2_switch_prepare(struct rdna2_softc *sc);
 void	rdna2_switch_free(struct rdna2_softc *sc);
 int	rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q);

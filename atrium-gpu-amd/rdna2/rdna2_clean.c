@@ -441,8 +441,11 @@ gds_zero_run(struct rdna2_softc *sc)
 	u_int slot;
 	int err;
 
-	if ((sc->turn_test & RDNA2_TURN_TEST_GDS_FAIL) != 0)
+	if ((sc->turn_test & (RDNA2_TURN_TEST_GDS_FAIL |
+	    RDNA2_TURN_TEST_GDS_ONCE)) != 0) {
+		sc->turn_test &= ~RDNA2_TURN_TEST_GDS_ONCE;
 		return (EIO);
+	}
 	if ((slot = clean_slot(sc)) == n)
 		return (EBUSY);
 	memset(&ib, 0, sizeof(ib));
