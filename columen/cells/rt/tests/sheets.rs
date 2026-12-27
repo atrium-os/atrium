@@ -116,15 +116,18 @@ fn what_is_written_is_read_wherever_the_sheets_meet() {
     assert_eq!(bits, [21, 22]);
 
     let mut sheets = Sheets::begin(&k, &memory, 9, 2).unwrap();
-    assert_eq!((sheets.bytes(), sheets.frame(0).is_none()), (0, true));
+    assert_eq!(
+        (sheets.bytes(), sheets.frame_on_a_host(0).is_none()),
+        (0, true)
+    );
     for n in 1..=3 {
         sheets.add(&k, &memory).unwrap();
         assert_eq!(sheets.bytes(), n * SHEET);
         let slot = SlotAddr::within(9, n as u32).unwrap();
-        assert_eq!(sheets.frame(n - 1).unwrap().slot(), slot);
+        assert_eq!(sheets.frame_on_a_host(n - 1).unwrap().slot(), slot);
     }
     assert_eq!(sheets.add(&k, &memory), Err(Error::NoSlot));
-    assert!(sheets.frame(3).is_none());
+    assert!(sheets.frame_on_a_host(3).is_none());
 
     let mut space = Space::new(Cap::at(SlotAddr::root(1)));
     let mut slots: Slots = Slots::of_cnode(3, 4).unwrap();

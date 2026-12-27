@@ -73,7 +73,7 @@ impl Fill for Page {
 impl Paper for Page {
     fn write(&mut self, sheets: &Sheets, at: u64, bytes: &[u8]) -> Result<(), Error> {
         for ((n, within), byte) in Page::pieces(sheets, at, bytes.len()).zip(bytes) {
-            let id = self.of(sheets.frame(n).unwrap());
+            let id = self.of(sheets.frame_on_a_host(n).unwrap());
             let mut all = self.bytes.borrow_mut();
             all.entry(id).or_insert_with(|| vec![0; SHEET])[within] = *byte;
         }
@@ -83,7 +83,7 @@ impl Paper for Page {
     fn read(&mut self, sheets: &Sheets, at: u64, into: &mut [u8]) -> Result<(), Error> {
         let length = into.len();
         for ((n, within), byte) in Page::pieces(sheets, at, length).zip(into) {
-            let id = self.of(sheets.frame(n).unwrap());
+            let id = self.of(sheets.frame_on_a_host(n).unwrap());
             *byte = self.bytes.borrow()[&id][within];
         }
         Ok(())

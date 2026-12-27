@@ -78,13 +78,20 @@ impl Sheets {
         usize::try_from(self.count).map_or(0, |n| n.saturating_mul(SHEET))
     }
 
-    /// Sheet `n`, to be named to the kernel. It is mapped by a
-    /// [`Paper`] and nobody else: like a program's own stack, it is
-    /// not to be mapped a second time.
-    #[must_use]
-    pub fn frame(&self, n: usize) -> Option<Cap<Frame>> {
+    /// Sheet `n`, for the window alone to name to the kernel: whoever
+    /// else had the capability could give it to somebody who writes
+    /// there after what is in it was checked.
+    pub(crate) fn frame(&self, n: usize) -> Option<Cap<Frame>> {
         let n = u32::try_from(n).ok().filter(|n| *n < self.count)?;
         self.slot(n).map(Cap::at)
+    }
+
+    /// The same for a test on a host, which has a window of its own.
+    /// No cell can be built with it.
+    #[cfg(not(target_os = "none"))]
+    #[must_use]
+    pub fn frame_on_a_host(&self, n: usize) -> Option<Cap<Frame>> {
+        self.frame(n)
     }
 }
 
