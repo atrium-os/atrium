@@ -116,6 +116,22 @@ fn steer(input: Res<Input>, mut physics: ResMut<Physics>, balls: Query<(&Body, &
     }
 }
 
+/// The worker's counts once it has drawn the version committed last: a
+/// commit does not wait for its frame, so asked at once the counts may
+/// be those of the version before.
+fn drawn(game: &mut Game) -> ludus_scene::Stats {
+    let asked = std::time::Instant::now();
+    loop {
+        let commits = game.link().commits;
+        let stats = game.link_mut().scene().stats().unwrap();
+        if stats.shown == commits {
+            return stats;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(60), "version {commits} was never drawn: {stats:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn play(tag: &str, hold: Option<Button>) -> (Vec3, Vec<(u64, u64)>, u64) {
     let store = Store::new(tag);
     let cube = cube();
@@ -129,7 +145,7 @@ fn play(tag: &str, hold: Option<Button>) -> (Vec3, Vec<(u64, u64)>, u64) {
 
     // Opening sent the level and committed it once. The one geometry is on
     // the device, once: 8 vertices at 32 bytes, 36 indices.
-    let after_open = game.link_mut().scene().stats().unwrap();
+    let after_open = drawn(&mut game);
     assert_eq!(after_open.device_bytes, 8 * 32 + 36 * 4);
     assert_eq!(game.link().commits, 1);
     let opened_bytes = game.link().sent_bytes();
@@ -162,7 +178,7 @@ fn play(tag: &str, hold: Option<Button>) -> (Vec3, Vec<(u64, u64)>, u64) {
     assert_eq!(game.transform(marker).unwrap().translation, Vec3::new(-4., 1., 0.));
 
     // Moving sent placements and nothing else: the device holds what it held.
-    let stats = game.link_mut().scene().stats().unwrap();
+    let stats = drawn(&mut game);
     assert_eq!(stats.device_bytes, after_open.device_bytes, "no geometry went to the device for a move");
     let commits = game.link().commits;
     assert!(stats.shown <= commits && stats.shown + 1 >= commits, "the worker is at most one version behind");
@@ -388,7 +404,7 @@ mod through_limend {
 
         let mut game = Game::open(granted.scene, &level(geometry), Clock::Stepped).unwrap();
         // The geometry came from the directory the game passed.
-        assert_eq!(game.link_mut().scene().stats().unwrap().device_bytes, 8 * 32 + 36 * 4);
+        assert_eq!(drawn(&mut game).device_bytes, 8 * 32 + 36 * 4);
         for _ in 0..20 {
             game.frame().unwrap();
         }
@@ -469,7 +485,7 @@ fn ten_thousand_crates_go_as_one_batch_and_a_moved_one_costs_one_row() {
     let (scene, last) = watched(&store);
     let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
     let marker = game.named("marker").unwrap();
-    let before = game.link_mut().scene().stats().unwrap();
+    let before = drawn(&mut game);
 
     let rows: Vec<_> = (0..10_000u32).map(|i| (stood(i, 100), [200, (i % 256) as u8, 90])).collect();
     let sent = game.link().sent_bytes();
@@ -479,7 +495,7 @@ fn ten_thousand_crates_go_as_one_batch_and_a_moved_one_costs_one_row() {
     // 52 bytes a crate, and the records' headers: under 3% more.
     let cost = game.link().sent_bytes() - sent;
     assert!((520_000..536_000).contains(&cost), "ten thousand crates cost {cost} bytes on the wire");
-    let held = game.link_mut().scene().stats().unwrap();
+    let held = drawn(&mut game);
     assert_eq!(held.device_bytes, before.device_bytes + 520_000, "the crates' mesh was on the device already");
 
     // A frame in which no crate moves sends no row (the level's ball is
@@ -493,7 +509,7 @@ fn ten_thousand_crates_go_as_one_batch_and_a_moved_one_costs_one_row() {
     assert_eq!(game.link().rows, 1);
     let bytes = game.link().last_bytes - still;
     assert!((52..52 + 40).contains(&bytes), "one moved crate costs {bytes} bytes");
-    let after = game.link_mut().scene().stats().unwrap();
+    let after = drawn(&mut game);
     assert_eq!(after.device_bytes, held.device_bytes + 52);
 
     // Neighbours go together, others apart; a tint is an edit like a move.
@@ -1149,14 +1165,14 @@ fn a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them() {
     let (scene, seen) = coloured(&store);
     let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
     game.frame().unwrap();
+    assert_eq!(drawn(&mut game).lights_left_out, 0);
     let mut link = game.link_mut();
-    assert_eq!(link.scene().stats().unwrap().lights_left_out, 0);
     for _ in 0..40 {
         link.scene().light(&lamp).unwrap();
     }
     drop(link);
     game.frame().unwrap();
-    let lacking = game.link_mut().scene().stats().unwrap().lights_left_out;
+    let lacking = drawn(&mut game).lights_left_out;
     game.quit().unwrap();
     seen.recv_timeout(Duration::from_secs(60)).unwrap();
     assert!(lacking >= 8, "forty lights in one place leave out {lacking}");
