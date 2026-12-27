@@ -12,6 +12,10 @@
 //!
 //! For information only, the same pass without the barrier reports how many
 //! pixels read the cleared 0 (a race, so not checked).
+//!
+//! `PASS_BARRIER_ATTACHMENTS=1` adds the colour output to the barrier's and
+//! the dependency's source stages, so the executor must also flush the CB
+//! and DB inside the pass (on gfx1036, and wait for that flush).
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::Operand;
@@ -237,12 +241,19 @@ fn main() -> std::process::ExitCode {
         let subpass = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&color_ref)];
+        let attachments = std::env::var("PASS_BARRIER_ATTACHMENTS").is_ok_and(|v| v == "1");
+        let (mut src_stages, mut src_access) = (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_WRITE);
+        if attachments {
+            src_stages |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            src_access |= vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        }
+        println!("the barrier's source stages: {src_stages:?}");
         let self_dep = vk::SubpassDependency {
             src_subpass: 0,
             dst_subpass: 0,
-            src_stage_mask: vk::PipelineStageFlags::FRAGMENT_SHADER,
+            src_stage_mask: src_stages,
             dst_stage_mask: vk::PipelineStageFlags::FRAGMENT_SHADER,
-            src_access_mask: vk::AccessFlags::SHADER_WRITE,
+            src_access_mask: src_access,
             dst_access_mask: vk::AccessFlags::SHADER_READ,
             dependency_flags: vk::DependencyFlags::empty(),
         };
@@ -340,8 +351,8 @@ fn main() -> std::process::ExitCode {
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, write_pipe);
             dev.cmd_draw(cb, 3, 1, 0, 0);
             if barrier {
-                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
-                dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                let mb = [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                dev.cmd_pipeline_barrier(cb, src_stages, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
             }
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, read_pipe);
             dev.cmd_draw(cb, 3, 1, 0, 0);
