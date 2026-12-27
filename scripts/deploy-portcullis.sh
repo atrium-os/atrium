@@ -33,7 +33,9 @@ TARGET="${TARGET:-aarch64-unknown-freebsd}"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 START=${START:-1}
 SSHOPT="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-g() { ssh $SSHOPT -p 2222 root@localhost "$@"; }
+# The guest's ssh port: cloud-vm.sh and run-vm.sh export VM_SSH_PORT; 2222 is their default.
+PORT="${VM_SSH_PORT:-2222}"
+g() { ssh $SSHOPT -p "$PORT" root@localhost "$@"; }
 
 host_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -125,7 +127,7 @@ echo "=== binaries -> /usr/local/bin ==="
 rc=0
 for b in $PORTCULLIS_STACK_BINS; do
     if [ -x "$BIN_DIR/$b" ]; then
-        if scp $SSHOPT -P 2222 "$BIN_DIR/$b" root@localhost:/usr/local/bin/ >/dev/null 2>&1; then
+        if scp $SSHOPT -P "$PORT" "$BIN_DIR/$b" root@localhost:/usr/local/bin/ >/dev/null 2>&1; then
             # Gate on the INPUT landing, not on scp's exit status: assert the
             # bytes AT THE DESTINATION are the bytes we built.
             want=$(host_sha256 "$BIN_DIR/$b")
@@ -151,7 +153,7 @@ for f in "$BSD/portcullis/jaild/etc/atrium-jaild" \
          "$BSD/portcullis/portcullisd/etc/atrium-portcullisd-bootstrap" \
          "$BSD/dispensator/etc/atrium-dispensatord"; do
     [ -f "$f" ] || { echo "  MISSING in tree: $f"; rc=1; continue; }
-    scp $SSHOPT -P 2222 "$f" root@localhost:/usr/local/etc/rc.d/ >/dev/null 2>&1 \
+    scp $SSHOPT -P "$PORT" "$f" root@localhost:/usr/local/etc/rc.d/ >/dev/null 2>&1 \
         && printf '  %-34s ok\n' "$(basename "$f")" || { printf '  %-34s COPY FAILED\n' "$(basename "$f")"; rc=1; }
 done
 
@@ -160,7 +162,7 @@ echo "=== devfs rulesets -> /usr/local/etc/atrium/devfs.rules ==="
 # ruleset has no rules (portcullis.md §9.1b), so deploying the daemons without
 # the rules would fail every service that asks for 20/21/22 — correctly, but
 # for a reason this script can prevent. Loaded now and on every boot.
-scp $SSHOPT -P 2222 "$BSD/etc/atrium.devfs.rules" root@localhost:/root/atrium.devfs.rules >/dev/null 2>&1 \
+scp $SSHOPT -P "$PORT" "$BSD/etc/atrium.devfs.rules" root@localhost:/root/atrium.devfs.rules >/dev/null 2>&1 \
   && g 'mkdir -p /usr/local/etc/atrium &&
         install -m 644 /root/atrium.devfs.rules /usr/local/etc/atrium/devfs.rules &&
         sysrc -q devfs_rulesets="/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules" >/dev/null &&
@@ -172,7 +174,7 @@ scp $SSHOPT -P 2222 "$BSD/etc/atrium.devfs.rules" root@localhost:/root/atrium.de
 echo "=== pf isolation -> /usr/local/etc/atrium/pf.conf ==="
 # ★★ Before any daemon starts: jaild refuses a networked jail unless these
 # rules are loaded (network.md §0) — without them an app reached the host.
-scp $SSHOPT -P 2222 "$BSD/etc/atrium.pf" root@localhost:/root/atrium.pf >/dev/null 2>&1 \
+scp $SSHOPT -P "$PORT" "$BSD/etc/atrium.pf" root@localhost:/root/atrium.pf >/dev/null 2>&1 \
   && g 'mkdir -p /usr/local/etc/atrium
 E='"$EGRESS_IF"'
 [ -n "$E" ] || E=$(route -n get default 2>/dev/null | awk '"'"'/interface:/{print $2}'"'"')
@@ -228,13 +230,13 @@ awk -v plain="$plain" '!done && /^\[/ { print "plain_app_data = " plain "\n"; do
 echo "  plain_app_data = $plain"
 if sh "$BSD/scripts/jaild-policy-merge.sh" "$BSD/etc/jaild.policy.toml" "$live" \
         > "$tmpd/jaild.policy.toml" 2> "$tmpd/merge.log" \
-   && scp $SSHOPT -P 2222 "$tmpd/jaild.policy.toml" "$tmpd/volumes.policy.toml" \
+   && scp $SSHOPT -P "$PORT" "$tmpd/jaild.policy.toml" "$tmpd/volumes.policy.toml" \
         root@localhost:/etc/atrium/ >/dev/null 2>&1; then
     echo "  policies ok ($(sed 's/^jaild-policy-merge: //' "$tmpd/merge.log"))"
 else
     echo "  policies FAILED: $(cat "$tmpd/merge.log")"; rc=1
 fi
-scp $SSHOPT -P 2222 "$BSD"/etc/services.d/*.toml \
+scp $SSHOPT -P "$PORT" "$BSD"/etc/services.d/*.toml \
     root@localhost:/etc/atrium/services.d/ >/dev/null 2>&1 \
     && echo "  services.d ok ($(ls "$BSD"/etc/services.d/*.toml | wc -l | tr -d ' ') manifests)" \
     || { echo "  services.d FAILED"; rc=1; }

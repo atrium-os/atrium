@@ -1,0 +1,2 @@
+PASS: lds-cu excl einval: a graphics queue refused (EINVAL), then a handover that cleans, x20 (20 EINVAL, 20 made, cleans +20, gpu_resets +0; want 20, 20, 20, 0)
+si_leftover einval: PASS
