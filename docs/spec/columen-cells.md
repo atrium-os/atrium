@@ -503,8 +503,8 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 - **A CNode is written only through a capability in the root CNode.** The kernel names
   the slot a CNode method changes by the invoked capability's index in the caller's
   root CNode, so a method made on a CNode capability kept in a second CNode is
-  `InvalidSlot`. A cell's own CNode therefore takes a slot of the root CNode. The
-  loader and the memory manager have to plan their root slots with this.
+  `InvalidSlot`. A cell's own CNode therefore takes a slot of the root CNode while it is filled. This is meant (kernel thread,
+  2026-12-27); it can be moved to a second CNode afterwards and back when needed.
 
 ### 12.3 How it is checked
 

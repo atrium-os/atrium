@@ -4,8 +4,12 @@ use crate::buffer::{self, Buffer};
 use crate::clock::{self, Clock};
 use crate::{Gate, Registers};
 use columen_abi::boot::{Info, HEADER_WORDS};
+use columen_abi::x86_64::TRAP_PAGE_CALL;
 use core::arch::asm;
 use core::sync::atomic::AtomicU64;
+
+// The page begins with the call: its address is the call's.
+const _: () = assert!(TRAP_PAGE_CALL == 0);
 
 /// A cell's page of trap stubs: the only place its traps are made
 /// from. It begins with the trap instruction and a return.

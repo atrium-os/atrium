@@ -1,6 +1,7 @@
 # The memory manager on Columen: its first small form
 
-Status: design note, 2026-12-27, not reviewed, nothing built. Slice 3 of
+Status: design note, 2026-12-27, reviewed the same day (nothing High; §9 is the review
+and wins where a section above differs), nothing built. Slice 3 of
 [columen-cells.md](columen-cells.md) §9. What it grows into is
 [the system above Columen](atrium-microkernel-system.md) §4, which stands as written.
 
@@ -12,6 +13,9 @@ and from then on memory is given to a cell, charged to it and taken back in one 
 In this form: a cell's memory for its own kernel objects (its allowance), ordinary
 pages mapped into its address space on request, a limit for each cell, and taking all
 of it back when the cell ends.
+
+It holds a capability to the address space of every cell it serves and can map anything
+there: it is in the critical set, and is trusted with every cell's memory.
 
 Not in this form, each to be added behind the same interface: paging on a fault,
 overcommit (here a limit is refused when the machine has not that much left), memory
@@ -180,3 +184,63 @@ task says which fault and stops.
    empty cell from an image of its own.
 2. The manager's library with its model test.
 3. The manager's cell, the root task as opener, and the smoke checks.
+
+## 9. The review (5165855, nothing High) and what changes
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-MM-1 | Medium | what names an object of a chunk without descending from it, and does the name die with the object? A loader's ticket for a frame whose memory is another cell's by now would be the bad case | answered by the kernel thread, below |
+| C-MM-2 | Low | `LetGo` frees nothing inside a chunk: a cell that gets and lets go in turn uses its chunks up with few live pages and meets its limit | a stated limit of this form, not a leak. The model test has it: churn within the limit is refused after a known number of rounds, and a chunk whose last page went is whole again |
+
+- **M1.** One size now. Every answer that speaks of chunks says their size
+  (`chunk_bits`), so no client has it as a constant and a second pool changes no
+  interface.
+- **M2.** Whatever was made from the chunk descends from the manager's capability,
+  wherever copies went, so one `Revoke` ends it. A cell may pass its owner's copy to
+  another cell: the `Revoke` reaches it there, and the charge stays with the account.
+- **M2, "begins again" is not at once.** After the `Revoke` is done, frames that a core
+  or the IOMMU has not answered for are still held, and `Retype` says `Busy`. A chunk
+  counts as free only when its first `Retype` after the `Revoke` has succeeded.
+- **M3. `Close` makes one bounded step of one `Revoke` a call** and answers "more"; its
+  caller calls again. The manager never loops on it.
+- **M3. The manager is a passive server**: it has no time of its own, runs on its
+  caller's, and has a reserve (kernel §6.2b). A cell that calls without end, or makes
+  its chunks slow to take apart, pays for it out of its own budget. Its rules are the
+  kernel's for such a server: a reserve sized for what lends no time, and
+  `Reply.Meeting` asked at its give-up points, which are between two frames of a `Get`
+  and between two steps of a `Close`. A request whose caller has gone is dropped there,
+  and what `Get` had mapped for it is let go.
+- **M4. An opener reaches the accounts it opened** and no others. Each has a badge of its
+  own and an account records its opener.
+- **M5. The reserve is computed.** The build knows the sizes of the images; the root task
+  adds up their segments, objects and stacks with a stated margin, holds the sum against
+  what it keeps, and stops at boot if it is short.
+- **M6.** Left out.
+- **`Space`** takes an address space and nothing else, and one for an account: a second is
+  refused while the first is there.
+- **`Get` may do part.** `Map` can say `Busy`; the bound of 256 pages holds with it. The
+  answer says how many pages were done, and the caller asks for the rest.
+
+### 9.1 What names an object of a chunk after the chunk was revoked
+
+From the kernel thread, 2026-12-27. The kernel's rule: a link that is no capability is
+cut when its object's last capability goes, or carries the object's birth stamp, which is
+never used twice, and is checked when it is used.
+
+- **A ticket or a bound grant** has the stamp, which `Map` compares: for a frame or a
+  space that is gone it maps nothing, whatever lies there now. It stays in its slot, of
+  no use, until deleted. So the bad case cannot happen.
+- **A trap page** is registered for good. If its frame goes, that address space can make
+  no call again. **Trap pages never come from a chunk that can be taken back before the
+  cell ends.**
+- **A fault endpoint and a bound notification's address** are numbers of slots in the
+  thread's root CNode, looked up each time. Nothing dangles, but whoever fills that slot
+  with something else redirects the thread's faults.
+- Threads, Reply objects, notifications, lent and reserve time and DMA domains hold
+  capabilities or are let go when the object goes.
+- Still to be confirmed by the kernel thread, which writes the list into the kernel spec
+  and builds a test for it: what a thread destroyed from other memory still holds of a
+  chunk, and how long the IOMMU may take to answer.
+
+No code that takes a chunk back is merged before that is confirmed. Step 1 of §8 takes
+none back and does not wait.
