@@ -1,0 +1,38 @@
+
+running 3 tests
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 17233 of 921551 differ, 6 without the sun, 55900 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+FAILED
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ball 6437; lit 1828 of 921534 differ, 173297 unlike every alpha unread; through the fence's holes 19664 px lit, 40 wrong; with the sun from a side the holes light 4705 px of its shadow, 4703 wrong; blended 98501 px, 2 wrong, 19535 under both; the absent ball would shade 12769 px, 11 of them wrong; swapped 0 apart; shown worst 1
+FAILED
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching further: 969 differ, 1005 from before
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+FAILED
+
+failures:
+
+---- a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them stdout ----
+
+thread 'a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them' (100288) panicked at tests/reference.rs:2592:13:
+a batch of blocks, cut out: 17233 of 921551 pixels differ: 213 px brighter than the reference and 17020 darker, in x 219..=873 y 93..=719, most on (pixels, object) [(6227, 0), (682, 14), (592, 1), (520, 26)]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them stdout ----
+
+thread 'cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them' (100299) panicked at tests/reference.rs:2480:5:
+4703 of 4705 px lit through the holes are not, with the sun from a side
+
+---- spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them stdout ----
+
+thread 'spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them' (100310) panicked at tests/reference.rs:2707:13:
+finishes, cut out and blended, turned: 14088 pixels differ: 329 px brighter than the reference and 13759 darker, in x 109..=951 y 187..=639, most on (pixels, object) [(8831, 1), (4280, 3), (525, 2), (306, 4)]
+
+
+failures:
+    a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them
+    cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them
+    spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 31 filtered out; finished in 24.35s
+
