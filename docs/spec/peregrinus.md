@@ -1038,9 +1038,21 @@ inside the call, made or refused, where Windows always answers "would block" and
 reports through FD_CONNECT; about one launch in ten lost that event. Both fixed in
 Vaahana (PR 177).
 
-Not done yet: a Windows program reaching a server outside the machine (the full-network
-run above talks to itself); a real networked Windows app; DNS from inside the jail
-beyond what the sockets test looks up.
+Reaching outside the machine (2026-12-27; spawn check now 28, `WINFETCH` = Vaahana's
+`tests/windows/winfetch.exe`): with `network = "full"` a Windows program in its jail looks
+up a public name and downloads 300 000 fresh random bytes from a server outside the guest,
+and the sum matches; the machine it runs on stays out of reach (its sshd answers the guest
+itself, and is silent to the app). With `network = "loopback"` the same steps look nothing
+up, get "network unreachable", and the server sees no request.
+
+Four more engine faults came out (Vaahana PR 178): a failed non-blocking connect's error
+was used up by the runtime, so the program's own `getsockopt(SO_ERROR)` said the connect
+had worked; `WSAPoll` on a non-blocking connect hung, and about one time in six called a
+refused one made; and PR 177 had made a connect with no
+route wait instead of failing in the call.
+
+Not done yet: a real networked Windows app; TLS from a Windows program; IPv6 from a routed
+jail.
 
 ## 11. If Columen replaces FreeBSD
 

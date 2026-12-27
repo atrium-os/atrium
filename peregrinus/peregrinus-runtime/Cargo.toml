@@ -34,7 +34,7 @@ serde_json = "1"
 vaahana-x86-user = { git = "https://github.com/girivs82/vaahana.git", rev = "31d6c3bc9d35cd40c407be88a6f2a36d1385f62d", default-features = false, features = ["win-rt"], optional = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-vaahana-x86-user-native = { package = "vaahana-x86-user", git = "https://github.com/girivs82/vaahana.git", rev = "9d2d41d0180aefa2ff9a7a9129324c6fdcbbe9b7", default-features = false, features = ["win-rt", "win-shims"], optional = true }
+vaahana-x86-user-native = { package = "vaahana-x86-user", git = "https://github.com/girivs82/vaahana.git", rev = "188580983ef66a55c92cc7d9d412c558508cb652", default-features = false, features = ["win-rt", "win-shims"], optional = true }
 
 [dev-dependencies]
 aqueduct = { path = "../../aqueduct" }
