@@ -107,9 +107,11 @@ tar -C "$S" -czf "$W/stage.tgz" .
   # target's own answer); this guest's does, for the run.
   cp jaild.policy.toml /etc/atrium/jaild.policy.toml
   grep -q '^allow_rctl' /etc/atrium/jaild.policy.toml || printf '\n[resource_control]\nallow_rctl = true\n' >> /etc/atrium/jaild.policy.toml
-  # The commit limit is the memory limit (jaild adds swapuse:deny beside memoryuse:sigkill).
-  grep -q '^commit_percent' /etc/atrium/jaild.policy.toml || awk '{print} /^allow_rctl/{print \"commit_percent = 100\"}' /etc/atrium/jaild.policy.toml > jp.new && cp jp.new /etc/atrium/jaild.policy.toml
-  grep -c '^commit_percent = 100' /etc/atrium/jaild.policy.toml > commit.set
+  # The machine turns commit limits on at 200 (jaild adds swapuse:deny beside memoryuse:sigkill);
+  # the Windows classes' own share in [class_commit_percent] is 100, and that is what the
+  # hog check below sees. This file was just copied from the tree, so it has no value yet.
+  awk '{print} /^allow_rctl/{print \"commit_percent = 200\"}' /etc/atrium/jaild.policy.toml > jp.new && cp jp.new /etc/atrium/jaild.policy.toml
+  grep -c '^commit_percent = 200' /etc/atrium/jaild.policy.toml > commit.set
   service atrium-jaild restart >/dev/null 2>&1; sleep 3
   pgrep -x portcullisd >/dev/null || { mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock
       daemon -f -o $P/portcullisd.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4; }

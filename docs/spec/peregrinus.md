@@ -822,8 +822,15 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
      three rules (`memoryuse`, `swapuse`, `maxproc`), none doubled, none lost.
   What follows: 100 fits the Windows lane (about 45 MiB reserved per process before use)
   but is tight for native programs, and any program that forks with a large heap needs
-  twice its size. One percentage for every class is a blunt tool; a per-class value, or
-  200 as a general bound, is the choice to make before enabling it.
+  twice its size, so one percentage for every class is a blunt tool. Built the same day
+  (Shankar: per-class value): `[class_commit_percent]` in `etc/jaild.policy.toml` gives a
+  system call class its own share, and ships with `windows = 100` and
+  `windows-spawn = 100`. It says how much, not whether: only a machine whose
+  `[resource_control]` sets `commit_percent` gives any jail a commit limit, and a class
+  with no row takes the machine's value. With the machine at 200 in the cloud guest, the
+  spawn check's jails got `swapuse:deny` equal to their limit (the 256 MiB program is
+  refused at 208 MiB) and an image decoder worker's 256 MiB jail got 512 MiB. No machine
+  sets `commit_percent` yet.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:

@@ -1196,7 +1196,7 @@ fn handle_create(
         /* The commit limit, for a jail with a memory limit (not a build
          * jail: a compiler's limits are Fabrica's own). */
         if let (None, Some(mb)) = (&build_rctl, l.memoryuse_mb) {
-            let commit = policy.resource_control.commit_limit_mb(mb)
+            let commit = policy.commit_limit_mb(req.syscall_profile.as_deref(), mb)
                 .map_err(|detail| JaildError::PolicyViolation { rule: "resource_control.commit_percent", detail })?;
             if let Some(c) = commit {
                 rules.push(ffi::commit_rule(&req.name, c).map_err(|e| JaildError::PolicyViolation {
