@@ -499,6 +499,8 @@ rdna2_turn_run(struct rdna2_softc *sc)
 			sc->turn_kind = kind;
 			sc->turn_owner = owner;
 			sc->turn_valid = true;
+			/* Its first graphics job gets the switch sequence. */
+			sc->gq_valid = false;
 			sc->turn_handovers++;
 			sc->turn_us_last = (u_int)(t0 / SBT_1US);
 			if (sc->turn_us_last > sc->turn_us_max)

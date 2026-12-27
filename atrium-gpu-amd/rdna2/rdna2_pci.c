@@ -465,6 +465,24 @@ priv_uint_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/* CP_ME_CNTL as it reads now. Root. */
+static int
+me_cntl_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = rdna2_me_cntl(sc);
+	rdna2_gfx_put(sc);
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 /* The same for a flag, read as SYSCTL_ADD_BOOL gives it. */
 static int
 priv_bool_sysctl(SYSCTL_HANDLER_ARGS)
@@ -866,6 +884,16 @@ rdna2_attach(device_t dev)
 	    "turn_overruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->turn_overruns, 0, priv_uint_sysctl, "IU",
 	    "turns: queues killed past the limit with others waiting");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "switches", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->switches, 0, priv_uint_sysctl, "IU",
+	    "graphics state cleared on the shared ring for another owner");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "me_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    me_cntl_sysctl, "IU",
+	    "CP_ME_CNTL: bit 24, the constant engine is halted");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "turn_overlap", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,

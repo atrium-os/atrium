@@ -630,9 +630,10 @@ the reset walk it like any queue. Three things wait for `gfx_share` to go: the
 `gq_making`, which only covers making the ring; and the refusal of `turns` with
 it. If the ring does not take after a GPU reset, its queues read as lost, and
 it is made again once the last of them is gone.
-Still to do before graphics clients are let into turns: a virtual queue's kill
-after a VM fault must unlatch that fault, as `rdna2_hq_reset` does for a queue
-with a ring of its own.
+A virtual queue's kill after a VM fault unlatches that fault
+(`rdna2_hq_fault_unlatch`), as `rdna2_hq_reset` does for a queue with a ring of
+its own. With `turns` on, graphics clients now get virtual queues, and the last
+of the 16 slots is the compositor's, so the 16th app's queue gets `EBUSY`.
 
 **Kill, hang and close** act on the virtual queue: kill its VMID's waves, wait
 200 ms for its last written number, then a dead range on the queue. If the
@@ -655,6 +656,28 @@ the next job only after the ring's fence landed.
 - *Not known:* whether this chip takes the clear-state buffer from an IB. It
   is written straight to the ring today. If not, the graphics ring grows to
   16 KiB and the sequence goes there.
+As built (`rdna2_switch.c`, same branch, not compiled or run yet):
+- The IB is built once at attach in two GART pages. If that fails, there are no
+  virtual queues. It is a submission of its own before the job it is for, and
+  no client's, so a hang in it is charged to nobody.
+- It goes before a job unless the ring's state is already that owner's: a
+  handover, a GPU reset and a new ring each make it owed again.
+- *The audit.* Our executor's preamble does not set `REQ_CTRL_ESGS`,
+  `REQ_CTRL_LSHS`, the HS stage, the legacy VS stage or any compute register
+  of the graphics pipe. Sooner than follow that list, which changes with the
+  executor, part 3 writes every SH and uconfig register Mesa shadows for
+  GFX10.3 (`ac_shadowed_regs.c`), those two and `COMPUTE_REQ_CTRL`, and the
+  eight scratch registers: zero, with every CU enabled. Left out:
+  `VGT_PRIMITIVE_TYPE` and `VGT_INDEX_TYPE`, which each draw sets, and the
+  performance counters, which stay an open channel between owners.
+- *To check:* `GDS_RD_ADDR` and `GDS_WR_DATA` are uconfig registers too. Whether
+  a client's IB reaches GDS through them, past its closed VMID range, is not
+  known; `si_leftover gds` goes by shader only.
+- `turns_test` leaves a part out: 0x20 the context registers, 0x40 the SH and
+  uconfig registers, 0x80 the CP state. 0x100 lets the constant engine run,
+  0x200 leaves a virtual queue's fault latched. Root's sysctls: `switches`,
+  the sequences written, and `me_cntl`, `CP_ME_CNTL` read back.
+- The constant engine is halted whether or not `turns` is on (`gq_me_start`).
 - An owner's own next job does not get the sequence, so a client may rely on
   its own state from job to job only while it is alone. Our executor sets its
   state in every IB; the ICD's notes must say it.

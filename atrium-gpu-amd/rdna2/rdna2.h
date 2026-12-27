@@ -184,6 +184,18 @@ struct rdna2_softc {
 	bool			gq_share;
 	uint32_t		gq_vslots;
 	/*
+	 * The switch sequence (rdna2_switch.c), made at attach; switch_dw 0:
+	 * there is none, so no virtual queue. gq_valid: the ring's state is
+	 * what gq_kind, gq_state_owner's last job left; else the sequence goes
+	 * before the next job. hq_mtx.
+	 */
+	void			*switch_page;
+	u_int			switch_dw;
+	u_int			switches;	/* sequences written */
+	bool			gq_valid;
+	uint32_t		gq_kind;
+	uint64_t		gq_state_owner;
+	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
 	 */
@@ -635,7 +647,7 @@ struct rdna2_hq {
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
 	/*
-	 * A client's virtual graphics queue (sc->gq_share): the kernel ring
+	 * A client's virtual graphics queue (turns or gq_share): the kernel ring
 	 * its work runs on, else NULL. Its fence page, numbers and dead ranges
 	 * are its own, as a hardware queue's are; it has no ring page or HQD.
 	 */
@@ -737,6 +749,18 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
 #define RDNA2_TURN_TEST_STUCK	0x8	/* one app's close that kills is stuck */
 #define RDNA2_TURN_TEST_ORDER	0x10	/* the oldest job next, whoever's */
+/* The switch sequence (rdna2_switch.c) without one of its parts. */
+#define RDNA2_TURN_TEST_SW_CONTEXT 0x20
+#define RDNA2_TURN_TEST_SW_REGS	0x40
+#define RDNA2_TURN_TEST_SW_CP	0x80
+#define RDNA2_TURN_TEST_CE	0x100	/* the constant engine runs */
+#define RDNA2_TURN_TEST_LATCH	0x200	/* a virtual queue's fault stays */
+int	rdna2_switch_prepare(struct rdna2_softc *sc);
+void	rdna2_switch_free(struct rdna2_softc *sc);
+int	rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q);
+uint32_t rdna2_me_cntl(struct rdna2_softc *sc);
+u_int	rdna2_csb_copy(uint32_t *p, u_int cap);
+void	rdna2_hq_fault_unlatch(struct rdna2_softc *sc, u_int vmid);
 u_int	rdna2_turn_log(struct rdna2_softc *sc, struct rdna2_turn_ent *out);
 void	rdna2_turn_check(struct rdna2_softc *sc);
 void	rdna2_turn_run(struct rdna2_softc *sc);

@@ -1011,6 +1011,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
+	sc->gq_valid = false;		/* the ring's state is gone */
 	sc->clean_reset = false;	/* reset: a handover may clean again */
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)
@@ -1113,6 +1114,37 @@ gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
 }
 
 /*
+ * The waves of `vmid` on a graphics queue are gone: the fault they latched is
+ * unlatched before the next job runs there. Another VMID's is counted and left
+ * to the service task. hq_mtx held.
+ */
+void
+rdna2_hq_fault_unlatch(struct rdna2_softc *sc, u_int vmid)
+{
+	uint64_t page;
+	uint32_t st;
+	u_int i;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if ((st = rdna2_gfxhub_fault(sc, &page)) == 0)
+		return;
+	if (GFXHUB_FAULT_VMID(st) == vmid) {
+		rdna2_gfxhub_fault_clear(sc);
+		for (i = 0; i < 10 && (st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
+		    GFXHUB_FAULT_VMID(st) == vmid; i++)
+			DELAY(1);
+		if (st != 0 && GFXHUB_FAULT_VMID(st) == vmid) {
+			sc->fault_left++;
+			device_printf(sc->dev, "hq: VMID %u's fault stays "
+			    "latched after a graphics queue reset: %#x at "
+			    "%#jx\n", vmid, st, (uintmax_t)page);
+		}
+	}
+	if (st != 0 && GFXHUB_FAULT_VMID(st) != vmid)
+		sc->fault_other++;
+}
+
+/*
  * Reset one queue: its waves killed, then a compute queue's HQD dequeued and
  * programmed again, empty; a graphics queue's ring runs on to its end, or a
  * GPU reset is owed. Its unfinished work never reads done; q->seq goes on.
@@ -1120,8 +1152,7 @@ gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
 int
 rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
-	uint64_t page;
-	uint32_t fence, seq, st = 0;
+	uint32_t fence, seq;
 	u_int i, resets __diagused;
 	bool settled = false;
 	int err, err2;
@@ -1187,25 +1218,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			 * clear is unlatched before the next job runs here.
 			 * Another VM's fault is the service task's to clear.
 			 */
-			if ((st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
-			    GFXHUB_FAULT_VMID(st) == q->vmid) {
-				rdna2_gfxhub_fault_clear(sc);
-				for (i = 0; i < 10 &&
-				    (st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
-				    GFXHUB_FAULT_VMID(st) == q->vmid; i++)
-					DELAY(1);
-				if (st != 0 &&
-				    GFXHUB_FAULT_VMID(st) == q->vmid) {
-					sc->fault_left++;
-					device_printf(sc->dev, "hq: VMID %u's "
-					    "fault stays latched after a "
-					    "graphics queue reset: %#x at "
-					    "%#jx\n", q->vmid, st,
-					    (uintmax_t)page);
-				}
-			}
-			if (st != 0 && GFXHUB_FAULT_VMID(st) != q->vmid)
-				sc->fault_other++;
+			rdna2_hq_fault_unlatch(sc, q->vmid);
 		} else {
 			hq_mark_bad(sc, q, "is stuck", true);
 			hq_lost(q, fence);
@@ -1441,6 +1454,17 @@ rdna2_hq_pages_free(struct rdna2_softc *sc)
 	if (sc->csb_page != NULL)
 		contigfree(sc->csb_page, PAGE_SIZE, M_DEVBUF);
 	sc->csb_page = NULL;
+	rdna2_switch_free(sc);
+}
+
+/* The clear-state buffer's dwords, or 0 when they do not fit `cap`. */
+u_int
+rdna2_csb_copy(uint32_t *p, u_int cap)
+{
+	if (nitems(gfx10_csb) > cap)
+		return (0);
+	memcpy(p, gfx10_csb, sizeof(gfx10_csb));
+	return (nitems(gfx10_csb));
 }
 
 /* An INDIRECT_BUFFER of `dw` dwords at `va` in `vmid`; 4 dwords. */
@@ -1552,11 +1576,19 @@ gq_me_halt(struct rdna2_softc *sc)
 static int
 gq_me_start(struct rdna2_softc *sc)
 {
+	uint32_t v;
 	int us;
 
 	if (sc->me_on)
 		return (0);
-	gc_w(sc, CP_ME_CNTL, gc_r(sc, CP_ME_CNTL) & ~CP_ME_HALTS);
+	/*
+	 * The constant engine stays halted: nothing of ours uses it, and its
+	 * RAM would pass from one owner's IBs to the next's.
+	 */
+	v = gc_r(sc, CP_ME_CNTL) & ~CP_ME_HALTS;
+	if ((sc->turn_test & RDNA2_TURN_TEST_CE) == 0)
+		v |= CP_CE_HALT;
+	gc_w(sc, CP_ME_CNTL, v);
 	/* gfx_v10_0_set_gfx_eop_interrupt_state: fences by interrupt. */
 	gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) |
 	    TIME_STAMP_INT_ENABLE);

@@ -128,6 +128,7 @@
 #define CP_BUSY_STAT		0x0f3f
 #define CP_ME_CNTL		0x0f56
 #define CP_ME_HALTS		((1u << 24) | (1u << 26) | (1u << 28)) /* CE PFP ME */
+#define CP_CE_HALT		(1u << 24)
 #define CP_DEVICE_ID		0x1deb
 #define CP_RB_DOORBELL_RANGE_LOWER 0x1dfa
 #define CP_RB_DOORBELL_RANGE_UPPER 0x1dfb

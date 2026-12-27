@@ -665,9 +665,9 @@ fe_q_made(struct rdna2_softc *sc, struct rdna2_hq *q, u_int vmid,
 }
 
 /*
- * --- virtual graphics queues (sc->gq_share) ---
+ * --- virtual graphics queues (sc->turns, or sc->gq_share) ---
  *
- * With sharing on, a client's graphics queue is a virtual queue on one
+ * With either on, a client's graphics queue is a virtual queue on one
  * kernel ring (sc->gq_ring, the graphics HQD rdna2_hq_create_gfx makes),
  * made for the first client and kept until detach. Each submission ends with
  * the queue's own fence, then the ring's, so a virtual queue has its own
@@ -726,6 +726,7 @@ fe_vq_ring_make(struct rdna2_softc *sc)
 	mtx_lock(&sc->hq_mtx);
 	r->own = own;
 	sc->gq_ring = r;
+	sc->gq_valid = false;
 	mtx_unlock(&sc->hq_mtx);
 	return (0);
 }
@@ -736,6 +737,8 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 	u_int i;
 	int err = 0;
 
+	if (sc->switch_dw == 0)
+		return (EIO);	/* no switch sequence: nobody shares the ring */
 	mtx_lock(&sc->hq_mtx);
 	while (sc->gq_making)
 		(void)mtx_sleep(&sc->gq_making, &sc->hq_mtx, 0, "rdna2vq", 0);
@@ -755,7 +758,9 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 			break;
 	if (err == 0 && !sc->gq_ring->live)
 		err = EIO;
-	if (err == 0 && i == RDNA2_VQ_N)
+	/* With turns the last is the compositor's, as RDNA2_NODE_SLOT is. */
+	if (err == 0 && (i == RDNA2_VQ_N || (sc->turns && i == RDNA2_VQ_N - 1 &&
+	    q->owner_kind != RDNA2_FE_EXCL_NODE)))
 		err = EBUSY;
 	if (err != 0) {
 		mtx_unlock(&sc->hq_mtx);
@@ -792,6 +797,14 @@ fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 	    rdna2_hq_wait(sc, q, seq, ms) == 0);
 }
 
+/* Killed after a VM fault: the next job must not meet that fault. hq_mtx. */
+static void
+fe_vq_unlatch(struct rdna2_softc *sc, const struct rdna2_hq *q)
+{
+	if ((sc->turn_test & RDNA2_TURN_TEST_LATCH) == 0)
+		rdna2_hq_fault_unlatch(sc, q->vmid);
+}
+
 /*
  * Stop a virtual queue: its newest work lands (VQ_CLOSE_MS), else its
  * VMID's waves are killed and the ring must move on (VQ_KILL_MS), else the
@@ -826,8 +839,10 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (killed && (sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
 		fence = rdna2_hq_landed(q);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
-	if (killed && !owed)	/* a reset owed is charged by hq_mark_bad */
+	if (killed && !owed) {	/* a reset owed is charged by hq_mark_bad */
 		rdna2_kill_note(sc, q);
+		fe_vq_unlatch(sc, q);
+	}
 	q->live = false;
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
@@ -853,8 +868,12 @@ fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (!q->ring->live)
 		return (ENXIO);
 	rdna2_hq_kill_vmid(sc, q->vmid);
-	if (fe_vq_wait(sc, q, seq, VQ_KILL_MS))
+	if (fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
+		mtx_lock(&sc->hq_mtx);
+		fe_vq_unlatch(sc, q);
+		mtx_unlock(&sc->hq_mtx);
 		return (0);
+	}
 	return (rdna2_hq_reset(sc, q->ring));
 }
 
@@ -1065,7 +1084,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, u_int vmid, int32_t blame,
 	if (gfx) {
 		if (!sc->gfx_offer)
 			*err = EINVAL;
-		else if (sc->gq_share)
+		else if (sc->turns || sc->gq_share)
 			*err = fe_vq_new(sc, q);
 		else
 			*err = rdna2_hq_create_gfx(sc, q);
@@ -1181,6 +1200,7 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 {
 	uint32_t buf[ACQUIRE_MEM_DW + 4], *ib = buf;
 	u_int n = nitems(buf);
+	int err;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	/* A kill finds the VMID's queues by it (hq_kill_mark). */
@@ -1196,8 +1216,13 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	if (q->gfx)
 		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
 	q->ran_gen = sc->gpu_resets + 1;
-	if (q->ring != NULL)
+	if (q->ring != NULL) {
+		if (!q->live)
+			return (EIO);
+		if ((err = rdna2_switch_put(sc, q)) != 0)
+			return (err);
 		return (rdna2_hq_submit_locked(sc, q->ring, ib, n, seq, q));
+	}
 	return (rdna2_hq_submit_locked(sc, q, ib, n, seq, NULL));
 }
 
@@ -1971,8 +1996,8 @@ rdna2_fe_start(struct rdna2_softc *sc)
 	 */
 	(void)rdna2_clean_prepare(sc);
 	/*
-	 * Turns share the cores in time only: owners at once (excl 0), a ring
-	 * several clients' work is on (gfx_share) and the copy engine, which
+	 * Turns share the cores in time only: owners at once (excl 0, or
+	 * gfx_share's work of several on the ring) and the copy engine, which
 	 * runs beside a turn and shares its fault-default page, are not
 	 * covered.
 	 */
@@ -1993,6 +2018,8 @@ rdna2_fe_start(struct rdna2_softc *sc)
 		    "wait, %u ms while the compositor does\n", sc->turn_ms,
 		    sc->turn_comp_ms);
 	}
+	if (sc->turns || sc->gq_share)
+		(void)rdna2_switch_prepare(sc);
 	sx_init(&sc->vm_sx, "rdna2 vm");
 	sx_init(&sc->reset_sx, "rdna2 reset");
 	sc->fe_state = rdna2_rs_fe_new(sc);
