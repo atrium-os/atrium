@@ -112,7 +112,12 @@ fn object(info: &Info<'_>, what: What) -> Option<Object> {
 /// # Errors
 /// `BadArgument` for nought or an address that is no page's; as
 /// [`Space::map`]. There is no buffer then.
-pub fn own_buffer<G: crate::Gate, const N: usize, const S: usize>(
+///
+/// # Safety
+/// Every trap made through `k` goes into the kernel, and its answer
+/// is the kernel's: when a `Map` says it is done, it is. `space` is
+/// the address space this program runs in.
+pub unsafe fn own_buffer<G: crate::Gate, const N: usize, const S: usize>(
     k: &Kernel<'_, G>,
     memory: &Untypeds<N>,
     slots: &mut Slots<S>,
@@ -128,8 +133,8 @@ pub fn own_buffer<G: crate::Gate, const N: usize, const S: usize>(
     let frame: Cap<cap::Frame> = memory.make(k, slots, 12)?;
     space.map(k, memory, slots, frame, address, Access::Write, None)?;
     thread.set_buffer(k, frame)?;
-    // SAFETY: a fresh frame of one page was just mapped there to be
-    // read and written, at a page's address where nothing was (the
+    // SAFETY: by the contract, a fresh frame of one page was just
+    // mapped there to be read and written, at a page's address where nothing was (the
     // kernel refuses a second mapping), and is this thread's buffer
     // and nobody else's.
     Ok(unsafe { arch::buffer_at(at) })

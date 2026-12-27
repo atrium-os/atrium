@@ -90,6 +90,11 @@ pub enum Event {
     Stranger(Report),
 }
 
+/// The blocks of the machine's memory the root task does not keep.
+/// There is no way to them: only the start of the memory manager,
+/// which takes the value, is to open it.
+struct Rest(#[expect(dead_code, reason = "as `Root::rest`")] Untypeds<MOST_BLOCKS>);
+
 /// The root task's own capabilities, as the kernel put them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Own {
@@ -114,18 +119,21 @@ pub struct Own {
 
 /// The root task.
 pub struct Root<'a, G: Gate> {
-    /// The way into the kernel, with the message buffer.
-    pub k: Kernel<'a, G>,
+    /// The way into the kernel, with the message buffer. It stays the
+    /// one [`Root::begin`] was given.
+    pub(crate) k: Kernel<'a, G>,
     /// What the kernel gave it.
     pub own: Own,
     /// The slots of its CNode with nothing in them.
     pub slots: Slots,
     /// Its memory.
     pub memory: Untypeds<MOST_BLOCKS>,
-    /// The machine's memory that is not its own, untouched.
-    pub rest: Untypeds<MOST_BLOCKS>,
-    /// Its address space.
-    pub space: Space,
+    /// The machine's memory that is not its own.
+    #[expect(dead_code, reason = "for the memory manager's start alone")]
+    rest: Rest,
+    /// Its address space, likewise. Nothing is mapped at
+    /// [`WINDOW_AT`] but by [`Root::start`].
+    pub(crate) space: Space,
     /// What it gave.
     pub grants: Grants,
     /// Where every cell's faults and calls arrive.
@@ -155,7 +163,11 @@ impl<'a, G: Gate> Root<'a, G> {
     /// # Errors
     /// `EmptySlot` if the boot information lacks something it always
     /// has, or gives no memory or no slots; the kernel's.
-    pub fn begin(mut boot: Boot, gate: &'a G) -> Result<Root<'a, G>, Error> {
+    ///
+    /// # Safety
+    /// `gate` makes every trap through the page of `boot`
+    /// ([`Boot::gate`]) and leaves the answer as the kernel gave it.
+    pub unsafe fn begin(mut boot: Boot, gate: &'a G) -> Result<Root<'a, G>, Error> {
         let lacking = Error::Kernel(columen_abi::Error::EmptySlot);
         let slot = |what| boot.slot(what).ok_or(lacking);
         let own = Own {
@@ -179,7 +191,10 @@ impl<'a, G: Gate> Root<'a, G> {
 
         let k = Kernel::new(gate);
         let seed = boot.seed(&k)?;
-        let buffer = own_buffer(&k, &memory, &mut slots, &mut space, own.thread, BUFFER_AT)?;
+        // SAFETY: by the contract the gate is the real one, and the
+        // boot information names the program's own address space.
+        let buffer =
+            unsafe { own_buffer(&k, &memory, &mut slots, &mut space, own.thread, BUFFER_AT)? };
         let k = k.with(buffer);
 
         let (index, at) = slots.take().ok_or(Error::NoSlot)?;
@@ -193,7 +208,7 @@ impl<'a, G: Gate> Root<'a, G> {
             own,
             slots,
             memory,
-            rest,
+            rest: Rest(rest),
             space,
             grants,
             endpoint,

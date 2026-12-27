@@ -26,7 +26,8 @@ mod program {
     #[cfg(not(feature = "test-kernel"))]
     fn main(boot: Boot) -> ! {
         let gate = boot.gate();
-        if let Ok(mut root) = Root::begin(boot, &gate) {
+        // SAFETY: this is the gate of this boot information.
+        if let Ok(mut root) = unsafe { Root::begin(boot, &gate) } {
             root.serve();
         }
         stop()
@@ -48,7 +49,9 @@ mod program {
         }
         let device = info.entries::<Function>().find(|f| f.group.is_some());
         let gate = Noted::over(boot.gate());
-        let root = Root::begin(boot, &gate);
+        // SAFETY: it makes each trap through the gate of this boot
+        // information and only looks at the answer.
+        let root = unsafe { Root::begin(boot, &gate) };
         Line::new()
             .text(if root.is_ok() {
                 "root begun ok"
@@ -61,7 +64,7 @@ mod program {
             Line::new().text("root failed").hex(failed).say(&gate);
             // The run ends when the first program's thread has left
             // the core for good.
-            let _ = root.own.thread.suspend(&root.k);
+            root.leave();
         }
         stop()
     }

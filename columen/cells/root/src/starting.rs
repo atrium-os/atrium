@@ -178,12 +178,19 @@ impl Making {
                 access: Access::Read,
             }],
         };
-        let mut window = Window {
-            at: crate::WINDOW_AT,
-            space: &mut root.space,
-            memory: &root.memory,
-            slots: &mut root.slots,
+        // SAFETY: the gate and the address space are those
+        // `Root::begin` was given, the real ones by its contract, and
+        // nothing else is ever mapped or used at `WINDOW_AT`.
+        let window = unsafe {
+            Window::over(
+                k,
+                crate::WINDOW_AT,
+                &mut root.space,
+                &root.memory,
+                &mut root.slots,
+            )
         };
+        let mut window = window.ok_or(bad)?;
         let mut into = Into {
             memory: &self.memory,
             slots: &mut self.slots,

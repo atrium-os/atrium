@@ -80,20 +80,23 @@ impl Gate for Small {
     }
 }
 
-impl Fill<Small> for &Small {
-    fn fill(
+/// Puts the bytes beside the frame, where a test can look at them.
+struct Beside<'a>(&'a Small);
+
+impl Fill for Beside<'_> {
+    fn frame<const N: usize, const S: usize>(
         &mut self,
-        _: &Kernel<'_, Small>,
-        frame: Cap<Frame>,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
         bits: u8,
         bytes: &[u8],
-    ) -> Result<(), Error> {
-        let mut frames = self.frames.borrow_mut();
+    ) -> Result<Cap<Frame>, Error> {
+        let frame: Cap<Frame> = memory.make(&Kernel::new(self.0), slots, bits)?;
+        let mut frames = self.0.frames.borrow_mut();
         let made = frames.get_mut(&frame.slot().raw()).unwrap();
         assert!(made.bits == u64::from(bits) && bytes.len() <= 1 << bits);
-        assert!(!made.sealed && made.mapped.is_none() && made.bytes.is_empty());
         made.bytes = bytes.to_vec();
-        Ok(())
+        Ok(frame)
     }
 }
 
@@ -109,7 +112,7 @@ fn run(gate: &Small, image: &Image<'_>) -> Result<(), Error> {
         slots: &mut slots,
         space: &mut space,
     };
-    place(&k, image, &mut into, &mut { gate }, |frame| {
+    place(&k, image, &mut into, &mut Beside(gate), |frame| {
         ticket += 1;
         grant.endorse(&k, frame, SlotAddr::root(ticket))
     })

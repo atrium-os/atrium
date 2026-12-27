@@ -10,7 +10,7 @@
 
 use columen_abi::{Access, Error as Status, PAGE_SIZE};
 use columen_rt::cap::{Cap, Frame, Kernel, Ticket};
-use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
+use columen_rt::memory::{frame_bits, Space, Untypeds, BUSY_TRIES};
 use columen_rt::slots::Slots;
 use columen_rt::window::{Fill, WINDOW_BITS};
 use columen_rt::{again, ipc, Error, Gate};
@@ -55,10 +55,10 @@ pub struct Into<'a, const N: usize, const S: usize> {
 ///
 /// # Errors
 /// `BadArgument` for a segment with more bytes than its size, or one
-/// that runs past the last address; those of [`Untypeds::make`],
-/// [`Fill::fill`], [`Space::map`] and `vouch`. What was placed until
+/// that runs past the last address; those of [`Fill::frame`],
+/// [`Space::map`] and `vouch`. What was placed until
 /// then stays, in the cell's memory.
-pub fn place<G: Gate, W: Fill<G>, const N: usize, const S: usize>(
+pub fn place<G: Gate, W: Fill, const N: usize, const S: usize>(
     k: &Kernel<'_, G>,
     image: &Image<'_>,
     into: &mut Into<'_, N, S>,
@@ -78,12 +78,11 @@ pub fn place<G: Gate, W: Fill<G>, const N: usize, const S: usize>(
         let mut at = segment.at;
         let mut bytes = segment.bytes;
         while at < end {
-            let bits = frame_bits(at, end.saturating_sub(at));
+            let bits = frame_bits(at, end.saturating_sub(at), WINDOW_BITS);
             let length = 1u64.checked_shl(u32::from(bits)).ok_or(bad)?;
             let here = usize::try_from(length).map_err(|_| bad)?.min(bytes.len());
             let (now, later) = bytes.split_at_checked(here).ok_or(bad)?;
-            let frame: Cap<Frame> = into.memory.make(k, into.slots, bits)?;
-            window.fill(k, frame, bits, now)?;
+            let frame = window.frame(into.memory, into.slots, bits, now)?;
             if segment.access != Access::Write {
                 again(BUSY_TRIES, || frame.seal(k), || ipc::yield_now(k))?;
             }
@@ -105,18 +104,4 @@ pub fn place<G: Gate, W: Fill<G>, const N: usize, const S: usize>(
         }
     }
     Ok(())
-}
-
-/// The largest frame for what begins at `at` and has `left` bytes to
-/// go, as a power of two: a frame is mapped at a multiple of its
-/// size, and few large ones take fewer slots and tickets.
-fn frame_bits(at: u64, left: u64) -> u8 {
-    let page = PAGE_SIZE.trailing_zeros();
-    let fits = left.checked_ilog2().unwrap_or(page);
-    let bits = at
-        .trailing_zeros()
-        .min(fits)
-        .min(u32::from(WINDOW_BITS))
-        .max(page);
-    u8::try_from(bits).unwrap_or(WINDOW_BITS)
 }

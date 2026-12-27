@@ -188,6 +188,13 @@ pub fn run<G: Gate>(
     said.failed
 }
 
+impl<G: Gate> Root<'_, G> {
+    /// Leave the core for good: the end of the run.
+    pub fn leave(&mut self) {
+        let _ = self.own.thread.suspend(&self.k);
+    }
+}
+
 /// The second thread's call, its answer, its fault and its end.
 fn exchange<G: Gate>(
     root: &mut Root<'_, Noted<G>>,

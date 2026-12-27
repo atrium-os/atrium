@@ -254,7 +254,7 @@ and writes the list into the kernel spec; this section then cites it.
 
 ## 10. Step 1 as built: a cell from an image of its own
 
-2026-12-27, not reviewed.
+2026-12-27; reviewed the same day, the findings are at the end.
 
 - **The build cuts the image, not the root task.** `columen/cells/root/build.rs` reads
   the cell's program with the loader's own ELF reader (`columen_hal::elf`, a dependency
@@ -285,3 +285,13 @@ and writes the list into the kernel spec; this section then cites it.
   Started with too little memory, at five sizes that fail at different points, nothing is
   left. Planted faults: 45 in the host tests, 28 at boot, each found by the check meant
   for it, and the 32 of slice 1 once more.
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-RT-6 | Medium | `Window::fill` and `own_buffer` were safe functions over any `Gate`: safe code with a gate that only says a frame is mapped could write anywhere | both can now be had only through an `unsafe` contract: the gate is the real one, the address space is the program's own, nothing else uses the place. The window also makes the frame itself, so a caller cannot name one that something else has mapped. `Root::begin` takes the same contract, and its gate and address space are no longer public. A doctest holds that safe code does not compile |
+
+- The memory the root task does not keep is a value of a type with no way in: what else
+  used it would not compile. Only the start of the memory manager will open it.
+- **A known loss.** A chunk's number is its place in a cell's address space (step 2), so a
+  cell can foresee where its pages will be: no address randomisation there. The number is
+  the manager's own count and says nothing of physical memory.

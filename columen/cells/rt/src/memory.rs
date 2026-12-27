@@ -148,6 +148,21 @@ impl<const N: usize> Untypeds<N> {
     }
 }
 
+/// The largest frame for what begins at `at` and has `left` bytes to
+/// go, as a power of two and at most `most`: a frame is mapped at a
+/// multiple of its size, and few large ones take fewer slots. At
+/// least a page.
+///
+/// Bytes cut this way from the front are cut the same way again when
+/// fewer of them are left at the end, up to a cut that was there.
+#[must_use]
+pub fn frame_bits(at: u64, left: u64, most: u8) -> u8 {
+    let page = columen_abi::PAGE_SIZE.trailing_zeros();
+    let fits = left.checked_ilog2().unwrap_or(page);
+    let bits = at.trailing_zeros().min(fits).min(u32::from(most));
+    u8::try_from(bits.max(page)).unwrap_or(most)
+}
+
 /// How much of the address space one table of each level stands for,
 /// as a power of two, the top table first. (`MapTable` takes the
 /// first address of what a table stands for; the top table's is

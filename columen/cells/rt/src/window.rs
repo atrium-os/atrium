@@ -12,69 +12,125 @@ use columen_abi::Access;
 /// bytes.
 pub const WINDOW_BITS: u8 = 16;
 
-/// Whoever can put bytes into a frame.
-pub trait Fill<G: Gate> {
-    /// Put `bytes` at the start of `frame`, which is `2^bits` bytes,
-    /// nowhere mapped and all noughts. Afterwards it is mapped
-    /// nowhere again.
+/// Whoever can make a frame with something in it.
+pub trait Fill {
+    /// Make a frame of `2^bits` bytes from `memory`, its capability
+    /// in a free slot of `slots`, with `bytes` at its start and
+    /// noughts behind. It is mapped nowhere.
+    ///
+    /// The frame is made here and not given, so that nobody can have
+    /// a reference to what is written.
     ///
     /// # Errors
     /// `BadArgument` for more bytes than the frame has or a frame
-    /// above [`WINDOW_BITS`]; the kernel's. The frame is then not to
-    /// be used.
-    fn fill(
+    /// above [`WINDOW_BITS`], before any trap; as [`Untypeds::make`];
+    /// the kernel's. A frame that was made then stays in its slot and
+    /// is not named.
+    fn frame<const N: usize, const S: usize>(
         &mut self,
-        k: &Kernel<'_, G>,
-        frame: Cap<Frame>,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
         bits: u8,
         bytes: &[u8],
-    ) -> Result<(), Error>;
+    ) -> Result<Cap<Frame>, Error>;
 }
 
-/// The window, at an address of the caller's address space where
-/// nothing else is ever mapped.
-pub struct Window<'a, const N: usize, const S: usize> {
-    /// Where: a multiple of `2^`[`WINDOW_BITS`] and not nought.
-    pub at: u64,
-    /// The caller's address space.
-    pub space: &'a mut Space,
-    /// What the tables on the way to it are made from.
-    pub memory: &'a Untypeds<N>,
-    /// The slots they go into.
-    pub slots: &'a mut Slots<S>,
+/// The window.
+///
+/// Safe code cannot make one: over a gate that only says a frame is
+/// mapped it would write to whatever is there (review finding
+/// C-RT-6).
+///
+/// ```compile_fail,E0133
+/// # use columen_rt::{cap::{Cap, Kernel}, memory::{Space, Untypeds}, slots::Slots};
+/// # use columen_rt::{window::Window, Gate, Registers};
+/// # use columen_abi::SlotAddr;
+/// struct Yes;
+/// impl Gate for Yes {
+///     fn enter(&self, r: &mut Registers) {
+///         r.trap = 0;
+///     }
+/// }
+/// let mut space = Space::new(Cap::at(SlotAddr::root(1)));
+/// let memory = Untypeds::of(Cap::at(SlotAddr::root(2)), 20);
+/// let mut slots: Slots = Slots::of_cnode(3, 9).unwrap();
+/// let k = Kernel::new(&Yes);
+/// Window::over(k, 0x10_0000, &mut space, &memory, &mut slots);
+/// ```
+pub struct Window<'a, G: Gate, const N: usize, const S: usize> {
+    k: Kernel<'a, G>,
+    at: usize,
+    address: u64,
+    space: &'a mut Space,
+    memory: &'a Untypeds<N>,
+    slots: &'a mut Slots<S>,
 }
 
-impl<G: Gate, const N: usize, const S: usize> Fill<G> for Window<'_, N, S> {
-    fn fill(
+impl<'a, G: Gate, const N: usize, const S: usize> Window<'a, G, N, S> {
+    /// A window at `at`; the tables on the way to it are made from
+    /// `memory` into `slots`. Nothing for an address that is nought or
+    /// no multiple of `2^`[`WINDOW_BITS`].
+    ///
+    /// # Safety
+    /// - Every trap made through `k` goes into the kernel, and its
+    ///   answer is the kernel's: when a `Map` says it is done, it is.
+    /// - `space` is the address space this program runs in.
+    /// - Nothing else in the program ever uses the `2^`[`WINDOW_BITS`]
+    ///   bytes from `at` on.
+    #[must_use]
+    pub unsafe fn over(
+        k: Kernel<'a, G>,
+        address: u64,
+        space: &'a mut Space,
+        memory: &'a Untypeds<N>,
+        slots: &'a mut Slots<S>,
+    ) -> Option<Self> {
+        let at = usize::try_from(address).ok()?;
+        let whole = address.trailing_zeros() >= u32::from(WINDOW_BITS);
+        (at != 0 && whole).then_some(Window {
+            k,
+            at,
+            address,
+            space,
+            memory,
+            slots,
+        })
+    }
+}
+
+impl<G: Gate, const N: usize, const S: usize> Fill for Window<'_, G, N, S> {
+    fn frame<const M: usize, const T: usize>(
         &mut self,
-        k: &Kernel<'_, G>,
-        frame: Cap<Frame>,
+        memory: &Untypeds<M>,
+        slots: &mut Slots<T>,
         bits: u8,
         bytes: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<Cap<Frame>, Error> {
         let bad = Error::Kernel(columen_abi::Error::BadArgument);
-        let at = usize::try_from(self.at).map_err(|_| bad)?;
         let size = 1usize.checked_shl(u32::from(bits)).ok_or(bad)?;
-        if at == 0 || bits > WINDOW_BITS || bytes.len() > size {
+        if bits > WINDOW_BITS || bytes.len() > size {
             return Err(bad);
         }
-        if bytes.is_empty() {
-            return Ok(());
+        let k = &self.k;
+        let frame: Cap<Frame> = memory.make(k, slots, bits)?;
+        if !bytes.is_empty() {
+            self.space.map(
+                k,
+                self.memory,
+                self.slots,
+                frame,
+                self.address,
+                Access::Write,
+                None,
+            )?;
+            // SAFETY: by the contract of `over` the frame was just
+            // mapped there, to be read and written, and nothing else
+            // uses the place. It has at least as many bytes. It was
+            // made here, so nothing else has it mapped, and no
+            // reference to it is ever made.
+            unsafe { fill_at(self.at, bytes) };
+            again(BUSY_TRIES, || frame.unmap(k), || ipc::yield_now(k))?;
         }
-        self.space.map(
-            k,
-            self.memory,
-            self.slots,
-            frame,
-            self.at,
-            Access::Write,
-            None,
-        )?;
-        // SAFETY: the frame was just mapped there to be read and
-        // written, where nothing was (the kernel refuses a second
-        // mapping), it has at least as many bytes, and it is taken
-        // away again below: no reference was ever made to it.
-        unsafe { fill_at(at, bytes) };
-        again(BUSY_TRIES, || frame.unmap(k), || ipc::yield_now(k))
+        Ok(frame)
     }
 }
