@@ -467,7 +467,11 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
                     if failed >= SERVE_TRIES {
                         return e;
                     }
-                    ipc::yield_now(&self.k);
+                    // As the memory manager: refused for want of time,
+                    // it runs again only with its reserve filled.
+                    if e != Error::Kernel(Status::NotConfigured) {
+                        ipc::yield_now(&self.k);
+                    }
                 }
             }
         }

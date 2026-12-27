@@ -7,7 +7,7 @@
 
 use crate::grants::{remove, What};
 use crate::loader::{Loader, LOADER};
-use crate::memory::{Memory, MANAGER};
+use crate::memory::{Memory, MANAGER, RESERVE};
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
@@ -694,6 +694,8 @@ fn memory<G: Gate>(
         had == all && end == Err(No::Limit) && full.free == 0 && ended && after == whole,
     );
 
+    said.check("served-when-its-time-ran-out", dry(root, &it, way, soon)?);
+
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;
     said.check("all-is-back", after == whole);
@@ -706,7 +708,64 @@ fn memory<G: Gate>(
     Ok(())
 }
 
-/// How much of the memory cell `number` is made from is left: it is all taken here, piece by piece, and each piece let go
+/// The memory manager with its reserve run out: it has the budget it
+/// always has, of a period long enough that its answers use that up.
+/// A call that comes then waits for the period to end, and is
+/// answered. One waits for a good part of a period, or the reserve
+/// never ran out here; none waits for three. (One period is what the
+/// manager needs. This image's kernel says a line whenever it takes
+/// a thread from its queue, on that thread's time, which can use up
+/// the budget of the next.)
+fn dry<G: Gate>(
+    root: &Root<'_, Noted<G>>,
+    it: &Memory,
+    way: SlotAddr,
+    soon: impl Fn() -> u64,
+) -> Result<bool, Error> {
+    /// How many accounts are opened and ended, one after the other.
+    const TURNS: u32 = 25;
+    /// How often an account's end is asked for at most.
+    const ASKED: u32 = 100;
+    /// The period meanwhile, eight of its own.
+    const LONG: u64 = RESERVE.1 << 3;
+    let k = root.k;
+    let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
+    let reserve = |period| {
+        let control = root.own.sched_control;
+        control.configure(&k, sched, RESERVE.0, period, root.own.core)
+    };
+    let before = it.opener.state(&k, soon()).map_err(no)?;
+    reserve(LONG)?;
+    let mut longest = 0u64;
+    let mut ended = 0u32;
+    for _ in 0..TURNS {
+        let asked = counter();
+        let account = it.opener.open(&k, 1, way, soon()).map_err(no)?;
+        longest = longest.max(counter().saturating_sub(asked));
+        for _ in 0..ASKED {
+            let asked = counter();
+            let left = it.opener.close(&k, account, soon()).map_err(no)?;
+            longest = longest.max(counter().saturating_sub(asked));
+            if left == 0 {
+                ended = ended.saturating_add(1);
+                break;
+            }
+        }
+    }
+    reserve(RESERVE.1)?;
+    Line::new()
+        .text("root longest wait")
+        .hex(longest)
+        .text(" of")
+        .hex(LONG)
+        .say(k.gate);
+    let after = it.opener.state(&k, soon()).map_err(no)?;
+    let waited = longest > LONG / 4 && longest < LONG.saturating_mul(3);
+    Ok(waited && ended == TURNS && after == before)
+}
+
+/// How much of the memory cell `number` is made from is left: it is
+/// all taken here, piece by piece, and each piece let go
 /// at once, which gives none of it back.
 fn room<G: Gate>(root: &mut Root<'_, Noted<G>>, number: u64) -> bool {
     let k = root.k;

@@ -476,6 +476,31 @@ It goes now by what the kernel says of the answer alone (`REPLIED`, `CAPS_KEPT`,
 in all: every chunk of the machine goes into one account, one call each, and the account has
 as many as were received. It failed on each of five boots before the fix.
 
+**When its reserve has run out, a caller waits for the next period.** The end of each answer
+and the way back to the receive are on the reserve (the caller's time went back with the
+answer), so the rule for its size above is not the whole of it: many calls one after the other
+use it up. The manager then:
+
+- *does not spin.* Refused with `NotConfigured`, it has nothing left to run on: the kernel takes
+  it off the core, and on again when the period has ended. It calls the receive once for each
+  time it is refused, does not yield in between, and stops after 10,000 refusals in a row;
+- *loses nobody.* Callers wait at its endpoint with their own time and their own deadline and
+  are served in their order; each one's call runs on that caller's time again;
+- *keeps a caller waiting for up to a period*, 2^23 counts, about 8 ms at a thousand million
+  counts a second. That is accepted for now. The size is to be set from timings on a real
+  processor, which are owed; the software machine says nothing about them. If the kernel let a
+  thread wait in a receive on a spent reserve, the wait would go (asked of the kernel).
+
+The boot check `served-when-its-time-ran-out` (100 checks now) gives the manager its own budget
+in a period eight times as long, opens and ends 25 accounts, and wants the longest call to be
+more than a quarter of that period (the reserve did run out) and less than three. In 17 boots
+the longest was one period in eleven and just under two in six. The second is this image's own:
+its kernel says a line on the serial port each time it takes a thread from the queue, on that
+thread's time. With a budget of 2^18, about what such a line costs, the manager got nothing done
+for seconds; with those lines left out of the kernel the same boots ran through. So a reserve
+must be well above what the kernel itself spends between taking a thread and its first
+instruction.
+
 **Later, when something needs it** (Shankar asked about memory speed, 2026-12-27):
 
 - *Channels.* The memory controller spreads neighbouring addresses over the channels by
