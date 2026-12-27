@@ -485,7 +485,18 @@ struct rdna2_hq {
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;
 	uint32_t	dead_lo, dead_hi;
+	/*
+	 * Stopped: the last fence that landed by itself. The queue's state is
+	 * read from here and its own dead range, not from the hardware queue:
+	 * a wave kill at the stop can push the fence past work that never
+	 * finished, and the shared ring may be gone. hq_mtx.
+	 */
+	bool		ended;
+	uint32_t	end_fence;
 };
+uint32_t rdna2_hq_fence(const struct rdna2_hq *q);
+void	rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw,
+	    uint32_t fence);
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
 void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);

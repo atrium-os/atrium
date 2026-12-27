@@ -746,7 +746,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	struct rdna2_hq_own *own;
 	struct rdna2_hq *r = q->ring, *gone = NULL;
-	uint32_t seq;
+	uint32_t seq, fence = 0;
+	bool killed = false;
 
 	mtx_lock(&sc->hq_mtx);
 	if (!q->live) {
@@ -756,6 +757,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	seq = q->seq;
 	mtx_unlock(&sc->hq_mtx);
 	if (r->live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
+		fence = rdna2_hq_fence(r);	/* before the kill */
+		killed = true;
 		rdna2_hq_kill_vmid(sc, q->vmid);
 		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
 			device_printf(sc->dev, "fe: VMID %u closed with work "
@@ -766,6 +769,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	mtx_lock(&sc->hq_mtx);
 	q->live = false;
+	/* The last client's stop frees the ring: q answers for itself now. */
+	rdna2_hq_end(q, r, killed ? fence : rdna2_hq_fence(r));
 	if (--sc->gq_users == 0) {
 		gone = r;
 		sc->gq_ring = NULL;
@@ -1151,13 +1156,16 @@ fe_q_reset(struct rdna2_softc *sc, void *q)
 	return (rdna2_hq_reset(sc, q));
 }
 
-/* The queue a fence, rptr or report is read from: a virtual queue's ring. */
+/*
+ * The queue a fence, rptr or report is read from: a virtual queue's ring,
+ * until it is stopped (the ring may be freed then).
+ */
 static struct rdna2_hq *
 fe_q_hw(void *q)
 {
 	struct rdna2_hq *h = q;
 
-	return (h->ring != NULL ? h->ring : h);
+	return (h->ring != NULL && !h->ended ? h->ring : h);
 }
 
 /* Did the CP stop moving on this queue? (rptr report, dwords) */
