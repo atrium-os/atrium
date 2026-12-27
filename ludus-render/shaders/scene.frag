@@ -57,8 +57,7 @@ layout(set = 0, binding = 2) uniform Lamps {
     vec4 texel;
 } lamps;
 // The lights of each cell of the view (`fresco_3d::clusters`): a row of
-// nine texels a cell, the first's red their count and then four of
-// their numbers a texel, each a byte.
+// nine texels a cell, each byte in turn: their count, then their numbers.
 layout(set = 0, binding = 3) uniform sampler2D sorted;
 // The maps of the spots that cast shadows: depth from each, zero at
 // NEAR_A_SPOT along its axis and one at its range.
@@ -133,13 +132,10 @@ layout(set = 3, binding = 0) uniform Finish {
     vec4 named;
 } m;
 const float PI = 3.14159265358979;
-// `Matter::lit`: radiance to `v` for each unit of irradiance from `l`.
-vec3 lit_by(vec3 base, float metallic, float roughness, vec3 n, vec3 v, vec3 l) {
-    float nl = dot(n, l);
-    float nv = dot(n, v);
-    if (!(nl > 0.0 && nv > 0.0)) {
-        return vec3(0.0);
-    }
+// `Matter::lit`: radiance to `v` for each unit of irradiance from `l`,
+// both before the surface: `nl` and `nv`, their cosines from `n`, are
+// over zero.
+vec3 lit_by(vec3 base, float metallic, float roughness, vec3 n, vec3 v, vec3 l, float nl, float nv) {
 #if LEFT_OUT == 4
     return base * (nl / PI);
 #endif
@@ -180,18 +176,18 @@ vec3 under_sky(vec3 base, float metallic, float roughness, vec3 n, vec3 v) {
 }
 #endif
 #ifndef SURFACE
-// What one light sends to this point (`LightParams::reaching` in the
-// reference): what a plane facing it receives, and the way to it.
-bool lamp(int number, out vec3 arriving, out vec3 to) {
+// How much of its power a light sends to this point (`LightParams::
+// reaching` in the reference), zero where it does not reach, and the way
+// to it.
+float lamp(int number, out vec3 to) {
     vec4 placed = lamps.rows[3 * number];
     vec4 power = lamps.rows[3 * number + 1];
     vec4 pointed = lamps.rows[3 * number + 2];
     to = placed.xyz - rel;
     float squared = dot(to, to);
     float far = sqrt(squared);
-    arriving = vec3(0.0);
     if (!(far > 0.0 && far < placed.w)) {
-        return false;
+        return 0.0;
     }
     to /= far;
     float part = far / placed.w;
@@ -199,13 +195,12 @@ bool lamp(int number, out vec3 arriving, out vec3 to) {
     float along = -dot(to, pointed.xyz);
     float cone = 1.0;
     if (along <= pointed.w) {
-        cone = 0.0;
+        return 0.0;
     } else if (along < power.w) {
         float place = (along - pointed.w) / (power.w - pointed.w);
         cone = place * place;
     }
-    arriving = power.rgb * (left * left * cone / squared);
-    return true;
+    return left * left * cone / squared;
 }
 // Whether the spot of map `which` reaches this point past what its map
 // holds: the point, stepped off its surface by a texel and a half of
@@ -214,8 +209,7 @@ bool lamp(int number, out vec3 arriving, out vec3 to) {
 bool reached(int which, float range, vec3 facing) {
     mat4 m = lamps.map_from_rel[which];
     float wide = (which == 0 ? lamps.texel.x : which == 1 ? lamps.texel.y : which == 2 ? lamps.texel.z : lamps.texel.w);
-    float along = (m * vec4(rel, 1.0)).w;
-    float step_off = 1.5 * wide * max(along, NEAR_A_SPOT);
+    float step_off = 1.5 * wide * max(dot(vec4(m[0].w, m[1].w, m[2].w, m[3].w), vec4(rel, 1.0)), NEAR_A_SPOT);
     vec4 s = m * vec4(rel + facing * step_off, 1.0);
     if (!(s.w > NEAR_A_SPOT)) {
         return true;
@@ -234,14 +228,11 @@ bool unhidden(int number, vec3 facing) {
 #if LEFT_OUT == 3
     return true;
 #endif
-    float range = lamps.rows[3 * number].w;
-    for (int which = 0; which < 4; ++which) {
-        float held = which == 0 ? lamps.shadowed.x : which == 1 ? lamps.shadowed.y : which == 2 ? lamps.shadowed.z : lamps.shadowed.w;
-        if (held == float(number)) {
-            return reached(which, range, facing);
-        }
+    bvec4 held = equal(lamps.shadowed, vec4(float(number)));
+    if (!any(held)) {
+        return true;
     }
-    return true;
+    return reached(held.x ? 0 : held.y ? 1 : held.z ? 2 : 3, lamps.rows[3 * number].w, facing);
 }
 // How much of the sun reaches this point by its further maps: the
 // second's word, and over the second's last stretch the third's, which
@@ -268,48 +259,52 @@ float sun_beyond(vec3 facing) {
     }
     return mix(lit, beyond, faded);
 }
-// The light of the lights of this pixel's cell: for a finish what the
-// surface sends on of each, for any other surface what arrives over pi.
-// Only a light before the side of the triangle the eye sees.
+// Adds the light of the lights of this pixel's cell to `sum`: for a
+// finish what the surface sends on of each, for any other surface what
+// arrives over pi. Only a light before the side of the triangle the eye
+// sees and before the normal the surface is lit by; whether something
+// hides it is asked last, being the dearest question. What is alive
+// through this loop is what bounds how many pixels the iGPU shades at
+// once: `examples/igpu_shaders.rs` says the registers it comes to.
 #ifdef FINISH
-vec3 lamplight(vec3 n, vec3 facing, vec3 base, float metallic, float roughness, vec3 to_eye) {
+void lamplight(inout vec3 sum, vec3 n, vec3 facing, vec3 base, float metallic, float roughness, vec3 to_eye, float nv) {
 #else
-vec3 lamplight(vec3 n, vec3 facing) {
+void lamplight(inout vec3 sum, vec3 n, vec3 facing) {
 #endif
-    vec3 sum = vec3(0.0);
 #if LEFT_OUT == 2
-    return sum;
+    return;
 #endif
     if (!(f.cells.z > 0.0)) {
-        return sum;
+        return;
     }
     float depth = dot(rel, f.forward.xyz);
     float slice = clamp(floor(24.0 * log(max(depth, 1e-6) / 0.1) / log(10000.0)), 0.0, 23.0);
     vec2 tile = min(floor(gl_FragCoord.xy * f.cells.xy), vec2(15.0, 8.0));
     float row = (tile.x + 16.0 * (tile.y + 9.0 * slice) + 0.5) / 3456.0;
-    int count = int(textureLod(sorted, vec2(0.5 / 9.0, row), 0.0).r * 255.0 + 0.5);
-    for (int group = 0; group < 8; ++group) {
-        if (group * 4 >= count) {
-            break;
+    // The first texel holds the count and three numbers: a cell of three
+    // lights is one read.
+    uint four = packUnorm4x8(textureLod(sorted, vec2(0.5 / 9.0, row), 0.0));
+    int count = min(int(four & 255u), 32);
+    for (int at = 1; at <= count; ++at) {
+        int k = at & 3;
+        if (k == 0) {
+            four = packUnorm4x8(textureLod(sorted, vec2((float(at >> 2) + 0.5) / 9.0, row), 0.0));
         }
-        vec4 four = textureLod(sorted, vec2((float(group) + 1.5) / 9.0, row), 0.0) * 255.0 + 0.5;
-        for (int k = 0; k < 4; ++k) {
-            if (group * 4 + k >= count) {
-                break;
-            }
-            int number = int(k == 0 ? four.x : k == 1 ? four.y : k == 2 ? four.z : four.w);
-            vec3 arriving;
-            vec3 to;
-            if (lamp(number, arriving, to) && dot(facing, to) > 0.0 && unhidden(number, facing)) {
+        int number = int((four >> (8 * k)) & 255u);
+        vec3 to;
+        float faint = lamp(number, to);
+        if (faint > 0.0 && dot(facing, to) > 0.0) {
+            float nl = dot(n, to);
+            if (nl > 0.0 && unhidden(number, facing)) {
+                vec3 arriving = lamps.rows[3 * number + 1].rgb * faint;
 #ifdef FINISH
-                sum += lit_by(base, metallic, roughness, n, to_eye, to) * arriving;
+                sum += lit_by(base, metallic, roughness, n, to_eye, to, nl, nv) * arriving;
 #else
-                sum += arriving * (max(dot(n, to), 0.0) / 3.14159265358979);
+                sum += arriving * (nl / 3.14159265358979);
 #endif
             }
         }
     }
-    return sum;
 }
 #endif
 layout(location = 0) out vec4 colour;
@@ -400,7 +395,7 @@ void main() {
 #endif
     }
 #if !defined(FINISH) && !defined(SURFACE)
-    light += lamplight(n, facing);
+    lamplight(light, n, facing);
 #endif
     vec3 reflectance = d.reflectance;
     uint id = d.id;
@@ -430,18 +425,20 @@ void main() {
         discard;
     }
 #endif
-    vec4 based = vec4(1.0);
+    vec3 colour_here = reflectance;
+    float there = m.sheer.x;
     if (m.named.w > 0.0) {
-        based = levelled(base, st, sx, sy);
+        vec4 based = levelled(base, st, sx, sy);
+        colour_here *= based.rgb;
+        there *= based.a;
     }
-    vec3 colour_here = reflectance * based.rgb;
-    float there = m.sheer.x * based.a;
-    vec4 measured = vec4(1.0);
+    float metallic = m.numbers.x;
+    float roughness = m.numbers.y;
     if (m.named.x > 0.0) {
-        measured = levelled(measures, st, sx, sy);
+        vec4 measured = levelled(measures, st, sx, sy);
+        metallic *= measured.b;
+        roughness *= measured.g;
     }
-    float metallic = m.numbers.x * measured.b;
-    float roughness = m.numbers.y * measured.g;
     if (m.emissive.w > 0.0) {
         // The triangle's directions of growing u and growing v, from how
         // position and coordinates change across the screen: the pair
@@ -485,9 +482,17 @@ void main() {
     vec3 to_eye = -normalize(rel);
     vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
     // The frame's sun is already divided by pi, for the plain surface.
-    sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
-    sent += lamplight(n, facing, colour_here, metallic, roughness, to_eye);
+    // A normal turned from the eye (a normal texture's, or blended past
+    // the outline) sends nothing of any light on.
     sent += glowing;
+    float nv = dot(n, to_eye);
+    if (nv > 0.0) {
+        float nl = dot(n, f.sun_direction.xyz);
+        if (sunlit > 0.0 && nl > 0.0) {
+            sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz, nl, nv) * f.sun_irradiance.rgb * (PI * sunlit);
+        }
+        lamplight(sent, n, facing, colour_here, metallic, roughness, to_eye, nv);
+    }
 #ifdef SHEER
     // A blended surface: its colour times how much of it is there, for
     // a pipeline that adds what is behind it times the rest.

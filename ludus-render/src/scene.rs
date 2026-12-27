@@ -1018,13 +1018,13 @@ fn spot_clip(light: &fresco_3d::LightParams, eye: [f64; 3]) -> [[f64; 4]; 4] {
 }
 
 /// The cells' lights as a texture's bytes: a row of nine texels a cell,
-/// the first's red the count, then four light numbers a texel.
+/// each byte in turn: the count, then the lights' numbers.
 fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
     let mut out = vec![0u8; cells.cells.len() * CELL_TEXELS as usize * 4];
     for (row, lights) in out.chunks_exact_mut(CELL_TEXELS as usize * 4).zip(&cells.cells) {
         let kept = lights.len().min(fresco_3d::MAX_CELL_LIGHTS);
         row[0] = kept as u8;
-        row[4..4 + kept].copy_from_slice(&lights[..kept]);
+        row[1..1 + kept].copy_from_slice(&lights[..kept]);
     }
     out
 }
