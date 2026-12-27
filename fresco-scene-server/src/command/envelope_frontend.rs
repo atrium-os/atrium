@@ -40,7 +40,7 @@ use aqueduct::Message;
 use fresco_protocol::{
     control, decode, encode, scene_ops,
     SceneNodeClearPayload,
-    SlotSetPayload, SlotClearPayload, SlotUpdateRegionPayload, SlotKind, TextureFormat,
+    SlotSetPayload, SlotClearPayload, SlotUpdateRegionPayload, SlotKind, TextureDesc, TextureFormat,
     RectParams, TextureParams, TextureXfParams, PathParams, GlyphRunParams, FillParams, FillTransformParams,
     WindowCreatePayload, WindowDestroyPayload,
     WindowSetTitlePayload, WindowSetHintsPayload,
@@ -103,6 +103,8 @@ pub struct WindowSceneState {
     /// `slot_id → client_id` for every live slot binding in this
     /// window. Same purpose as `node_writers`.
     pub slot_writers: HashMap<u32, u8>,
+    /// The size and format each live slot is bound with.
+    pub slot_kinds: HashMap<u32, TextureDesc>,
 
     /// PT: damage rectangle from the most recent
     /// `OP_WINDOW_PRESENT_DAMAGE`, in window-local pixels. `Some` means
@@ -296,6 +298,8 @@ pub struct EnvelopeFrontend {
     /// (no CAS round-trip), drained straight into an
     /// `UploadRequest::TextureRegion`.
     pending_region_uploads: Vec<(u32, u32, u32, u32, u32, Vec<u8>)>,
+    /// Updates a later whole texture made pointless before they were drawn.
+    updates_passed_over: u64,
 
     /// Server-side text engine: font registry + lazy atlases. Shared
     /// across all clients so DejaVuSansMono-16 atlas is built once and
@@ -396,6 +400,7 @@ impl EnvelopeFrontend {
             pending_slot_clears: Vec::new(),
             pending_atlas_uploads: Vec::new(),
             pending_region_uploads: Vec::new(),
+            updates_passed_over: 0,
             wm_capable: std::collections::HashSet::new(),
             client_uids: HashMap::new(),
             embed_only: std::collections::HashSet::new(),
@@ -1143,6 +1148,7 @@ impl EnvelopeFrontend {
             for id in dead_slots {
                 s.slot_table.remove(&id);
                 s.slot_writers.remove(&id);
+                s.slot_kinds.remove(&id);
                 s.slot_ledger.release(id);
                 self.pending_slot_clears.push(id);
             }
@@ -1271,7 +1277,12 @@ impl EnvelopeFrontend {
         let s = self.ensure_window_state(win_id);
         s.slot_table.insert(p.slot_id, p.hash);
         s.slot_writers.insert(p.slot_id, writer);
+        let SlotKind::Texture(desc) = p.kind;
+        s.slot_kinds.insert(p.slot_id, desc);
         s.slot_ledger.charge(p.slot_id, writer, bytes);
+        // Uploads drain sets first, so an update sent before this texture
+        // would be drawn over it.
+        self.pending_region_uploads.retain(|waiting| waiting.0 != p.slot_id);
         self.pending_slot_sets.push((p.slot_id, p.hash, p.kind));
         Ok(Vec::new())
     }
@@ -1283,10 +1294,41 @@ impl EnvelopeFrontend {
         if let Some(s) = self.per_window.get_mut(&win_id) {
             s.slot_table.remove(&p.slot_id);
             s.slot_writers.remove(&p.slot_id);
+            s.slot_kinds.remove(&p.slot_id);
             s.slot_ledger.release(p.slot_id);
         }
         self.pending_slot_clears.push(p.slot_id);
         Ok(Vec::new())
+    }
+
+    /// Every texel of a texture the current client holds bound to `slot_id`
+    /// in that window, with this very size and format, is overwritten by
+    /// `bytes`, its texels by rows. The binding stands, as for a region
+    /// update, so nothing is hashed or kept, and an update of the slot not
+    /// yet drawn is dropped: however fast a client sends whole textures, at
+    /// most one of them waits for each slot. `Err` gives the bytes back
+    /// where no such texture is bound.
+    pub fn update_whole_slot(
+        &mut self, win_id: u32, slot_id: u32, client_id: u8, desc: TextureDesc, bytes: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        let bound = self.per_window.get(&win_id).is_some_and(|s| {
+            s.slot_table.contains_key(&slot_id)
+                && s.slot_writers.get(&slot_id) == Some(&client_id)
+                && s.slot_kinds.get(&slot_id) == Some(&desc)
+        });
+        if !bound || u64::try_from(bytes.len()).ok() != Some(crate::budget::texture_bytes(&desc)) {
+            return Err(bytes);
+        }
+        let before = self.pending_region_uploads.len();
+        self.pending_region_uploads.retain(|waiting| waiting.0 != slot_id);
+        self.updates_passed_over += (before - self.pending_region_uploads.len()) as u64;
+        self.pending_region_uploads.push((slot_id, 0, 0, desc.width, desc.height, bytes));
+        Ok(())
+    }
+
+    /// How many updates `update_whole_slot` dropped undrawn so far.
+    pub fn updates_passed_over(&self) -> u64 {
+        self.updates_passed_over
     }
 
     /// PT: `OP_SLOT_UPDATE_REGION` — overwrite a sub-rectangle of an
@@ -2605,6 +2647,45 @@ mod tests {
             _ => None,
         });
         assert_eq!(region, Some((8, 4, 2, 3, 24)));
+    }
+
+    /// A whole texture sent for a slot bound so replaces its texels and
+    /// every update of it that waits; nothing is kept in the store; and any
+    /// other slot, size, window or client is handed its bytes back.
+    #[test]
+    fn a_whole_texture_replaces_the_updates_waiting_for_its_slot_alone() {
+        let mut f = fixture();
+        let desc = TextureDesc { width: 4, height: 2, format: TextureFormat::Rgba8UnormSrgb };
+        for slot_id in [5, 6] {
+            let set = SlotSetPayload { slot_id, hash: [0xCD; 32], kind: SlotKind::Texture(desc) };
+            f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set).unwrap()), 1).unwrap();
+            let part = SlotUpdateRegionPayload { slot_id, dst_x: 0, dst_y: 0, width: 1, height: 1, bytes: vec![1; 4] };
+            f.dispatch(&msg(control::OP_SLOT_UPDATE_REGION, 0, encode(&part).unwrap()), 1).unwrap();
+        }
+        let whole = |v: u8| vec![v; 32];
+        let taller = TextureDesc { height: 4, ..desc };
+        assert_eq!(f.update_whole_slot(0, 7, 1, desc, whole(2)), Err(whole(2)), "a slot never bound");
+        assert_eq!(f.update_whole_slot(0, 5, 2, desc, whole(2)), Err(whole(2)), "another client's slot");
+        assert_eq!(f.update_whole_slot(9, 5, 1, desc, whole(2)), Err(whole(2)), "another window's");
+        assert_eq!(f.update_whole_slot(0, 5, 1, taller, vec![2; 64]), Err(vec![2; 64]), "another size");
+        assert_eq!(f.update_whole_slot(0, 5, 1, desc, vec![2; 28]), Err(vec![2; 28]), "too few bytes");
+        for v in 3..=9 {
+            assert_eq!(f.update_whole_slot(0, 5, 1, desc, whole(v)), Ok(()));
+        }
+        assert_eq!(f.updates_passed_over(), 7);
+        let waiting: Vec<_> = f.take_pending_uploads().0.into_iter().filter_map(|u| match u {
+            UploadRequest::TextureRegion { slot_id, width, height, bytes, .. } => Some((slot_id, width, height, bytes)),
+            _ => None,
+        }).collect();
+        assert_eq!(waiting, [(6, 1, 1, vec![1; 4]), (5, 4, 2, whole(9))]);
+        // A texture set after an update is not drawn under it.
+        f.update_whole_slot(0, 5, 1, desc, whole(4)).unwrap();
+        let set = SlotSetPayload { slot_id: 5, hash: [0xCD; 32], kind: SlotKind::Texture(desc) };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set).unwrap()), 1).unwrap();
+        assert!(!f.take_pending_uploads().0.iter().any(|u| matches!(u, UploadRequest::TextureRegion { .. })));
+        // Unbound, it is a slot never bound again.
+        f.dispatch(&msg(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id: 5 }).unwrap()), 1).unwrap();
+        assert!(f.update_whole_slot(0, 5, 1, desc, whole(2)).is_err());
     }
 
     #[test]

@@ -294,8 +294,8 @@ mod through_limend {
     fn window_for(server: UnixStream, seen: Arc<Mutex<Seen>>) {
         use aqueduct::{flag, CLASS_DISPLAY};
         use fresco_protocol::{
-            control::*, decode, encode as wire, DisplayInfoResponse, EmbedTokenEvent, SlotKind, SlotSetPayload,
-            WindowCreateReply,
+            control::*, decode, encode as wire, DisplayInfoResponse, EmbedTokenEvent, SlotKind, SlotReleasedEvent,
+            SlotSetPayload, SlotSetShmPayload, WindowCreateReply,
         };
         std::thread::spawn(move || {
             let mut c = aqueduct::Connection::wrap(server).unwrap();
@@ -313,6 +313,21 @@ mod through_limend {
                         let mut seen = seen.lock().unwrap();
                         seen.texture = Some((desc.width, desc.height));
                         seen.frames += 1;
+                    }
+                    // Shared memory: read, counted and given back.
+                    OP_SLOT_SET_SHM => {
+                        let p: SlotSetShmPayload = decode(&m.payload).unwrap();
+                        let SlotKind::Texture(desc) = p.kind;
+                        let frame = std::fs::File::from(c.take_fds(1).unwrap().remove(0));
+                        assert_eq!(frame.metadata().unwrap().len(), p.byte_len);
+                        {
+                            let mut seen = seen.lock().unwrap();
+                            seen.texture = Some((desc.width, desc.height));
+                            seen.frames += 1;
+                        }
+                        let back = SlotReleasedEvent { window_id: 23, slot_id: p.slot_id, buffer_index: p.buffer_index, seq: p.seq };
+                        // The worker may have ended since.
+                        let _ = c.send_message(CLASS_DISPLAY, EV_SLOT_RELEASED, flag::ASYNC_EVENT, &wire(&back).unwrap());
                     }
                     OP_SLOT_UPDATE_REGION => seen.lock().unwrap().frames += 1,
                     OP_DISPLAY_INFO => {
@@ -423,6 +438,10 @@ mod through_limend {
             );
         }
         assert!(attached, "the game was told its scene is attached");
+        // The last frames may still be on their way to the window.
+        while seen.lock().unwrap().frames < presented && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let mut worker = {
             let mut seen = seen.lock().unwrap();
             assert_eq!(seen.binds.first().map(|b| (b.0, b.1)), Some((GAME_WINDOW, WORKER_WINDOW)));

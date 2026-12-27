@@ -3306,7 +3306,7 @@ picture as it was, which the reference tests hold it to.
   4,384 and 124. All 111 stages, the probe's 84 among them, are taken by
   the iGPU's compiler.
 
-### 9.32 Showing a frame through shared memory (design, not built)
+### 9.32 Showing a frame through shared memory (built, not yet timed on the iGPU)
 
 Of 30.4 ms a frame unlit at 1080p on the iGPU, 12.6 go to handing it to
 the compositor: 1.1 copying the 8.3 MB twice in the worker, 5.2 writing
@@ -3318,38 +3318,49 @@ driver's client library and `frescod`, and `frescod` drawing on the same
 GPU. This step needs none of that, helps on every device, and is the
 path a game falls back to where a surface cannot be shared.
 
-- **What exists.** `OP_SLOT_SET_SHM` takes a sealed memory object by
-  descriptor, and `EV_SLOT_RELEASED` gives it back; Peregrinus uses both.
-  `frescod` checks its size and seals, maps it for reading, copies it
-  out word by word and unmaps it before it trusts a byte, so a client
-  that goes on writing spoils its own picture alone. It then hashes the
-  copy and keeps it as a new blob, which a frame that changes every time
-  gains nothing from.
-- **The worker** makes two sealed objects of a frame's size and maps
-  each once. A frame is written straight from the device's read into the
-  one that is free, and its number, not its bytes, goes down the socket.
-  It draws the next frame at once: it waits only when both are with the
-  compositor, at most `WAIT`, as now, and then gives the window up.
-  Never more than two frames are on their way, so a slow compositor
-  still slows the worker and never piles frames up.
-- **`frescod`** gets one new case: a shared object for a slot that this
-  window already has bound with the same size and format is a region
-  update of the whole texture, by the path `OP_SLOT_UPDATE_REGION` takes,
-  with no hash and no blob. Every check stays, and a slot that is not
-  bound so goes the old way.
+- **The worker** (`ludus-render::shared`, `display`) makes two memory
+  objects of a frame's size, sealed against shrinking, growing and any
+  further seal (not against writing: they are written again), and maps
+  each once. A frame is written into the one the compositor does not
+  have, and its number, not its bytes, goes down the socket
+  (`OP_SLOT_SET_SHM`). The worker then draws the next frame at once. It
+  waits only when both objects are out, at most `WAIT` (10 s), and then
+  gives the window up. Never more than two frames are on their way, so a
+  slow compositor still slows the worker.
+- **One copy is left in the worker**, from the device's read into the
+  object. Writing the read straight there would save about half a
+  millisecond and needs `Device::read_shown` to take a slice.
+- **The compositor's answer to the first frame decides the way.** It gives
+  the object back before it answers what was sent after it. If it did not,
+  or no such memory can be made here, frames go down the socket as they
+  did before. The worker's log says once which way it took.
+- **`frescod`** checks size and seals as before, copies the frame into its
+  own memory, and then gives the object back. If this client already has
+  this slot bound in this window with the same size and format, the copy
+  replaces the texture's texels (`EnvelopeFrontend::update_whole_slot`):
+  no hash and nothing kept. Anything else sets the texture the old way.
+  Peregrinus's shared frames gain the same.
+- **Nothing is shared by hash after that.** Renderers keep textures by slot
+  number and use a hash only to find a blob's bytes at upload, so
+  replacing a slot's texels cannot change another slot that was set from
+  the same blob. A build that records (`fenestra-record`) sends every
+  shared frame the old way, so a recording holds all of them.
+- **Only the newest waits.** A whole texture drops the updates of its slot
+  not yet drawn, and `FRESCOD_FRAME_STATS` counts them (`passed-over`).
+  Setting a texture now drops them too: before, an update sent before a
+  new texture was drawn over it.
 - **What a jailed worker may do** does not change: `shm_open2` is in the
   base system-call class and descriptors already cross this connection.
-- **If the compositor refuses** the first shared frame, the worker shows
-  frames as it does today, and says so once in its log.
+- **Held to:** a frame is never written into an object the compositor has
+  not given back; giving back a frame never sent, twice, or for another
+  slot ends the window; so does a compositor that gives none back; memory
+  of the wrong size or without its seals is refused, for the first frame
+  and for later ones. The jailed gate has a check that both launched plays
+  used shared memory (one more than before: 57 in the guest unlit, 58 lit,
+  without the reference tests).
 - **Expected.** The socket write and one copy go, and the wait overlaps
   the next frame: up to 10 of the 12.6 ms, less what `frescod` and the
   worker then contend for. To be measured, not promised.
-- **To hold it to:** the picture through shared memory equals the one
-  through the socket, byte for byte; a frame is never written into an
-  object the compositor has not released; a release for a frame never
-  sent, or sent twice, ends the display; an object with the wrong size
-  or without its seals is refused; a compositor that never answers ends
-  the display within `WAIT`; and the guest gate's plays pass as they are.
 
 ## 10. Where it will not work
 

@@ -4,16 +4,20 @@
 //! the worker binds the embed token this returns to the owner's window, and
 //! the compositor places it.
 //!
-//! The frame crosses as one sRGB texture, set once and then updated in
-//! place. That is a copy of every pixel a frame; a frame the compositor
-//! reads from the device instead is M4's.
+//! The frame crosses as one sRGB texture in memory both sides have
+//! (ludus.md §9.32): a frame is written into one of two objects, and the
+//! compositor copies it out and gives the object back, while the next frame
+//! is drawn. A compositor that takes no such memory gets the texture down
+//! the socket, set once and then updated in place.
 
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use fresco_client::{Connection, Event};
-use fresco_protocol::{TextureFormat, TextureParams, WindowHints};
+use fresco_protocol::{SlotKind, SlotSetShmPayload, TextureDesc, TextureFormat, TextureParams, WindowHints};
+
+use crate::shared::{Ring, Sent};
 
 const SLOT: u32 = 1;
 const IMAGE: u32 = 1;
@@ -47,6 +51,16 @@ pub fn encode(pixels: &[[f32; 4]], out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+/// How frames reach the compositor.
+enum Way {
+    /// No frame was shown yet.
+    Untried,
+    /// Through shared memory, which it took the first frame from.
+    Shared(Ring),
+    /// Down the socket.
+    Socket,
+}
+
 pub struct Display {
     conn: Connection,
     window: u32,
@@ -56,12 +70,15 @@ pub struct Display {
     /// is stretched to.
     extent: (u32, u32),
     installed: bool,
+    way: Way,
+    /// The longest wait for a shared object to come back.
+    patience: Duration,
+    /// Where `present` encodes a frame.
     bytes: Vec<u8>,
-    /// How long the copy into `bytes` for the frame being shown took.
-    copied: std::time::Duration,
-    /// For a measurement: microseconds of each frame's copies, of its
-    /// write to the compositor, and of the wait for the compositor to
-    /// have taken it. The latest `PARTS_KEPT` frames.
+    /// For a measurement: microseconds of each frame's copy, of its
+    /// messages to the compositor, and of the wait for the compositor (to
+    /// give a shared object back, or to have taken the frame). The first
+    /// `PARTS_KEPT` frames after the first.
     parts: [Vec<u64>; 3],
 }
 
@@ -110,7 +127,7 @@ impl Display {
             return Err(invalid("the compositor gave an impossible window extent"));
         }
         conn.set_read_timeout(Some(WAIT))?;
-        Ok((Self { conn, window, frame: (width, height), extent, installed: false, bytes: Vec::new(), copied: std::time::Duration::ZERO, parts: Default::default() }, token))
+        Ok((Self { conn, window, frame: (width, height), extent, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
     }
 
     fn texture_node(&mut self) -> io::Result<()> {
@@ -119,43 +136,69 @@ impl Display {
         self.conn.scene_node_texture(IMAGE, TextureParams { x: 0.0, y: 0.0, w, h, slot_id: SLOT })
     }
 
+    /// Whether shared memory carries this display's frames.
+    pub fn shares(&self) -> bool {
+        matches!(self.way, Way::Shared(_))
+    }
+
     fn end_frame(&mut self) -> io::Result<()> {
         self.conn.scene_frame_end()?;
-        self.conn.window_present(self.window)?;
+        self.conn.window_present(self.window)
+    }
+
+    fn end_frame_and_wait(&mut self) -> io::Result<()> {
+        self.end_frame()?;
         // An ordered round trip on the same connection: the compositor has
         // taken the frame before this returns.
         self.conn.display_info()?;
         Ok(())
     }
 
-    /// Take what the compositor has said: a new size is followed, a closed
-    /// or refused window ends the display.
+    /// One thing the compositor said: a new size is noted, an object it
+    /// gives back is free again, a closed or refused window ends the
+    /// display, and so does giving back what it does not have.
+    fn heard(&mut self, event: Event) -> io::Result<()> {
+        match event {
+            Event::Resized { window_id, buffer_width, buffer_height, .. } if window_id == self.window => {
+                if !(1..=MAX_SIDE).contains(&buffer_width) || !(1..=MAX_SIDE).contains(&buffer_height) {
+                    return Err(invalid("the compositor gave an impossible window extent"));
+                }
+                self.extent = (buffer_width, buffer_height);
+            }
+            Event::WindowDestroyed { window_id } | Event::CloseRequested { window_id } if window_id == self.window => {
+                return Err(io::ErrorKind::ConnectionAborted.into())
+            }
+            Event::BudgetRefused { window_id, .. } if window_id == self.window => {
+                return Err(invalid("the compositor refused the scene window's resources"))
+            }
+            Event::SlotReleased { window_id, slot_id, buffer_index, seq } => {
+                let sent = Sent { index: buffer_index, seq };
+                let had = match &mut self.way {
+                    Way::Shared(ring) => window_id == self.window && slot_id == SLOT && ring.released(sent),
+                    _ => false,
+                };
+                if !had {
+                    return Err(invalid("the compositor gave back a frame it does not have"));
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    /// Take what the compositor has said, and follow a new size.
     fn events(&mut self) -> io::Result<()> {
         let before = self.extent;
         for _ in 0..EVENTS_A_TURN {
             match self.conn.poll_event()? {
                 None => break,
-                Some(Event::Resized { window_id, buffer_width, buffer_height, .. }) if window_id == self.window => {
-                    if !(1..=MAX_SIDE).contains(&buffer_width) || !(1..=MAX_SIDE).contains(&buffer_height) {
-                        return Err(invalid("the compositor gave an impossible window extent"));
-                    }
-                    self.extent = (buffer_width, buffer_height);
-                }
-                Some(Event::WindowDestroyed { window_id } | Event::CloseRequested { window_id })
-                    if window_id == self.window =>
-                {
-                    return Err(io::ErrorKind::ConnectionAborted.into())
-                }
-                Some(Event::BudgetRefused { window_id, .. }) if window_id == self.window => {
-                    return Err(invalid("the compositor refused the scene window's resources"))
-                }
-                _ => (),
+                Some(event) => self.heard(event)?,
             }
         }
         if self.installed && self.extent != before {
             self.conn.scene_frame_begin()?;
             self.texture_node()?;
-            self.end_frame()?;
+            self.end_frame_and_wait()?;
         }
         Ok(())
     }
@@ -163,25 +206,135 @@ impl Display {
     /// Show one frame of linear colour, `width * height` pixels by rows.
     pub fn present(&mut self, pixels: &[[f32; 4]]) -> io::Result<()> {
         let mut bytes = std::mem::take(&mut self.bytes);
-        let encoded = encode(pixels, &mut bytes);
+        let shown = encode(pixels, &mut bytes).and_then(|()| self.present_shown(&bytes));
         self.bytes = bytes;
-        encoded?;
-        self.show()
+        shown
     }
 
     /// Show one frame already encoded as `encode` does it (a device's
     /// `read_shown`): four bytes a pixel, by rows.
     pub fn present_shown(&mut self, shown: &[u8]) -> io::Result<()> {
-        let began = std::time::Instant::now();
-        self.bytes.clear();
-        self.bytes.extend_from_slice(shown);
-        self.copied = began.elapsed();
-        self.show()
+        let (w, h) = self.frame;
+        if u64::try_from(shown.len()).ok() != Some(u64::from(w) * u64::from(h) * 4) {
+            return Err(invalid("a frame is not the display's extent"));
+        }
+        self.events()?;
+        if matches!(self.way, Way::Untried) && self.first_shared(shown)? {
+            return Ok(());
+        }
+        let took = match self.way {
+            Way::Shared(_) => Some(self.share(shown)?),
+            _ => self.send(shown)?,
+        };
+        if let Some(took) = took.filter(|_| self.parts[0].len() < PARTS_KEPT) {
+            for (kept, took) in self.parts.iter_mut().zip(took) {
+                kept.push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+            }
+        }
+        self.installed = true;
+        self.events()
     }
 
-    /// The count of frames handed over in place and the median
-    /// microseconds of their copies, their write to the compositor and
-    /// the wait for it to have taken the frame.
+    /// Show the first frame through shared memory. Whether the compositor
+    /// takes such memory is known when it answers: it gives the object back
+    /// before it answers what was sent after the frame. False where it does
+    /// not, or where none can be made here.
+    fn first_shared(&mut self, shown: &[u8]) -> io::Result<bool> {
+        let why = match Ring::new(shown.len()) {
+            Err(e) => format!("none can be made: {e}"),
+            Ok(ring) => {
+                self.way = Way::Shared(ring);
+                self.share(shown)?;
+                self.conn.display_info()?;
+                self.events()?;
+                match &self.way {
+                    Way::Shared(ring) if !ring.holds_any() => {
+                        eprintln!("ludus-worker: frames go through shared memory");
+                        return Ok(true);
+                    }
+                    _ => "the compositor did not take it".to_string(),
+                }
+            }
+        };
+        eprintln!("ludus-worker: no shared memory for frames ({why}); they go down the socket");
+        self.way = Way::Socket;
+        self.installed = false;
+        Ok(false)
+    }
+
+    /// Write the frame into a shared object, once the compositor has given
+    /// one back, and send its number. The times of the copy, the messages
+    /// and the wait.
+    fn share(&mut self, shown: &[u8]) -> io::Result<[Duration; 3]> {
+        let (width, height) = self.frame;
+        let began = Instant::now();
+        while matches!(&self.way, Way::Shared(ring) if !ring.free()) {
+            let left = self.patience.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let event = self.conn.wait_event(Some(left));
+            // `wait_event` leaves the connection with no timeout.
+            self.conn.set_read_timeout(Some(WAIT))?;
+            if let Some(event) = event? {
+                self.heard(event)?;
+            }
+        }
+        let waited = began.elapsed();
+        let began = Instant::now();
+        let Way::Shared(ring) = &mut self.way else { return Err(invalid("no shared memory")) };
+        let Some((sent, fd)) = ring.write(shown)? else { return Err(invalid("no free shared memory")) };
+        let copied = began.elapsed();
+        let began = Instant::now();
+        self.conn.scene_frame_begin()?;
+        self.conn.slot_set_shm(
+            &SlotSetShmPayload {
+                slot_id: SLOT,
+                buffer_index: sent.index,
+                seq: sent.seq,
+                kind: SlotKind::Texture(TextureDesc { width, height, format: TextureFormat::Rgba8UnormSrgb }),
+                byte_len: u64::from(width) * u64::from(height) * 4,
+                damage: None,
+            },
+            fd,
+        )?;
+        if !self.installed {
+            self.texture_node()?;
+            self.installed = true;
+        }
+        self.end_frame()?;
+        Ok([copied, began.elapsed(), waited])
+    }
+
+    /// Send the frame down the socket. The times of the copy, the messages
+    /// and the wait, but for the frame that sets the texture.
+    fn send(&mut self, shown: &[u8]) -> io::Result<Option<[Duration; 3]>> {
+        let (w, h) = self.frame;
+        if !self.installed {
+            // The upload waits for its own answer; finish it before the
+            // frame that binds and draws the texture.
+            let hash = self.conn.upload_blob(shown)?;
+            self.conn.scene_frame_begin()?;
+            self.conn.slot_set_texture(SLOT, hash, w, h, TextureFormat::Rgba8UnormSrgb)?;
+            self.texture_node()?;
+            self.end_frame_and_wait()?;
+            return Ok(None);
+        }
+        let began = Instant::now();
+        let message = shown.to_vec();
+        let copied = began.elapsed();
+        let began = Instant::now();
+        self.conn.scene_frame_begin()?;
+        self.conn.slot_update_region(SLOT, 0, 0, w, h, message)?;
+        let written = began.elapsed();
+        let began = Instant::now();
+        self.end_frame_and_wait()?;
+        Ok(Some([copied, written, began.elapsed()]))
+    }
+
+    /// The count of frames after the first, and the 10th percentile,
+    /// median and 90th percentile, in microseconds, of their copies, their
+    /// messages to the compositor and the waits for it.
     pub fn hand_over(&self) -> (usize, [[u64; 3]; 3]) {
         let median = |t: &Vec<u64>| {
             let mut t = t.clone();
@@ -190,48 +343,6 @@ impl Display {
             [1, 5, 9].map(|tenths| t.get(t.len() * tenths / 10).copied().unwrap_or(0))
         };
         (self.parts[0].len(), [median(&self.parts[0]), median(&self.parts[1]), median(&self.parts[2])])
-    }
-
-    /// Hand `self.bytes` to the compositor as the frame.
-    fn show(&mut self) -> io::Result<()> {
-        let (w, h) = self.frame;
-        if u64::try_from(self.bytes.len()).ok() != Some(u64::from(w) * u64::from(h) * 4) {
-            return Err(invalid("a frame is not the display's extent"));
-        }
-        self.events()?;
-        let bytes = std::mem::take(&mut self.bytes);
-        let update = self.installed;
-        let began = std::time::Instant::now();
-        let mut copy = std::mem::take(&mut self.copied);
-        let mut written = std::time::Duration::ZERO;
-        if update {
-            let message = bytes.clone();
-            copy += began.elapsed();
-            let began = std::time::Instant::now();
-            self.conn.scene_frame_begin()?;
-            self.conn.slot_update_region(SLOT, 0, 0, w, h, message)?;
-            written = began.elapsed();
-        } else {
-            // The upload waits for its own answer; finish it before the
-            // frame that binds and draws the texture.
-            let hash = self.conn.upload_blob(&bytes)?;
-            self.conn.scene_frame_begin()?;
-            self.conn.slot_set_texture(SLOT, hash, w, h, TextureFormat::Rgba8UnormSrgb)?;
-            self.texture_node()?;
-        }
-        self.bytes = bytes;
-        let began = std::time::Instant::now();
-        self.end_frame()?;
-        let waited = began.elapsed();
-        // The first frame installs the texture another way and is not one
-        // of these.
-        if update && self.parts[0].len() < PARTS_KEPT {
-            for (kept, took) in self.parts.iter_mut().zip([copy, written, waited]) {
-                kept.push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
-            }
-        }
-        self.installed = true;
-        self.events()
     }
 }
 
@@ -253,12 +364,13 @@ mod tests {
     /// A stand-in compositor: checks that the worker's window waits to be
     /// embedded, that the first frame sets a texture of the frame's size and
     /// the second updates it in place, and that a resize moves the node and
-    /// not the texture.
+    /// not the texture. It takes no shared memory, so all of this goes down
+    /// the socket.
     #[test]
     fn frames_go_to_an_embedded_window_as_one_texture_updated_in_place() {
         use aqueduct::{flag, CLASS_DISPLAY};
         use fresco_protocol::{
-            control::*, decode, encode as wire, scene_ops, DisplayInfoResponse, EmbedTokenEvent,
+            control::*, decode, encode as wire, scene_ops, DisplayInfoResponse, EmbedTokenEvent, ErrorReply,
             SceneNodeSetPayload, SlotKind, SlotSetPayload, SlotUpdateRegionPayload, WindowCreatePayload,
             WindowCreateReply, WindowResizedEvent,
         };
@@ -281,10 +393,17 @@ mod tests {
             let token = wire(&EmbedTokenEvent { window_id: id, token: [9; 16] }).unwrap();
             c.send_message(CLASS_DISPLAY, EV_WINDOW_EMBED_TOKEN, flag::ASYNC_EVENT, &token).unwrap();
             let (mut rectangles, mut sets, mut regions, mut accepted) = (Vec::new(), 0, 0, 0);
+            let mut refused = 0;
             loop {
                 let m = c.recv_message().unwrap();
                 match m.op {
                     OP_SCENE_FRAME_BEGIN | OP_SCENE_FRAME_END | OP_WINDOW_PRESENT => (),
+                    OP_SLOT_SET_SHM => {
+                        refused += 1;
+                        drop(c.take_fds(1).unwrap());
+                        let no = wire(&ErrorReply { code: 0, message: "no".into() }).unwrap();
+                        c.send_message(CLASS_DISPLAY, OP_SLOT_SET_SHM, flag::IS_RESPONSE | flag::IS_ERROR, &no).unwrap();
+                    }
                     OP_SLOT_SET => {
                         sets += 1;
                         let slot: SlotSetPayload = decode(&m.payload).unwrap();
@@ -332,7 +451,7 @@ mod tests {
                         })
                         .unwrap();
                         c.send_message(CLASS_DISPLAY, OP_DISPLAY_INFO, flag::IS_RESPONSE, &info).unwrap();
-                        if accepted == 3 {
+                        if accepted == 4 {
                             break;
                         }
                     }
@@ -340,7 +459,9 @@ mod tests {
                 }
             }
             assert_eq!((sets, regions), (1, 1));
-            assert_eq!(rectangles, [[0.0, 0.0, 96.0, 54.0], [0.0, 0.0, 192.0, 108.0]]);
+            // Tried with shared memory, moved, and set again.
+            assert_eq!(refused, 1);
+            assert_eq!(rectangles, [[0.0, 0.0, 96.0, 54.0], [0.0, 0.0, 192.0, 108.0], [0.0, 0.0, 192.0, 108.0]]);
             hold.recv_timeout(Duration::from_secs(5)).unwrap();
         });
         let (mut display, token) = Display::open(client, W, H, 4).unwrap();
@@ -348,8 +469,136 @@ mod tests {
         let pixels = (W * H) as usize;
         display.present(&vec![[1.0, 0.0, 0.0, 1.0]; pixels]).unwrap();
         display.present(&vec![[0.0, 1.0, 0.0, 1.0]; pixels]).unwrap();
+        assert!(!display.shares());
         assert!(display.present(&vec![[0.0; 4]; pixels - 1]).is_err(), "a frame of another size is refused");
         done.send(()).unwrap();
         compositor.join().unwrap();
+    }
+
+    /// How a stand-in compositor gives a shared frame back.
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Gives {
+        /// Each one when the next has come, having read it only then.
+        Late,
+        /// The first, and no other.
+        Never,
+        Twice,
+        AnotherNumber,
+        AnotherSlot,
+    }
+
+    /// The colours a stand-in that `gives` so read from shared memory, and
+    /// how showing `frames` of them ended.
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    fn shared(gives: Gives, frames: u8) -> (Vec<u8>, usize, io::Result<Duration>) {
+        use aqueduct::{flag, CLASS_DISPLAY};
+        use fresco_protocol::{
+            control::*, decode, encode as wire, DisplayInfoResponse, EmbedTokenEvent, SlotReleasedEvent, WindowCreateReply,
+        };
+        use std::os::unix::fs::FileExt;
+        const W: u32 = 96;
+        const H: u32 = 54;
+        let texels = (W * H * 4) as usize;
+        let (client, server) = UnixStream::pair().unwrap();
+        let compositor = std::thread::spawn(move || {
+            server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut c = aqueduct::Connection::wrap(server).unwrap();
+            assert_eq!(c.recv_message().unwrap().op, OP_WINDOW_CREATE);
+            let id = 23;
+            let reply = wire(&WindowCreateReply { window_id: id, scale_milli: 1000 }).unwrap();
+            c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply).unwrap();
+            let token = wire(&EmbedTokenEvent { window_id: id, token: [9; 16] }).unwrap();
+            c.send_message(CLASS_DISPLAY, EV_WINDOW_EMBED_TOKEN, flag::ASYNC_EVENT, &token).unwrap();
+            let read = |file: &std::fs::File| {
+                let mut bytes = vec![0; texels];
+                file.read_exact_at(&mut bytes, 0).unwrap();
+                assert!(bytes.iter().all(|b| *b == bytes[0]), "a frame written over while it was out");
+                bytes[0]
+            };
+            let (mut seen, mut nodes) = (Vec::new(), 0);
+            let mut held: Option<(std::fs::File, SlotSetShmPayload)> = None;
+            // Ends when the display closes the connection.
+            while let Ok(m) = c.recv_message() {
+                let mut back = Vec::new();
+                match m.op {
+                    OP_SCENE_FRAME_BEGIN | OP_SCENE_FRAME_END | OP_WINDOW_PRESENT => (),
+                    OP_SCENE_NODE_SET => nodes += 1,
+                    OP_SLOT_SET_SHM => {
+                        let p: SlotSetShmPayload = decode(&m.payload).unwrap();
+                        assert_eq!((p.slot_id, p.byte_len), (SLOT, texels as u64));
+                        let file = std::fs::File::from(c.take_fds(1).unwrap().remove(0));
+                        if seen.is_empty() {
+                            seen.push(read(&file));
+                            back.push(p);
+                        } else if let Some((old, sent)) = held.replace((file, p)) {
+                            seen.push(read(&old));
+                            back.push(sent);
+                        }
+                    }
+                    OP_DISPLAY_INFO => {
+                        let info = DisplayInfoResponse { width: 800, height: 600, reserved_top: 24, refresh_mhz: 60000, scale_milli: 1000 };
+                        c.send_message(CLASS_DISPLAY, OP_DISPLAY_INFO, flag::IS_RESPONSE, &wire(&info).unwrap()).unwrap();
+                    }
+                    other => panic!("unexpected op {other:#x}"),
+                }
+                for p in back {
+                    let first = seen.len() == 1;
+                    let mut e = SlotReleasedEvent { window_id: id, slot_id: p.slot_id, buffer_index: p.buffer_index, seq: p.seq };
+                    let times = match gives {
+                        Gives::Never if !first => 0,
+                        Gives::Twice if !first => 2,
+                        _ => 1,
+                    };
+                    match gives {
+                        Gives::AnotherNumber if !first => e.seq += 1,
+                        Gives::AnotherSlot if !first => e.slot_id += 1,
+                        _ => (),
+                    }
+                    for _ in 0..times {
+                        // The display may be gone by the second.
+                        let _ = c.send_message(CLASS_DISPLAY, EV_SLOT_RELEASED, flag::ASYNC_EVENT, &wire(&e).unwrap());
+                    }
+                }
+            }
+            seen.extend(held.map(|(file, _)| read(&file)));
+            (seen, nodes)
+        });
+        let (mut display, _) = Display::open(client, W, H, 4).unwrap();
+        display.patience = Duration::from_millis(300);
+        let began = Instant::now();
+        let ended = (1..=frames).try_for_each(|v| {
+            let shown = display.present_shown(&vec![v; texels]);
+            assert!(display.shares());
+            shown
+        });
+        let took = began.elapsed();
+        if ended.is_ok() {
+            assert_eq!(display.hand_over().0, usize::from(frames) - 1);
+        }
+        drop(display);
+        let (seen, nodes) = compositor.join().unwrap();
+        (seen, nodes, ended.map(|()| took))
+    }
+
+    #[test]
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    fn frames_go_through_shared_memory_and_none_is_written_over_before_it_is_given_back() {
+        let (seen, nodes, ended) = shared(Gives::Late, 40);
+        ended.unwrap();
+        assert_eq!(seen, (1..=40).collect::<Vec<u8>>());
+        assert_eq!(nodes, 1, "the texture is placed once");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    fn a_compositor_that_gives_no_frame_back_or_the_wrong_one_ends_the_display() {
+        let (seen, _, ended) = shared(Gives::Never, 9);
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(seen, [1, 2, 3], "two frames at most are out");
+        for gives in [Gives::Twice, Gives::AnotherNumber, Gives::AnotherSlot] {
+            let (_, _, ended) = shared(gives, 9);
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

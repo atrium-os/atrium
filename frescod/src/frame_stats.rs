@@ -334,8 +334,9 @@ pub fn maybe_export_json() -> io::Result<bool> {
 }
 
 /// One composed frame: each window shown, with a key that changes with
-/// every new drawing of it, and its title.
-pub fn frame(windows: impl Iterator<Item = (u32, u64, String)>) {
+/// every new drawing of it, and its title. `passed_over` counts, since the
+/// start, the shared frames a newer one replaced before they were drawn.
+pub fn frame(passed_over: u64, windows: impl Iterator<Item = (u32, u64, String)>) {
     let mut g = STATS.lock().unwrap();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
@@ -362,7 +363,7 @@ pub fn frame(windows: impl Iterator<Item = (u32, u64, String)>) {
     let max = s.frames.iter().copied().fold(0.0, f32::max);
     let st = snapshot();
     let mut line = format!(
-        "frescod: stats: {:.1} frames/s p50 {:.1} ms p95 {:.1} ms p99 {:.1} ms p99.9 {:.1} ms max {:.1} ms missed={} direct={}",
+        "frescod: stats: {:.1} frames/s p50 {:.1} ms p95 {:.1} ms p99 {:.1} ms p99.9 {:.1} ms max {:.1} ms missed={} direct={} passed-over={passed_over}",
         n as f32 / secs,
         percentile(&mut s.frames, 0.50),
         percentile(&mut s.frames, 0.95),
