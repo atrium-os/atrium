@@ -446,8 +446,10 @@ struct rdna2_softc {
  * wave of a VMID 0 dispatch starts there (run igpu-20261226T162710Z-
  * gfxleft: "0 of 16"); find out why before moving the cleaner back. */
 #define RDNA2_INJECT_CLEAN_ON_GQ 0x1000
-/* 0x2000: free. A shared ring that is stuck always owes a GPU reset now;
- * si_leftover blame and ringfail still pass it. */
+/* The clients' GDS, GWS and OA ranges keep what the reset gave them, and
+ * sysctl gds_open works (EPERM without this bit): the control for
+ * si_leftover gds. */
+#define RDNA2_INJECT_GDS_OPEN	0x2000
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
@@ -571,6 +573,15 @@ void	rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo,
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
+/* What each VMID may reach, as read back: sysctl vmid_regs, 16 of these. */
+struct rdna2_vmid_regs {
+	uint32_t	gds_base, gds_size, gws, oa;
+	uint32_t	sh_mem_config, sh_mem_bases;
+	uint32_t	tba[2], tma[2];
+};
+int	rdna2_gds_close(struct rdna2_softc *sc);
+void	rdna2_gds_open(struct rdna2_softc *sc, u_int vmids);
+void	rdna2_vmid_regs(struct rdna2_softc *sc, struct rdna2_vmid_regs *r);
 
 /*
  * Who each submission on the shared graphics ring belongs to, by fence

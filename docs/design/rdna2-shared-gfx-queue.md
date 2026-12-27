@@ -120,7 +120,8 @@ always set by our executor before use:
 - Streamout: not offered to clients; the kernel writes the streamout
   enables off at the switch.
 - GDS, GWS and OA: clients get none (`GDS_VMID*_SIZE` 0 and an empty OA
-  mask for client VMIDs). The audit checks the module sets them so.
+  mask for client VMIDs): `rdna2_gds_close`, at attach and after every GPU
+  reset, read back (9.8, "GDS").
 - Active queries (occlusion, pipeline statistics): the kernel stops them
   at the switch.
 - `SET_BASE` (index buffer and draw-indirect base): the executor sets
@@ -182,7 +183,7 @@ reading them. Two ways, checked in this order:
   parameters (SPI puts them in its LDS) leaves 1278 of 32768 words, and
   one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
   without it 11678 and 163840 of 327680 leak (the same run).
-  GDS is not tested: see 9.8, "GDS".
+  GDS has its own test: see 9.8, "GDS".
 - Cost, not counting making and stopping its queue: 65 to 90 us a clean over
   20 single handovers, median 74 us; the longest of 60 more 203 us
   (igpu-20261227T094046Z-deadrace; `clean_us_last`, `clean_us_max`). The
@@ -664,9 +665,22 @@ is memory that every owner shares, and the cleaner does not clear it. So:
   VMID given a size on purpose;
 - then the attach, and every GPU reset, zeroes the ranges for VMIDs 1 to 15,
   and the same test reads none of A's words.
-  The offsets have to come from amdgpu's register headers, which are not on
-  this machine.
-Both arms go in one kit, ahead of the rest of step (c).
+  As built (branch `rdna2-gds`, not run yet): `rdna2_gds_close`, called by
+  `rdna2_vm_init` and `rdna2_vm_restore`, writes 0 to the four registers of
+  VMIDs 1 to 15 and reads them back; one that is not 0 fails the attach (no
+  client node) or the recovery. Offsets are from Linux 7.3's
+  `gc_10_3_0_offset.h`, the values from `gfx_v10_0_init_gds_vmid`.
+Both arms go in one kit, ahead of the rest of step (c). One module does both:
+- as attached with inject 0x2000 it leaves the ranges as the reset gave them,
+  which is today's behaviour; root's sysctl `vmid_regs` reads all 16 VMIDs'
+  registers back (`si_leftover gds` and `gdsregs` print them);
+- the control: with that inject, `gds_open` gives VMIDs all of GDS, and then
+  B must read A's words. If it does not, the test can't see a leak and its
+  pass means nothing;
+- without the inject, `gdsregs` checks the ranges are 0 as attached, after a
+  GFXOFF exit and after a GPU reset, and `gds` that B reads none of A's words.
+- not read back: `COMPUTE_TMPRING_SIZE` and `SPI_TMPRING_SIZE`. They are
+  registers a client's own IB sets, and scratch is addressed in its own VM.
 
 **Commits, each reviewed:**
 1. GDS closed, with its test. Worth having on its own.

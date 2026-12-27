@@ -494,6 +494,56 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* What each VMID may reach, read back: struct rdna2_vmid_regs[16]. Root. */
+static int
+vmid_regs_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	struct rdna2_vmid_regs *r;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	r = malloc(16 * sizeof(*r), M_TEMP, M_WAITOK | M_ZERO);
+	rdna2_gfx_get(sc);
+	rdna2_vmid_regs(sc, r);
+	rdna2_gfx_put(sc);
+	err = SYSCTL_OUT(req, r, 16 * sizeof(*r));
+	free(r, M_TEMP);
+	return (err);
+}
+
+/*
+ * sysctl gds_open (root, and only with inject RDNA2_INJECT_GDS_OPEN set at
+ * attach, else EPERM): write a mask of VMIDs, and each reaches all of GDS.
+ * The control of si_leftover gds: then a leak must show.
+ */
+static int
+gds_open_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((sc->inject & RDNA2_INJECT_GDS_OPEN) == 0)
+		return (EPERM);
+	if ((v & ~0xfffeu) != 0)
+		return (EINVAL);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	rdna2_gds_open(sc, v);
+	rdna2_gfx_put(sc);
+	device_printf(sc->dev, "gds: opened to VMIDs %#x (sysctl gds_open)\n",
+	    v);
+	return (0);
+}
+
 /* The last turns, for the tests: struct rdna2_turn_ent, oldest first. Root. */
 static int
 turn_log_sysctl(SYSCTL_HANDLER_ARGS)
@@ -723,6 +773,16 @@ rdna2_attach(device_t dev)
 	    "ctx_end_bad", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    ctx_end_bad_sysctl, "I",
 	    "live client VMIDs whose context end is not as made (-1: none live)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "vmid_regs", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    vmid_regs_sysctl, "S,rdna2_vmid_regs",
+	    "what each VMID may reach of GDS, GWS and OA, and its shader setup");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_open", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    gds_open_sysctl, "IU",
+	    "write a VMID mask: GDS opened to them (inject 0x2000 only)");
 	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "fb_mc", CTLFLAG_RD, &sc->fb_mc, 0,

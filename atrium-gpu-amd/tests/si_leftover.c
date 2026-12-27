@@ -57,7 +57,12 @@
  *   gds:   case 9, A fills GDS (64 KiB) with a new marker and reads it
  *          back (gds-self: SKIP if GDS is not reachable from a client),
  *          closes, and B (another owner) reads all of GDS (gds-none: it
- *          sees none of A's words; SKIP if A put none there);
+ *          sees none of A's words; SKIP if A put none there). The control
+ *          (inject 0x2000, SI_GDS_OPEN=65534, a decimal mask of VMIDs):
+ *          GDS opened to them first, so gds-none must FAIL;
+ *   gdsregs: (kenv gfxoff 1) no client VMID reaches GDS, GWS or OA: as
+ *          attached, after GFXOFF and after a GPU reset; the trap handler
+ *          registers are the same for all; gds_open is refused;
  *   ctxend: the client context end read back, before and after a reset;
  *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
  *          address while B (another owner) holds the cores, B's load;
@@ -78,11 +83,11 @@
  *          handover that cleans, x20;
  *   reset: the first handover after a GPU reset (sysctl recover) cleans
  *          (SI_LEFT_ROUNDS rounds, 1 to 3);
- *   blame: (kenv excl 0, gfx_share 1, inject 0x2008) A's endless job on
+ *   blame: (kenv excl 0, gfx_share 1, inject 0x8) A's endless job on
  *          the shared graphics ring, B's behind it; the ring's reset
  *          fails, so a GPU reset follows: charged to A (banned, its next
  *          queue EBUSY), not B;
- *   ringfail: (kenv excl 0, gfx_share 1, inject 0x402008; the control
+ *   ringfail: (kenv excl 0, gfx_share 1, inject 0x400008; the control
  *          0xc02008) the shared ring's reset fails with the fence pushed
  *          past the work it dropped: that work must read EIO;
  *   hangclose: a compute, then a graphics queue closed under an endless
@@ -1208,11 +1213,11 @@ hang_close(int fd, uint32_t family, const char *what)
 }
 
 /*
- * kenv excl=0 gfx_share=1, inject 0x402008: A's endless job on the shared
+ * kenv excl=0 gfx_share=1, inject 0x400008: A's endless job on the shared
  * ring, B's behind it, both minted. A's hang resets the ring; that fails
- * (0x2000), and the fence was pushed past both jobs just before the wave
+ * too, and the fence was pushed past both jobs just before the wave
  * kill (0x400000). B's job never ran, so it must read EIO, not done, after
- * the GPU reset. The control 0xc02008 takes the fence from after the kill:
+ * the GPU reset. The control 0xc00008 takes the fence from after the kill:
  * there B's job reads done.
  */
 static int
@@ -2679,6 +2684,91 @@ gds_pass(struct cl *c, int writer, uint32_t mark, struct gds_got *g)
  * GDS_VMID ranges keep a client out, and the cleaner does not clear it. Both
  * go over all of it: a range's base may differ from VMID to VMID.
  */
+/* As rdna2.h's, 16 of them from sysctl vmid_regs. */
+struct vmid_regs {
+	uint32_t	gds_base, gds_size, gws, oa;
+	uint32_t	sh_mem_config, sh_mem_bases;
+	uint32_t	tba[2], tma[2];
+};
+
+/*
+ * Prints what each VMID may reach. Returns how many client VMIDs reach any
+ * GDS, GWS or OA, or -1; *odd: how many differ from VMID 1 in the shader
+ * setup's trap registers.
+ */
+static int
+gds_regs(const char *when, int *odd)
+{
+	struct vmid_regs r[16];
+	size_t n = sizeof(r);
+	int v, open = 0;
+
+	*odd = 0;
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.vmid_regs", r, &n, NULL,
+	    0) != 0 || n != sizeof(r)) {
+		printf("  gds regs %s: %s\n", when, strerror(errno));
+		return (-1);
+	}
+	for (v = 0; v < 16; v++) {
+		printf("  gds regs %s: VMID %d gds %#x+%#x gws %#x oa %#x; "
+		    "sh_mem %#x %#x; tba %#x:%#x tma %#x:%#x\n", when, v,
+		    r[v].gds_base, r[v].gds_size, r[v].gws, r[v].oa,
+		    r[v].sh_mem_config, r[v].sh_mem_bases, r[v].tba[1],
+		    r[v].tba[0], r[v].tma[1], r[v].tma[0]);
+		if (v == 0)
+			continue;
+		open += (r[v].gds_base | r[v].gds_size | r[v].gws | r[v].oa) != 0;
+		*odd += memcmp(r[v].tba, r[1].tba, sizeof(r[v].tba)) != 0 ||
+		    memcmp(r[v].tma, r[1].tma, sizeof(r[v].tma)) != 0;
+	}
+	return (open);
+}
+
+/*
+ * gdsregs: no client VMID reaches GDS, GWS or OA: as attached, after GFX
+ * was off (GFXOFF), and after a GPU reset. And gds_open is refused.
+ */
+static void
+gds_closed(void)
+{
+	const u_int all = 0xfffe;
+	struct timespec t0;
+	long a0, r0, r1;
+	int n, odd, one = 1, e;
+
+	n = gds_regs("attached", &odd);
+	gate("gds-closed", n < 0 ? -1 : n == 0);
+	gate("gds-traps-same", n < 0 ? -1 : odd == 0);
+	/* The read held GFX on; it may go off again some time after. */
+	a0 = dev_sysctl("gfxoff_allows");
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (dev_sysctl("gfxoff_allows") == a0 && ms_since(&t0) < 10000)
+		usleep(50000);
+	if (dev_sysctl("gfxoff_allows") == a0) {
+		printf("NOTE: gdsregs: GFXOFF was not allowed within 10 s\n");
+		gate("gds-closed-gfxoff", -1);
+	} else {
+		usleep(1000000);
+		n = gds_regs("after GFXOFF", &odd);
+		gate("gds-closed-gfxoff", n < 0 ? -1 : n == 0);
+	}
+	r0 = r1 = dev_sysctl("gpu_resets");
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover", NULL, NULL,
+	    &one, sizeof(one)) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+		    ms_since(&t0) < 10000)
+			usleep(10000);
+	}
+	n = r1 == r0 + 1 ? gds_regs("after a reset", &odd) : -1;
+	gate("gds-closed-reset", n < 0 ? -1 : n == 0);
+	e = sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_open", NULL, NULL,
+	    &all, sizeof(all)) == 0 ? 0 : errno;
+	printf("RESULT: gdsregs: gpu_resets %ld -> %ld; gds_open: %s\n", r0,
+	    r1, e ? strerror(e) : "taken");
+	gate("gds-open-refused", e == EPERM);
+}
+
 static void
 gds_leak(void)
 {
@@ -2696,6 +2786,16 @@ gds_leak(void)
 	do
 		mark = arc4random();
 	while (mark == 0 || mark == GDS_POISON || mark == GDS_RAN);
+	/* The control (inject 0x2000): GDS opened to these VMIDs first. */
+	if (env_int("SI_GDS_OPEN", 0) != 0) {
+		const u_int m = env_int("SI_GDS_OPEN", 0);
+		int odd;
+
+		if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_open", NULL,
+		    NULL, &m, sizeof(m)) != 0)
+			printf("NOTE: gds: gds_open: %s\n", strerror(errno));
+		gate("gds-opened", gds_regs("opened", &odd) >= __builtin_popcount(m));
+	}
 	memset(&gb, 0, sizeof(gb));
 	K = &gk;
 	nwg = 16;			/* sizes dst: 2 MiB */
@@ -2804,6 +2904,8 @@ excl_only(const char *mode)
 		slots();
 	else if (strcmp(mode, "gds") == 0)
 		gds_leak();
+	else if (strcmp(mode, "gdsregs") == 0)
+		gds_closed();
 	else if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
@@ -3368,7 +3470,7 @@ excl_only(const char *mode)
 		    ms_since(&tf) / 1000, c0, c1, owed);
 	} else if (strcmp(mode, "blame") == 0) {
 		/*
-		 * kenv excl=0 gfx_share=1, inject 0x2008 (kills leave the waves,
+		 * kenv excl=0 gfx_share=1, inject 0x8 (kills leave the waves,
 		 * the shared ring's first reset fails): A's endless job on the
 		 * shared ring, B's behind it. The GPU reset it needs is A's,
 		 * not B's: afterwards A is banned and B is not.
