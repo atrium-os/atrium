@@ -6,7 +6,7 @@
 //! in a build for one.
 
 use crate::grants::{remove, What};
-use crate::loader::{Loader, LOADER};
+use crate::loader::{Loader, ASKER, LOADER};
 use crate::memory::{Memory, MANAGER, RESERVE};
 use crate::scheduler::{Scheduler, SCHEDULER};
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
@@ -17,7 +17,7 @@ use columen_abi::{
     Access, Error as Status, Fault, Method, ObjectType, Rights, SlotAddr, Transfer, Trap, FOREVER,
     NO_WAIT,
 };
-use columen_loader::calls::{BEGIN, END, FILE};
+use columen_loader::calls::{BEGIN, END, FILE, RETIME};
 use columen_loader::client::{Asker, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
@@ -1119,6 +1119,8 @@ fn loading<G: Gate>(
 
     let cut = cut_short(root, &loader, soon, none);
     said.done("time-taken-in-the-middle", cut);
+    let cut = retimed_short(root, &bench, soon);
+    said.done("other-time-though-cut-short", cut);
 
     if let Err(e) = giving(root, said, &bench, soon) {
         said.why(&e);
@@ -1339,20 +1341,21 @@ fn away<G: Gate>(k: &Kernel<'_, G>, counts: u64, short: u64) -> u64 {
     away.saturating_mul(1000).checked_div(all).unwrap_or(0)
 }
 
-/// A cell calls the loader over and over, and its time is taken away
-/// again and again, wherever the loader is just then: that goes on
-/// with its reserve, hears others, and has nothing left over in the
-/// end. An error says what was not so.
-fn cut_short<G: Gate>(
+/// A cell calls the loader over and over, as the asker `badge`, and its
+/// time is taken away again and again, wherever the loader is just
+/// then: that goes on with its reserve, and hears others. With a time,
+/// the calls give that to the cell [`LOADED`], else they begin cells and
+/// end them. How many calls were done, cut short and odd, and which
+/// were done.
+fn pestered<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     loader: &Loader,
+    (badge, time): (u64, Option<Cap<Sched>>),
     soon: impl Fn() -> u64,
-    none: impl Fn(&Kernel<'_, Noted<G>>) -> bool,
-) -> Result<(), Error> {
+) -> Result<[u64; 4], Error> {
     const CELL: u64 = 7;
     const WAY: u32 = 2;
-    /// Its number as an asker of the loader's.
-    const OTHER: u64 = 77;
+    const TIME: u32 = 3;
     /// What the probe calls the loader for, over and over.
     const PESTER: u64 = 2;
     /// How often its time is taken at most.
@@ -1361,7 +1364,17 @@ fn cut_short<G: Gate>(
     let ask = Rights::WRITE.union(Rights::GRANT);
     root.make_cell(CELL, 20, 3, |root, new| {
         let way = root.grants.give(&k, CELL, loader.endpoint, ask)?;
-        new.cnode.mint(&k, way.slot(), WAY, ask, OTHER)?;
+        new.cnode.mint(&k, way.slot(), WAY, ask, badge)?;
+        if let Some(time) = time {
+            let change = Rights::READ.union(Rights::WRITE);
+            let time = root.grants.give(&k, CELL, time, change)?;
+            new.cnode.copy(&k, time.slot(), TIME, change)?;
+        }
+        let given = [
+            (Given::Service, WAY, PESTER),
+            (Given::Service, TIME, LOADED),
+        ];
+        let count = if time.is_some() { 2 } else { 1 };
         let plan = Plan {
             number: CELL,
             image: &PROBE,
@@ -1369,7 +1382,7 @@ fn cut_short<G: Gate>(
             stack_bits: 14,
             slot_bits: 3,
             time: Time::Own(1 << 24, 1 << 25),
-            given: &[(Given::Service, WAY, PESTER)],
+            given: given.get(..count).ok_or(Error::NoSlot)?,
         };
         root.fill(new, &plan)
     })?;
@@ -1393,18 +1406,14 @@ fn cut_short<G: Gate>(
         }
         cell.sched.unbind(&k)?;
         // It is without any time, and the loader is there for others.
-        loader.asker.state(&k, soon()).map_err(not)?;
+        // None of the root task's own cells failed by it.
+        let (_, _, half) = loader.asker.state(&k, soon()).map_err(not)?;
+        if half != 0 {
+            return Err(Error::BadAnswer(half));
+        }
         cell.thread.bind_sched(&k, cell.sched)?;
     }
     root.take_down(CELL)?;
-    let (_, slot) = root.slots.take().ok_or(Error::NoSlot)?;
-    let index = slot.index();
-    root.own
-        .root
-        .mint(&k, loader.endpoint.slot(), index, ask, OTHER)?;
-    let ended = Asker(Cap::at(slot)).end(&k, 1, &soon);
-    root.own.root.delete(&k, index)?;
-    root.slots.give_back(index);
     let [done, cut, odd, labels, ..] = said.unwrap_or([0; 6]);
     Line::new()
         .text("root cut short")
@@ -1416,11 +1425,78 @@ fn cut_short<G: Gate>(
         .text(" done")
         .hex(labels)
         .say(k.gate);
-    // It was not there any more, or is not now.
-    let ended = matches!(ended, Ok(()) | Err(NoCell::Refused));
+    Ok([done, cut, odd, labels])
+}
+
+/// Cells begun, filled and ended by an asker whose time is taken in the
+/// middle: nothing is left over in the end. An error says what was not
+/// so.
+fn cut_short<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    loader: &Loader,
+    soon: impl Fn() -> u64,
+    none: impl Fn(&Kernel<'_, Noted<G>>) -> bool,
+) -> Result<(), Error> {
+    /// Its number as an asker of the loader's.
+    const OTHER: u64 = 77;
+    let k = root.k;
+    let ask = Rights::WRITE.union(Rights::GRANT);
+    let [done, cut, odd, labels] = pestered(root, loader, (OTHER, None), &soon)?;
+    let (_, slot) = root.slots.take().ok_or(Error::NoSlot)?;
+    let index = slot.index();
+    root.own
+        .root
+        .mint(&k, loader.endpoint.slot(), index, ask, OTHER)?;
+    let ended = Asker(Cap::at(slot)).end(&k, 1, &soon);
+    root.own.root.delete(&k, index)?;
+    root.slots.give_back(index);
     // To begin, to send a part and to end were each done.
     const ALL: u64 = 1 << BEGIN | 1 << FILE | 1 << END;
-    if cut >= 16 && odd == 0 && done > cut && labels == ALL && ended && none(&k) {
+    if cut >= 16 && odd == 0 && done > cut && labels == ALL && ended == Ok(()) && none(&k) {
+        Ok(())
+    } else {
+        Err(Error::BadAnswer(cut << 8 | odd))
+    }
+}
+
+/// A cell that runs is given another time over and over, by calls whose
+/// caller's time is taken in the middle: it runs all the while as far as
+/// the loader knows, and in the end it has that time. An error says what
+/// was not so.
+fn retimed_short<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    bench: &Bench,
+    soon: impl Fn() -> u64,
+) -> Result<(), Error> {
+    let k = root.k;
+    let time: Cap<Sched> = root.memory.make(&k, &mut root.slots, 0)?;
+    // A quarter of the core; what it starts with is a half.
+    root.give_time(time, (1 << 20, 1 << 22))?;
+    bench.start(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    let whole = whole_probe(root, &heard, LOADED, 0b1110);
+    let stays = root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1));
+    let stays = refused(&stays, Status::TimedOut);
+    let [_, cut, odd, labels] = pestered(root, &bench.loader, (ASKER, Some(time)), &soon)?;
+    let share = || away(&k, 1 << 27, 1 << 19);
+    let has = share().min(share()).min(share());
+    Line::new().text("root away").hex(has).say(k.gate);
+    // And by a caller that nobody disturbs. The loader's capability went
+    // with the cell it came from, and the time is still the cell's: the
+    // loader cannot take it away then, and says so.
+    let asker = bench.loader.asker;
+    let bound = Error::Kernel(Status::AlreadyMapped).word();
+    let kept = asker.retime(&k, LOADED, time, soon()) == Err(NoCell::Failed(bound));
+    time.unbind(&k)?;
+    let again = asker.retime(&k, LOADED, time, soon());
+    let state = asker.state(&k, soon());
+    let ended = asker.end(&k, LOADED, &soon);
+    root.own.root.revoke(&k, time.slot().index())?;
+    root.own.root.delete(&k, time.slot().index())?;
+    root.slots.give_back(time.slot().index());
+    let fine = whole && stays && kept && labels == 1 << RETIME && again == Ok(());
+    let there = matches!(state, Ok((1, _, 0))) && ended == Ok(());
+    if fine && there && cut >= 16 && odd == 0 && (200..320).contains(&has) {
         Ok(())
     } else {
         Err(Error::BadAnswer(cut << 8 | odd))

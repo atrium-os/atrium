@@ -106,11 +106,17 @@ knows what to end, also when it did not hear the answer to `Begin`.
   a cell of the same asker that failed, unless it is the one the call names, on the time of that call. An
   asker whose time was taken in the middle does not always know what it left, and what it
   left holds chunks (the reviewer's finding, 2026-12-27). `State` asked until its third number
-  is nought takes back all of it. For the same reason `End` of a cell that is not there is `Done`.
+  is nought takes back all of it. So a `Step` that was cut short costs the cell: it cannot be gone on
+  with, and the asker begins it again. Two threads of one asker do not get in each other's way:
+  `End` says `Done` whichever of them ended the cell. For the same reason `End` of a cell that is not there is `Done`.
 - **`Retime` gives a cell that runs another time** in place of what it has, or had: only the loader
   holds the cell's thread, and a time that came from a scheduler goes when that is started again
   (columen-scheduler.md §13). It needs nothing from the memory manager, so it ends on the loader's reserve
-  if the caller's time is taken in the middle.
+  if the caller's time is taken in the middle. One thing the loader cannot do: if its capability to the
+  old time was revoked while that is still bound, it has nothing to unbind it with, and `Retime` fails with
+  `AlreadyMapped`. Whoever has that time unbinds it and asks again. The scheduler's `End` unbinds what
+  it takes back, and a context that is destroyed is unbound, so neither leads there. **Checked on a boot** (`other-time-though-cut-short`): 16 calls
+  cut short, the cell never counts as failed, and has its part of the core at the end.
   Thirteen planted faults in this and the step before it, all found by the host tests.
 - **`Refused` means that nothing changed,** but for that step of a cell that had failed. It is the one answer for everything that is not the
   asker's, not the next thing to do, or out of range, and for a `Begin` when there is no room

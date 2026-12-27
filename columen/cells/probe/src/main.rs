@@ -10,7 +10,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod program {
-    use columen_abi::{Error, ObjectType, SlotAddr, FOREVER};
+    use columen_abi::{Error, ObjectType, Rights, SlotAddr, Transfer, FOREVER};
     use columen_memory::client::Account;
     use columen_rt::arch::x86_64::{nought_then, stop, touch};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Untyped};
@@ -69,7 +69,9 @@ mod program {
             stop()
         };
         if let Some((loader, PESTER)) = started.record.given(Given::Service) {
-            pester(&k, Cap::at(parent), Cap::at(loader));
+            let mut services = started.record.all(Given::Service);
+            let other = services.find(|(_, number)| *number != PESTER);
+            pester(&k, Cap::at(parent), Cap::at(loader), other);
         }
         if let Some((own, _)) = started.record.given(Given::Account) {
             pages(&k, Cap::at(parent), Account(Cap::at(own)));
@@ -131,22 +133,34 @@ mod program {
     /// moment ends with `Cancelled`: those are counted, and those that
     /// were answered, and any others; and which labels were done.
     ///
+    /// With a time and the number of a cell that runs, it gives that
+    /// cell this time over and over instead.
+    ///
     /// (The labels are the loader's, `columen_loader::calls`: that
     /// crate is built with this program's file in its list.)
-    fn pester<G: Gate>(k: &Kernel<'_, G>, parent: Cap<Endpoint>, loader: Cap<Endpoint>) -> ! {
+    fn pester<G: Gate>(
+        k: &Kernel<'_, G>,
+        parent: Cap<Endpoint>,
+        loader: Cap<Endpoint>,
+        other: Option<(SlotAddr, u64)>,
+    ) -> ! {
         const BEGIN: u16 = 1;
         const FILE: u16 = 2;
         const END: u16 = 6;
         const FAILED: u16 = 4;
-        const ALL: u64 = 1 << BEGIN | 1 << FILE | 1 << END;
+        const RETIME: u16 = 8;
         const WORDS: usize = 200;
         const PARTS: u64 = 8;
         const BYTES: u64 = 1600;
         let (mut done, mut cut, mut odd) = (0u64, 0u64, 0u64);
         // A bit for each label that was done once.
         let mut labels = 0u64;
-        let mut ask = |label: u16, words: &[u64]| {
-            let caps = &[];
+        let all: u64 = if other.is_some() {
+            1 << RETIME
+        } else {
+            1 << BEGIN | 1 << FILE | 1 << END
+        };
+        let mut ask = |label: u16, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
             let say = Message { label, words, caps };
             let answer = ipc::call(k, loader, &say, FOREVER);
             match answer {
@@ -159,7 +173,7 @@ mod program {
                 Err(columen_rt::Error::Kernel(Error::Cancelled)) => cut = cut.saturating_add(1),
                 _ => odd = odd.saturating_add(1),
             }
-            if cut >= CUT && labels == ALL || odd > CUT {
+            if cut >= CUT && labels == all || odd > CUT {
                 let say = Message {
                     label: 3,
                     words: &[done, cut, odd, labels],
@@ -171,15 +185,20 @@ mod program {
             answer.map_or(1, |a| a.first[0])
         };
         loop {
-            ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0]);
+            if let Some((time, cell)) = other {
+                let change = Rights::READ.union(Rights::WRITE);
+                ask(RETIME, &[cell], &[(time, Transfer::Copy(change))]);
+                continue;
+            }
+            ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
             for n in 0..PARTS {
                 let mut part = [n; WORDS + 2];
                 part[0] = 1;
                 part[1] = n.saturating_mul(BYTES);
-                ask(FILE, &part);
+                ask(FILE, &part, &[]);
             }
             for _ in 0..1000 {
-                if ask(END, &[1]) == 0 {
+                if ask(END, &[1], &[]) == 0 {
                     break;
                 }
             }

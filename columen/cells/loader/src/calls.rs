@@ -49,7 +49,9 @@ pub const STATE: u16 = 7;
 /// Other time for a cell that runs, in place of what it has or had: a
 /// reserve if that was one. Word: the cell. With one capability, as the
 /// first of [`START`]. The cell runs on whatever the answer is, but
-/// after [`FAILED`] it may have no time: this can be asked again.
+/// after [`FAILED`] it may have no time: this can be asked again. It
+/// fails while the cell still has a time that the loader's capability to
+/// was revoked: whoever has that one unbinds it first.
 pub const RETIME: u16 = 8;
 
 /// The most words of a file in one message.

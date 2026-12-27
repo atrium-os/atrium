@@ -36,6 +36,7 @@ pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refus
 account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
 loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
+other-time-though-cut-short
 scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cell-goes-on-with-another-time

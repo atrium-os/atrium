@@ -780,17 +780,29 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
     let mut came = Came::new();
     let mut cells: Vec<Cell_> = Vec::new();
     let mut names = 0;
+    let swept = RefCell::new(0u32);
     // What failed goes with any of its asker's calls.
-    let sync = |b: &Bench, cells: &mut Vec<Cell_>| {
+    // Whoever says `End` for it then, another thread of the asker's
+    // perhaps, hears that it is ended.
+    let sync = |b: &mut Bench, cells: &mut Vec<Cell_>| {
+        let mut gone = Vec::new();
         cells.retain(|c| {
             let mut rows = b.loader.rows.iter();
             let there =
                 rows.any(|r| (r.asker, r.name) == (c.badge, c.name) && r.stage != Stage::Free);
-            there || !matches!(c.how, How::Broken | How::Ending)
+            let stays = there || !matches!(c.how, How::Broken | How::Ending);
+            if !stays {
+                gone.push((c.badge, c.name));
+            }
+            stays
         });
+        for (badge, name) in gone {
+            assert_eq!(b.ask(badge, END, &[name], &[]), (DONE, vec![0]));
+            *swept.borrow_mut() += 1;
+        }
     };
     for _ in 0..steps {
-        sync(&b, &mut cells);
+        sync(&mut b, &mut cells);
         if g.random(30) == 0 {
             g.trouble.set([0, 0, 3, 20][g.random(4) as usize]);
             g.hold.set([0, 0, 5, 100][g.random(4) as usize]);
@@ -807,7 +819,7 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
             let account = g.random(2);
             let label = b.begin(badge, name, &files[file], limit, account);
             *came.entry((BEGIN, label)).or_default() += 1;
-            sync(&b, &mut cells);
+            sync(&mut b, &mut cells);
             if cells.len() == 4 {
                 assert_eq!(label, REFUSED);
             } else {
@@ -978,6 +990,7 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
         cells[n] = cell;
         b.check();
     }
+    *came.entry((98, 0)).or_default() += swept.take();
     g.trouble.set(0);
     g.hold.set(0);
     // The ones that run are as they were.
@@ -1026,6 +1039,7 @@ fn whatever_is_asked_a_cell_is_what_its_file_says_or_nothing() {
         (STEP, LIMIT),
         (END, DONE),
         (RETIME, DONE),
+        (98, 0),
         (99, 0),
     ] {
         assert!(
@@ -1203,8 +1217,12 @@ fn a_cell_gets_other_time_or_is_asked_again() {
         if b.loader.landed != 0 {
             b.loader.empty_landing().unwrap();
         }
-        // The calls of others do not end it.
-        assert_eq!(b.ask(1, STATE, &[], &[]), (DONE, vec![1, 1, 0]));
+        // It did not fail by that, and no other call ends it.
+        for _ in 0..3 {
+            assert_eq!(b.row(1, 5).stage, Stage::Running);
+            b.ask(1, STEP, &[6], &[]);
+            assert_eq!(b.ask(1, STATE, &[], &[]), (DONE, vec![1, 1, 0]));
+        }
         let time = b.thing(ObjectType::SchedContext);
         assert_eq!(b.ask(1, RETIME, &[5], &[time]).0, DONE);
         let making = b.row(1, 5).making.as_ref().unwrap();
