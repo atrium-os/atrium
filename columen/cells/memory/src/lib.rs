@@ -43,7 +43,7 @@ use columen_rt::{again, retype_tries, Error, Gate};
 /// A chunk's size, as a power of two of bytes.
 pub const CHUNK_BITS: u8 = 21;
 /// The most chunks there can be: the slots of a CNode of
-/// `2^`[`CHUNKS_BITS`], but the kernel's own and [`FEW`], since a
+/// `2^`[`CHUNKS_BITS`], but the kernel's own and `FEW`, since a
 /// chunk of pages takes one of the root CNode too. 32 GiB, less 194 MiB.
 pub const MOST_CHUNKS: usize = 16287;
 /// The slots of the root CNode that are not for chunks: the kernel's
