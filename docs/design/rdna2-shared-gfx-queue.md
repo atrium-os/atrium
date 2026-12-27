@@ -181,7 +181,7 @@ reading them. Two ways, checked in this order:
   one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
   without it 11678 and 163840 of 327680 leak (the same run).
   GDS does not apply (clients get none).
-- Cost, including making and stopping its queue: 65 to 90 us a clean over
+- Cost, not counting making and stopping its queue: 65 to 90 us a clean over
   20 single handovers, median 74 us; the longest of 60 more 203 us
   (igpu-20261227T094046Z-deadrace; `clean_us_last`, `clean_us_max`). The
   earlier 9 to 10 ms (`clean_ms_max`) was the clock: `getsbinuptime` moves
@@ -368,7 +368,7 @@ accounts take turns.
 apps hand over about 120 times a second, so the clean has to be well under
 a millisecond. **It is: 65 to 90 us, median 74, the longest seen 203 us**
 (igpu-20261227T094046Z-deadrace), so 120 a second cost about 9 ms of each
-second. `clean_ms_max` had read 9 to 10 ms, which was the clock's step. How
+second, plus making and stopping the cleaner's queue, not measured. `clean_ms_max` had read 9 to 10 ms, which was the clock's step. How
 it was measured, and what is left:
 1. `clean_us_max` and `clean_us_last` (µs), and a count of waits that ended
    by the 10 ms timeout rather than an interrupt.

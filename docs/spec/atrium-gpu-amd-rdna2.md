@@ -2373,8 +2373,8 @@ no client shader queue was live.
 **The cost of a clean (baseline, igpu-20261227T094046Z-deadrace):** 65 to
 90 us over 20 single handovers, median 74 us; the longest of the 60 cleans
 before those, 203 us. That is `clean_us_last` and `clean_us_max`
-(`sbinuptime`), from the start of `rdna2_clean` to its end, making and
-stopping its queue included.
+(`sbinuptime`), `rdna2_clean_run` from start to landed. Making and stopping
+the cleaner's queue around it is not counted.
 
 `hw.atrium_rdna2.excl=0` at attach lets owners share. It is a diagnostic,
 and leftovers may then cross. `dev.atrium_gpu_amd_rdna2.0.excl_n` counts
