@@ -680,7 +680,6 @@ fn every_kind_of_surface_is_shown_as_a_check_draws_it() {
     }
 }
 
-<<<<<<< HEAD
 /// A measurement names its longest frames and says which made pipelines.
 #[test]
 fn a_measurement_names_the_frame_its_pipelines_were_made_in() {
@@ -702,8 +701,6 @@ fn a_measurement_names_the_frame_its_pipelines_were_made_in() {
     common::say(&format!("longest: {longest:?}"));
 }
 
-=======
->>>>>>> origin/main
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]

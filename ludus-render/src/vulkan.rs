@@ -361,10 +361,7 @@ impl Vulkan {
             visibility_out: Buffer::default(),
             readback: Readback::Check,
             shown: Image::default(),
-<<<<<<< HEAD
             made: 0,
-=======
->>>>>>> origin/main
             masks_apart: features.independent_blend == vk::TRUE,
             shown_out: Buffer::default(),
             show_pass: vk::RenderPass::null(),
@@ -1420,10 +1417,7 @@ impl Vulkan {
                 continue;
             }
             let made = self.graphics_pipeline(&pipeline.made_of.desc(), pipeline.layout, kept)?;
-<<<<<<< HEAD
             self.made += 1;
-=======
->>>>>>> origin/main
             if let Some(pipeline) = self.pipelines.get_mut(&id.0) {
                 pipeline.lean[at] = Some(made);
             }

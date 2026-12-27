@@ -1586,11 +1586,7 @@ if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame|longest-draws' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ ! -s "$output/limend-big.log" ] ||
-<<<<<<< HEAD
         grep -h -E 'readback-us|hand-over-us|parts-us|probe-run|probing|shadow-map|shown-frame|longest-draws' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
-=======
-        grep -h -E 'readback-us|hand-over-us|parts-us|probe-run|probing|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
->>>>>>> origin/main
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true
