@@ -1454,8 +1454,14 @@ for the hang check or 1 s for a close, so a loop of it must cost something.
 account: the app's uid (each app has its own for each person), else the jail,
 so a new client of the same app does not start at none. Three events a minute
 (`RDNA2_KILL_FREE`) are free; the next bans the jail and the uid for 60 s, as
-an owed reset does. All the kills of one process's exit are one event (branch
-`rdna2-kill-teardown`, not built yet), told by its pid and start time. Kills
+an owed reset does. The kills of work a process left on its queues when it began to exit are one
+event (branch `rdna2-kill-teardown`, not built yet). A queue remembers the
+process that made it (pid and start time), and a `process_exit` handler marks
+that process's queues, so it does not matter who drops the last reference: a
+child that inherited the file, a socket's teardown, another thread. Work
+submitted after the exit began is not part of it, nor is a kill more than 12 s
+after (`RDNA2_KILL_EXIT_S`), so a child can't hang and close its dead parent's
+queues for free. Kills
 within 0.9 s (`RDNA2_KILL_EVENT`) of an event's first are that event too, while
 hung queues closed one after another count as time passes,
 whenever they were made. There is no minting pause, since nobody else lost

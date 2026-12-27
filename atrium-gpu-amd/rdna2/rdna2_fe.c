@@ -1022,6 +1022,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 			return (NULL);
 		}
 		fe_q_blame(sc, q, blame, uid);
+		rdna2_own_add(sc, q);
 		return (q);
 	}
 	mtx_lock(&sc->hq_mtx);
@@ -1065,6 +1066,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 		return (NULL);
 	}
 	fe_q_blame(sc, q, blame, uid);
+	rdna2_own_add(sc, q);
 	return (q);
 }
 
@@ -1086,11 +1088,13 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 
 	if (q->ring != NULL) {
 		fe_vq_stop(sc, q);
+		rdna2_own_del(sc, q);
 		fe_q_release(sc, q);	/* its work landed or its waves are gone */
 		free(q, M_RDNA2FE);
 		return;
 	}
 	rdna2_hq_stop(sc, q);
+	rdna2_own_del(sc, q);
 	fe_q_release(sc, q);
 	/* Stopped: the CP no longer reads its pages. */
 	rdna2_hq_free(q);
@@ -1150,6 +1154,7 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	((struct rdna2_hq *)q)->vmid = vmid;
 	mtx_lock(&sc->hq_mtx);
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
+	((struct rdna2_hq *)q)->ran_at = sbinuptime();
 	mtx_unlock(&sc->hq_mtx);
 	if (((struct rdna2_hq *)q)->ring != NULL)
 		return (fe_vq_submit(sc, q, ib, n, seq));

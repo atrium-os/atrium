@@ -21,6 +21,8 @@
 #include <sys/_task.h>
 #include <sys/taskqueue.h>
 #include <sys/sx.h>
+#include <sys/queue.h>
+#include <sys/eventhandler.h>
 #include <machine/bus.h>
 #include <machine/resource.h>
 #include <dev/pci/pcireg.h>
@@ -285,8 +287,18 @@ struct rdna2_softc {
 	struct {
 		int64_t		who;
 		sbintime_t	at[RDNA2_KILL_FREE];
-		uint64_t	exit[RDNA2_KILL_FREE];	/* kill_exit_id, 0 none */
+		/*
+		 * The exit an event is of (rdna2_proc_id), 0 none. As many as
+		 * events are kept is enough: an exit is forgotten only when a
+		 * fourth event is recorded, and if that is within the minute
+		 * the account is charged by then.
+		 */
+		uint64_t	exit[RDNA2_KILL_FREE];
 	} kills[64];
+	/* Client queues by the process that made them, for its exit. */
+	struct mtx		own_mtx;	/* a leaf: taken under hq_mtx */
+	LIST_HEAD(, rdna2_hq)	own_queues;	/* own_mtx */
+	eventhandler_tag	exit_tag;
 	u_int			hang_kills;	/* counted in all */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
@@ -451,12 +463,16 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
 /*
  * Events (rdna2_kill_note) in which an account's hung queues were killed
- * that are free a minute. One process's exit is one event, however long it
- * takes. Else kills within RDNA2_KILL_EVENT of an event's first are that event: less than a graphics queue's close gives its work
+ * that are free a minute. The exit of the process that made the queues is one
+ * event, whoever closes them, for work the GPU had before the exit began and
+ * for RDNA2_KILL_EXIT_S: 32 queues take 0.2 s each to stop, and the hang check
+ * comes after 4 s. Else kills within RDNA2_KILL_EVENT of an event's first are
+ * that event: less than a graphics queue's close gives its work
  * (GQ_CLOSE_MS), so two of those are never one.
  */
 #define RDNA2_KILL_FREE		3
 #define RDNA2_KILL_EVENT	(900 * SBT_1MS)
+#define RDNA2_KILL_EXIT_S	12
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.
@@ -550,6 +566,12 @@ struct rdna2_hq {
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
 	uint32_t	blame_uid;	/* and that app's own uid; RDNA2_NO_UID none */
+	/* The process that made it (rdna2_proc_id) and when its exit began, 0:
+	 * it has not. On sc->own_queues while maker is not 0. own_mtx. */
+	uint64_t	maker;
+	sbintime_t	maker_exit;
+	LIST_ENTRY(rdna2_hq) own_link;
+	sbintime_t	ran_at;		/* work was last submitted; hq_mtx */
 	/*
 	 * sc->gpu_resets + 1 when work was last submitted (fe_q_submit), 0
 	 * never: a queue that has run nothing since the last GPU reset can't
@@ -651,6 +673,10 @@ bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 /* q's waves were killed (a hang, or its close) and no GPU reset is owed for
  * it: counted, and past RDNA2_KILL_FREE a minute charged. hq_mtx. */
 void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
+/* A client queue's maker is this process; forgotten before q is freed. */
+void	rdna2_own_add(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_own_del(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_own_exit(void *arg, struct proc *p);	/* process_exit */
 /*
  * A copy queue's work hung the copy engine. Reset (wedged false): charged
  * now to the queue's jail and uid, if minted. Wedged: the GFX reset it

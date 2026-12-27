@@ -17,6 +17,7 @@
  * KM ring, TMR, microcode and RLC autoload (rdna2_psp.c).
  */
 #include "rdna2.h"
+#include <sys/proc.h>
 #include "rdna2_fe.h"
 #include "rdna2_gc.h"
 
@@ -586,6 +587,11 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->ih_mtx);
 	if (mtx_initialized(&sc->hq_mtx))
 		mtx_destroy(&sc->hq_mtx);
+	if (sc->exit_tag != NULL)	/* waits for one that runs */
+		EVENTHANDLER_DEREGISTER(process_exit, sc->exit_tag);
+	sc->exit_tag = NULL;
+	if (mtx_initialized(&sc->own_mtx))
+		mtx_destroy(&sc->own_mtx);
 	if (mtx_initialized(&sc->inv_mtx))
 		mtx_destroy(&sc->inv_mtx);
 	if (mtx_initialized(&sc->sdma_mtx))
@@ -608,6 +614,10 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
+	mtx_init(&sc->own_mtx, "rdna2 own", NULL, MTX_DEF);
+	LIST_INIT(&sc->own_queues);
+	sc->exit_tag = EVENTHANDLER_REGISTER(process_exit, rdna2_own_exit, sc,
+	    EVENTHANDLER_PRI_ANY);
 	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);
 	mtx_init(&sc->sdma_mtx, "rdna2 sdma", NULL, MTX_DEF);
 	mtx_init(&sc->gl2_mtx, "rdna2 gl2", NULL, MTX_DEF);

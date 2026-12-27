@@ -147,20 +147,71 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 		recover_ban(sc, uid_tag(uid));
 }
 
-/*
- * The exit this thread is part of (its process is closing every file), 0:
- * none. The start time tells a pid used again from the one before.
- */
+/* A process, by its start time and pid: a pid used again is another. */
 static uint64_t
-kill_exit_id(void)
+rdna2_proc_id(const struct proc *p)
 {
-	const struct proc *p = curproc;
 	const struct timeval *t = &p->p_stats->p_start;
 
-	if ((p->p_flag & P_WEXIT) == 0)
-		return (0);
 	return (((uint64_t)t->tv_sec * 1000000 + t->tv_usec) << 20 |
 	    ((uint32_t)p->p_pid & 0xfffff));
+}
+
+void
+rdna2_own_add(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	mtx_lock(&sc->own_mtx);
+	q->maker = rdna2_proc_id(curproc);
+	q->maker_exit = 0;
+	LIST_INSERT_HEAD(&sc->own_queues, q, own_link);
+	mtx_unlock(&sc->own_mtx);
+}
+
+void
+rdna2_own_del(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	mtx_lock(&sc->own_mtx);
+	if (q->maker != 0)
+		LIST_REMOVE(q, own_link);
+	q->maker = 0;
+	mtx_unlock(&sc->own_mtx);
+}
+
+/*
+ * A process begins to exit, before it closes any file: its queues say so
+ * from here on. Their last close may come from another process that was
+ * given the file, a socket's teardown or another thread, and later.
+ */
+void
+rdna2_own_exit(void *arg, struct proc *p)
+{
+	struct rdna2_softc *sc = arg;
+	const uint64_t id = rdna2_proc_id(p);
+	struct rdna2_hq *q;
+
+	mtx_lock(&sc->own_mtx);
+	LIST_FOREACH(q, &sc->own_queues, own_link)
+		if (q->maker == id && q->maker_exit == 0)
+			q->maker_exit = sbinuptime();
+	mtx_unlock(&sc->own_mtx);
+}
+
+/*
+ * The exit a kill of q's work now is part of, 0: none. Only for work that
+ * was submitted before it: another process that holds the queue and hangs
+ * it afterwards does so on its own account.
+ */
+static uint64_t
+kill_exit(struct rdna2_softc *sc, const struct rdna2_hq *q, sbintime_t now)
+{
+	uint64_t id = 0;
+
+	mtx_lock(&sc->own_mtx);
+	if (q->maker != 0 && q->ran_at < q->maker_exit &&
+	    RDNA2_RECENT(now, q->maker_exit, RDNA2_KILL_EXIT_S))
+		id = q->maker;
+	mtx_unlock(&sc->own_mtx);
+	return (id);
 }
 
 /*
@@ -170,8 +221,9 @@ kill_exit_id(void)
  * next one, like one that owed a reset. The account is the app's uid, else
  * the jail, so a new client of the same app does not start again at none.
  *
- * All the kills of one process's exit are one event (every exit an event
- * counts is remembered, so two that take turns are two). Kills within
+ * The kills of work a process left on its queues when it began to exit are
+ * one event, whoever closes the queues (kill_exit); each event remembers its
+ * exit, so two exits that take turns are two events. Kills within
  * RDNA2_KILL_EVENT of an event's first are that event too. The window is not
  * moved on by them, so closing hung queues one after another is an event
  * each time it is over, whenever the queues were made. No minting pause:
@@ -184,7 +236,7 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	const sbintime_t now = sbinuptime();
 	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
 	    q->blame;
-	const uint64_t eid = kill_exit_id();
+	const uint64_t eid = kill_exit(sc, q, now);
 	u_int i, pick = 0;
 	bool charge;
 

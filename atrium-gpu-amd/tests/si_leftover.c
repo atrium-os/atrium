@@ -1503,6 +1503,99 @@ exit_hung(uint32_t uid, uint32_t family, int n)
 }
 
 /*
+ * Each idle queue given an endless job and closed, more than a second apart,
+ * until kill_charges leaves c0: *at is the close that did it (0: none), *rs
+ * a submission's errno. 0 or the errno of a new syncobj.
+ */
+static int
+hang_each(struct cl *c, int *q, int n, long c0, int *at, int *rs)
+{
+	struct atrium_gpu_syncobj_create sc;
+	int i;
+
+	*at = *rs = 0;
+	for (i = 0; i < n; i++) {
+		c->q = q[i];
+		q[i] = -1;
+		if ((*rs = cl_endless(c)) != 0)
+			return (0);	/* banned, or broken: the caller's */
+		usleep(100000);		/* it runs */
+		close(c->q);
+		c->q = -1;
+		if (dev_sysctl("kill_charges") != c0) {
+			*at = i + 1;
+			return (0);
+		}
+		/* The syncobj of a cancelled job takes no more: a new one. */
+		close(c->so);
+		c->so = -1;
+		c->value = 0;
+		memset(&sc, 0, sizeof(sc));
+		if (ioctl(c->dev, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc) != 0)
+			return (errno);
+		c->so = (int)sc.out_fd;
+		usleep(1100000);
+	}
+	return (0);
+}
+
+/*
+ * A process opens queues and exits; its child, which inherited them, lives
+ * on. hung: every queue had an endless job before the exit, and the child
+ * closes them from 2 s on, 0.95 s apart (the hang check, at 4 s, may take
+ * the last one first: the same event).
+ * Else the queues are idle, and the child hangs and closes one after
+ * another (hang_each). The child's result comes through a pipe, whose end
+ * says that it is gone too. 0, an errno, or -1: no result.
+ */
+#define LEFT_HUNG	3
+#define LEFT_IDLE	6
+static int
+left_behind(uint32_t uid, uint32_t family, int hung, long c0, int *at, int *rs)
+{
+	int q[LEFT_IDLE], p[2], res[3] = { -1, 0, 0 }, fd, i, st, n;
+	struct cl c;
+	pid_t pid;
+
+	n = hung ? LEFT_HUNG : LEFT_IDLE;
+	fflush(stdout);
+	if (pipe(p) != 0 || (pid = fork()) < 0)
+		return (errno);
+	if (pid == 0) {
+		close(p[0]);
+		res[0] = front_open(uid, family, &c, q, n, &fd);
+		for (i = 0; hung && i < n && res[0] == 0; i++) {
+			c.q = q[i];
+			res[0] = cl_endless(&c);
+		}
+		c.q = -1;
+		if (res[0] == 0 && (pid = fork()) != 0)
+			_exit(pid < 0);		/* no result if it failed */
+		if (res[0] == 0 && hung) {
+			usleep(2000000);
+			for (i = 0; i < n; i++) {
+				close(q[i]);
+				usleep(950000);
+			}
+		} else if (res[0] == 0) {
+			usleep(300000);		/* the parent is gone */
+			res[0] = hang_each(&c, q, n, c0, &res[1], &res[2]);
+		}
+		(void)write(p[1], res, sizeof(res));
+		_exit(0);
+	}
+	close(p[1]);
+	(void)waitpid(pid, &st, 0);
+	if (read(p[0], res, sizeof(res)) != (ssize_t)sizeof(res))
+		res[0] = -1;
+	(void)read(p[0], &st, 1);	/* EOF: the child's files are closed */
+	close(p[0]);
+	*at = res[1];
+	*rs = res[2];
+	return (res[0]);
+}
+
+/*
  * FRONT_QUEUES queues of one client on one VM, opened before any kill, then
  * each given an endless job and closed, more than a second apart: the
  * KILL_FREE + 1st is charged, though every queue is older than the first
@@ -1513,37 +1606,15 @@ static void
 kill_front(uint32_t uid, uint32_t family, const char *name)
 {
 	long n0 = dev_sysctl("hang_kills"), c0 = dev_sysctl("kill_charges");
-	long c1 = c0, who;
+	long c1, who;
 	int q[FRONT_QUEUES], i, r, fd, at = 0, rs = 0, ok;
 	struct cl c;
 	char tok[32];
 
 	r = front_open(uid, family, &c, q, FRONT_QUEUES, &fd);
-	for (i = 0; i < FRONT_QUEUES && r == 0 && at == 0; i++) {
-		c.q = q[i];
-		q[i] = -1;
-		if ((rs = cl_endless(&c)) != 0)
-			break;		/* banned, or broken: judged below */
-		usleep(100000);		/* it runs */
-		close(c.q);
-		c.q = -1;
-		if ((c1 = dev_sysctl("kill_charges")) != c0)
-			at = i + 1;
-		/* The syncobj of a cancelled job takes no more: a new one. */
-		if (at == 0) {
-			struct atrium_gpu_syncobj_create sc;
-
-			close(c.so);
-			c.so = -1;
-			c.value = 0;
-			memset(&sc, 0, sizeof(sc));
-			if (ioctl(c.dev, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc) != 0)
-				r = errno;
-			else
-				c.so = (int)sc.out_fd;
-			usleep(1100000);
-		}
-	}
+	if (r == 0)
+		r = hang_each(&c, q, FRONT_QUEUES, c0, &at, &rs);
+	c1 = dev_sysctl("kill_charges");
 	who = dev_sysctl("charge_uid");
 	ok = r == 0 && rs == 0 && c0 >= 0 && c1 == c0 + 1 &&
 	    at == KILL_FREE + 1 && who == (long)uid && mint_err(uid) == EBUSY;
@@ -1563,14 +1634,15 @@ kill_front(uint32_t uid, uint32_t family, const char *name)
 }
 
 /*
- * Accounts a to a + 5. The first two close KILL_FREE hung queues
+ * Accounts a to a + 7. The first two close KILL_FREE hung queues
  * each, by turns, a new client each time: free. One more is charged to the
  * first alone. The third's process exits with EXIT_QUEUES hung queues: one
  * event, free. The fourth's hung
  * queue is left to the hang check, then closed: one event. The fifth opens
  * its queues up front and closes them, hung, more than a second apart: the
  * fourth close is charged. The sixth is four processes that each exit with
- * one: the fourth is charged.
+ * one: the fourth is charged. The last two: a process makes queues and
+ * exits, and its child closes them (left_behind).
  */
 static void
 kill_charge(uint32_t a, uint32_t family, const char *name)
@@ -1580,7 +1652,7 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	struct cl c;
 	struct timespec t0;
 	char tok[32];
-	int i, r = 0, ja, jb, ma, fd, ok;
+	int i, r = 0, ja, jb, ma, fd, ok, at, rs;
 
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (i = 0; i < 2 * KILL_FREE && r == 0; i++) {
@@ -1673,6 +1745,37 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	    "its next mint: %s", name, r < 0 ? "lost" : r ? strerror(r) : "ok",
 	    c0, c1, n1, ma ? strerror(ma) : "made");
 	snprintf(tok, sizeof(tok), "kill-exits-%s", name);
+	gate(tok, ok);
+
+	/* The maker of hung queues exits; its child closes them later. */
+	n0 = dev_sysctl("hang_kills");
+	c0 = dev_sysctl("kill_charges");
+	r = left_behind(a + 6, family, 1, c0, &at, &rs);
+	n1 = dev_sysctl("hang_kills");
+	c1 = dev_sysctl("kill_charges");
+	ja = job_of(a + 6, family);
+	ok = r == 0 && n0 >= 0 && n1 == n0 + 1 && c1 == c0 && ja == 0;
+	check(ok, "killcharge: hung queues a child closes after their maker's "
+	    "exit count once", "%s: %d queues %s; hang_kills %ld -> %ld, "
+	    "kill_charges %ld -> %ld; its next job %s", name, LEFT_HUNG,
+	    r < 0 ? "lost" : r ? strerror(r) : "ok", n0, n1, c0, c1,
+	    ja ? strerror(ja) : "ok");
+	snprintf(tok, sizeof(tok), "kill-inherit-%s", name);
+	gate(tok, ok);
+
+	/* The maker of idle queues exits; its child hangs them one by one. */
+	c0 = dev_sysctl("kill_charges");
+	r = left_behind(a + 7, family, 0, c0, &at, &rs);
+	c1 = dev_sysctl("kill_charges");
+	ma = mint_err(a + 7);
+	ok = r == 0 && rs == 0 && c0 >= 0 && c1 == c0 + 1 &&
+	    at == KILL_FREE + 1 && ma == EBUSY;
+	check(ok, "killcharge: queues a child hangs after their maker's exit "
+	    "are charged at the fourth", "%s: setup %s, submit %s; charged at "
+	    "close %d; kill_charges %ld -> %ld; its next mint: %s", name,
+	    r < 0 ? "lost" : r ? strerror(r) : "ok", rs ? strerror(rs) : "ok",
+	    at, c0, c1, ma ? strerror(ma) : "made");
+	snprintf(tok, sizeof(tok), "kill-orphan-%s", name);
 	gate(tok, ok);
 }
 
