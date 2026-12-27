@@ -99,10 +99,11 @@
  *   killsib: two queues of one VM, both hung; one is closed, or killed by
  *          the hang check: the other's job reads EIO, never done, and that
  *          queue runs on (control: inject 0x40000000, it reads done);
- *   gfxhang: an endless graphics job the hang check finds, with another
- *          queue's work running: the job reads EIO, no GPU reset, that
- *          work is untouched and the next graphics queue runs (control:
- *          inject 0x8, the waves are left: one GPU reset);
+ *   gfxhang: an endless graphics job the hang check finds, then one that
+ *          faults, with another queue's work running: the job reads EIO, no
+ *          GPU reset, that work is untouched and the next graphics queue's
+ *          job is right (control: inject 0x8, the waves are left: a GPU
+ *          reset);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1758,59 +1759,96 @@ kill_siblings(void)
 }
 
 /*
- * A graphics job the hang check finds (4 s). A compute queue of the same
- * account, on a VM of its own, has a job running since 2.5 s later: a GPU
- * reset would fail it (EIO), a wave kill of the hung VM must not touch it.
+ * A graphics job that never ends, found by the hang check (4 s), or one that
+ * stores to an unmapped address (`fault`), found by its VM fault. A compute
+ * queue of the same account, on a VM of its own, has a job running: a GPU
+ * reset would fail it (EIO), a wave kill of the other VM must not touch it.
+ * Then a new graphics queue, on the ring the kill left, must load the words
+ * a BO holds: it runs right, not only to its end.
  */
 static void
-gfx_hang(void)
+gfx_hang(int fault)
 {
+	static const struct kind dk = { "dummy", left_duw, left_dur,
+	    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const char *arm = fault ? "fault" : "hang", *step = "its queue";
+	const struct kind *k0 = K;
 	long r0 = dev_sysctl("gpu_resets"), n0 = dev_sysctl("hang_kills"), r1, n1;
-	int fd, r, ja = -1, jb = -1, jn = -1, ok;
-	struct cl a, b;
+	long f0 = dev_sysctl("ih_faults"), l0 = dev_sysctl("fault_left"), f1, l1;
+	long words = 0, ms = -1;
+	int fd, r, nwg0 = nwg, ja = -1, jb = -1, jn = -1, ok;
+	struct timespec t0;
+	struct cl a, b, c;
+	char tok[32];
 
+	nwg = 16;		/* before any cl_open: it sizes dst */
 	memset(&a, 0, sizeof(a));
 	a.vm = a.q = a.so = a.code = a.ib = a.dst = -1;
-	b = a;
-	r = (fd = mint_uid(60051)) < 0 ? errno : 0;
+	b = c = a;
+	r = (fd = mint_uid(60051 + fault)) < 0 ? errno : 0;
 	if (r == 0 && (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
 	    cl_open(&b, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0))
 		r = errno;
-	if (r == 0 && (r = cl_endless(&a)) == 0) {
+	/* b's own hang check must come after what is read here. */
+	if (r == 0 && !fault && (r = cl_endless(&a)) == 0)
 		usleep(2500000);
-		r = cl_endless(&b);
+	if (r == 0 && (r = cl_endless(&b)) == 0)
+		usleep(200000);
+	if (r == 0 && fault) {
+		K = &dk;
+		r = cl_pass(&a, 1, 0x6f4a0001u, 0);
+		K = k0;
 	}
 	if (r == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
 		ja = cl_wait(&a, 10000);
-		jb = cl_wait(&b, 700);		/* its own check: 2.5 s on */
+		ms = ms_since(&t0);
+		jb = cl_wait(&b, 700);
 	}
 	r1 = dev_sysctl("gpu_resets");
 	n1 = dev_sysctl("hang_kills");
+	f1 = dev_sysctl("ih_faults");
+	l1 = dev_sysctl("fault_left");
 	cl_close(&b);
 	cl_close(&a);
-	if (r == 0)
-		jn = job_on(fd, ATRIUM_GPU_QUEUE_FAMILY_GFX);
+	if (r == 0) {
+		jn = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ? errno :
+		    ctl_load_store(&c, 0x6f4ac0deu, &words, &step);
+		cl_close(&c);
+	}
 	if (fd >= 0)
 		close(fd);
-	printf("RESULT: gfxhang: setup %s; the hung job reads %s; the other "
-	    "queue's %s; gpu_resets %ld -> %ld, hang_kills %ld -> %ld; the next "
-	    "graphics queue's job %s\n", r ? strerror(r) : "ok", ja == -1 ?
-	    "(not run)" : ja ? strerror(ja) : "DONE", jb == -1 ? "(not run)" :
-	    jb == ETIMEDOUT ? "still runs" : jb ? strerror(jb) : "DONE", r0, r1,
-	    n0, n1, jn == -1 ? "(not run)" : jn ? strerror(jn) : "done");
-	ok = r == 0 && ja == EIO;
-	check(ok, "gfxhang: the hung graphics job reads EIO", "%d", ja);
-	gate("gfxhang-eio", ok);
+	nwg = nwg0;
+	printf("RESULT: gfxhang %s: setup %s; the job reads %s after %ld ms; "
+	    "the other queue's %s; gpu_resets %ld -> %ld, hang_kills %ld -> %ld, "
+	    "ih_faults %ld -> %ld, fault_left %ld -> %ld; the next graphics "
+	    "queue's job %s (step %s), %ld of 1024 words right\n", arm,
+	    r ? strerror(r) : "ok", ja == -1 ? "(not run)" : ja ? strerror(ja) :
+	    "DONE", ms, jb == -1 ? "(not run)" : jb == ETIMEDOUT ? "still runs" :
+	    jb ? strerror(jb) : "DONE", r0, r1, n0, n1, f0, f1, l0, l1,
+	    jn == -1 ? "(not run)" : jn ? strerror(jn) : "done", step, words);
+	ok = r == 0 && ja == EIO && (fault ? f1 > f0 && ms < 3000 : f1 == f0);
+	check(ok, "gfxhang: the graphics job reads EIO, for the reason meant",
+	    "%s: %d after %ld ms, faults +%ld", arm, ja, ms, f1 - f0);
+	snprintf(tok, sizeof(tok), "gfx%s-eio", arm);
+	gate(tok, ok);
 	ok = r == 0 && r0 >= 0 && r1 == r0 && n0 >= 0 && n1 == n0 + 1;
-	check(ok, "gfxhang: killed without a GPU reset, and counted", "%ld -> "
-	    "%ld", r0, r1);
-	gate("gfxhang-noreset", ok);
+	check(ok, "gfxhang: killed without a GPU reset, and counted", "%s: "
+	    "%ld -> %ld, hang_kills +%ld", arm, r0, r1, n1 - n0);
+	snprintf(tok, sizeof(tok), "gfx%s-noreset", arm);
+	gate(tok, ok);
 	ok = r == 0 && jb == ETIMEDOUT;
-	check(ok, "gfxhang: another queue's running work is untouched", "%d", jb);
-	gate("gfxhang-other", ok);
-	ok = r == 0 && jn == 0;
-	check(ok, "gfxhang: the next graphics queue runs", "%d", jn);
-	gate("gfxhang-next", ok);
+	check(ok, "gfxhang: another queue's running work is untouched", "%s: "
+	    "%d", arm, jb);
+	snprintf(tok, sizeof(tok), "gfx%s-other", arm);
+	gate(tok, ok);
+	ok = r == 0 && jn == 0 && words >= 1000 && l0 >= 0 && l1 == l0;
+	check(ok, "gfxhang: the next graphics queue's job is right, with no "
+	    "fault left latched", "%s: %d at %s, %ld words, fault_left +%ld",
+	    arm, jn, step, words, l1 - l0);
+	snprintf(tok, sizeof(tok), "gfx%s-next", arm);
+	gate(tok, ok);
 }
 
 static int
@@ -2449,7 +2487,8 @@ excl_only(const char *mode)
 	} else if (strcmp(mode, "stuckclose") == 0) {
 		stuck_close();
 	} else if (strcmp(mode, "gfxhang") == 0) {
-		gfx_hang();
+		gfx_hang(0);
+		gfx_hang(1);
 	} else if (strcmp(mode, "killsib") == 0) {
 		kill_siblings();
 	} else if (strcmp(mode, "killcharge") == 0) {

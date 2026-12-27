@@ -295,6 +295,7 @@ struct rdna2_softc {
 	 */
 	struct { int64_t who; sbintime_t at[RDNA2_KILL_FREE]; } kills[64];
 	u_int			hang_kills;	/* counted in all */
+	u_int			fault_left;	/* faults latched after a gfx reset */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
 	uint32_t		charge_uid;	/* the last of either's uid */

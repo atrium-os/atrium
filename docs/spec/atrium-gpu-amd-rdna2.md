@@ -1208,12 +1208,19 @@ owner owes a GPU reset, for nothing else takes the queue off (below); an
 inactive HQD does not say that the CP can run the next queue (next29,
 27 Dec: the queue after a hung one lost its first job, 6 of 6). With this
 stop another account's first job ran 2 to 3 ms after the close, 3 of 3
-(igpu-20261227T122521Z-gfxclose); the stuck-ring path was not exercised. Reset after a hang or a fault kills the waves and waits 200 ms for the
-ring to run on to its end; the queue stays mapped and what had not finished
-is a dead range. Only a ring that stays stuck owes a GPU reset (branch
+(igpu-20261227T122521Z-gfxclose); the stuck-ring path was not exercised. Reset after a hang or a fault kills the waves and waits up to 200 ms for
+the newest submission's end-of-pipe fence, not for the read pointer: once the
+work reads failed the client may reuse its memory, so its waves must be gone.
+Then the queue stays mapped and what had not finished is a dead range. The
+wait drops `hq_mtx`; `reset_sx`, held shared by every caller, keeps a GPU
+reset and a detach out. A fault still latched is cleared before anything else
+runs on the ring (root sysctl `fault_left` counts any that stay); the client's
+queue is lost either way and refuses new work. Without the fence a GPU reset
+is owed (branch
 `rdna2-no-resetq`, not built yet; before it every hung graphics queue the
 hang check found cost one, since the reset unmap never worked).
-`si_leftover gfxhang` checks it; its control is inject 0x8. A queue that will not stop or reset sets `gq_bad`, and
+`si_leftover gfxhang` checks it for a hang and a fault; its control is
+inject 0x8. A queue that will not stop or reset sets `gq_bad`, and
 `rdna2_recover_needed` then asks for a GPU reset. When the 9b check
 passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
 `QUERY_CAPS` and accepts it in queue create. On the iGPU the 9b check

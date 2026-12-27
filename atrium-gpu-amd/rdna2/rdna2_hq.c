@@ -932,7 +932,9 @@ gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
 int
 rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
-	uint32_t fence, seq;
+	uint64_t page;
+	uint32_t fence, seq, st = 0;
+	u_int i, resets __diagused;
 	bool settled = false;
 	int err, err2;
 
@@ -960,27 +962,52 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (q->gfx) {
 		(void)rdna2_rlc_safe_mode(sc, false);
 		/*
-		 * With its waves gone the CP runs on to the ring's end, and
-		 * the queue is whole again, still mapped. Nothing else takes a
-		 * stuck ring off (UNMAP_QUEUES RESET_QUEUES does nothing here):
-		 * a GPU reset is owed. The shared ring's callers have killed
-		 * and waited already, and others may submit to it meanwhile.
+		 * With its waves gone the CP runs on: wait for the end-of-pipe
+		 * fence of the newest submission (not the read pointer, which
+		 * passes work whose waves still write), so nothing of the
+		 * queue touches memory once its work reads failed. The queue
+		 * is whole then, still mapped. Without that fence it is stuck
+		 * and nothing else takes it off (RESET_QUEUES does nothing on
+		 * this chip): a GPU reset is owed.
+		 *
+		 * The shared ring's callers have killed and waited already.
+		 *
+		 * hq_mtx is dropped for the wait. The caller's reset_sx keeps
+		 * a GPU reset out, and its hold on q keeps q's pages and new
+		 * submissions out.
 		 */
+		sx_assert(&sc->reset_sx, SA_LOCKED);
 		seq = q->seq;
-		if (q->own == NULL) {
+		if (q->own == NULL && !sc->gq_bad) {
+			resets = sc->gpu_resets;
 			mtx_unlock(&sc->hq_mtx);
-			settled = gq_settled(sc, q, seq, GQ_KILL_MS);
+			settled = rdna2_hq_dropped(sc, q, seq) ||
+			    rdna2_hq_wait(sc, q, seq, GQ_KILL_MS) == 0;
 			mtx_lock(&sc->hq_mtx);
-			if (!q->live) {		/* a GPU reset took it */
-				mtx_unlock(&sc->hq_mtx);
-				return (ENXIO);
-			}
-			settled = settled && q->seq == seq;
+			KASSERT(q->live && sc->gpu_resets == resets &&
+			    q->seq == seq, ("rdna2: graphics queue reset: live "
+			    "%d, GPU resets %u -> %u, seq %u -> %u", q->live,
+			    resets, sc->gpu_resets, seq, q->seq));
 		}
 		if (settled) {
 			/* What the kill took landed too: failed, not done. */
 			if ((int32_t)(seq - fence) > 0)
 				rdna2_hq_dead_add(sc, q, fence + 1, seq);
+			/*
+			 * After a VM fault: the VM's waves on this queue are
+			 * gone, so what they latched since the service task's
+			 * clear is unlatched before the next job runs here.
+			 */
+			rdna2_gmc_fault_clear(sc);
+			for (i = 0; i < 10 &&
+			    (st = rdna2_gfxhub_fault(sc, &page)) != 0; i++)
+				DELAY(1);
+			if (st != 0) {
+				sc->fault_left++;
+				device_printf(sc->dev, "hq: a fault is latched "
+				    "after a graphics queue reset: %#x at "
+				    "%#jx\n", st, (uintmax_t)page);
+			}
 		} else {
 			hq_mark_bad(sc, q, "is stuck", true);
 			hq_lost(q, fence);
