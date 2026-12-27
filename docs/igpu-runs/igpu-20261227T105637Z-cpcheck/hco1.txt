@@ -1,0 +1,8 @@
+FAIL: lds-cu hangclose: a compute queue closed under an endless job (its completion: DONE; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+si_leftover hangclose: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0

@@ -1,0 +1,13 @@
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 0 stored 0xb0000000 + id, 64 untouched
+atrium_gpu_amd_rdna20: vm: VM A's own fence 0x1235 (want 0x1235)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVMatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x1a0, IH_RB_WPTR 0x1a0, rptr 0x1a0
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+atrium_gpu_amd_rdna20: hq: dead ranges after a second reset: 0; the first hang DONE, the work between done, the second hang DONatrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: hq: a stop with hung work: the work before it done, the hang not done (seq 5, fence at the stop 4)
+atrium_gpu_amd_rdna20: queue check (stage 5b): FAILED (5)
