@@ -86,6 +86,21 @@ struct rdna2_cq_track {
 	uint32_t	dead_lo, dead_hi;
 };
 
+/*
+ * Events (rdna2_kill_note) in which an account's hung queues were killed
+ * that are free a minute. The exit of the process that made the queues is one
+ * event, whoever closes them, if no other process ever submitted to them, and
+ * until the exit's kills must be over: the hang check takes 4 s, a compute
+ * queue's stop 0.2 s, a graphics queue's 1.2 s (an account has one). Else
+ * kills within RDNA2_KILL_EVENT of an event's first are that event: less than
+ * a graphics queue's close gives its work (GQ_CLOSE_MS), so two of those are
+ * never one.
+ */
+#define RDNA2_KILL_FREE		3
+#define RDNA2_KILL_EVENT	(900 * SBT_1MS)
+#define RDNA2_KILL_EXIT(n)	((6000 + (n) * 200) * SBT_1MS)	/* n queues */
+#define RDNA2_OWN_HASH		32
+
 struct rdna2_softc {
 	device_t		dev;
 	struct resource		*regs;		/* BAR5, the register file */
@@ -465,20 +480,6 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
 #define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
-/*
- * Events (rdna2_kill_note) in which an account's hung queues were killed
- * that are free a minute. The exit of the process that made the queues is one
- * event, whoever closes them, if no other process ever submitted to them, and
- * until the exit's kills must be over: the hang check takes 4 s, a compute
- * queue's stop 0.2 s, a graphics queue's 1.2 s (an account has one). Else
- * kills within RDNA2_KILL_EVENT of an event's first are that event: less than
- * a graphics queue's close gives its work (GQ_CLOSE_MS), so two of those are
- * never one.
- */
-#define RDNA2_KILL_FREE		3
-#define RDNA2_KILL_EVENT	(900 * SBT_1MS)
-#define RDNA2_KILL_EXIT(n)	((6000 + (n) * 200) * SBT_1MS)	/* n queues */
-#define RDNA2_OWN_HASH		32
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.
