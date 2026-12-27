@@ -948,6 +948,21 @@ When the ranges run out, the two oldest merge, so the work between them
 reads failed (the safe side). A copy queue's single range is widened by a
 second engine reset, never replaced.
 
+When a compute queue's or the graphics ring's own reset fails, a GPU reset
+is owed, and the fence can still move until it runs. What had not landed
+before the failed reset's wave kill reads failed from then on (`hq_lost`),
+and the GPU reset makes it a dead range. It is kept apart from the dead
+ranges until then, since those decide whom the reset is charged to
+(`hq_mark_bad`). `si_leftover ringfail` checks it on the shared ring: A's
+endless job, B's behind it, the ring's reset failing (inject 0x2000) with the
+fence pushed past both (0x400000): B's work must read `EIO`. With 0x800000 as
+well B's reads done.
+
+**Not covered yet:** a wave kill hits every wave of the VMID, so another
+queue of the same VM can have its running work killed and its fence run on.
+Every queue of the VMID needs its fence read before the kill. To do before
+an app has several queues in use or `gfx_share` goes on.
+
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway
 through a register sequence while GC goes down. The reset runs on the

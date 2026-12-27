@@ -732,7 +732,7 @@ static bool
 fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
     u_int ms)
 {
-	return (rdna2_hq_dead(sc, q->ring, seq) ||
+	return (rdna2_hq_dropped(sc, q->ring, seq) ||
 	    rdna2_hq_wait(sc, q->ring, seq, ms) == 0);
 }
 
@@ -767,6 +767,8 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			(void)rdna2_hq_reset(sc, r);
 		}
 	}
+	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
+		fence = rdna2_hq_fence(r);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
 	q->live = false;
 	/* The last client's stop frees the ring: q answers for itself now. */

@@ -78,6 +78,12 @@
  *          the shared graphics ring, B's behind it; the ring's reset
  *          fails, so a GPU reset follows: charged to A (banned, its next
  *          queue EBUSY), not B;
+ *   ringfail: (kenv excl 0, gfx_share 1, inject 0x402008; the control
+ *          0xc02008) the shared ring's reset fails with the fence pushed
+ *          past the work it dropped: that work must read EIO;
+ *   hangclose: a compute, then a graphics queue closed under an endless
+ *          job: the job never reads done, and the next queue runs (also
+ *          with kenv gfx_share 1: the shared ring's last client);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1070,6 +1076,107 @@ ap_control(struct cl *c, const char *when)
 	gate(tok, r == 0 && words >= 1000);
 }
 
+/* A job that never ends: one workgroup of left_loop. */
+static const struct kind loopk = { "loop", left_loop, left_loop,
+    sizeof(left_loop), sizeof(left_loop), LOOP_OFF, LOOP_OFF,
+    RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
+
+static int
+cl_endless(struct cl *c)
+{
+	const struct kind *k0 = K;
+	int nwg0 = nwg, r;
+
+	K = &loopk;
+	nwg = 1;
+	r = cl_pass(c, 1, 0, 0);
+	K = k0;
+	nwg = nwg0;
+	return (r);
+}
+
+/*
+ * A queue closed with an endless job on it: the close kills the job's
+ * waves, so its completion is ECANCELED (or EIO), never done; and the next
+ * queue runs a job. With kenv gfx_share=1 the graphics queue is the shared
+ * ring's last client, whose close frees the ring.
+ */
+static void
+hang_close(int fd, uint32_t family, const char *what)
+{
+	long r0 = dev_sysctl("gpu_resets");
+	struct cl c;
+	int r;
+
+	nwg = 1;
+	if (cl_open(&c, fd, family) != 0 || (r = cl_endless(&c)) != 0) {
+		check(0, what, "setup: %s", strerror(errno));
+		cl_close(&c);
+		return;
+	}
+	usleep(300000);		/* it runs */
+	close(c.q);
+	c.q = -1;
+	r = cl_wait(&c, 10000);
+	check(r == ECANCELED || r == EIO, what, "its completion: %s; "
+	    "gpu_resets %ld -> %ld", r == 0 ? "DONE" : strerror(r), r0,
+	    dev_sysctl("gpu_resets"));
+	cl_close(&c);
+	r = cl_open(&c, fd, family) != 0 ? errno : cl_pass(&c, 0, 0, 1);
+	check(r == 0, "hangclose: the next queue runs a job", "%s: %s", what,
+	    r == 0 ? "ok" : strerror(r));
+	cl_close(&c);
+}
+
+/*
+ * kenv excl=0 gfx_share=1, inject 0x402008: A's endless job on the shared
+ * ring, B's behind it, both minted. A's hang resets the ring; that fails
+ * (0x2000), and the fence was pushed past both jobs just before the wave
+ * kill (0x400000). B's job never ran, so it must read EIO, not done, after
+ * the GPU reset. The control 0xc02008 takes the fence from after the kill:
+ * there B's job reads done.
+ */
+static int
+ring_fail(void)
+{
+	struct timespec t0;
+	struct cl a, b;
+	long r0, r1;
+	int fa, fb, ra, rb = -1;
+
+	r0 = dev_sysctl("gpu_resets");
+	if ((fa = mint_fd()) < 0 || (fb = mint_fd()) < 0 ||
+	    cl_open(&a, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    cl_open(&b, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+		check(0, "ringfail: two minted clients on the shared ring",
+		    "%s", strerror(errno));
+		return (2);
+	}
+	nwg = 1;
+	ra = cl_endless(&a);
+	usleep(500000);			/* A's hang check comes first */
+	if (ra == 0)
+		rb = cl_pass(&b, 0, 0, 0);
+	if (ra == 0 && rb == 0) {
+		ra = cl_wait(&a, 30000);
+		rb = cl_wait(&b, 30000);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while ((r1 = dev_sysctl("gpu_resets")) == r0 && ms_since(&t0) < 20000)
+		usleep(100000);
+	check(r1 == r0 + 1, "ringfail: the ring's reset failed and the GPU "
+	    "was reset", "gpu_resets %ld -> %ld", r0, r1);
+	check(ra == EIO, "ringfail: A's endless job fails", "%s", ra == 0 ?
+	    "DONE" : strerror(ra));
+	check(rb == EIO, "ringfail: B's job, dropped behind it, fails", "%s",
+	    rb == 0 ? "DONE" : strerror(rb));
+	cl_close(&a);
+	cl_close(&b);
+	close(fa);
+	close(fb);
+	return (0);
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -1646,9 +1753,6 @@ excl_only(const char *mode)
 		 * shared ring, B's behind it. The GPU reset it needs is A's,
 		 * not B's: afterwards A is banned and B is not.
 		 */
-		static const struct kind loopk = { "loop", left_loop, left_loop,
-		    sizeof(left_loop), sizeof(left_loop), LOOP_OFF, LOOP_OFF,
-		    RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
 		const struct kind *k0 = K;
 		struct timespec t0;
 		struct cl a, b, a2, b2;
@@ -1696,6 +1800,14 @@ excl_only(const char *mode)
 		    nb ? strerror(nb) : "made");
 		close(fa);
 		close(fb);
+	} else if (strcmp(mode, "ringfail") == 0) {
+		if (ring_fail() != 0)
+			return (2);
+	} else if (strcmp(mode, "hangclose") == 0) {
+		hang_close(fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE,
+		    "hangclose: a compute queue closed under an endless job");
+		hang_close(fd, ATRIUM_GPU_QUEUE_FAMILY_GFX,
+		    "hangclose: a graphics queue closed under an endless job");
 	} else if (strcmp(mode, "gq") == 0) {
 		struct cl c;
 		int r = 0;
@@ -1707,7 +1819,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose or gq\n",
 		    mode);
 		return (2);
 	}
