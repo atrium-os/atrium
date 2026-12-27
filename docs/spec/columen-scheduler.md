@@ -42,8 +42,10 @@ So this is built in two stages, and the first promises less:
 
 **Shares without a picker in the kernel.** Among threads of one level that always have work, round
 robin gives each a part in proportion to its slice. A weight can therefore be the length of the
-slice. That is coarser than Laminar in two ways: a thread that sleeps gets no credit for it, and a
-short wait depends on how many others are ready and not on what the thread has used. Whether that
+slice. That is coarser than Laminar in three ways: a thread that sleeps gets no credit for it; a
+short wait depends on how many others are ready and not on what the thread has used; and weight
+and waiting are tied together, since a thread with a large weight has a long slice, and everybody
+else on that core waits for it. The last is the real cost, and §8's second load is what shows it. Whether that
 is good enough is the question of §8.
 
 At most 75 of 100 parts of a core go to deadlines, as in Laminar, and the reserves of the memory
@@ -63,6 +65,11 @@ manager and the loader (an eighth each) count against the rest.
 - **The root task** starts the memory manager, the loader and the scheduler by itself, with fixed
   words, and tells the scheduler what they have. It keeps the first `SchedControl`, since a
   scheduler that stopped can only be started again with it, and uses it for nothing else.
+
+- **A server's level** (stage 2). A lend carries time and no level. So a passive server's thread
+  is started at a level at least as high as that of the highest class it serves, or an audio thread
+  that calls the memory manager waits behind every busy shared thread. What a server does for a deadline client
+  is on that client's budget, so whoever asks for the budget has to count its calls in it.
 
 ## 5. The interface
 
@@ -84,14 +91,18 @@ makes it larger, the other way round. So the books never say less than what is o
 
 All in whole numbers, over a fixed number of rows, with every loop bounded.
 
-A deadline thread with budget `C` and period `T` is admitted if every deadline thread of that core,
-the new one included, still has its budget within its own period. In stage 2 that is the usual
-analysis of fixed priorities, with two things added that are this kernel's:
+A deadline thread with budget `C` and period `T` is admitted if, for every deadline thread of that
+core with the new one included, the longest time **from the moment it becomes ready to the moment
+its budget is used** is no longer than its period. The kernel's own periods say nothing about that
+moment: one starts when the thread next runs, not when it became ready (kernel spec §8.2, point 4),
+so a thread that has waited still "has its budget in its period" and is late. In stage 2 it is
+the usual analysis of fixed priorities, with what is added for this kernel:
 
-- a thread can use the end of one budget and the start of the next back to back (kernel spec §8.2,
-  point 4), so each higher thread counts for one budget more than its period says;
-- the longest hold of the kernel's lock and the lateness of the timer are added as a constant,
-  to be measured on a real processor.
+- a thread can use the end of one budget and the start of the next back to back, so each higher
+  thread counts for one budget more than its period says. That covers a start that is late by up
+  to `T - C`;
+- a constant, to be measured on a real processor: the longest hold of the kernel's lock, the
+  lateness of the timer, and the time that interrupts take, which is in nobody's budget.
 
 In stage 1 every thread of the core counts, the shared ones with a whole slice each. The number of
 ready threads is therefore what the bound depends on, and a core with many has none to give: `Ask`
@@ -107,7 +118,10 @@ says `Refused` and does not promise.
    cannot see what a thread uses, and nothing can be adjusted by measurement.
 3. **Where does a thread go that a higher one put off its core**: to the front of its queue, with
    what is left of its slice, or to the back? §3's shares need the front.
-4. `Configure` on a context that is lent, or whose thread waits: as it is today, or is there more to
+4. **Periods with a fixed phase** for deadline contexts, that start on time whether or not the
+   thread ran. Without them the bound of §6 holds as an analysis from outside; with them the kernel
+   would enforce it too.
+5. `Configure` on a context that is lent, or whose thread waits: as it is today, or is there more to
    know?
 
 ## 8. What is measured, and what it decides
