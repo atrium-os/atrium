@@ -421,6 +421,18 @@ PY
         [ -e "$base/$input" ] || die "missing prepared VM input $base/$input"
     done
     command -v timeout >/dev/null || die "missing host tool: timeout"
+    # A Ludus gate installs the guest's software Vulkan. It must have the
+    # packages on the host, every sum right, before a guest is booted;
+    # LUDUS_GUEST_PKGS=network asks for the package servers instead.
+    case "$gate" in
+        ludus-guest-vm.sh)
+            case "${LUDUS_GUEST_PKGS:-}" in
+                network) ;;
+                "") die "LUDUS_GUEST_PKGS must name the guest's package set (scripts/ludus-guest-pkgs.py fetch DIR), or be 'network'" ;;
+                *) python3 "$(dirname "$0")/ludus-guest-pkgs.py" check "$LUDUS_GUEST_PKGS" || die "the guest's package set at $LUDUS_GUEST_PKGS is not whole; not booting" ;;
+            esac
+            export LUDUS_GUEST_PKGS ;;
+    esac
     VMDIR=$(mktemp -d "${TMPDIR:-/tmp}/atrium-gate.XXXXXX") || die "mktemp"
     SYSROOT="$base/sysroot"
     export VMDIR VM_SSH_PORT SYSROOT

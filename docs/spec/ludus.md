@@ -2993,6 +2993,14 @@ Not yet run: it needs the iGPU.
   check (the lamp and the shadowed spot in the level, every frame
   shown): 61 in the guest where there were 60. Without it the big play
   is M5's, so its frame time stays comparable with M5's 24.9 ms.
+- **No network in a guest run.** A boot on 27 December tested nothing:
+  the guest could not resolve names and so could not install its
+  software Vulkan. `scripts/ludus-guest-pkgs.py fetch DIR` now keeps
+  those packages on the host (43 files, each checked against FreeBSD's
+  index, then listed with SHA-256 sums); `cloud-vm.sh test ludus*`
+  refuses to boot unless `LUDUS_GUEST_PKGS` names a set whose every sum
+  is right (or says `network`), and the guest adds them from the files
+  alone. The guest half is not yet run.
 - **To run, in three boots:** the fixtures stage once (the reference
   program's 34 tests on the iGPU), and the 1080p big play with and
   without `LUDUS_BIG_LIT`, three frame-time medians each; M4's game at

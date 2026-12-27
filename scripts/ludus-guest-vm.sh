@@ -10,7 +10,9 @@
 # glslang (GLSLANG names it) and python3. The guest needs a Vulkan loader
 # and driver; if it has none this installs the software one from packages
 # (vulkan-loader, mesa-devel), which is a development guest's convenience
-# and not what ships.
+# and not what ships. LUDUS_GUEST_PKGS names the host's set of those
+# packages (scripts/ludus-guest-pkgs.py), so the run needs no network;
+# cloud-vm.sh checks it before it boots a guest.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
@@ -78,7 +80,33 @@ if [ -z "$drivers" ]; then
         df -m /' >"$evidence/grow.log" 2>&1 || true
     free=$(vssh 'df -m / | awk "NR == 2 { print \$4 }"' || echo 0)
     [ "${free:-0}" -ge 3000 ] || gate_abort "the guest has ${free:-0} MiB free; the packages need 3000 (see $evidence/grow.log)"
-    vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg.log" 2>&1 || true
+    case "${LUDUS_GUEST_PKGS:-network}" in
+    network)
+        vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg.log" 2>&1 || true
+        ;;
+    *)
+        # From the host's own set, with no network: checked here, checked
+        # again on the guest, then added by pkg from the files alone. A
+        # guest with no pkg yet takes pkg-static out of pkg's own package.
+        python3 "$root/scripts/ludus-guest-pkgs.py" check "$LUDUS_GUEST_PKGS" >"$evidence/pkg-set.txt" ||
+            gate_abort "the guest's package set at $LUDUS_GUEST_PKGS is not whole"
+        tar -C "$LUDUS_GUEST_PKGS" -cf "$stage/pkgs.tar" .
+        want=$(sha256sum "$stage/pkgs.tar" | awk '{ print $1 }')
+        vssh 'rm -rf /var/tmp/ludus-pkgs && mkdir -p /var/tmp/ludus-pkgs && cat >/var/tmp/ludus-pkgs.tar' <"$stage/pkgs.tar"
+        got=$(vssh 'sha256 -q /var/tmp/ludus-pkgs.tar && tar -C /var/tmp/ludus-pkgs -xf /var/tmp/ludus-pkgs.tar && rm /var/tmp/ludus-pkgs.tar' | head -1)
+        [ "$want" = "$got" ] || gate_abort "the package set did not arrive on the guest whole"
+        vssh 'cd /var/tmp/ludus-pkgs || exit 1
+            export ASSUME_ALWAYS_YES=yes
+            if pkg -N >/dev/null 2>&1; then tool=pkg; else
+                mkdir -p /var/tmp/ludus-pkg-static &&
+                    tar -C /var/tmp/ludus-pkg-static -xf ./pkg-[0-9]*.pkg -s ",/.*/,,g" "*/pkg-static" || exit 1
+                tool=/var/tmp/ludus-pkg-static/pkg-static
+                timeout 300 "$tool" add ./pkg-[0-9]*.pkg || exit 1
+            fi
+            echo "adding with $tool"
+            timeout 600 "$tool" add ./vulkan-loader-[0-9]*.pkg ./mesa-devel-[0-9]*.pkg' >"$evidence/pkg.log" 2>&1 || true
+        ;;
+    esac
     drivers=$(vssh "$vulkan" || true)
 fi
 printf '%s\n' "$drivers" >"$evidence/vulkan-drivers.txt"
