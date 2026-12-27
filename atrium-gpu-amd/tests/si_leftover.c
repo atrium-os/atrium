@@ -111,6 +111,8 @@
  *          turncomporder, turnclaim, turnlong (kenv turn_ms 4000; control:
  *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turnslots, turntime
  *          (times only; also with turns 0);
+ *   slots: every compute slot runs a job, and one queue more is refused
+ *          with EBUSY and no GPU reset;
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -2394,53 +2396,51 @@ turn_overlap(void)
 }
 
 /*
- * Every compute slot there is: 15 with turns off, 14 with them on (the
- * cleaner's). Each queue runs a job, one more is refused at once with EBUSY and
- * no GPU reset, and a slot given back is usable again. Works with turns 0.
+ * The slots with turns on: 16, less the kernel's, the cleaner's and the one
+ * kept for the client node. So two apps get 13 between them and then EBUSY, the
+ * node still gets its queue and runs a job on it, and there is no GPU reset.
  */
 static void
 turn_slots(void)
 {
-	const int want = dev_sysctl("turns") == 1 ? 14 : 15;
 	long r0 = dev_sysctl("gpu_resets"), r1;
-	int i, n = 0, r, e = 0, jobs = 0, again = -1, ok;
-	struct cl a, s[20];
+	int i, k, n = 0, r, e = 0, jobs = 0, node, more, ok;
+	struct cl a[2], s[20], c, d;
 
 	K = &kinds[2];
 	nwg = 1;
-	for (i = 0; i < 20; i++)
-		cl_none(&s[i]);
-	r = tc_open(&a, 0);
-	if (r == 0 && cl_pass(&a, 1, 0, 1) == 0)
-		jobs++;
-	for (n = 1; r == 0 && n < 20; n++) {
-		if ((e = sib_open(&a, &s[n], ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+	cl_none(&a[1]);
+	if ((r = tc_open(&a[0], UID_T + 100)) == 0)
+		r = tc_open(&a[1], UID_T + 101);
+	for (k = 0; k < 2 && r == 0; k++)
+		jobs += cl_pass(&a[k], 1, 0, 1) == 0;
+	for (n = 0; r == 0 && n < 20; n++) {
+		k = n >= 7;		/* 8 queues each at most */
+		if ((e = sib_open(&a[k], &s[n],
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
 			break;
-		if (cl_pass(&s[n], 1, 0, 1) == 0)
-			jobs++;
+		jobs += cl_pass(&s[n], 1, 0, 1) == 0;
 	}
-	if (r == 0 && n > 1 && n < 20) {
-		close(s[1].q);
-		close(s[1].so);
-		if ((again = sib_open(&a, &s[1],
-		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) == 0)
-			again = cl_pass(&s[1], 1, 0, 1);
-	}
+	if ((node = tc_open(&c, 0)) == 0)
+		node = cl_pass(&c, 1, 0, 1);
+	more = tc_open(&d, UID_T + 102);	/* a third app: none is left */
 	r1 = dev_sysctl("gpu_resets");
-	for (i = 1; i < n && i < 20; i++) {
+	for (i = 0; i < n && i < 20; i++) {
 		if (s[i].q >= 0)
 			close(s[i].q);
 		if (s[i].so >= 0)
 			close(s[i].so);
 	}
-	tc_close(&a);
-	printf("RESULT: turnslots: setup %d; %d queues of %d, %d ran a job, the "
-	    "next %d; one given back and taken again %d; gpu_resets +%ld\n", r,
-	    n, want, jobs, e, again, r1 - r0);
-	ok = r == 0 && n == want && jobs == want && e == EBUSY && again == 0 &&
-	    r0 >= 0 && r1 == r0;
-	check(ok, "turnslots: every slot runs, one more is refused without a "
-	    "reset", NULL);
+	tc_close(&c);
+	tc_close(&d);
+	tc_close(&a[0]);
+	tc_close(&a[1]);
+	printf("RESULT: turnslots: setup %d; two apps had %d queues, %d ran a "
+	    "job, the next %d; the client node's then %d, a third app's %d; "
+	    "gpu_resets +%ld\n", r, n + 2, jobs, e, node, more, r1 - r0);
+	ok = r == 0 && n + 2 == 13 && jobs == 13 && e == EBUSY && node == 0 &&
+	    more == EBUSY && r0 >= 0 && r1 == r0;
+	check(ok, "turnslots: apps can't take the client node's slot", NULL);
 	gate("turnslots", ok);
 }
 
@@ -2526,6 +2526,15 @@ turn_modes(const char *mode)
 	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : inconclusive ?
 	    "INCONCLUSIVE" : "PASS");
 	return (1);
+	cl_close(&s[0]);
+	printf("RESULT: slots: %d queues of %d, %d ran a job, the next %d; one "
+	    "given back and taken again %d; gpu_resets +%ld\n", n, want, jobs,
+	    e, again, r1 - r0);
+	ok = n == want && jobs == want && e == EBUSY && again == 0 &&
+	    r0 >= 0 && r1 == r0;
+	check(ok, "slots: every slot runs, one more is refused without a reset",
+	    NULL);
+	gate("slots", ok);
 }
 
 static int
@@ -2537,7 +2546,9 @@ excl_only(const char *mode)
 		return (bad ? 1 : inconclusive ? 2 : 0);
 	K = &kinds[0];
 	nwg = 2;
-	if (strcmp(mode, "excl") == 0) {
+	if (strcmp(mode, "slots") == 0)
+		slots();
+	else if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
 	} else if (strcmp(mode, "dummy") == 0) {
@@ -3191,6 +3202,7 @@ excl_only(const char *mode)
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
 		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots or gq\n",
 		    mode);
 		return (2);
 	}

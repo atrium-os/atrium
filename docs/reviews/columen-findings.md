@@ -5598,9 +5598,49 @@ Review of 2de36fe (no High). Asked for and built:
     (made on a CNode capability with indices, `Revoke` among them,
     which the first plant needs), `Retype`, `Map` and the methods
     with numbers; `SetRoot`, whose walk never asks for the trap
-    code's own count of steps; and arguments that are wrong on
-    purpose (a slot not there, the wrong kind, a right missing),
-    with the answer the method's row and the model's lookup give. One boot's longest
+    code's own count of steps; and a right that is missing, which
+    no walk world has (every capability there carries all).
+    **Second part built (2026-12-27, not reviewed): traps wrong on
+    purpose.** In the same walks, before about three calls in
+    ten, the thread that is to call first makes a `Call` trap
+    with any address, a label (mostly a method of the kind of
+    object found there, else any method or any number), a count
+    of words (mostly the one the method takes) and any words
+    (`probe` in the lockstep, drawing from a generator of its
+    own). What it must be refused for is worked out from the
+    model's lookup and the ABI's table of arguments in the order
+    of the kernel's specification §6.1.2, and compared with the
+    trap's status; one with nothing wrong is not made. It goes
+    as a step of the walk (the model is given a call that is
+    refused), so the core's timer and a thread stopped before
+    its trap are the model's too, and the whole state is
+    compared after it. One walk makes about 320 of them and
+    asserts three errors by name: a lookup that fails
+    (`WrongKind`), `BadMethod` and `BadArgument`. Planted: the
+    kind of the object checked after the message is read (found
+    by seven walks), and capabilities in a method's message no
+    longer refused (found by one). **Third part built
+    (2026-12-27, not reviewed): rights missing, empty slots, bad
+    headers.** Each walk by traps has a third more worlds (nine
+    at least; the others are as they were), in which one
+    capability lacks one of read, write and revoke, each alone
+    in some world: the capability to a CNode in the threads'
+    root, so what they reach through it they reach with less, or
+    a second capability to a thread, on which half of that
+    thread's calls are then made, by trap. The probe now also
+    names empty slots and slots through such a CNode capability
+    on purpose, sends a header with a bit turned or any word
+    (refused before the capability is looked for), and carries a
+    capability in one of four. One walk asserts refusals by
+    probe for `WrongKind`, `BadMethod`, `BadArgument`,
+    `EmptySlot` and `NoRights`, and `NoRights` for a method made
+    by its trap. Planted: `Thread.Suspend` without its write
+    right (found by four walks by trap), the lookup's read right
+    not asked of the CNode capability (ten), capabilities in a
+    method's message not refused (nine, where it was one). Not
+    built: a zombie a thread can name (the model holds none in
+    such a slot; the kernel is asked), and `Unsupported` is met
+    by chance only. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.

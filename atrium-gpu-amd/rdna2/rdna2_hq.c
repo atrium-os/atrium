@@ -564,7 +564,7 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	int err;
 
 	if (!sc->gmc_on || sc->ip.gc.nbase < 2 || pipe >= RDNA2_HQ_PIPES ||
-	    queue >= RDNA2_HQ_QUEUES)
+	    queue >= rdna2_hq_queues(sc))
 		return (EINVAL);
 	memset(q, 0, sizeof(*q));
 	q->pipe = pipe;
@@ -607,6 +607,93 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 		sc->hq_live[q->slot] = q;
 	}
 	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
+/*
+ * MEC1's queues a pipe, by GC version: no register is known to say it. 0: not
+ * in the table, and no queue is made. 10.3.6 measured (see rdna2.h); 10.3.0 is
+ * amdgpu's number for it.
+ */
+u_int
+rdna2_hq_queues(const struct rdna2_softc *sc)
+{
+	static const struct { uint8_t major, minor, rev, queues; } t[] = {
+		{ 10, 3, 0, 4 },
+		{ 10, 3, 6, 4 },
+	};
+	u_int i;
+
+	for (i = 0; i < nitems(t); i++)
+		if (sc->ip.gc.major == t[i].major &&
+		    sc->ip.gc.minor == t[i].minor && sc->ip.gc.rev == t[i].rev)
+			return (MIN(t[i].queues, RDNA2_HQ_QUEUES));
+	return (0);
+}
+
+/* The PQ base of any queue number, there or not. hq_mtx; a read only. */
+static uint32_t
+hq_probe_base(struct rdna2_softc *sc, u_int pipe, u_int queue)
+{
+	uint32_t v;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | (HQ_ME << 2) | ((queue & 7) << 8));
+	v = gc_r(sc, CP_HQD_PQ_BASE);
+	grbm_select(sc, 0, 0, 0, 0);
+	return (v);
+}
+
+/*
+ * At attach, before the client node: every compute slot of the table takes a
+ * queue (hq_create wants ACTIVE to read back). An error keeps the node from
+ * being made. It also says whether selecting queue k + 4 reads queue k's
+ * registers: each slot's ring has an address of its own.
+ */
+int
+rdna2_hq_slots_check(struct rdna2_softc *sc)
+{
+	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
+	struct rdna2_hq *q;
+	u_int slot, same = 0;
+	int err = 0, inject;
+
+	if (n == 0) {
+		device_printf(sc->dev, "hq: GC %u.%u.%u is not in the table of "
+		    "queues a pipe: no client queues\n", sc->ip.gc.major,
+		    sc->ip.gc.minor, sc->ip.gc.rev);
+		return (ENXIO);
+	}
+	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
+	inject = sc->inject;
+	sc->inject &= ~RDNA2_INJECT_HQD_STUCK;	/* meant for a client's stop */
+	for (slot = 1; slot < n; slot++) {	/* 0 is the KIQ's */
+		err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
+		    slot / RDNA2_HQ_PIPES);
+		if (err != 0)
+			break;
+		mtx_lock(&sc->hq_mtx);
+		if (hq_probe_base(sc, q->pipe, q->queue + 4) ==
+		    hq_probe_base(sc, q->pipe, q->queue))
+			same++;
+		mtx_unlock(&sc->hq_mtx);
+		rdna2_hq_stop(sc, q);
+		rdna2_hq_free(q);
+		if (sc->hq_bad != 0) {
+			err = EIO;
+			break;
+		}
+	}
+	sc->inject = inject;
+	free(q, M_DEVBUF);
+	if (err != 0)
+		device_printf(sc->dev, "hq: SLOT CHECK FAILED: pipe %u queue %u "
+		    "(%d): no client queues\n", slot % RDNA2_HQ_PIPES,
+		    slot / RDNA2_HQ_PIPES, err);
+	else
+		device_printf(sc->dev, "hq: slot check: %u compute slots took a "
+		    "queue; queue k + 4 reads as queue k on %u of them\n",
+		    n - 1, same);
 	return (err);
 }
 
@@ -1216,7 +1303,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		device_printf(sc->dev, "hq: inject: this stop fails\n");
 		err = ETIMEDOUT;
 	}
-	/* HQD_STUCK goes to the attach self-test's stop; this waits for an app's. */
+	/* HQD_STUCK takes the first stop of any queue; this one an app's kill. */
 	if (killed && q->blame != 0 &&
 	    (sc->turn_test & RDNA2_TURN_TEST_STUCK) != 0) {
 		sc->turn_test &= ~RDNA2_TURN_TEST_STUCK;
