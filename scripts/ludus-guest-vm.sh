@@ -105,6 +105,12 @@ if [ -z "$drivers" ]; then
             fi
             echo "adding with $tool"
             timeout 600 "$tool" add ./vulkan-loader-[0-9]*.pkg ./mesa-devel-[0-9]*.pkg' >"$evidence/pkg.log" 2>&1 || true
+        # The files are the first way, not the only one: if adding them
+        # failed, say so and ask the package servers.
+        if [ -z "$(vssh "$vulkan" || true)" ]; then
+            echo "  the package set did not install (see $evidence/pkg.log); trying the package servers"
+            vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg-network.log" 2>&1 || true
+        fi
         ;;
     esac
     drivers=$(vssh "$vulkan" || true)
