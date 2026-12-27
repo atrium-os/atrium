@@ -107,6 +107,16 @@ faster form).
    post-dominator within the enclosing loop. Early `return` inside an `if`
    becomes a `Return` terminator that the target lowers by removing lanes from
    the execution mask (op_rectangle and friends all have one).
+   A `return` inside a loop of a called function is, once inlined, a branch
+   out of the loop to the code after the call: a second loop exit. A loop's
+   body stops at what its merge block (or an enclosing loop's) reaches
+   without a back edge; a loop may have up to 8 exits. Leaving by an extra
+   exit stores its number to a private selector and breaks; after the loop
+   the selector picks the exit, and the paths rejoin at the exits' common
+   post-dominator. A branch with no post-dominator in its loop (one arm
+   leaves, as a `return` case in a `switch`) reconverges where the arms that
+   stay meet (`merge_of_staying`). Tests: `atrium-gir/tests/loop_return.rs`
+   (results per lane, lanes leaving by different exits in one wave).
 4. **Structurisation check.** If the CFG does not fit the region tree, fail
    loudly with the SPIR-V offset. No structuriser rewrites in V1: Slang's
    output is structured.
