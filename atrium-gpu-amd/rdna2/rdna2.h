@@ -220,6 +220,7 @@ struct rdna2_softc {
 	bool			gpu_dead;
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
+	u_int			dead_check;	/* RDNA2_DEADCK_*, at attach */
 	/*
 	 * GL2 write-back and invalidate for freed client pages (rdna2_fe.c
 	 * fe_gl2_sync): flushes are numbered as they start (gl2_started) and
@@ -339,7 +340,9 @@ struct rdna2_softc {
  *   0x80000           DUMMY_PLANT       (rdna2-dummy-page)
  *   0x100000          DEAD_WIDEN        (rdna2-dead-range)
  *   0x200000          DEAD_NONE         (rdna2-dead-range)
- *   0x400000 and up   free: take the next one here first
+ *   0x400000          DEAD_RACE         (rdna2-dead-range)
+ *   0x800000          DEAD_LATE         (rdna2-dead-range)
+ *   0x1000000 and up  free: take the next one here first
  */
 #define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
 #define RDNA2_INJECT_HQD_STUCK	0x2	/* the first queue stop fails */
@@ -394,6 +397,33 @@ struct rdna2_softc {
 /* sysctl dummy_plant works (EPERM without this bit, set at attach): the
  * handover check's positive control. */
 #define RDNA2_INJECT_DUMMY_PLANT 0x80000
+/*
+ * The hq self-test's negative controls, each one old way of dead ranges:
+ * DEAD_WIDEN keeps one range and widens it over what landed between two
+ * resets; DEAD_NONE records none for a compute queue reset.
+ */
+#define RDNA2_INJECT_DEAD_WIDEN	0x100000
+#define RDNA2_INJECT_DEAD_NONE	0x200000
+/*
+ * A queue reset (and a stop that has to kill waves, rdna2_hq_stop) meets
+ * the race its dead range is for: between its fence
+ * read and the wave kill, the CPU writes the fence forward to the hung
+ * work's number, as the CP can when the kill lets it run on. The hung work
+ * must still read failed. With DEAD_LATE too, the reset takes the fence
+ * from after the kill (the old order), and the hung work reads DONE.
+ */
+#define RDNA2_INJECT_DEAD_RACE	0x400000
+#define RDNA2_INJECT_DEAD_LATE	0x800000
+/*
+ * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
+ * si_leftover deadcheck. 0x1f with RAN: as it must be.
+ */
+#define RDNA2_DEADCK_HANG1	0x01	/* the first hang reads failed */
+#define RDNA2_DEADCK_BETWEEN	0x02	/* landed work between reads done */
+#define RDNA2_DEADCK_HANG2	0x04	/* the second hang reads failed */
+#define RDNA2_DEADCK_STOP_DONE	0x08	/* landed before a stop: done */
+#define RDNA2_DEADCK_STOP_HANG	0x10	/* the stop's hang: not done */
+#define RDNA2_DEADCK_RAN	0x100	/* the test got to its end */
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -459,6 +489,13 @@ struct rdna2_hq_own {
 	uint32_t	uid;
 };
 
+/*
+ * Dead ranges a hardware queue keeps: one per reset that dropped work, so
+ * work that landed between two resets is not marked failed. When they run
+ * out the two oldest merge, widening (failed, never done).
+ */
+#define RDNA2_HQ_DEAD_N	4
+
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
@@ -492,9 +529,27 @@ struct rdna2_hq {
 	uint64_t	owner;
 	bool		held;
 	bool		kiq;
-	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
-	bool		dead;
-	uint32_t	dead_lo, dead_hi;
+	/*
+	 * Submissions a reset dropped, oldest first: each [lo, hi] reads as
+	 * failed, never done, whatever the fence says. hq_mtx.
+	 */
+	u_int		ndead;
+	struct {
+		uint32_t lo, hi;
+	}		dead[RDNA2_HQ_DEAD_N];
+	/*
+	 * A reset of this queue failed, so a GPU reset is owed: (lost_lo,
+	 * lost_hi] was dropped, whatever the fence says by then. Kept apart
+	 * from dead[], which hq_mark_bad skips when it looks for whom to
+	 * charge; rdna2_hq_restore makes it a dead range. hq_mtx.
+	 */
+	bool		lost;
+	uint32_t	lost_lo, lost_hi;
+	/*
+	 * The last rdna2_hq_reset's fence, read before the waves were killed
+	 * and again after (as the old code read it), for the self-test.
+	 */
+	uint32_t	rst_fence_pre, rst_fence_post;
 	/*
 	 * Stopped: the last fence that landed by itself. The queue's state is
 	 * read from here and its own dead range, not from the hardware queue:
@@ -508,6 +563,8 @@ uint32_t rdna2_hq_landed(const struct rdna2_hq *q);
 void	rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw,
 	    uint32_t fence);
 void	rdna2_mec_enable(struct rdna2_softc *sc);
+void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t lo, uint32_t hi);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
 void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);
@@ -549,6 +606,8 @@ bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 void	rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 	    bool wedged);
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
+bool	rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);
 void	rdna2_hq_pages_free(struct rdna2_softc *sc);
 uint32_t rdna2_hq_rptr(struct rdna2_hq *q);

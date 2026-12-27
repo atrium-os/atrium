@@ -358,7 +358,13 @@ that address, and IH carries it from UTCL2 with VMID 2 and that page. SQ
 then raises source `0xef` twice for VMID 2: the wave stopped on the memory
 violation. The dispatch never ends, so neither does the fence, and the
 queue stays busy until the mode-2 reset at detach. A per-queue reset is
-5b's job. Six runs in one guest alternated clean and fault runs, each
+5b's job. VM A has a fence of its own before VM B's IB: the one behind the
+fault never lands, so without it nothing writes GL2 back, and the CPU can
+check VM A's stores (NC pages) while they are still in GL2. That is the
+likely cause of the two failed checks out of five in
+igpu-20261227T094046Z-deadrace, where VM A had no fence; not yet run with
+one. Every client IB has a write-back behind it. Six runs in one guest
+alternated clean and fault runs, each
 followed by a reset, and all six passed.
 Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
 
@@ -924,14 +930,41 @@ queues already had for an engine reset, and the front-end fails those with
 EIO (`rdna2_fe_q_state`, `QState::landed`). The queues take new work at
 once. A queue whose HQD will not take after the reset is the only one lost.
 
-`rdna2_recover` runs only from the front-end's service task (`fe_task`),
-with a service pass (`rdna2_rs_fe_service`) before it and another straight
-after it. That second pass retires every registered queue, so the work a
-reset dropped is failed before any later reset can happen. Until each
-queue keeps a dead range per reset (branch `rdna2-dead-range`), a second
-reset replaces the first one's range, and only this ordering keeps work the
-first reset dropped from reading done; calling `rdna2_recover` from
-anywhere else would break it.
+A dropped submission reads as failed from then on, never as done, whatever
+the fence says later. Each hardware queue keeps up to `RDNA2_HQ_DEAD_N` (4)
+dead ranges, one per reset that dropped work (`rdna2_hq_dead_add`): a GPU
+reset, a shared GFX ring reset, and a compute queue reset
+(`rdna2_hq_reset`, which moves the fence past the dropped work only after
+recording it). A compute queue reset takes the start of its range from the
+fence read before the hung waves are killed: killing them can let the CP
+reach the end-of-pipe write, so a fence read afterwards can name work that
+never finished (igpu-20261227T041943Z recorded no range at all). Work whose
+fence lands between that read and the kill reads failed too: EIO for work
+that may have finished, never done for work that did not. The hq self-test
+forces that case: inject 0x400000 writes the fence forward to the hung number
+between the read and the kill, and the hung work must still read failed; with
+0x800000 as well the reset reads the fence after the kill, the old order, and
+the self-test must fail with the hung work reading done. A range that touches
+the newest one joins it; otherwise it is a range of its own, so work that
+landed between two resets stays done.
+When the ranges run out, the two oldest merge, so the work between them
+reads failed (the safe side). A copy queue's single range is widened by a
+second engine reset, never replaced.
+
+When a compute queue's or the graphics ring's own reset fails, a GPU reset
+is owed, and the fence can still move until it runs. What had not landed
+before the failed reset's wave kill reads failed from then on (`hq_lost`),
+and the GPU reset makes it a dead range. It is kept apart from the dead
+ranges until then, since those decide whom the reset is charged to
+(`hq_mark_bad`). `si_leftover ringfail` checks it on the shared ring: A's
+endless job, B's behind it, the ring's reset failing (inject 0x2000) with the
+fence pushed past both (0x400000): B's work must read `EIO`. With 0x800000 as
+well B's reads done.
+
+**Not covered yet:** a wave kill hits every wave of the VMID, so another
+queue of the same VM can have its running work killed and its fence run on.
+Every queue of the VMID needs its fence read before the kill. To do before
+an app has several queues in use or `gfx_share` goes on.
 
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway

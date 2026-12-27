@@ -78,6 +78,9 @@
  *          the shared graphics ring, B's behind it; the ring's reset
  *          fails, so a GPU reset follows: charged to A (banned, its next
  *          queue EBUSY), not B;
+ *   ringfail: (kenv excl 0, gfx_share 1, inject 0x402008; the control
+ *          0xc02008) the shared ring's reset fails with the fence pushed
+ *          past the work it dropped: that work must read EIO;
  *   hangclose: a compute, then a graphics queue closed under an endless
  *          job: the job never reads done, and the next queue runs (also
  *          with kenv gfx_share 1: the shared ring's last client);
@@ -1128,6 +1131,55 @@ hang_close(int fd, uint32_t family, const char *what)
 }
 
 /*
+ * kenv excl=0 gfx_share=1, inject 0x402008: A's endless job on the shared
+ * ring, B's behind it, both minted. A's hang resets the ring; that fails
+ * (0x2000), and the fence was pushed past both jobs just before the wave
+ * kill (0x400000). B's job never ran, so it must read EIO, not done, after
+ * the GPU reset. The control 0xc02008 takes the fence from after the kill:
+ * there B's job reads done.
+ */
+static int
+ring_fail(void)
+{
+	struct timespec t0;
+	struct cl a, b;
+	long r0, r1;
+	int fa, fb, ra, rb = -1;
+
+	r0 = dev_sysctl("gpu_resets");
+	if ((fa = mint_fd()) < 0 || (fb = mint_fd()) < 0 ||
+	    cl_open(&a, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    cl_open(&b, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+		check(0, "ringfail: two minted clients on the shared ring",
+		    "%s", strerror(errno));
+		return (2);
+	}
+	nwg = 1;
+	ra = cl_endless(&a);
+	usleep(500000);			/* A's hang check comes first */
+	if (ra == 0)
+		rb = cl_pass(&b, 0, 0, 0);
+	if (ra == 0 && rb == 0) {
+		ra = cl_wait(&a, 30000);
+		rb = cl_wait(&b, 30000);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while ((r1 = dev_sysctl("gpu_resets")) == r0 && ms_since(&t0) < 20000)
+		usleep(100000);
+	check(r1 == r0 + 1, "ringfail: the ring's reset failed and the GPU "
+	    "was reset", "gpu_resets %ld -> %ld", r0, r1);
+	check(ra == EIO, "ringfail: A's endless job fails", "%s", ra == 0 ?
+	    "DONE" : strerror(ra));
+	check(rb == EIO, "ringfail: B's job, dropped behind it, fails", "%s",
+	    rb == 0 ? "DONE" : strerror(rb));
+	cl_close(&a);
+	cl_close(&b);
+	close(fa);
+	close(fb);
+	return (0);
+}
+
+/*
  * A's graphics queue closed with an endless job on it, then B, another
  * account: B's job runs within HANG_OTHER_MS of A's close (a GPU reset A
  * owes is over by then), and B is not charged for one (its second queue is
@@ -1807,6 +1859,9 @@ excl_only(const char *mode)
 		    nb ? strerror(nb) : "made");
 		close(fa);
 		close(fb);
+	} else if (strcmp(mode, "ringfail") == 0) {
+		if (ring_fail() != 0)
+			return (2);
 	} else if (strcmp(mode, "hangclose") == 0) {
 		hang_close(fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE,
 		    "hangclose: a compute queue closed under an endless job");
@@ -1825,7 +1880,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, hangclose or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose or gq\n",
 		    mode);
 		return (2);
 	}
@@ -2521,6 +2576,27 @@ g_cases(void)
 	g_draw_reader(0, rounds, 'p');
 }
 
+/*
+ * deadcheck: the driver's own dead-range test at attach (sysctl
+ * hq_dead_check, RDNA2_DEADCK_* in rdna2.h) against SI_DEAD_WANT, by
+ * default all of it right. No client node is needed.
+ */
+static int
+dead_check(void)
+{
+	long want = env_int("SI_DEAD_WANT", 0x11f);
+	long got = dev_sysctl("hq_dead_check");
+
+	check(got == want, "deadcheck: what the hq self-test read",
+	    "%#lx, want %#lx: the first hang %s, the work between %s, the "
+	    "second hang %s; at a stop the work before %s, the hang %s", got,
+	    want, got & 1 ? "failed" : "DONE", got & 2 ? "done" : "FAILED",
+	    got & 4 ? "failed" : "DONE", got & 8 ? "done" : "NOT DONE",
+	    got & 16 ? "not done" : "DONE");
+	gate("deadcheck", got == want);
+	return (got == want ? 0 : 1);
+}
+
 int
 main(void)
 {
@@ -2531,6 +2607,11 @@ main(void)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	wg_env = nwg = env_int("SI_LEFT_WG", 8);
 	ncus = env_int("SI_LEFT_SIMDS", 4);
+	if (getenv("SI_LEFT_ONLY") != NULL &&
+	    strcmp(getenv("SI_LEFT_ONLY"), "deadcheck") == 0) {
+		K = &kinds[0];
+		return (dead_check());
+	}
 	if (nwg > 512 || (fd = open(dev, O_RDWR)) < 0) {
 		printf("SKIP: open %s: %s\n", dev, strerror(errno));
 		return (2);

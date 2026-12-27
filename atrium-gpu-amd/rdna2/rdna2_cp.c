@@ -32,6 +32,8 @@
 /* gfx_v10_0_ring_emit_fence's cache actions (nvd.h). */
 #define CP_FENCE		0x100		/* in the data page */
 #define CP_FENCE_SEQ		0x00001234
+#define CP_FENCE_A		0x104		/* VM A's own, in the fault run */
+#define CP_FENCE_A_SEQ		0x00001235
 
 /*
  * Stage 4's dispatch: one group of 64 wave32 threads, each storing
@@ -373,6 +375,24 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 			else
 				w += rdna2_pkt_ib(&ring[w], VMT_IB_VA,
 				    vmt[i].ib_dw, vmt[i].vm.vmid);
+			/*
+			 * VM B's fault holds back the fence after both, so VM
+			 * A gets its own before B's IB: it writes GL2 back,
+			 * where A's stores (NC pages) can still be when the
+			 * CPU checks them. No interrupt.
+			 */
+			if (vm_fault && i == 0) {
+				ring[w++] = PACKET3(PACKET3_RELEASE_MEM, 6);
+				ring[w++] = RELEASE_MEM_GCR |
+				    CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
+				ring[w++] = RELEASE_MEM_DATA32;
+				ring[w++] = (uint32_t)(CP_DATA_GART + CP_FENCE_A);
+				ring[w++] = (uint32_t)((CP_DATA_GART +
+				    CP_FENCE_A) >> 32);
+				ring[w++] = CP_FENCE_A_SEQ;
+				ring[w++] = 0;
+				ring[w++] = 0;
+			}
 		}
 	/*
 	 * Level 3: a fence, as gfx_v10_0_ring_emit_fence writes it, that also
@@ -518,8 +538,11 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 		    "stored %#x + id; VM B (VMID %u): %u stored %#x + id, %u "
 		    "untouched\n", vmt[0].vm.vmid, ga, CS_THREADS, vmt_base[0],
 		    vmt[1].vm.vmid, gb, vmt_base[1], ub);
-		ok = ok && ga == CS_THREADS && (vm_fault ? ub == CS_THREADS :
-		    gb == CS_THREADS);
+		if (vm_fault)
+			device_printf(sc->dev, "vm: VM A's own fence %#x (want "
+			    "%#x)\n", data[CP_FENCE_A / 4], CP_FENCE_A_SEQ);
+		ok = ok && ga == CS_THREADS && (vm_fault ? ub == CS_THREADS &&
+		    data[CP_FENCE_A / 4] == CP_FENCE_A_SEQ : gb == CS_THREADS);
 	}
 	mec_report(sc, "after submit");
 	device_printf(sc->dev, "mec: WRITE_DATA results: %#x %#x %#x (want "
@@ -585,7 +608,7 @@ int
 rdna2_hq_test(struct rdna2_softc *sc)
 {
 	struct rdna2_hq *qa = &hqt[0], *qb = &hqt[1];
-	uint32_t ib[4], sa, sb, st;
+	uint32_t ib[4], sa, sb, sb1, sb2, st;
 	uint64_t page;
 	u_int f0;
 	int ea, eb, err, t0, ms;
@@ -629,6 +652,12 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	device_printf(sc->dev, "hq: B reset alone: %d, in %d ms; its fence "
 	    "%s\n", err, ms, rdna2_hq_done(qb, sb) ? "retired" : "still owed");
 	ok = ok && err == 0 && rdna2_hq_done(qb, sb);
+	sb1 = sb;
+	device_printf(sc->dev, "hq: dead ranges: B's hung work %s (seq %u; "
+	    "fence %u before the wave kill, %u after)\n",
+	    rdna2_hq_dead(sc, qb, sb1) ? "reads failed" : "READS DONE", sb1,
+	    qb->rst_fence_pre, qb->rst_fence_post);
+	ok = ok && rdna2_hq_dead(sc, qb, sb1);
 
 	vmt_clear_out(0);
 	vmt_clear_out(1);
@@ -650,6 +679,61 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    st ? "FAULT" : "no fault");
 	ok = ok && eb == 0 && ea == 0 && vmt_good(0) == CS_THREADS &&
 	    vmt_good(1) == CS_THREADS && st == 0;
+
+	/*
+	 * A second hang and reset on B, with landed work between: the first
+	 * hang and the second read failed, and what landed between reads done.
+	 */
+	sb2 = sb;
+	rdna2_gmc_fault_clear(sc);
+	rdna2_pkt_ib(ib, VMT_FIB_VA, vmt[1].fib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb)) != 0)
+		return (err);
+	eb = rdna2_hq_wait(sc, qb, sb, 200);
+	(void)rdna2_ih_drain(sc, "hq fault 2");
+	err = rdna2_hq_reset(sc, qb);
+	rdna2_gmc_fault_clear(sc);
+	device_printf(sc->dev, "hq: dead ranges: the second hang seq %u; fence "
+	    "%u before the wave kill, %u after\n", sb, qb->rst_fence_pre,
+	    qb->rst_fence_post);
+	device_printf(sc->dev, "hq: dead ranges after a second reset: %d; the "
+	    "first hang %s, the work between %s, the second hang %s (%u "
+	    "range(s))\n", err,
+	    rdna2_hq_dead(sc, qb, sb1) ? "failed" : "DONE",
+	    rdna2_hq_dead(sc, qb, sb2) ? "FAILED" : "done",
+	    rdna2_hq_dead(sc, qb, sb) ? "failed" : "DONE", qb->ndead);
+	sc->dead_check =
+	    (rdna2_hq_dead(sc, qb, sb1) ? RDNA2_DEADCK_HANG1 : 0) |
+	    (rdna2_hq_dead(sc, qb, sb2) ? 0 : RDNA2_DEADCK_BETWEEN) |
+	    (rdna2_hq_dead(sc, qb, sb) ? RDNA2_DEADCK_HANG2 : 0);
+	ok = ok && eb == ETIMEDOUT && err == 0 && rdna2_hq_dead(sc, qb, sb1) &&
+	    !rdna2_hq_dead(sc, qb, sb2) && rdna2_hq_dead(sc, qb, sb);
+
+	/*
+	 * B stopped with a third hang on it, landed work before that: the stop
+	 * kills the waves, and what they were running must not read done.
+	 */
+	rdna2_pkt_ib(ib, VMT_IB_VA, vmt[1].ib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb2)) != 0)
+		return (err);
+	ea = rdna2_hq_wait(sc, qb, sb2, 1000);
+	rdna2_pkt_ib(ib, VMT_FIB_VA, vmt[1].fib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb)) != 0)
+		return (err);
+	eb = rdna2_hq_wait(sc, qb, sb, 200);
+	(void)rdna2_ih_drain(sc, "hq fault 3");
+	rdna2_hq_stop(sc, qb);
+	rdna2_gmc_fault_clear(sc);
+	device_printf(sc->dev, "hq: a stop with hung work: the work before it "
+	    "%s, the hang %s (seq %u, fence at the stop %u)\n",
+	    rdna2_hq_done(qb, sb2) ? "done" : "NOT DONE",
+	    rdna2_hq_done(qb, sb) ? "DONE" : "not done", sb,
+	    rdna2_hq_landed(qb));
+	sc->dead_check |= RDNA2_DEADCK_RAN |
+	    (rdna2_hq_done(qb, sb2) ? RDNA2_DEADCK_STOP_DONE : 0) |
+	    (rdna2_hq_done(qb, sb) ? 0 : RDNA2_DEADCK_STOP_HANG);
+	ok = ok && ea == 0 && eb == ETIMEDOUT && rdna2_hq_done(qb, sb2) &&
+	    !rdna2_hq_done(qb, sb);
 	return (ok ? 0 : EIO);
 }
 
