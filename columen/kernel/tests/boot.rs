@@ -582,8 +582,8 @@ impl Platform for Machine {
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         Some(control::Registers::msr(self, number))
     }
-    fn set_msr_if_taken(&mut self, number: u32, value: u64) -> bool {
-        control::Registers::set_msr(self, number, value);
+    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+        control::Registers::set_msr(self, which.number(), value);
         true
     }
     fn words(&self) -> Memory {
