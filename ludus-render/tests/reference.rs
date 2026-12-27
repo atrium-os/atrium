@@ -680,6 +680,27 @@ fn every_kind_of_surface_is_shown_as_a_check_draws_it() {
     }
 }
 
+/// A measurement names its longest frames and says which made pipelines.
+#[test]
+fn a_measurement_names_the_frame_its_pipelines_were_made_in() {
+    let _alone = common::alone();
+    let mut renderer = renderer();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    assert!(renderer.longest().is_none());
+    renderer.time_parts();
+    let (_, snapshot) = scenes().remove(1);
+    for _ in 0..5 {
+        renderer.render(&snapshot).unwrap();
+    }
+    let (frames, longest) = renderer.longest().unwrap();
+    assert_eq!((frames, longest.len()), (5, 3));
+    assert!(longest.windows(2).all(|two| two[0].micros >= two[1].micros), "{longest:?}");
+    // A device that masks targets apart makes more for a shown frame, and
+    // one that does not makes none; either way only in the first.
+    assert!(longest.iter().all(|one| one.made == 0 || one.frame == 1), "{longest:?}");
+    common::say(&format!("longest: {longest:?}"));
+}
+
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]
@@ -694,6 +715,10 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
     renderer.time_parts();
     let timed = [renderer.render(&snapshot).unwrap(), renderer.render(&snapshot).unwrap()];
     assert!(timed.iter().all(|frame| frame.shown == plain.shown));
+    // The first frame shown made its pipelines; these two made none.
+    let (frames, longest) = renderer.longest().unwrap();
+    assert_eq!((frames, longest.len()), (2, 2));
+    assert!(longest[0].micros >= longest[1].micros && longest.iter().all(|frame| frame.made == 0));
     let [shadow, scene, copy, read] = renderer.parts().unwrap();
     // The sun did not move, so the shadow map is not drawn again.
     assert!(shadow.0 <= 2, "{shadow:?}");
@@ -702,6 +727,7 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
     renderer.set_readback(Readback::Check);
     let check = renderer.render(&snapshot).unwrap();
     assert!(!check.colour.is_empty() && check.shown.is_empty());
+    assert_eq!(renderer.longest().unwrap().0, 3);
     assert_eq!(check.visibility.len(), check.colour.len());
 }
 

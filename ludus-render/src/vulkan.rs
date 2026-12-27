@@ -233,6 +233,8 @@ pub struct Vulkan {
     /// What a pass leaves for the host to read.
     readback: Readback,
     /// The scene pass's third target, and its copy for the host.
+    /// Pipelines made so far.
+    made: u64,
     shown: Image,
     /// Whether the device writes some of a pass's targets and not others
     /// (Vulkan's `independentBlend`).
@@ -359,6 +361,7 @@ impl Vulkan {
             visibility_out: Buffer::default(),
             readback: Readback::Check,
             shown: Image::default(),
+            made: 0,
             masks_apart: features.independent_blend == vk::TRUE,
             shown_out: Buffer::default(),
             show_pass: vk::RenderPass::null(),
@@ -1414,6 +1417,7 @@ impl Vulkan {
                 continue;
             }
             let made = self.graphics_pipeline(&pipeline.made_of.desc(), pipeline.layout, kept)?;
+            self.made += 1;
             if let Some(pipeline) = self.pipelines.get_mut(&id.0) {
                 pipeline.lean[at] = Some(made);
             }
@@ -2105,6 +2109,10 @@ impl Device for Vulkan {
         }
     }
 
+    fn pipelines_made(&self) -> u64 {
+        self.made
+    }
+
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId> {
         let constants = usize::try_from(desc.draw_constants).unwrap_or(usize::MAX);
         if (constants == 0 && !desc.show) || constants > MAX_DRAW_CONSTANTS || constants % 4 != 0 {
@@ -2166,6 +2174,7 @@ impl Device for Vulkan {
         let built = self.graphics_pipeline(desc, layout, Kept::All);
         match built {
             Ok(pipeline) => {
+                self.made += 1;
                 self.pipelines.insert(
                     id,
                     Pipeline {
