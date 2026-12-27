@@ -1052,8 +1052,31 @@ refused one made; a socket whose connect was refused could not connect again, wh
 Windows allows; and PR 177 had made a connect with no
 route wait instead of failing in the call.
 
-Not done yet: a real networked Windows app; TLS from a Windows program; IPv6 from a routed
-jail.
+Not done yet: HTTPS for programs that leave it to Windows (§10.17); IPv6 from a routed jail.
+
+### 10.17 A real networked Windows app: curl (as built 2026-12-27)
+
+`scripts/peregrinus-curl-vm-check.sh` runs an unmodified curl 8.24.0 for Windows
+(conda-forge's build, with its own libssh2, OpenSSL, zlib, libpsl and ICU) as signed,
+installed apps of the `windows-networked` class: one process, no memory limit, no files,
+no graphics. In the cloud amd64 guest, 11 of 11:
+
+- HTTP and SFTP downloads from servers outside the guest arrive byte for byte. For SFTP the
+  program checks the server's key and signs in with one of its own; with another key
+  expected it refuses before signing in.
+- The machine the app runs on stays out of reach, and with `network = "loopback"` the
+  download fails and the server sees no request. The filter refuses none of its calls.
+
+The engine lacked one call, `_wsopen_s` (Vaahana PR 179).
+
+Two things it showed:
+
+- **HTTPS does not work with this build.** It leaves TLS to Windows (Schannel), and the
+  engine answers that there are no credentials (`sspi.rs`). Programs that bring their own
+  TLS library are not affected by that. A Schannel in the engine is not designed yet.
+- An app starts in the root of its bundle, not in the program's folder (`/guest`), so a
+  relative file name on its command line is not found there. On Windows a shortcut usually
+  starts a program in its own folder.
 
 ## 11. If Columen replaces FreeBSD
 
