@@ -480,6 +480,11 @@ struct rdna2_hq {
 	struct {
 		uint32_t lo, hi;
 	}		dead[RDNA2_HQ_DEAD_N];
+	/*
+	 * The last rdna2_hq_reset's fence, read before the waves were killed
+	 * and again after (as the old code read it), for the self-test.
+	 */
+	uint32_t	rst_fence_pre, rst_fence_post;
 };
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,

@@ -772,13 +772,25 @@ rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int
 rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	uint32_t fence;
 	int err, err2;
 
 	if (!q->live)
 		return (ENXIO);
 	mtx_lock(&sc->hq_mtx);
+	/*
+	 * The dropped range starts after the fence as it stands before the
+	 * waves are killed: killing a hung wave can let the CP run on to its
+	 * end-of-pipe write, so a fence read after the kill can name work that
+	 * never finished. Work whose fence lands between this read and the kill
+	 * reads failed too (EIO for work that may have finished: the safe side,
+	 * never done for work that did not).
+	 */
+	fence = hq_wb(q)[WB_FENCE / 4];
+	q->rst_fence_pre = fence;
 	err = rdna2_rlc_safe_mode(sc, true);
 	sq_kill_vmid(sc, q->vmid);
+	q->rst_fence_post = hq_wb(q)[WB_FENCE / 4];
 	if (q->gfx) {
 		(void)rdna2_rlc_safe_mode(sc, false);
 		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
@@ -797,8 +809,6 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			 * What had not landed never runs: a dead range, so
 			 * other clients of a shared ring see EIO, not done.
 			 */
-			uint32_t fence = hq_wb(q)[WB_FENCE / 4];
-
 			if ((int32_t)(q->seq - fence) > 0)
 				rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 			hq_wb(q)[WB_FENCE / 4] = q->seq;
@@ -822,8 +832,6 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		 * the fence moves past it, so that work reads failed, never
 		 * done, whoever asks.
 		 */
-		uint32_t fence = hq_wb(q)[WB_FENCE / 4];
-
 		if ((int32_t)(q->seq - fence) > 0 &&
 		    (sc->inject & RDNA2_INJECT_DEAD_NONE) == 0)
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);

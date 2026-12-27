@@ -857,7 +857,12 @@ the fence says later. Each hardware queue keeps up to `RDNA2_HQ_DEAD_N` (4)
 dead ranges, one per reset that dropped work (`rdna2_hq_dead_add`): a GPU
 reset, a shared GFX ring reset, and a compute queue reset
 (`rdna2_hq_reset`, which moves the fence past the dropped work only after
-recording it). A range that touches the newest one joins it; otherwise it
+recording it). A compute queue reset takes the start of its range from the
+fence read before the hung waves are killed: killing them can let the CP
+reach the end-of-pipe write, so a fence read afterwards can name work that
+never finished (igpu-20261227T041943Z recorded no range at all). Work whose
+fence lands between that read and the kill reads failed too: EIO for work
+that may have finished, never done for work that did not. A range that touches the newest one joins it; otherwise it
 is a range of its own, so work that landed between two resets stays done.
 When the ranges run out, the two oldest merge, so the work between them
 reads failed (the safe side). A copy queue's single range is widened by a

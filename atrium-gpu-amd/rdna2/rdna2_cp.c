@@ -630,8 +630,10 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	    "%s\n", err, ms, rdna2_hq_done(qb, sb) ? "retired" : "still owed");
 	ok = ok && err == 0 && rdna2_hq_done(qb, sb);
 	sb1 = sb;
-	device_printf(sc->dev, "hq: dead ranges: B's hung work %s\n",
-	    rdna2_hq_dead(sc, qb, sb1) ? "reads failed" : "READS DONE");
+	device_printf(sc->dev, "hq: dead ranges: B's hung work %s (seq %u; "
+	    "fence %u before the wave kill, %u after)\n",
+	    rdna2_hq_dead(sc, qb, sb1) ? "reads failed" : "READS DONE", sb1,
+	    qb->rst_fence_pre, qb->rst_fence_post);
 	ok = ok && rdna2_hq_dead(sc, qb, sb1);
 
 	vmt_clear_out(0);
@@ -668,6 +670,9 @@ rdna2_hq_test(struct rdna2_softc *sc)
 	(void)rdna2_ih_drain(sc, "hq fault 2");
 	err = rdna2_hq_reset(sc, qb);
 	rdna2_gmc_fault_clear(sc);
+	device_printf(sc->dev, "hq: dead ranges: the second hang seq %u; fence "
+	    "%u before the wave kill, %u after\n", sb, qb->rst_fence_pre,
+	    qb->rst_fence_post);
 	device_printf(sc->dev, "hq: dead ranges after a second reset: %d; the "
 	    "first hang %s, the work between %s, the second hang %s (%u "
 	    "range(s))\n", err,
