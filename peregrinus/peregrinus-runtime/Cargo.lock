@@ -548,8 +548,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "vaahana-x86-user 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
  "vaahana-x86-user 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d)",
+ "vaahana-x86-user 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
 ]
 
 [[package]]
@@ -1051,17 +1051,6 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 [[package]]
 name = "vaahana-codegen-arm64"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
-dependencies = [
- "anyhow",
- "iced-x86",
- "tracing",
- "vaahana-core 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
-]
-
-[[package]]
-name = "vaahana-codegen-arm64"
-version = "0.1.0"
 source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
 dependencies = [
  "anyhow",
@@ -1071,11 +1060,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaahana-core"
+name = "vaahana-codegen-arm64"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
 dependencies = [
- "thiserror 2.0.21",
+ "anyhow",
+ "iced-x86",
+ "tracing",
+ "vaahana-core 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
 ]
 
 [[package]]
@@ -1087,42 +1079,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaahana-hvf"
+name = "vaahana-core"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "vaahana-hvf"
 version = "0.1.0"
 source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
+
+[[package]]
+name = "vaahana-hvf"
+version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
 
 [[package]]
 name = "vaahana-shim"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
 dependencies = [
  "anyhow",
  "tracing",
- "vaahana-core 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
+ "vaahana-core 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
 ]
 
 [[package]]
 name = "vaahana-tls"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
 dependencies = [
  "rustls",
-]
-
-[[package]]
-name = "vaahana-x86"
-version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
-dependencies = [
- "anyhow",
- "tracing",
- "vaahana-codegen-arm64 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
- "vaahana-hvf 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
 ]
 
 [[package]]
@@ -1137,24 +1126,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaahana-x86-user"
+name = "vaahana-x86"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b#21826cb996e69984b7e8614458566851c7fd642b"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
 dependencies = [
  "anyhow",
- "ash",
- "cc",
- "fontdue",
- "gif",
- "libc",
- "miniz_oxide",
- "object",
- "sha2",
- "vaahana-codegen-arm64 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
- "vaahana-shim",
- "vaahana-tls",
- "vaahana-x86 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=21826cb996e69984b7e8614458566851c7fd642b)",
- "zune-jpeg",
+ "tracing",
+ "vaahana-codegen-arm64 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
+ "vaahana-hvf 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
 ]
 
 [[package]]
@@ -1172,6 +1151,27 @@ dependencies = [
  "sha2",
  "vaahana-codegen-arm64 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d)",
  "vaahana-x86 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d)",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "vaahana-x86-user"
+version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95#96c6a8699f23e3fb9ed7ba38aa632cad59093a95"
+dependencies = [
+ "anyhow",
+ "ash",
+ "cc",
+ "fontdue",
+ "gif",
+ "libc",
+ "miniz_oxide",
+ "object",
+ "sha2",
+ "vaahana-codegen-arm64 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
+ "vaahana-shim",
+ "vaahana-tls",
+ "vaahana-x86 0.1.0 (git+https://github.com/girivs82/vaahana.git?rev=96c6a8699f23e3fb9ed7ba38aa632cad59093a95)",
  "zune-jpeg",
 ]
 

@@ -1215,6 +1215,9 @@ Two choices that differ from Windows:
   the TLS session, the record cutter, the roots under their caps (4 MiB, 2000 certificates) and
   the reading of a stapled answer. `rt/win/schannel.rs` puts Windows' calls over it. `trust.rs`:
   the chain and policy calls fail and write a failing status.
+- **The program can't choose the store**: the engine as a library always reads the machine's
+  file (`VAAHANA_CA_FILE` is for the `vaahana-x86` test program, taken before the guest runs).
+  At most 1024 contexts are open at once.
 - **TLS 1.3 needs `SCH_CREDENTIALS`**, as on Windows; the older `SCHANNEL_CRED` gets TLS 1.2.
 - **Trust store**: `portcullis-mounts`, `trust_store.rs`, for apps (their setup run too) and
   one-shot workers with `network = "full"`. The machine's file must be root's, writable by root
