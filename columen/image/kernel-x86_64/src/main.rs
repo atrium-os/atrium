@@ -442,8 +442,22 @@ fn claim_stop(serial: &mut Serial<Io>, core: Option<u32>) {
 
 /// The first line of a core that stops the machine, before it tells
 /// the others and says why: if it hangs in either, this much was
-/// said. It may fall into a line another core was writing.
+/// said.
+///
+/// The core takes the serial line's turn first and never gives it
+/// back, so that a core that is not yet told does not write into
+/// what this one says. It waits for the turn as long as a line does
+/// and no longer: a core that died with the turn holds nothing up,
+/// and the line then may fall into another.
 fn said_first(serial: &mut Serial<Io>, core: Option<u32>) {
+    if let Some(core) = core {
+        let mut looks = 0u32;
+        let _ = stopping().speak(core, || {
+            core::hint::spin_loop();
+            looks = looks.saturating_add(1);
+            looks < columen_hal::uart::TURN_LOOKS
+        });
+    }
     serial.text("\ncolumen: the machine is stopped by core ");
     match core {
         Some(core) => serial.decimal(u64::from(core)),
