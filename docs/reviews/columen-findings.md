@@ -5708,8 +5708,10 @@ Review of 2de36fe (no High). Asked for and built:
     core (Vaahana honours the write from its PR 174 on, made for
     this). Reviewed at 1cf9cc77 (2026-12-27): accepted; twice
     the bound is the least that does not stop a healthy machine.
-    **C-T-17 (Low, the reviewer's; built 2026-12-27, not
-    reviewed).** The stop above comes after the fact. A core
+    **C-T-17 (Low, the reviewer's; built 2026-12-27; reviewed at
+    51851340 and closed as Low with the hole named below; the
+    stop's turn at the serial line and the overflow of an
+    exception's own stack were accepted with it).** The stop above comes after the fact. A core
     whose counter steps *forward* fires its own deadlines early
     and runs what they wake, and nothing sees it until another
     core enters the kernel after it; on a machine whose other
@@ -5744,9 +5746,15 @@ Review of 2de36fe (no High). Asked for and built:
     the register, and a counter that drifts; for those the stop
     between cores is the backstop, after the fact. Not shown: an
     early expiry counted as none (the smoke images stop before
-    any summary; the stop's own line is the evidence), and the
-    second reading of the time within one interrupt's entry
-    (`interrupted`) is not preceded by a look at the register.
+    any summary; the stop's own line is the evidence). The
+    reviewer's two checks: a timer interrupt that arrives while a
+    program runs comes through `call::entered` like every entry
+    from a program (`Entry::Interrupt`), so the register is read
+    first; and the second reading of the time within an
+    interrupt's entry (`interrupted`) does reach
+    `Kernel::advance`, so it has the look in front of it too
+    (built after the review). Owed: what the read costs an entry
+    under KVM, measured with and without it.
     Under KVM (three runs at e66c3d2e, the box's Ryzen 9 9900X,
     which has the register, as its guests do): the machine
     stopped in all six boots of the two images, said by core 1

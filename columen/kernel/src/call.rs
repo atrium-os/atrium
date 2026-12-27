@@ -1164,6 +1164,11 @@ fn interrupted<M: Mem, H: Enters>(
     began: u64,
     vector: Option<u8>,
 ) -> Result<Went, Fault> {
+    // The kernel is told this time too, so the counter is asked
+    // again whether it is the one the core started with.
+    if !hw.counter_stands() {
+        return Ok(Went::Moved);
+    }
     let now = hw.time();
     k.advance(now);
     let counts = now.saturating_sub(began);
