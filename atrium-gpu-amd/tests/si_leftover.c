@@ -1139,7 +1139,7 @@ hang_close_other(void)
 {
 	const char *what = "hangclose: another account after a stuck graphics "
 	    "queue closed";
-	long r0 = dev_sysctl("gpu_resets"), took[2] = { -1, -1 };
+	long r0 = dev_sysctl("gpu_resets"), took[2] = { -1, -1 }, closed;
 	struct timespec t0;
 	struct cl a, b;
 	int fa, fb, i, r, rs[2] = { -1, -1 };
@@ -1152,7 +1152,9 @@ hang_close_other(void)
 		return;
 	}
 	usleep(300000);		/* it runs */
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	cl_close(&a);
+	closed = ms_since(&t0);
 	for (i = 0; i < 2; i++) {
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		do {
@@ -1174,6 +1176,9 @@ hang_close_other(void)
 	    rs[0] ? strerror(rs[0]) : "ok", took[0], HANG_OTHER_MS,
 	    rs[1] ? strerror(rs[1]) : "ok", took[1], r0,
 	    dev_sysctl("gpu_resets"));
+	printf("RESULT: hangother: A's close took %ld ms; B's first job had "
+	    "run %ld ms after it returned, %ld ms after it began\n", closed,
+	    took[0], closed + took[0]);
 	gate("hang-other", r);
 	close(fa);
 	close(fb);
