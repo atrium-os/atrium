@@ -629,7 +629,8 @@ bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 void	rdna2_clean_free(struct rdna2_softc *sc);
 int	rdna2_clean_prepare(struct rdna2_softc *sc);
 #define RDNA2_NO_UID	0xffffffffu
-/* Banned: the jail or the uid owed a GPU reset in the last minute. hq_mtx. */
+bool	rdna2_within(int at, u_int s);	/* at (ticks) in the last s seconds */
+/* Banned: the jail or the uid was charged in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 /* q's waves were killed (a hang, or its close) and no GPU reset is owed for

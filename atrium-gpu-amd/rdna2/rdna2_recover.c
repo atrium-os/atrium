@@ -45,11 +45,22 @@
 
 #define RDNA2_CHARGED_MAX	4	/* charged resets a minute, then minting pauses */
 
+/*
+ * Was `at` (ticks) in the last `s` seconds? Unsigned: a signed difference
+ * turns negative once ticks has moved on by 2^31 (25 days at 1000 Hz), and
+ * an old ban would read as live again.
+ */
+bool
+rdna2_within(int at, u_int s)
+{
+	return ((u_int)ticks - (u_int)at < s * (u_int)hz);
+}
+
 static bool
 ban_live(struct rdna2_softc *sc, u_int i)
 {
 	return (sc->banned[i].who != 0 &&
-	    ticks - sc->banned[i].at < RDNA2_BAN_S * hz);
+	    rdna2_within(sc->banned[i].at, RDNA2_BAN_S));
 }
 
 /* A jail as itself, a uid with bit 32 set: one ban list for both. */
@@ -83,7 +94,7 @@ bool
 rdna2_mint_paused(struct rdna2_softc *sc)
 {
 	return (sc->mint_paused_at != 0 &&
-	    ticks - sc->mint_paused_at < RDNA2_BAN_S * hz);
+	    rdna2_within(sc->mint_paused_at, RDNA2_BAN_S));
 }
 
 /*
@@ -121,7 +132,7 @@ recover_tick(struct rdna2_softc *sc)
 	sc->charged_ticks[0] = ticks != 0 ? ticks : 1;
 	for (i = 0; i < nitems(sc->charged_ticks); i++)
 		if (sc->charged_ticks[i] != 0 &&
-		    ticks - sc->charged_ticks[i] < RDNA2_BAN_S * hz)
+		    rdna2_within(sc->charged_ticks[i], RDNA2_BAN_S))
 			recent++;
 	/* >=: a charged event during a pause extends it. */
 	if (recent >= RDNA2_CHARGED_MAX || sc->culprits_more)
@@ -151,7 +162,7 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 void
 rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 {
-	const u_int n = nitems(sc->kills), window = RDNA2_BAN_S * hz;
+	const u_int n = nitems(sc->kills);
 	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
 	    q->blame;
 	u_int i, age, oldest = 0, pick = 0;
@@ -176,11 +187,11 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	if (sc->kills[pick].who != who) {
 		memset(&sc->kills[pick], 0, sizeof(sc->kills[pick]));
 		sc->kills[pick].who = who;
-	} else if ((u_int)(ticks - sc->kills[pick].at[0]) < window &&
+	} else if (rdna2_within(sc->kills[pick].at[0], RDNA2_BAN_S) &&
 	    q->made_at - sc->kills[pick].at[0] < 0)
 		return;
 	charge = sc->kills[pick].n == RDNA2_KILL_FREE &&
-	    (u_int)(ticks - sc->kills[pick].at[RDNA2_KILL_FREE - 1]) < window;
+	    rdna2_within(sc->kills[pick].at[RDNA2_KILL_FREE - 1], RDNA2_BAN_S);
 	for (i = RDNA2_KILL_FREE - 1; i > 0; i--)
 		sc->kills[pick].at[i] = sc->kills[pick].at[i - 1];
 	sc->kills[pick].at[0] = ticks;
@@ -368,7 +379,7 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	mtx_unlock(&sc->hq_mtx);
 	for (i = 0; !charged && !driver && i < nitems(sc->reset_ticks); i++)
 		if (sc->reset_ticks[i] != 0 &&
-		    ticks - sc->reset_ticks[i] < RECOVER_WINDOW_S * hz)
+		    rdna2_within(sc->reset_ticks[i], RECOVER_WINDOW_S))
 			recent++;
 	if (recent == nitems(sc->reset_ticks)) {
 		device_printf(sc->dev, "recover: %s, but %u resets in the last "

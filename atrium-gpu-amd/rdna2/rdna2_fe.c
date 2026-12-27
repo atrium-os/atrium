@@ -843,8 +843,9 @@ fe_clean_limited(struct rdna2_softc *sc)
 	u_int i;
 
 	for (i = 0; i < nitems(sc->clean_fault_ticks); i++)
-		if (sc->clean_fault_ticks[i] == 0 || ticks -
-		    sc->clean_fault_ticks[i] >= RDNA2_CLEAN_WINDOW_S * hz)
+		if (sc->clean_fault_ticks[i] == 0 ||
+		    !rdna2_within(sc->clean_fault_ticks[i],
+		    RDNA2_CLEAN_WINDOW_S))
 			return (false);
 	return (true);
 }
