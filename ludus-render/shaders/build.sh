@@ -10,6 +10,12 @@ for src in *.vert *.frag; do
     case $src in particle.* | show.*) continue ;; esac
     # The same stage for a batch: each instance placed by its row.
     "$glslang" --quiet -V --target-env vulkan1.0 -DROWS -o "${src%.*}.rows.${src##*.}.spv" "$src"
+    # The scene's fragment stage for a material with a finish, alone and
+    # for a batch.
+    case $src in scene.frag)
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -o scene.finish.frag.spv "$src"
+        "$glslang" --quiet -V --target-env vulkan1.0 -DFINISH -DROWS -o scene.finish.rows.frag.spv "$src" ;;
+    esac
     # The same vertex stage for a skinned mesh: each vertex moved by its joints.
     case $src in *.vert)
         "$glslang" --quiet -V --target-env vulkan1.0 -DSKIN -o "${src%.*}.skin.vert.spv" "$src" ;;

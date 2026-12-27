@@ -731,7 +731,7 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
 
 **Checks** (cloud amd64 guest, enforcing):
 
-- `scripts/peregrinus-spawn-vm-check.sh`, 18 of 18, with Vaahana's test programs
+- `scripts/peregrinus-spawn-vm-check.sh`, 20 of 20 (the last two checks are in §10.15), with Vaahana's test programs
   `winspawn.exe` and `winrawsys.exe`: before the person allows it the launch is refused
   and names "Start other programs from its own folder"; a person who is not root cannot
   skip that question with `--no-prompt`; a shared memory name made in one app's jail can
@@ -770,8 +770,13 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   read the same empty copy (`getenv` and `setenv` go through libc and are right). Fixed
   for the engine in Vaahana PR 170 (it asks the dynamic linker for the program's `environ`;
   the same PR hands the parent's command line to the library and reaps left children). The
-  link itself is not fixed: every Atrium `cdylib` has this, and the cure is a linker
-  wrapper that leaves the start file out of shared links.
+  link itself was fixed on 2026-12-27: `.cargo/config.toml` names
+  `scripts/cross-link/rust-lld` as the linker, a wrapper that runs the real rust-lld and
+  leaves the start file out of a `-shared` link, so a library's `environ` is the program's.
+  `scripts/cross-link-vm-check.sh` builds a probe library both ways and runs it in a guest
+  (through the plain linker the library sees no environment: that is the control). A
+  library built before that date, or with `-C linker=rust-lld` given by hand, still has
+  the fault.
 - **The memory limit is not a hard ceiling: an app is ended within about a second of
   passing it.** The kernel enforces `memoryuse` by looking
   about once a second and killing the process that is over. The hog reached 336 to 848 MiB
@@ -815,13 +820,13 @@ accelerators, the common file dialogs with the program's hook, settings in the r
 It runs as an installed app in the plain `windows` class: one process, no memory limit,
 no consent item beyond the launch.
 
-`scripts/peregrinus-akelpad-vm-check.sh`, 14 of 14 in the cloud amd64 guest, twice in a
-row: published in a signed catalog and installed by opifexd with the program unchanged;
+`scripts/peregrinus-akelpad-vm-check.sh`, 15 of 15 in the cloud amd64 guest (14 of 14
+before the Alt+F4 check below was added): published in a signed catalog and installed by opifexd with the program unchanged;
 its window and menu bar on frescod's screen; typed keys appear as text; Ctrl+S brings up
 the engine's Save dialog, a bare name typed there lands as `Documents/note.txt` in the
 app's own data with the typed text, and nowhere else; nothing is written into the
 installed program; File > Exit ends it with exit code 0; after a relaunch Ctrl+O and the
-file's Windows path show the text again; Esc (the editor's key for Exit) ends that run
+file's Windows path show the text again (through `C:\Users\user`, below); Esc (the editor's key for Exit) ends that run
 with 0; no call refused by the filter in either run. Pictures: project files
 `peregrinus/akelpad/`.
 
@@ -839,16 +844,48 @@ What it took:
   the dialog's Up button had the id Windows gives the places bar (0x4A0); AkelPad's hook
   stretches that control to the dialog's height, so the button covered Save and Cancel.
 
+Two follow-ups (Vaahana branch `claude/home-shown-as`, PR 172):
+
+- **The home is shown as `C:\Users\user`.** The Save dialog read
+  `C:\nonexistent\Documents`: the engine shows the jail's path behind `C:`, and an app's
+  home is `/nonexistent` (§10.13). The runtime now passes `VAAHANA_HOME_AS=/Users/user`
+  and the engine's one path mapping applies it both ways: a path under the home is handed
+  to the program under that name, and that name, in any letter case, leads back to the
+  home. The files do not move, the jail's home does not change, and no native app is
+  touched. The name is the same for every app and person, so it tells the program nothing
+  it did not know (it never saw the person's account name, and still does not). The real
+  path still works if a program has it stored. The name matches whole folder names only
+  (`C:\Users\userX` is another folder), a path too long to rewrite is refused and not cut,
+  and a real `/Users/user` in a jail would be hidden behind it (no bundle jail has one). A
+  program the app starts is a new launcher process and gets the same name. The check opens the saved file as
+  `c:\users\user\documents\note.txt` and the 7-Zip File Manager check passes unchanged
+  (19 of 19).
+- **A Windows program had an empty environment.** Found by the check above for a started
+  program: `USERPROFILE` came back empty. The engine's C code read `environ` directly, and
+  in `libperegrinus.so` that is the library's private copy that nothing sets (the cross-link
+  fault in §10.14), so `GetEnvironmentVariable`, `GetEnvironmentStrings` and the C runtime's
+  own table had nothing: no `USERPROFILE`, `APPDATA` or `TEMP` for any Windows program on
+  Atrium, started or not. Programs fell back to their own folder or to nothing. The engine
+  now asks the dynamic linker for the program's `environ` on every read. The spawn check
+  (20 checks) runs Vaahana's `winhomeas.exe` as a started program and expects its profile
+  folder to read `C:\Users\user` and its file to be in the app's own data. Now that the
+  environment is real, the check also lists the names in it and fails on any outside a
+  fixed list: the six portcullisd gives every app (`HOME`, `SHELL`, `USER`, `PATH`, `TERM`,
+  `ATRIUM_APP_DATA`) and the engine's 28 fixed Windows names. The engine's own `VAAHANA_*`
+  settings, the bridge's socket path among them, are not shown to the program. With the
+  variables present the 7-Zip File Manager's start varied more in the emulated guest (once
+  over the check's fixed 12 s), so that check now waits for the window, up to 60 s, and
+  prints the time.
+- **Alt+F4 closes the window.** With the keyboard in a control of the program's own (the
+  editor's text area) the engine's default window procedure asked that control to close,
+  and nothing happened. It now asks the top-level window. The check ends its third run
+  that way.
+
 Found and not changed:
 
-- **The person sees the home's name.** The Save dialog reads `C:\nonexistent\Documents`:
-  the engine shows the jail's path behind `C:`. The folder is right (§10.13); the name is
-  every app's home, and only a foreign app shows it to a person.
 - AkelPad names its own folder as the start of its Open dialog, so after a relaunch the
   person has to walk to Documents. That is the program's choice (it would remember the
   last folder if its settings said so), not the engine's.
-- Alt+F4 did not close the editor in one hand test (not traced: frescod's injector, the
-  bridge's key translation or the engine's system-key handling). Esc and the menu do.
 - frescod's headless picture can lag a second or two behind a burst of keys: the check
   waits 5 s before the picture of the typed text.
 

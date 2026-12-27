@@ -20,6 +20,7 @@
 #include "rdna2_fe.h"
 #include "rdna2_gc.h"
 
+#include <sys/priv.h>
 #include <sys/sysctl.h>
 
 /* SOC15 fixed offsets, needed before discovery (bytes in BAR5). */
@@ -325,6 +326,93 @@ copy_detect(struct rdna2_softc *sc)
 	    copy == -1 ? "" : ", set by hw.atrium_rdna2.copy");
 }
 
+/*
+ * sysctl aperture_canary (root): write v, every word of the aperture
+ * probe's two carve-out pages is v (0: zeros again); canary_mc0/1 name
+ * them and ap_lo/ap_hi read the GC hub's system aperture back.
+ */
+static int
+aperture_canary_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if (!sc->gmc_on)
+		return (ENXIO);
+	rdna2_gmc_aperture(sc, &sc->ap_lo, &sc->ap_hi);
+	return (rdna2_gmc_canary(sc, v, sc->canary_mc));
+}
+
+/*
+ * sysctl dummy_plant (root, and only with inject RDNA2_INJECT_DUMMY_PLANT
+ * set at attach, else EPERM): write v (non-zero) to the first and last word
+ * of the hubs' fault-default page, as a faulting write would: the positive
+ * control of the check at every handover (clean_dummy_check), which must
+ * count it in dummy_dirty, log it and zero the page.
+ */
+static int
+dummy_plant_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	volatile uint32_t *d;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((sc->inject & RDNA2_INJECT_DUMMY_PLANT) == 0)
+		return (EPERM);
+	if (v == 0)
+		return (EINVAL);
+	if ((d = sc->dummy) == NULL)
+		return (ENXIO);
+	d[0] = v;
+	d[PAGE_SIZE / 4 - 1] = v;
+	wmb();
+	device_printf(sc->dev, "dummy page: %#x planted (sysctl dummy_plant)\n",
+	    v);
+	return (0);
+}
+
+/*
+ * sysctl ctx_end_bad: the live client VMIDs whose context end on either
+ * hub (GC, or MMHUB, which copy queues go through) is not the one they
+ * were made with (after a reset, too); a negative
+ * when none is live, so "0" always means some were checked.
+ */
+static int
+ctx_end_bad_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int bad = 0, live = 0;
+	u_int v;
+
+	sx_xlock(&sc->vm_sx);
+	for (v = 1; v < 16; v++) {
+		if ((sc->vmids_used & (1u << v)) == 0)
+			continue;
+		live++;
+		uint64_t eg = rdna2_hub_ctx_end(sc, true, v);
+		uint64_t em = rdna2_hub_ctx_end(sc, false, v);
+
+		if (eg != sc->vmid_last[v] || em != sc->vmid_last[v]) {
+			device_printf(sc->dev, "vm: VMID %u ends at %#jx (GC), "
+			    "%#jx (MMHUB), made with %#jx\n", v, (uintmax_t)eg,
+			    (uintmax_t)em, (uintmax_t)sc->vmid_last[v]);
+			bad++;
+		}
+	}
+	sx_xunlock(&sc->vm_sx);
+	if (live == 0)
+		bad = -1;
+	return (sysctl_handle_int(oidp, &bad, 0, req));
+}
+
 /* sysctl dev.atrium_gpu_amd_rdna2.N.power_sample: write 1, one sample. */
 static int
 power_sample_sysctl(SYSCTL_HANDLER_ARGS)
@@ -358,6 +446,24 @@ gl2_selftest_sysctl(SYSCTL_HANDLER_ARGS)
 	return (rdna2_gl2_selftest(sc));
 }
 #endif
+
+/*
+ * A device-wide counter only root on the host may read: one app could
+ * otherwise watch another's faults, charges or handovers through it
+ * (a plain CTLFLAG_RD sysctl is readable by every user and in every
+ * jail). priv_check(PRIV_DRIVER) refuses jailed root too.
+ */
+static int
+priv_uint_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	v = *(volatile u_int *)arg1;
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
 
 static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
@@ -556,6 +662,42 @@ rdna2_attach(device_t dev)
 	    power_sample_sysctl, "I", "write 1: one SMU metrics sample");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dummy_plant", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc,
+	    0, dummy_plant_sysctl, "IU",
+	    "write a word to the fault-default page (the handover check's "
+	    "positive control)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "aperture_canary", CTLTYPE_UINT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc,
+	    0, aperture_canary_sysctl, "IU",
+	    "write v: the aperture probe's two carve-out pages are v (0: zero)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "canary_mc0", CTLFLAG_RD, &sc->canary_mc[0], 0,
+	    "MC address of the system aperture's default page (a canary)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "canary_mc1", CTLFLAG_RD, &sc->canary_mc[1], 0,
+	    "MC address of the page after it (a canary)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ap_lo", CTLFLAG_RD, &sc->ap_lo, 0,
+	    "the GC hub's system aperture, low MC byte (read back)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ap_hi", CTLFLAG_RD, &sc->ap_hi, 0,
+	    "the GC hub's system aperture, high MC byte (read back)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ctx_end_bad", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    ctx_end_bad_sysctl, "I",
+	    "live client VMIDs whose context end is not as made (-1: none live)");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "fb_mc", CTLFLAG_RD, &sc->fb_mc, 0,
+	    "MC address of carve-out byte 0");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
 #ifdef RDNA2_SELFTEST
@@ -611,6 +753,14 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_ms_max", CTLFLAG_RD, &sc->clean_ms_max, 0,
 	    "the slowest clean that landed, in ms (it is given CLEAN_MS)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ih_faults", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->ih_faults, 0,
+	    priv_uint_sysctl, "IU", "UTCL2 page-fault entries the IH has seen");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dummy_dirty", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->dummy_dirty, 0,
+	    priv_uint_sysctl, "IU", "handovers that found the fault-default page written (zeroed)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "excl_n", CTLFLAG_RD, &sc->excl_n, 0,
@@ -634,6 +784,19 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "copy_charges", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charges, 0,
+	    priv_uint_sysctl, "IU", "copy-engine resets charged to an app");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "copy_charge_uid", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_charge_uid, 0,
+	    priv_uint_sysctl, "IU", "the uid the last of them was charged to");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "copy_uncharged", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->copy_uncharged, 0,
+	    priv_uint_sysctl, "IU", "copy-engine resets at a close, charged to nobody (cap reached "
+	    "while the engine moved)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "cleans", CTLFLAG_RD, &sc->cleans, 0,

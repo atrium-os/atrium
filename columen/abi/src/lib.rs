@@ -1371,6 +1371,15 @@ pub const NO_WAIT: u64 = 0;
 /// for is there.
 pub const FOREVER: u64 = u64::MAX;
 
+/// How close the processors' time counters are to each other, as a
+/// part of a second: within a 65536th, 15 µs. A deadline is a count
+/// of the time counter and each core's timer is set against that
+/// core's own, so a wait may end this much before its count on the
+/// counter of the core that asked, or after; a processor whose
+/// counter the kernel finds farther from the boot processor's does
+/// not run ([`boot::left::UNLIKE`]).
+pub const COUNTER_STEP_PART: u64 = 1 << 16;
+
 /// Which register carries what on x86-64 (spec §5.2). The kernel is
 /// entered by `SYSCALL`, which overwrites two registers with the
 /// return address and the flags before the kernel sees anything: those

@@ -1,0 +1,35 @@
+#version 450
+// Switches where some arms leave and the others meet again.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { uint a[64]; } ina;
+layout(std430, set = 0, binding = 1) buffer O { uint o[128]; } outo;
+
+// In a loop: two arms leave to the same place (inlined, both branch to the
+// code after the call), two meet after the switch.
+uint k(uint id) {
+    uint s = 0u;
+    for (uint i = 0u; i < 6u; ++i) {
+        switch (ina.a[(id + i) % 64u] % 7u) {
+        case 0u: return s * 7u + i;
+        case 1u: return s * 11u + i + 500u;
+        case 2u: s += 3u; break;
+        default: s += 5u; break;
+        }
+        s += i;
+    }
+    return s + 2000u;
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint w = 1u;
+    outo.o[id * 2u] = k(id);
+    // Outside a loop: two arms return from main, two meet after the switch.
+    switch (ina.a[id] % 4u) {
+    case 0u: outo.o[id * 2u + 1u] = 9u; return;
+    case 1u: outo.o[id * 2u + 1u] = 8u; return;
+    case 2u: w += 3u; break;
+    default: w += 5u; break;
+    }
+    outo.o[id * 2u + 1u] = w * 10u + id;
+}

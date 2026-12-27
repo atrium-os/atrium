@@ -16,6 +16,6 @@ LLVM="${LLVM:-19}"
 OUT="${1:-$ROOT/atrium-gpu-amd/out/si-client-test}"
 mkdir -p "$(dirname "$OUT")"
 "${CC:-/usr/bin/clang-$LLVM}" --target=x86_64-unknown-freebsd16.0 --sysroot="$SYSROOT" \
-    -fuse-ld=lld -static -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fuse-ld=lld -static -pthread -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -I"$ROOT/atrium-gpu-amd" -o "$OUT" "$ROOT/atrium-gpu-amd/tests/si_client_test.c"
 echo "$OUT: $(sha256sum "$OUT" | cut -d' ' -f1)"

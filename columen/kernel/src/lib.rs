@@ -121,6 +121,11 @@ pub trait Platform: Extended {
     fn waived(&self) -> &'static [features::Feature] {
         &[]
     }
+    /// From now on this core reads its time counter by `RDTSCP`
+    /// and not between two `LFENCE`s: on it `LFENCE` does not
+    /// order ([`Fence::Other`]). Every core finds that out for
+    /// itself.
+    fn order_otherwise(&mut self) {}
     /// Whether the boot sets one page aside for the image's own
     /// tests. Never in the kernel proper.
     fn spare(&self) -> bool {
@@ -161,12 +166,122 @@ pub const TIMER_LOOKS: u32 = 1 << 21;
 /// counts down is measured against it: the wait has an end on a
 /// counter that stands still too.
 pub const ONCE_LOOKS: u32 = 1 << 28;
+/// How many readings of that timer are made to find how short one
+/// can be, and how many at most to get one that short.
+pub const ONCE_TRIES: u32 = 16;
 /// Within one part in how many three measurements of that timer
 /// must agree.
 pub const ONCE_AGREE: u64 = 1024;
 /// How often three measurements are made at most before the boot
 /// gives up: one that was interrupted by a hypervisor is made again.
 pub const ONCE_ROUNDS: u32 = 4;
+/// The longest one measurement of that timer waits, as a part of a
+/// second: a tenth. A machine whose readings are so slow that the
+/// wait would be longer is measured over this much, and its
+/// measurements agree or the boot says they do not; a boot is not
+/// made seconds longer, silently, by a host that is slow (review
+/// finding C-T-13). In a tenth of a second a timer of fewer than
+/// forty thousand million counts a second does not run down.
+pub const ONCE_MOST: u64 = 10;
+
+/// How this processor keeps a reading of its time counter in its
+/// place among the instructions around it ([`fence`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fence {
+    /// `LFENCE` orders on this processor by its architecture: an
+    /// Intel processor, whose maker says so.
+    Always,
+    /// The processor says that its `LFENCE` always orders.
+    Says,
+    /// It did not say so; the register that makes it order was
+    /// written, and holds.
+    Set,
+    /// Nothing says that it orders and nothing was made to: the
+    /// register did not hold, or it is not written here (under a
+    /// hypervisor, which may refuse it with a fault; on a processor
+    /// too old to have it; on one of a maker the kernel does not
+    /// know). The counter is read by `RDTSCP`, which waits for what
+    /// came before it whoever made the processor, and the kernel's
+    /// other uses of `LFENCE` rest on nothing that was checked.
+    Other,
+}
+
+/// The register of an AMD processor that has the bit which makes
+/// `LFENCE` wait for the instructions before it, and the bit.
+pub const DE_CFG: u32 = 0xc001_1029;
+/// See [`DE_CFG`].
+pub const DE_CFG_LFENCE: u64 = 1 << 1;
+
+/// Find out whether `LFENCE` orders on this processor, and make it
+/// where it does not yet (review finding C-T-15): the kernel reads
+/// its time counter between two of them. On an AMD or Hygon
+/// processor `LFENCE` orders only where CPUID 0x8000_0021 says it
+/// always does or bit 1 of [`DE_CFG`] is set; the register is
+/// written only on such a processor that does not say so, has the
+/// register (family 10h on) and runs under no hypervisor, and is
+/// read back. A hypervisor may answer the write with a fault, and
+/// the kernel has no access to a register that survives one: there
+/// the counter is read the other way. So it is on a processor of
+/// any maker but Intel, AMD and Hygon: only Intel says that
+/// `LFENCE` always orders. `read` and `write` are that register's.
+/// Every processor does this for itself.
+pub fn fence(
+    cpuid: impl Fn(u32, u32) -> [u32; 4],
+    read: impl Fn() -> u64,
+    mut write: impl FnMut(u64),
+) -> Fence {
+    let [_, b, c, d] = cpuid(0, 0);
+    let named = |name: &[u8; 12]| {
+        let word = |at: usize| {
+            name.get(at..at.saturating_add(4))
+                .and_then(|four| <[u8; 4]>::try_from(four).ok())
+                .map(u32::from_le_bytes)
+        };
+        (word(0), word(4), word(8)) == (Some(b), Some(d), Some(c))
+    };
+    if named(b"GenuineIntel") {
+        return Fence::Always;
+    }
+    if !named(b"AuthenticAMD") && !named(b"HygonGenuine") {
+        return Fence::Other;
+    }
+    let [highest, ..] = cpuid(0x8000_0000, 0);
+    if highest >= 0x8000_0021
+        && cpuid(0x8000_0021, 0)
+            .first()
+            .is_some_and(|a| a & 1 << 2 != 0)
+    {
+        return Fence::Says;
+    }
+    let [family, _, hosted, _] = cpuid(1, 0);
+    // The register is there from family 10h on: the base family is
+    // all ones and the extended one is not nought.
+    let has_register = family >> 8 & 0xf == 0xf && family >> 20 & 0xff != 0;
+    if hosted & 1 << 31 != 0 || !has_register {
+        return Fence::Other;
+    }
+    write(read() | DE_CFG_LFENCE);
+    if read() & DE_CFG_LFENCE != 0 {
+        Fence::Set
+    } else {
+        Fence::Other
+    }
+}
+
+/// [`fence`] on a platform, which is told where the counter must be
+/// read another way ([`Platform::order_otherwise`]).
+pub fn fenced<P: Platform>(p: &mut P) -> Fence {
+    let cell = core::cell::RefCell::new(&mut *p);
+    let how = fence(
+        |leaf, subleaf| cell.borrow().cpuid(leaf, subleaf),
+        || cell.borrow().msr(DE_CFG),
+        |value| cell.borrow_mut().set_msr(DE_CFG, value),
+    );
+    if how == Fence::Other {
+        p.order_otherwise();
+    }
+    how
+}
 
 /// Set the core's timer to interrupt at the kernel's vector, with no
 /// count yet: by a count of the time counter, or `once`, by a count
@@ -186,30 +301,70 @@ pub fn timer_on<P: Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused>
     Ok(())
 }
 
+/// One reading of a timer that counts down, between two readings of
+/// the time counter: the counter before, the counter after, and the
+/// timer's count.
+fn once_look<P: Platform>(p: &mut P) -> (u64, u64, u32) {
+    let before = p.time();
+    let count = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
+    (before, p.time(), count)
+}
+
+/// A reading that took no longer than `tight` counts of the time
+/// counter, the first of [`ONCE_TRIES`] at most: one that a
+/// hypervisor, or an emulator's own work, came into the middle of
+/// says little of when the timer had that count.
+fn once_tight<P: Platform>(p: &mut P, tight: u64) -> Option<(u64, u64, u32)> {
+    (0..ONCE_TRIES)
+        .map(|_| once_look(p))
+        .find(|(before, after, _)| after.wrapping_sub(*before) <= tight)
+}
+
 /// One measurement of a timer that counts down against a time
-/// counter that makes `hz` counts a second, over a hundredth of a
-/// second, with the timer masked ([`apic::once_rate`]). The timer's
-/// count is read after the counter's last reading, so that the rate
-/// comes out higher, never lower: a timer set by it is late, never
-/// early. `None` for a timer that ran down or did not count.
+/// counter that makes `hz` counts a second, with the timer masked
+/// ([`apic::once_rate`]). The timer is read at each end between two
+/// readings of the counter, and only readings as short as twice the
+/// shortest of [`ONCE_TRIES`] count. The counts the timer made
+/// between its two readings are set against the least the counter
+/// can have made between them (from after the first to before the
+/// second), so that the rate comes out higher, never lower: a timer
+/// set by it is late, never early. It is too high by no more than
+/// the two readings took of the whole, and the whole is a hundredth
+/// of a second or, on a machine whose readings are slow, as long as
+/// makes that a quarter of what two measurements may differ by
+/// ([`ONCE_AGREE`]): on an emulated machine a reading took up to a
+/// five-hundredth of the old fixed window, and processors were left
+/// out for it (review finding C-F-4). The whole is never longer than
+/// one part in [`ONCE_MOST`] of a second. `None` for a timer that
+/// ran down or did not count, or where no reading was short.
 fn once_measure<P: Platform>(p: &mut P, hz: u64) -> Option<u64> {
-    let span = (hz / 100).max(1);
     p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
-    let from = p.time();
-    let mut counted = 0;
-    for _ in 0..ONCE_LOOKS {
-        counted = p.time().wrapping_sub(from);
-        if counted >= span {
-            break;
+    let shortest = (0..ONCE_TRIES)
+        .map(|_| once_look(p))
+        .map(|(before, after, _)| after.wrapping_sub(before))
+        .min()?;
+    let tight = shortest.saturating_mul(2).max(1);
+    let span = (hz / 100)
+        .max(tight.saturating_mul(ONCE_AGREE).saturating_mul(8))
+        .min(hz / ONCE_MOST)
+        .max(1);
+    let first = once_tight(p, tight);
+    let mut last = None;
+    if let Some((_, from, _)) = first {
+        for _ in 0..ONCE_LOOKS {
+            if p.time().wrapping_sub(from) >= span {
+                last = once_tight(p, tight);
+                break;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
     }
-    let left = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
     p.set_msr(apic::msr::INITIAL, 0);
-    if left == 0 || counted < span {
+    let ((_, from, high), (to, _, low)) = (first?, last?);
+    if low == 0 {
         return None;
     }
-    apic::once_rate(u32::MAX.wrapping_sub(left), counted).map(core::num::NonZeroU64::get)
+    apic::once_rate(high.wrapping_sub(low), to.wrapping_sub(from)).map(core::num::NonZeroU64::get)
 }
 
 /// Whether two rates are within one part in [`ONCE_AGREE`].
@@ -255,7 +410,9 @@ pub fn once_measured<P: Platform>(
 /// Whether this processor's timer counts down at the rate the boot
 /// processor measured: one measurement, again where it does not
 /// agree, [`ONCE_ROUNDS`] times at most. The timers of one machine
-/// count from one clock; this is what says so of this machine.
+/// count from one clock; this is what says so of this machine. Where
+/// none agrees, the answer is the last rate measured (0 for a
+/// measurement that said nothing), for the boot to say.
 ///
 /// # Errors
 /// What the controller did not take.
@@ -263,14 +420,16 @@ pub fn once_alike<P: Platform>(
     p: &mut P,
     hz: u64,
     rate: core::num::NonZeroU64,
-) -> Result<bool, apic::Refused> {
+) -> Result<Result<(), u64>, apic::Refused> {
     apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, true)?;
+    let mut last = 0;
     for _ in 0..ONCE_ROUNDS {
-        if once_measure(p, hz).is_some_and(|own| once_agree(own, rate.get())) {
-            return Ok(true);
+        last = once_measure(p, hz).unwrap_or(0);
+        if last != 0 && once_agree(last, rate.get()) {
+            return Ok(Ok(()));
         }
     }
-    Ok(false)
+    Ok(Err(last))
 }
 
 /// How many slots the root task's first CNode has, as a power of two.
@@ -396,6 +555,11 @@ pub fn jumped<W: Words, C: columen_hal::x86_64::Cpu>(
     hw: &mut columen_hal::x86_64::Machine<C>,
     last: u64,
 ) -> Result<u64, columen_core::Stop> {
+    // The counter began again, and what is added to it with it: the
+    // core watches the register from what it holds now.
+    if hw.counter_watched() {
+        hw.watch_counter();
+    }
     let (had, has) = (booted.kernel.now().max(last), hw.time());
     booted.kernel.advance(had);
     if has >= had {
@@ -638,6 +802,13 @@ pub fn boot<P: Platform>(
         .iter()
         .any(|f| f == features::Feature::TscDeadline);
     let missing = all_missing.without(p.waived()).without(&features::UNASKED);
+    let fences = match fenced(p) {
+        Fence::Always => "between two fences, which order on this processor as on all of its maker's",
+        Fence::Says => "between two fences, which the processor says always order",
+        Fence::Set => "between two fences, which were set to order: the processor did not say they do",
+        Fence::Other => "by the instruction that waits for what came before it: nothing says that this processor's fences order and they were not set to, and the kernel's other fences rest on nothing checked",
+    };
+    say!("columen: the time counter is read {fences}");
     let barrier = !all_missing.iter().any(|f| f == features::Feature::Barrier);
     for f in all_missing.iter().filter(|f| p.waived().contains(f)) {
         say!(

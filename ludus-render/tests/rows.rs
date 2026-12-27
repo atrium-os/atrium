@@ -118,6 +118,7 @@ impl Rig {
                     skin: None,
                     blend: None,
                     own: false,
+                    finish: false,
                     show: false,
                 })
                 .unwrap()

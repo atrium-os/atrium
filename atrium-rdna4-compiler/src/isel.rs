@@ -1324,20 +1324,54 @@ impl<'a> Isel<'a> {
         Ok(())
     }
 
-    /// Buffer address: (vaddr, immediate offset).
+    /// The immediate offset range of global (and scratch) accesses:
+    /// 24-bit signed on GFX12, 12-bit signed on GFX10.3.
+    fn global_ioff_fits(&self, k: i32) -> bool {
+        if self.gfx10 {
+            (-2048..=2047).contains(&k)
+        } else {
+            (-(1 << 23)..(1 << 23)).contains(&k)
+        }
+    }
+
+    /// Buffer address: (vaddr, immediate offset). An offset past the
+    /// target's immediate range is added in a VGPR instead.
     fn address(&mut self, off: ValueId) -> Result<(O, i32), Error> {
+        let fits = |me: &Self, k: i32| me.global_ioff_fits(k);
+        self.address_within(off, fits)
+    }
+
+    /// [`Self::address`] with the immediate range `fits` decides.
+    fn address_within(&mut self, off: ValueId, fits: impl Fn(&Self, i32) -> bool) -> Result<(O, i32), Error> {
         if let Some(k) = self.consts.get(&off).copied() {
             if (k as i32) < (1 << 23) && (k as i32) >= -(1 << 23) {
                 let z = self.vreg(Class::V, 1);
-                self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(0)], 0);
-                return Ok((O::R(z, 0), k as i32));
+                if fits(self, k as i32) {
+                    self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(0)], 0);
+                    return Ok((O::R(z, 0), k as i32));
+                }
+                self.valu("V_MOV_B32", O::R(z, 0), vec![O::Imm(k)], 0);
+                return Ok((O::R(z, 0), 0));
             }
         }
         if let Some(Op::Bin(BinOp::IAdd, a, b)) = self.def_of(off) {
             for (x, y) in [(a, b), (b, a)] {
                 if let (Some(k), false) = (self.consts.get(&y).copied(), self.consts.contains_key(&x)) {
                     if (k as i32).abs() < (1 << 23) {
-                        return Ok((self.in_vgpr(x)?, k as i32));
+                        let vx = self.in_vgpr(x)?;
+                        if fits(self, k as i32) {
+                            return Ok((vx, k as i32));
+                        }
+                        // `off` may be address-only (never materialised).
+                        // A 32-bit add is exact here: `vx` is the 32-bit
+                        // offset into a binding whose 64-bit base is SADDR
+                        // (PhysicalGlobal addresses never come through
+                        // address()), so it wraps as GIR's own 32-bit offset
+                        // arithmetic does; only offset + k >= 4 GiB, past
+                        // any binding, differs from the immediate form.
+                        let t = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", t, vec![vx, O::Imm(k)], 0);
+                        return Ok((t, 0));
                     }
                 }
             }
@@ -1347,7 +1381,7 @@ impl<'a> Isel<'a> {
 
     /// LDS address: (address VGPR, 16-bit immediate offset).
     fn ds_address(&mut self, off: ValueId) -> Result<(O, u16), Error> {
-        let (a, k) = self.address(off)?;
+        let (a, k) = self.address_within(off, |_, k| (0..1 << 16).contains(&k))?;
         if (0..1 << 16).contains(&k) {
             return Ok((a, k as u16));
         }
@@ -4872,15 +4906,15 @@ impl<'a> Isel<'a> {
     ) -> Result<(), Error> {
         let word1 = O::R(rsrc_vr, 1);
         let word2 = O::R(rsrc_vr, 2);
-        // GFX12 SQ_IMG_RSRC:
-        // - WORD1[29:25] = BASE_LEVEL
+        // SQ_IMG_RSRC (GFX12 and GFX10.3 alike):
         // - WIDTH-1 = WORD1[31:30] | (WORD2[13:0] << 2)
         // - HEIGHT-1 = WORD2[29:14]
         // - WORD3[31:28] = TYPE (10 = 3D, 13 = 2D_ARRAY)
-        // - WORD4[13:0] = DEPTH-1 (depth for 3D, array_layers for 2DArray)
+        // BASE_LEVEL and DEPTH-1 sit where `rsrc_fields` says for the target.
+        let f = rsrc_fields(self.gfx10);
         let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
         let (base_level, w_lo, w_hi, w_m1, w_base) = (s(self), s(self), s(self), s(self), s(self));
-        self.salu("S_BFE_U32", base_level, vec![word1, O::Imm(0x5_0019)]);
+        self.salu("S_BFE_U32", base_level, vec![O::R(rsrc_vr, f.base_level.0), O::Imm(f.base_level.1)]);
         self.salu("S_BFE_U32", w_lo, vec![word1, O::Imm(0x2_001e)]);
         self.salu("S_BFE_U32", w_hi, vec![word2, O::Imm(0xe_0000)]);
         self.salu("S_LSHL_B32", w_hi, vec![w_hi, O::Imm(2)]);
@@ -4911,7 +4945,7 @@ impl<'a> Isel<'a> {
                 let word4 = O::R(rsrc_vr, 4);
                 let (depth_m1, depth_base, rsrc_type, tmp, is_3d_mask) =
                     (s(self), s(self), s(self), s(self), s(self));
-                self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
+                self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(f.depth_m1.1)]);
                 self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
                 self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
                 self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
@@ -4938,7 +4972,7 @@ impl<'a> Isel<'a> {
                 let word4 = O::R(rsrc_vr, 4);
                 let (depth_m1, depth_base, rsrc_type, d_sh, d_clamped, tmp, d_out) =
                     (s(self), s(self), s(self), s(self), s(self), s(self), s(self));
-                self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
+                self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(f.depth_m1.1)]);
                 self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
                 self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
                 self.salu("S_LSHR_B32", d_sh, vec![depth_base, base_level]);
@@ -4955,15 +4989,13 @@ impl<'a> Isel<'a> {
     }
 
     fn emit_image_query_levels(&mut self, rsrc_vr: VR, dst: VR) {
-        let word1 = O::R(rsrc_vr, 1);
-        let word3 = O::R(rsrc_vr, 3);
+        let f = rsrc_fields(self.gfx10);
         let base_level = O::R(self.vreg(Class::S, 1), 0);
         let last_level = O::R(self.vreg(Class::S, 1), 0);
         let diff = O::R(self.vreg(Class::S, 1), 0);
         let levels = O::R(self.vreg(Class::S, 1), 0);
-        // GFX12 SQ_IMG_RSRC: WORD1[29:25] = BASE_LEVEL, WORD3[19:15] = LAST_LEVEL.
-        self.salu("S_BFE_U32", base_level, vec![word1, O::Imm(0x5_0019)]);
-        self.salu("S_BFE_U32", last_level, vec![word3, O::Imm(0x5_000f)]);
+        self.salu("S_BFE_U32", base_level, vec![O::R(rsrc_vr, f.base_level.0), O::Imm(f.base_level.1)]);
+        self.salu("S_BFE_U32", last_level, vec![O::R(rsrc_vr, f.last_level.0), O::Imm(f.last_level.1)]);
         self.salu("S_SUB_CO_U32", diff, vec![last_level, base_level]);
         self.salu("S_ADD_CO_U32", levels, vec![diff, O::Imm(1)]);
         self.valu("V_MOV_B32", O::R(dst, 0), vec![levels], 0);
@@ -8112,7 +8144,7 @@ impl<'a> Isel<'a> {
             return (vaddr, base_ioff);
         }
         if let Some(sum) = base_ioff.checked_add(delta) {
-            if sum >= -(1 << 23) && sum < (1 << 23) {
+            if self.global_ioff_fits(sum) {
                 return (vaddr, sum);
             }
         }
@@ -9111,5 +9143,26 @@ mod tests {
         assert!(rv_dis.contains("S_LOAD_B32"), "expected S_LOAD_B32 vertex size load in:\n{rv_dis}");
         assert!(rv_dis.contains("S_AND_SAVEEXEC_B32"), "expected S_AND_SAVEEXEC_B32 in:\n{rv_dis}");
         assert!(rv_dis.contains("GLOBAL_LOAD_B64"), "expected GLOBAL_LOAD_B64 in:\n{rv_dis}");
+    }
+}
+
+/// Where the image-query fields sit in an `SQ_IMG_RSRC` descriptor: each is
+/// (dword, `S_BFE_U32` selector: width << 16 | offset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RsrcFields {
+    pub base_level: (u8, u32),
+    pub last_level: (u8, u32),
+    /// DEPTH-1: the depth of a 3D image, the last layer of an array.
+    pub depth_m1: (u8, u32),
+}
+
+/// GFX12: BASE_LEVEL WORD1[29:25], LAST_LEVEL WORD3[19:15], DEPTH WORD4[13:0].
+/// GFX10.3 (gfx1036): BASE_LEVEL WORD3[15:12], LAST_LEVEL WORD3[19:16],
+/// DEPTH WORD4[12:0] (WORD1[28:20] is the data format there).
+pub const fn rsrc_fields(gfx10: bool) -> RsrcFields {
+    if gfx10 {
+        RsrcFields { base_level: (3, 0x4_000c), last_level: (3, 0x4_0010), depth_m1: (4, 0xd_0000) }
+    } else {
+        RsrcFields { base_level: (1, 0x5_0019), last_level: (3, 0x5_000f), depth_m1: (4, 0xe_0000) }
     }
 }

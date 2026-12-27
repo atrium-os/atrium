@@ -789,9 +789,13 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 */
 	fence = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
 	q->rst_fence_pre = fence;
+	if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
+		atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
 	err = rdna2_rlc_safe_mode(sc, true);
 	sq_kill_vmid(sc, q->vmid);
 	q->rst_fence_post = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
+	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
+		fence = q->rst_fence_post;
 	if (q->gfx) {
 		(void)rdna2_rlc_safe_mode(sc, false);
 		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */

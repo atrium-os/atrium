@@ -1,0 +1,3 @@
+PASS: lds-cu excl one: a handover (made)
+PASS: lds-cu excl one: its clean landed (cleans 0 -> 1 (the first since the attach: yes))
+si_leftover one: PASS

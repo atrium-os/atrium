@@ -409,6 +409,18 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   `VM_BIND2` honours `READONLY` and `EXEC` (W^X: `EXEC` only with
   `READONLY`); a binding holds a reference on its VM. `BO_WRITE`/`BO_READ`
   copy page by page.
+- **A client context ends at 68 GiB** on both hubs (the arena's end), so
+  a client address can never be taken as an MC address: the carve-out, the
+  GART table and the system aperture are out of every client engine's
+  reach (run igpu-20261226T211029Z: six targets, each faulted and read 0).
+- **The fault-default page.** The hubs send every client fault to one
+  dummy page. At each handover between owners the driver counts its
+  non-zero words (sysctl `dummy_dirty`, and a log line) and zeroes it.
+  Measured on gfx1036 (next26), with each writer's mapped control landing:
+  compute stores, SDMA fills and CP `WRITE_DATA` at unmapped addresses
+  wrote it 0 times. Rating LOW for those writers; draws (CB/DB, case 8c)
+  are the one writer left. `dummy_plant` (inject 0x80000 at attach only)
+  writes a known word there, the check's positive control.
 - **Freeing respects the GPU.** Unbinding (or the BO's last close) clears
   the PTEs and flushes the VMID. If the VM still has submissions not
   retired or failed, the pages go on the VM's deferred list, freed when it
@@ -790,6 +802,58 @@ without `copy` 28/28; SDMA, CP and queue checks and frescod 8/8 ×3 pass.
 Open: a dGPU (gfx10.3.0/.2/.4/.5) also needs VRAM heaps before a
 copy queue earns its keep; this module serves system memory only.
 
+**Copies name bound memory only (2026-12-26, branch `rdna2-copy-bound`).** A
+copy or fill whose source is not wholly inside one binding of the VM, or whose
+destination is not wholly inside one writable binding, is refused at submit
+with `EINVAL` (`fe/vm.rs` `copy_claim`, under the VM's range lock, which also
+holds the submission's ranges until it lands or fails). A client's own
+`VM_UNBIND` of a binding a pending copy reads or writes is refused with
+`EBUSY`. Teardown (the BO's last close, process exit) is never refused. It
+takes the binding out of the checked set (no new copy can name it), then
+waits, holding no lock, for the recorded submissions that use it to land
+(`fe/queue.rs` `settle`); only if they do not are the VM's copy queues
+stopped, and then the PTEs are cleared and flushed. A copy queue's close
+waits the same way for its own outstanding work. Such a wait ends a reset
+charged to the app only when the engine's read pointer has not moved for
+1 s and the oldest work not landed is the app's own (by sequence number,
+the rule `fe_cq_hang` uses); stuck on another app's work, it waits for
+that queue's own hang check. At the 30 s cap the reset is charged to the
+owner of the oldest work not landed (the ring head) only if that one
+submission has been the head for 10 s (`RDNA2_FE_HEAD_MS`; a 256 MiB
+submission takes far less at any working rate), and a live queue owns it
+(`charge_ring_head`; a closing queue, already out of the queue list, goes by
+its own snapshot). If the head kept changing (everything moved, if slowly,
+say with graphics taking the bandwidth) or nobody live owns it, the reset is
+uncharged (`copy_uncharged`). The engine reset only marks the copy queues'
+work dead and kicks the service task; it never calls back into the Rust
+front end, so it cannot block on a queue lock a caller holds. The cap is not reached by legitimate work: a submission
+carries at most 256 MiB (`ATRIUM_GPU_COPY_MAX_BYTES`; the ICD splits larger
+copies) and a copy queue holds at most 1 GiB in flight (EAGAIN past it, as
+for a full ring), so the engine's 16 copy-queue slots hold at most 16 GiB,
+under 30 s at anything over 0.6 GB/s (si_client_test 9e measures the
+rate, alone and with a compute client running). This holds because every
+copy queue feeds the one SDMA0 ring, which runs strictly in order: hardware
+queues per client (MES, or several SDMA rings) would break it, and the
+bound must then be redone. So a normal exit loses nothing, and an app whose work queued behind
+another's is never charged. Open: a teardown's wait can hold an exiting
+process up to 30 s; the follow-up is to leave the binding mapped with its
+pages kept and let a taskqueue settle, clear, flush and free it. Before this, such an access faulted,
+and the hubs send a faulting access to their fault-default page, which every
+VM shares (a channel between apps). Memory safety did not depend on it: the
+free order already kept unbound pages until the VM was idle. si_client_test
+9c checks the refusals and the `EBUSY`. Each request must fit in one binding,
+which no Vulkan copy breaks; the ICD must never merge copy regions across
+buffers (sparse binding would need this revisited). `kenv hw.atrium_rdna2.inject=0x10000` skips the binding check so
+si_client_test (`SI_COPY_UNCHECKED=1`) can still show a copy fault stays in
+its VM. 9d (`SI_COPY_BEHIND=1`, inject SDMA_HANG) and 9e (`SI_COPY_MOVING=1`,
+inject 0x20000: a 10 ms cap and a head that counts at once) use two minted
+clients, A and B: B exits with work behind A's hung (9d) or still-moving
+(9e) copies, and exactly one reset is charged, to A's uid (`copy_charges`,
+`copy_charge_uid`); B mints again and A, banned, cannot; nothing is reset
+uncharged. 9g (same inject) has A close its own queues mid-copy: charged to
+A by its own snapshot. 9f (`SI_COPY_MOVING=2`, inject 0x40000: the head
+never counts) expects one uncharged reset and no charge.
+
 ### Doorbells for compute queues (2026-12-21)
 
 A submit rings the queue's doorbell instead of relying on the MEC's
@@ -862,8 +926,13 @@ fence read before the hung waves are killed: killing them can let the CP
 reach the end-of-pipe write, so a fence read afterwards can name work that
 never finished (igpu-20261227T041943Z recorded no range at all). Work whose
 fence lands between that read and the kill reads failed too: EIO for work
-that may have finished, never done for work that did not. A range that touches the newest one joins it; otherwise it
-is a range of its own, so work that landed between two resets stays done.
+that may have finished, never done for work that did not. The hq self-test
+forces that case: inject 0x400000 writes the fence forward to the hung number
+between the read and the kill, and the hung work must still read failed; with
+0x800000 as well the reset reads the fence after the kill, the old order, and
+the self-test must fail with the hung work reading done. A range that touches
+the newest one joins it; otherwise it is a range of its own, so work that
+landed between two resets stays done.
 When the ranges run out, the two oldest merge, so the work between them
 reads failed (the safe side). A copy queue's single range is widened by a
 second engine reset, never replaced.

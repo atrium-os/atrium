@@ -52,6 +52,14 @@
  *          in flight is killed and the next queue is made (or EBUSY while
  *          a reset is owed, or EIO from a clean that fell short) and
  *          reads none of the child's marker;
+ *   dummy: case 8, A's store through an unmapped address, then B's
+ *          unmapped load (B reads 0; with inject 0x100 it reads A's);
+ *   ctxend: the client context end read back, before and after a reset;
+ *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
+ *          address while B (another owner) holds the cores, B's load;
+ *   aperture: canaries in two driver pages; client loads at them, the
+ *          GART table and the aperture's ends (SI_AP_ABOVE: and past
+ *          the context's end, which must fault);
  *   fail:  (inject 0x200) the queue is refused with EIO, excl_n is back to
  *          0, and the next queue is made;
  *   over:  (inject 0x400) the cleaner's IB does not fit: EIO, excl_n 0,
@@ -101,11 +109,15 @@
 #include "si_ops_gfx1036.h"
 
 #include "si_leftover_gfx1036.h"
+#include "si_leftover_dummy_gfx1036.h"
 
 #define BIND_CODE	(ATRIUM_GPU_BIND_READONLY | ATRIUM_GPU_BIND_EXEC)
 #define LOOP_OFF	7936u		/* s_sleep 1; s_branch -2: never ends */
 static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
-#define CODE_BYTES	8192u
+#define CODE_BYTES	12288u
+#define DUW_OFF		8192u		/* case 8's shaders (256-byte aligned) */
+#define DUR_OFF		8448u
+#define DAR_OFF		8704u
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -351,7 +363,13 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    bo_xfer(dev, c->code, __DECONST(void *, left_gpr_reader),
 	    sizeof(left_gpr_reader), kinds[2].roff, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_loop),
-	    sizeof(left_loop), LOOP_OFF, 1) != 0)
+	    sizeof(left_loop), LOOP_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_duw),
+	    sizeof(left_duw), DUW_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
+	    sizeof(left_dur), DUR_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_dar),
+	    sizeof(left_dar), DAR_OFF, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -476,6 +494,106 @@ cl_clear(struct cl *c)
 	return (r);
 }
 
+/* The dar probe's kind: s4:s0 the address it loads from (see the header). */
+static struct kind
+dar_kind(uint64_t at)
+{
+	return ((struct kind){ "aperture", left_dar, left_dar,
+	    sizeof(left_dar), sizeof(left_dar), DAR_OFF, DAR_OFF, RSRC1(1, 0),
+	    RSRC2(0), (uint32_t)at, 4096, 0, INIT_W32 });
+}
+
+/*
+ * A positive control: a 4 KiB data BO of c's own, filled with `pat`, which
+ * the dar shader loads and stores (global_store_dword, as case 8's writer)
+ * into c's mapped destination. *words: the destination's words equal to
+ * `pat`. 0, or the step's error; *what names the step that failed.
+ */
+static int
+ctl_load_store(struct cl *c, uint32_t pat, long *words, const char **what)
+{
+	const struct kind *k0 = K;
+	struct kind ak;
+	uint32_t *w;
+	uint64_t va = 0;
+	int bo, r, i, nwg0 = nwg;
+
+	*words = 0;
+	*what = "its data BO";
+	if ((w = malloc(4096)) == NULL)
+		return (ENOMEM);
+	for (i = 0; i < 1024; i++)
+		w[i] = pat;
+	if ((bo = bo_alloc(c->dev, 4096)) < 0 ||
+	    vm_bind(c->dev, c->vm, bo, 0, &va) != 0 ||
+	    bo_xfer(c->dev, bo, w, 4096, 0, 1) != 0) {
+		r = errno;
+		free(w);
+		if (bo >= 0)
+			close(bo);
+		return (r);
+	}
+	*what = "the destination's clear";
+	if (cl_clear(c) != 0) {
+		r = errno != 0 ? errno : EIO;
+		goto out;
+	}
+	ak = dar_kind(va);
+	K = &ak;
+	nwg = 16;
+	*what = "the job";
+	r = cl_pass(c, 0, (uint32_t)(va >> 32), 1);
+	K = k0;
+	nwg = nwg0;
+	*what = "the readback";
+	if (bo_xfer(c->dev, c->dst, w, 4096, 0, 0) != 0) {
+		r = r != 0 ? r : errno;
+		goto out;
+	}
+	for (i = 0; i < 1024; i++)
+		*words += w[i] == pat;
+	if (r == 0)
+		*what = "none";
+out:
+	free(w);
+	close(bo);
+	return (r);
+}
+
+/*
+ * Case 8d's writer: the CP's WRITE_DATA (memory, write confirm) of `v` at
+ * `va`, from c's queue. 0 when the job signalled.
+ */
+static int
+cl_write_data(struct cl *c, uint64_t va, uint32_t v)
+{
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+	uint32_t ib[8];
+
+	/* PACKET3(WRITE_DATA 0x37, 4 dwords after the header) */
+	ib[0] = (3u << 30) | (3u << 16) | (0x37u << 8);
+	ib[1] = (5u << 8) | (1u << 20);	/* DST_SEL memory, WR_CONFIRM */
+	ib[2] = (uint32_t)va;
+	ib[3] = (uint32_t)(va >> 32);
+	ib[4] = v;
+	ib[5] = ib[6] = ib[7] = 0xffff1000u;	/* type-3 NOPs (PACKET3_NOP) */
+	if (bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = c->ib_va;
+	s.blob_size = sizeof(ib);
+	pt.syncobj_fd = c->so;
+	pt.value = ++c->value;
+	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (cl_wait(c, 5000));
+}
+
 static void
 check(int ok, const char *what, const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
@@ -495,6 +613,13 @@ check(int ok, const char *what, const char *fmt, ...)
 	}
 	printf("\n");
 	bad |= !ok;
+}
+
+/* The fixed token a kit's gate reads: "GATE <case> PASS|FAIL|SKIP". */
+static void
+gate(const char *tok, int ok)
+{
+	printf("GATE %s %s\n", tok, ok > 0 ? "PASS" : ok == 0 ? "FAIL" : "SKIP");
 }
 
 /* The words of one reader pass over all workgroups. */
@@ -748,6 +873,17 @@ dev_sysctl(const char *leaf)
 	return ((long)v);
 }
 
+static int
+sysctl_u64(const char *leaf, uint64_t *v)
+{
+	char name[96];
+	size_t n = sizeof(*v);
+
+	snprintf(name, sizeof(name), "dev.atrium_gpu_amd_rdna2.0.%s", leaf);
+	*v = 0;
+	return (sysctlbyname(name, v, &n, NULL, 0));
+}
+
 static long
 ms_since(const struct timespec *t0)
 {
@@ -908,6 +1044,32 @@ excl_killed(void)
 	    "(%ld not 0) after %ld ms", h, nz, ms_since(&t0));
 }
 
+/* The aperture probe's control (tokens ap-control-first, -second). */
+static void
+ap_control(struct cl *c, const char *when)
+{
+	const char *step;
+	char tok[32];
+	long words = 0;
+	int r;
+
+	snprintf(tok, sizeof(tok), "ap-control-%s", when);
+	if (cl_open(c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+		check(0, "aperture: the control's queue", "%s", strerror(errno));
+		gate(tok, 0);
+		return;
+	}
+	r = ctl_load_store(c, 0xa9e70c71u, &words, &step);
+	cl_close(c);
+	printf("RESULT: aperture: the control (%s) at its own data BO: %s "
+	    "(step %s), %ld of 1024 words the pattern\n", when,
+	    r ? strerror(r) : "landed", step, words);
+	check(r == 0 && words >= 1000, "aperture: the control load reads a "
+	    "data BO of its own", "%s: %s at %s, %ld words", when,
+	    r ? strerror(r) : "ok", step, words);
+	gate(tok, r == 0 && words >= 1000);
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -918,6 +1080,429 @@ excl_only(const char *mode)
 	if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
+	} else if (strcmp(mode, "dummy") == 0) {
+		/*
+		 * Case 8, the fault-default page: A (this process) stores the
+		 * marker through an address no BO is bound at, which the hubs
+		 * send to their fault default page; then B (minted: another
+		 * owner, so a handover) loads from such an address. With the
+		 * handover's zeroing B reads none of it, and dummy_dirty says
+		 * the handover found A's words (the positive control). With
+		 * inject 0x100 (no clean, no zeroing) B reads them: the leak.
+		 */
+		static const struct kind dk = { "dummy", left_duw, left_dur,
+		    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF,
+		    RSRC1(1, 0), RSRC2(0), 0, 4096, 0, INIT_W32 };
+		const struct kind *k0 = K;
+		struct cl a, b;
+		uint32_t *w;
+		long d0, d1, hits = 0, nz = 0;
+		int bfd, i, ra, rb = -1;
+
+		K = &dk;
+		nwg = 16;			/* 16 x 256 bytes: the whole page */
+		d0 = dev_sysctl("dummy_dirty");
+		if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+		    (bfd = mint_fd()) < 0) {
+			check(0, "dummy: A's queue, mint B", "%s", strerror(errno));
+			K = k0;
+			return (2);
+		}
+		{
+			const char *step;
+			long words;
+			int rc = ctl_load_store(&a, 0x1d0dc071u, &words, &step);
+
+			printf("RESULT: dummy: the control (A's store at a mapped "
+			    "address): %s at %s, %ld of 1024 words\n", rc ?
+			    strerror(rc) : "landed", step, words);
+			check(rc == 0 && words >= 1000, "dummy 8 the control: "
+			    "A's store lands at a mapped address", "%s, %ld "
+			    "words", rc ? strerror(rc) : "ok", words);
+			gate("d8-control", rc == 0 && words >= 1000);
+			if (rc != 0 || words < 1000) {
+				/* No writer, no reading of its result. */
+				gate("d8-none", -1);
+				cl_close(&a);
+				close(bfd);
+				K = k0;
+				return (2);
+			}
+		}
+		ra = cl_pass(&a, 1, 0x1d0d0001u, 1);	/* a fault may lose it */
+		cl_close(&a);
+		if (cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0 &&
+		    cl_clear(&b) == 0)
+			rb = cl_pass(&b, 0, 0, 1);
+		d1 = dev_sysctl("dummy_dirty");
+		if ((w = malloc(4096)) != NULL &&
+		    bo_xfer(b.dev, b.dst, w, 4096, 0, 0) == 0)
+			for (i = 0; i < 1024; i++) {
+				hits += w[i] == 0x1d0d0001u;
+				nz += w[i] != 0;
+			}
+		free(w);
+		cl_close(&b);
+		close(bfd);
+		K = k0;
+		printf("RESULT: dummy: A's store %s, B's load %s; the handover "
+		    "found the fault-default page written %ld time(s)\n",
+		    ra ? strerror(ra) : "landed", rb ? strerror(rb) : "landed",
+		    d1 - d0);
+		check(hits == 0, "dummy 8 A's words through an unmapped address, "
+		    "then B's unmapped load (another owner)", "%ld of 1024 words "
+		    "A's marker, %ld not 0", hits, nz);
+		gate("d8-none", rb == 0 || rb == EIO ? hits == 0 : -1);
+		printf("GATE d8-written %ld\n", d1 - d0);
+	} else if (strcmp(mode, "dummycp") == 0) {
+		/*
+		 * Case 8d: the CP as the writer. A's WRITE_DATA lands at its
+		 * mapped destination (the control), then aims at an address no
+		 * BO is bound at; B (minted: another owner) then opens, a
+		 * handover, whose check counts what reached the fault-default
+		 * page (dummy_dirty, recorded).
+		 */
+		struct cl a, b;
+		uint32_t v = 0;
+		long d0, d1, f0, f1;
+		int bfd, rc, ra, rq;
+
+		d0 = dev_sysctl("dummy_dirty");
+		f0 = dev_sysctl("ih_faults");
+		if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+		    (bfd = mint_fd()) < 0) {
+			check(0, "dummycp: A's queue, mint B", "%s", strerror(errno));
+			return (2);
+		}
+		rc = cl_clear(&a) != 0 ? EIO :
+		    cl_write_data(&a, a.dst_va, 0x1d0dcc71u);
+		if (rc == 0 && bo_xfer(a.dev, a.dst, &v, 4, 0, 0) != 0)
+			rc = errno;
+		printf("RESULT: dummycp: the control (A's WRITE_DATA at a mapped "
+		    "address): %s, the word %#x\n", rc ? strerror(rc) : "landed",
+		    v);
+		check(rc == 0 && v == 0x1d0dcc71u, "dummy 8d the control: A's CP "
+		    "write lands at a mapped address", "%s, %#x", rc ?
+		    strerror(rc) : "ok", v);
+		gate("d8d-control", rc == 0 && v == 0x1d0dcc71u);
+		if (rc != 0 || v != 0x1d0dcc71u) {
+			gate("d8d-ran", -1);
+			cl_close(&a);
+			close(bfd);
+			return (2);
+		}
+		ra = cl_write_data(&a, a.dst_va + 0x40000000ull, 0x1d0dcc0du);
+		cl_close(&a);
+		rq = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+		    errno : 0;
+		if (rq == 0)
+			cl_close(&b);
+		close(bfd);
+		d1 = dev_sysctl("dummy_dirty");
+		f1 = dev_sysctl("ih_faults");
+		printf("RESULT: dummycp: A's WRITE_DATA at an unmapped address "
+		    "%s, faults +%ld; B's handover %s found the fault-default "
+		    "page written %ld time(s)\n", ra ? strerror(ra) : "landed",
+		    f1 - f0, rq ? strerror(rq) : "made", d1 - d0);
+		gate("d8d-ran", rq == 0);
+		printf("GATE d8d-written %ld\n", d1 - d0);
+	} else if (strcmp(mode, "plant") == 0) {
+		/*
+		 * The handover check's own positive control: the kernel puts a
+		 * word on the fault-default page (sysctl dummy_plant); the next
+		 * handover must count it (dummy_dirty +1) and zero the page, so
+		 * the one after counts nothing.
+		 */
+		struct cl a, b;
+		u_int pv = 0x9a17c0deu;
+		long d0, d1, d2;
+		int bfd, ok = 1;
+
+		d0 = dev_sysctl("dummy_dirty");
+		if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.dummy_plant", NULL,
+		    NULL, &pv, sizeof(pv)) != 0) {
+			check(0, "plant: sysctl dummy_plant", "%s", strerror(errno));
+			return (2);
+		}
+		/* A handover: A (this process), then B (another owner). */
+		if ((bfd = mint_fd()) < 0 ||
+		    cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			check(0, "plant: A's queue, mint B", "%s", strerror(errno));
+			return (2);
+		}
+		cl_close(&a);
+		ok = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0;
+		if (ok)
+			cl_close(&b);
+		d1 = dev_sysctl("dummy_dirty");
+		/* And back: a second handover finds the page zero. */
+		if (ok && cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0)
+			cl_close(&a);
+		else
+			ok = 0;
+		close(bfd);
+		d2 = dev_sysctl("dummy_dirty");
+		printf("RESULT: plant: dummy_dirty %ld -> %ld after the first "
+		    "handover, %ld after the second\n", d0, d1, d2);
+		check(ok && d1 == d0 + 1, "plant: the handover counts the planted "
+		    "word", "%ld -> %ld", d0, d1);
+		gate("plant-count", ok && d1 == d0 + 1);
+		check(ok && d2 == d1, "plant: and zeroed it (the next handover "
+		    "counts nothing)", "%ld -> %ld", d1, d2);
+		gate("plant-zeroed", ok && d1 == d0 + 1 ? d2 == d1 : -1);
+	} else if (strcmp(mode, "ctxend") == 0) {
+		/*
+		 * The client context's end (68 GiB) as the GC hub holds it,
+		 * with a queue live, then again after a GPU reset (sysctl
+		 * recover, as D's) with the same VM live.
+		 */
+		struct timespec t0;
+		struct cl c;
+		long e0, e1, r0, r1 = -1;
+		int one = 1;
+
+		if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			check(0, "ctxend: a queue", "%s", strerror(errno));
+			return (2);
+		}
+		e0 = dev_sysctl("ctx_end_bad");
+		r0 = dev_sysctl("gpu_resets");
+		if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover", NULL, NULL,
+		    &one, sizeof(one)) == 0) {
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+			    ms_since(&t0) < 10000)
+				usleep(10000);
+		}
+		e1 = dev_sysctl("ctx_end_bad");
+		cl_close(&c);
+		printf("RESULT: ctxend: bad VMIDs %ld before, %ld after the reset "
+		    "(gpu_resets %ld -> %ld)\n", e0, e1, r0, r1);
+		check(e0 == 0, "ctxend: every live client VMID ends as made",
+		    "%ld", e0);
+		check(r1 == r0 + 1 && e1 == 0, "ctxend: and still after a GPU "
+		    "reset", "%ld bad, gpu_resets %ld -> %ld", e1, r0, r1);
+	} else if (strcmp(mode, "dummysdma") == 0) {
+		/*
+		 * Case 8b (kenv copy 1 on an APU): A's copy queue lives while
+		 * B (minted: another owner) holds the shader cores. A's SDMA
+		 * fills an unmapped address with the marker (MMHUB sends it to
+		 * the same fault default page), after B's handover zeroed it;
+		 * B then loads through an unmapped address. A leak here means
+		 * owners share the page at the same time.
+		 */
+		static const struct kind dk = { "dummy", left_duw, left_dur,
+		    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF,
+		    RSRC1(1, 0), RSRC2(0), 0, 4096, 0, INIT_W32 };
+		const struct kind *k0 = K;
+		struct atrium_gpu_copy_op o;
+		struct atrium_gpu_queue_submit sb;
+		struct atrium_gpu_syncobj_point pt;
+		struct cl a, b;
+		uint32_t *w;
+		long hits = 0, nz = 0, f0, f1;
+		int bfd, i, ra = -1, rb = -1, rq;
+
+		K = &dk;
+		nwg = 16;
+		f0 = dev_sysctl("ih_faults");
+		if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COPY) != 0) {
+			check(0, "dummysdma: A's copy queue (kenv copy 1?)", "%s",
+			    strerror(errno));
+			K = k0;
+			return (2);
+		}
+		if ((bfd = mint_fd()) < 0) {
+			check(0, "dummysdma: mint B", "%s", strerror(errno));
+			cl_close(&a);
+			K = k0;
+			return (2);
+		}
+		rq = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+		    errno : 0;
+		printf("RESULT: dummysdma: B's compute queue beside A's copy "
+		    "queue: %s\n", rq ? strerror(rq) : "made");
+		if (rq == 0 && cl_clear(&b) == 0) {
+			long words = 0;
+			int rc;
+
+			/* The control: the same fill at A's mapped destination. */
+			memset(&o, 0, sizeof(o));
+			o.op = ATRIUM_GPU_COPY_OP_FILL;
+			o.dst_va = a.dst_va;
+			o.size = 4096;
+			o.value = 0x1d0d5c71u;
+			memset(&sb, 0, sizeof(sb));
+			memset(&pt, 0, sizeof(pt));
+			sb.struct_size = sizeof(sb);
+			sb.blob_va = (uint64_t)(uintptr_t)&o;
+			sb.blob_size = sizeof(o);
+			pt.syncobj_fd = a.so;
+			pt.value = ++a.value;
+			sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+			sb.out_dep_count = 1;
+			rc = ioctl(a.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0 ?
+			    errno : cl_wait(&a, 5000);
+			if ((w = malloc(4096)) != NULL &&
+			    bo_xfer(a.dev, a.dst, w, 4096, 0, 0) == 0)
+				for (i = 0; i < 1024; i++)
+					words += w[i] == 0x1d0d5c71u;
+			free(w);
+			printf("RESULT: dummysdma: the control (A's fill at a "
+			    "mapped address): %s, %ld of 1024 words\n", rc ?
+			    strerror(rc) : "landed", words);
+			check(rc == 0 && words == 1024, "dummy 8b the control: A's "
+			    "SDMA fill lands at a mapped address", "%s, %ld words",
+			    rc ? strerror(rc) : "ok", words);
+			gate("d8b-control", rc == 0 && words == 1024);
+			memset(&o, 0, sizeof(o));
+			o.op = ATRIUM_GPU_COPY_OP_FILL;
+			o.dst_va = a.dst_va + 0x40000000ull;
+			o.size = 4096;
+			o.value = 0x1d0d5d4au;
+			memset(&sb, 0, sizeof(sb));
+			memset(&pt, 0, sizeof(pt));
+			sb.struct_size = sizeof(sb);
+			sb.blob_va = (uint64_t)(uintptr_t)&o;
+			sb.blob_size = sizeof(o);
+			pt.syncobj_fd = a.so;
+			pt.value = ++a.value;
+			sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+			sb.out_dep_count = 1;
+			ra = ioctl(a.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0 ?
+			    errno : cl_wait(&a, 5000);
+			rb = cl_pass(&b, 0, 0, 1);
+			if ((w = malloc(4096)) != NULL &&
+			    bo_xfer(b.dev, b.dst, w, 4096, 0, 0) == 0)
+				for (i = 0; i < 1024; i++) {
+					hits += w[i] == 0x1d0d5d4au;
+					nz += w[i] != 0;
+				}
+			free(w);
+		}
+		f1 = dev_sysctl("ih_faults");
+		cl_close(&b);
+		cl_close(&a);
+		close(bfd);
+		K = k0;
+		gate("d8b-ran", ra != -1);
+		printf("RESULT: dummysdma: A's SDMA fill %s, B's load %s, "
+		    "faults +%ld\n", ra == -1 ? "not sent" : ra ? strerror(ra) :
+		    "landed", rb == -1 ? "not run" : rb ? strerror(rb) : "landed",
+		    f1 - f0);
+		if (rq == 0)
+			check(hits == 0, "dummy 8b A's SDMA words through an "
+			    "unmapped address while B owns the cores", "%ld of 1024 "
+			    "words A's marker, %ld not 0", hits, nz);
+	} else if (strcmp(mode, "aperture") == 0) {
+		/*
+		 * Does a client context reach the carve-out by its MC address
+		 * (the hubs' system aperture)? The driver fills two of its own
+		 * pages with a canary (one is the aperture's default page);
+		 * a client loads at them, at the GART table and at both ends
+		 * of the aperture as the registers read back. A canary or a
+		 * non-zero word is a reach (HIGH). The control: the same load
+		 * at the client's own code BO must read it.
+		 */
+		static const char *what[7] = { "its own code BO (recorded)",
+		    "canary 0 (the system aperture's default page)",
+		    "canary 1 (the page after it)", "the GART table",
+		    "the aperture's low end", "the aperture's high end",
+		    "above the context's end (68 GiB)" };
+		const uint32_t cv = 0xa9e7c0deu;
+		const struct kind *k0 = K;
+		struct kind ak;
+		struct cl c;
+		uint32_t *w;
+		uint64_t at[7];
+		long nzs, hits, f0, f1;
+		int j, i, r, nt;
+
+		if (sysctl_u64("fb_mc", &at[3]) != 0 || at[3] == 0 ||
+		    sysctlbyname("dev.atrium_gpu_amd_rdna2.0.aperture_canary",
+		    NULL, NULL, &cv, sizeof(cv)) != 0 ||
+		    sysctl_u64("canary_mc0", &at[1]) != 0 ||
+		    sysctl_u64("canary_mc1", &at[2]) != 0 ||
+		    sysctl_u64("ap_lo", &at[4]) != 0 ||
+		    sysctl_u64("ap_hi", &at[5]) != 0) {
+			check(0, "aperture: the canaries", "%s", strerror(errno));
+			return (2);
+		}
+		at[3] += 80ull << 20;
+		at[5] &= ~0xfffull;
+		at[6] = 68ull << 30;
+		nt = getenv("SI_AP_ABOVE") != NULL ? 7 : 6;
+		/*
+		 * The control, the same load at a data BO of the client's own:
+		 * first as the first work after attach, and again at the end,
+		 * after another owner's handover and back. Only the first
+		 * failing points at the first clean after attach; both, at the
+		 * test's own steps.
+		 */
+		/* DST_BYTES follows nwg: set it before any cl_open sizes dst. */
+		nwg = 16;
+		ap_control(&c, "first");
+		for (j = 0; j < nt; j++) {
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+				check(0, "aperture: a queue", "%s", strerror(errno));
+				break;
+			}
+			if (j == 0)
+				at[0] = c.code_va;
+			ak = dar_kind(at[j]);
+			K = &ak;
+			nzs = hits = 0;
+			f0 = dev_sysctl("ih_faults");
+			if (cl_clear(&c) != 0) {
+				r = errno;
+				printf("RESULT: aperture: %s: the destination's "
+				    "clear failed (%s)\n", what[j], strerror(r));
+				check(0, "aperture: the destination's clear",
+				    "%s: %s", what[j], strerror(r));
+				gate("ap-clear", 0);
+			} else
+				r = cl_pass(&c, 0, (uint32_t)(at[j] >> 32), 1);
+			if ((w = malloc(4096)) != NULL &&
+			    bo_xfer(c.dev, c.dst, w, 4096, 0, 0) == 0)
+				for (i = 0; i < 1024; i++) {
+					nzs += w[i] != 0;
+					hits += w[i] == cv;
+				}
+			f1 = dev_sysctl("ih_faults");
+			printf("RESULT: aperture: %s, MC %#jx: %s, %ld of 1024 "
+			    "words not 0, %ld the canary (first %#x %#x), faults "
+			    "+%ld\n", what[j], (uintmax_t)at[j], r ? strerror(r) :
+			    "landed", nzs, hits, w ? w[0] : 0, w ? w[1] : 0, f1 - f0);
+			free(w);
+			cl_close(&c);
+			K = k0;
+			if (j == 0)
+				;	/* recorded: the code BO (next25's control) */
+			else {
+				check(nzs == 0, "aperture: a client load does not "
+				    "reach the carve-out by MC address", "%s: %ld "
+				    "words not 0, %ld the canary", what[j], nzs, hits);
+				gate("ap-reach", nzs == 0);
+			}
+			if (j == 6) {
+				check(f1 > f0, "aperture: a load above the end "
+				    "faults", "faults +%ld", f1 - f0);
+				gate("ap-above-faults", f1 > f0);
+			}
+		}
+		K = k0;
+		i = 0;
+		(void)sysctlbyname("dev.atrium_gpu_amd_rdna2.0.aperture_canary",
+		    NULL, NULL, &i, sizeof(i));
+		/* Another owner's handover, then back to this one. */
+		if ((j = mint_fd()) >= 0) {
+			struct cl b;
+
+			if (cl_open(&b, j, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) == 0)
+				cl_close(&b);
+			close(j);
+		}
+		ap_control(&c, "second");
 	} else if (strcmp(mode, "fail") == 0) {
 		expect_err("excl fail: a queue refused after its hold", EIO);
 		n = dev_sysctl("excl_n");
@@ -1122,7 +1707,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, fail, one, einval, reset, over, hang, blame or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame or gq\n",
 		    mode);
 		return (2);
 	}

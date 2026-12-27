@@ -789,3 +789,19 @@ rdna2_sdma_free(struct rdna2_softc *sc)
 		sdma_page[i] = NULL;
 	}
 }
+
+/* The engine's read pointer on the kernel ring (it moves while it works). */
+uint32_t
+rdna2_sdma_rptr(struct rdna2_softc *sc)
+{
+	return (gc_r(sc, SDMA0_GFX_RB_RPTR));
+}
+
+/* The sequence number after the newest that landed. */
+uint32_t
+rdna2_sdma_next(void)
+{
+	volatile uint32_t *wb = sdma_page[1];
+
+	return (wb == NULL ? 0 : wb[WB_FENCE / 4] + 1);
+}

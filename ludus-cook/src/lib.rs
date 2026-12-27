@@ -26,7 +26,7 @@ use glam::{Mat4, Quat, Vec3};
 use gltf::khr_lights_punctual::Kind;
 use ludus_scene::clip::{self, Clip, Track};
 use ludus_scene::index::{
-    Body, Camera, ClipRef, Index, Joint, Look, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
+    Body, Camera, ClipRef, Finish, Index, Joint, Look, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
 };
 
 /// The largest scene file, buffer or image the cooker will read.
@@ -388,15 +388,53 @@ impl Cook<'_> {
             Some(info) => Some(self.texture(&info.texture())?),
             None => None,
         };
-        if pbr.metallic_factor() != 0.0 || pbr.metallic_roughness_texture().is_some() {
-            self.note(format!("{which}: metalness and roughness are not drawn yet; it is drawn matt"));
+        // The finish, by glTF's own defaults where the file says nothing
+        // (all metal, all rough). The file is not trusted to keep to
+        // glTF's ranges: a number that is none is refused, the rest are
+        // brought into range, and each texture is one the file has, at
+        // the mesh's first coordinates.
+        let sampled = |cook: &mut Self, what: &str, set: u32, texture: gltf::Texture<'_>| {
+            if set != 0 {
+                return refuse(format!("{which}: its {what} texture uses a second UV set, which is not cooked"));
+            }
+            cook.texture(&texture).map(Some)
+        };
+        let measures = match pbr.metallic_roughness_texture() {
+            Some(info) => sampled(self, "metal and roughness", info.tex_coord(), info.texture())?,
+            None => None,
+        };
+        let (normal, normal_scale) = match material.normal_texture() {
+            Some(info) => (sampled(self, "normal", info.tex_coord(), info.texture())?, info.scale()),
+            None => (None, 1.0),
+        };
+        let (occlusion, occlusion_strength) = match material.occlusion_texture() {
+            Some(info) => (sampled(self, "occlusion", info.tex_coord(), info.texture())?, info.strength()),
+            None => (None, 1.0),
+        };
+        let emissive_texture = match material.emissive_texture() {
+            Some(info) => sampled(self, "emissive", info.tex_coord(), info.texture())?,
+            None => None,
+        };
+        let (metallic, roughness, emissive) = (pbr.metallic_factor(), pbr.roughness_factor(), material.emissive_factor());
+        let numbers = [metallic, roughness, normal_scale, occlusion_strength, emissive[0], emissive[1], emissive[2]];
+        if numbers.iter().any(|x| !x.is_finite()) || normal_scale.abs() > ludus_scene::index::MAX_NORMAL_SCALE {
+            return refuse(format!(
+                "{which}: a number of its finish is not finite, or its normal texture is scaled past {}",
+                ludus_scene::index::MAX_NORMAL_SCALE
+            ));
         }
-        if material.normal_texture().is_some() || material.occlusion_texture().is_some() {
-            self.note(format!("{which}: normal and occlusion textures are not drawn yet"));
-        }
-        if material.emissive_factor() != [0.0; 3] || material.emissive_texture().is_some() {
-            self.note(format!("{which}: emission is not drawn yet"));
-        }
+        let finish = Finish {
+            material: 0,
+            metallic: metallic.clamp(0.0, 1.0),
+            roughness: roughness.clamp(0.0, 1.0),
+            measures,
+            normal,
+            normal_scale,
+            occlusion,
+            occlusion_strength: occlusion_strength.clamp(0.0, 1.0),
+            emissive: emissive.map(|x| x.clamp(0.0, 1.0)),
+            emissive_texture,
+        };
         if a != 1.0 || material.alpha_mode() != gltf::material::AlphaMode::Opaque {
             self.note(format!("{which}: transparency is not drawn yet; it is drawn opaque"));
         }
@@ -422,6 +460,10 @@ impl Cook<'_> {
             own[..staged.own.len()].copy_from_slice(&staged.own);
             let stage = self.stage(&which, &staged.stage)?;
             self.index.looks.push(Look { material: at, stage, own });
+        } else {
+            // A stage draws its material itself; every other material
+            // has its finish.
+            self.index.finishes.push(Finish { material: at, ..finish });
         }
         self.materials.insert(material.index(), at);
         Ok(at)
@@ -802,7 +844,11 @@ impl Cook<'_> {
             }
             for primitive in &primitives {
                 let material = primitive.material();
-                let textured = material.pbr_metallic_roughness().base_color_texture().is_some();
+                let textured = material.pbr_metallic_roughness().base_color_texture().is_some()
+                    || material.pbr_metallic_roughness().metallic_roughness_texture().is_some()
+                    || material.normal_texture().is_some()
+                    || material.occlusion_texture().is_some()
+                    || material.emissive_texture().is_some();
                 let material = self.material(&material)?;
                 let joints = skin.as_ref().map(|(_, joints)| joints.as_slice());
                 let (geometry, [low, high]) = self.geometry(&which, primitive, textured, joints)?;
@@ -938,6 +984,7 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
             skins: Vec::new(),
             clips: Vec::new(),
             looks: Vec::new(),
+            finishes: Vec::new(),
             models: Vec::new(),
         },
         geometries: BTreeMap::new(),

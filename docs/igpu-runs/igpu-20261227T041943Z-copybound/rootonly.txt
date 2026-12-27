@@ -1,0 +1,5 @@
+copy_charges: root [2] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+copy_charge_uid: root [4294967295] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+copy_uncharged: root [0] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+ih_faults: root [2] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])
+dummy_dirty: root [0] nobody [] (control [FreeBSD]) jailed root [] (control [FreeBSD])

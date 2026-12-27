@@ -2976,7 +2976,15 @@ slot). That longest entry is not a zeroing step: it is the same call in all 14
 takes the time is not yet known; it is the next thing to cut. The fifteenth
 boot showed 1,198,824 counts (0.27 ms) on another entry that zeroed 128 bytes,
 while the host's load rose to 4.8: taken as the host running something else,
-not as the kernel's, and not confirmed.
+not as the kernel's, and not confirmed. Measured again 2026-12-26 at 29d602f5
+with the holds told apart (3 runs, 15 boots, host load 0.7 to 2.6): an entry
+that zeroes a whole step of 64 KiB holds the lock 60,500 to 94,160 counts,
+14 to 21 µs; an entry that zeroes nothing at most 113,036 to 158,004 counts,
+26 to 36 µs (0.11 ms in the boots with the IOMMU on). The longest is still
+that one `Untyped.Retype` of a 4 KiB object, 563,244 to 829,708 counts, 0.13 to
+0.19 ms: nine times a zeroing step for a sixteenth of the bytes, so it is not
+zeroing. What it is, the kernel's own work in that call or the hypervisor
+giving the guest that memory at its first touch, is not yet known.
 
 ### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer; the rate page built 2026-12-24)
 

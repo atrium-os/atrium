@@ -107,19 +107,158 @@ fn placed<'a>(snapshot: &'a Snapshot, tri: &Triangle) -> Option<&'a crate::Geome
     (tri.placement as usize).checked_sub(snapshot.surfaces.len()).and_then(|i| snapshot.geometry.get(i))
 }
 
+/// The texture coordinates of `tri` at the point `p` of its plane (zero
+/// for a triangle with no area).
+fn coordinates(tri: &Triangle, p: V) -> [f32; 2] {
+    let Some((b1, b2)) = within(tri, p) else { return [0.; 2] };
+    let [uv0, uv1, uv2] = tri.uv;
+    [
+        uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
+        uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
+    ]
+}
+
 /// The reflectance of `tri` at `p`, and the texture coordinates there
 /// (zero for a triangle with none).
 fn base_at(snapshot: &Snapshot, tri: &Triangle, p: V) -> (V, [f32; 2]) {
-    let Some((b1, b2)) = within(tri, p) else { return (tri.r, [0.; 2]) };
-    let [uv0, uv1, uv2] = tri.uv;
-    let uv = [
-        uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
-        uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
-    ];
+    if within(tri, p).is_none() {
+        return (tri.r, [0.; 2]);
+    }
+    let uv = coordinates(tri, p);
     match placed(snapshot, tri).and_then(|placed| placed.texture.as_ref()) {
         Some(texture) => (mul(tri.r, texture.sample(uv)), uv),
         None => (tri.r, uv),
     }
+}
+
+/// What a triangle's directions of growing u and growing v must be for a
+/// normal texture to be read there: the shorter (in metres for each unit
+/// of the coordinate) no less than this part of the longer, and the sine
+/// of the angle between them no less than this. A texture stretched a
+/// hundred times further one way than the other, or sheared nearly to a
+/// line, has no frame: a fragment stage finds the two directions from
+/// differences a pixel apart, which carry no more than this.
+pub const TEXTURE_FRAME: f32 = 1e-2;
+
+/// The normal a finish's normal texture turns `n` to at `uv` on `tri`:
+/// the texture's red along the triangle's own direction of growing u,
+/// made square to `n`; its green along the direction square to both that
+/// lies towards shrinking v (up the image); its blue along `n`. `n`
+/// itself where the triangle's texture coordinates span no area, or are
+/// so stretched or sheared that the two directions of growing u and v
+/// are no pair ([`TEXTURE_FRAME`]), or the result is no direction. A fragment stage
+/// finds the same two directions from how position and coordinates
+/// change across the screen, and holds them to the same test.
+fn mapped_normal(tri: &Triangle, n: V, finish: &crate::Finish, uv: [f32; 2], read: &Read<'_>) -> V {
+    let Some(texture) = &finish.normal else { return n };
+    let [uv0, uv1, uv2] = tri.uv;
+    let (du1, dv1, du2, dv2) = (uv1[0] - uv0[0], uv1[1] - uv0[1], uv2[0] - uv0[0], uv2[1] - uv0[1]);
+    let det = du1 * dv2 - du2 * dv1;
+    // Towards growing u and growing v, a metre for each unit of them.
+    let along = scale(sub(scale(tri.e1, dv2), scale(tri.e2, dv1)), 1. / det);
+    let down = scale(sub(scale(tri.e2, du1), scale(tri.e1, du2)), 1. / det);
+    // Each a direction of some length, and the two not along one line:
+    // a texture stretched to a line across the triangle has no frame.
+    let (la, ld) = (dot(along, along).sqrt(), dot(down, down).sqrt());
+    let spanned = cross(along, down);
+    let within = |long: f32| long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1;
+    if !(within(la)
+        && within(ld)
+        && la.min(ld) > TEXTURE_FRAME * la.max(ld)
+        && dot(spanned, spanned).sqrt() > TEXTURE_FRAME * la * ld)
+    {
+        return n;
+    }
+    let t = sub(along, scale(n, dot(n, along)));
+    let long = dot(t, t).sqrt();
+    if !within(long) {
+        return n;
+    }
+    let t = scale(t, 1. / long);
+    let b = cross(n, t);
+    let b = if dot(b, down) > 0. { scale(b, -1.) } else { b };
+    let [x, y, z, _] = read.at(texture, true, uv);
+    let (x, y, z) = ((x * 2. - 1.) * finish.normal_scale, (y * 2. - 1.) * finish.normal_scale, z * 2. - 1.);
+    let turned = add(add(scale(t, x), scale(b, y)), scale(n, z));
+    let long = dot(turned, turned).sqrt();
+    if !(long > 1e-6 && long < 1e6) {
+        return n;
+    }
+    scale(turned, 1. / long)
+}
+
+/// How a finish's textures are read at one pixel: at the level its
+/// footprint asks for ([`crate::Levels::level`]), from levels made once
+/// a frame for each texture and reading.
+struct Read<'a> {
+    levels: &'a std::cell::RefCell<std::collections::HashMap<(usize, bool), std::rc::Rc<crate::Levels>>>,
+    /// How the texture coordinates change to the next pixel across the
+    /// screen and to the next down it.
+    across: [f32; 2],
+    down: [f32; 2],
+}
+
+impl Read<'_> {
+    fn at(&self, texture: &std::sync::Arc<crate::Texture>, plain: bool, uv: [f32; 2]) -> [f32; 4] {
+        let key = (std::sync::Arc::as_ptr(texture) as usize, plain);
+        let levels = self
+            .levels
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| std::rc::Rc::new(texture.levels(plain)))
+            .clone();
+        levels.sample(uv, levels.level(self.across, self.down))
+    }
+}
+
+/// What a placement with a finish sends to the eye along `-dir` from a
+/// point with texture coordinates `uv`, lit by the normal `n`: the sun's
+/// part by [`crate::shade::Matter::lit`] where `sun` says it arrives,
+/// the environment's by [`crate::shade::Matter::under_sky`] dimmed by
+/// the occlusion texture, and what the surface sends of itself. `base`
+/// is the material's colour without its texture's: every texture of a
+/// finish, that one too, is read through `read`.
+#[allow(clippy::too_many_arguments)]
+fn finished(
+    tri: &Triangle,
+    placed: &crate::GeometrySurface,
+    finish: &crate::Finish,
+    base: V,
+    n: V,
+    uv: [f32; 2],
+    dir: V,
+    env: V,
+    sun: Option<&crate::SunParams>,
+    read: &Read<'_>,
+) -> V {
+    let base = match &placed.texture {
+        Some(texture) => {
+            let [r, g, b, _] = read.at(texture, false, uv);
+            mul(base, [r, g, b])
+        }
+        None => base,
+    };
+    let measures = finish.metallic_roughness.as_ref().map_or([1.; 4], |t| read.at(t, true, uv));
+    let matter = crate::shade::Matter {
+        base,
+        metallic: finish.metallic * measures[2],
+        roughness: finish.roughness * measures[1],
+    };
+    let n = mapped_normal(tri, n, finish, uv, read);
+    let to_eye = scale(dir, -1.);
+    let open = finish
+        .occlusion
+        .as_ref()
+        .map_or(1., |t| 1. + finish.occlusion_strength * (read.at(t, true, uv)[0] - 1.));
+    let mut colour = scale(mul(matter.under_sky(n, to_eye), env), open);
+    if let Some(sun) = sun {
+        colour = add(colour, mul(matter.lit(n, to_eye, sun.direction), sun.irradiance));
+    }
+    let glow = finish.emissive_texture.as_ref().map_or(finish.emissive, |t| {
+        let [r, g, b, _] = read.at(t, false, uv);
+        mul(finish.emissive, [r, g, b])
+    });
+    add(colour, glow)
 }
 
 /// What a surface stage is given where a ray meets a placement it draws
@@ -336,10 +475,16 @@ pub const MAX_EXTENT: usize = 4096;
 /// sun is behind the triangle or behind `n`.
 fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
     let cos = dot(n, sun.direction);
-    if cos <= 0. || dot(facing, sun.direction) <= 0. || accel.nearest(o, sun.direction).is_some() {
+    if cos <= 0. || !sun_reaches(accel, sun, o, facing) {
         return [0.; 3];
     }
     scale(sun.irradiance, cos / std::f32::consts::PI)
+}
+
+/// Whether the sun's light arrives at `o` on a triangle facing `facing`:
+/// the sun is in front of the triangle and nothing stands in the way.
+fn sun_reaches(accel: &Accel, sun: &crate::SunParams, o: V, facing: V) -> bool {
+    dot(facing, sun.direction) > 0. && accel.nearest(o, sun.direction).is_none()
 }
 
 /// The lighting a real-time renderer is checked against, through the centre
@@ -347,7 +492,8 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
 /// nothing in the way, plus the sun with its exact shadow. A surface is
 /// lit by its mesh's normals, blended across each triangle, and by the
 /// triangle's own where the mesh gives none; both on the eye's side. No
-/// light bounces.
+/// light bounces. A placement with a finish is lit by the same normal,
+/// turned by its normal texture, through [`crate::shade::Matter`].
 /// Then the scene's particles, each emitter's in the order they are drawn,
 /// where nothing opaque is nearer along the pixel's ray.
 ///
@@ -374,6 +520,28 @@ pub fn shaded_as(
     height: usize,
     surface: &dyn Fn(&crate::Staged, &SurfaceInputs) -> [f32; 3],
 ) -> Result<Vec<[f32; 4]>, &'static str> {
+    shaded(snapshot, width, height, surface, true)
+}
+
+/// What [`shaded_at`] would give were every texture of a finish read as
+/// the image alone, whatever its footprint: not what a scene looks like,
+/// but what a check holds a frame against to show that its picture
+/// depends on the smaller levels.
+#[doc(hidden)]
+pub fn shaded_without_levels(snapshot: &Snapshot, width: usize, height: usize) -> Result<Vec<[f32; 4]>, &'static str> {
+    if snapshot.geometry.iter().any(|placed| placed.stage.is_some()) {
+        return Err("unsupported");
+    }
+    shaded(snapshot, width, height, &|_, given| mul(given.base, given.light), false)
+}
+
+fn shaded(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+    surface: &dyn Fn(&crate::Staged, &SurfaceInputs) -> [f32; 3],
+    levelled: bool,
+) -> Result<Vec<[f32; 4]>, &'static str> {
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
@@ -381,6 +549,7 @@ pub fn shaded_as(
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let (right, up, forward) = crate::facing(c);
+    let levels = std::cell::RefCell::new(std::collections::HashMap::new());
     let sprays: Vec<_> =
         snapshot.emitters.iter().zip(crate::sprayed(snapshot.emitters.iter().map(|e| &e.params), c)).collect();
     Ok((0..width * height)
@@ -404,9 +573,34 @@ pub fn shaded_as(
                         light = add(light, sunlight(&accel, sun, o, n, facing));
                     }
                     let (base, uv) = base_at(snapshot, tri, at);
-                    match placed(snapshot, tri).and_then(|placed| placed.stage.as_ref()) {
+                    let placement = placed(snapshot, tri);
+                    match placement.and_then(|placed| placed.stage.as_ref()) {
                         Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
-                        None => mul(base, light),
+                        None => match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
+                            Some((placed, finish)) => {
+                                let sun = snapshot.sun.as_ref().filter(|sun| sun_reaches(&accel, sun, o, facing));
+                                // The pixel's partners in its two by two
+                                // block, as a device differences them.
+                                let (x, y) = (pixel % width, pixel / width);
+                                let to = |x: usize, y: usize| {
+                                    let u = (x as f32 + 0.5) / width as f32;
+                                    let v = 1. - (y as f32 + 0.5) / height as f32;
+                                    let dir = add(add(sub(c.lower_left, c.origin), scale(c.horizontal, u)), scale(c.vertical, v));
+                                    // Where that pixel's ray meets the
+                                    // triangle's plane, on it or beyond.
+                                    let t = dot(sub(tri.a, c.origin), tri.n) / dot(dir, tri.n);
+                                    let there = coordinates(tri, add(c.origin, scale(dir, t)));
+                                    [there[0] - uv[0], there[1] - uv[1]]
+                                };
+                                let read = if levelled {
+                                    Read { levels: &levels, across: to(x ^ 1, y), down: to(x, y ^ 1) }
+                                } else {
+                                    Read { levels: &levels, across: [0.; 2], down: [0.; 2] }
+                                };
+                                finished(tri, placed, finish, tri.r, n, uv, dir, env, sun, &read)
+                            }
+                            None => mul(base, light),
+                        },
                     }
                 }
             };
@@ -547,7 +741,10 @@ pub fn primary_at(
 }
 
 /// Render `width` by `height` pixels. Pixel centres sample the camera's image
-/// plane, so every extent shows the same field of view.
+/// plane, so every extent shows the same field of view. A placement with
+/// a finish or a stage is traced as the plain scattering surface of its
+/// base colour: this is the picture of a worker without a device, and
+/// [`shaded_at`] is what a renderer is held to.
 pub fn frame_at(
     snapshot: &Snapshot,
     width: usize,

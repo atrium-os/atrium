@@ -107,6 +107,7 @@ void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
 #define RDNA2_FE_CQ_PAGES	64u		/* CQ_BYTES / 4 KiB */
 struct atrium_gpu_copy_op;
 bool	rdna2_fe_copy_on(struct rdna2_softc *sc);
+bool	rdna2_fe_copy_unchecked(struct rdna2_softc *sc);
 void	*rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame,
 	    uint32_t uid, int *err);	/* blame, uid: as rdna2_fe_q_new */
 int	rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
@@ -118,7 +119,27 @@ uint32_t rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid);
 #define RDNA2_FE_CQ_DEAD	2
 int	rdna2_fe_cq_state(struct rdna2_softc *sc, void *q, uint32_t seq);
 int	rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q, uint32_t head);
-void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q);
+void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q, bool charge);
+
+/* A settle wait (fe/queue.rs): the engine's progress, in 1 ms steps. */
+#define	RDNA2_FE_SETTLE_MS	30000	/* the cap */
+#define	RDNA2_FE_STALL_MS	1000	/* stuck: no progress this long */
+/*
+ * At the cap, the ring head's owner is charged only if that one submission
+ * has been the head this long: a 256 MiB submission takes well under it at
+ * any working rate. Shorter (the head kept changing: everything moved, if
+ * slowly, say with graphics using the bandwidth), the reset is uncharged.
+ */
+#define	RDNA2_FE_HEAD_MS	10000
+struct rdna2_fe_wait {
+	uint32_t	last;		/* SDMA0 read pointer */
+	uint32_t	stall_ms;	/* since it last moved */
+	uint32_t	total_ms;
+};
+void	rdna2_fe_wait_begin(struct rdna2_softc *sc, struct rdna2_fe_wait *w);
+bool	rdna2_fe_wait_tick(struct rdna2_softc *sc, struct rdna2_fe_wait *w);
+uint32_t rdna2_fe_sdma_stuck(struct rdna2_softc *sc);
+uint32_t rdna2_fe_head_ms(struct rdna2_softc *sc);
 void	rdna2_fe_cq_free(struct rdna2_softc *sc, void *q);
 
 uint64_t rdna2_fe_irqs(struct rdna2_softc *sc, int *msi);

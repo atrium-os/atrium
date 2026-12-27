@@ -172,6 +172,9 @@ struct rdna2_softc {
 	bool			clean_reset;
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
+	u_int			dummy_dirty;	/* handovers that found it non-zero */
+	uint64_t		canary_mc[2];	/* the aperture probe's pages */
+	uint64_t		ap_lo, ap_hi;	/* its read-back, at the last write */
 	u_int			clean_hangs;	/* inject 0x800: hung so far */
 	uint32_t		excl_kind;
 	uint64_t		excl_owner;
@@ -269,6 +272,7 @@ struct rdna2_softc {
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
+	uint64_t		vmid_last[16];	/* each VMID's last page number */
 	bitstr_t		*pt_used;
 	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
@@ -295,6 +299,9 @@ struct rdna2_softc {
 	struct mtx		sdma_mtx;	/* the SDMA0 ring */
 	bool			sdma_wedged;	/* halted: copy work fails */
 	u_int			sdma_resets;	/* engine resets after a hang */
+	u_int			copy_charges;	/* of those, charged to an app */
+	uint32_t		copy_charge_uid; /* the last one's uid */
+	u_int			copy_uncharged;	/* resets at a close, uncharged */
 	struct rdna2_cq_track	*cq_live[16];	/* by window slot, sdma_mtx */
 	bool			copy_on;	/* copy queues offered */
 	uint32_t		cq_slots;	/* kernel IB windows in use */
@@ -316,7 +323,7 @@ struct rdna2_softc {
  * kenv hw.atrium_rdna2.inject bits. Every bit is reserved here, on main,
  * before any branch uses it, so two branches never take the same one:
  *   0x1 .. 0x4000     defined below (main)
- *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page; not for main)
+ *   0x8000            NO_FAULT_DEFAULT  (rdna2-dummy-page only, a diagnostic; reserved)
  *   0x10000           COPY_UNCHECKED    (rdna2-copy-bound)
  *   0x20000           SETTLE_SHORT      (rdna2-copy-bound)
  *   0x40000           SETTLE_NOHEAD     (rdna2-copy-bound)
@@ -363,15 +370,37 @@ struct rdna2_softc {
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
+/* (0x8000: rdna2-dummy-page's.) Copy requests are not checked against the
+ * VM's bindings (fe/vm.rs copy_claim): a client's copy can fault again, so
+ * si_client_test checks the fault stays inside its VM. */
+#define RDNA2_INJECT_COPY_UNCHECKED 0x10000
+/* A settle wait's cap is 10 ms, not RDNA2_FE_SETTLE_MS, and the ring head
+ * counts as stuck at once (RDNA2_FE_HEAD_MS 0): si_client_test 9e and 9g
+ * reach the cap behind copy work that is still moving, and it is charged
+ * to the head's owner. */
+#define RDNA2_INJECT_SETTLE_SHORT 0x20000
+/* As SETTLE_SHORT, but the head never counts as stuck: si_client_test 9f,
+ * the cap reached while the head keeps changing (reset uncharged). */
+#define RDNA2_INJECT_SETTLE_NOHEAD 0x40000
+/* sysctl dummy_plant works (EPERM without this bit, set at attach): the
+ * handover check's positive control. */
+#define RDNA2_INJECT_DUMMY_PLANT 0x80000
 /*
  * The hq self-test's negative controls, each one old way of dead ranges:
  * DEAD_WIDEN keeps one range and widens it over what landed between two
- * resets; DEAD_NONE records none for a compute queue reset. (0x8000:
- * rdna2-dummy-page's; 0x10000 to 0x40000: rdna2-copy-bound's; 0x80000:
- * dummy_plant.)
+ * resets; DEAD_NONE records none for a compute queue reset.
  */
 #define RDNA2_INJECT_DEAD_WIDEN	0x100000
 #define RDNA2_INJECT_DEAD_NONE	0x200000
+/*
+ * A queue reset meets the race its dead range is for: between its fence
+ * read and the wave kill, the CPU writes the fence forward to the hung
+ * work's number, as the CP can when the kill lets it run on. The hung work
+ * must still read failed. With DEAD_LATE too, the reset takes the fence
+ * from after the kill (the old order), and the hung work reads DONE.
+ */
+#define RDNA2_INJECT_DEAD_RACE	0x400000
+#define RDNA2_INJECT_DEAD_LATE	0x800000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
 #define RDNA2_CLEAN_WINDOW_S	60
@@ -417,6 +446,10 @@ int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
+uint64_t rdna2_hub_ctx_end(struct rdna2_softc *sc, bool gc, u_int vmid);
+int	rdna2_gmc_canary(struct rdna2_softc *sc, uint32_t v, uint64_t *mc);
+void	rdna2_gmc_aperture(struct rdna2_softc *sc, uint64_t *lo,
+	    uint64_t *hi);
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
@@ -546,6 +579,8 @@ bool	rdna2_sdma_quiesce(struct rdna2_softc *sc);
 void	rdna2_sdma_restore(struct rdna2_softc *sc, bool was_on);
 int	rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on);	/* hq_mtx */
 bool	rdna2_sdma_done(uint32_t seq);
+uint32_t	rdna2_sdma_rptr(struct rdna2_softc *sc);
+uint32_t	rdna2_sdma_next(void);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
 void	rdna2_sdma_wedge(struct rdna2_softc *sc);
@@ -573,7 +608,8 @@ struct rdna2_vm {
 #define RDNA2_VM_UC	(1ull << 62)
 int	rdna2_vm_init(struct rdna2_softc *sc);
 void	rdna2_vm_fini(struct rdna2_softc *sc);
-int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);
+int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm,
+	    uint64_t end);
 void	rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm);
 int	rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 	    vm_paddr_t pa, uint64_t prot);
