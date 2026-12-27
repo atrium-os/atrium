@@ -560,6 +560,10 @@ pub struct Kernel<M: Mem> {
     pub(crate) entry: u64,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
+    /// By how much at most a count the kernel was told lay below
+    /// one it was told before ([`Kernel::went_back`]). Not state
+    /// the model has: what the machine's counters did.
+    pub(crate) back: u64,
     /// How many waits ever had a deadline.
     pub(crate) timed_waits: u64,
     /// Whether the kernel is handed what its cores run.
@@ -890,6 +894,7 @@ impl<M: Mem> Kernel<M> {
                 joined: [0; 64],
                 entry: 1,
                 time: 0,
+                back: 0,
                 timed_waits: 0,
                 #[cfg(any(test, feature = "test-memory"))]
                 zero_step: columen_abi::ZERO_STEP,
