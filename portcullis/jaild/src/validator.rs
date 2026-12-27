@@ -136,6 +136,14 @@ pub fn resolve_sysfil(
     if let Some(name) = &req.syscall_profile {
         fork_ceilings(req, policy, name)?;
         needs_network(req, policy, name)?;
+        /* A profile that allows no system call is a part other classes
+         * include (`networked-sockets`), not a class a jail can run in. */
+        if resolve(name)?.syscalls.as_deref() == Some("") {
+            return Err(JaildError::PolicyViolation {
+                rule:   "sysfil.part",
+                detail: format!("{name:?} is a part of other classes, not a class"),
+            });
+        }
     }
     match &req.syscall_profile {
         /* An app under the debugger also gets what lldb-server does: the
@@ -1972,6 +1980,11 @@ mod tests {
         assert_eq!(rule(&r), "sysfil.memory_limit");
         r.rctl = Some(crate::protocol::RctlLimits { memoryuse_mb: Some(512), ..Default::default() });
         assert_eq!(rule(&r), "ok");
+        // The sockets part is not a class: no jail gets it by name, with a network or without.
+        r.syscall_profile = Some("networked-sockets".into());
+        assert_eq!(rule(&r), "sysfil.part");
+        r.network = crate::protocol::NetworkConfig::Isolated;
+        assert_eq!(rule(&r), "sysfil.part");
     }
 
     /// ★ On a kernel without sysfil the filter is dropped (the jail would

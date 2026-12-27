@@ -1010,6 +1010,8 @@ network. Now:
   queries (`modfind`, `kldstat` and the like). With them a Windows app that asked only
   for the network could have made a process with no memory limit, which is the condition
   `windows-spawn` exists to enforce, and could have learned which modules are loaded.
+  A profile that allows no system call is such a part and not a class: jaild refuses a
+  jail that names one (`sysfil.part`), so no manifest gets `networked-sockets` by name.
   `windows-networked` has exactly the system calls of `windows`;
   `windows-spawn-networked` exactly those of `windows-spawn`. The other `networked` apps
   keep the module queries for now; narrowing that is a question for that class.
