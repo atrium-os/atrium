@@ -73,6 +73,13 @@ smoke-overflow-own = ["smoke"]
 # a second once it runs: the kernel sees a count below an earlier one
 # and the machine must stop (review finding C-T-14).
 smoke-back = ["smoke"]
+# The first started core sets its time counter forward by a hundredth
+# of a second once it runs, by a write of the counter or of the
+# register for its adjustment: the core sees it at its next entry and
+# the machine must stop before a wait ends early (review finding
+# C-T-17).
+smoke-forward = ["smoke"]
+smoke-forward-adjust = ["smoke"]
 # The last of three processors takes the kernel's lock and keeps it:
 # the boot core, which comes for it next, gives up, says who had it,
 # and stops.

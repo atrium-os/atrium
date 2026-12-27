@@ -35,7 +35,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 249; else gate_begin columen-smoke 243; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 255; else gate_begin columen-smoke 249; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -610,6 +610,24 @@ check "the core that saw it said so and stopped the machine, once" 1,1 \
     "$(has "^columen: STOP a core's time counter was behind another's by more than the processors' counters may differ"),$(has '^columen: STOP')"
 check "every processor had started in step before it" 1,0 \
     "$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out')"
+
+# A time counter set forward on one core (review finding C-T-17) fires
+# that core's deadlines early, and another core sees it only when it
+# enters after it. Each core watches the register that holds what was
+# added to its counter, and asks it before it tells the kernel the
+# time. Two images have the first started core set its counter forward
+# by a hundredth of a second, one by a write of the counter and one by
+# a write of that register: the core itself must stop the machine at
+# its next entry, and not for a count seen behind.
+for forward in forward forward-adjust; do
+    FORWARD="$(sh "$ROOT/scripts/columen-image.sh" --smoke-$forward)" || gate_abort "the images did not build"
+    boot "$FORWARD" "$LOG.$forward"
+    check "a counter set forward after the start ($forward): the run ended through the exit port, stopped" 35 "$code"
+    check "the core whose counter it was said so and stopped the machine, once" 1,1,1 \
+        "$(has "^columen: STOP a processor's time counter was written after it started, on core 1$"),$(has '^columen: STOP'),$(has '^columen: the machine is stopped by core 1$')"
+    check "it watched the register, and every processor had started in step" 1,1,0 \
+        "$(has '^columen: a write of the time counter is watched for, by the register for its adjustment$'),$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out\|has no register for')"
+done
 
 # A fault before the kernel has made its own tables is taken through
 # the image's first ones: said, with the stack it was taken on (the

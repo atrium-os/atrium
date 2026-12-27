@@ -370,6 +370,10 @@ struct Wake {
 
 /// What a core says that stops the machine for a time counter out
 /// of step.
+/// Why the machine stops when a core finds its time counter written
+/// since it started (review finding C-T-17).
+const MOVED: &str = "a processor's time counter was written after it started";
+
 const BEHIND: &str =
     "a core's time counter was behind another's by more than the processors' counters may differ";
 
@@ -721,6 +725,17 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
     );
 }
 
+/// Has the core watch the register for its time counter's
+/// adjustment, where the processor says it has one (CPUID leaf 7,
+/// EBX bit 1): a write of the counter is then seen by the core
+/// itself at its next entry (review finding C-T-17).
+fn watch(hw: &mut Hw) {
+    let [_, has, ..] = hw.cpu().cpuid(7, 0);
+    if has & (1 << 1) != 0 {
+        hw.watch_counter();
+    }
+}
+
 /// A started core's own state, made in its own pages.
 ///
 /// Not part of [`arrived`]: what is built here on the way to those
@@ -746,7 +761,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
         once: facts.once,
     };
     let memory = core.memory();
-    Hw::new(core, &setup).and_then(|hw| {
+    Hw::new(core, &setup).and_then(|mut hw| {
+        watch(&mut hw);
         // SAFETY: the pages are the rest of this core's own of the
         // ones the boot took for the image: free memory given to
         // nothing else, and no other core is told of them.
@@ -941,6 +957,11 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     serial.decimal(u64::from(apart.made()));
                     serial.text(" exchanges\n");
                 }
+                if !local.hw.counter_watched() {
+                    serial.text("columen: processor ");
+                    serial.decimal(u64::from(local.number));
+                    serial.text(" has no register for its time counter's adjustment: a write of its counter is not watched for\n");
+                }
                 serial.text("columen: processor ");
                 serial.decimal(u64::from(local.number));
                 serial.text(" runs, number ");
@@ -1033,6 +1054,38 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             0x10,
             now.saturating_sub(back),
         );
+        // The write shows in the register this core watches, and
+        // the core would see it itself. This image is for the other
+        // check, the one a core makes of another's count, so the
+        // core takes the register as it is now.
+        if local.hw.counter_watched() {
+            local.hw.watch_counter();
+        }
+    }
+    // Two smoke images have it set forward by as much, one through
+    // the counter and one through the register for its adjustment:
+    // the core must see it at its next entry, before it tells the
+    // kernel a time that ends waits early, and stop the machine.
+    #[cfg(feature = "smoke-forward")]
+    if local.number == 1 {
+        let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
+        let now = local.hw.cpu().time();
+        columen_hal::features::control::Registers::set_msr(
+            local.hw.cpu_mut(),
+            0x10,
+            now.saturating_add(on),
+        );
+    }
+    #[cfg(feature = "smoke-forward-adjust")]
+    if local.number == 1 {
+        use columen_hal::features::control::Registers;
+        let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
+        let had = Registers::msr(local.hw.cpu(), columen_hal::x86_64::COUNTER_ADJUST);
+        Registers::set_msr(
+            local.hw.cpu_mut(),
+            columen_hal::x86_64::COUNTER_ADJUST,
+            had.wrapping_add(on),
+        );
     }
     // A smoke image has the last processor of three take the
     // kernel's lock and keep it: the boot core, which comes for it
@@ -1073,7 +1126,15 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 // Whether it fired is asked before the time is read:
                 // one that fires between the two is not early.
                 let fired = local.hw.timer_fired();
-                let now = local.hw.time();
+                // A counter that was written is not the time: the
+                // kernel is told nothing new, so no wait ends by
+                // it, and the machine stops below.
+                let moved = !local.hw.counter_stands();
+                let now = if moved {
+                    shared.booted.kernel.now()
+                } else {
+                    local.hw.time()
+                };
                 shared.booted.kernel.advance(now);
                 let timed = if fired {
                     let ended = shared.booted.kernel.expire(local.number, &mut local.hw);
@@ -1145,7 +1206,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 let behind = out_of_step(&local.facts, &shared.booted.kernel);
                 drop(shared);
                 match frame {
-                    Some(Ok(_)) if behind => {}
+                    Some(Ok(_)) if behind || moved => {}
                     Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
                         #[cfg(feature = "test")]
                         {
@@ -1166,6 +1227,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 }
                 again = matches!(next, Ok(Next::Looks));
                 match (next, local.hw.broken()) {
+                    _ if moved => Some(MOVED),
                     _ if behind => Some(BEHIND),
                     (Ok(_), None) => None,
                     (Err(_), _) => Some("the kernel found its own memory wrong"),
@@ -1438,6 +1500,16 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
+    watch(&mut hw);
+    let _ = writeln!(
+        serial,
+        "columen: {}",
+        if hw.counter_watched() {
+            "a write of the time counter is watched for, by the register for its adjustment"
+        } else {
+            "the processor has no register for its time counter's adjustment: a write of the counter is seen only by another core, after the fact"
+        }
+    );
     let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let patience = Patience::new(
         match booted.told.time_hz {
@@ -1937,6 +2009,9 @@ fn user(
             pending,
         );
     }
+    if local.hw.broken() == Some(columen_hal::x86_64::Broken::CounterMoved) {
+        return Err(MOVED);
+    }
     if local.hw.broken().is_some() {
         return Err("the machine did what it must not");
     }
@@ -1955,6 +2030,7 @@ fn user(
     }
     match went {
         Err(_) => return Err("the kernel found its own memory wrong"),
+        Ok(Went::Moved) => return Err(MOVED),
         Ok(Went::Unbuilt(what)) => return Err(what),
         Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
         Ok(Went::Idle) => gone(local, shared, serial),
@@ -1980,6 +2056,7 @@ fn user(
                     }
                     Ok(told) => match told.went {
                         Went::Unbuilt(what) => return Err(what),
+                        Went::Moved => return Err(MOVED),
                         Went::Idle => gone(local, shared, serial),
                         _ => {}
                     },
