@@ -63,6 +63,11 @@
  *          was read, no GPU reset came of it, and the next job runs. The
  *          control (inject 0x2000, SI_GDS_OPEN=65534, a decimal mask of
  *          VMIDs): GDS opened to them first, so gds-none must FAIL;
+ *   gdshang: (kenv excl 0, turns 0: owners at once) B's one-workgroup
+ *          job hangs, first in an endless loop, then on a refused GDS
+ *          read; while each hangs, a third account's ordinary jobs on
+ *          another queue take no longer than before (gdshang-loop,
+ *          gdshang-gds), B is killed with no GPU reset, and C runs on;
  *   gdsregs: (kenv gfxoff 1) no client VMID reaches GDS, GWS or OA: as
  *          attached, after GFXOFF and after a GPU reset; the trap handler
  *          registers are the same for all; gds_open is refused;
@@ -2649,7 +2654,8 @@ turn_modes(const char *mode)
  */
 /*
  * 64 KiB but the last workgroup's 256 bytes: the shaders' M0 can't take in
- * the very last word, and an access out of range hangs its wave.
+ * the very last word, and an access out of range hangs its wave. What those
+ * bytes hold is not known; a VMID's range covers or shuts them like the rest.
  */
 #define GDS_WORDS	(16384 - 64)
 #define GDS_RAN_AT	16384		/* where the shaders say they ran */
@@ -2867,6 +2873,112 @@ out:
 	nwg = nwg0;
 }
 
+/* `n` ordinary jobs of c, one at a time: the slowest in ms, or -errno. */
+static long
+gds_ordinary(struct cl *c, int n)
+{
+	struct timespec t0;
+	long ms, worst = 0;
+	int r;
+
+	K = &kinds[2];
+	nwg = 1;
+	while (n-- > 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		if ((r = cl_pass(c, 1, 0, 1)) != 0)
+			return (-(long)r);
+		if ((ms = ms_since(&t0)) > worst)
+			worst = ms;
+	}
+	return (worst);
+}
+
+/*
+ * Does a hung GDS access hold up anyone else? One workgroup, so the cores
+ * have room beside it: a dispatch that fills them keeps others waiting for a
+ * wave slot until it is killed, endless loop or GDS access alike. The loop
+ * goes first, as the measure of what any endless job does.
+ */
+static void
+gds_hang(void)
+{
+	static const struct kind gk = { "gds", left_gdw, left_gdr,
+	    sizeof(left_gdw), sizeof(left_gdr), GDW_OFF, GDR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const struct kind *k0 = K;
+	const size_t len = 2 * GDS_RAN_AT * sizeof(uint32_t);
+	uint32_t *w = malloc(len);
+	int nwg0 = nwg, gds, i, r, before, after, end, ran, unread;
+	long base, with, next, r0, r1;
+	struct cl b, c;
+
+	cl_none(&b);
+	cl_none(&c);
+	if (w == NULL || dev_sysctl("excl") != 0) {
+		check(0, "gdshang: owners at once", "excl %ld, want 0",
+		    dev_sysctl("excl"));
+		free(w);
+		return;
+	}
+	for (gds = 0; gds <= 1; gds++) {
+		const char *what = gds ? "a refused GDS read" : "an endless loop";
+		const char *tok = gds ? "gdshang-gds" : "gdshang-loop";
+
+		nwg = 16;		/* sizes dst: 2 MiB */
+		if ((r = tc_open(&b, 1101)) != 0 ||
+		    (r = tc_open(&c, 1102)) != 0) {
+			check(0, "gdshang: B's and C's queues", "%s", strerror(r));
+			gate(tok, 0);
+			tc_close(&b);
+			break;
+		}
+		r0 = dev_sysctl("gpu_resets");
+		base = gds_ordinary(&c, 20);
+		for (i = 0; i < 2 * GDS_RAN_AT; i++)
+			w[i] = GDS_POISON;
+		r = bo_xfer(b.dev, b.dst, w, len, 0, 1) != 0 ? errno : 0;
+		if (r == 0 && gds) {
+			K = &gk;
+			nwg = 1;
+			r = cl_pass(&b, 0, 0, 0);
+		} else if (r == 0)
+			r = cl_endless(&b);
+		usleep(200000);
+		before = cl_wait(&b, 0);
+		with = gds_ordinary(&c, 20);
+		after = cl_wait(&b, 0);
+		end = cl_wait(&b, 10000);
+		/* Read after the kill: until then the words may be in a cache. */
+		ran = unread = 0;
+		if (bo_xfer(b.dev, b.dst, w, len, 0, 0) == 0)
+			for (i = 0; i < 64; i++) {
+				ran += w[GDS_RAN_AT + i] == GDS_RAN;
+				unread += w[i] == GDS_POISON;
+			}
+		next = gds_ordinary(&c, 1);
+		r1 = dev_sysctl("gpu_resets");
+		printf("RESULT: gdshang: B, %s: submit %s; before C's jobs %s, "
+		    "after them %s, then %s; %d of 64 lanes ran up to the GDS "
+		    "read, %d words not stored; C's slowest of 20 jobs: %ld ms "
+		    "alone, %ld ms beside it, %ld ms next; gpu_resets %ld -> "
+		    "%ld\n", what, r ? strerror(r) : "ok",
+		    before ? strerror(before) : "done",
+		    after ? strerror(after) : "done", end ? strerror(end) :
+		    "done", ran, unread, base, with, next, r0, r1);
+		i = r == 0 && before == ETIMEDOUT && after == ETIMEDOUT &&
+		    end == EIO && (!gds || (ran == 64 && unread == 64)) &&
+		    base >= 0 && with >= 0 && with <= base + 50 && next >= 0 &&
+		    r0 >= 0 && r1 == r0;
+		check(i, "gdshang: C runs on beside B's hang", "%s", what);
+		gate(tok, i);
+		tc_close(&b);
+		tc_close(&c);
+	}
+	K = k0;
+	nwg = nwg0;
+	free(w);
+}
+
 static void
 slots(void)
 {
@@ -2927,6 +3039,8 @@ excl_only(const char *mode)
 		slots();
 	else if (strcmp(mode, "gds") == 0)
 		gds_leak();
+	else if (strcmp(mode, "gdshang") == 0)
+		gds_hang();
 	else if (strcmp(mode, "gdsregs") == 0)
 		gds_closed();
 	else if (strcmp(mode, "excl") == 0) {
