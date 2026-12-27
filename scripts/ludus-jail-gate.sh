@@ -174,6 +174,19 @@ case ${LUDUS_GATE_BIG_FIGURE:-0} in
     ;;
 *) gate_abort "LUDUS_GATE_BIG_FIGURE takes 0 or 1, not $LUDUS_GATE_BIG_FIGURE" ;;
 esac
+# The same yard lit by its lamp and its spot that casts shadows, with its
+# steel orb (LUDUS_GATE_BIG_LIT=1 with LUDUS_GATE_BIG_FIGURE=1), is one
+# more check: lights sorted into cells and a spot's shadow map on the GPU.
+lit=0
+case ${LUDUS_GATE_BIG_LIT:-0} in
+0) ;;
+1)
+    [ "$figure" = 3 ] || gate_abort "LUDUS_GATE_BIG_LIT needs LUDUS_GATE_BIG_FIGURE=1"
+    lit=1
+    figure=4
+    ;;
+*) gate_abort "LUDUS_GATE_BIG_LIT takes 0 or 1, not $LUDUS_GATE_BIG_LIT" ;;
+esac
 # The renderer's own device tests, each file's as a jailed app that draws
 # on the GPU through its door (LUDUS_GATE_FIXTURES=1, iGPU stage): a check
 # for each line of the kit's fixtures.txt, which names a file of tests and
@@ -1399,7 +1412,7 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             timeout 300 /usr/local/bin/portcullis launch "$game_b" </dev/null >"$output/launch-big.txt" 2>&1 3>&- || big_rc=$?
         cleans after | tee -a "$output/big-play-cleans.txt"
         echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
-        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints|fountain|sprays|looks)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
+        grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter|crates|rows|commits|waver|joints|fountain|sprays|looks|lights|shadowed)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
         if [ "$figure" != 0 ]; then
             # The fountain sprayed on the GPU: its emitter sent every step
             # of the play's 600, each frame blended and shown.
@@ -1407,6 +1420,10 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             # admitted and the GPU's compiler took: every frame shown.
             check "the yard's ball is drawn by the yard's own surface stage on the GPU" "0 1 1 1" \
                 "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "looks" { l = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print l + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
+            # The lamp, and the spot with its shadow map, where the big
+            # play is lit: both in the level and every frame shown.
+            [ "$lit" = 0 ] || check "the yard's lamp and its spot that casts shadows light it on the GPU" "0 1 2 1 1" \
+                "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "lights" { l = $2 } $1 == "shadowed" { d = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print l + 0, d + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
             check "the yard's fountain sprays on the GPU" "0 1 1 600 1" \
                 "$big_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-big.txt" || true) $(awk '$1 == "fountain" { f = $2 } $1 == "sprays" { n = $2 } $1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print f + 0, n + 0, (s != "" && s == c) + 0 }' "$output/launch-big.txt")"
             # The waver swayed by its cooked clip, on the GPU: two joints

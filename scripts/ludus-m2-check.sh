@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 21
+gate_begin ludus-m2 22
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -109,6 +109,8 @@ ran "a material's surface function cooks to a stage a worker admits, a look set 
     a_stage_built_with_the_optimiser_is_admitted_too
     a_look_set_by_the_game_is_the_stage_set_by_hand_and_costs_only_its_numbers
     the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte"
+ran "the yard lit by a lamp and a spot that casts shadows, with a steel orb, costs no step a byte" "
+    the_lit_yard_has_its_lamp_its_spot_and_its_steel_orb_and_they_cost_no_step_a_byte"
 ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
     a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "

@@ -2979,6 +2979,25 @@ backend or the iGPU.
   1,303 of 638,339 pixels differ, 63,455 of them in a shadow; with half
   a metre it is past the last and evenly lit.
 
+### 9.29 M5.1, step 7: the closing run, as prepared
+
+Not yet run: it needs the iGPU.
+
+- **The yard relit.** `make-yard.py --lit` adds a polished steel orb, a
+  warm 300 W lamp over the ramp and a cool 500 W spot straight down
+  over the fountain that casts shadows. The yard prints `lights` and
+  `shadowed`; its host test (`the_lit_yard_has_its_lamp_…`, in the M2
+  gate, 22 items) holds that lights standing still cost a step no byte.
+- **In the jailed iGPU gate.** `LUDUS_BIG_LIT=1` beside
+  `LUDUS_BIG_FIGURE=1` lights the big play's yard and adds one counted
+  check (the lamp and the shadowed spot in the level, every frame
+  shown): 61 in the guest where there were 60. Without it the big play
+  is M5's, so its frame time stays comparable with M5's 24.9 ms.
+- **To run, in three boots:** the fixtures stage once (the reference
+  program's 34 tests on the iGPU), and the 1080p big play with and
+  without `LUDUS_BIG_LIT`, three frame-time medians each; M4's game at
+  1080p the same way is still owed (§9.21).
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

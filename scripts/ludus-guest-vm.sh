@@ -44,7 +44,11 @@ python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring" >/dev/null
     gate_abort "the yard did not cook"
 # The yard with its waver, its fountain and its toon ball, for a big play
 # that asks for them (LUDUS_BIG_FIGURE=1).
-python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain --toon >/dev/null
+# LUDUS_BIG_LIT=1 lights it too: a lamp, a spot that casts shadows, a
+# steel orb.
+lit=
+[ "${LUDUS_BIG_LIT:-0}" != 1 ] || lit=--lit
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain --toon $lit >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-figure/yard.gltf" "$stage/kit/bundle-figure" >"$evidence/cook-figure.log" ||
     gate_abort "the yard with its waver, fountain and toon ball did not cook: $(tail -3 "$evidence/cook-figure.log")"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
@@ -345,7 +349,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         done
         igpu=1
     fi
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
@@ -371,7 +375,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     [ -n "${LUDUS_BIG_PLAY:-}" ] && [ -n "${LUDUS_BIG_CRATES:-}" ] && crates=1
     # And the waver's, the fountain's and the toon ball's, when the big
     # play has them.
-    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 3))
+    [ -n "${LUDUS_BIG_PLAY:-}" ] && [ "${LUDUS_BIG_FIGURE:-0}" = 1 ] && crates=$((crates + 3 + ${LUDUS_BIG_LIT:-0}))
     # And one for each file of the renderer's tests run in the guest.
     [ "${LUDUS_FIXTURES:-0}" != 1 ] || crates=$((crates + 4))
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the yard: a small glTF scene for the Ludus checks.
 
-    make-yard.py OUT_DIR [--figure] [--fountain] [--toon]
+    make-yard.py OUT_DIR [--figure] [--fountain] [--toon] [--lit]
 
 Writes yard.gltf, yard.bin and ground.png. It uses each way a glTF file
 holds data that the cooker reads: a buffer in a file, a buffer in a data
@@ -38,6 +38,12 @@ that finds a model of that name sprays from it.
 With --toon the ball's red material is drawn by a surface stage of the
 yard's own: toon.surface.glsl, written beside the scene, which lights it
 in three flat steps with a blue dark side.
+
+With --lit the yard is lit by more than its sun: a polished steel orb
+half a metre across stands at x = 2, z = 4 (no body); a warm lamp of
+300 W hangs a metre and a half over the ramp and reaches 6 m; and a
+cool spot of 500 W shines straight down from 3.5 m over where the
+fountain stands, 0.5 radians wide, reaching 8 m and casting shadows.
 """
 import base64, json, math, struct, sys, zlib
 from pathlib import Path
@@ -235,6 +241,30 @@ def main():
         scene_nodes.append(len(nodes))
         nodes.append({"name": "fountain", "mesh": post, "translation": [5.5, 0.1, 2], "scale": [0.4, 0.1, 0.4]})
 
+    lights_more = []
+    if "--lit" in sys.argv[2:]:
+        # The sphere's accessors again, with a material of its own.
+        steel = len(meshes)
+        meshes.append({"name": "orb", "primitives": [dict(meshes[sphere]["primitives"][0], material=4 + len(materials_more))]})
+        materials_more.append({"name": "steel", "doubleSided": True,
+                               "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.9, 0.92, 1],
+                                                        "metallicFactor": 1, "roughnessFactor": 0.3}})
+        # A light's candela are its watts all round over four pi, times 683.
+        candela = lambda watts: watts * 683 / (4 * math.pi)
+        lights_more += [
+            {"type": "point", "color": [1, 0.8, 0.6], "intensity": candela(300), "range": 6},
+            {"type": "spot", "color": [0.7, 0.85, 1], "intensity": candela(500), "range": 8,
+             "spot": {"innerConeAngle": 0.3, "outerConeAngle": 0.5}},
+        ]
+        scene_nodes.extend(range(len(nodes), len(nodes) + 3))
+        nodes.extend([
+            {"name": "orb", "mesh": steel, "translation": [2, 0.5, 4], "scale": [0.5, 0.5, 0.5]},
+            {"name": "lamp", "translation": [-5.25, 1.5, 2.5], "extensions": {"KHR_lights_punctual": {"light": 1}}},
+            # Turned a quarter about x: its -z, the way it shines, is down.
+            {"name": "spot", "translation": [5.5, 3.5, 2], "rotation": [math.sin(-math.pi / 4), 0, 0, math.cos(-math.pi / 4)],
+             "extras": {"ludus": {"shadow": True}}, "extensions": {"KHR_lights_punctual": {"light": 2}}},
+        ])
+
     red = {"name": "red", "doubleSided": True,
            "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1], "metallicFactor": 0}}
     if "--toon" in sys.argv[2:]:
@@ -246,7 +276,7 @@ def main():
         "asset": {"version": "2.0", "generator": "atrium ludus-cook/fixtures/make-yard.py"},
         "extensionsUsed": ["KHR_lights_punctual"],
         "extensions": {"KHR_lights_punctual": {"lights": [
-            {"type": "directional", "color": [1, 1, 1], "intensity": 2049}]}},
+            {"type": "directional", "color": [1, 1, 1], "intensity": 2049}] + lights_more}},
         "scene": 0,
         "scenes": [{"nodes": scene_nodes}],
         "nodes": nodes,
