@@ -24,7 +24,11 @@ SECTIONS
         *(.got .got.*)
     } :rodata
 
-    .data : ALIGN(4096) {
+    /* Not `.data`'s own alignment: a program with nothing in it has
+       no `.data`, and `.bss` begins the part. */
+    . = ALIGN(4096);
+
+    .data : {
         *(.data .data.*)
     } :data
 

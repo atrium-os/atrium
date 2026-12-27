@@ -83,6 +83,8 @@ struct Small {
     caller_leaves: Cell<Option<u32>>,
     /// Refuse the mapping after so many more, with this.
     refuse_map: Cell<Option<(u32, Status)>>,
+    /// Refuse to make untyped memory from a chunk, for no reason.
+    refuse_half: Cell<bool>,
     /// The root CNode of whoever makes the call.
     root: Cell<Id>,
 }
@@ -122,6 +124,7 @@ impl Small {
             undeleted: Cell::new((0, 0)),
             caller_leaves: Cell::new(None),
             refuse_map: Cell::new(None),
+            refuse_half: Cell::new(false),
             root: Cell::new(ROOT),
         };
         for id in [ROOT, CLIENTS] {
@@ -372,7 +375,8 @@ impl Small {
         let held = self.held.borrow().iter().any(|(id, _)| *id == cap.object);
         let mut objects = self.objects.borrow_mut();
         let memory = objects.get_mut(&cap.object).unwrap();
-        if kind == ObjectType::Untyped && bits >= memory.bits {
+        let refuse = bits < CHUNK_BITS && self.refuse_half.get() && self.root.get() == ROOT;
+        if kind == ObjectType::Untyped && (bits >= memory.bits || refuse) {
             return Err(Status::BadArgument);
         }
         if memory.children == 0 {
@@ -483,6 +487,7 @@ impl Small {
                     return Err(Status::OccupiedSlot);
                 }
                 self.blocked(cap.object)?;
+                assert!(cap.badge == 0, "a second badge");
                 let owner = method == Method::CNodeCopyOwner;
                 assert!(cap.owner || !owner);
                 let kept = Rights::from_raw(r.words[2] as u8).unwrap();
@@ -573,7 +578,7 @@ impl Gate for Small {
                     }
                 };
         let done = if put_off {
-            Err(Status::Busy)
+            Err([Status::Busy, Status::Preempted][self.random(2) as usize])
         } else {
             self.resolve(r.capability)
                 .and_then(|at| self.method(method, at, r))
@@ -940,6 +945,7 @@ impl Bench<'_> {
         let of = |kind| m.chunks.iter().filter(|c| c.kind == kind).count();
         let made: usize = m.blocks.iter().flatten().map(|b| b.made).sum();
         let count: usize = m.blocks.iter().flatten().map(|b| b.count).sum();
+        assert_eq!((m.lost, m.stuck), (of(Kind::Lost) as u32, 0));
         assert_eq!(seen.len() + of(Kind::Lost), made);
         assert_eq!(m.all as usize, count - of(Kind::Lost));
         // A slot of the root CNode for each page chunk.
@@ -1251,7 +1257,7 @@ fn a_limit_is_met_and_more_than_there_is_is_not_promised() {
     assert_eq!(b.ask(OPENERS[1], OPEN, &[6]).label, LIMIT);
     assert!(b.open(OPENERS[2], 5, true).is_some());
     assert_eq!(b.ask(MASTER, OPEN, &[1]).label, LIMIT);
-    assert_eq!(b.ask(MASTER, STATE, &[]).words(), [7, 7, 7, 21]);
+    assert_eq!(b.ask(MASTER, STATE, &[]).words(), [7, 7, 7, 21, 0, 0]);
 
     // No address space, no pages; only one, and once.
     assert_eq!(b.get(c, 1).label, REFUSED);
@@ -1335,6 +1341,57 @@ fn letting_go_in_part_is_not_letting_go() {
     assert_eq!(b.gate.objects.borrow()[&space].pages.len(), 1);
     assert_eq!(b.let_go(c, other).label, DONE);
     assert_eq!(b.manager.state().free, b.manager.state().all);
+    b.check();
+}
+
+/// An account that reaches into another GiB gets a page table out of
+/// its first chunk, right behind pages it had before. Those end where
+/// they did (finding C-MM-3).
+#[test]
+fn a_table_ends_what_is_before_it() {
+    let mut stage = Stage::new(1, &[30, 25], 600);
+    let (mut b, _) = stage.bench();
+    // Chunk 511 is the last of the first GiB.
+    let other = b.open(MASTER, 511, true).unwrap();
+    let number = b.clients[other].number;
+    for _ in 0..511 {
+        let answer = b.ask(MASTER, ALLOW, &[number]);
+        assert_eq!(answer.label, DONE);
+        b.gift(&answer, true).unwrap();
+        b.clients[other].allowed += 1;
+    }
+    let c = b.open(MASTER, 3, true).unwrap();
+    b.give_space(c);
+    b.get(c, 1);
+    let three = b.get(c, 3).words()[0];
+    // A multiple of four pages: one more, and it would be one frame.
+    assert_eq!((three & 0x3fff, three >> 30), (0, REGION >> 30));
+    let far: Vec<u64> = (0..2).map(|_| b.get(c, 256).words()[0]).collect();
+    assert_eq!(far[1] >> 30, (REGION >> 30) + 1);
+    let last = b.get(c, 2).words()[0];
+    b.check();
+    // The table itself is nobody's to let go.
+    let at = far[0] + 256 * 4096;
+    assert_eq!(b.let_go(c, at).label, REFUSED);
+    for at in [three, far[1], last, far[0]] {
+        assert_eq!(b.let_go(c, at).label, DONE);
+        b.check();
+    }
+}
+
+/// A chunk the kernel will not have made anything from is out of use,
+/// and that is said.
+#[test]
+fn a_lost_chunk_is_said() {
+    let mut stage = Stage::new(1, &[24], 100);
+    let (mut b, _) = stage.bench();
+    let c = b.open(MASTER, 1, true).unwrap();
+    b.give_space(c);
+    let at = b.get(c, 1).words()[0];
+    b.let_go(c, at);
+    b.gate.refuse_half.set(true);
+    assert_eq!(b.get(c, 1).label, DONE);
+    assert_eq!(b.ask(MASTER, STATE, &[]).words(), [6, 5, 1, 21, 1, 0]);
     b.check();
 }
 
@@ -1432,7 +1489,7 @@ fn a_chunk_that_is_still_held_is_not_given_again() {
     let (mut b, _) = stage.bench();
     let c = b.open(MASTER, 1, true).unwrap();
     b.give_space(c);
-    b.gate.hold.set(5000);
+    b.gate.hold.set(20_000);
     b.get(c, 256);
     b.close(c);
     let c = b.open(MASTER, 1, true).unwrap();
@@ -1440,12 +1497,19 @@ fn a_chunk_that_is_still_held_is_not_given_again() {
     let mut later = 0;
     while b.get(c, 256).label == LATER {
         later += 1;
+        // Said once it lasts, and until it is over.
+        let stuck = u32::from(later >= STUCK);
+        assert_eq!(b.manager.state().stuck, stuck);
         assert!(later < 5000);
-        b.check();
     }
-    assert!(later > 10);
+    assert!(later > STUCK);
+    assert_eq!(b.manager.state().stuck, 0);
     assert_eq!(b.clients[c].got.values().sum::<u64>(), 256);
     b.check();
+    // How often it was tried is no account of what is in it.
+    let at = *b.clients[c].got.keys().next().unwrap();
+    assert_eq!(b.let_go(c, at).label, DONE);
+    assert_eq!(b.manager.state().free, 1);
 }
 
 #[test]

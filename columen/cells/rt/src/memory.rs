@@ -7,6 +7,7 @@
 //! to ask with.
 
 use crate::cap::{Cap, Frame, Kernel, Kind, PageTable, Ticket, Untyped};
+use crate::record::{Given, Record};
 use crate::slots::Slots;
 use crate::{again, ipc, retype_tries, Error, Gate};
 use columen_abi::boot::{Info, Memory};
@@ -41,12 +42,25 @@ impl<const N: usize> Untypeds<N> {
     /// unsaid.
     #[must_use]
     pub fn of_boot(info: &Info<'_>) -> Option<Untypeds<N>> {
+        let blocks = info.entries::<Memory>();
+        Untypeds::sorted(blocks.map(|b| Some((SlotAddr::root(b.slot), b.bits))))
+    }
+
+    /// Every block a cell's start record says is `what`. Nothing as
+    /// for [`Untypeds::of_boot`].
+    #[must_use]
+    pub fn of_record(record: &Record<'_>, what: Given) -> Option<Untypeds<N>> {
+        let blocks = record.all(what);
+        Untypeds::sorted(blocks.map(|(slot, bits)| Some((slot, u8::try_from(bits).ok()?))))
+    }
+
+    fn sorted(blocks: impl Iterator<Item = Option<(SlotAddr, u8)>>) -> Option<Untypeds<N>> {
         let mut all = Untypeds {
             blocks: [(SlotAddr::root(0), 0); N],
             count: 0,
         };
-        for block in info.entries::<Memory>() {
-            *all.blocks.get_mut(all.count)? = (SlotAddr::root(block.slot), block.bits);
+        for block in blocks {
+            *all.blocks.get_mut(all.count)? = block?;
             all.count = all.count.saturating_add(1);
         }
         all.blocks

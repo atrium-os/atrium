@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rustc-link-arg-bins=--no-pie");
     }
     println!("cargo:rerun-if-changed=../program.ld");
+    take_in("MEMORY", "COLUMEN_CELL_MEMORY", machine)?;
     if env::var_os("CARGO_FEATURE_TEST_KERNEL").is_some() {
         take_in("PROBE", "COLUMEN_CELL_PROBE", machine)?;
     }
@@ -55,7 +56,7 @@ fn take_in(name: &str, variable: &str, machine: bool) -> Result<(), Box<dyn Erro
                 };
                 writeln!(
                     segments,
-                    "columen_place::Segment {{ at: {}, size: {}, bytes: include_bytes!({part:?}), access: Access::{access} }},",
+                    "columen_place::Segment {{ at: {}, size: {}, bytes: include_bytes!({part:?}), access: columen_abi::Access::{access} }},",
                     s.at, s.bytes
                 )?;
             }

@@ -28,7 +28,9 @@ mod program {
         let gate = boot.gate();
         // SAFETY: this is the gate of this boot information.
         if let Ok(mut root) = unsafe { Root::begin(boot, &gate) } {
-            root.serve();
+            if root.start_memory_manager().is_ok() {
+                root.serve();
+            }
         }
         stop()
     }

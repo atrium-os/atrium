@@ -31,6 +31,9 @@ WANTED="begun seed
 second-started clock second-sent second-heard second-held second-called second-asked late-gift-is-not-given second-faulted
 gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-has-no-time
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
+memory-started memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
+pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
+account-closed a-thousand-accounts cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
 frame-unmap frame-seal sealed-is-not-written table-unmap
@@ -84,10 +87,11 @@ root_task() { # features, where to
 }
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
-    -p columen-probe --target x86_64-unknown-none >&2 \
-    || gate_abort "the probe did not build"
+    -p columen-probe -p columen-memory --target x86_64-unknown-none >&2 \
+    || gate_abort "the root task's cells did not build"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
-export COLUMEN_CELL_PROBE="$RUN/probe"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory"
 root_task "" "$RUN/ordinary"
 root_task "--features test-kernel" "$RUN/test"
 
@@ -95,10 +99,11 @@ root_task "--features test-kernel" "$RUN/test"
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0 "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe")"
+check "no program has a trap instruction of its own" 0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \
@@ -149,7 +154,7 @@ printf '%s\n' $WANTED > "$RUN/wanted"
 sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
 if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
-# The root task to run starts nothing yet and waits. It has no way to
+# The root task to run starts the memory manager and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
 # were it to leave its core, the run would end through the exit port.
 trouble='^columen.*\(STOP\|PANIC\|is stopped by\|left the core\)'

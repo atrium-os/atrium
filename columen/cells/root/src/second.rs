@@ -8,7 +8,7 @@
 //! stack, a message buffer and nothing it could write that anyone
 //! else reads.
 
-use crate::starting::{BUFFER, PARENT, STACK, TRAP_PAGE};
+use crate::starting::{Time, BUFFER, PARENT, STACK, TRAP_PAGE};
 use crate::Root;
 use columen_abi::boot::{Object, What};
 use columen_abi::{Access, SlotAddr, FOREVER};
@@ -123,6 +123,6 @@ pub fn start<G: Gate>(root: &mut Root<'_, G>, objects: &[Option<Object>]) -> Res
             with: [TRAP_PAGE, BUFFER],
         };
         // Half of every period, whatever the counter's rate is.
-        Ok((buffer, begin, (1 << 20, 1 << 21)))
+        Ok((buffer, begin, Time::Own(1 << 20, 1 << 21)))
     })
 }

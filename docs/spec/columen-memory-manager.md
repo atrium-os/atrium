@@ -347,9 +347,9 @@ list, and at most eight are looked at for one request.
 **Checked.** The model test holds the books against a small kernel after each of 144,000
 random requests by up to six clients, nonsense among them, with calls put off, frames
 held, mappings refused and callers that leave; it fails if any of the outcomes it is
-there for did not come about. Ten more tests are for one rule each: the limit; the churn
+there for did not come about. Twelve more tests are for one rule each: the limit; the churn
 of C-MM-2 (57 rounds of eight pages); the thousand accounts; a chunk that is held; parts;
-the order of the chunks; closing. 49 planted faults: 48 found by the tests, one refused
+the order of the chunks; closing. 55 planted faults: 54 found by the tests, one refused
 by the compiler; the unchanged copy passes.
 
 What it found, and what holding the small kernel against the real one's source found:
@@ -361,6 +361,21 @@ What it found, and what holding the small kernel against the real one's source f
 - Deleting from an empty slot is no error in the kernel, so letting the same address go
   twice counted twice. The first frame is now unmapped first, which says whether it is
   there.
+
+**The review of it** (1dbce5e):
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-MM-3 | Medium | `LetGo` cuts the frames of a `Get` again and has to come to the same cut; does it when what follows has changed? | it did not in one case: a page table for another GiB, made from an account's first chunk right behind a `Get`'s pages, was not marked as their end, and a frame could stay mapped. Every page at which something else begins is marked now and no mark is ever taken away, which is the invariant; test `a_table_ends_what_is_before_it` |
+
+- A chunk the kernel refuses to begin anew is **lost**, and one that has been tried a
+  thousand times is **stuck**. `State` says how many of each there are; both must be
+  nought. A stuck one is not given up: another core that is slow costs time and not
+  memory.
+- **A known cost:** a cell that made many copies of its way in makes the `Open`s of
+  others slow while it is being closed, a bounded step each. The kernel refuses copies
+  of the endpoint until that revoke is done, so to leave it to its own opener would let
+  one opener stop the others for as long as it likes.
 
 So the small kernel is only as good as its reading of the real one: the boot checks of
 step 3 ask the same things there.

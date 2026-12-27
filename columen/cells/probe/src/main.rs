@@ -11,12 +11,14 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::FOREVER;
-    use columen_rt::arch::x86_64::stop;
-    use columen_rt::cap::{Cap, Kernel};
+    use columen_memory::client::Account;
+    use columen_rt::arch::x86_64::{nought_then, stop, touch};
+    use columen_rt::cap::{Cap, Endpoint, Kernel};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message};
     use columen_rt::record::Given;
     use columen_rt::start::Started;
+    use columen_rt::Gate;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     cell_entry!(main);
@@ -66,6 +68,9 @@ mod program {
         let Some((parent, number)) = started.record.given(Given::Parent) else {
             stop()
         };
+        if let Some((own, _)) = started.record.given(Given::Account) {
+            pages(&k, Cap::at(parent), Account(Cap::at(own)));
+        }
         let words = [
             number,
             before,
@@ -82,5 +87,26 @@ mod program {
         // The answer says it was heard. A fault of its own ends it.
         let _ = ipc::call(&k, Cap::at(parent), &say, FOREVER);
         stop()
+    }
+
+    /// Get pages, write them, say so, and touch them once more after
+    /// the answer: by then they may be gone.
+    fn pages<G: Gate>(k: &Kernel<'_, G>, parent: Cap<Endpoint>, own: Account) {
+        let Ok((at, pages)) = own.get(k, 3, FOREVER) else {
+            stop()
+        };
+        let words = usize::try_from(pages).unwrap_or(0).saturating_mul(512);
+        // SAFETY: the memory manager just gave them to this cell, to
+        // be read and written, and no other code here knows of them.
+        let nought = unsafe { nought_then(at, words, 0x5a5a) };
+        let say = Message {
+            label: 2,
+            words: &[at, pages, u64::from(nought)],
+            caps: &[],
+        };
+        let _ = ipc::call(k, parent, &say, FOREVER);
+        // SAFETY: a page of this cell's, or none by now: then the cell
+        // ends here, which is what is looked for.
+        let _ = unsafe { touch(at) };
     }
 }

@@ -10,7 +10,7 @@ use columen_abi::{Access, Error as Status, Rights, SlotAddr, PAGE_SIZE};
 use columen_place::{place, Image, Into, Segment};
 use columen_rt::cap::{CNode, Cap, Frame, Kernel, Sched, Thread};
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
-use columen_rt::record::{self, Given, Places};
+use columen_rt::record::{self, Entry, Given, Places, MOST_GIVEN};
 use columen_rt::slots::Slots;
 use columen_rt::start::Begin;
 use columen_rt::window::Window;
@@ -31,6 +31,17 @@ pub const PARENT: u32 = 1;
 /// The slots for a cell's parts, as a power of two.
 const PARTS_BITS: u8 = 7;
 
+/// The time a cell's first thread has: so many counts of every so
+/// many.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Time {
+    /// To run on.
+    Own(u64, u64),
+    /// Only for when it is left with work and no time: a server's,
+    /// which runs on that of whoever calls it.
+    Reserve(u64, u64),
+}
+
 /// What a cell is started with.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan<'a> {
@@ -45,8 +56,11 @@ pub struct Plan<'a> {
     pub stack_bits: u8,
     /// The slots of its CNode, as a power of two.
     pub slot_bits: u8,
-    /// Its time: so many counts of every so many.
-    pub time: (u64, u64),
+    /// Its time.
+    pub time: Time,
+    /// What its start record names besides the way to the root task.
+    /// Whoever starts it puts that there.
+    pub given: &'a [Entry],
 }
 
 /// A cell in the making.
@@ -148,7 +162,7 @@ impl Making {
     ///
     /// # Errors
     /// `BadArgument` for a stack that does not fit; as [`place()`].
-    fn program<G: Gate>(
+    pub(crate) fn program<G: Gate>(
         &mut self,
         root: &mut Root<'_, G>,
         plan: &Plan<'_>,
@@ -166,7 +180,12 @@ impl Making {
             stack: STACK,
             stack_end,
         };
-        let given = [(Given::Parent, PARENT, plan.number)];
+        let mut given = [(Given::Parent, PARENT, plan.number); MOST_GIVEN];
+        let count = plan.given.len().saturating_add(1);
+        for (to, from) in given.iter_mut().skip(1).zip(plan.given) {
+            *to = *from;
+        }
+        let given = given.get(..count).ok_or(bad)?;
         // The record goes in as the program's constants do: a sealed
         // page that is only read.
         let record = Image {
@@ -174,7 +193,7 @@ impl Making {
             segments: &[Segment {
                 at: RECORD,
                 size: PAGE_SIZE,
-                bytes: &record::write(&places, &given).ok_or(bad)?,
+                bytes: &record::write(&places, given).ok_or(bad)?,
                 access: Access::Read,
             }],
         };
@@ -230,7 +249,7 @@ impl Making {
         root: &Root<'_, G>,
         buffer: Cap<Frame>,
         begin: &Begin,
-        (budget, period): (u64, u64),
+        time: Time,
     ) -> Result<(), Error> {
         let k = root.k;
         let thread = self.thread;
@@ -247,16 +266,20 @@ impl Making {
             .registers()
             .ok_or(Error::Kernel(Status::BadArgument))?;
         thread.write_registers(&k, &registers)?;
+        let (Time::Own(budget, period) | Time::Reserve(budget, period)) = time;
         root.own
             .sched_control
             .configure(&k, self.sched, budget, period, root.own.core)?;
-        thread.bind_sched(&k, self.sched)
+        match time {
+            Time::Own(..) => thread.bind_sched(&k, self.sched),
+            Time::Reserve(..) => thread.set_reserve(&k, self.sched),
+        }
     }
 }
 
 /// How a cell in the making begins: its message buffer, its first
 /// thread's registers and its time.
-pub type Ready = (Cap<Frame>, Begin, (u64, u64));
+pub type Ready = (Cap<Frame>, Begin, Time);
 
 impl<G: Gate> Root<'_, G> {
     /// Start a cell from a program that is linked into this one.

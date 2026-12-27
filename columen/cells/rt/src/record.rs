@@ -32,12 +32,35 @@ pub enum Given {
     /// An endpoint of whoever started the cell, to call. Its faults
     /// are reported there.
     Parent = 1,
+    /// Its own root CNode, to be read and written.
+    Root = 2,
+    /// Untyped memory for its own objects, with the owner's right.
+    /// The number: its size as a power of two.
+    Memory = 3,
+    /// Untyped memory it is to look after for others, with the
+    /// owner's right. The number: its size as a power of two. There
+    /// can be many.
+    Block = 4,
+    /// The endpoint it serves, with every right and no badge.
+    Serves = 5,
+    /// No capability: from this slot up to the number, not included,
+    /// the slots of its root CNode are empty.
+    Free = 6,
+    /// Its account with the memory manager
+    /// (docs/spec/columen-memory-manager.md §4).
+    Account = 7,
 }
 
 impl Given {
     const fn raw(self) -> u32 {
         match self {
             Given::Parent => 1,
+            Given::Root => 2,
+            Given::Memory => 3,
+            Given::Block => 4,
+            Given::Serves => 5,
+            Given::Free => 6,
+            Given::Account => 7,
         }
     }
 }
@@ -158,8 +181,13 @@ impl<'a> Record<'a> {
     /// The first capability that is for this, and its number.
     #[must_use]
     pub fn given(&self, what: Given) -> Option<(SlotAddr, u64)> {
-        self.entries.as_chunks::<2>().0.iter().find_map(|entry| {
-            let [name, value] = entry;
+        self.all(what).next()
+    }
+
+    /// Every capability that is for this, and its number.
+    pub fn all(&self, what: Given) -> impl Iterator<Item = (SlotAddr, u64)> + 'a {
+        let entries = self.entries.as_chunks::<2>().0.iter();
+        entries.filter_map(move |[name, value]| {
             let slot = u32::try_from(name >> 32).ok()?;
             let named = name & 0xffff_ffff == u64::from(what.raw());
             named.then_some((SlotAddr::root(slot), *value))

@@ -4,6 +4,7 @@
 //! truth: a slot this says is free and the kernel says is occupied is
 //! the kernel's `OccupiedSlot`, passed on.
 
+use crate::record::{Given, Record};
 use columen_abi::boot::Info;
 use columen_abi::{SlotAddr, MAX_CNODE_SLOTS, NO_INDEX, PARK_INDEX};
 
@@ -49,6 +50,14 @@ impl<const N: usize> Slots<N> {
     pub fn of_cnode(cnode: u32, bits: u8) -> Option<Slots<N>> {
         let end = 1u32.checked_shl(u32::from(bits))?;
         Slots::new(Some(cnode), PARK_INDEX.saturating_add(1), end)
+    }
+
+    /// The slots of a cell's own root CNode that its start record says
+    /// are empty.
+    #[must_use]
+    pub fn of_record(record: &Record<'_>) -> Option<Slots<N>> {
+        let (first, end) = record.given(Given::Free)?;
+        Slots::new(None, first.index(), u32::try_from(end).ok()?)
     }
 
     /// The slots from `first` up to, not including, `end`, all free.

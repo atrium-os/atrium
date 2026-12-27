@@ -34,4 +34,5 @@ as_conversions = "deny"
 # It is an empty program anywhere else.
 [target.'cfg(target_os = "none")'.dependencies]
 columen-abi = { path = "../../abi" }
+columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }

@@ -8,6 +8,7 @@
 #![no_std]
 
 pub mod grants;
+pub mod memory;
 #[cfg(feature = "test-kernel")]
 pub mod second;
 pub mod starting;
@@ -28,6 +29,7 @@ use columen_rt::slots::Slots;
 use columen_rt::start::{own_buffer, Boot};
 use columen_rt::{again, Error, Gate};
 use grants::{Grants, GRANT_SLOT_BITS};
+use memory::MANAGER;
 
 // Another crate of a build must not turn the test kernel's trap on
 // unseen: what the runtime was built for is what this was built for.
@@ -91,9 +93,9 @@ pub enum Event {
 }
 
 /// The blocks of the machine's memory the root task does not keep.
-/// There is no way to them: only the start of the memory manager,
-/// which takes the value, is to open it.
-struct Rest(#[expect(dead_code, reason = "as `Root::rest`")] Untypeds<MOST_BLOCKS>);
+/// Only the start of the memory manager, which takes the value, opens
+/// it.
+struct Rest(Untypeds<MOST_BLOCKS>);
 
 /// The root task's own capabilities, as the kernel put them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,9 +130,9 @@ pub struct Root<'a, G: Gate> {
     pub slots: Slots,
     /// Its memory.
     pub memory: Untypeds<MOST_BLOCKS>,
-    /// The machine's memory that is not its own.
-    #[expect(dead_code, reason = "for the memory manager's start alone")]
-    rest: Rest,
+    /// The machine's memory that is not its own, until the memory
+    /// manager is started.
+    rest: Option<Rest>,
     /// Its address space, likewise. Nothing is mapped at
     /// [`WINDOW_AT`] but by [`Root::start`].
     pub(crate) space: Space,
@@ -208,7 +210,7 @@ impl<'a, G: Gate> Root<'a, G> {
             own,
             slots,
             memory,
-            rest: Rest(rest),
+            rest: Some(Rest(rest)),
             space,
             grants,
             endpoint,
@@ -337,7 +339,8 @@ impl<'a, G: Gate> Root<'a, G> {
     }
 
     /// Serve for ever: what the program does when it has started what
-    /// it starts. Back only with an error that stays.
+    /// it starts. Back only with an error that stays, or `PeerGone`
+    /// when the memory manager has stopped.
     pub fn serve(&mut self) -> Error {
         // No service of the root task's is designed yet, so every
         // call has the same answer.
@@ -349,6 +352,11 @@ impl<'a, G: Gate> Root<'a, G> {
                 Ok(Event::Called(_)) => {
                     answer = Some(&no);
                     failed = 0;
+                }
+                // Nothing goes on without the memory manager: who
+                // holds which memory is gone with it.
+                Ok(Event::Stopped(r) | Event::NotStopped(r, _)) if r.badge == MANAGER => {
+                    return Error::Kernel(columen_abi::Error::PeerGone);
                 }
                 Ok(Event::Stopped(_) | Event::NotStopped(..) | Event::Stranger(_)) => {
                     answer = None;

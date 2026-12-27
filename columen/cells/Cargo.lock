@@ -42,6 +42,7 @@ name = "columen-probe"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-memory",
  "columen-rt",
 ]
 
@@ -51,6 +52,7 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-hal",
+ "columen-memory",
  "columen-place",
  "columen-rt",
 ]

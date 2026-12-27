@@ -90,12 +90,12 @@ pub fn stop() -> ! {
 }
 
 /// Read the word at `address`, wherever that is: for a test's thread
-/// that is to fault there. Only in a build for a test's kernel.
+/// that is to fault there.
 ///
 /// # Safety
 /// The word is mapped to be read and `address` is a multiple of 8, or
 /// nothing is mapped there and the thread is to end by it.
-#[cfg(feature = "test-kernel")]
+#[must_use]
 pub unsafe fn touch(address: u64) -> u64 {
     let word: u64;
     // SAFETY: by the contract. An access the compiler sees nothing
@@ -105,6 +105,30 @@ pub unsafe fn touch(address: u64) -> u64 {
             options(readonly, nostack, preserves_flags));
     }
     word
+}
+
+/// Whether the `count` words from `address` on are all nought; then
+/// each of them is `word`. For a test of memory that has just come.
+///
+/// # Safety
+/// They are mapped to be read and written, `address` is a multiple of
+/// 8, and nothing else in the program uses them.
+#[must_use]
+pub unsafe fn nought_then(address: u64, count: usize, word: u64) -> bool {
+    let Ok(address) = usize::try_from(address) else {
+        return false;
+    };
+    let first = core::ptr::with_exposed_provenance_mut::<u64>(address);
+    let mut nought = 0;
+    for n in 0..count {
+        let at = first.wrapping_add(n);
+        // SAFETY: by the contract, one of the words. What was there
+        // comes from outside the program.
+        nought |= unsafe { at.read_volatile() };
+        // SAFETY: as above.
+        unsafe { at.write_volatile(word) };
+    }
+    nought == 0
 }
 
 /// The message buffer mapped at `address`.

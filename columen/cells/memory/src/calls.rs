@@ -28,7 +28,8 @@ pub const ALLOW: u16 = 3;
 pub const CLOSE: u16 = 4;
 /// An opener: what there is. Answer: chunks in all, chunks in no
 /// account, chunks promised to accounts, a chunk's size as a power of
-/// two.
+/// two; then chunks lost and chunks stuck, which must be nought
+/// ([`crate::State`]).
 pub const STATE: u16 = 5;
 
 /// A cell: memory. Word: how many pages, from 1 to [`MOST_PAGES`].
@@ -58,3 +59,8 @@ pub const LATER: u16 = 3;
 /// The answer when the kernel refused what must not be refused. Word:
 /// its error, or nought for one of the runtime's.
 pub const FAILED: u16 = 4;
+
+/// What the manager says to whoever started it, once, in a call: it
+/// is there and serves when that is answered. Words: chunks in all,
+/// and chunks there are beyond what it can look after.
+pub const READY: u16 = 1;

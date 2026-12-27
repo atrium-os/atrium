@@ -20,6 +20,7 @@
 #![no_std]
 
 pub mod calls;
+pub mod client;
 #[cfg(test)]
 mod tests;
 
@@ -41,11 +42,15 @@ use columen_rt::{again, retype_tries, Error, Gate};
 /// A chunk's size, as a power of two of bytes.
 pub const CHUNK_BITS: u8 = 21;
 /// The most chunks there can be: the slots of a CNode of
-/// `2^`[`CHUNKS_BITS`], but the kernel's own. 32 GiB.
-pub const MOST_CHUNKS: usize = 16383;
+/// `2^`[`CHUNKS_BITS`], but the kernel's own and [`FEW`], since a
+/// chunk of pages takes one of the root CNode too. 32 GiB.
+pub const MOST_CHUNKS: usize = 16351;
+/// The slots of the root CNode that are not for chunks: the kernel's
+/// own, what a manager is started with and what it makes of it.
+const FEW: usize = 32;
 /// The slots of the CNode `chunks`, as a power of two.
 pub const CHUNKS_BITS: u8 = 14;
-const _: () = assert!(MOST_CHUNKS + 1 == 1 << CHUNKS_BITS);
+const _: () = assert!(MOST_CHUNKS + 1 + FEW == 1 << CHUNKS_BITS);
 /// The most accounts there can be at once.
 pub const MOST_ACCOUNTS: usize = 256;
 /// The slots of the CNode `held`, as a power of two: for each account
@@ -127,12 +132,17 @@ pub struct Chunk {
     /// is where the kernel is too: page `p` of the chunk's addresses
     /// is page `p` of its memory.
     top: u16,
-    /// Of a page chunk: how many `GET`s are still there.
+    /// Of a page chunk: how many `GET`s are still there. Of one that
+    /// came back: how often it was tried in vain.
     live: u16,
     /// Of a page chunk: the slot of its CNode, in the root CNode.
     cnode: u32,
-    /// Of a page chunk: a bit for each page at which a `GET` began,
-    /// or one ended early.
+    /// Of a page chunk: a bit for each page at which something other
+    /// than one `GET`'s frames in a row began: another `GET`, one that
+    /// ended early, a page table. Never cleared while the account has
+    /// the chunk. So the next mark after a `GET`'s own, or `top`, is
+    /// where its frames end, whatever came or went since, and cut
+    /// again up to there they are the same frames ([`frame_bits`]).
     starts: [u64; 8],
 }
 
@@ -229,7 +239,7 @@ struct Block {
 pub struct Own {
     /// Its root CNode, with the read and the write right.
     pub root: Cap<CNode>,
-    /// An empty CNode of `2^`[`CHUNKS_BITS`] slots.
+    /// An empty CNode with a slot more than there are chunks.
     pub chunks: Cap<CNode>,
     /// An empty CNode of `2^`[`HELD_BITS`] slots.
     pub held: Cap<CNode>,
@@ -272,7 +282,7 @@ enum Gift {
 pub struct Answer {
     /// The label.
     pub label: u16,
-    words: [u64; 4],
+    words: [u64; 6],
     count: usize,
     gift: Option<Gift>,
 }
@@ -281,7 +291,7 @@ impl Answer {
     fn of(label: u16) -> Answer {
         Answer {
             label,
-            words: [0; 4],
+            words: [0; 6],
             count: 0,
             gift: None,
         }
@@ -301,7 +311,7 @@ impl Answer {
             Error::Kernel(e) | Error::Spent(e) if e.retryable() => Answer::of(LATER),
             e => Answer {
                 label: FAILED,
-                words: [e.kernel().map_or(0, |e| u64::from(e.raw())), 0, 0, 0],
+                words: [e.kernel().map_or(0, |e| u64::from(e.raw())), 0, 0, 0, 0, 0],
                 count: 1,
                 gift: None,
             },
@@ -329,7 +339,19 @@ pub struct State {
     pub free: u32,
     /// The sum of the accounts' limits.
     pub promised: u32,
+    /// Not in `all` any more: the kernel refused to make something
+    /// from them for a reason it must not have. Anything but nought is
+    /// a fault of this program's or the kernel's.
+    pub lost: u32,
+    /// Came back and did not begin anew in [`STUCK`] tries or more:
+    /// some core or the IOMMU does not answer the kernel. They are
+    /// tried on, and are free.
+    pub stuck: u32,
 }
+
+/// How often a chunk that came back is tried before that is said
+/// ([`State::stuck`]).
+pub const STUCK: u16 = 1000;
 
 /// The memory manager.
 pub struct Manager<'a, G: Gate> {
@@ -345,6 +367,8 @@ pub struct Manager<'a, G: Gate> {
     /// Chunks that can be used, and those of them in an account.
     all: u32,
     in_accounts: u32,
+    lost: u32,
+    stuck: u32,
     promised: u32,
     next_number: u64,
     /// A capability that came with a request is in the landing slot.
@@ -356,7 +380,98 @@ fn put_off(e: Error) -> bool {
     matches!(e, Error::Kernel(e) | Error::Spent(e) if e.retryable())
 }
 
+/// How many chunks a block of `2^bits` bytes is cut into. Each is
+/// aligned to its size and has its header at the block's end, so the
+/// last one does not fit.
+fn chunks_of(bits: u8) -> u64 {
+    1u64.checked_shl(u32::from(bits.saturating_sub(CHUNK_BITS)))
+        .unwrap_or(1)
+        .saturating_sub(1)
+}
+
+/// What a manager of some blocks has to be started with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Needs {
+    /// The slots of its root CNode, as a power of two.
+    pub slot_bits: u8,
+    /// Its own memory, as a power of two of bytes: what
+    /// [`Manager::begin`] makes objects from, and nothing else does.
+    pub own_bits: u8,
+    chunk_slots: u8,
+}
+
+impl Needs {
+    /// For blocks of these sizes, each a power of two of bytes.
+    #[must_use]
+    pub fn of(blocks: impl Iterator<Item = u8>) -> Needs {
+        let chunks = blocks.fold(0u64, |n, bits| n.saturating_add(chunks_of(bits)));
+        let chunks = usize::try_from(chunks).unwrap_or(MOST_CHUNKS);
+        let slots = |more: usize| {
+            let all = chunks.min(MOST_CHUNKS).saturating_add(more);
+            let bits = all.next_power_of_two().trailing_zeros();
+            u8::try_from(bits).unwrap_or(CHUNKS_BITS)
+        };
+        let chunk_slots = slots(1);
+        // The larger CNode first and the other behind it, then small
+        // things: together less than twice the larger.
+        let larger = chunk_slots.max(HELD_BITS).saturating_add(CNODE_SLOT);
+        Needs {
+            slot_bits: slots(FEW),
+            own_bits: larger.saturating_add(if chunk_slots > HELD_BITS { 1 } else { 2 }),
+            chunk_slots,
+        }
+    }
+}
+
+/// The bytes of one slot of a CNode, as a power of two.
+const CNODE_SLOT: u8 = 7;
+const _: () = assert!(columen_abi::MAX_CNODE_SLOTS << CNODE_SLOT == 1 << 21);
+
 impl<'a, G: Gate> Manager<'a, G> {
+    /// Over `blocks`, as [`Manager::over`], with everything else it
+    /// works with made here: from `memory`, which is of the size
+    /// [`Needs::of`] the blocks says, into `slots`.
+    ///
+    /// The second is what an answer that hands something over is
+    /// given with.
+    ///
+    /// # Errors
+    /// [`Error::NoSlot`]; the kernel's.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a thing it owns from here on"
+    )]
+    pub fn begin(
+        k: Kernel<'a, G>,
+        root: Cap<CNode>,
+        endpoint: Cap<Endpoint>,
+        memory: &Untypeds,
+        mut slots: Slots<256>,
+        blocks: &Untypeds<MOST_BLOCKS>,
+        chunks: &'a mut [Chunk],
+        accounts: &'a mut [Account],
+    ) -> Result<(Manager<'a, G>, Nobody, u64), Error> {
+        let needs = Needs::of(blocks.blocks().map(|(_, bits)| bits));
+        let (chunk_slots, held) = if needs.chunk_slots > HELD_BITS {
+            let first = memory.make(&k, &mut slots, needs.chunk_slots)?;
+            (first, memory.make(&k, &mut slots, HELD_BITS)?)
+        } else {
+            let first = memory.make(&k, &mut slots, HELD_BITS)?;
+            (memory.make(&k, &mut slots, needs.chunk_slots)?, first)
+        };
+        let nobody = Nobody::make(&k, memory, &mut slots)?;
+        let own = Own {
+            root,
+            chunks: chunk_slots,
+            held,
+            endpoint,
+            reply: memory.make(&k, &mut slots, 0)?,
+            landing: slots.take().ok_or(Error::NoSlot)?.0,
+        };
+        let (manager, beyond) = Manager::over(k, own, slots, blocks, chunks, accounts);
+        Ok((manager, nobody, beyond))
+    }
+
     /// Over the blocks of `memory`, which nobody else makes anything
     /// from, with a row for each chunk in `chunks` and for each
     /// account in `accounts`, all [`Chunk::EMPTY`] and
@@ -377,12 +492,7 @@ impl<'a, G: Gate> Manager<'a, G> {
         let mut blocks = [None; MOST_BLOCKS];
         let (mut first, mut beyond) = (0usize, 0u64);
         for (place, (memory, bits)) in blocks.iter_mut().zip(memory.blocks()) {
-            // Each chunk is aligned to its size and has its header at
-            // the block's end, so the last one does not fit.
-            let fit = 1u64
-                .checked_shl(u32::from(bits.saturating_sub(CHUNK_BITS)))
-                .unwrap_or(1)
-                .saturating_sub(1);
+            let fit = chunks_of(bits);
             let count = usize::try_from(fit)
                 .unwrap_or(usize::MAX)
                 .min(most.saturating_sub(first));
@@ -406,6 +516,8 @@ impl<'a, G: Gate> Manager<'a, G> {
             returned: (NONE, NONE),
             all: u32::try_from(first).unwrap_or(0),
             in_accounts: 0,
+            lost: 0,
+            stuck: 0,
             promised: 0,
             next_number: 1,
             landed: false,
@@ -420,6 +532,8 @@ impl<'a, G: Gate> Manager<'a, G> {
             all: self.all,
             free: self.all.saturating_sub(self.in_accounts),
             promised: self.promised,
+            lost: self.lost,
+            stuck: self.stuck,
         }
     }
 
@@ -603,18 +717,33 @@ impl<'a, G: Gate> Manager<'a, G> {
                 break;
             }
             let Some(n) = self.first_back() else { break };
-            match self.begins_anew(n) {
+            let mut tried = 0;
+            if let Some(chunk) = self.chunk_mut(n) {
+                core::mem::swap(&mut tried, &mut chunk.live);
+            }
+            let anew = self.begins_anew(n);
+            if tried >= STUCK && !anew.is_err_and(put_off) {
+                self.stuck = self.stuck.saturating_sub(1);
+            }
+            match anew {
                 Ok(()) => return Ok(n),
                 Err(e) if put_off(e) => {
                     self.come_back(n);
+                    let tried = tried.saturating_add(1);
+                    if let Some(chunk) = self.chunk_mut(n) {
+                        chunk.live = tried;
+                    }
+                    if tried == STUCK {
+                        self.stuck = self.stuck.saturating_add(1);
+                    }
                     why = e;
                     if held == NONE {
                         held = n;
                     }
                 }
                 Err(_) => {
-                    // Not in use and never again: that there is one
-                    // is seen by the count of all.
+                    // Not in use and never again, and said.
+                    self.lost = self.lost.saturating_add(1);
                     if let Some(chunk) = self.chunk_mut(n) {
                         chunk.kind = Kind::Lost;
                     }
@@ -663,6 +792,8 @@ impl<'a, G: Gate> Manager<'a, G> {
         let chunk = self.chunk_mut(n).ok_or(Error::NoSlot)?;
         let slot = Self::page_slot(chunk.cnode, chunk.top)?;
         let table: Cap<PageTable> = Untypeds::of(memory, CHUNK_BITS).make_at(&k, slot, 0)?;
+        // The `GET` before it, in an account's first chunk, ends here.
+        chunk.mark(chunk.top);
         chunk.top = chunk.top.saturating_add(1);
         again(
             TRIES,
@@ -952,7 +1083,8 @@ impl<'a, G: Gate> Manager<'a, G> {
                 });
                 match unmapped {
                     Ok(()) | Err(Error::Kernel(Status::NotMapped)) => {}
-                    Err(Error::Kernel(Status::EmptySlot)) => return refused,
+                    // Let go before, never filled, or a page table.
+                    Err(Error::Kernel(Status::EmptySlot | Status::WrongKind)) => return refused,
                     Err(e) => return Answer::failed(e),
                 }
             }
@@ -1196,6 +1328,8 @@ impl<'a, G: Gate> Manager<'a, G> {
                     u64::from(state.free),
                     u64::from(state.promised),
                     u64::from(CHUNK_BITS),
+                    u64::from(state.lost),
+                    u64::from(state.stuck),
                 ]);
             }
             (SPACE | ALLOW | CLOSE, 1) => {}
