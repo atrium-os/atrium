@@ -5489,7 +5489,14 @@ Review of 2de36fe (no High). Asked for and built:
     step 14 to 21 µs (60,500 to 94,160 counts); nothing zeroed 26
     to 36 µs, 0.11 ms with the IOMMU on (owed: which entry); the
     longest still the `Retype` of a 4 KiB object at 0.13 to 0.19
-    ms, so not zeroing, and still not explained. One boot's longest
+    ms, so not zeroing, and still not explained. (2026-12-27: a
+    likely cause, not shown. Vaahana backs a KVM guest's memory
+    by an anonymous mapping with huge pages asked for, handed
+    over at first touch, so the first write to a fresh 2 MiB of
+    the guest's memory has the host zero 2 MiB, which is about
+    that time. The test is one variable: the same run with the
+    guest's memory handed over before the first processor runs,
+    Vaahana's `--mem-prealloc`, written and not yet merged.) One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
