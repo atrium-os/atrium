@@ -69,7 +69,7 @@ pub const ROW_BYTES: u32 = 52;
 pub const MAX_DRAW_CONSTANTS: usize = 128;
 
 /// The largest block of per-pass constants every backend takes.
-pub const MAX_FRAME_CONSTANTS: usize = 256;
+pub const MAX_FRAME_CONSTANTS: usize = 512;
 /// The most bytes of a scene pass's table of lights.
 pub const MAX_LIGHT_TABLE: usize = 12288 + MAX_SPOT_SHADOWS * 64 + 32;
 
@@ -211,6 +211,10 @@ pub struct Pass<'a> {
     /// a shadow pass and for a scene without lights, whose stages must
     /// then be told so in the frame constants and read neither.
     pub lights: Option<Lights<'a>>,
+    /// The sun's maps of what is further from the eye than `shadow`
+    /// holds, sampled as depth at set 0 bindings 8 and 9; each must have
+    /// been drawn into. `None` reads `shadow`, and so for a shadow pass.
+    pub far_shadows: [Option<TargetId>; 2],
 }
 
 /// A scene pass's lights, for its stages at set 0.

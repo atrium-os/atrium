@@ -126,7 +126,7 @@ impl Rig {
         let bytes: Vec<u8> = rows.iter().flatten().copied().collect();
         let buffer = self.device.create_buffer(BufferUse::Rows, &bytes).unwrap();
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: &[], show: None, lights: None })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: &[], show: None, lights: None, far_shadows: [None; 2] })
             .unwrap();
         // The wall's constants: clip matrix, rows to eye-relative space, reflectance, number.
         let mut wall = floats([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.5, 0., 0., 0., 0.25, 1.]);
@@ -156,6 +156,7 @@ impl Rig {
                 draws: &draws,
                 show: shown.then_some(&show),
                 lights: None,
+                far_shadows: [None; 2],
             })
             .unwrap();
         self.device.destroy_buffer(buffer);
@@ -267,7 +268,7 @@ fn the_show_pass_shows_the_finished_colour() {
     let show = rig.draw(rig.screen, 3, Vec::new(), Some(rig.show), None);
     let scene_as_show = rig.draw(rig.screen, 3, Vec::new(), Some(rig.scene), None);
     let mut pass = |pipeline, draws: &[Draw], show| {
-        rig.device.render(&Pass { pipeline, shadow: rig.target, clear: [0.; 4], frame_constants: &[0; 128], draws, show, lights: None })
+        rig.device.render(&Pass { pipeline, shadow: rig.target, clear: [0.; 4], frame_constants: &[0; 128], draws, show, lights: None, far_shadows: [None; 2] })
     };
     assert!(pass(rig.scene, &[], Some(&scene_as_show)).is_err(), "a scene pipeline as the show draw");
     assert!(pass(rig.scene, std::slice::from_ref(&show), None).is_err(), "a show pipeline among the draws");

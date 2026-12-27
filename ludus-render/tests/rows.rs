@@ -145,7 +145,7 @@ impl Rig {
     /// Shadow pass then scene pass of `draws` (shadow, scene), and what the scene pass left.
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> (Vec<[f32; 4]>, Vec<u32>) {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None, lights: None })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None, lights: None, far_shadows: [None; 2] })
             .unwrap();
         self.device
             .render(&Pass {
@@ -156,6 +156,7 @@ impl Rig {
                 draws: scene,
                 show: None,
                 lights: None,
+                far_shadows: [None; 2],
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -278,6 +279,7 @@ fn rows_are_refused_where_they_do_not_fit() {
             draws: &[draw],
             show: None,
             lights: None,
+            far_shadows: [None; 2],
         })
     };
     let draw = |pipeline, rows| Draw {

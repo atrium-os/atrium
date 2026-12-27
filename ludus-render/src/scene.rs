@@ -300,6 +300,11 @@ pub struct Renderer<D: Device> {
     /// The maps of the spots that cast shadows, made when first needed
     /// and kept: each one's target and the draws it holds, as the sun's.
     spot_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
+    /// The sun's maps of what is further from the eye than the first
+    /// holds, made when first needed and kept likewise.
+    far_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
+    /// The radius each was last sized by (`settled_radius`).
+    far_radii: [Option<f64>; 2],
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
     /// How far from the eye shadows reach when everything placed is wider
@@ -754,9 +759,9 @@ fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin
 }
 
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
-fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, extent: (u32, u32)) -> Vec<u8> {
+fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunView], extent: (u32, u32)) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
-    let mut out = Vec::with_capacity(160);
+    let mut out = Vec::with_capacity(320);
     let vec4 = |out: &mut Vec<u8>, v: [f32; 4]| {
         for x in v {
             out.extend_from_slice(&x.to_le_bytes());
@@ -773,8 +778,7 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, extent: (u32, u3
             vec4(&mut out, [x, y, z, 1.]);
             let [r, g, b] = sun.irradiance.map(|e| e / std::f32::consts::PI);
             vec4(&mut out, [r, g, b, 0.]);
-            let step = SHADOW_BIAS_TEXELS * view.texel;
-            vec4(&mut out, [step as f32, (step / view.depth) as f32, view.fade[0] as f32, view.fade[1] as f32]);
+            vec4(&mut out, bias(view));
         }
         _ => {
             out.resize(64, 0);
@@ -789,9 +793,34 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, extent: (u32, u3
     vec4(&mut out, [x, y, z, 0.]);
     let [across, down, _] = fresco_3d::CELLS;
     let lights = snapshot.lights.len().min(fresco_3d::MAX_LIGHTS);
-    vec4(&mut out, [across as f32 / extent.0 as f32, down as f32 / extent.1 as f32, lights as f32, 0.]);
+    let further = if view.is_some() && snapshot.sun.is_some() { &further[..further.len().min(FAR_MAPS.len())] } else { &[] };
+    vec4(&mut out, [across as f32 / extent.0 as f32, down as f32 / extent.1 as f32, lights as f32, further.len() as f32]);
+    if !further.is_empty() {
+        let from_eye: Rows = [[1., 0., 0., eye[0]], [0., 1., 0., eye[1]], [0., 0., 1., eye[2]]];
+        for slot in 0..FAR_MAPS.len() {
+            match further.get(slot) {
+                Some(view) => matrix(&view.rows, &from_eye, &mut out),
+                None => out.extend([0u8; 64]),
+            }
+        }
+        for slot in 0..FAR_MAPS.len() {
+            vec4(&mut out, further.get(slot).map_or([0.; 4], bias));
+        }
+    }
     out
 }
+
+/// A sun map's numbers for a stage: how far to step off a surface before
+/// the lookup, how much nearer the sun a texel may be without casting a
+/// shadow, and its fade (one over its length, and where it begins).
+fn bias(view: &SunView) -> [f32; 4] {
+    let step = SHADOW_BIAS_TEXELS * view.texel;
+    [step as f32, (step / view.depth) as f32, view.fade[0] as f32, view.fade[1] as f32]
+}
+
+/// How many times the shadow distance each further map of the sun
+/// reaches: with the first's 20 m, to 60 m and to 200 m (D14).
+pub const FAR_MAPS: [f64; 2] = [3.0, 10.0];
 
 /// The scene's lights as its stages read them: three rows of four
 /// floats each (`Lamps` in `shaders/scene.frag`), positions from the eye.
@@ -1003,6 +1032,8 @@ impl<D: Device> Renderer<D> {
             shadow_drawn: false,
             shadow_holds: Vec::new(),
             spot_maps: Vec::new(),
+            far_maps: Vec::new(),
+            far_radii: [None; 2],
             shadow_passes: (0, 0),
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
@@ -1071,6 +1102,7 @@ impl<D: Device> Renderer<D> {
     pub fn set_shadow_distance(&mut self, metres: Option<f32>) {
         self.shadow_distance = metres.map(f64::from).filter(|d| d.is_finite() && *d > 0.0);
         self.shadow_radius = None;
+        self.far_radii = [None; 2];
     }
 
     /// How many shadow passes were drawn, and how many frames with a sun
@@ -1775,12 +1807,56 @@ impl<D: Device> Renderer<D> {
                         draws: &draws,
                         show: None,
                         lights: None,
+                        far_shadows: [None; 2],
                     })?;
                     self.spot_maps[slot].1 = reads;
                     self.spot_maps[slot].2 = true;
                     self.shadow_passes.0 += 1;
                 }
                 spot_shadows[slot] = Some(target);
+            }
+            // The sun's further maps: while the map before fades out
+            // short of everything placed, one more, fitted to what the
+            // eye sees that much further.
+            let mut further: Vec<SunView> = Vec::new();
+            let mut far_shadows = [None; 2];
+            for (slot, times) in FAR_MAPS.iter().enumerate() {
+                let (Some(sun), Some(distance)) = (&snapshot.sun, self.shadow_distance) else { break };
+                let before = further.last().or(view.as_ref());
+                if before.is_none_or(|before| before.fade == [0.0; 2]) {
+                    break;
+                }
+                let distance = distance * times;
+                let Some((centre, raw)) = seen_sphere(&snapshot.camera, distance) else { break };
+                let radius = settled_radius(raw, self.far_radii[slot]);
+                self.far_radii[slot] = Some(radius);
+                let Some(next) = sun_view(sun, &boxes, self.shadow_side, Some(((centre, radius), distance))) else { break };
+                let draws = casting(&next.rows, Some(&next.casts));
+                let reads = read(&draws);
+                if self.far_maps.len() <= slot {
+                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
+                }
+                let target = self.far_maps[slot].0;
+                if self.far_maps[slot].2 && self.far_maps[slot].1 == reads {
+                    self.shadow_passes.1 += 1;
+                } else {
+                    self.far_maps[slot].2 = false;
+                    self.device.render(&Pass {
+                        pipeline: self.shadow_pipeline,
+                        shadow: target,
+                        clear: [0.; 4],
+                        frame_constants: &[],
+                        draws: &draws,
+                        show: None,
+                        lights: None,
+                        far_shadows: [None; 2],
+                    })?;
+                    self.far_maps[slot].1 = reads;
+                    self.far_maps[slot].2 = true;
+                    self.shadow_passes.0 += 1;
+                }
+                far_shadows[slot] = Some(target);
+                further.push(next);
             }
             if view.is_some() || !self.shadow_drawn {
                 let draws: Vec<Draw> = match &view {
@@ -1800,6 +1876,7 @@ impl<D: Device> Renderer<D> {
                         draws: &draws,
                         show: None,
                         lights: None,
+                        far_shadows: [None; 2],
                     })?;
                     self.shadow_holds = reads;
                     self.shadow_drawn = true;
@@ -1978,10 +2055,11 @@ impl<D: Device> Renderer<D> {
                 pipeline: self.pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref(), self.device.extent()),
+                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent()),
                 draws: &draws,
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),
+                far_shadows,
             })
         })();
         for buffer in transient {

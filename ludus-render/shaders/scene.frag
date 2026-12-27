@@ -24,7 +24,14 @@ layout(set = 0, binding = 0) uniform Frame {
     // x, y: cells of the view across and down for each pixel; z: how
     // many lights the scene has. With none, neither the lights' table
     // nor their cells are read.
+    // w: how many further maps of the sun there are, none to two.
     vec4 cells;
+    // The sun's maps of what is further from the eye than the first
+    // holds, and each one's numbers as `shadow_bias` gives the first's.
+    mat4 shadow1_from_rel;
+    mat4 shadow2_from_rel;
+    vec4 shadow1_bias;
+    vec4 shadow2_bias;
 #endif
 } f;
 layout(set = 0, binding = 1) uniform sampler2D shadow;
@@ -57,6 +64,8 @@ layout(set = 0, binding = 5) uniform sampler2D map1;
 layout(set = 0, binding = 6) uniform sampler2D map2;
 layout(set = 0, binding = 7) uniform sampler2D map3;
 const float NEAR_A_SPOT = 0.05;
+layout(set = 0, binding = 8) uniform sampler2D shadow1;
+layout(set = 0, binding = 9) uniform sampler2D shadow2;
 #endif
 // The placement's base colour texture, or white. Level zero only: the
 // reference blends the four nearest texels and knows no smaller levels.
@@ -219,6 +228,28 @@ bool unhidden(int number, vec3 facing) {
     }
     return true;
 }
+// How much of the sun reaches this point by its further maps: the
+// second's word, and over the second's last stretch the third's, which
+// fades in its turn to the sun's plain light.
+float sun_beyond(vec3 facing) {
+    if (f.cells.w < 0.5) {
+        return 1.0;
+    }
+    float far = length(rel);
+    vec4 s = f.shadow1_from_rel * vec4(rel + facing * f.shadow1_bias.x, 1.0);
+    float lit = s.z - f.shadow1_bias.y <= textureLod(shadow1, s.xy * 0.5 + 0.5, 0.0).r ? 1.0 : 0.0;
+    float faded = clamp((far - f.shadow1_bias.w) * f.shadow1_bias.z, 0.0, 1.0);
+    if (!(faded > 0.0)) {
+        return lit;
+    }
+    float beyond = 1.0;
+    if (f.cells.w > 1.5) {
+        vec4 t = f.shadow2_from_rel * vec4(rel + facing * f.shadow2_bias.x, 1.0);
+        float last = t.z - f.shadow2_bias.y <= textureLod(shadow2, t.xy * 0.5 + 0.5, 0.0).r ? 1.0 : 0.0;
+        beyond = mix(last, 1.0, clamp((far - f.shadow2_bias.w) * f.shadow2_bias.z, 0.0, 1.0));
+    }
+    return mix(lit, beyond, faded);
+}
 // The light of the lights of this pixel's cell: for a finish what the
 // surface sends on of each, for any other surface what arrives over pi.
 // Only a light before the side of the triangle the eye sees.
@@ -318,7 +349,16 @@ void main() {
         // that distance its shadows fade out (z: one over the fade's
         // length, w: where it begins; zeros for a map of everything).
         float faded = clamp((length(rel) - f.shadow_bias.w) * f.shadow_bias.z, 0.0, 1.0);
-        float lit_by_sun = s.z - f.shadow_bias.y <= nearest ? 1.0 : faded;
+        // Where the first map fades, the next takes over, and the last
+        // of them fades to the sun's plain light. A game's own stage
+        // reads the first alone.
+        float beyond = 1.0;
+#ifndef SURFACE
+        if (faded > 0.0) {
+            beyond = sun_beyond(facing);
+        }
+#endif
+        float lit_by_sun = mix(s.z - f.shadow_bias.y <= nearest ? 1.0 : 0.0, beyond, faded);
 #ifdef FINISH
         sunlit = lit_by_sun;
 #else

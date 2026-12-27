@@ -834,22 +834,100 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     }
     assert!(renderer.shadow_passes().1 > kept, "the map was drawn again for each hair's breadth");
 
-    // Shadows reach only so far. With six metres, the wall seven metres
-    // off is past them: lit evenly, as its brightest part was before.
+    // Past the first map's reach the sun's further maps take over. With
+    // six metres the wall seven metres off is in the second, which
+    // reaches to eighteen: coarser, and still the reference's shadows.
     renderer.set_shadow_distance(Some(6.0));
-    let short = renderer.render(&snapshot).unwrap();
+    let passes = renderer.shadow_passes().0;
+    let second = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes().0 - passes, 3, "three maps of the sun were drawn");
     let wall = 5;
-    let on_the_wall = |frame: &Frame| -> Vec<[f32; 4]> {
-        (0..frame.colour.len())
-            .filter(|&i| short.visibility[i].is_some_and(|(id, far)| id == wall && far >= 6.0))
-            .map(|i| frame.colour[i])
-            .collect()
+    let past = |reach: f32, frame: &Frame| -> Vec<usize> {
+        (0..frame.colour.len()).filter(|&i| frame.visibility[i].is_some_and(|(id, far)| id == wall && far >= reach) && seen[i].is_some_and(|(id, _)| id == wall)).collect()
     };
+    let far = past(6.0, &second);
+    assert!(far.len() > WIDTH * HEIGHT / 4);
+    let off = |frame: &Frame, i: usize| (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max) > LIGHT_ERROR * scale;
+    let (wrong_far, shadowed) = (far.iter().filter(|&&i| off(&second, i)).count(), far.iter().filter(|&&i| reference[i] != without[i]).count());
+    println!("the wall past six metres, by the second map: {wrong_far} of {} px differ, {shadowed} of them in a shadow", far.len());
+    assert!(shadowed > 2000, "nothing on the wall past the first map is in shadow: {shadowed}");
+    assert!(wrong_far as f64 <= LIGHT_TOLERATED * far.len() as f64, "{wrong_far} of {} pixels differ past the first map", far.len());
+
+    // Shadows reach only so far: ten times the shadow distance. With
+    // half a metre the wall is past the last map: lit evenly, as its
+    // brightest part was before.
+    renderer.set_shadow_distance(Some(0.5));
+    let short = renderer.render(&snapshot).unwrap();
+    let on_the_wall = |frame: &Frame| -> Vec<[f32; 4]> { past(6.0, &short).into_iter().map(|i| frame.colour[i]).collect() };
     let (far, before) = (on_the_wall(&short), on_the_wall(&frame));
     assert!(far.len() > WIDTH * HEIGHT / 4);
     let brightest = before.iter().map(|c| c[0]).fold(0.0, f32::max);
     assert!(before.iter().any(|c| c[0] < 0.9 * brightest), "nothing on the wall was in shadow to begin with");
     assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
+}
+
+/// A floor four hundred metres long with boards standing on it near, at
+/// forty metres and at a hundred and twenty: each is shadowed by the map
+/// of the sun that holds it, and where one map hands over to the next.
+#[test]
+fn boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps() {
+    let _alone = common::alone();
+    let (_, mut snapshot) = scenes().remove(1);
+    // The sun low on the right: shadows lie across the floor to the left.
+    snapshot.sun = Some(sun([0.8, 0.6, 0.05]));
+    snapshot.geometry.truncate(0);
+    // The floor, four metres under the eye's height, from the eye away.
+    snapshot.geometry.push(placed(&grid(8, |_, _| 0.0), 0.5, Some([[60., 0., 0., 0.], [0., 0., 1., -4.], [0., -200., 0., -196.]])));
+    for (number, away) in [6.0f32, 14.0, 19.0, 30.0, 40.0, 57.0, 80.0, 120.0, 170.0].into_iter().enumerate() {
+        // Taller the further off, right of the middle, edge on to the eye
+        // and broadside to the sun.
+        let size = 0.8 + away / 8.0;
+        let aside = 0.4 + away / 10.0 + (number % 2) as f32 * away / 30.0;
+        snapshot.geometry.push(placed(&grid(2, |_, _| 0.0), 0.5, Some([[0., 0., 1., aside], [0., size, 0., size - 4.], [0.5 * size, 0., 0., 4. - away]])));
+    }
+    let mut renderer = renderer();
+    let frame = renderer.render(&snapshot).unwrap();
+    let passes = renderer.shadow_passes();
+    // With the first map alone, as before the further ones: past its
+    // reach nothing is shadowed.
+    renderer.set_shadow_distance(Some(2.0));
+    let short = renderer.render(&snapshot).unwrap();
+    drop(renderer);
+    let reference = shaded_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    // The reference of the floor with no board on it: what a shadow changes.
+    let mut flat = take(&snapshot);
+    flat.geometry.truncate(1);
+    let unshadowed = shaded_at(&flat, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().unwrap();
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let reach = ludus_render::SHADOW_DISTANCE as f32;
+    // By distance from the eye: within the first map, the second, the
+    // third, and past them all.
+    let ends = [0.0, reach, 3.0 * reach, 10.0 * reach, f32::MAX];
+    let mut bands = [[0usize; 4]; 4];
+    for i in 0..reference.len() {
+        let (Some(here), Some(there)) = (frame.visibility[i], seen[i]) else { continue };
+        if here.0 != there.0 || there.0 != 0 {
+            continue;
+        }
+        let band = (0..4).find(|&b| here.1 < ends[b + 1]).unwrap();
+        let off = |frame: &Frame| (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max) > LIGHT_ERROR * scale;
+        bands[band][0] += 1;
+        bands[band][1] += usize::from(reference[i] != unshadowed[i]);
+        bands[band][2] += usize::from(off(&frame));
+        bands[band][3] += usize::from(off(&short));
+    }
+    common::say(&format!(
+        "a long floor, by map (px, in a board's shadow, differ, differ with two metres of shadow): {bands:?}; map passes {passes:?}"
+    ));
+    assert_eq!(passes.0, 3, "three maps of the sun");
+    for (band, [seen, shadowed, wrong, short]) in bands.iter().enumerate().take(3) {
+        assert!(*shadowed > 250, "map {band}: only {shadowed} pixels of the floor are in a board's shadow");
+        // A further map's texels are wider and the floor is seen aslant.
+        assert!(*wrong as f64 <= [1.0, 2.0, 4.0][band] * LIGHT_TOLERATED * *seen as f64 + 50.0, "map {band}: {wrong} of {seen} pixels differ");
+        assert!(band == 0 || *short > 4 * *wrong + 100, "map {band}: its shadows are there with two metres of shadow too: {short}");
+    }
 }
 
 /// The same scene with every mesh given normals: at each vertex, the way

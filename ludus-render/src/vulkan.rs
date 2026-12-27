@@ -703,12 +703,15 @@ impl Vulkan {
             spot_map(5),
             spot_map(6),
             spot_map(7),
+            // The sun's further maps.
+            spot_map(8),
+            spot_map(9),
         ];
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 2 },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 2 + MAX_SPOT_SHADOWS as u32,
+                descriptor_count: 4 + MAX_SPOT_SHADOWS as u32,
             },
         ];
         // SAFETY: the device is live, each create-info and the arrays it
@@ -1234,6 +1237,16 @@ impl Vulkan {
                     map[0].image_view = spot.image.view;
                 }
             }
+            let mut far = [images; 2];
+            for (map, named) in far.iter_mut().zip(pass.far_shadows) {
+                if let Some(named) = named {
+                    let further = self.targets.get(&named.0).ok_or(Error::Invalid("a further shadow target"))?;
+                    if !further.drawn {
+                        return Err(Error::Invalid("a further shadow target never drawn"));
+                    }
+                    map[0].image_view = further.image.view;
+                }
+            }
             let set = self.set;
             fn sampled<'a>(set: vk::DescriptorSet, binding: u32, info: &'a [vk::DescriptorImageInfo; 1]) -> vk::WriteDescriptorSet<'a> {
                 vk::WriteDescriptorSet::default()
@@ -1249,6 +1262,8 @@ impl Vulkan {
                 sampled(set, 5, &maps[1]),
                 sampled(set, 6, &maps[2]),
                 sampled(set, 7, &maps[3]),
+                sampled(set, 8, &far[0]),
+                sampled(set, 9, &far[1]),
             ];
             // SAFETY: no pass is outstanding, so the set is not in use; the
             // view and sampler are live and the image was left in the

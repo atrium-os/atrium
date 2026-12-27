@@ -2936,6 +2936,49 @@ backend or the iGPU.
   everything. The same frame again draws no map; one spot moved draws
   one.
 
+### 9.28 M5.1, step 6 as built: the sun's further maps
+
+On the branch; not yet read by the reviewer, nor run on our driver's CPU
+backend or the iGPU.
+
+- **Three maps of the sun** (D14). The first is the map of §9.12,
+  fitted to what the eye sees within the shadow distance (20 m). While
+  a map fades out short of everything placed, the renderer fits one
+  more the same way to what the eye sees three times, then ten times
+  that far (`FAR_MAPS`): to 60 m and to 200 m. A level small enough for
+  one map has one, as before, and `set_shadow_distance(None)` still
+  puts everything in one.
+- **Departure from D14's "one 4096 atlas of 2048 squares":** each map is
+  a depth target of its own, of the renderer's shadow side, for the
+  reason §9.27 gives; the two further ones are made when first needed
+  and sampled at set 0 bindings 8 and 9 (`Pass::far_shadows`). Each is
+  drawn again only when its draws change, and its window moves by whole
+  texels, as the first's.
+- **The hand-over.** Over the last tenth of a map's reach (its fade,
+  as before) a pixel's sunlight goes from that map's word to the next
+  map's, and the last fades to the sun's plain light: shadows end at
+  ten times the shadow distance. The frame block grows to 320 bytes
+  (two more matrices and their bias numbers; `MAX_FRAME_CONSTANTS` is
+  512).
+- **A game's own surface stage reads the first map alone**: its
+  interface (§9.20) has one shadow map. Past the shadow distance it is
+  in the sun's plain light, as it was.
+- **Cost, not yet measured on a GPU:** a frame in which things move
+  draws up to three sun maps where it drew one. The closing run's
+  frame times say what that is on the iGPU.
+- **As run (llvmpipe, 1280x720).**
+  `boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps`
+  (a floor 400 m long, nine boards from 6 m to 170 m off): of the
+  floor's pixels within the first map 97 of 213,523 differ from the
+  reference, within the second 126 of 158,284, within the third 138 of
+  44,511 (0.31%), where the boards' shadows are 21,159, 14,779 and
+  3,756 pixels; with a shadow distance of 2 m every shadow past the
+  maps is missing, which the test asserts.
+  `a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye`:
+  with 6 m of shadow distance the wall 7 m off is in the second map,
+  1,303 of 638,339 pixels differ, 63,455 of them in a shadow; with half
+  a metre it is past the last and evenly lit.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
