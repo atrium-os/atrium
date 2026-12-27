@@ -444,6 +444,9 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   work's fence, which must not read as done; and with
   `gfx_share` (off by default) the last graphics client's stop frees the
   shared ring, so its fence can't be read after.
+  A KASSERT holds that: a graphics queue notes the ring's generation when it
+  joins (`gq_gen`, moved on when a ring is freed), and it is checked before
+  any read through the ring.
 - **Syncobjs** (`fe/syncobj.rs`): RDNA4's timeline syncobj (blocking wait
   and kqueue) without its MES spin and display watcher.
 - `QUERY_CAPS` reports ABI 2.3, a system heap, one compute family, bind
