@@ -310,6 +310,14 @@ const ALL_KINDS: [Kind; 15] = [
     Kind::Reply,
 ];
 
+fn answered(a: columen_model::Answered) -> columen_core::Answered {
+    match a {
+        columen_model::Answered::Whole => columen_core::Answered::Whole,
+        columen_model::Answered::WithoutCapabilities => columen_core::Answered::WithoutCapabilities,
+        columen_model::Answered::Nobody => columen_core::Answered::Nobody,
+    }
+}
+
 fn give(g: Give) -> columen_core::Give {
     match g {
         Give::Move => columen_core::Give::Move,
@@ -1035,7 +1043,7 @@ impl World {
                 by_trap: 0,
                 methods_by_trap: 0,
                 probe: Rng(0x5eed_0bad_0c0d_e5ed),
-                kept_said: false,
+                said: columen_core::Answered::Whole,
                 until: u64::MAX,
                 unfound: 0,
             }));
@@ -2569,6 +2577,74 @@ impl World {
         }
     }
 
+    /// Every word of the kernel's memory that has in its address bits
+    /// where the header of an object that is gone was, is at a place
+    /// that keeps the object's birth stamp beside the name and
+    /// compares it at each use ([`STAMPED`]; kernel spec §3.4b). All
+    /// other links are cut when their object goes. So a link added
+    /// later that is neither fails here (review finding C-MM-2).
+    ///
+    /// Left out: what is no link (the bodies of frames and of untyped
+    /// objects, and a thread's saved registers), and the entries of
+    /// page tables, which name bodies and which the machine's side of
+    /// this harness walks. A place whose name leads to an object made
+    /// since at the same address was looked at before that was made.
+    fn names_of_the_dead(&self, after: &str) {
+        let mem = self.kernel.mem();
+        let live: HashSet<u64> = self.headers.values().map(|h| h.at().raw()).collect();
+        let look = |place: &'static str, n: u64, at: Phys| {
+            let named = mem.load(at).unwrap() & ((1 << 52) - 1);
+            if live.contains(&named) || !self.old_headers.contains(&named) {
+                return;
+            }
+            assert!(
+                STAMPED.contains(&(place, n)),
+                "word {n} of a {place} names an object that is gone after {after}"
+            );
+            NAMED_DEAD.with_borrow_mut(|seen| *seen.entry((place, n)).or_default() += 1);
+        };
+        for (id, h) in &self.headers {
+            let kind = self.model.obj_view(ObjId(*id)).unwrap().kind.unwrap();
+            let (header, place, slots) = match kind {
+                Kind::PageTable => ("PageTable header", "", 0),
+                Kind::Frame | Kind::Untyped => ("header", "", 0),
+                Kind::CNode => ("header", "CNode", u64::MAX),
+                Kind::Thread => ("header", "Thread", 4),
+                Kind::IrqHandler => ("header", "IrqHandler", 2),
+                Kind::AddressSpace => ("header", "AddressSpace", 0),
+                Kind::Reply => ("header", "Reply", 0),
+                _ => ("header", "other object", 0),
+            };
+            for n in 0..HEADER_WORDS {
+                look(header, n, h.at().word(n).unwrap());
+            }
+            let body = h.body(mem).unwrap();
+            if body == h.at() || place.is_empty() {
+                continue;
+            }
+            let words = match kind {
+                // Up to the words its registers are saved in.
+                Kind::Thread => columen_core::THREAD_REGISTERS / 8,
+                _ => 1 << (h.bits(mem).unwrap() - 3),
+            };
+            for n in 0..words {
+                let at = body.word(n).unwrap();
+                if n / 16 < slots {
+                    look("slot", n % 16, at);
+                } else {
+                    look(place, n, at);
+                }
+            }
+        }
+        if self.cored.is_some() {
+            let each = CORE_WORDS / CORES as u64;
+            for n in 0..CORE_WORDS {
+                let at = Phys::new(CORE_BASE).unwrap().word(n).unwrap();
+                look("core's block", n % each, at);
+            }
+        }
+    }
+
     fn words_are_zero(&self, from: Phys, words: u64) -> bool {
         (0..words).all(|n| self.kernel.mem().load(from.word(n).unwrap()).unwrap() == 0)
     }
@@ -3332,6 +3408,7 @@ impl World {
                 );
             }
         }
+        self.names_of_the_dead(after);
         for (slot, _, m) in self.mappings() {
             if m.uncached {
                 self.seen.registers_mapped += 1;
@@ -3586,7 +3663,8 @@ impl World {
             answer,
             "answer: {ctx}"
         );
-        assert_eq!(h.kept(mem).unwrap(), self.model.kept_of(id), "kept: {ctx}");
+        let untold = answered(self.model.untold_of(id));
+        assert_eq!(h.untold(mem).unwrap(), untold, "untold: {ctx}");
         // The notification it is bound to, and the one it listens to
         // while it receives.
         assert_eq!(
@@ -3952,7 +4030,7 @@ struct Hw {
     delivered: Vec<(u64, bool, Option<columen_core::Message>)>,
     /// The threads handed an answer that says what an answer of
     /// their own carried was kept, since the last trap.
-    told_kept: Vec<u64>,
+    told_answered: Vec<(u64, columen_core::Answered)>,
     /// What the registers a core last saved for a thread that came
     /// by a trap had where a call's status goes.
     status_saved: Option<u64>,
@@ -4531,9 +4609,13 @@ impl Hardware for Hw {
         assert_eq!(self.registers[core as usize], Some(thread.at().raw()));
         self.answers += 1;
         let has = thread.message(mem).unwrap();
-        if thread.kept(mem).unwrap() {
-            self.told_kept.push(thread.at().raw());
-            trap_seen(28);
+        let untold = thread.untold(mem).unwrap();
+        if untold != columen_core::Answered::Whole {
+            self.told_answered.push((thread.at().raw(), untold));
+            trap_seen(match untold {
+                columen_core::Answered::Nobody => 34,
+                _ => 28,
+            });
         }
         self.delivered
             .push((thread.at().raw(), answer.is_ok(), has));
@@ -4687,7 +4769,7 @@ struct Cored {
     probe: Rng,
     /// Whether the last trap's status said that what the answer
     /// carried was kept.
-    kept_said: bool,
+    said: columen_core::Answered,
     /// The deadline of the next `Op::Call` or `Op::Recv` by the
     /// thread a core runs: all ones for none.
     until: u64,
@@ -5219,19 +5301,18 @@ impl World {
                         .map(|a| k.resolve_item(root, addr(a), whole).map(|s| (s, whole)))
                         .transpose()?;
                     let items = item.as_slice();
-                    let mut kept = false;
-                    let went = match k.reply(reply, items, Some(tag), Some(thread)) {
-                        Ok(columen_core::Answered::Whole) => true,
-                        // The server is told with how its receive
-                        // ends (C-IPC-4, C-IPC-5).
-                        Ok(columen_core::Answered::WithoutCapabilities) => {
-                            k.say_kept(thread, true)?;
-                            kept = true;
-                            true
-                        }
-                        Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
+                    let whole = columen_core::Answered::Whole;
+                    let nobody = columen_core::Answered::Nobody;
+                    let answered = match k.reply(reply, items, Some(tag), Some(thread)) {
+                        Ok(answered) => answered,
+                        Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => nobody,
                         Err(e) => return Err(e),
                     };
+                    // The server is told with how its receive ends
+                    // (C-IPC-4, C-IPC-5, C-IPC-8).
+                    if answered != whole {
+                        k.tell_later(thread, answered)?;
+                    }
                     let received = k.recv_until(
                         thread,
                         (addr(at), addr(by)),
@@ -5239,11 +5320,11 @@ impl World {
                         4,
                         deadline,
                     );
-                    if kept && !matches!(received, Ok(CP::Done)) {
-                        k.say_kept(thread, false)?;
+                    if answered != whole && !matches!(received, Ok(CP::Done)) {
+                        k.tell_later(thread, whole)?;
                     }
                     match received {
-                        Err(columen_core::Stop::Refused(_)) if went => {
+                        Err(columen_core::Stop::Refused(_)) if answered != nobody => {
                             hw.late += 1;
                             Ok(CP::Done)
                         }
@@ -5681,8 +5762,8 @@ impl World {
         cored.hw.now = self.kernel.now();
         cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
         cored.by_trap += 1;
-        cored.kept_said = false;
-        cored.hw.told_kept.clear();
+        cored.said = columen_core::Answered::Whole;
+        cored.hw.told_answered.clear();
         trap_seen(0);
         let went = columen_kernel::call::entered(
             &mut self.kernel,
@@ -6101,23 +6182,30 @@ impl World {
         }
         assert_eq!(r.instruction, base + 2, "core {core}");
         let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
-        // What an answer carried is the server's still: said here
-        // beside `REPLIED` and the error its receive ended with.
-        // With no error it is the status of an answer the thread
-        // was handed in this same entry, which the hardware saw.
-        let kept = status & columen_abi::CAPS_KEPT != 0;
-        if kept {
-            assert_ne!(status & columen_abi::REPLIED, 0, "{status:#x}");
+        // How the answer of a `ReplyRecv` went, said here beside the
+        // error its receive ended with: whole, without what it
+        // carried, or to nobody, and nothing else. With no error it
+        // is the status of an answer the thread was handed in this
+        // same entry, which the hardware saw.
+        let marks = status & !0xffff_ffff;
+        let status = status & 0xffff_ffff;
+        let replied = marks & columen_abi::REPLIED != 0;
+        let kept = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
+        let said = match marks {
+            0 | columen_abi::REPLIED => columen_core::Answered::Whole,
+            columen_abi::ANSWER_LOST => columen_core::Answered::Nobody,
+            _ if marks == kept => columen_core::Answered::WithoutCapabilities,
+            _ => panic!("core {core}: a status with the marks {marks:#x}"),
+        };
+        cored.said = columen_core::Answered::Whole;
+        if status != 0 {
+            cored.said = said;
+            match said {
+                columen_core::Answered::Whole => {}
+                columen_core::Answered::WithoutCapabilities => trap_seen(27),
+                columen_core::Answered::Nobody => trap_seen(33),
+            }
         }
-        let kept = kept && status & 0xffff_ffff != 0;
-        if kept {
-            trap_seen(27);
-        }
-        cored.kept_said = kept;
-        let (status, replied) = (
-            status & !(columen_abi::REPLIED | columen_abi::CAPS_KEPT),
-            status & columen_abi::REPLIED != 0,
-        );
         let error = u16::try_from(status)
             .ok()
             .and_then(columen_abi::Error::from_raw);
@@ -6327,9 +6415,9 @@ impl World {
         let model_before = self.model.clone();
         let held_before = self.slots_where(|c| c.is_some());
         let empty_before = self.slots_where(|c| c.is_none());
-        // Whether a `ReplyRecv`'s answer goes without what it
-        // carries, asked of a copy of the model.
-        let answer_kept = match (op, self.actor) {
+        // How a `ReplyRecv`'s answer goes, asked of a copy of the
+        // model: whole also where the trap is refused for it.
+        let expected = match (op, self.actor) {
             (Op::ReplyRecv(by, _, _, item), Some(t)) => {
                 let found = |a: A| {
                     let root = self.model.thread_root(t)?;
@@ -6340,15 +6428,17 @@ impl World {
                     item.iter().map(|a| Some((found(*a)?, whole))).collect();
                 match (found(*by), items) {
                     (Some(reply), Some(items)) => {
-                        self.model
-                            .clone()
-                            .reply_from(long.then_some(t), reply, &items)
-                            == Ok(columen_model::Answered::WithoutCapabilities)
+                        let mut copy = self.model.clone();
+                        match copy.reply_from(long.then_some(t), reply, &items) {
+                            Ok(a) => answered(a),
+                            Err(Error::ReplyUsed) => columen_core::Answered::Nobody,
+                            Err(_) => columen_core::Answered::Whole,
+                        }
                     }
-                    _ => false,
+                    _ => columen_core::Answered::Whole,
                 }
             }
-            _ => false,
+            _ => columen_core::Answered::Whole,
         };
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
@@ -6467,24 +6557,33 @@ impl World {
             m_answer, k_answer,
             "model and kernel answer differently to {op:?} by core {core}"
         );
-        // A `ReplyRecv` by trap says that what its answer carried
-        // was kept exactly when the model let the caller go with an
-        // error (C-IPC-4): in the trap's status where the receive
-        // ended there with an error, and else with the answer the
-        // thread is handed, now or after its wait (C-IPC-5). (Read
+        // A `ReplyRecv` by trap says how its answer went exactly
+        // when the model let the caller go with an error (C-IPC-4)
+        // or held none (C-IPC-8): in the trap's status where the
+        // receive ended there with an error, and else with the
+        // answer the thread is handed, now or after its wait
+        // (C-IPC-5). A trap refused for its answer says nothing. (Read
         // where the trap's status is there already: not after a call
         // that waited for other cores.)
-        if by_trap && matches!(op, Op::ReplyRecv(..)) && m == JoinOutcome::Done {
+        let ended = matches!(m, JoinOutcome::Done | JoinOutcome::Refused(_));
+        if by_trap && matches!(op, Op::ReplyRecv(..)) && ended {
             let at = self.actor.and_then(|t| self.headers.get(&t.0)).copied();
-            let waits = at.is_some_and(|h| self.kernel.kept_of(h).unwrap());
-            let told = at.is_some_and(|h| cored.hw.told_kept.contains(&h.at().raw()));
-            let ways = [cored.kept_said, waits, told];
-            let count = ways.iter().filter(|w| **w).count();
-            assert_eq!(
-                count,
-                usize::from(answer_kept),
-                "kept {ways:?}, after {op:?} by core {core}"
-            );
+            let told = at.map(|h| h.at().raw());
+            let told = cored
+                .hw
+                .told_answered
+                .iter()
+                .filter(|(t, _)| Some(*t) == told)
+                .map(|(_, a)| *a);
+            let mut ways = vec![cored.said];
+            ways.extend(at.map(|h| self.kernel.untold_of(h).unwrap()));
+            ways.extend(told);
+            ways.retain(|a| *a != columen_core::Answered::Whole);
+            let want: Vec<_> = (expected != columen_core::Answered::Whole)
+                .then_some(expected)
+                .into_iter()
+                .collect();
+            assert_eq!(ways, want, "after {op:?} by core {core}");
         }
         // Capabilities that a trap moved or copied: the slots that
         // hold one are others after it.
@@ -9786,6 +9885,12 @@ fn executable_mappings_come_and_go_alike_in_both() {
             "never refused with {name}"
         );
     }
+    named_dead(&[
+        ("slot", 9),
+        ("slot", 11),
+        ("PageTable header", 4),
+        ("AddressSpace", 1),
+    ]);
 }
 
 /// One executable mapping per ticket or bound capability, and it goes
@@ -13191,6 +13296,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
 #[test]
 fn three_cores_remove_wait_and_answer_alike_in_both() {
     three_cores_remove(None);
+    named_dead(&[("core's block", 39)]);
 }
 
 /// The same among three cores where a `Retype` zeroes an eighth of a
@@ -17789,6 +17895,43 @@ fn faults_beside_calls_made_as_traps_go_alike_in_both() {
     );
 }
 
+/// The places in the kernel's memory where the name of an object may
+/// outlive it, by what holds the word and which it is there: each has
+/// the object's birth stamp in a word of its own (`layout.rs` in
+/// `columen-core`). A capability's own entries and what it is a grant
+/// for (`MAP_TABLE`, `GRANT`; `MAP_SPACE`); what a page table is
+/// installed in (`PLACE`); a space's trap page (`FRAME`); who took a
+/// Reply object's caller (`TAKER`); and of a core, whose time it
+/// counts and whose it ran on (`COUNT_SCHED`, `RUN_SCHED`) and the
+/// spaces of the mappings its last record had (`IN_SPACE`).
+const STAMPED: &[(&str, u64)] = &[
+    ("slot", 9),
+    ("slot", 11),
+    ("PageTable header", 4),
+    ("AddressSpace", 1),
+    ("Reply", 5),
+    ("core's block", 19),
+    ("core's block", 35),
+    ("core's block", 39),
+    ("core's block", 45),
+    ("core's block", 51),
+];
+
+/// Names that outlived their object were there to be looked at.
+fn named_dead(places: &[(&'static str, u64)]) {
+    let dead = NAMED_DEAD.with_borrow(Clone::clone);
+    for place in places {
+        assert!(dead.contains_key(place), "{place:?} in {dead:?}");
+    }
+}
+
+std::thread_local! {
+    /// How often a step of this test left the name of an object that
+    /// is gone at each of those places.
+    static NAMED_DEAD: std::cell::RefCell<std::collections::BTreeMap<(&'static str, u64), u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 std::thread_local! {
     /// Whether the walk of this test makes its message calls as
     /// traps.
@@ -17808,9 +17951,12 @@ std::thread_local! {
     /// calls refused because what they carry is not accepted; traps
     /// after which two more slots hold a capability, and three; and
     /// calls with two capabilities or more that were refused.
-    /// (32) traps that waited and answered another core's record in
-    /// the same entry.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 33]> = const { std::cell::Cell::new([0; 33]) };
+    /// (27) status words that say a `ReplyRecv`'s answer went
+    /// without what it carried, beside its receive's error, and (28)
+    /// threads told so with a later answer; (32) traps that waited
+    /// and answered another core's record in the same entry; and
+    /// (33, 34) as 27 and 28, of answers that found nobody.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 35]> = const { std::cell::Cell::new([0; 35]) };
 }
 
 std::thread_local! {
@@ -17923,7 +18069,9 @@ fn calls_and_receives_made_as_traps_go_alike_in_both() {
         );
     }
     assert!(
-        [0, 1, 2, 3, 7, 8, 9, 15].iter().all(|n| seen[*n] > 0),
+        [0, 1, 2, 3, 7, 8, 9, 15, 33, 34]
+            .iter()
+            .all(|n| seen[*n] > 0),
         "{seen:?}"
     );
 }
@@ -17938,6 +18086,7 @@ fn passive_servers_whose_calls_are_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, false, (true, false));
     let seen = TRAPS_SEEN.get();
+    named_dead(&[("Reply", 5)]);
     assert!(seen.iter().take(9).all(|n| *n > 0), "{seen:?}");
 }
 
@@ -19066,6 +19215,7 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
     let again = SAME_AGAIN.get();
     println!("the same words again for a budget partly spent: {again}");
     assert!(only.is_some() || again > worlds / 4, "{again}");
+    named_dead(&[("core's block", 35)]);
 }
 
 /// The walk of every call among three cores with queues, and time in

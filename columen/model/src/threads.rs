@@ -41,6 +41,7 @@
 //! No slot reference a cell can name reaches the thread's own slot.
 
 use crate::state::{Budget, Cap, Error, Halt, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::wait::Answered;
 
 /// The slots inside a thread: its address space, its root CNode and
 /// the frame that is its message buffer.
@@ -388,7 +389,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let t = self.obj_mut(id)?;
         if !t.started {
             t.answer = None;
-            t.kept = false;
+            t.untold = Answered::Whole;
         }
         Ok(id)
     }
@@ -452,27 +453,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .is_some_and(|t| t.kind == Some(Kind::Thread) && t.heard)
     }
 
-    /// Whether the thread has yet to be told that the answer of its
-    /// last `ReplyRecv` went without what it carried. For checkers.
+    /// How the answer of the thread's last `ReplyRecv` went, where it
+    /// has yet to be told: `Whole` is nothing to tell. For checkers.
     #[must_use]
-    pub fn kept_of(&self, thread: ObjId) -> bool {
+    pub fn untold_of(&self, thread: ObjId) -> Answered {
         self.objs
             .get(usize::from(thread.0))
-            .is_some_and(|t| t.kind == Some(Kind::Thread) && t.kept)
+            .filter(|t| t.kind == Some(Kind::Thread))
+            .map_or(Answered::Whole, |t| t.untold)
     }
 
-    /// The thread's answer went without what it carried and its
-    /// receive follows: it is told with how that receive ends, when
-    /// that is delivered. `false` takes it back, for a receive
-    /// refused at once.
+    /// The thread's answer went as `answered` says and its receive
+    /// follows: it is told with how that receive ends, when that is
+    /// delivered. `Whole` takes it back, for a receive refused at
+    /// once.
     ///
     /// # Errors
     /// `WrongKind` if `thread` is not a thread.
-    pub fn say_kept(&mut self, thread: ObjId, kept: bool) -> Result<(), Error> {
+    pub fn tell_later(&mut self, thread: ObjId, answered: Answered) -> Result<(), Error> {
         if self.obj(thread)?.kind != Some(Kind::Thread) {
             return Err(Error::WrongKind);
         }
-        self.obj_mut(thread)?.kept = kept;
+        self.obj_mut(thread)?.untold = answered;
         Ok(())
     }
 

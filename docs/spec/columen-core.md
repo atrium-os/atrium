@@ -1273,7 +1273,7 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   (C-R-4). `stop_for` (a core answering a record that names the thread
   whose registers it has) unloads them unless the core has a record of its
   own open and `thread_named` still finds the thread (C-R-5). `Kernel::asked` is for checkers. A write also clears the thread's
-  `KEPT` flag (C-IPC-6).
+  `UNTOLD` field (C-IPC-6).
 
 ## 4k. A receiver bound to a notification (2026-12-25)
 
