@@ -166,6 +166,8 @@ struct rdna2_softc {
 	bool			me_on;
 	struct rdna2_hq		*kiq;
 	void			*csb_page;
+	void			*ce_page;	/* rdna2_ce_prepare; ce_dw 0: none */
+	u_int			ce_dw;
 	struct rdna2_hq		*gq_owner;
 	bool			gq_bad;
 	/*
@@ -736,6 +738,10 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
 #define RDNA2_TURN_TEST_STUCK	0x8	/* one app's close that kills is stuck */
 #define RDNA2_TURN_TEST_ORDER	0x10	/* the oldest job next, whoever's */
+#define RDNA2_TURN_TEST_CE	0x100	/* the constant engine's RAM is kept */
+int	rdna2_ce_prepare(struct rdna2_softc *sc);
+u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
+void	rdna2_ce_free(struct rdna2_softc *sc);
 u_int	rdna2_turn_log(struct rdna2_softc *sc, struct rdna2_turn_ent *out);
 void	rdna2_turn_check(struct rdna2_softc *sc);
 void	rdna2_turn_run(struct rdna2_softc *sc);

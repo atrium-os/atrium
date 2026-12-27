@@ -1380,6 +1380,7 @@ rdna2_hq_pages_free(struct rdna2_softc *sc)
 	if (sc->csb_page != NULL)
 		contigfree(sc->csb_page, PAGE_SIZE, M_DEVBUF);
 	sc->csb_page = NULL;
+	rdna2_ce_free(sc);
 }
 
 /* An INDIRECT_BUFFER of `dw` dwords at `va` in `vmid`; 4 dwords. */
@@ -1722,6 +1723,7 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	ring[q->wptr++] = CE_PARTITION_BASE;
 	ring[q->wptr++] = 0x8000;
 	ring[q->wptr++] = 0x8000;
+	q->wptr += rdna2_ce_put(sc, ring + q->wptr);
 	hq_kick(sc, q);
 	/*
 	 * The preamble fills most of the ring: the first submission has room
@@ -1806,6 +1808,8 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    vtophys(sc->csb_page))) != 0)
 			goto fail;
 	}
+	if ((err = rdna2_ce_prepare(sc)) != 0)
+		goto fail;
 	if ((err = rdna2_hq_kiq_ensure(sc)) != 0)
 		goto fail;
 	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)
