@@ -86,16 +86,108 @@ rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
 }
 
 /*
+ * [lo, hi] onto n ranges, oldest first: joined to the newest when it touches
+ * it, else one of its own. Out of ranges, the two oldest merge.
+ */
+static void
+hq_range_add(u_int *np, struct rdna2_hq_range *v, uint32_t lo, uint32_t hi)
+{
+	u_int n = *np;
+
+	if ((int32_t)(hi - lo) < 0)
+		return;
+	if (n > 0 && (int32_t)(lo - (v[n - 1].hi + 1)) <= 0) {
+		if ((int32_t)(hi - v[n - 1].hi) > 0)
+			v[n - 1].hi = hi;
+		return;
+	}
+	if (n == RDNA2_HQ_DEAD_N) {
+		v[0].hi = v[1].hi;
+		memmove(&v[1], &v[2], (RDNA2_HQ_DEAD_N - 2) * sizeof(v[0]));
+		n--;
+	}
+	v[n].lo = lo;
+	v[n].hi = hi;
+	*np = n + 1;
+}
+
+static bool
+hq_range_has(u_int n, const struct rdna2_hq_range *v, uint32_t seq)
+{
+	u_int i;
+
+	for (i = 0; i < n; i++)
+		if ((int32_t)(seq - v[i].lo) >= 0 &&
+		    (int32_t)(v[i].hi - seq) >= 0)
+			return (true);
+	return (false);
+}
+
+/*
+ * Before the waves of `vmid` are killed: what the other queues of that VM
+ * have not finished may lose waves, and reads failed once its fence lands.
+ * The fences are read before the kill, so work that lands in between reads
+ * failed too, never done for work that was killed; so does work still queued
+ * that will run whole (the CP may already have started it). On the shared
+ * graphics ring, only this VM's submissions. hq_mtx held.
+ */
+static void
+hq_kill_mark(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
+{
+	const struct rdna2_hq_own *o;
+	struct rdna2_hq *q;
+	uint32_t s, fence;
+	u_int i;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if ((sc->inject & RDNA2_INJECT_NO_SIBLINGS) != 0)
+		return;
+	for (i = 0; i < nitems(sc->hq_live); i++) {
+		if ((q = sc->hq_live[i]) == NULL || q == self)
+			continue;
+		fence = rdna2_hq_landed(q);
+		if (q->own == NULL) {
+			if (q->vmid == vmid)
+				hq_range_add(&q->nkilled, q->killed, fence + 1,
+				    q->seq);
+			continue;
+		}
+		/* The ring holds fewer submissions than own[] (the bound). */
+		s = fence + 1;
+		if (q->seq - fence > RDNA2_HQ_OWN)
+			s = q->seq - RDNA2_HQ_OWN + 1;
+		for (; (int32_t)(q->seq - s) >= 0; s++) {
+			o = &q->own[s % RDNA2_HQ_OWN];
+			if (o->seq == s && o->vmid == vmid)
+				hq_range_add(&q->nkilled, q->killed, s, s);
+		}
+	}
+}
+
+/* Did a wave kill for another queue take work of `seq`'s? (hq_kill_mark) */
+bool
+rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
+	bool killed;
+
+	mtx_lock(&sc->hq_mtx);
+	killed = hq_range_has(q->nkilled, q->killed, seq);
+	mtx_unlock(&sc->hq_mtx);
+	return (killed);
+}
+
+/*
  * Kill every wave of the queue's VM, in RLC safe mode with hq_mtx held
  * (amdgpu's gfx_v10 SQ_CMD kill, as RDNA4's amd_gfx12_sq_kill_vmid).
  * Dequeuing the HQD with DEQUEUE_RESET_WAVES alone stops the CP fetching
  * but left a spinning shader's waves running: GFX stayed at 2200 MHz and
  * 100% busy until the reset at detach (SMU metrics, 2026-12-21). It
- * kills other queues' waves in the same VM too; their work then fails by
- * the hang check, which is the VM's own doing.
+ * kills the waves of the VM's other queues too, whose fences then land as if
+ * their work were done: hq_kill_mark says first what must read failed. `self`
+ * is the queue being stopped or reset, whose caller sees to its own work.
  */
 static void
-sq_kill_vmid(struct rdna2_softc *sc, u_int vmid)
+sq_kill_vmid(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
 {
 	if (vmid == 0 || vmid > 15)
 		return;
@@ -104,6 +196,7 @@ sq_kill_vmid(struct rdna2_softc *sc, u_int vmid)
 		    vmid);
 		return;
 	}
+	hq_kill_mark(sc, vmid, self);
 	gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
 	gc_w(sc, SQ_CMD, SQ_CMD_KILL_VMID(vmid));
 }
@@ -544,7 +637,8 @@ int
 rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
     const uint32_t *dw, u_int n, uint32_t *seq)
 {
-	return (rdna2_hq_submit_own(sc, q, dw, n, seq, 0, RDNA2_NO_UID));
+	return (rdna2_hq_submit_own(sc, q, dw, n, seq, 0, RDNA2_NO_UID,
+	    0));
 }
 
 /*
@@ -553,7 +647,8 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
  */
 int
 rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
-    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame, uint32_t uid)
+    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame, uint32_t uid,
+    u_int vmid)
 {
 	volatile uint32_t *wb = hq_wb(q);
 	u_int used;
@@ -584,6 +679,7 @@ rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 		o->seq = q->seq;
 		o->blame = blame;
 		o->uid = uid;
+		o->vmid = vmid;
 	}
 	mtx_unlock(&sc->hq_mtx);
 	return (0);
@@ -664,13 +760,10 @@ rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 bool
 rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 {
-	bool dead = false;
-	u_int d;
+	bool dead;
 
 	mtx_lock(&sc->hq_mtx);
-	for (d = 0; d < q->ndead && !dead; d++)
-		dead = (int32_t)(seq - q->dead[d].lo) >= 0 &&
-		    (int32_t)(q->dead[d].hi - seq) >= 0;
+	dead = hq_range_has(q->ndead, q->dead, seq);
 	mtx_unlock(&sc->hq_mtx);
 	return (dead);
 }
@@ -702,28 +795,12 @@ void
 rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t lo,
     uint32_t hi)
 {
-	u_int n = q->ndead;
-
-	if ((int32_t)(hi - lo) < 0)
-		return;
-	if ((sc->inject & RDNA2_INJECT_DEAD_WIDEN) != 0 && n > 0) {
+	if ((sc->inject & RDNA2_INJECT_DEAD_WIDEN) != 0 && q->ndead > 0 &&
+	    (int32_t)(hi - lo) >= 0) {
 		q->dead[0].hi = hi;	/* the old way: one range, widened */
 		return;
 	}
-	if (n > 0 && (int32_t)(lo - (q->dead[n - 1].hi + 1)) <= 0) {
-		if ((int32_t)(hi - q->dead[n - 1].hi) > 0)
-			q->dead[n - 1].hi = hi;
-		return;
-	}
-	if (n == RDNA2_HQ_DEAD_N) {
-		q->dead[0].hi = q->dead[1].hi;
-		memmove(&q->dead[1], &q->dead[2],
-		    (RDNA2_HQ_DEAD_N - 2) * sizeof(q->dead[0]));
-		n--;
-	}
-	q->dead[n].lo = lo;
-	q->dead[n].hi = hi;
-	q->ndead = n + 1;
+	hq_range_add(&q->ndead, q->dead, lo, hi);
 }
 
 /*
@@ -807,6 +884,8 @@ rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw, uint32_t fence)
 		q->lost_hi = hw->lost_hi;
 		q->ndead = hw->ndead;
 		memcpy(q->dead, hw->dead, sizeof(q->dead));
+		q->nkilled = hw->nkilled;
+		memcpy(q->killed, hw->killed, sizeof(q->killed));
 	}
 	q->end_fence = fence;
 	q->ended = true;
@@ -865,7 +944,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
 		atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
 	err = rdna2_rlc_safe_mode(sc, true);
-	sq_kill_vmid(sc, q->vmid);
+	sq_kill_vmid(sc, q->vmid, q);
 	q->rst_fence_post = atomic_load_acq_32(&hq_wb(q)[WB_FENCE / 4]);
 	if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
 		fence = q->rst_fence_post;
@@ -962,7 +1041,7 @@ gq_settle(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t *fence,
 	*fence = rdna2_hq_landed(q);	/* before the kill */
 	*killed = true;
 	(void)rdna2_rlc_safe_mode(sc, true);
-	sq_kill_vmid(sc, q->vmid);
+	sq_kill_vmid(sc, q->vmid, q);
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
 	ok = ok && gq_settled(sc, q, seq, GQ_KILL_MS);
@@ -1042,7 +1121,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		killed = true;
 		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
-		sq_kill_vmid(sc, q->vmid);
+		sq_kill_vmid(sc, q->vmid, q);
 		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 		if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
 			atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
@@ -1082,7 +1161,7 @@ rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid)
 {
 	mtx_lock(&sc->hq_mtx);
 	(void)rdna2_rlc_safe_mode(sc, true);
-	sq_kill_vmid(sc, vmid);
+	sq_kill_vmid(sc, vmid, NULL);
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
 }

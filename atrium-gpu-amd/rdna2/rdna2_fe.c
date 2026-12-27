@@ -1116,7 +1116,7 @@ fe_vq_submit(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *ib,
 	}
 	mtx_unlock(&sc->hq_mtx);
 	if ((err = rdna2_hq_submit_own(sc, q->ring, ib, n, seq, q->blame,
-	    q->blame_uid)) != 0)
+	    q->blame_uid, q->vmid)) != 0)
 		return (err);
 	mtx_lock(&sc->hq_mtx);
 	q->seq = *seq;
@@ -1717,8 +1717,9 @@ rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 
 /*
  * Submission `seq` of a compute queue: RDNA2_FE_CQ_DEAD if a GPU reset
- * dropped it (checked first: later work lands with higher sequences),
- * RDNA2_FE_CQ_DONE once its fence landed, else pending.
+ * dropped it (checked first: later work lands with higher sequences), or
+ * its fence landed but a wave kill for another queue of its VM took work of
+ * it; RDNA2_FE_CQ_DONE once its fence landed, else pending.
  */
 bool
 rdna2_fe_gfx_on(struct rdna2_softc *sc)
@@ -1729,10 +1730,14 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	if (rdna2_hq_dead(sc, fe_q_hw(sc, q), seq))
+	struct rdna2_hq *hw = fe_q_hw(sc, q);
+
+	if (rdna2_hq_dead(sc, hw, seq))
 		return (RDNA2_FE_CQ_DEAD);
-	return (rdna2_hq_done(fe_q_hw(sc, q), seq) ? RDNA2_FE_CQ_DONE :
-	    RDNA2_FE_CQ_PENDING);
+	if (!rdna2_hq_done(hw, seq))
+		return (RDNA2_FE_CQ_PENDING);
+	return (rdna2_hq_killed(sc, hw, seq) ? RDNA2_FE_CQ_DEAD :
+	    RDNA2_FE_CQ_DONE);
 }
 
 void *

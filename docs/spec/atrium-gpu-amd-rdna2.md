@@ -961,10 +961,16 @@ endless job, B's behind it, the ring's reset failing (inject 0x2000) with the
 fence pushed past both (0x400000): B's work must read `EIO`. With 0x800000 as
 well B's reads done.
 
-**Not covered yet:** a wave kill hits every wave of the VMID, so another
-queue of the same VM can have its running work killed and its fence run on.
-Every queue of the VMID needs its fence read before the kill. To do before
-an app has several queues in use or `gfx_share` goes on.
+**The VM's other queues** (branch `rdna2-kill-siblings`, not built yet). A
+wave kill hits every wave of the VMID, so another queue of the same VM has its
+running work killed too, and its fence still lands. Before each kill
+`hq_kill_mark` reads the fence of every live queue of that VMID and records
+what had not finished; that work reads `EIO` once its fence lands, never done.
+Not sooner, unlike a dead range: work still queued may yet run, so its memory
+must stay. Work that was only queued reads `EIO` as well, since the CP may have
+started it. On the shared graphics ring the marks go by submission
+(`rdna2_hq_own.vmid`). `si_leftover killsib` checks it; with inject 0x40000000
+nothing is marked, the control.
 
 Every client entry point that touches the GPU (`rdna2_fe_*`) holds
 `reset_sx` shared; the reset holds it exclusive, so no ioctl is midway

@@ -444,6 +444,10 @@ struct rdna2_softc {
 /* Nobody is charged for a stuck or a killed queue: the
  * negative control for si_leftover stuckclose and killcharge. */
 #define RDNA2_INJECT_NO_CHARGE	0x4000000
+/* 0x8000000 to 0x20000000: branches rdna2-kill-teardown, rdna2-resetq-probe. */
+/* A wave kill marks no work of the VM's other queues (the old way: it reads
+ * done): the control for si_leftover killsib. */
+#define RDNA2_INJECT_NO_SIBLINGS 0x40000000
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
  * waves went (rdna2_hq_stop). 0: none yet.
@@ -527,6 +531,12 @@ struct rdna2_hq_own {
 	uint32_t	seq;
 	int32_t		blame;
 	uint32_t	uid;
+	u_int		vmid;
+};
+
+/* Submissions lo to hi, both included. */
+struct rdna2_hq_range {
+	uint32_t	lo, hi;
 };
 
 /*
@@ -574,9 +584,15 @@ struct rdna2_hq {
 	 * failed, never done, whatever the fence says. hq_mtx.
 	 */
 	u_int		ndead;
-	struct {
-		uint32_t lo, hi;
-	}		dead[RDNA2_HQ_DEAD_N];
+	struct rdna2_hq_range dead[RDNA2_HQ_DEAD_N];
+	/*
+	 * Submissions not finished when another queue's stop or reset killed
+	 * the waves of their VMID: their fences still land, and then they read
+	 * failed, never done. Not before: until its fence lands the GPU may
+	 * still run one, and its memory must stay. hq_mtx.
+	 */
+	u_int		nkilled;
+	struct rdna2_hq_range killed[RDNA2_HQ_DEAD_N];
 	/*
 	 * A reset of this queue failed, so a GPU reset is owed: (lost_lo,
 	 * lost_hi] was dropped, whatever the fence says by then. Kept apart
@@ -625,11 +641,13 @@ int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
 void	rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid);
+bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t seq);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq, int32_t blame,
-	    uint32_t uid);
+	    uint32_t uid, u_int vmid);
 bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);
