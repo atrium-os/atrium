@@ -17,6 +17,7 @@
 #define PACKET3_WAIT_REG_MEM	0x3c
 #define PACKET3_INDIRECT_BUFFER	0x3f
 #define PACKET3_RELEASE_MEM	0x49
+#define PACKET3_DMA_DATA	0x50
 #define PACKET3_ACQUIRE_MEM	0x58
 /*
  * gfx_v10_0_emit_mem_sync's GCR_CNTL (nvd.h PACKET3_ACQUIRE_MEM_GCR_CNTL_*):
@@ -62,6 +63,17 @@
 #define GDS_GWS_VMID(v)		(0x20c0 + (v))
 #define GDS_OA_VMID(v)		(0x20d0 + (v))
 #define GDS_BYTES		0x10000
+/* Segment 1: GDS by its registers, no VMID in it (sysctl gds_word). */
+#define GDS_RD_ADDR		0x2400
+#define GDS_RD_DATA		0x2401
+#define GDS_WR_ADDR		0x2405
+#define GDS_WR_DATA		0x2406
+/* What counts or traces work: off between owners (rdna2_clean.c). */
+#define CP_PERFMON_CNTL		0x3808		/* 0: disabled and reset */
+#define RLC_PERFMON_CNTL	0x3cc0
+#define RLC_PERFMON_CLK_CNTL	0x3ce4
+#define SQ_THREAD_TRACE_CTRL	0x10e7		/* segment 0 */
+#define SQ_THREAD_TRACE_MODE	0x3u
 #define CP_CPC_STATUS		0x0e24
 #define CP_CPC_BUSY_STAT	0x0e25
 #define CP_CPC_STALLED_STAT1	0x0e26

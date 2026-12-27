@@ -19,10 +19,12 @@
  * It relies on nothing an earlier job or a GFXOFF exit left.
  *
  * Not here: VGT_PRIMITIVE_TYPE and VGT_INDEX_TYPE, which take a packet of
- * their own and every draw needs set; the performance counters.
+ * their own and every draw needs set; the performance counters, which the
+ * handover stops (rdna2_clean.c), for compute queues too.
  *
- * It is a submission of its own on the ring, before the job it is for, and no
- * client's: the ring runs in order, and a hang in it is charged to nobody.
+ * It is a submission of its own on the ring, before the job it is for. That
+ * job's hang check bounds it; the GPU reset is charged to the client whose work
+ * the ring ran before, since only what that left can hang it (switch_hangs).
  */
 #include "rdna2.h"
 #include "rdna2_gc.h"
@@ -254,12 +256,15 @@ rdna2_switch_free(struct rdna2_softc *sc)
  * Before a job of virtual queue `q` is written: the sequence, unless the ring's
  * state is already `q`'s owner's (gq_valid: no handover, GPU reset or new ring
  * since its last job). An error, and the job must not be written. If the job
- * then does not fit, the state stands for the owner's next try. hq_mtx held.
+ * then does not fit, the state stands for the owner's next try (of the same
+ * client, or of its owner's: the charge is the same account's). hq_mtx held.
  */
 int
 rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q)
 {
-	uint32_t p[4], seq;
+	struct rdna2_hq_own *o;
+	uint32_t p[7 + 4], seq;
+	u_int n = 0;
 	int err;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
@@ -268,11 +273,34 @@ rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q)
 		return (0);
 	if (sc->switch_dw == 0)
 		return (EIO);
-	(void)rdna2_pkt_ib(p, SWITCH_GART, sc->switch_dw, 0);
-	p[3] &= ~INDIRECT_BUFFER_VALID;		/* the ME's has none */
-	if ((err = rdna2_hq_submit_locked(sc, q->ring, p, nitems(p), &seq,
+	if ((sc->turn_test & RDNA2_TURN_TEST_SW_HANG) != 0 &&
+	    sc->gq_blame != 0 && sc->switch_dw < SWITCH_DW) {
+		/* The page's last word is 0 for good: wait for it to be 1. */
+		p[n++] = PACKET3(PACKET3_WAIT_REG_MEM, 5);
+		p[n++] = 3u | 1u << 4;		/* ==, memory, ME */
+		p[n++] = (uint32_t)(SWITCH_GART + SWITCH_BYTES - 4);
+		p[n++] = 0;
+		p[n++] = 1;
+		p[n++] = ~0u;
+		p[n++] = 4;
+	}
+	(void)rdna2_pkt_ib(p + n, SWITCH_GART, sc->switch_dw, 0);
+	p[n + 3] &= ~INDIRECT_BUFFER_VALID;	/* the ME's has none */
+	if ((err = rdna2_hq_submit_locked(sc, q->ring, p, n + 4, &seq,
 	    NULL)) != 0)
 		return (err);
+	if (n != 0) {
+		sc->turn_test &= ~RDNA2_TURN_TEST_SW_HANG;
+		device_printf(sc->dev, "switch: turns_test: this one hangs\n");
+	}
+	if (q->ring->own != NULL) {
+		o = &q->ring->own[q->ring->seq % RDNA2_HQ_OWN];
+		o->blame = sc->gq_blame;
+		o->uid = sc->gq_blame_uid;
+		o->sw = true;
+	}
+	sc->gq_blame = q->blame;	/* its job is next */
+	sc->gq_blame_uid = q->blame_uid;
 	sc->gq_valid = true;
 	sc->gq_kind = q->owner_kind;
 	sc->gq_state_owner = q->owner;

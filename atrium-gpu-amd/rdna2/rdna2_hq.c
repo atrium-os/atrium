@@ -255,6 +255,11 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 			blame = o->blame;
 			uid = o->uid;
 			ran = true;
+			if (o->sw && !sc->gq_bad) {
+				sc->switch_hangs++;
+				device_printf(sc->dev, "hq: the switch sequence "
+				    "hung, after uid %d's work\n", (int)uid);
+			}
 		}
 	}
 	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
@@ -817,6 +822,7 @@ rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 		o->seq = q->seq;
 		o->blame = vq != NULL ? vq->blame : 0;
 		o->uid = vq != NULL ? vq->blame_uid : RDNA2_NO_UID;
+		o->sw = false;
 	}
 	return (0);
 }
@@ -1012,6 +1018,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
 	sc->gq_valid = false;		/* the ring's state is gone */
+	sc->gq_blame = 0;
 	sc->clean_reset = false;	/* reset: a handover may clean again */
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)

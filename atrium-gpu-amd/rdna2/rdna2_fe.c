@@ -727,6 +727,7 @@ fe_vq_ring_make(struct rdna2_softc *sc)
 	r->own = own;
 	sc->gq_ring = r;
 	sc->gq_valid = false;
+	sc->gq_blame = 0;
 	mtx_unlock(&sc->hq_mtx);
 	return (0);
 }

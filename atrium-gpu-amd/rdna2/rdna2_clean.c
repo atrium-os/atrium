@@ -74,6 +74,11 @@ CTASSERT(sizeof(clean_sgpr) <= PAGE_SIZE);
 
 /* The cleaner's IB, written through ib_put, which never passes `cap`. */
 #define CLEAN_IB_DW		128
+/* DMA_DATA: the CP waits for it, source this value, destination GDS. */
+#define DMA_DATA_CP_SYNC	(1u << 31)
+#define DMA_DATA_SRC_DATA	(2u << 29)
+#define DMA_DATA_DST_GDS	(1u << 20)
+#define DMA_DATA_RAW_WAIT	(1u << 30)
 struct clean_ib {
 	uint32_t	w[CLEAN_IB_DW];
 	u_int		n;
@@ -237,6 +242,49 @@ rdna2_clean_prepare(struct rdna2_softc *sc)
 }
 
 /*
+ * What a client can set counting or tracing goes off and to zero, so it does
+ * not measure the next owner's work, or show the next what it measured. By
+ * register, not in the switch sequence: a compute client can set them too.
+ * Nothing of any client's runs, and GFX is held on.
+ */
+static void
+clean_counters(struct rdna2_softc *sc)
+{
+	uint32_t v;
+
+	if (sc->ip.gc.nbase < 2 ||
+	    (sc->turn_test & RDNA2_TURN_TEST_PERF) != 0)
+		return;
+	mtx_lock(&sc->hq_mtx);		/* GRBM_GFX_INDEX */
+	gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
+	gc1_w(sc, CP_PERFMON_CNTL, 0);	/* the streaming ones' state too */
+	gc1_w(sc, RLC_PERFMON_CNTL, 0);
+	gc1_w(sc, RLC_PERFMON_CLK_CNTL, 0);
+	v = gc_r(sc, SQ_THREAD_TRACE_CTRL);
+	if ((v & SQ_THREAD_TRACE_MODE) != 0)
+		gc_w(sc, SQ_THREAD_TRACE_CTRL, v & ~SQ_THREAD_TRACE_MODE);
+	mtx_unlock(&sc->hq_mtx);
+}
+
+/*
+ * All of GDS to zero, from VMID 0, which alone has a range in it: a client's
+ * registers may reach it past its closed range (kenv clean_gds).
+ */
+static void
+clean_gds(struct rdna2_softc *sc, struct clean_ib *ib)
+{
+	gc_w(sc, GDS_VMID_BASE(0), 0);
+	gc_w(sc, GDS_VMID_SIZE(0), GDS_BYTES);
+	ib_put(ib, PACKET3(PACKET3_DMA_DATA, 5));
+	ib_put(ib, DMA_DATA_CP_SYNC | DMA_DATA_SRC_DATA | DMA_DATA_DST_GDS);
+	ib_put(ib, 0);			/* the value */
+	ib_put(ib, 0);
+	ib_put(ib, 0);			/* from GDS's first byte */
+	ib_put(ib, 0);
+	ib_put(ib, DMA_DATA_RAW_WAIT | GDS_BYTES);
+}
+
+/*
  * Clean the shader cores from queue `q` (VMID 0) and wait for it. 0 when
  * it ran, or when RDNA2_INJECT_NO_CLEAN (the control) skips it; an error
  * when it did not land: the caller must not hand the queue over.
@@ -268,6 +316,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		if ((err = clean_code(sc, false)) != 0)
 			return (err);
 	}
+	clean_counters(sc);
 	memset(&ib, 0, sizeof(ib));
 	cnt = sc->clean_page[2];
 	cnt[0] = 0;
@@ -305,6 +354,8 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	clean_dispatch(sc, &ib, CLEAN_CODE_GART + CLEAN_SGPR_OFF,
 	    CLEAN_RSRC1(1, 1), CLEAN_RSRC2(0), 1024, CLEAN_WG,
 	    CLEAN_CODE_GART + CLEAN_DATA_OFF + 4, CLEAN_WAVES_B, CLEAN_SPINS);
+	if (sc->clean_gds)
+		clean_gds(sc, &ib);
 	if ((sc->inject & RDNA2_INJECT_CLEAN_OVER) != 0)
 		for (u_int i = 0; i < CLEAN_IB_DW; i++)
 			ib_put(&ib, PACKET3(PACKET3_NOP, 0x3fff));

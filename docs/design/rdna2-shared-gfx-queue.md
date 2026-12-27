@@ -659,7 +659,8 @@ the next job only after the ring's fence landed.
 As built (`rdna2_switch.c`, same branch, compiled, not run yet):
 - The IB is built once at attach in two GART pages. If that fails, there are no
   virtual queues. It is a submission of its own before the job it is for, and
-  no client's, so a hang in it is charged to nobody.
+  no client's. The next job's hang check bounds it, and the GPU reset is charged
+  to the client whose work ran before it (`switch_hangs` counts them).
 - It goes before a job unless the ring's state is already that owner's: a
   handover, a GPU reset and a new ring each make it owed again.
 - *The audit.* Our executor's preamble does not set `REQ_CTRL_ESGS`,
@@ -668,14 +669,25 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   executor, part 3 writes every SH and uconfig register Mesa shadows for
   GFX10.3 (`ac_shadowed_regs.c`), those two and `COMPUTE_REQ_CTRL`, and the
   eight scratch registers: zero, with every CU enabled. Left out:
-  `VGT_PRIMITIVE_TYPE` and `VGT_INDEX_TYPE`, which each draw sets, and the
-  performance counters, which stay an open channel between owners.
-- *To check:* `GDS_RD_ADDR` and `GDS_WR_DATA` are uconfig registers too. Whether
-  a client's IB reaches GDS through them, past its closed VMID range, is not
-  known; `si_leftover gds` goes by shader only.
+  `VGT_PRIMITIVE_TYPE` and `VGT_INDEX_TYPE`, which each draw sets.
+- *Performance counters* (not compiled yet). One owner could leave them counting
+  and read the next owner's work from them. The handover, not the sequence,
+  stops them, since a compute client can set them too: `CP_PERFMON_CNTL` 0
+  (disabled and reset, the streaming ones too), `RLC_PERFMON_CNTL` and
+  `RLC_PERFMON_CLK_CNTL` 0, and a thread trace turned off (`clean_counters`,
+  by register access, turns on or off). *Open:* which counters are selected, and
+  the trace's buffer address, stay readable by the next owner.
+- *GDS by its registers* (not compiled yet). `GDS_RD_ADDR`, `GDS_WR_DATA` and
+  their pairs are uconfig registers with no VMID in them, so a client's IB may
+  reach GDS past its closed range, from a compute queue too. `si_leftover
+  gdsreg` probes it. The kernel puts nothing in GDS: no kernel job or register
+  write stores there, and only VMID 0 has a range. What was in it before attach
+  is not cleared today. The remedy, kenv `clean_gds` (off until it has run): the
+  cleaner zeroes all 64 KiB from VMID 0 with `DMA_DATA` at every handover.
 - `turns_test` leaves a part out: 0x20 the context registers, 0x40 the SH and
   uconfig registers, 0x80 the CP state. 0x100 lets the constant engine run,
-  0x200 leaves a virtual queue's fault latched. Root's sysctls: `switches`,
+  0x200 leaves a virtual queue's fault latched, 0x400 hangs one sequence that
+  follows an app's work, 0x800 leaves the performance counters on. Root's sysctls: `switches`,
   the sequences written, and `me_cntl`, `CP_ME_CNTL` read back.
 - The constant engine is halted whether or not `turns` is on (`gq_me_start`).
 - An owner's own next job does not get the sequence, so a client may rely on
@@ -769,9 +781,15 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
 - `turnring` (item 1, inject 8), `turnfree` (1b), `turnabab` (4), and
   `turnlost`, which is `ringfail` for one owner's two clients. `ringfail`'s
   control has no counterpart: a virtual queue's fence is no longer the ring's.
+- After the first review (not compiled yet): `turnswhang` (a sequence that hangs
+  is charged to the client before it), `turnbase` (`SET_BASE` left by another
+  owner; control 0x80), `turndummy` (item 6, a draw as the writer; control
+  inject 0x100), `perfleft` (control 0x800), `gdsreg` (with and without
+  `clean_gds`), and `drawexcl`, drawing with turns off and the constant engine
+  halted.
 - *Not written:* item 3, since the fourth kill bans the account, so five need
-  the driver's self-test; item 6 with a draw as the writer; and `SET_BASE`
-  left by another owner, which `turnstate` does not read.
+  the driver's self-test. It can wait (review). `SET_BASE` for dispatches on the
+  graphics ring is put back but not tested.
 
 **Settled in review:** the constant engine is halted, on the test above. An
 idle mapped ring is normal for GFXOFF; check that the sequence assumes no

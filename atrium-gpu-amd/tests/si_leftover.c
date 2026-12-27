@@ -3710,7 +3710,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnabab, turnlost, turnfree\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnabab, turnlost, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5048,6 +5048,461 @@ turn_free(void)
 	gate("turnfree", ok);
 }
 
+/* Submit `n` dwords as `c`'s IB and wait; 0 or an errno. */
+static int
+cl_ib(struct cl *c, uint32_t *w, u_int n)
+{
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+
+	while (n % 8 != 0)
+		w[n++] = 0xffff1000u;
+	if (bo_xfer(c->dev, c->ib, w, n * 4, 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = c->ib_va;
+	s.blob_size = n * 4;
+	pt.syncobj_fd = c->so;
+	pt.value = ++c->value;
+	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (cl_wait(c, 10000));
+}
+
+/* A register (byte address) into `va`; `perf`: a performance counter. */
+static void
+g_get(struct g_pm4 *p, uint32_t reg, int perf, uint64_t va)
+{
+	g_put(p, G_PKT3(0x40u, 5));		/* COPY_DATA */
+	g_put(p, (perf ? 4u : 0u) | 5u << 8 | 1u << 20);
+	g_put(p, reg >> 2);
+	g_put(p, 0);
+	g_put(p, (uint32_t)va);
+	g_put(p, (uint32_t)(va >> 32));
+}
+
+static void
+g_mem(struct g_pm4 *p, uint64_t va, uint32_t v)
+{
+	g_put(p, G_PKT3(0x37u, 4));		/* WRITE_DATA */
+	g_put(p, 5u << 8 | 1u << 20);
+	g_put(p, (uint32_t)va);
+	g_put(p, (uint32_t)(va >> 32));
+	g_put(p, v);
+}
+
+#define R_GDS_RD_ADDR		0x31000u
+#define R_GDS_RD_DATA		0x31004u
+#define R_GDS_WR_ADDR		0x31014u
+#define R_GDS_WR_DATA		0x31018u
+#define R_GRBM_PERF0_LO		0x34100u
+#define R_GRBM_PERF0_SELECT	0x36100u
+#define R_CP_PERFMON_CNTL	0x36020u
+#define G_NEVER			0x77777777u	/* a word no job wrote */
+
+/* An IB on `c` that ends at dst: words 0..3, G_NEVER where nothing came. */
+static int
+g_words(struct cl *c, struct g_pm4 *p, uint32_t got[4])
+{
+	uint32_t w[4] = { G_NEVER, G_NEVER, G_NEVER, G_NEVER };
+	int r;
+
+	memcpy(got, w, sizeof(w));
+	if (bo_xfer(c->dev, c->dst, w, sizeof(w), 0, 1) != 0)
+		return (errno);
+	r = cl_ib(c, p->w, p->n);
+	if (bo_xfer(c->dev, c->dst, got, sizeof(w), 0, 0) != 0)
+		return (errno);
+	return (r);
+}
+
+static u_int
+gds_word(const uint32_t *set)
+{
+	uint32_t v = G_NEVER;
+	size_t n = sizeof(v);
+
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_word", &v, &n, set,
+	    set != NULL ? sizeof(*set) : 0) != 0)
+		return (G_NEVER);
+	return (v);
+}
+
+/*
+ * gdsreg: GDS's registers (GDS_RD_ADDR, GDS_WR_DATA and their pairs) are in the
+ * uconfig range a client's IB may set, and no VMID's range is asked for there.
+ * Root's own access (sysctl gds_word) says that this way works at all. Then A
+ * reads root's word and writes its own; then B, another account, reads.
+ *   gdsreg-method  root writes the word and reads it back
+ *   gdsreg-reach   A read root's word, or root read A's: reachable
+ *   gdsreg-crossed B, or root after the handover to B, read what was there
+ * On the family of SI_TURN_FAMILY. With kenv clean_gds nothing crosses.
+ */
+static void
+gds_reg(void)
+{
+	uint32_t ib[256], ga[4], gb[4], x, y, v, left, after;
+	struct g_pm4 p = { ib, 0, 256 };
+	long r0 = dev_sysctl("gpu_resets"), r1;
+	int r, ra = -1, rb = -1, method, reach, crossed;
+	struct cl a, b;
+
+	do {
+		x = arc4random();
+		y = arc4random();
+	} while (x == y || x == 0 || y == 0 || x == G_NEVER || y == G_NEVER);
+	memset(ga, 0, sizeof(ga));
+	memset(gb, 0, sizeof(gb));
+	left = after = 0;
+	cl_none(&b);
+	r = tc_open(&a, UID_T + 150);
+	/* A's first job brings its handover; root's word goes in after it. */
+	if (r == 0)
+		r = cl_write_data(&a, a.dst_va, 1);
+	(void)gds_word(&x);
+	v = gds_word(NULL);
+	method = v == x;
+	if (r == 0) {
+		g_mem(&p, a.dst_va, 0xa1);
+		v = 0;
+		g_regs(&p, R_GDS_RD_ADDR, &v, 1);
+		g_get(&p, R_GDS_RD_DATA, 0, a.dst_va + 4);
+		g_regs(&p, R_GDS_WR_ADDR, &v, 1);
+		g_regs(&p, R_GDS_WR_DATA, &y, 1);
+		g_mem(&p, a.dst_va + 8, 0xa2);
+		ra = g_words(&a, &p, ga);
+		left = gds_word(NULL);
+	}
+	reach = ga[1] == x || left == y;
+	if (left == 0 || left == G_NEVER) {	/* a GPU reset: plant again */
+		(void)gds_word(&x);
+		left = gds_word(NULL);
+	}
+	tc_close(&a);
+	if (r == 0 && (r = tc_open(&b, UID_T + 151)) == 0 &&
+	    (r = cl_write_data(&b, b.dst_va, 1)) == 0) {
+		after = gds_word(NULL);
+		p.n = 0;
+		g_mem(&p, b.dst_va, 0xb1);
+		v = 0;
+		g_regs(&p, R_GDS_RD_ADDR, &v, 1);
+		g_get(&p, R_GDS_RD_DATA, 0, b.dst_va + 4);
+		g_mem(&p, b.dst_va + 8, 0xb2);
+		rb = g_words(&b, &p, gb);
+	}
+	tc_close(&b);
+	r1 = dev_sysctl("gpu_resets");
+	crossed = left != 0 && left != G_NEVER &&
+	    (after == left || gb[1] == left);
+	printf("RESULT: gdsreg: setup %d; root's word %s; A's job %d: began %d, "
+	    "read %#x (root's %#x), went on %d, then root read %#x (A's %#x); "
+	    "after the handover root read %#x; B's job %d read %#x, went on %d; "
+	    "gpu_resets +%ld\n", r, method ? "reads back" : "does NOT read back",
+	    ra, ga[0] == 0xa1, ga[1], x, ga[2] == 0xa2, left, y, after, rb,
+	    gb[1], gb[2] == 0xb2, r1 - r0);
+	if (r != 0 || !method)
+		inconclusive = 1;
+	gate("gdsreg-method", r == 0 && method);
+	gate("gdsreg-reach", r != 0 || !method ? -1 : reach);
+	gate("gdsreg-crossed", r != 0 || !method ? -1 : crossed);
+}
+
+/*
+ * perfleft: A sets a counter counting (every cycle graphics is busy) and
+ * leaves it. Within A it still counts at the next job; B, another account, must
+ * find the counters stopped and at 0. The control, turns_test 0x800.
+ */
+static void
+perf_left(void)
+{
+	uint32_t ib[256], ga[4], gb[4];
+	struct g_pm4 p = { ib, 0, 256 };
+	int r, stays, none;
+	struct cl a, b;
+	uint32_t v;
+
+	memset(ga, 0, sizeof(ga));
+	memset(gb, 0, sizeof(gb));
+	cl_none(&b);
+	if ((r = tc_open(&a, UID_T + 152)) == 0)
+		r = tc_open(&b, UID_T + 153);
+	if (r == 0) {
+		v = 0;
+		g_regs(&p, R_CP_PERFMON_CNTL, &v, 1);
+		v = 2;				/* GUI_ACTIVE */
+		g_regs(&p, R_GRBM_PERF0_SELECT, &v, 1);
+		v = 1;				/* start */
+		g_regs(&p, R_CP_PERFMON_CNTL, &v, 1);
+		r = cl_ib(&a, ib, p.n);
+	}
+	if (r == 0) {
+		p.n = 0;
+		g_get(&p, R_CP_PERFMON_CNTL, 0, a.dst_va);
+		g_get(&p, R_GRBM_PERF0_LO, 1, a.dst_va + 4);
+		r = g_words(&a, &p, ga);
+	}
+	if (r == 0) {
+		p.n = 0;
+		g_get(&p, R_CP_PERFMON_CNTL, 0, b.dst_va);
+		g_get(&p, R_GRBM_PERF0_LO, 1, b.dst_va + 4);
+		r = g_words(&b, &p, gb);
+	}
+	tc_close(&a);
+	tc_close(&b);
+	stays = r == 0 && (ga[0] & 0xf) == 1;
+	none = r == 0 && gb[0] != G_NEVER && (gb[0] & 0xff) == 0 && gb[1] == 0;
+	printf("RESULT: perfleft: error %d; at A's next job CP_PERFMON_CNTL %#x, "
+	    "the counter %#x; at B's %#x, %#x\n", r, ga[0], ga[1], gb[0],
+	    gb[1]);
+	gate("perfleft-stays", stays);
+	check(none, "perfleft: B finds the counters stopped and at 0", NULL);
+	gate("perfleft-none", none);
+}
+
+/*
+ * (turns_test 0x400) The switch before B's draw hangs, after A's work: one GPU
+ * reset, charged to A and counted (switch_hangs). B is not banned, and draws
+ * exactly after.
+ */
+static void
+turn_swhang(void)
+{
+	long r0, c0, h0, r1 = 0, c1 = 0, h1 = 0, uid = -1;
+	int r, jb = -1, ma = -1, mb = -1, ok;
+	struct g_seen ref, n;
+	struct timespec t0;
+	struct gx a, b;
+
+	memset(&n, 0, sizeof(n));
+	cl_none(&b.c);
+	r0 = dev_sysctl("gpu_resets");
+	c0 = dev_sysctl("reset_charges");
+	h0 = dev_sysctl("switch_hangs");
+	if ((r = tg_open(&a, UID_T + 154)) == 0)
+		r = tg_open(&b, UID_T + 155);
+	/* The first switch has nobody's work before it, so it does not hang. */
+	if (r == 0)
+		r = tg_ref(&a, 0x1e740000u, &ref);
+	if (r == 0 && (r = tg_blank(&b)) == 0 &&
+	    (r = gx_draw_start(&b, 'q', 0x1e740100u)) == 0) {
+		jb = cl_wait(&b.c, 15000);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+		    ms_since(&t0) < 10000)
+			usleep(50000);
+		usleep(300000);
+		if ((r = tg_blank(&b)) == 0 &&
+		    (r = gx_draw(&b, 'q', 0x1e740200u)) == 0)
+			r = tg_seen(&b, 0x1e740200u, &n);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	h1 = dev_sysctl("switch_hangs");
+	uid = dev_sysctl("charge_uid");
+	ma = mint_err(UID_T + 154);
+	mb = mint_err(UID_T + 155);
+	tg_close(&a);
+	tg_close(&b);
+	ok = r == 0 && jb == EIO && r0 >= 0 && r1 == r0 + 1 && c1 == c0 + 1 &&
+	    h0 >= 0 && h1 == h0 + 1 && uid == (long)UID_T + 154 &&
+	    ma == EBUSY && mb == 0 && tg_exact(&n, &ref);
+	printf("RESULT: turnswhang: error %d, B's job %d; gpu_resets +%ld, "
+	    "reset_charges +%ld to uid %ld (A is %u), switch_hangs +%ld; A's mint "
+	    "%d, B's %d; B's next draw %s\n", r, jb, r1 - r0, c1 - c0, uid,
+	    UID_T + 154, h1 - h0, ma, mb, r == 0 && tg_exact(&n, &ref) ?
+	    "exact" : "WRONG");
+	check(ok, "turnswhang: the client before the switch pays, once", NULL);
+	gate("turnswhang", ok);
+}
+
+/*
+ * A draw with its count from memory, at the indirect base an earlier job set
+ * (SET_BASE index 1; `base` 0: this IB sets none) and offset 0.
+ */
+static int
+gx_draw_base(struct gx *g, uint32_t mark, uint64_t base)
+{
+	uint32_t ib[G_IB_DW];
+	struct g_pm4 p = { ib, 0, G_IB_DW };
+
+	if (base != 0) {
+		g_put(&p, G_PKT3(0x11u, 3));
+		g_put(&p, 1);
+		g_put(&p, (uint32_t)base);
+		g_put(&p, (uint32_t)(base >> 32));
+		return (g_run(g, &p));
+	}
+	p.n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+	    g->gcode_va + G_PSP, 32, G_CAP, 0);
+	if (p.n < 3 || p.n + 2 > G_IB_DW)
+		return (E2BIG);
+	p.n -= 3;				/* its DRAW_INDEX_AUTO */
+	g_put(&p, G_PKT3(0x24u, 4));		/* DRAW_INDIRECT */
+	g_put(&p, 0);
+	/* First vertex and instance go to user SGPRs the VS does not have. */
+	g_put(&p, (R10_SPI_SHADER_USER_DATA_GS_0 + 8 - 0xb000u) >> 2);
+	g_put(&p, (R10_SPI_SHADER_USER_DATA_GS_0 + 12 - 0xb000u) >> 2);
+	g_put(&p, 2);
+	return (g_run(g, &p));
+}
+
+/*
+ * SET_BASE left by another owner. The arguments of an exact draw are in both
+ * clients' VMs. A sets the base to them; within A the next job, which sets
+ * none, draws. A sets B's address and leaves; B's job that sets none must not
+ * draw (its base is 0, where nothing is bound, so it may be killed). The
+ * control: turns_test 0x80.
+ */
+static void
+turn_base(void)
+{
+	const uint32_t arg[4] = { 3, 1, 0, 0 };
+	int r, ra = -1, rb = -1, stays = 0, none = 0, ok = 0;
+	struct g_seen ref, n;
+	struct gx a, b;
+
+	memset(&n, 0, sizeof(n));
+	cl_none(&b.c);
+	if ((r = tg_open(&a, UID_T + 156)) == 0)
+		r = tg_open(&b, UID_T + 157);
+	if (r == 0 && (bo_xfer(a.c.dev, a.gcode, __DECONST(void *, arg),
+	    sizeof(arg), G_CODE - 256, 1) != 0 ||
+	    bo_xfer(b.c.dev, b.gcode, __DECONST(void *, arg), sizeof(arg),
+	    G_CODE - 256, 1) != 0))
+		r = errno;
+	if (r == 0 && (r = tg_ref(&b, 0x1e750000u, &ref)) == 0 &&
+	    (r = tg_blank(&a)) == 0 &&
+	    (r = gx_draw_base(&a, 0, a.gcode_va + G_CODE - 256)) == 0) {
+		ra = gx_draw_base(&a, 0x1e750100u, 0);
+		if ((r = tg_seen(&a, 0x1e750100u, &n)) == 0)
+			stays = ra == 0 && tg_exact(&n, &ref);
+	}
+	printf("RESULT: turnbase: within A: job %d, %ld pixels of %ld\n", ra,
+	    n.px, r ? 0 : ref.px);
+	if (r == 0 && (r = tg_blank(&b)) == 0 &&
+	    (r = gx_draw_base(&a, 0, b.gcode_va + G_CODE - 256)) == 0) {
+		rb = gx_draw_base(&b, 0x1e750200u, 0);
+		if ((r = tg_seen(&b, 0x1e750200u, &n)) == 0)
+			none = n.px == 0;
+		printf("RESULT: turnbase: B by A's base: job %d, %ld pixels\n",
+		    rb, n.px);
+	}
+	if (r == 0 && (r = tg_blank(&b)) == 0 &&
+	    (r = gx_draw(&b, 'q', 0x1e750300u)) == 0 &&
+	    (r = tg_seen(&b, 0x1e750300u, &n)) == 0)
+		ok = tg_exact(&n, &ref);
+	tg_close(&a);
+	tg_close(&b);
+	printf("RESULT: turnbase: error %d, B's ordinary draw after %s\n", r,
+	    ok ? "exact" : "WRONG");
+	gate("turnbase-stays", stays);
+	check(r != 0 || none, "turnbase: B does not draw by A's base", NULL);
+	gate("turnbase-none", r != 0 ? -1 : none);
+	check(ok, "turnbase: B's ordinary draw is exact after", NULL);
+	gate("turnbase-next", ok);
+}
+
+/*
+ * The dummy page with a draw as its writer: A's pixel shader stores where no
+ * buffer is bound, and its target is there too. The handover to B must find
+ * the page written (dummy_dirty) and zero it: B's load through an unmapped
+ * address reads none of A's marker. The control, inject 0x100 (no clean).
+ */
+static void
+turn_dummy(void)
+{
+	static const struct kind dk = { "dummy", left_duw, left_dur,
+	    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const uint32_t mark = 0x1e760100u;
+	const uint64_t nowhere = 3ull << 32;	/* past every BO, as case 8's */
+	const struct kind *k0 = K;
+	long d0, d1, hits = 0, nz = 0;
+	int i, r, ra = -1, rb = -1;
+	uint64_t dst, cb;
+	uint32_t *w;
+	struct gx a;
+	struct cl b;
+
+	nwg = 16;			/* sizes B's dst */
+	cl_none(&b);
+	if ((r = tg_open(&a, UID_T + 158)) == 0)
+		r = tc_open(&b, UID_T + 159);
+	if (r == 0 && cl_clear(&b) != 0)
+		r = errno;
+	d0 = dev_sysctl("dummy_dirty");
+	if (r == 0) {
+		dst = a.gdst_va;
+		cb = a.cb_va;
+		a.gdst_va += nowhere;
+		a.cb_va += nowhere;
+		ra = gx_draw(&a, 'q', mark);	/* the fault may lose it */
+		a.gdst_va = dst;
+		a.cb_va = cb;
+		K = &dk;
+		rb = cl_pass(&b, 0, 0, 1);
+		K = k0;
+	}
+	d1 = dev_sysctl("dummy_dirty");
+	if (r == 0 && (w = malloc(4096)) != NULL) {
+		if (bo_xfer(b.dev, b.dst, w, 4096, 0, 0) != 0)
+			r = errno;
+		for (i = 0; i < 1024 && r == 0; i++) {
+			hits += (w[i] & ~0x1fu) == mark;
+			nz += w[i] != 0;
+		}
+		free(w);
+	}
+	tg_close(&a);
+	tc_close(&b);
+	printf("RESULT: turndummy: error %d; A's draw %d, B's load %d: %ld of "
+	    "1024 words A's marker, %ld not 0; dummy_dirty +%ld\n", r, ra, rb,
+	    hits, nz, d1 - d0);
+	gate("turndummy-written", r == 0 && d0 >= 0 && d1 > d0);
+	check(r == 0 && nz == 0, "turndummy: B reads zeros where A's draw stored",
+	    "%ld", nz);
+	gate("turndummy-none", r == 0 && nz == 0);
+	gate("turndummy-crossed", hits > 0);	/* the control's */
+}
+
+/*
+ * drawexcl (turns off): three accounts draw, each opening after the one before
+ * has closed, on a graphics queue of its own as before turns, with the constant
+ * engine halted: every draw exact.
+ */
+static void
+draw_excl(void)
+{
+	int rounds = env_int("SI_TURN_DRAWS", 10), i, j, r = 0, exact = 0, all = 0;
+	struct g_seen ref, n;
+	struct gx g;
+	uint32_t mark;
+
+	memset(&ref, 0, sizeof(ref));
+	for (i = 0; i < 6 && r == 0; i++) {
+		if ((r = tg_open(&g, UID_T + 160 + (uint32_t)(i % 3))) == 0 &&
+		    i == 0)
+			r = tg_ref(&g, 0x1e770000u, &ref);
+		for (j = 0; j < rounds && r == 0; j++, all++) {
+			mark = 0x1e770000u | (uint32_t)(all + 1) << 5;
+			if ((r = tg_blank(&g)) == 0 &&
+			    (r = gx_draw(&g, 'q', mark)) == 0 &&
+			    (r = tg_seen(&g, mark, &n)) == 0)
+				exact += tg_exact(&n, &ref);
+		}
+		tg_close(&g);
+	}
+	printf("RESULT: drawexcl: error %d, %d of %d draws exact (%ld pixels)\n",
+	    r, exact, 6 * rounds, ref.px);
+	check(r == 0 && exact == 6 * rounds, "drawexcl: one owner after another, "
+	    "every draw exact", NULL);
+	gate("drawexcl", r == 0 && exact == 6 * rounds);
+}
+
 /* 0: not one of these modes. */
 static int
 gfx_turn_modes(const char *mode)
@@ -5066,6 +5521,18 @@ gfx_turn_modes(const char *mode)
 		turn_lost();
 	else if (strcmp(mode, "turnfree") == 0)
 		turn_free();
+	else if (strcmp(mode, "turnswhang") == 0)
+		turn_swhang();
+	else if (strcmp(mode, "turnbase") == 0)
+		turn_base();
+	else if (strcmp(mode, "turndummy") == 0)
+		turn_dummy();
+	else if (strcmp(mode, "drawexcl") == 0)
+		draw_excl();
+	else if (strcmp(mode, "gdsreg") == 0)
+		gds_reg();
+	else if (strcmp(mode, "perfleft") == 0)
+		perf_left();
 	else
 		return (0);
 	return (1);

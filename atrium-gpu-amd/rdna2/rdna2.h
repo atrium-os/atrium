@@ -196,6 +196,15 @@ struct rdna2_softc {
 	uint32_t		gq_kind;
 	uint64_t		gq_state_owner;
 	/*
+	 * Whose work the ring ran last: a switch sequence that hangs met what
+	 * that client left, and is charged to it. 0: nobody's since the ring
+	 * was made or the GPU reset. hq_mtx.
+	 */
+	int32_t			gq_blame;
+	uint32_t		gq_blame_uid;
+	u_int			switch_hangs;	/* sequences that stuck the ring */
+	bool			clean_gds;	/* kenv clean_gds, at attach */
+	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
 	 */
@@ -610,6 +619,7 @@ struct rdna2_hq_own {
 	uint32_t	seq;
 	int32_t		blame;
 	uint32_t	uid;
+	bool		sw;	/* the switch sequence, after that owner's */
 };
 
 /* Submissions lo to hi, both included. */
@@ -755,6 +765,8 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_SW_CP	0x80
 #define RDNA2_TURN_TEST_CE	0x100	/* the constant engine runs */
 #define RDNA2_TURN_TEST_LATCH	0x200	/* a virtual queue's fault stays */
+#define RDNA2_TURN_TEST_SW_HANG	0x400	/* one switch after an app's work hangs */
+#define RDNA2_TURN_TEST_PERF	0x800	/* a handover leaves the counters on */
 int	rdna2_switch_prepare(struct rdna2_softc *sc);
 void	rdna2_switch_free(struct rdna2_softc *sc);
 int	rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q);

@@ -618,6 +618,40 @@ priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/*
+ * gds_word: GDS's first word by the kernel's own register access (root). For
+ * si_leftover gdsreg: can a client reach the same registers, and is the word
+ * zero after a handover?
+ */
+static int
+gds_word_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead || sc->ip.gc.nbase < 2)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, GDS_RD_ADDR, 0);
+	v = gc1_r(sc, GDS_RD_DATA);
+	mtx_unlock(&sc->hq_mtx);
+	rdna2_gfx_put(sc);
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	rdna2_gfx_get(sc);
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, GDS_WR_ADDR, 0);
+	gc1_w(sc, GDS_WR_DATA, v);
+	mtx_unlock(&sc->hq_mtx);
+	rdna2_gfx_put(sc);
+	return (0);
+}
+
 static int
 gfxoff_probe_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -848,6 +882,10 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
 		sc->turns = on != 0;
+		/* Zero GDS at each handover too. Off until it has run. */
+		on = 0;
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.clean_gds", &on);
+		sc->clean_gds = on != 0;
 		if (sc->turn_test != 0)
 			device_printf(dev, "turns_test %#x: TEST BEHAVIOUR\n",
 			    sc->turn_test);
@@ -889,6 +927,19 @@ rdna2_attach(device_t dev)
 	    "switches", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->switches, 0, priv_uint_sysctl, "IU",
 	    "graphics state cleared on the shared ring for another owner");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "switch_hangs", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->switch_hangs, 0, priv_uint_sysctl, "IU",
+	    "of those, how many hung (the client before is charged the reset)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_gds", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->clean_gds, 0,
+	    "1: a handover zeroes GDS (kenv hw.atrium_rdna2.clean_gds)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_word", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    gds_word_sysctl, "IU", "GDS's first word (root; for the tests)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "me_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
