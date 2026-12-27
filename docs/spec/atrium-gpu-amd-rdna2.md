@@ -358,7 +358,12 @@ that address, and IH carries it from UTCL2 with VMID 2 and that page. SQ
 then raises source `0xef` twice for VMID 2: the wave stopped on the memory
 violation. The dispatch never ends, so neither does the fence, and the
 queue stays busy until the mode-2 reset at detach. A per-queue reset is
-5b's job. Six runs in one guest alternated clean and fault runs, each
+5b's job. The test maps its own pages UC: no fence lands behind the fault,
+so nothing writes GL2 back, and the CPU could otherwise check VM A's stores
+while they are still in GL2 (the likely cause of two failed checks out of
+five in igpu-20261227T094046Z-deadrace, the pages then being NC). Client work
+is not affected: a write-back follows every client IB. Six runs in one guest
+alternated clean and fault runs, each
 followed by a reset, and all six passed.
 Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
 

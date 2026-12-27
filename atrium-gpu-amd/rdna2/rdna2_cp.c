@@ -188,8 +188,16 @@ static int
 vmt_setup(struct rdna2_softc *sc)
 {
 	static const uint64_t va[3] = { VMT_IB_VA, VMT_CODE_VA, VMT_OUT_VA };
-	static const uint64_t prot[3] = { RDNA2_VM_R | RDNA2_VM_X,
-	    RDNA2_VM_R | RDNA2_VM_X, RDNA2_VM_R | RDNA2_VM_W };
+	/*
+	 * UC, not NC: the CPU writes these pages and reads the output with no
+	 * cache upkeep. Behind VM B's fault no fence lands, so nothing writes
+	 * GL2 back, and VM A's stores in an NC page can still be in GL2 when
+	 * they are checked.
+	 */
+	static const uint64_t prot[3] = {
+	    RDNA2_VM_R | RDNA2_VM_X | RDNA2_VM_UC,
+	    RDNA2_VM_R | RDNA2_VM_X | RDNA2_VM_UC,
+	    RDNA2_VM_R | RDNA2_VM_W | RDNA2_VM_UC };
 	struct vmt *t;
 	uint32_t *code, *out;
 	u_int k, p, i;
