@@ -2403,6 +2403,31 @@ fn a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draw
             assert!(wrong_unlit as f64 <= 0.1 * LIGHT_TOLERATED * compared as f64, "{name}, {mode}: {wrong_unlit} pixels differ without the sun");
             assert!(wrong_seen as f64 <= 2.0 * TOLERATED * seen.len() as f64, "{name}, {mode}: {wrong_seen} pixels see another surface");
             assert_eq!(stray, 0, "{name}, {mode}: pixels off any outline see another surface");
+            if mode == "cut out" {
+                // The outline rule still tells a fault: the same frame
+                // against the scene with nothing cut away, and with one
+                // object, the one seen in the most pixels after the
+                // first, a twentieth nearer than it is.
+                let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+                for (id, _) in frame.visibility.iter().flatten() {
+                    *counts.entry(*id).or_default() += 1;
+                }
+                let mut ranked: Vec<(usize, u32)> = counts.into_iter().map(|(id, count)| (count, id)).collect();
+                ranked.sort_unstable_by(|a, b| b.cmp(a));
+                let victim = ranked.get(1).map_or(u32::MAX, |(_, id)| *id);
+                let uncut = off_outlines(&frame, &primary_at(&dressed(Alpha::Opaque), WIDTH, HEIGHT).unwrap());
+                let nearer = Frame {
+                    visibility: frame.visibility.iter().map(|s| s.map(|(id, depth)| (id, if id == victim { depth * 0.95 } else { depth }))).collect(),
+                    colour: Vec::new(),
+                    shown: Vec::new(),
+                    uploaded_bytes: 0,
+                    lights_left_out: 0,
+                    blended_left_out: 0,
+                };
+                let pushed = off_outlines(&nearer, &seen);
+                common::say(&format!("{name}, {mode}: the rule counts {uncut} px with the cut left out and {pushed} with an object nearer"));
+                assert!(uncut > 1_000 && pushed > 100, "{name}: the outline rule misses faults: {uncut} and {pushed}");
+            }
             assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}, {mode}: {compared} compared");
             assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}, {mode}: {wrong} of {compared} pixels differ");
             assert!(unlike > 5_000, "{name}, {mode}: alpha went unnoticed: {unlike}");
@@ -2490,6 +2515,36 @@ fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_t
         moved.lights[2].position[0] -= 0.4;
         let after = renderer.render(&moved).unwrap();
         let redrawn = renderer.shadow_passes();
+        // A spot that only turns, or only widens, or only reaches
+        // further, has its map drawn again: each of its draws carries
+        // the map's own matrix.
+        let mut changes = Vec::new();
+        let mut last = take(&moved);
+        for change in ["turned", "widened", "reaching further"] {
+            let mut next = take(&last);
+            let spot = &mut next.lights[0];
+            match change {
+                "turned" => {
+                    let towards = [spot.direction[0] + 0.25, spot.direction[1], spot.direction[2]];
+                    let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    spot.direction = towards.map(|x| x / long);
+                }
+                "widened" => spot.cone = [0.5, 0.95],
+                _ => spot.range = 12.0,
+            }
+            let before = renderer.shadow_passes().0;
+            let frame = renderer.render(&next).unwrap();
+            let drawn = renderer.shadow_passes().0 - before;
+            let (_, wrong) = sheer_lighting(&frame, &next, &next);
+            // Against the scene as it was: the shadow is where it now falls.
+            let stale = sheer_lighting(&frame, &next, &last).1;
+            changes.push(format!("{change}: {wrong} differ, {stale} from before"));
+            assert_eq!(drawn, 1, "{name}: a spot {change} draws its map again");
+            assert!(wrong as f64 <= LIGHT_TOLERATED * (WIDTH * HEIGHT) as f64, "{name}, {change}: {wrong} pixels differ");
+            assert!(change == "reaching further" || stale > 10 * wrong.max(500), "{name}: a spot {change} kept its old shadow: {stale}");
+            last = next;
+        }
+        common::say(&format!("spot shadows, {name}: {}", changes.join("; ")));
         drop(renderer);
         let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
         // The shadows are there: the frame is not the scene lit through

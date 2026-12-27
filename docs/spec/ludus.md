@@ -2913,6 +2913,13 @@ backend or the iGPU.
   the sampled depth back into metres along the axis and compares with
   as much again of bias. One sample, no filtering: a shadow's edge is a
   texel's stair, as the sun's is.
+  A lookup that falls outside the map counts as lit: that is safe only
+  because the cone's limit keeps the whole cone inside the map (a wider
+  spot is refused, not drawn). Nothing nearer the spot than 5 cm along
+  its axis is in its map, so a caster right at the lamp, such as its
+  own fitting, casts nothing. Every draw into a map carries the map's
+  matrix, so a spot that moves, turns, widens or reaches further has
+  its map drawn again; the map's side is fixed.
 - **Files and the game.** A light in the index is 56 bytes, the last
   four its shadow flag; a file with a fifth shadowed spot, or the flag
   on anything but a narrow enough spot, is refused. The cooker takes
