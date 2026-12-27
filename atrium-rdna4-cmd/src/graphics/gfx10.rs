@@ -1710,5 +1710,11 @@ mod tests {
         b.htile_fill(0x10_0000, 16384, 0).unwrap();
         assert_eq!(waits(&b.into_dwords().unwrap()), 0, "an HTILE fill");
         assert!(RenderPassBuilder::new().set_gfx10_flush_wait_va(Some(VA + 2)).is_err(), "unaligned");
+        // One builder, one pass: two in one IB would need the wait between.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        b.begin_render_pass(&d).unwrap();
+        b.end_render_pass().unwrap();
+        assert!(b.begin_render_pass(&d).is_err(), "a second pass in one IB");
     }
 }
