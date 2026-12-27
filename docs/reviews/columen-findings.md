@@ -5728,8 +5728,30 @@ Review of 2de36fe (no High). Asked for and built:
     software machine 353 to 445; no number from a processor
     itself yet.) Under a hypervisor nothing but the guest's own
     ring 0 writes that register, so the look buys little there
-    and costs most; whether to leave it out where the processor
-    says it is hosted is put to the reviewer, not changed.
+    and costs most. The reviewer's answer, built (not
+    reviewed): where the processor says it is hosted the
+    register is not watched, and the boot says "not watched
+    for: hosted"; the two images that set the counter forward
+    watch all the same, so the smoke run still shows the core's
+    own stop on both machines, and they carry the line with the
+    cost. C-T-17 stays closed.
+    **C-K-3 (Low, the reviewer's; built, not reviewed).** The
+    write that is gone on from took any register's number and
+    any value: a wrong number in a later change (the entry of
+    `SYSCALL`, EFER) would have been a quiet way into the
+    kernel's own entries. It takes one of a closed list now
+    (`columen_hal::features::Refusable`: the fences' setting,
+    and for a test image a register no processor has, which is
+    there only with the feature test images build with); a write
+    of any other register through it does not compile. The read
+    still takes a number: a read changes nothing. The reviewer's
+    two other points: only vector 13 at exactly those two
+    addresses is gone on from (the host test tries every other
+    vector there, and an interrupt nothing holds back that lands
+    there goes its usual way); and a hypervisor that answers for
+    the register no processor has is said by the test line
+    ("not refused") and fails nothing, since that refusal is no
+    rule of the architecture.
     The exchanges are adaptive (the reviewer's answer to my
     question): they go on until they place the difference within
     half the bound or show a step past it, 64 at most, and the
