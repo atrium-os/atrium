@@ -1171,6 +1171,10 @@ fe_q_hw(struct rdna2_softc *sc, void *q)
 
 	if (h->ring == NULL || h->ended)
 		return (h);
+	/*
+	 * gq_gen without hq_mtx: it moves only when the last client leaves
+	 * the ring, and h, not stopped, is still a client.
+	 */
 	KASSERT(h->ring_gen == sc->gq_gen, ("rdna2: a graphics queue reads a "
 	    "shared ring that was freed (%u, now %u)", h->ring_gen, sc->gq_gen));
 	return (h->ring);
