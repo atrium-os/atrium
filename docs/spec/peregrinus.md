@@ -1045,10 +1045,11 @@ and the sum matches; the machine it runs on stays out of reach (its sshd answers
 itself, and is silent to the app). With `network = "loopback"` the same steps look nothing
 up, get "network unreachable", and the server sees no request.
 
-Four more engine faults came out (Vaahana PR 178): a failed non-blocking connect's error
+Five more engine faults came out (Vaahana PR 178): a failed non-blocking connect's error
 was used up by the runtime, so the program's own `getsockopt(SO_ERROR)` said the connect
 had worked; `WSAPoll` on a non-blocking connect hung, and about one time in six called a
-refused one made; and PR 177 had made a connect with no
+refused one made; a socket whose connect was refused could not connect again, which
+Windows allows; and PR 177 had made a connect with no
 route wait instead of failing in the call.
 
 Not done yet: a real networked Windows app; TLS from a Windows program; IPv6 from a routed
