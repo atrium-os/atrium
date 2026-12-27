@@ -1721,8 +1721,11 @@ mod hw {
         fast_clear_pipeline: Option<FastClearPipeline>,
         fast_clear_mrt_pipelines: HashMap<(usize, u8, u8), FastClearPipeline>,
         fast_clear_push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
-        /// GFX10.3: the dword the CP writes and polls to wait for a pass
-        /// end's CB and DB flush (`set_gfx10_flush_wait_va`).
+        /// GFX10.3: the dword the CP writes and polls to wait for the CB and
+        /// DB flush of a barrier in a pass (`set_gfx10_flush_wait_va`).
+        /// Freed only when the state drops, after `submit_ib` has waited for
+        /// every IB; one that timed out has lost the device, and the kernel
+        /// resets its queue. Graphics IBs only: compute never emits the wait.
         flush_wait_bo: Option<Bo<'static>>,
         fast_clear_slot: usize,
         tile_scratch_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
