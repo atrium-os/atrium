@@ -770,6 +770,9 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
 		sc->turns = on != 0;
+		if (sc->turn_test != 0)
+			device_printf(dev, "turns_test %#x: TEST BEHAVIOUR\n",
+			    sc->turn_test);
 		sc->turn_ms = MIN(MAX(ms, 10), 4000);
 		sc->turn_comp_ms = MIN(MAX(comp, 10), 4000);
 	}
