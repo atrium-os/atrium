@@ -244,8 +244,8 @@ derivation tree is the authority.
 
 Every thread the root task starts reports its faults at one endpoint of the root
 task's, through a capability minted with a badge that names the cell. The thread itself holds a
-copy of it (`Thread.SetFaultEndpoint`); the cell's CNode has none, so a cell can neither
-redirect its reports nor call the endpoint. The loop
+copy of it (`Thread.SetFaultEndpoint`), so nothing the cell does to the one in its own
+CNode, which it calls the root task with, stops or redirects its reports. The loop
 receives a fault report (kernel §4.3a), records it, suspends the thread and leaves it
 suspended: the first policy is "stop and say", and restart policy belongs to the
 supervisor. A fault of the root task's own thread stops the machine (kernel §4.3);
@@ -394,7 +394,8 @@ with slice 3. So the order is:
    and its frames, and takes them back when a cell ends. No paging on fault, no
    overcommit, compression or swap yet (system §4.3 to §4.5 come later, on the same
    interface). Design note: [columen-memory-manager.md](columen-memory-manager.md).
-4. The loader cell, which gets its memory from the memory manager.
+4. The loader cell, which gets its memory from the memory manager. Design note:
+   [columen-loader.md](columen-loader.md).
 5. The first service cells.
 
 The root task then never hands memory to an ordinary cell itself, and §4.1's
@@ -544,9 +545,6 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 
 ### 12.5 Open
 
-- **A start that fails half way** leaves what it made in the ledger, where `take_back`
-  finds it, but the two root slots it took are not given back: nothing looks after a
-  cell that never was. To be done with the loader, which starts cells for others.
 - **Memory given back is not free again in the root task's block.** The kernel lets a
   block begin again only when nothing made from it is left. That accounting is the
   memory manager's.

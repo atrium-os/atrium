@@ -1,7 +1,7 @@
 # The memory manager on Columen: its first small form
 
 Status: design note, 2026-12-27, reviewed the same day (nothing High; §9 is the review
-and wins where a section above differs), nothing built. Slice 3 of
+and wins where a section above differs). Step 1 of §8 is built (§10). Slice 3 of
 [columen-cells.md](columen-cells.md) §9. What it grows into is
 [the system above Columen](atrium-microkernel-system.md) §4, which stands as written.
 
@@ -135,7 +135,7 @@ blocks, an endpoint, time, its CNode, and its own start record.
 
 **Its own bookkeeping** is a table with a fixed-size row for each chunk there can be,
 sized at its start from the blocks it was given, from its own memory. It has no heap.
-There can be at most 16,383 page chunks (one slot of its root CNode each), 32 GiB; more
+There can be at most 16,287 page chunks (one slot of its root CNode each), 32 GiB; more
 is said at the start and not left out silently.
 
 **If it faults, the machine stops.** It is in the critical set (system §9.3). The root
@@ -237,11 +237,279 @@ never used twice, and is checked when it is used.
   looked up each time. Nothing dangles, but whoever fills that slot with something else
   redirects what the thread hears. A thread's fault endpoint is a capability the thread
   holds: a revoke takes it, and the thread's next fault stops it.
-- Threads, Reply objects, notifications, lent and reserve time and DMA domains hold
-  capabilities or are let go when the object goes.
-- Still to be confirmed by the kernel thread, which writes the list into the kernel spec
-  and builds a test for it: what a thread destroyed from other memory still holds of a
-  chunk, and how long the IOMMU may take to answer.
+- **An interrupt handler that loses its notification is unbound for good.** A
+  notification a long-lived handler signals never comes from a lent chunk.
+- **A thread that loses its root CNode runs on**, and its calls answer `NotConfigured`;
+  one that loses its address space stops when a core would run it.
+- Reply objects, lent and reserve time and DMA domains hold capabilities or are let go
+  when the object goes.
+- A thread destroyed from other memory holds nothing of the chunk (model test
+  `columen/model/tests/park.rs`).
+- **The IOMMU:** a `Revoke` answers done only when every core and the IOMMU have answered
+  its record. `Busy` on the next `Retype` can then only come from another core's call
+  that still waits for a record of its own; no cell's help is needed for that to end.
 
-No code that takes a chunk back is merged before that is confirmed. Step 1 of §8 takes
-none back and does not wait.
+All points are answered. The kernel spec has the whole list as §3.4b, with a test for
+each of its lines (608c1dd). What it asks of this design: trap pages and long-lived
+handlers' notifications never come from a chunk, and a dead ticket is its holder's to
+delete.
+
+## 10. Step 1 as built: a cell from an image of its own
+
+2026-12-27; reviewed the same day, the findings are at the end.
+
+- **The build cuts the image, not the root task.** `columen/cells/root/build.rs` reads
+  the cell's program with the loader's own ELF reader (`columen_hal::elf`, a dependency
+  of the build only) and writes a `columen_place::Image`: for each segment an address, a
+  size, its bytes and what may be done there. `COLUMEN_CELL_PROBE` names the program;
+  a build for the machine without it is refused.
+- **`columen/cells/place`** (no unsafe) puts an image into a cell in the making: frames
+  of 4 to 64 KiB, each filled through a window, sealed unless it is to be written, run
+  only with a ticket. The start record goes in the same way, as an image of one segment.
+- **The window** (`columen_rt::window`) is one place in the root task's address space. A
+  frame is mapped there, filled and unmapped before it is sealed or mapped for the cell.
+- **The start record** (`columen_rt::record`): 64 words at the start of a sealed page. It
+  names the trap page, the message buffer, the stack and the capabilities the cell was
+  given, each by what it is for. Writer and reader are in one file. `cell_entry!` reads
+  it, or stops.
+- **`Root::make_cell`** makes every cell, the second thread of slice 2 too. **A cell that
+  cannot be finished leaves nothing**: its grants are taken back and the root task's two
+  slots are free again. That closes the first point of columen-cells §12.5.
+- **The root task's memory is split before anything is made from it**: it keeps the
+  smallest block of at least 16 MiB and every smaller one. The others are out of its
+  reach in `Root::rest`, for the memory manager. That the 16 MiB suffice is a guess until
+  step 3 computes it (M5).
+- **Checked:** 31 host tests; `columen-cells-smoke.sh` 76 of 76. A cell of its own,
+  `columen/cells/probe`, says its number, its data as the file has it and as it wrote it,
+  its noughts, a sum over its constants and that its stack is where the record says; then
+  it ends by a fault of its own. Taken down and started again it finds the same. Asked for
+  while it is there, a second with its number is refused and the first keeps what it has.
+  Started with too little memory, at five sizes that fail at different points, nothing is
+  left. Planted faults: 45 in the host tests, 28 at boot, each found by the check meant
+  for it, and the 32 of slice 1 once more.
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-RT-6 | Medium | `Window::fill` and `own_buffer` were safe functions over any `Gate`: safe code with a gate that only says a frame is mapped could write anywhere | both can now be had only through an `unsafe` contract: the gate is the real one, the address space is the program's own, nothing else uses the place. The window also makes the frame itself, so a caller cannot name one that something else has mapped. `Root::begin` takes the same contract, and its gate and address space are no longer public. A doctest holds that safe code does not compile |
+
+- The memory the root task does not keep is a value of a type with no way in: what else
+  used it would not compile. Only the start of the memory manager will open it.
+- **A known loss.** A chunk's number is its place in a cell's address space (step 2), so a
+  cell can foresee where its pages will be: no address randomisation there. The number is
+  the manager's own count and says nothing of physical memory.
+
+## 11. Step 2 as built: the manager's logic
+
+2026-12-27. `columen/cells/memory` is a library over any gate, with no unsafe code: the
+rows, the lists and every call of §4. `Manager::handle` answers one request,
+`Manager::settle` hears whether a capability in the answer was taken, `Manager::serve`
+is the loop around them. The labels, badges and answers are in `memory/src/calls.rs`,
+which has no other content, for its clients to use.
+
+**Where things are.** Chunk `n`'s capability is in slot `n + 1` of one CNode; what
+belongs to accounts is in a second. A page chunk shows as the `n`th 2 MiB of the
+manager's region in whichever address space has it, and page `p` of those addresses is
+page `p` of the chunk and slot `p + 1` of its CNode. So an address alone finds the
+frame, and nothing is kept for a page but one bit: whether a `Get` began there.
+
+**What a chunk of pages costs.** 16 pages for its CNode, one for its page table, 8 for
+the kernel's headers. An account's first page chunk also has the tables above, and keeps
+31 pages for more of them. It goes last, since the others' mappings are beneath its
+tables. So the first 2 MiB has 456 pages to give and each other one 487.
+
+**What differs from §3 and §4:**
+
+- **`Get` gives pages to be read and written, no others.** Read-only pages of a cell's
+  own that it could never have filled are of no use. (The reviewer agrees.)
+- **The answer to a call is one of five:** done, refused, limit, later, failed. `Later`
+  is the kernel's `Busy` and `Preempted`, after a bounded number of tries: the caller
+  asks again in its own time. An opener that names an account that is not its own is
+  told what it is told of one that does not exist.
+- **`Close` answers at least how many steps are left**, and nought when it is done. The
+  account's own capability goes first, so nothing is asked of it any more.
+- **`LetGo` in part is not letting go.** The first frame goes last, so if the kernel
+  puts off one in the middle, the same address can be given back again.
+- **One badge, the root task's, reaches every account**, for what an opener that ended
+  left open. Any other opener reaches its own.
+- **What was handed over and not taken was never given.** An account nobody heard of is
+  closed and a chunk nobody took leaves its account.
+
+**A chunk that came back is tried before it is used** (§9, M2): half of it at once, for
+which there is room only if it begins anew. One that does not yet goes to the end of the
+list, and at most eight are looked at for one request.
+
+- **A cell's way in hangs under an owner's copy of the endpoint**, one for each account.
+  A capability with a badge never carries the owner's right, so it cannot be revoked
+  itself; the copy above it can, and that ends the cell's and every copy it made. While
+  such a revoke is under way the kernel copies the endpoint for nobody. So whoever opens
+  an account goes on with the revoke of one that is closing, and no opener can hold up
+  the others by stopping in the middle.
+
+**Checked.** The model test holds the books against a small kernel after each of 144,000
+random requests by up to six clients, nonsense among them, with calls put off, frames
+held, mappings refused and callers that leave; it fails if any of the outcomes it is
+there for did not come about. Twelve more tests are for one rule each: the limit; the churn
+of C-MM-2 (57 rounds of eight pages); the thousand accounts; a chunk that is held; parts;
+the order of the chunks; closing. 55 planted faults: 54 found by the tests, one refused
+by the compiler; the unchanged copy passes.
+
+What it found, and what holding the small kernel against the real one's source found:
+
+- A trial that was cut short left its half behind, and the next chunk tried was taken for
+  a bad one and lost.
+- The way in was revoked through itself, which the kernel refuses (above). The small
+  kernel had allowed it.
+- Deleting from an empty slot is no error in the kernel, so letting the same address go
+  twice counted twice. The first frame is now unmapped first, which says whether it is
+  there.
+
+**The review of it** (1dbce5e):
+
+| id | sev | finding | what is done |
+|---|---|---|---|
+| C-MM-3 | Medium | `LetGo` cuts the frames of a `Get` again and has to come to the same cut; does it when what follows has changed? | it did not in one case: a page table for another GiB, made from an account's first chunk right behind a `Get`'s pages, was not marked as their end, and a frame could stay mapped. Every page at which something else begins is marked now and no mark is ever taken away, which is the invariant; test `a_table_ends_what_is_before_it` |
+
+- A chunk the kernel refuses to begin anew is **lost**, and one that has been tried a
+  thousand times is **stuck**. `State` says how many of each there are; both must be
+  nought. A stuck one is not given up: another core that is slow costs time and not
+  memory.
+- **A known cost:** a cell that made many copies of its way in makes the `Open`s of
+  others slow while it is being closed, a bounded step each. The kernel refuses copies
+  of the endpoint until that revoke is done, so to leave it to its own opener would let
+  one opener stop the others for as long as it likes.
+
+So the small kernel is only as good as its reading of the real one: the boot checks of
+step 3 ask the same things there.
+
+A cell's own objects in an allowance chunk are its own affair, and no test here has a real
+one.
+
+## 12. Step 3 as built: the memory manager runs
+
+2026-12-27. `columen-memory` is a program, linked into the root task as the probe is, and
+`Root::start_memory_manager` starts it before anything else. Both root tasks do, the one
+to run and the test's.
+
+**What it is given**, by its start record: its own CNode (read and write, no owner's
+right), a piece of memory for its own objects, the endpoint it serves with every right,
+every block the root task does not keep, and which slots are empty. `Needs::of` says from
+the blocks how large its CNode and its own memory are, and both sides use it. The record
+now holds 60 entries (it was 28): with 6 GiB the firmware leaves 24 blocks, and one was
+left out. What is left out or has no row is said in `Memory`, and the boot check wants
+both to be nought. A chunk's slot, plus 96 for everything else, makes 16,287 chunks the
+most, a little under 32 GiB.
+
+**It has no time but a reserve.** It runs on the time of whoever calls it. Until it is
+ready the reserve is half of a core, afterwards an eighth. The rule for its size (C-L-3):
+enough for the `Send`s and `Signal`s it accepts, which are none, since it only answers
+calls; and for the end of a request whose caller ran out of time in the middle, a bounded
+number of steps (§4).
+
+**Its first call is to the root task**: ready, with the chunks it has. The root task waits
+five seconds at most and answers. From then on the root task's calls to it have a
+deadline, because the root task is also who hears of its faults. When it stops,
+`Root::serve` ends with an error, and the root task's own end stops the machine. The
+kernel writes down the registers then, and two of them say which step of the root task
+ended (`rdi`: 1 its beginning, 2 this start, 3 serving) and by which error (`rsi`,
+`Error::word`).
+
+**It never calls the root task again.** Each would wait for the other. It cannot be left
+without the way: that slot of its own CNode is there for the one call. (Its faults are
+reported through a capability its thread holds, not through that slot.) So the program makes the one call and does not tell the
+library of the slot, and the model's small kernel refuses any call to an endpoint, in every
+random run.
+
+**Its endpoint** is an owner's copy beneath the root task's own. It has to be an owner's:
+each account's way in is revoked through a copy of it. A revoke reaches what is beneath the
+capability it is made on, so the manager can end every way in that it gave and not the root
+task's, which is made from the original.
+
+**M5, what the root task keeps.** The memory manager's image is about 60 KiB and its
+tables 1.3 MiB. With 30 GiB its cell takes 4 MiB and its own objects 4. The start computes
+both and refuses, before it makes anything, if either is more than a quarter of the 16 MiB.
+A host test makes the cell over a kernel that keeps the books of untyped memory exactly, for
+CNodes of every size and 80 programs, and holds what it took against the estimate. **It
+found a machine that would not have started:** the cell needed 8 MiB then, half of which was
+a gap in front of its CNode, and 8 MiB do not fit behind anything else in a block of 16. The
+CNode is made first now, and there is no gap. The boot says how much is left (380 KiB of
+2 MiB with 768 MiB).
+
+**Its clients** use `columen_memory::client`: `Opener` and `Account`, with every call's
+deadline given by the caller. `Later` is asked again 10,000 times at most, with a yield
+between. `No` says which of the refusals it was, or that the call itself failed.
+
+**Checked on a boot** (22 checks, 98 in all): the chunks are those of the blocks; a limit
+beyond them; no pages without an address space; the same chunk nought again after it was
+written and let go; the limit met; letting go twice; an object made in an allowance chunk;
+17 malformed calls from both kinds of caller, and two the kernel refuses; an account nobody
+took; closing ends the way in, the chunk and what was made of it; 300 accounts, more than
+there are rows, leave everything free. Then a cell of its own gets pages and uses them, its
+account is closed while it runs, and its next touch is its own page fault. The same passes
+with 128 MiB, 768 MiB, 6 GiB and 30 GiB. Three more boots have something else in the memory
+manager's place: one that is ready after four and a half seconds is waited for; with one that
+says nothing, and with one that stops a second after it was ready, the machine stops and says
+which it was.
+
+§6 asks for a thousand accounts. The test on the host has them; the boot has 300, since
+each takes tens of milliseconds in the software machine.
+
+27 planted faults, 11 for the tests on the host and 16 on a boot: all found, and the
+unchanged copies pass. One of them, a block not given, was not found at first. The check
+that counts the chunks from the blocks came from that.
+
+A program with nothing in `.data` had its `.bss` begin in the middle of a page, which the
+build refused. The layout file sets the page now and not the section.
+
+**Not checked:** any time under KVM.
+
+**The review of it** (89fc6a2) found nothing Medium. What it asked for is above: the
+reserve's rule, the two sides of the five seconds, the rule that it calls nobody, the
+estimate against exact books, and the stop.
+
+**A fault the loader's first boots found** (2026-12-27, fixed). About one capability in four
+hundred that an answer handed over was taken back though its caller had received it: the
+manager took the chunk for its own again, and the caller lost it with the next `Retype`. The
+manager runs on its caller's time, and the answer gives that back. With nothing of its reserve
+left in that period, the kernel refuses the receive behind the answer with `NotConfigured` and
+not `NotReady`. `ipc::hand_over` took any error but `NotReady` for an answer that did not go.
+It goes now by what the kernel says of the answer alone (`REPLIED`, `CAPS_KEPT`,
+`ANSWER_LOST`), which it says beside every error of the receive. The boot has a check for it, 99
+in all: every chunk of the machine goes into one account, one call each, and the account has
+as many as were received. It failed on each of five boots before the fix.
+
+**When its reserve has run out, a caller waits for the next period.** The end of each answer
+and the way back to the receive are on the reserve (the caller's time went back with the
+answer), so the rule for its size above is not the whole of it: many calls one after the other
+use it up. The manager then:
+
+- *does not spin.* Refused with `NotConfigured`, it has nothing left to run on: the kernel takes
+  it off the core, and on again when the period has ended. It calls the receive once for each
+  time it is refused, does not yield in between, and stops after 10,000 refusals in a row;
+- *loses nobody.* Callers wait at its endpoint with their own time and their own deadline and
+  are served in their order; each one's call runs on that caller's time again;
+- *keeps a caller waiting for up to a period*, 2^23 counts, about 8 ms at a thousand million
+  counts a second. That is accepted for now. The size is to be set from timings on a real
+  processor, which are owed; the software machine says nothing about them. Since C-L-15 the
+  kernel lets a thread on a spent reserve wait in a receive, so a plain `ReplyRecv` costs its
+  callers nothing. The wait is still there behind an answer that hands something over: the
+  manager then runs on, on its reserve, to write down what became of it.
+
+The boot check `served-when-its-time-ran-out` (100 checks now) gives the manager its own budget
+in a period eight times as long, opens and ends 25 accounts, and wants the longest call to be
+more than a quarter of that period (the reserve did run out) and less than three. In 17 boots
+the longest was one period in eleven and just under two in six. The second is this image's own:
+its kernel says a line on the serial port each time it takes a thread from the queue, on that
+thread's time; that is why the bound is three, and it is to be two where a kernel without those
+lines runs it (a real processor). With a budget of 2^18, about what such a line costs, the manager got nothing done
+for seconds; with those lines left out of the kernel the same boots ran through. So a reserve
+must be well above what the kernel itself spends between taking a thread and its first
+instruction.
+
+**Later, when something needs it** (Shankar asked about memory speed, 2026-12-27):
+
+- *Channels.* The memory controller spreads neighbouring addresses over the channels by
+  itself, so a chunk uses all of them. Nothing to do here.
+- *Pages of 2 MiB*, for fewer walks of the tables. `Get` ends at 1 MiB, and M6 has why a
+  2 MiB frame does not fit in a chunk.
+- *Machines whose memory belongs to different processors.* An account would prefer blocks
+  near the core its cell runs on. The boot information does not say which those are yet.

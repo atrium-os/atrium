@@ -5,6 +5,7 @@ use crate::buffer::{Buffer, IMAGE};
 use crate::cap::{self, Cap, Kernel};
 use crate::clock::Clock;
 use crate::memory::{Space, Untypeds};
+use crate::record::Record;
 use crate::slots::Slots;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
@@ -111,7 +112,12 @@ fn object(info: &Info<'_>, what: What) -> Option<Object> {
 /// # Errors
 /// `BadArgument` for nought or an address that is no page's; as
 /// [`Space::map`]. There is no buffer then.
-pub fn own_buffer<G: crate::Gate, const N: usize, const S: usize>(
+///
+/// # Safety
+/// Every trap made through `k` goes into the kernel, and its answer
+/// is the kernel's: when a `Map` says it is done, it is. `space` is
+/// the address space this program runs in.
+pub unsafe fn own_buffer<G: crate::Gate, const N: usize, const S: usize>(
     k: &Kernel<'_, G>,
     memory: &Untypeds<N>,
     slots: &mut Slots<S>,
@@ -127,8 +133,8 @@ pub fn own_buffer<G: crate::Gate, const N: usize, const S: usize>(
     let frame: Cap<cap::Frame> = memory.make(k, slots, 12)?;
     space.map(k, memory, slots, frame, address, Access::Write, None)?;
     thread.set_buffer(k, frame)?;
-    // SAFETY: a fresh frame of one page was just mapped there to be
-    // read and written, at a page's address where nothing was (the
+    // SAFETY: by the contract, a fresh frame of one page was just
+    // mapped there to be read and written, at a page's address where nothing was (the
     // kernel refuses a second mapping), and is this thread's buffer
     // and nobody else's.
     Ok(unsafe { arch::buffer_at(at) })
@@ -191,6 +197,61 @@ impl Begin {
 /// Where a thread runs next, in its registers: after the sixteen
 /// general ones.
 pub const INSTRUCTION: usize = 16;
+
+/// What a cell has when it begins, from its start record.
+pub struct Started {
+    /// The record.
+    pub record: Record<'static>,
+    /// The way into the kernel.
+    pub gate: TrapPage,
+    /// Its first thread's message buffer.
+    pub buffer: Buffer<'static>,
+}
+
+impl Started {
+    /// A cell's, from the address its first instruction was given.
+    /// Nothing if there is no record of this version there.
+    ///
+    /// # Safety
+    /// `at` is the address whoever built the cell handed this
+    /// program's entry, with a sealed page mapped there, and what a
+    /// record in it says of the trap page and the buffer is so; this
+    /// is called once, there.
+    #[must_use]
+    pub unsafe fn take(at: u64) -> Option<Started> {
+        // SAFETY: by the contract.
+        let record = unsafe { arch::record(at) }?;
+        // SAFETY: by the contract, the record says where they are.
+        let (gate, buffer) = unsafe { given(record.trap_page(), record.buffer()) }?;
+        Some(Started {
+            record,
+            gate,
+            buffer,
+        })
+    }
+}
+
+/// A cell's entry: `_start`, which reads the start record and calls
+/// `$main(Started) -> !`, or stops if there is none.
+#[macro_export]
+macro_rules! cell_entry {
+    ($main:path) => {
+        /// The cell's first thread begins here, with the address of
+        /// its start record.
+        // SAFETY: the name is the one the linker script names as the
+        // entry, and no other symbol of the program has it.
+        #[unsafe(no_mangle)]
+        pub extern "sysv64" fn _start(at: u64) -> ! {
+            // SAFETY: this is the program's entry, which runs once,
+            // and `at` is what whoever built the cell handed it.
+            let started = unsafe { $crate::start::Started::take(at) };
+            match started {
+                Some(started) => $main(started),
+                None => $crate::arch::x86_64::stop(),
+            }
+        }
+    };
+}
 
 /// The root task's entry: `_start`, which reads the boot information
 /// and calls `$main(Boot) -> !`, or stops if there is none.

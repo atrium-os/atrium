@@ -39,4 +39,12 @@ as_conversions = "deny"
 
 [dependencies]
 columen-abi = { path = "../../abi" }
+columen-memory = { path = "../memory" }
+columen-place = { path = "../place" }
 columen-rt = { path = "../rt" }
+
+# The build cuts the programs of the cells the root task starts into
+# their segments, with the reader the loader reads the kernel's own
+# image with. The root task reads no file format.
+[build-dependencies]
+columen-hal = { path = "../../hal" }

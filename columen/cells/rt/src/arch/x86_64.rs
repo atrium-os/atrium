@@ -2,6 +2,7 @@
 
 use crate::buffer::{self, Buffer};
 use crate::clock::{self, Clock};
+use crate::record::{self, Record};
 use crate::{Gate, Registers};
 use columen_abi::boot::{Info, HEADER_WORDS};
 use columen_abi::x86_64::TRAP_PAGE_CALL;
@@ -88,13 +89,23 @@ pub fn stop() -> ! {
     }
 }
 
+/// As [`stop`], with two words of why in the first two registers of a
+/// function's arguments (`rdi`, `rsi`): when nobody hears of the
+/// fault, the kernel writes them down as the machine stops.
+pub fn stop_saying(step: u64, why: u64) -> ! {
+    loop {
+        // SAFETY: as in `stop`; the registers are only loaded.
+        unsafe { asm!("ud2", in("rdi") step, in("rsi") why, options(nomem, nostack)) };
+    }
+}
+
 /// Read the word at `address`, wherever that is: for a test's thread
-/// that is to fault there. Only in a build for a test's kernel.
+/// that is to fault there.
 ///
 /// # Safety
 /// The word is mapped to be read and `address` is a multiple of 8, or
 /// nothing is mapped there and the thread is to end by it.
-#[cfg(feature = "test-kernel")]
+#[must_use]
 pub unsafe fn touch(address: u64) -> u64 {
     let word: u64;
     // SAFETY: by the contract. An access the compiler sees nothing
@@ -104,6 +115,30 @@ pub unsafe fn touch(address: u64) -> u64 {
             options(readonly, nostack, preserves_flags));
     }
     word
+}
+
+/// Whether the `count` words from `address` on are all nought; then
+/// each of them is `word`. For a test of memory that has just come.
+///
+/// # Safety
+/// They are mapped to be read and written, `address` is a multiple of
+/// 8, and nothing else in the program uses them.
+#[must_use]
+pub unsafe fn nought_then(address: u64, count: usize, word: u64) -> bool {
+    let Ok(address) = usize::try_from(address) else {
+        return false;
+    };
+    let first = core::ptr::with_exposed_provenance_mut::<u64>(address);
+    let mut nought = 0;
+    for n in 0..count {
+        let at = first.wrapping_add(n);
+        // SAFETY: by the contract, one of the words. What was there
+        // comes from outside the program.
+        nought |= unsafe { at.read_volatile() };
+        // SAFETY: as above.
+        unsafe { at.write_volatile(word) };
+    }
+    nought == 0
 }
 
 /// The message buffer mapped at `address`.
@@ -156,6 +191,36 @@ pub unsafe fn words_at(address: usize, count: usize) -> &'static [u64] {
     }
 }
 
+/// Put `bytes` at `address`.
+///
+/// # Safety
+/// `address` is not nought, at least as many bytes are mapped there
+/// to be read and written, and no reference to any of them is alive.
+pub(crate) unsafe fn fill_at(address: usize, bytes: &[u8]) {
+    // SAFETY: by the contract; a byte has no alignment.
+    let there = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::with_exposed_provenance_mut::<u8>(address),
+            bytes.len(),
+        )
+    };
+    there.copy_from_slice(bytes);
+}
+
+/// The start record at `at`, or nothing if it is none of this
+/// version.
+///
+/// # Safety
+/// `at` is the address whoever built this cell handed its first
+/// thread: one page it mapped there, sealed, for the rest of the
+/// program.
+#[must_use]
+pub(crate) unsafe fn record(at: u64) -> Option<Record<'static>> {
+    let at = usize::try_from(at).ok()?;
+    // SAFETY: by the contract, and a page is longer than any record.
+    Record::read(unsafe { words_at(at, record::MOST_WORDS) })
+}
+
 /// The boot information at `at`, or nothing if it is none of this
 /// version.
 ///
@@ -181,6 +246,12 @@ pub struct Seed([u64; SEED_WORDS]);
 pub const SEED_WORDS: usize = 4;
 
 impl Seed {
+    /// Of words that are somebody's already: for a test.
+    #[must_use]
+    pub const fn of(words: [u64; SEED_WORDS]) -> Seed {
+        Seed(words)
+    }
+
     /// The words.
     #[must_use]
     pub const fn words(&self) -> &[u64; SEED_WORDS] {

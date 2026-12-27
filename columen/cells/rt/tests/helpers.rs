@@ -276,6 +276,37 @@ fn an_untyped_object_comes_from_a_larger_one() {
 }
 
 #[test]
+fn blocks_are_kept_or_handed_on_and_never_both() {
+    let words = told(
+        9,
+        60,
+        70,
+        &[block(30, 20), block(12, 21), block(24, 22), block(24, 23)],
+    );
+    let info = Info::read(&words).unwrap();
+    let all = || Untypeds::<64>::of_boot(&info).unwrap();
+    let slots = |u: &Untypeds<64>| -> Vec<(u32, u8)> {
+        u.blocks().map(|(c, b)| (c.slot().index(), b)).collect()
+    };
+    let mut kept = all();
+    let rest = kept.split(20).unwrap();
+    assert_eq!(slots(&kept), vec![(21, 12), (22, 24)]);
+    assert_eq!(slots(&rest), vec![(23, 24), (20, 30)]);
+    // What is kept is all that is made from.
+    let mut free: Slots = Slots::of_boot(&info).unwrap();
+    let gate = small(&[(20, 9), (21, 0), (22, 0), (23, 9)]);
+    let none: Result<Cap<cap::Frame>, _> = kept.make(&Kernel::new(&gate), &mut free, 12);
+    assert_eq!(none, Err(columen_rt::Error::Kernel(Error::NoMemory)));
+    // The largest is kept if only it is large enough, and nothing
+    // changes if none is.
+    let mut kept = all();
+    assert_eq!(slots(&kept.split(30).unwrap()), vec![]);
+    assert_eq!(slots(&kept), slots(&all()));
+    assert!(kept.split(31).is_none());
+    assert_eq!(slots(&kept), slots(&all()));
+}
+
+#[test]
 fn a_block_that_never_ends_zeroing_is_given_up() {
     let words = told(9, 60, 70, &[block(16, 22)]);
     let info = Info::read(&words).unwrap();

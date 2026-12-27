@@ -31,6 +31,11 @@ WANTED="begun seed
 second-started clock second-sent second-heard second-held second-called second-asked late-gift-is-not-given second-faulted
 gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-has-no-time
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
+memory-started memory-has-room memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
+pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
+account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
+half-a-cell-leaves-nothing
 frame-unmap frame-seal sealed-is-not-written table-unmap
 no-table-no-map map-with-tables copy-owner mint move copy signal wait
 wait-is-over a-copy-owns-nothing revoke revoked delete deleted
@@ -41,7 +46,7 @@ device-issued domain-table device-attached device-detached
 handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
-gate_begin columen-cells-smoke $((COUNT + 9))
+gate_begin columen-cells-smoke $((COUNT + 12))
 
 ACCEL="${COLUMEN_ACCEL:-soft}"
 case "$ACCEL" in
@@ -80,6 +85,25 @@ root_task() { # features, where to
         || gate_abort "the root task did not build ($1)"
     cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root-task" "$2"
 }
+RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+    -p columen-probe -p columen-memory --target x86_64-unknown-none >&2 \
+    || gate_abort "the root task's cells did not build"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory"
+# The same root tasks with something in the memory manager's place that
+# is late, says nothing, or stops.
+for how in late silent stops; do
+    COLUMEN_STAND_IN=$how RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+        -p columen-probe --bin columen-stand-in --target x86_64-unknown-none >&2 \
+        || gate_abort "the stand-in did not build ($how)"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-stand-in" "$RUN/$how"
+done
+COLUMEN_CELL_MEMORY="$RUN/late" root_task "--features test-kernel" "$RUN/root-late"
+COLUMEN_CELL_MEMORY="$RUN/silent" root_task "" "$RUN/root-silent"
+COLUMEN_CELL_MEMORY="$RUN/stops" root_task "" "$RUN/root-stops"
 root_task "" "$RUN/ordinary"
 root_task "--features test-kernel" "$RUN/test"
 
@@ -87,10 +111,11 @@ root_task "--features test-kernel" "$RUN/test"
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "the root task has no trap instruction of its own" 0,0 "$(calls "$RUN/ordinary"),$(calls "$RUN/test")"
+check "no program has a trap instruction of its own" 0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \
@@ -101,6 +126,7 @@ loader() { # root task, where to
 }
 loader "$RUN/ordinary" "$RUN/ordinary.efi"
 loader "$RUN/test" "$RUN/test.efi"
+for how in late silent stops; do loader "$RUN/root-$how" "$RUN/$how.efi"; done
 # The loader's build wrote down what it took in.
 held=0
 for pair in "$KERNEL $RUN/test.efi" "$RUN/test $RUN/test.efi" "$KERNEL $RUN/ordinary.efi" "$RUN/ordinary $RUN/ordinary.efi"; do
@@ -114,7 +140,7 @@ check "each loader holds this kernel and its root task" 4 "$held"
 boot() { # loader, seconds, lines
     code=0
     timeout $(($2 + 10)) "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
-        --pci --smp 3 --mem 768M --serial stdio --esp "$1" --exit-port --no-reboot \
+        --pci --smp 3 --mem "${COLUMEN_CELLS_MEM:-768M}" --serial stdio --esp "$1" --exit-port --no-reboot \
         --timeout "$2" --cpu=max,-la57 --amd-iommu=pins --edu dma_mask=0xffffffff \
         < /dev/null > "$3.raw" 2>&1 || code=$?
     tr -d '\r' < "$3.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$3"
@@ -141,10 +167,26 @@ printf '%s\n' $WANTED > "$RUN/wanted"
 sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
 if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
-# The root task to run starts nothing yet and waits. It has no way to
+# The root task to run starts the memory manager and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
 # were it to leave its core, the run would end through the exit port.
 trouble='^columen.*\(STOP\|PANIC\|is stopped by\|left the core\)'
 check "the root task to run, with nobody to serve, waits" 124,1,0 \
     "$(cat "$RUN/ordinary.log.code"),$(grep -a -c '^columen: leaving for the first program' "$LOG.ordinary" || true),$(grep -a -c "$trouble" "$LOG.ordinary" || true)"
+# It has five seconds to say that it is ready, and the root task does
+# not go on without it.
+for how in late silent stops; do boot "$RUN/$how.efi" 12 "$RUN/$how.log" & done
+wait
+cp "$RUN/silent.log" "$LOG.silent"
+cp "$RUN/stops.log" "$LOG.stops"
+says_that() { grep -a -c "$2" "$RUN/$1.log" || true; }
+check "a memory manager that needs four and a half seconds is waited for" 1 "$(says_that late '^COLUMEN-TEST root memory-started ok$')"
+# The root task's step and error are the registers the kernel writes
+# down: 2, the start, and TimedOut; 3, serving, and PeerGone.
+stopped() { # which
+    says_that "$1" "^columen: STOP the first program's fault, and nobody to hear of it"
+    sed -n 's/^columen:   *rax .* rsi \(0x[0-9a-f]*\) rdi \(0x[0-9a-f]*\).*/\2 \1/p' "$RUN/$1.log"
+}
+check "one that says nothing is not: the machine stops, and says that time ran out" "1 0x2 0x13" "$(stopped silent | tr '\n' ' ' | sed 's/ $//')"
+check "when it stops, the machine stops, and says that it is gone" "1 0x3 0x16" "$(stopped stops | tr '\n' ' ' | sed 's/ $//')"
 gate_end

@@ -5,21 +5,28 @@
 //! Only a test image's kernel can say what it finds, so this is only
 //! in a build for one.
 
-use crate::grants::remove;
+use crate::grants::{remove, What};
+use crate::memory::{Memory, MANAGER, RESERVE};
 use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
+use crate::starting::{Plan, Time};
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
 use columen_abi::{
-    Access, Error as Status, Fault, Method, Rights, SlotAddr, Transfer, Trap, FOREVER, NO_WAIT,
+    Access, Error as Status, Fault, Method, ObjectType, Rights, SlotAddr, Transfer, Trap, FOREVER,
+    NO_WAIT,
 };
-use columen_rt::arch::x86_64::counter;
+use columen_memory::calls;
+use columen_memory::client::{patiently, Account, No, State};
+use columen_place::Image;
+use columen_rt::arch::x86_64::{counter, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Notification, PageTable, Reply, Sched,
+    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Reply, Sched,
     Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
 use columen_rt::memory::{Space, Untypeds};
+use columen_rt::record::Given;
 use columen_rt::slots::Slots;
 use columen_rt::{Error, Gate, Registers};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -162,6 +169,14 @@ pub fn run<G: Gate>(
     let seed = u64::try_from(root.seed.words().as_ptr().addr()).unwrap_or(0);
     let ended = once_more(root, objects, seed);
     said.check("seed-is-its-own", ended == Ok(true));
+    if let Err(e) = memory(root, &mut said) {
+        said.why(&e);
+        said.check("memory", false);
+    }
+    if let Err(e) = own_program(root, &mut said) {
+        said.why(&e);
+        said.check("cell", false);
+    }
     if let Err(e) = tour(root, &mut said, device) {
         said.why(&e);
         said.check("tour", false);
@@ -180,6 +195,13 @@ pub fn run<G: Gate>(
         said.check("every-trap", trap.is_none());
     }
     said.failed
+}
+
+impl<G: Gate> Root<'_, G> {
+    /// Leave the core for good: the end of the run.
+    pub fn leave(&mut self) {
+        let _ = self.own.thread.suspend(&self.k);
+    }
 }
 
 /// The second thread's call, its answer, its fault and its end.
@@ -369,6 +391,488 @@ fn once_more<G: Gate>(
     let event = root.next(Some(&gift), soon())?;
     root.take_down(NUMBER)?;
     Ok(matches!(event, Event::Stopped(r) if r.fault == Some(Fault::Page) && r.address == touched))
+}
+
+include!(concat!(env!("OUT_DIR"), "/PROBE.rs"));
+
+/// A cell with a program of its own (`columen-probe`): it finds its
+/// record, its constants, its data and its noughts as they are to
+/// be, in a second life as in the first; and a cell that cannot be
+/// made leaves nothing.
+fn own_program<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+) -> Result<(), Error> {
+    const CELL: u64 = 4;
+    let plan = Plan {
+        number: CELL,
+        image: &PROBE,
+        memory_bits: 20,
+        stack_bits: 14,
+        slot_bits: 3,
+        time: Time::Own(1 << 20, 1 << 21),
+        given: &[],
+    };
+    let clock = root.clock;
+    let soon = || {
+        clock
+            .and_then(|c| c.after(counter(), 2_000_000_000))
+            .unwrap_or(FOREVER)
+    };
+    // The constants of the program, worked out here once more.
+    let mut word = 1u64;
+    let mut read = 0u64;
+    for n in 0..700u32 {
+        word = word.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        read = read.wrapping_add(word.rotate_left(n & 63));
+    }
+    let free = root.slots.free();
+    for (started, whole, ended) in [
+        ("cell-started", "cell-is-whole", "cell-ends"),
+        (
+            "cell-started-again",
+            "cell-begins-afresh",
+            "cell-ends-again",
+        ),
+    ] {
+        if said.done(started, root.start(&plan)).is_none() {
+            return Ok(());
+        }
+        let heard = root.next(None, soon());
+        said.check(
+            whole,
+            matches!(heard, Ok(Event::Called(m)) if m.badge == CELL
+                && m.label == 1
+                && m.words == 6
+                && m.first == [CELL, 0x1234, 0x1235, 0, read, 1]),
+        );
+        let end = root.next(Some(&Message::empty(1)), soon());
+        let own = matches!(end, Ok(Event::Stopped(r)) if r.badge == CELL
+            && r.fault == Some(Fault::UndefinedInstruction)
+            && PROBE.segments.iter().any(|s| s.access == Access::Exec
+                && r.instruction.checked_sub(s.at).is_some_and(|n| n < s.size)));
+        // The number is taken while the cell is there, stopped or not,
+        // and what it has is not touched by who asks for it again.
+        let had = root.grants.of(CELL).count();
+        let twice = root.start(&plan) == Err(Error::NoSlot);
+        let kept = had != 0 && root.grants.of(CELL).count() == had;
+        let down = root.take_down(CELL) == Ok(had);
+        said.check(
+            ended,
+            own && twice && kept && down && root.slots.free() == free,
+        );
+    }
+    // Memory for some of the cell and not all of it: at each size it
+    // fails at another point.
+    let mut nothing = true;
+    let mut failed = 0u32;
+    for memory_bits in 12..17 {
+        let small = Plan {
+            memory_bits,
+            ..plan
+        };
+        failed = failed.saturating_add(u32::from(refused(&root.start(&small), Status::NoMemory)));
+        nothing = nothing
+            && root.grants.of(CELL).count() == 0
+            && root.slots.free() == free
+            && root.cell(CELL).is_none();
+    }
+    said.check(
+        "half-a-cell-leaves-nothing",
+        nothing && failed == 5 && root.unsettled == 0,
+    );
+    Ok(())
+}
+
+/// An error of the memory manager's client as one of the runtime's.
+fn no(e: No) -> Error {
+    match e {
+        No::Call(e) => e,
+        No::Answer(label) => Error::BadAnswer(u64::from(label)),
+        No::Refused => Error::BadAnswer(1),
+        No::Limit => Error::BadAnswer(2),
+        No::Later => Error::BadAnswer(3),
+        No::Failed(e) => Error::BadAnswer(e << 8 | 4),
+    }
+}
+
+/// The memory manager, asked by the root task itself, as an opener
+/// and as a cell, and by a cell that is closed while it is there.
+fn memory<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+) -> Result<(), Error> {
+    let k = root.k;
+    // Each block's 2 MiB pieces, less the one the kernel's headers
+    // are in.
+    let blocks = root.rest.iter().flat_map(|rest| rest.0.blocks());
+    let there: u64 = blocks
+        .map(|(_, bits)| 1u64.checked_shl(u32::from(bits)).unwrap_or(0) >> 21)
+        .map(|pieces| pieces.saturating_sub(1))
+        .sum();
+    let started = root.start_memory_manager();
+    let Some(it) = said.done("memory-started", started) else {
+        return Ok(());
+    };
+    said.check("memory-has-room", room(root));
+    let clock = root.clock;
+    let soon = || {
+        clock
+            .and_then(|c| c.after(counter(), 2_000_000_000))
+            .unwrap_or(FOREVER)
+    };
+    let opener = it.opener;
+    let whole = opener.state(&k, soon()).map_err(no)?;
+    let all = whole.all;
+    Line::new()
+        .text("root memory chunks")
+        .hex(all)
+        .text(" beyond")
+        .hex(it.beyond)
+        .text(" left")
+        .hex(u64::try_from(it.left_out).unwrap_or(u64::MAX))
+        .say(k.gate);
+    said.check(
+        "memory-state",
+        whole
+            == State {
+                all: it.chunks,
+                free: it.chunks,
+                promised: 0,
+                chunk_bits: 21,
+                lost: 0,
+                stuck: 0,
+            }
+            && all == there
+            && all >= 4
+            && (it.beyond, it.left_out) == (0, 0),
+    );
+    let (way_slot, way) = root.slots.take().ok_or(Error::NoSlot)?;
+    let (chunk_slot, chunk) = root.slots.take().ok_or(Error::NoSlot)?;
+    said.check(
+        "no-more-than-there-is",
+        opener.open(&k, all.saturating_add(1), way, soon()) == Err(No::Limit),
+    );
+    let opened = opener.open(&k, 2, way, soon()).map_err(no);
+    let Some(account) = said.done("account-opened", opened) else {
+        return Ok(());
+    };
+    let own = Account(Cap::at(way));
+    said.check(
+        "no-pages-without-a-space",
+        own.get(&k, 1, soon()) == Err(No::Refused),
+    );
+    let space = root.space.cap();
+    let given = opener.space(&k, account, space, soon()).map_err(no);
+    said.done("account-space", given);
+
+    // The same chunk twice: written the first time, nought again.
+    let mut same = [0u64; 2];
+    let mut nought = true;
+    for at in &mut same {
+        let (first, pages) = own.get(&k, 100, soon()).map_err(no)?;
+        // SAFETY: the memory manager just mapped so many pages there
+        // for the root task, which has nothing else in that part of
+        // its address space.
+        nought = nought && pages == 100 && unsafe { nought_then(first, 51_200, 0x77) };
+        own.let_go(&k, first, soon()).map_err(no)?;
+        *at = first;
+    }
+    said.check(
+        "pages-come-nought",
+        nought && same[0] == same[1] && same[0] != 0,
+    );
+    let mut got = [0u64; 8];
+    let mut end = Ok((0, 0));
+    for at in &mut got {
+        end = own.get(&k, 256, soon());
+        let Ok((first, _)) = end else { break };
+        *at = first;
+    }
+    said.check(
+        "limit-is-met",
+        end == Err(No::Limit) && own.held(&k, soon()) == Ok((2, 2)),
+    );
+    let mut gone = Ok(());
+    for at in got.iter().filter(|at| **at != 0) {
+        gone = gone.and(own.let_go(&k, *at, soon()));
+    }
+    let twice = own.let_go(&k, got[0], soon());
+    said.check(
+        "pages-let-go",
+        gone == Ok(()) && twice == Err(No::Refused) && own.held(&k, soon()) == Ok((0, 2)),
+    );
+    let allowed = patiently(&k, || opener.allow(&k, account, chunk, soon()));
+    let made = if allowed == Ok(21) {
+        Untypeds::of(Cap::at(chunk), 21).make::<Frame, _, 8>(&k, &mut root.slots, 20)
+    } else {
+        Err(no(No::Refused))
+    };
+    said.check("chunk-is-the-cells", made.is_ok());
+
+    said.check("nonsense-is-refused", nonsense(&k, &it, own, space, soon()));
+    // A caller that names no slot is not given the account, and
+    // nobody has it.
+    let blind = Message {
+        label: calls::OPEN,
+        words: &[3],
+        caps: &[],
+    };
+    let blind = ipc::call(&k, opener.0, &blind, soon());
+    let now = opener.state(&k, soon()).map_err(no)?;
+    said.check(
+        "account-not-taken-is-not-there",
+        refused(&blind, Status::NotAccepted)
+            && now.promised == 2
+            && now.free.checked_add(1) == Some(all),
+    );
+
+    // Closing takes back what the cell has and made.
+    let closed = opener.end(&k, account, soon());
+    let empty = |slot| {
+        let left = Cap::<Untyped>::at(slot).retype(&k, ObjectType::Frame, 12, &[slot]);
+        refused(&left, Status::EmptySlot)
+    };
+    let shut = own.held(&k, soon()) == Err(No::Call(Error::Kernel(Status::EmptySlot)));
+    let frame = made.map_or(way, Cap::slot);
+    let after = opener.state(&k, soon()).map_err(no)?;
+    said.check(
+        "account-closed",
+        closed == Ok(()) && shut && empty(chunk) && empty(frame) && after == whole,
+    );
+    root.slots.give_back(frame.index());
+
+    // More than it has rows for, each with a page of the root task's
+    // address space.
+    let mut fine = 0u32;
+    for _ in 0..300 {
+        let one = (|| {
+            let account = opener.open(&k, 1, way, soon())?;
+            opener.space(&k, account, space, soon())?;
+            own.get(&k, 1, soon())?;
+            opener.end(&k, account, soon())
+        })();
+        fine = fine.saturating_add(u32::from(one.is_ok()));
+    }
+    let after = opener.state(&k, soon()).map_err(no)?;
+    said.check("accounts-come-and-go", fine == 300 && after == whole);
+
+    // Every chunk there is into one account, which has each that was
+    // received and no other: the manager is never wrong about what
+    // became of an answer.
+    let account = opener.open(&k, all, way, soon()).map_err(no)?;
+    let mut had = 0u64;
+    let mut end = Ok(21);
+    while end == Ok(21) && had <= all {
+        end = patiently(&k, || opener.allow(&k, account, chunk, soon()));
+        if end.is_ok() {
+            had = had.saturating_add(1);
+            root.own.root.delete(&k, chunk_slot)?;
+        }
+    }
+    let full = opener.state(&k, soon()).map_err(no)?;
+    // A step a chunk, each with a deadline of its own.
+    let ended = (0..all.saturating_mul(100)).any(|_| opener.close(&k, account, soon()) == Ok(0));
+    let after = opener.state(&k, soon()).map_err(no)?;
+    said.check(
+        "every-chunk-can-be-had",
+        had == all && end == Err(No::Limit) && full.free == 0 && ended && after == whole,
+    );
+
+    said.check("served-when-its-time-ran-out", dry(root, &it, way, soon)?);
+
+    taken_from(root, said, &it, way, soon)?;
+    let after = opener.state(&k, soon()).map_err(no)?;
+    said.check("all-is-back", after == whole);
+    root.slots.give_back(way_slot);
+    root.slots.give_back(chunk_slot);
+    Ok(())
+}
+
+/// The memory manager with its reserve run out: it has the budget it
+/// always has, of a period long enough that its answers use that up.
+/// A call that comes then waits for the period to end, and is
+/// answered. One waits for a good part of a period, or the reserve
+/// never ran out here; none waits for three. (One period is what the
+/// manager needs. This image's kernel says a line whenever it takes
+/// a thread from its queue, on that thread's time, which can use up
+/// the budget of the next.)
+fn dry<G: Gate>(
+    root: &Root<'_, Noted<G>>,
+    it: &Memory,
+    way: SlotAddr,
+    soon: impl Fn() -> u64,
+) -> Result<bool, Error> {
+    /// How many accounts are opened and ended, one after the other.
+    const TURNS: u32 = 25;
+    /// How often an account's end is asked for at most.
+    const ASKED: u32 = 100;
+    /// The period meanwhile, eight of its own.
+    const LONG: u64 = RESERVE.1 << 3;
+    let k = root.k;
+    let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
+    let reserve = |period| {
+        let control = root.own.sched_control;
+        control.configure(&k, sched, RESERVE.0, period, root.own.core)
+    };
+    let before = it.opener.state(&k, soon()).map_err(no)?;
+    reserve(LONG)?;
+    let mut longest = 0u64;
+    let mut ended = 0u32;
+    for _ in 0..TURNS {
+        let asked = counter();
+        let account = it.opener.open(&k, 1, way, soon()).map_err(no)?;
+        longest = longest.max(counter().saturating_sub(asked));
+        for _ in 0..ASKED {
+            let asked = counter();
+            let left = it.opener.close(&k, account, soon()).map_err(no)?;
+            longest = longest.max(counter().saturating_sub(asked));
+            if left == 0 {
+                ended = ended.saturating_add(1);
+                break;
+            }
+        }
+    }
+    reserve(RESERVE.1)?;
+    Line::new()
+        .text("root longest wait")
+        .hex(longest)
+        .text(" of")
+        .hex(LONG)
+        .say(k.gate);
+    let after = it.opener.state(&k, soon()).map_err(no)?;
+    let waited = longest > LONG / 4 && longest < LONG.saturating_mul(3);
+    Ok(waited && ended == TURNS && after == before)
+}
+
+/// How much of the memory the memory manager's cell is made from is
+/// left: it is all taken here, piece by piece, and each piece let go
+/// at once, which gives none of it back.
+fn room<G: Gate>(root: &mut Root<'_, Noted<G>>) -> bool {
+    let k = root.k;
+    let memory = root.grants.of(MANAGER).find_map(|row| match row.what {
+        What::Memory(bits) => Some((root.grants.at(&row)?, bits)),
+        _ => None,
+    });
+    let (Some((block, bits)), Some((index, slot))) = (memory, root.slots.take()) else {
+        return false;
+    };
+    let mut left = 0u64;
+    for piece in (12..bits).rev() {
+        let block = Untypeds::of(Cap::at(block), bits);
+        while block.make_at::<Untyped, _>(&k, slot, piece).is_ok() {
+            left = left.saturating_add(1u64.checked_shl(u32::from(piece)).unwrap_or(0));
+            if root.own.root.delete(&k, index).is_err() {
+                return false;
+            }
+        }
+    }
+    root.slots.give_back(index);
+    Line::new()
+        .text("root memory room")
+        .hex(left)
+        .text(" of")
+        .hex(1u64.checked_shl(u32::from(bits)).unwrap_or(0))
+        .say(k.gate);
+    left != 0
+}
+
+/// What is no call of the caller's: whether each is refused, and the
+/// memory manager still answers.
+fn nonsense<G: Gate>(
+    k: &Kernel<'_, G>,
+    it: &Memory,
+    own: Account,
+    space: Cap<SpaceKind>,
+    deadline: u64,
+) -> bool {
+    let ask = |to: Cap<Endpoint>, label, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
+        ipc::call(k, to, &Message { label, words, caps }, deadline)
+    };
+    let refused_by_it = [
+        ask(own.0, calls::OPEN, &[1], &[]),
+        ask(own.0, calls::CLOSE, &[1], &[]),
+        ask(own.0, calls::STATE, &[], &[]),
+        ask(own.0, calls::GET, &[], &[]),
+        ask(own.0, calls::GET, &[0], &[]),
+        ask(own.0, calls::GET, &[257], &[]),
+        ask(own.0, calls::GET, &[1; 9], &[]),
+        ask(own.0, calls::LET_GO, &[0], &[]),
+        ask(own.0, calls::LET_GO, &[u64::MAX], &[]),
+        ask(own.0, calls::LET_GO, &[columen_memory::REGION], &[]),
+        ask(own.0, 999, &[1], &[]),
+        ask(it.opener.0, calls::GET, &[1], &[]),
+        ask(it.opener.0, calls::CLOSE, &[0], &[]),
+        ask(it.opener.0, calls::ALLOW, &[u64::MAX], &[]),
+        ask(it.opener.0, calls::SPACE, &[1], &[]),
+        // No badge at all.
+        ask(it.endpoint, calls::HELD, &[], &[]),
+        // An address space nobody asked for.
+        ask(
+            it.opener.0,
+            calls::STATE,
+            &[1],
+            &[(space.slot(), Transfer::Copy(Rights::READ))],
+        ),
+    ];
+    // What it takes no capability of, the kernel refuses; and an
+    // account's cell can send none.
+    let endpoint = [(it.endpoint.slot(), Transfer::Copy(Rights::WRITE))];
+    let kind = ask(it.opener.0, calls::SPACE, &[1], &endpoint);
+    let sent = ask(own.0, calls::HELD, &[], &endpoint);
+    refused_by_it
+        .iter()
+        .all(|a| a.is_ok_and(|a| a.label == calls::REFUSED && a.words == 0))
+        && refused(&kind, Status::NotAccepted)
+        && refused(&sent, Status::NoRights)
+        && it.opener.state(k, deadline).is_ok()
+}
+
+/// A cell of its own gets pages; its account is closed while it is
+/// there, and the pages are its no longer.
+fn taken_from<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    it: &Memory,
+    way: SlotAddr,
+    soon: impl Fn() -> u64,
+) -> Result<(), Error> {
+    const CELL: u64 = 5;
+    const OWN: u32 = 2;
+    let k = root.k;
+    let account = it.opener.open(&k, 1, way, soon()).map_err(no)?;
+    let made = root.make_cell(CELL, 20, 3, |root, new| {
+        let space = new.space.cap();
+        it.opener.space(&k, account, space, soon()).map_err(no)?;
+        new.cnode.move_in(&k, way, OWN)?;
+        let plan = Plan {
+            number: CELL,
+            image: &PROBE,
+            memory_bits: 20,
+            stack_bits: 14,
+            slot_bits: 3,
+            time: Time::Own(1 << 20, 1 << 21),
+            given: &[(Given::Account, OWN, account)],
+        };
+        new.program(root, &plan)
+    });
+    said.done("cell-with-an-account", made);
+    let heard = root.next(None, soon());
+    let at = match heard {
+        Ok(Event::Called(m)) if m.badge == CELL && m.label == 2 => m.first,
+        _ => [0; 6],
+    };
+    said.check(
+        "cell-has-pages",
+        at[0] >= columen_memory::REGION && at[1] == 3 && at[2] == 1,
+    );
+    let closed = it.opener.end(&k, account, soon());
+    let end = root.next(Some(&Message::empty(1)), soon());
+    let lost = matches!(end, Ok(Event::Stopped(r)) if r.badge == CELL
+        && r.fault == Some(Fault::Page) && r.address == at[0]);
+    let down = root.take_down(CELL).is_ok();
+    said.check("pages-are-taken-from-it", closed == Ok(()) && lost && down);
+    Ok(())
 }
 
 /// The rest of what is offered, on objects made for it.

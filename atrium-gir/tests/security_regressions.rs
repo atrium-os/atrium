@@ -47,7 +47,7 @@ fn build_rejects_empty_block_function() {
 }
 
 #[test]
-#[should_panic(expected = "non-zero width and height")]
+#[should_panic(expected = "requires non-zero non-overflowing dimensions")]
 fn image_data_new_2d_rejects_zero_dimensions() {
     let _ = ImageData::new_2d(0, 0, vec![]);
 }
