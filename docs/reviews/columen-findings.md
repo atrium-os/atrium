@@ -6911,13 +6911,28 @@ Review of 2de36fe (no High). Asked for and built:
   since 1916702): format, lints, docs, tests, the three lints on unsafe code,
   and a count of its own in `columen/TRUSTED.md`, apart from the kernel's.
   The reviewer accepted the kernel's side of C-MM-1 (608c1dd9).
-- **C-MM-2 (Low, the reviewer's, open):** the list in §3.4b was made by
-  reading. To build: every stored name of an address and a birth stamp behind
-  one type, with no other way to store one, and a check after every step of the
-  walks that each such name leads to a live object of its kind with that birth,
-  or is stale and refused at its use. A link added later is then covered by
-  itself. Names by slot address (a bound notification, a fault endpoint) are
-  outside it: they are looked up through the CNode each time.
+- **C-MM-2 (Low, the reviewer's), built another way than it asked:** the list
+  in §3.4b was made by reading. The review asked for every stored name of an
+  address and a birth stamp to be of one type, with a check of each such name.
+  A type covers the links that use it; a link stored as a bare word is the one
+  to fear. So the lockstep harness reads the kernel's memory itself, after every
+  step of every walk: headers, CNode slots, the bodies of threads, spaces,
+  endpoints, notifications, Reply objects, SchedContexts and handlers, and the
+  cores' blocks. A word that has the address of a header whose object is gone
+  is allowed at a listed place only (`STAMPED`), and each of those has the birth
+  stamp beside it. About 300,000 such names are met in a run, at eight of the
+  ten places listed (the other two are the second and third entry of a core's
+  record). Three were missing from §3.4b's reading, all of them stamped: who
+  took the caller a Reply object holds, and two of a core's own, whose time it
+  counts and whose it last ran on. Planted: a thread that also remembers its SchedContext
+  in a spare word, which the model does not know. 33 tests fail by it. Not
+  covered: a name by the address of a body and not of a header (the entries of
+  page tables, and the top table a core has loaded, both walked by the
+  harness's machine), and names by slot address (a bound notification, a fault
+  endpoint), which are looked up through the CNode each time.
+- **The machine of the kernel's host tests is a module of its own**
+  (`columen/kernel/tests/rig`), so that tests of the cells' crates run against
+  the kernel and not against a kernel written for the test.
 - **C-IPC-8 (Low, the reviewer's), built:** a `ReplyRecv` whose receive
   succeeded looked the same after an answer that went and after one whose
   caller had left. Now the status says `ANSWER_LOST` (bit 34, never beside
@@ -6929,7 +6944,9 @@ Review of 2de36fe (no High). Asked for and built:
   what the thread is told and where, and meet a lost answer both beside an
   error and with a later message. Host tests: beside an error, with a caller
   that already waits, and with a message long after. Nine planted faults, nine
-  found. The runtime of the cells (`Served::answer_lost`) knows the mark; its
+  found. In the root test image a server that answers nobody is told so once,
+  with the next call (cases `reserve-serves-a-message`, on both cores), which
+  the smoke test asks for. The runtime of the cells (`Served::answer_lost`) knows the mark; its
   `hand_over` keeps its way. `ANSWERED_WITHOUT_CAPS`, which nothing used since
   C-IPC-4, is gone from the ABI.
 

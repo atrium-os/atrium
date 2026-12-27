@@ -2577,6 +2577,74 @@ impl World {
         }
     }
 
+    /// Every word of the kernel's memory that has in its address bits
+    /// where the header of an object that is gone was, is at a place
+    /// that keeps the object's birth stamp beside the name and
+    /// compares it at each use ([`STAMPED`]; kernel spec §3.4b). All
+    /// other links are cut when their object goes. So a link added
+    /// later that is neither fails here (review finding C-MM-2).
+    ///
+    /// Left out: what is no link (the bodies of frames and of untyped
+    /// objects, and a thread's saved registers), and the entries of
+    /// page tables, which name bodies and which the machine's side of
+    /// this harness walks. A place whose name leads to an object made
+    /// since at the same address was looked at before that was made.
+    fn names_of_the_dead(&self, after: &str) {
+        let mem = self.kernel.mem();
+        let live: HashSet<u64> = self.headers.values().map(|h| h.at().raw()).collect();
+        let look = |place: &'static str, n: u64, at: Phys| {
+            let named = mem.load(at).unwrap() & ((1 << 52) - 1);
+            if live.contains(&named) || !self.old_headers.contains(&named) {
+                return;
+            }
+            assert!(
+                STAMPED.contains(&(place, n)),
+                "word {n} of a {place} names an object that is gone after {after}"
+            );
+            NAMED_DEAD.with_borrow_mut(|seen| *seen.entry((place, n)).or_default() += 1);
+        };
+        for (id, h) in &self.headers {
+            let kind = self.model.obj_view(ObjId(*id)).unwrap().kind.unwrap();
+            let (header, place, slots) = match kind {
+                Kind::PageTable => ("PageTable header", "", 0),
+                Kind::Frame | Kind::Untyped => ("header", "", 0),
+                Kind::CNode => ("header", "CNode", u64::MAX),
+                Kind::Thread => ("header", "Thread", 4),
+                Kind::IrqHandler => ("header", "IrqHandler", 2),
+                Kind::AddressSpace => ("header", "AddressSpace", 0),
+                Kind::Reply => ("header", "Reply", 0),
+                _ => ("header", "other object", 0),
+            };
+            for n in 0..HEADER_WORDS {
+                look(header, n, h.at().word(n).unwrap());
+            }
+            let body = h.body(mem).unwrap();
+            if body == h.at() || place.is_empty() {
+                continue;
+            }
+            let words = match kind {
+                // Up to the words its registers are saved in.
+                Kind::Thread => columen_core::THREAD_REGISTERS / 8,
+                _ => 1 << (h.bits(mem).unwrap() - 3),
+            };
+            for n in 0..words {
+                let at = body.word(n).unwrap();
+                if n / 16 < slots {
+                    look("slot", n % 16, at);
+                } else {
+                    look(place, n, at);
+                }
+            }
+        }
+        if self.cored.is_some() {
+            let each = CORE_WORDS / CORES as u64;
+            for n in 0..CORE_WORDS {
+                let at = Phys::new(CORE_BASE).unwrap().word(n).unwrap();
+                look("core's block", n % each, at);
+            }
+        }
+    }
+
     fn words_are_zero(&self, from: Phys, words: u64) -> bool {
         (0..words).all(|n| self.kernel.mem().load(from.word(n).unwrap()).unwrap() == 0)
     }
@@ -3340,6 +3408,7 @@ impl World {
                 );
             }
         }
+        self.names_of_the_dead(after);
         for (slot, _, m) in self.mappings() {
             if m.uncached {
                 self.seen.registers_mapped += 1;
@@ -9816,6 +9885,12 @@ fn executable_mappings_come_and_go_alike_in_both() {
             "never refused with {name}"
         );
     }
+    named_dead(&[
+        ("slot", 9),
+        ("slot", 11),
+        ("PageTable header", 4),
+        ("AddressSpace", 1),
+    ]);
 }
 
 /// One executable mapping per ticket or bound capability, and it goes
@@ -13221,6 +13296,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
 #[test]
 fn three_cores_remove_wait_and_answer_alike_in_both() {
     three_cores_remove(None);
+    named_dead(&[("core's block", 39)]);
 }
 
 /// The same among three cores where a `Retype` zeroes an eighth of a
@@ -17819,6 +17895,43 @@ fn faults_beside_calls_made_as_traps_go_alike_in_both() {
     );
 }
 
+/// The places in the kernel's memory where the name of an object may
+/// outlive it, by what holds the word and which it is there: each has
+/// the object's birth stamp in a word of its own (`layout.rs` in
+/// `columen-core`). A capability's own entries and what it is a grant
+/// for (`MAP_TABLE`, `GRANT`; `MAP_SPACE`); what a page table is
+/// installed in (`PLACE`); a space's trap page (`FRAME`); who took a
+/// Reply object's caller (`TAKER`); and of a core, whose time it
+/// counts and whose it ran on (`COUNT_SCHED`, `RUN_SCHED`) and the
+/// spaces of the mappings its last record had (`IN_SPACE`).
+const STAMPED: &[(&str, u64)] = &[
+    ("slot", 9),
+    ("slot", 11),
+    ("PageTable header", 4),
+    ("AddressSpace", 1),
+    ("Reply", 5),
+    ("core's block", 19),
+    ("core's block", 35),
+    ("core's block", 39),
+    ("core's block", 45),
+    ("core's block", 51),
+];
+
+/// Names that outlived their object were there to be looked at.
+fn named_dead(places: &[(&'static str, u64)]) {
+    let dead = NAMED_DEAD.with_borrow(Clone::clone);
+    for place in places {
+        assert!(dead.contains_key(place), "{place:?} in {dead:?}");
+    }
+}
+
+std::thread_local! {
+    /// How often a step of this test left the name of an object that
+    /// is gone at each of those places.
+    static NAMED_DEAD: std::cell::RefCell<std::collections::BTreeMap<(&'static str, u64), u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 std::thread_local! {
     /// Whether the walk of this test makes its message calls as
     /// traps.
@@ -17973,6 +18086,7 @@ fn passive_servers_whose_calls_are_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, false, (true, false));
     let seen = TRAPS_SEEN.get();
+    named_dead(&[("Reply", 5)]);
     assert!(seen.iter().take(9).all(|n| *n > 0), "{seen:?}");
 }
 
@@ -19101,6 +19215,7 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
     let again = SAME_AGAIN.get();
     println!("the same words again for a budget partly spent: {again}");
     assert!(only.is_some() || again > worlds / 4, "{again}");
+    named_dead(&[("core's block", 35)]);
 }
 
 /// The walk of every call among three cores with queues, and time in

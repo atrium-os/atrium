@@ -636,6 +636,7 @@ never repeats, so an object made later in the same place is not the one named.
 | An interrupt handler's notification, and its device | Child capabilities in the handler's own slots. **Without either the handler is bound to nothing, for good**; its entry and vector are free. A notification that a long-lived handler signals does not come from memory that is lent |
 | A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
 | A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
+| Whoever took the caller a Reply object holds | Stamp, compared before the hint is written (§6.2d) |
 | A DMA domain with a device behind it | The device is attached to nothing and blocked |
 | A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
 
@@ -656,6 +657,15 @@ Each makes the link, takes the range back, checks that all of it can be handed
 out, and makes an object of the same kind in the same place. The two slot
 addresses are in the random walks of faults and of bound receivers. The set-aside
 zombie is in `columen/model/tests/park.rs`.
+
+That the table is whole is checked too: after every step of every walk the harness
+reads the kernel's memory word by word, and a word that has the address of the header
+of an object that is gone is a fault unless it is at one of the places that keep a
+stamp, listed there. A link added later that is neither cut nor stamped fails
+those tests. Outside it are names by slot address (the two above), and page tables,
+which name bodies and not headers and are walked entry by entry. A core keeps two such
+stamped names of its own, whose time it counts and whose it last ran on, and its last
+record's; they lead to nothing a cell can use.
 
 ### 3.5 Executable memory
 
